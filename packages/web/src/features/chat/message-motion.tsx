@@ -140,16 +140,25 @@ export function useContentResize(ref: RefObject<HTMLElement | null>, changeKey: 
 export const messageMotionKey = (item: Pick<ChatDisplayItem, "id" | "requestId" | "role" | "responseId">): string =>
   item.role === "user" && item.requestId ? `request:${item.requestId}` : `message:${item.id}`;
 
-export function responseMotionScopes(items: readonly ChatDisplayItem[], pending: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "responseId">) {
+export function responseMotionScopes(items: readonly ChatDisplayItem[], pending: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "responseId" | "author">) {
   const messages = new Map<number, string>();
   let boundary = "start";
-  const keyOf = (rid: number | undefined, fb: string) => (rid === undefined ? fb : `${boundary}:response:${rid}`);
+  let previous: ChatDisplayItem | undefined;
+  const keyOf = (rid: number | undefined, fb: string, author?: string) =>
+    rid === undefined ? fb : `${boundary}:response:${rid}${author ? ":" + author : ""}`;
   for (const item of items) {
-    if (item.role === "assistant") messages.set(item.id, keyOf(item.responseId, messageMotionKey(item)));
-    else if (item.role !== "dispatch") boundary = messageMotionKey(item);
+    if (item.role === "assistant") {
+      if (previous && previous.author?.id !== item.author?.id) boundary = messageMotionKey(previous);
+      messages.set(item.id, keyOf(item.responseId, messageMotionKey(item), item.author?.id));
+      previous = item;
+    } else if (item.role !== "dispatch") {
+      boundary = messageMotionKey(item);
+      previous = undefined;
+    }
   }
+  if (previous && previous.author?.id !== live.author?.id) boundary = messageMotionKey(previous);
   if (pending.length && (live.responseId === undefined || items.at(-1)?.responseId !== live.responseId)) boundary = messageMotionKey(pending[0]!);
-  return { messages, live: keyOf(live.responseId, `${boundary}:live`) };
+  return { messages, live: keyOf(live.responseId, `${boundary}:live`, live.author?.id) };
 }
 
 export function useLiveResponseEntryMotion(conversationKey: string, live: Pick<LiveStreamState, "busy" | "responseId">, ready: boolean): boolean {

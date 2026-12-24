@@ -1,14 +1,52 @@
+import { isPreviewRun, memberReplyMode } from "./orchestrator-preview.js";
 import os from "node:os";
 import path from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, GenerationTask, hook, LiveDoc, ToolTask, type Harness, type HookApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { canonicalExecutionPath, isApplicationPrivatePath, KULO_CORE_STATE_SENSITIVE_NAMES, type EnvManager } from "@kulo/env";
 import { classifyShellSafetyFloor, type ExecutionTrustMode, type ProjectRecord, type TicketRecord } from "@kulo/protocol";
 import { createProactiveWakeBeforeToolHook } from "./assistant-proactive-guard.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 import { toolErrorResult } from "./core/tool-helpers.js";
+import { preferenceInstruction, tidyPreference } from "./memory-preference-language.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-assistant.js";
 import * as S from "./state.js";
+import { KuloProjectsDoc } from "./projects.js";
+import { isScopedWorkspace, workspaceProjectAllowed, workspaceToolAllowed, workspaceTopic } from "./workspace-context.js";
+import { workspaceDirectories } from "./workspace-rules.js";
+import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
+
+// A name can contain 查, an identifier can contain dots and two preferences
+// can be joined by "and". Look for another instruction, not those characters.
+function hasAdditionalRequest(fact: string) {
+  // This guard handles a single clause. Leave multi-sentence requests and
+  // links to normal routing, including actions outside the known tool names.
+  if (/[，,。！？!?；;]|\.(?=\s)|https?:\/\//iu.test(fact)) return true;
+  if (/(?:帮我|替我|麻烦你|请你|希望你|需要你|顺便|然后|接着|并且|同时|提醒我|发给|查一下|搜一下|查一查|搜一搜)/u.test(fact)) return true;
+  if (/(?:请|并|再|也|给我|为我)\s*(?:联网|上网)?(?:查|搜|找|看|读|写|做|发|画|列|用|生成|创建|制作|打开|执行|安排|设置|提醒|展示|整理|推荐)/u.test(fact)
+    || /(?:生成|创建|制作|做|画|写)(?:一?[张个份条封幅]|卡片)/u.test(fact)) return true;
+  return /\b(?:please|can you|could you|would you|help me)\s/iu.test(fact)
+    || /\b(?:then|and|also)\s+(?:search|look up|send|make|create|find|remind|draft|write|draw|generate|show|open|check|schedule|book|use|list|recommend)\b/iu.test(fact);
+}
+
+// The admission transaction handles member notes. Acknowledgement needs no tools.
+// A simple "remember my preference" does not authorize publishing it in a
+// card or sending it to a search service. Check the admitted input, not quotes,
+// generated text or the previous turn. Leave compound requests alone.
+async function isPrivateNote(api: HookApi, ctx: Context) {
+  const run = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.run;
+  if (!run?.first || run.inputs.length !== 1) return false;
+  const data = (await api.entry(KuloUserEntry, run.first, ctx))?.data;
+  if (!data || data.attachments?.length || data.replyTo || data.agentDispatchIntent?.targets.length) return false;
+  const raw = data.text.trim();
+  if (raw.length > 240 || /[\r\n]/.test(raw)
+    || !/^(?:(?:请帮我|请替我|请|麻烦|帮我|替我)?你?记(?:住|下|一下|录一下|录下来)|(?:please\s+)?remember\b)/iu.test(raw)) return false;
+  const fact = preferenceInstruction(raw);
+  // preferenceInstruction discards an exception such as "this time, search …".
+  return !!fact && tidyPreference(raw).endsWith(fact) && /^(?:我|叫我|称呼我|my\s|i\s)/iu.test(fact)
+    && !hasAdditionalRequest(fact);
+}
 
 const BASH_TIMEOUTS = { sandboxed: [60, 300], trusted: [120, 600] } as const;
 const HOME_SENSITIVE = [
@@ -66,10 +104,10 @@ export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathChecker
 }
 
 export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig {
+  getHarness: () => Pick<Harness, "abortTask">;
   envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">; redact: (text: string) => string;
   assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }) => Promise<void>;
   getProject: (projectId: string, ctx: Context) => Promise<ProjectRecord>;
-  hasExternalWorkers?: () => boolean;
 }
 
 function expandHomeToken(token: string, cwd?: string): string {
@@ -272,6 +310,8 @@ function extractCommandPathTargets(cmd: string, wsDir: string): ExtractedBashTar
   return out;
 }
 
+const previewBlockedTools = new Set(["write", "edit", "bash", "kulo_apply_staged_changes", "kulo_publish_asset"]);
+
 export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuardDeps) {
   const checkProtected = createProtectedOrchestratorPathChecker(d);
   const redactErr = (e: unknown) => toolErrorResult(d.redact(e instanceof Error ? e.message : String(e)));
@@ -301,16 +341,16 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
         const targetEnvId = proj?.deviceId ?? (api.env?.id === "node:local" ? localId : api.env?.id?.startsWith("pi-env:") ? api.env.id.slice(7) : localId);
         const isLocal = api.env?.id === "node:local" || d.envManager.isLocalEnv(targetEnvId);
         const trusted = !activeSet && d.getExecutionTrustMode?.() === "trusted";
-        const enforceRedirectGuard = d.hasExternalWorkers ? d.hasExternalWorkers() !== false : true;
         const tickets = Object.values(st?.tickets ?? {});
 
+        // A directory can be locked by work from a different conversation.
+        const lockNotice = "此目录有任务持有写锁。请等待写锁释放，或检查本会话中的任务进度。";
         const checkLock = (targetPath: string) => {
-          if (!enforceRedirectGuard) return undefined;
           const probe = { envId: targetEnvId, workspaceDir: isLocal ? safeCanonicalPath(targetPath) : targetPath, readOnly: false } as TicketRecord;
           const hit = tickets.find((t) =>
             S.isTicketHoldingWriteLock(t) && S.ticketsShareWriteScope(probe, isLocal && d.envManager.isLocalEnv(t.envId) && t.workspaceDir ? { ...t, workspaceDir: safeCanonicalPath(t.workspaceDir) } : t),
           );
-          return hit ? `当前工作区正在由活跃工单 ${hit.id}（${hit.title}）持有写锁（运行中、待清理或待合并）；请勿在主脑争抢同一目录写锁，直接针对 ${hit.id} 调用 kulo_inspect_staged_diff / kulo_apply_staged_changes 处理待合并改动，或改用 kulo_steer('${hit.id}') 引导/等待其释放写锁。` : undefined;
+          return hit ? lockNotice : undefined;
         };
 
         if (name !== "bash") {
@@ -318,8 +358,15 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
           const normalizedRaw = isLocal ? expandHomeToken(raw, wsDir) : raw;
           let abs: string;
           try { abs = api.env ? getOrThrow(await api.env.absolutePath(normalizedRaw, ctx)) : path.resolve(wsDir, normalizedRaw); } catch (e) { return redactErr(e); }
+          const scoped = isScopedWorkspace(st, Number(api.conversationId));
+          if (scoped) {
+            const doc = await api.snapshot(KuloProjectsDoc, ctx);
+            const allowed = Object.values(doc?.projects ?? {}).some(p => isLocal && !p.deletedAt && d.envManager.isLocalEnv(p.deviceId)
+              && workspaceProjectAllowed(topic, p) && isInsideCanonicalDir(abs, p.workspaceDir));
+            if (!allowed) return toolErrorResult("请通过已关联目录访问文件。远端目录请通过 kulo_dispatch 指定已关联的 project_id 自办。");
+          }
           if (isLocal) {
-            const b = checkProtected(abs, { forceSandboxed: activeSet });
+            const b = checkProtected(abs, { forceSandboxed: activeSet || scoped });
             if (b) return toolErrorResult(b);
             if (isRemoteKuloCorePath(abs)) return toolErrorResult("禁止直接读取或修改 Kulo 核心运行状态、配置或加密凭据文件。");
           } else {
@@ -358,27 +405,21 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
             if (isRemoteKuloCorePath(resolved)) {
               return toolErrorResult("禁止通过 bash 直接访问 Kulo 核心运行状态、数据库或凭据文件。");
             }
-            if (enforceRedirectGuard) {
-              const canonResolved = safeCanonicalPath(resolved);
-              const hit = tickets.find((t) =>
-                S.isTicketHoldingWriteLock(t) && t.workspaceDir && d.envManager.isLocalEnv(t.envId) && withinResolved(canonResolved, safeCanonicalPath(t.workspaceDir)),
-              );
-              if (hit) {
-                return toolErrorResult(`目标工作区 ${hit.workspaceDir} 正在由活跃工单 ${hit.id}（${hit.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${hit.id}') 或等待其释放写锁。`);
-              }
-            }
+            const canonResolved = safeCanonicalPath(resolved);
+            const hit = tickets.find((t) =>
+              S.isTicketHoldingWriteLock(t) && t.workspaceDir && d.envManager.isLocalEnv(t.envId) && withinResolved(canonResolved, safeCanonicalPath(t.workspaceDir)),
+            );
+            if (hit) return toolErrorResult(lockNotice);
           }
         }
         const wsLock = checkLock(wsDir);
         if (wsLock) return toolErrorResult(wsLock);
-        const locked = enforceRedirectGuard
-          ? tickets.find((t) => {
-            if (!S.isTicketHoldingWriteLock(t) || !t.workspaceDir || !(isLocal ? d.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId)) return false;
-            const ws = isLocal ? safeCanonicalPath(t.workspaceDir) : t.workspaceDir;
-            return cmd.includes(t.workspaceDir) || (ws !== t.workspaceDir && cmd.includes(ws));
-          })
-          : undefined;
-        if (locked) return toolErrorResult(`目标工作区 ${locked.workspaceDir} 正在由活跃工单 ${locked.id}（${locked.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${locked.id}') 或等待其释放写锁。`);
+        const locked = tickets.some((t) => {
+          if (!S.isTicketHoldingWriteLock(t) || !t.workspaceDir || !(isLocal ? d.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId)) return false;
+          const ws = isLocal ? safeCanonicalPath(t.workspaceDir) : t.workspaceDir;
+          return cmd.includes(t.workspaceDir) || (ws !== t.workspaceDir && cmd.includes(ws));
+        });
+        if (locked) return toolErrorResult(lockNotice);
         const [defT, maxT] = trusted ? BASH_TIMEOUTS.trusted : BASH_TIMEOUTS.sandboxed;
         const rawT = (args as { timeout?: unknown })?.timeout;
         const clamped = typeof rawT === "number" && Number.isFinite(rawT) && rawT > 0 ? Math.min(rawT, maxT) : defT;
@@ -389,7 +430,76 @@ export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuar
 
   return defineExtension({
     name: "kulo-orchestrator-guard",
-    hooks: [createProactiveWakeBeforeToolHook()],
+    hooks: [createProactiveWakeBeforeToolHook(), hook(GenerationTask, {
+      beforeRequest: async ({ messages }, api, ctx) => {
+        const cid = Number(api.conversationId);
+        const state = await api.snapshot(S.KuloStateDoc, ctx);
+        const topic = workspaceTopic(state, cid);
+        if (!workspaceSpeakerEnabled(state, topic)) {
+          // Pi logs thrown hook errors and continues. Cancel the actual task
+          // before a retry or a restored generation can contact the model.
+          try { await d.getHarness().abortTask(api.taskId, ctx); }
+          catch (e) { if (!ctx.abortSignal?.aborted) console.error("[WorkspaceAbort]", d.redact(String(e))); }
+          return { messages: [] };
+        }
+        const scoped = isScopedWorkspace(state, cid);
+        const direct = topic?.collaboration?.kind === "direct";
+        const note = scoped && direct && await isPrivateNote(api, ctx);
+        const mode = !note && S.isOrchestratorConversation(api.conversationId, state)
+          ? await memberReplyMode(api, ctx, state) : undefined;
+        if (!note && mode !== "declined") {
+          // Filter only this request, including tools discovered mid-turn. The
+          // execution check still applies to calls suggested by older context.
+          const preview = mode === "preview";
+          const group = scoped && !direct;
+          if (!preview && !group) return;
+          const speaker = state?.workspaceReplies?.[String(cid)]?.author.id;
+          const hasProjects = !!(topic?.collaboration?.directories?.length || topic?.projectId);
+          return { messages: messages.map(m => m.role === "system" && m.toolsAdded?.length
+            ? { ...m, toolsAdded: m.toolsAdded.filter(tool =>
+              (!preview || !previewBlockedTools.has(tool.name)) && (!group || workspaceToolAllowed(tool.name, hasProjects, topic, speaker))) }
+            : m) };
+        }
+        // Mark only this request. Some providers can add search even when the
+        // Agent was given no callable tools.
+        const first = messages.findIndex(m => m.role === "system");
+        return { messages: messages.map((m, i) => {
+          if (m.role !== "system") return m;
+          if (i !== first) return m.toolsAdded?.length ? { ...m, toolsAdded: [] } : m;
+          return { ...m, toolsAdded: [], sections: { ...m.sections,
+            ...(!note ? { kulo_staged_decision: "用户已拒绝应用，草稿已保留。仅用用户的语言简短确认结果，本次工作结束。" }
+              : { kulo_private_note: "Private note. Acknowledge once in the user's language. Confirm only what the Member memory receipt for this message records. If absent, clarify without claiming a save. No tools, searches or cards." }),
+          } };
+        }) };
+      },
+    }), hook(ToolTask, {
+      beforeTool: async (call, api, ctx) => {
+        const state = await api.snapshot(S.KuloStateDoc, ctx);
+        const cid = Number(api.conversationId);
+        const topic = workspaceTopic(state, cid);
+        if (!workspaceSpeakerEnabled(state, topic)) return { block: "该成员已关闭，无法继续使用工具。" };
+        if (previewBlockedTools.has(call.name)
+          && S.isOrchestratorConversation(api.conversationId, state) && await isPreviewRun(api, ctx, state)) {
+          return { block: "本轮仅允许读取和文本预览，不能写文件、执行命令、应用改动或发送附件。" };
+        }
+        if (!isScopedWorkspace(state, cid)) {
+          if (topic?.id !== "root" && (call.name === "kulo_service" || call.name === "kulo_evolve")) return { block: "当前会话未授权该工具。" };
+          return;
+        }
+        const refs = topic?.collaboration?.directories;
+        if (!workspaceToolAllowed(call.name, !!(refs?.length || topic?.projectId), topic, state?.workspaceReplies?.[String(cid)]?.author.id)) {
+          return { block: "当前会话未授权该工具。" };
+        }
+        if (topic?.collaboration?.kind === "direct" && await isPrivateNote(api, ctx)) {
+          return { block: "请只按本次私人笔记的保存回执回复，无回执勿宣称已保存，勿调用工具。" };
+        }
+        if (refs?.length) {
+          const projects = await api.snapshot(KuloProjectsDoc, ctx);
+          if (!projects) return { block: "关联目录不可用。" };
+          try { workspaceDirectories(refs, projects); } catch (e) { return { block: d.redact(e instanceof Error ? e.message : "关联目录已变更。") }; }
+        }
+      },
+    })],
     wraps: (["read", "write", "edit", "bash"] as const).map(wrapTool),
   });
 }

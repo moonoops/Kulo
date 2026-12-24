@@ -32,7 +32,7 @@ export interface ApnsRuntimeOptions {
   stateDir: string; hubId: string;
   devices: StoreOpts["devices"] & {
     readonly enabled: boolean; listMobileDeviceIds?(): Iterable<string>;
-    readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesCompanionGroup">;
+    readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesReadScope">;
   };
   connectionManager: StoreOpts["connectionManager"] & { redact(text: string): string };
   subscribe?(listener: ApnsEventListener): () => void;
@@ -50,6 +50,8 @@ export type ResolvedPushRoute = {
 };
 export type PushAlertInput = {
   eventId: string; category: ApnsPushCategory; destination: ApnsPushDestination; collapseId: string; createdAt: number;
+  messageAt?: number;
+  replyTarget?: Exclude<PushE2eeInnerPayload, { kind: "sync_hint" }>["replyTarget"];
   title?: string; subtitle?: string; summary?: string; dedupeKey?: string; collapseRawId?: string;
   breakthrough?: boolean; urgent?: boolean; privateContext?: boolean; explicitPrivateContext?: boolean; test?: boolean;
   authorize?: PushAuthorization;
@@ -164,6 +166,7 @@ export class ApnsPushRuntime {
   readonly #socks = new Map<Sock, SockState>();
   readonly #q = new ApnsDispatchQueue<Attempt>();
   readonly #recips = new WeakMap<PushAlertInput, string[]>();
+  readonly #workspaceReplies = new Set<string>();
   readonly #tickets = new Map<string, TicketCardView>();
   readonly #topics = new Map<string, TopicSummary>();
   readonly #privTopics = new Set<string>();
@@ -257,7 +260,14 @@ export class ApnsPushRuntime {
       this.#ports.devices.mobilePresence?.isActivelyForeground(id, now) === true;
   }
 
+  // Older notification extensions strictly reject unknown inner fields. Re-negotiate on registration or status.
+  setWorkspaceReplySupport(id: string, supports: boolean) {
+    if (supports) this.#workspaceReplies.add(id);
+    else this.#workspaceReplies.delete(id);
+  }
+
   onPushRegistrationRemoved(id: string) {
+    this.#workspaceReplies.delete(id);
     this.#q.discardDevice(id); this.#hints.delete(id); this.#renewals.delete(id); this.#clears.delete(id);
     this.#recent.deleteByPrefix(id + "\0");
   }
@@ -284,7 +294,7 @@ export class ApnsPushRuntime {
   hasUnreadEligibleDevice(alert: PushAlertInput): boolean {
     const { destination: dst } = alert;
     const unread = (id: string) => alert.breakthrough || dst.kind !== "topic" ||
-      (this.#ports.devices.mobilePresence?.topicReadAt(id, dst.topicId) ?? -Infinity) < alert.createdAt;
+      (this.#ports.devices.mobilePresence?.topicReadAt(id, dst.topicId) ?? -Infinity) < (alert.messageAt ?? alert.createdAt);
     let ids = this.#recips.get(alert);
     if (!ids?.length) {
       const paired = this.store.listDevices().filter((d) => this.#ports.devices.isMobilePrincipal(d.deviceId));
@@ -317,7 +327,12 @@ export class ApnsPushRuntime {
     if (pub) pub(alert); else void this.dispatchAlert(alert);
   }
   #topicAlert(topicId: string, rawId: string, f: Omit<PushAlertInput, "destination" | "collapseId" | "collapseRawId">): PushAlertInput {
-    return { ...f, destination: { kind: "topic", hubId: this.#ports.hubId, topicId }, collapseId: notificationCollapseId("hub", rawId), collapseRawId: rawId };
+    const topic = this.#topics.get(topicId);
+    const replyTarget = topic?.collaboration && topic.collaboration.kind !== "direct" ? {
+      expectedConversationId: topic.conversationId, expectedAssistantRevision: topic.assistantRevision ?? 0,
+      expectedWorkspaceRevision: topic.collaboration.revision,
+    } : undefined;
+    return { ...f, ...(replyTarget && { replyTarget }), destination: { kind: "topic", hubId: this.#ports.hubId, topicId }, collapseId: notificationCollapseId("hub", rawId), collapseRawId: rawId };
   }
 
   handleTopicView(id: string, msgs: ChatDisplayItem[], live: LiveStreamState) {
@@ -329,7 +344,7 @@ export class ApnsPushRuntime {
 
   handleNotification(e: MainSessionNotificationEvent, pub?: Publish) {
     this.#publish(this.#topicAlert(e.topicId, e.dedupeKey || e.id, {
-      eventId: e.id, category: e.kind, createdAt: e.createdAt, summary: e.summary, dedupeKey: e.dedupeKey,
+      eventId: e.id, category: e.kind, createdAt: e.createdAt, messageAt: e.messageAt, summary: e.summary, dedupeKey: e.dedupeKey,
       subtitle: e.topicTitle || (e.topicId === "root" ? undefined : this.#topics.get(e.topicId)?.title),
       urgent: e.kind === "attention_required" || e.urgency === "critical" || e.urgency === "high",
       breakthrough: e.breakthroughForeground, privateContext: e.privateContext === true, explicitPrivateContext: e.privateContext === true,
@@ -430,7 +445,7 @@ export class ApnsPushRuntime {
       if (!alert.breakthrough && this.isDeviceActivelyForeground(cur.deviceId)) return "Foreground";
       if (this.#companionHandles(cur, alert.breakthrough)) return !alert.breakthrough && this.isDeviceActivelyForeground(cur.companionDeviceId!) ? "Foreground" : "CompanionMirrors";
       const readAt = dst.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, dst.topicId) : undefined;
-      if (!alert.breakthrough && readAt !== undefined && readAt >= alert.createdAt) return "AlreadyRead";
+      if (!alert.breakthrough && readAt !== undefined && readAt >= (alert.messageAt ?? alert.createdAt)) return "AlreadyRead";
     };
     const skip = skipped();
     if (skip) return Promise.resolve({ ok: false, reason: skip });
@@ -458,6 +473,7 @@ export class ApnsPushRuntime {
             b: redact(preview === "full" && alert.summary ? alert.summary
               : loc(cur, preview === "none" ? privNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : NOTICES[alert.category])),
             dst, th: dst.kind === "task" ? "task:" + dst.ticketId : "topic:" + dst.topicId,
+            replyTarget: dst.kind === "topic" && this.#workspaceReplies.has(cur.deviceId) ? alert.replyTarget : undefined,
           }),
           outer: {
             pushType: "e2ee_alert" as const, locale: cur.locale, badge, urgent: Boolean(alert.urgent || alert.breakthrough),
@@ -490,7 +506,7 @@ export class ApnsPushRuntime {
     if (!this.#canDispatch()) return;
     const now = this.#now();
     await Promise.all(this.store.listDevices().map(async (d) => {
-      const ok = () => this.#ports.devices.mobilePresence?.sharesCompanionGroup(srcId, d.deviceId) === true;
+      const ok = () => this.#ports.devices.mobilePresence?.sharesReadScope(srcId, d.deviceId) === true;
       for (const clearedTopicId of topicIds) {
         if (!ok()) return;
         const r = await this.#bg(d, "topic-read." + clearedTopicId, now, { clearedTopicId }, ok);

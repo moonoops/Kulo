@@ -359,7 +359,11 @@ export class KuloVoiceCalls {
   }
 
   async recheckTargets() {
-    await Promise.all([...this.#calls.values()].filter(c => !c.closing).map(c => this.#authorized(c)));
+    // An in-progress creation may have captured its scope before revocation.
+    if (this.#q.pending) await this.#q.drain();
+    await Promise.all([...this.#calls.values()].filter(c => !c.closing).map(async c => {
+      if (!await this.#authorized(c)) await c.finishing;
+    }));
   }
 
   #remember(c: Call, text: string) {

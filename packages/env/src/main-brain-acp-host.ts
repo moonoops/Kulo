@@ -348,7 +348,7 @@ export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
 export interface MainBrainAcpHostLaunchOptions extends Pick<
   ExternalDriverContext,
   "executable" | "inputsDir" | "overlapsProtected" | "pipe" | "registerCleanup" |
-  "event" | "activity" | "contextUsage" | "sessionMode" | "session" | "submitted" | "complete" |
+  "event" | "activity" | "contextUsage" | "tokenUsage" | "sessionMode" | "session" | "submitted" | "complete" |
   "controlRoot" | "trustMode" | "blockedEnvNames" | "warmPipeFactory" | "accountRefDir" | "clarification"
 > {
   stateDir: string; request: Extract<ExternalAgentRequest, { operation: "run" }>;

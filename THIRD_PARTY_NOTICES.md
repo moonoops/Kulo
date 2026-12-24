@@ -41,6 +41,7 @@ applicable to the included TypeBox material.
 | `@modelcontextprotocol/sdk` | 1.32.3 | [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) | MIT |
 | `@mozilla/readability` | 0.6.0 | [Readability](https://github.com/mozilla/readability) | Apache-2.0 |
 | `acorn` | 8.19.2 | [Acorn](https://github.com/acornjs/acorn) | MIT |
+| `better-sqlite3-multiple-ciphers` | 13.2.0 | [better-sqlite3-multiple-ciphers](https://github.com/m4heshd/better-sqlite3-multiple-ciphers) | MIT |
 | `https-proxy-agent` | 9.1.0 | [Proxy Agents](https://github.com/TooTallNate/proxy-agents) | MIT |
 | `linkedom` | 0.18.15 | [LinkeDOM](https://github.com/WebReflection/linkedom) | ISC |
 | `pi-web-access` | 0.49.0 | [pi-web-access](https://github.com/nicobailon/pi-web-access) | MIT |

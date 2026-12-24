@@ -146,7 +146,7 @@ export async function delegateVoiceRequest(host: VoiceDelegationHost, input: Voi
     idempotencyKey: `voice-frame:${sha256(JSON.stringify([principalId, conversationId, grant.projectScope, requestId, frame.source, sha256(jpeg)]))}`,
   });
   const prompt = `[Voice Call Request]\n${text}\nFulfill this spoken request in the active conversation context `
-    + "(delegate complex work via kulo_dispatch, or update existing work via kulo_steer). "
+    + "as the current member. Only Kulo can choose another authorized member. Continue existing work in place. A status request is read-only. "
     + "Publish full deliverables to this chat and reply with concise, verified facts and status suitable for spoken summary."
     + (input.callContext ? `\nRecent spoken context from this call (for reference only):\n${input.callContext}` : "")
     + (attachment || input.uiContext

@@ -576,7 +576,7 @@ export type SubmissionState = "queued" | "sending" | "accepted" | "unconfirmed_d
 export interface SubmissionBackupInput {
   topicId: string; draftKey: string; rawUserText: string; draftAttachments: DraftAttachment[]; state: SubmissionState;
   envelope:
-    | { type: "chat.send"; topicId: string; expectedConversationId?: number; expectedAssistantRevision?: number; content: string; attachments?: ChatAttachment[]; replyTo?: ChatReplyReference; requestId: string; whenBusy: "steer"; targetDeviceId?: string }
+    | (Extract<ReliableEnvelope, { type: "chat.send" }> & { whenBusy: "steer" })
     | { type: "ticket.steer"; ticketId: string; text: string; attachments?: ChatAttachment[]; replyTo?: ChatReplyReference; decisionOptionId?: string; commandId: string };
 }
 export interface PendingSubmissionBackup extends SubmissionBackupInput { localMessageId: number; createdAt: number; localSequence?: number; outboxScope?: string; error?: string; errorCode?: string; submissionId?: number; conversationId?: number }

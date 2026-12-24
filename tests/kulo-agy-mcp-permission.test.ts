@@ -8,7 +8,7 @@ const reject = { id: "reject", kind: "reject_once", label: "Deny" };
 const always = { id: "remember", kind: "allow_always", label: "Always allow" };
 const rawInput = {
   ServerName: "kulo-brain", ToolName: "kulo_dispatch",
-  Arguments: { goal: "Review the sample", read_only: true, agent: "checker" },
+  Arguments: { goal: "Review the sample", read_only: true, member_id: "member-check" },
 };
 const request: MainBrainPermissionRequest = {
   kind: "antigravity", posture: "isolated_brain", cwd: ".", choices: [always, reject, once],
@@ -25,8 +25,25 @@ describe("Antigravity 1.6 structured MCP permission", () => {
     }
   });
 
+  it("allows only safe missing-task lookup corrections to reach the local MCP hint", () => {
+    const check = (args: Record<string, unknown>) => decideMainBrainPermission({
+      ...request, enabledMcpTools: ["kulo_tasks"], title: "MCP Tool kulo_tasks",
+      rawInput: { ...rawInput, ToolName: "kulo_tasks", Arguments: args },
+    });
+    for (const action of ["inspect", "diff"]) {
+      expect(check({ action })).toMatchObject({ allow: true, choiceId: once.id });
+      expect(check({ action, task_id: [] })).toMatchObject({ allow: false, hardRedline: true });
+      expect(check({ action, command: "other" })).toMatchObject({ allow: false, hardRedline: true });
+    }
+    for (const action of ["steer", "apply", "stop", "approve_permission"]) {
+      expect(check({ action })).toMatchObject({ allow: false, hardRedline: true });
+    }
+  });
+
   it("never infers approval from a title, a foreign server, or a wider grant", () => {
     const invalid: Partial<MainBrainPermissionRequest>[] = [
+      { rawInput: { ...rawInput, Arguments: { ...rawInput.Arguments, agent: "checker" } } },
+      { rawInput: { ...rawInput, Arguments: { ...rawInput.Arguments, model_id: "other" } } },
       { rawInput: undefined }, { rawInput: { ...rawInput, ServerName: "other" } },
       { rawInput: { ...rawInput, ToolName: "kulo_tasks" } },
       { rawInput: { ...rawInput, Arguments: { unknown: true } } },
@@ -46,9 +63,79 @@ describe("Antigravity 1.6 structured MCP permission", () => {
     }
   });
 
+  it("caps a history search page without relaxing other argument or permission checks", () => {
+    const check = (args: Record<string, unknown>) => decideMainBrainPermission({
+      ...request, enabledMcpTools: ["kulo_memory"], title: "MCP Tool kulo_memory",
+      rawInput: { ...rawInput, ToolName: "kulo_memory", Arguments: { action: "history_search", query: "trip", ...args } },
+    });
+    expect(check({ limit: 30, role: "user" })).toMatchObject({ allow: true, choiceId: once.id });
+    expect(check({ query_text: "another clue" })).toMatchObject({ allow: true, choiceId: once.id });
+    for (const args of [{ query: "" }, { since: "2025-07-01" }, { action: "recall", date: "2025-07-01" },
+      { sort: "newest" }, { sort: "chronological", sort_by: "date" }, { offset: 5 }]) {
+      expect(check(args)).toMatchObject({ allow: true, choiceId: once.id });
+    }
+    for (const args of [{ limit: 0 }, { limit: 20.5 }, { limit: "30" }, { limit: 30, command: "unexpected" },
+      { action: "retain", date: "2025-07-01" }, { query: "", command: "unexpected" }, { since: { nested: true } },
+      { action: "recall", limit: 30 }, { limit: 30, role: "system" },
+      { query_text: 7 }, { query_text: "other", command: "no" }, { query_text: "other", action: "retain" },
+      { sort_by: { expression: "date" } }, { sort_by: "date", action: "retain" }, { sort: "newest", command: "no" },
+      { offset: -1 }, { offset: "5" }, { offset: 1, action: "retain" }]) {
+      expect(check(args)).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
+    }
+  });
+
+  it("only allows a local correction for an otherwise valid history read using a search limit", () => {
+    const ref = "a".repeat(40);
+    const check = (args: Record<string, unknown>, size = { limit: 272 } as Record<string, number>) => decideMainBrainPermission({
+      ...request, enabledMcpTools: ["kulo_memory"], title: "MCP Tool kulo_memory",
+      rawInput: { ...rawInput, ToolName: "kulo_memory", Arguments: { action: "history_read", ref, ...size, ...args } },
+    });
+    expect(check({ offset: 3 })).toMatchObject({ allow: true, choiceId: once.id });
+    expect(check({ offset: 3 }, { length: 200 })).toMatchObject({ allow: true, choiceId: once.id });
+    expect(check({}, { maxChars: 1 })).toMatchObject({ allow: true, choiceId: once.id });
+    expect(check({ offset: 3 }, { maxChars: 6000 })).toMatchObject({ allow: true, choiceId: once.id });
+    for (const extra of [{ ref: "bad" }, { maxChars: 0 }, { maxChars: 6001 }, { maxChars: 2.5 }, { maxChars: "5" },
+      { offset: -1 }, { offset: Number.MAX_SAFE_INTEGER + 1 }, { action: "retain" }, { extra: true },
+      { limit: 1 }, { length: 1 }, { max_chars: 1 }, { source_ref: ref }]) {
+      expect(check(extra, { maxChars: 10 })).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
+    }
+    expect(check({}, { length: 6001 })).toMatchObject({ allow: false, choiceId: reject.id });
+    expect(check({ length: 40 })).toMatchObject({ allow: false, choiceId: reject.id });
+    for (const args of [{ ref: "other" }, { limit: -1 }, { limit: 6001 }, { command: "stop" },
+      { action: "retain" }, { content: "not a read" }, { max_chars: 5 }, { offset: "1" }]) {
+      expect(check(args)).toMatchObject({ allow: false, choiceId: reject.id });
+    }
+  });
+
   it("keeps native commands and other clients outside the wrapper", () => {
     for (const override of [{ kind: "hermes" as const }, { toolName: "run_command" }, { toolName: undefined }]) {
       expect(decideMainBrainPermission({ ...request, ...override })).toMatchObject({ allow: false, choiceId: reject.id });
+    }
+  });
+
+  it("only offers a local hint for a single misnamed but well-formed source ref", () => {
+    const ref = "b".repeat(40);
+    const check = (args: Record<string, unknown>) => decideMainBrainPermission({
+      ...request, enabledMcpTools: ["kulo_memory"], title: "MCP Tool kulo_memory",
+      rawInput: { ...rawInput, ToolName: "kulo_memory", Arguments: { action: "history_read", ...args } },
+    });
+    for (const args of [{ id: ref }, { source_ref: ref, max_chars: 150 }]) {
+      expect(check(args)).toMatchObject({ allow: true, choiceId: once.id });
+    }
+    for (const args of [{ id: "a" }, { id: ref, source_ref: ref }, { source_ref: ref, command: "no" }, { id: ref, action: "retain" }]) {
+      expect(check(args)).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
+    }
+  });
+
+  it("requires a plain read query to return a local missing-action hint", () => {
+    const check = (args: Record<string, unknown>) => decideMainBrainPermission({
+      ...request, enabledMcpTools: ["kulo_memory"], title: "MCP Tool kulo_memory",
+      rawInput: { ...rawInput, ToolName: "kulo_memory", Arguments: args },
+    });
+    expect(check({ query: "trip" })).toMatchObject({ allow: true, choiceId: once.id });
+    expect(check({ query: "trip", after: "2025-01-01", before: "2025-06-01" })).toMatchObject({ allow: true, choiceId: once.id });
+    for (const args of [{}, { query: "" }, { query: "trip", after: "today" }, { query: "trip", content: "store" }, { query: "trip", limit: 21 }]) {
+      expect(check(args)).toMatchObject({ allow: false, hardRedline: true, choiceId: reject.id });
     }
   });
 });

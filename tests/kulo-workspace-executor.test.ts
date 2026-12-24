@@ -1,0 +1,120 @@
+import { join } from "node:path";
+import { defaultRolePresets } from "@kulo/protocol";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { describe, expect, it } from "vitest";
+import { assertExactWorkerAccess, evaluateTicketAgentBlock } from "../packages/hub/src/agent-routing.js";
+import { memberGrantKey } from "../packages/hub/src/workspace-binding.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { workspaceCandidates } from "../packages/hub/src/workspace-executor.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { allToolResultsText, createHubFixture, extractSystemText, reportTurn, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
+import { waitFor, writeTree } from "./helpers/temp-env.js";
+
+const models = [{ id: "test-model" }, { id: "coder-api" }, { id: "designer-api" }];
+const assistant = { defaultProvider: "openai", defaultModel: "coder-api", thinkingLevel: "off" as const };
+const params = { command_id: "run1", title: "对比", goal: "核对两版操作流程", scope: "仅生成报告", inline_wait_ms: 0 };
+const jobs = async (fx: HubFixture) => Object.values((await fx.hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {});
+const results = (fx: HubFixture) => fx.scripted!.calls.map(c => allToolResultsText(c.ctx)).join("").slice(-900);
+const messages = async (fx: HubFixture, tid: string) => (await fx.hub.getTopicView(tid, BG)).messages;
+const sent = async (fx: HubFixture, tid: string) => waitFor(async () => {
+  const t = (await jobs(fx))[0];
+  return t?.finalRelay?.state === "submitted" && (await messages(fx, tid)).some(m => m.text.includes("核对完毕")) && t;
+}, { timeoutMs: 4500, diagnose: async () => ({ calls: fx.scripted!.calls.map(c => [c.modelId, c.role]),
+  jobs: (await jobs(fx)).map(t => [t.status, t.latestReport, t.finalRelay?.state]), tools: results(fx) }) });
+
+async function setup(withLegacy = false) {
+  let target: string | undefined;
+  const fx = await createHubFixture({
+    config: { roles: withLegacy ? { writer: {
+      ...defaultRolePresets().writer!, label: "Coder", modelId: "designer-api", prompt: "LEGACY-PROMPT",
+    } } : {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
+    scripted: { models }, enableLocalEnv: true,
+    worker: [reportTurn("实际完成 5 → 3"), "完成"],
+    orchestrator: [() => toolTurn("kulo_dispatch", target ? { ...params, member_id: target } : params), "已开始", "核对完毕"],
+  });
+  const coder = await fx.hub.collaboration.saveAgent({ name: "Coder", assistant, instructions: "只核对指定的版本", memory: "PRIVATE-CODER" });
+  const designer = await fx.hub.collaboration.saveAgent({ name: "Designer", assistant: { ...assistant, defaultModel: "designer-api" }, instructions: "视觉", memory: "PRIVATE-DESIGN" });
+  const topic = await fx.hub.collaboration.saveTopic({ title: "测试群", members: ["kulo", coder.id] });
+  return { fx, coder, designer, topic, choose: (id: string) => { target = id; } };
+}
+
+describe("member dispatch from an actual chat turn", () => {
+  it.each(["direct", "root", "group", "delegate", "autonomous"])("runs the same member and returns once via %s", async route => {
+    const { fx, coder, topic, choose } = await setup();
+    const delegated = ["root", "delegate", "autonomous"].includes(route);
+    const tid = route === "direct" ? coder.topicId : ["group", "delegate"].includes(route) ? topic.id : "root";
+    const text = (route === "group" ? "@Coder " : route === "root" ? "让 Coder " : route === "delegate" ? "@Kulo 让 @Coder " : "") + "比较两版设置流程，写一份报告";
+    if (route === "autonomous") choose(coder.id);
+    await fx.hub.sendUserMessage(text, { topicId: tid, requestId: "send1" }, BG);
+    const t = await sent(fx, tid);
+    expect(t.memberExecution).toMatchObject({ memberId: coder.id, authorId: delegated ? "kulo" : coder.id, mode: delegated ? "delegated" : "self" });
+    expect(t.originTopicId).toBe(tid);
+    const cfg = (await fx.hub.harness.snapshot(KuloSettingsDoc, BG))!;
+    expect(cfg.roles).toEqual({});
+    expect(t.executionVersion).toBe("member-v1");
+    const incomplete = { ...t, memberExecution: undefined };
+    const old = new Proxy({}, { get: () => { throw new Error("legacy lookup"); } });
+    expect(evaluateTicketAgentBlock(incomplete, old)).toContain("绑定");
+    expect(() => assertExactWorkerAccess(incomplete, cfg, undefined)).toThrow(/绑定/);
+    const calls = fx.scripted!.calls.filter(c => c.role === "worker");
+    expect(calls[0]?.modelId).toBe("coder-api");
+    expect(extractSystemText(calls[0]!.ctx)).toContain("只核对指定的版本");
+    expect(JSON.stringify(calls)).not.toContain("PRIVATE-");
+    const answers = (await messages(fx, tid)).filter(m => m.role === "assistant" && m.text.includes("核对完毕"));
+    expect(answers).toHaveLength(1);
+    expect(answers[0]?.author?.id).toBe(delegated ? "kulo" : coder.id);
+    expect(fx.scripted!.calls.filter(c => c.role === "orchestrator").at(-1)?.modelId).toBe(delegated ? "test-model" : "coder-api");
+    await fx.hub.sendUserMessage(text, { topicId: tid, requestId: "send1" }, BG);
+    expect(await jobs(fx)).toHaveLength(1);
+  });
+
+  it("ignores a namesake Worker in an upgraded store, and rejects a direct legacy request", async () => {
+    const { fx, coder } = await setup(true);
+    const old = (await fx.hub.harness.snapshot(KuloSettingsDoc, BG))!.roles.writer!;
+    expect(old.label).toBe("Coder");
+    const base = { commandId: "old", goal: "比较两版设置流程", title: "对比", scope: "报告" };
+    await expect(fx.hub.dispatchTicket({ ...base, role: old.id })).rejects.toMatchObject({ code: "member_unavailable" });
+    await expect(fx.hub.dispatchTicket({ ...base, role: old.label, memberId: coder.id })).rejects.toMatchObject({ code: "member_unavailable" });
+    await expect(fx.hub.dispatchTicket({ ...base, parentTicketId: "T-0001", memberId: coder.id })).rejects.toMatchObject({ code: "member_delegation_denied" });
+    expect(await jobs(fx)).toHaveLength(0);
+    await fx.hub.sendUserMessage("请让 Coder 比较两版设置流程，写一份报告", { topicId: "root", requestId: "current" }, BG);
+    const ticket = await sent(fx, "root");
+    expect(ticket.memberExecution?.memberId).toBe(coder.id);
+    expect(ticket.role).not.toBe(old.id);
+    expect(fx.scripted!.calls.filter(c => c.role === "worker").map(c=>c.modelId)).toEqual(["coder-api"]);
+    expect(JSON.stringify(fx.scripted!.calls)).not.toContain("LEGACY-PROMPT");
+    expect(await jobs(fx)).toHaveLength(1);
+  });
+
+  it("binds the explicitly authorized directory during a direct chat even when dispatch omits project_id", async () => {
+    const { fx, coder } = await setup();
+    const workspaceDir = join(fx.dir, "old-new");
+    writeTree(workspaceDir, { "before.txt": "旧版", "after.txt": "新版" });
+    const project = await fx.hub.projects.create({ commandId: "direct-project", name: "设置交互", deviceId: "local", workspaceDir });
+    await fx.hub.sendUserMessage("请比较目录（" + workspaceDir + "）里的两版流程，写一份对比报告", { topicId: coder.topicId, requestId: "direct" }, BG);
+    const ticket = await sent(fx, coder.topicId);
+    expect(ticket).toMatchObject({ projectId: project.id, grantRevision: project.grantRevision, role: coder.id });
+  });
+
+  it("keeps the same account and endpoint, independently of client labels", () => {
+    const a = { ...assistant, defaultProvider: "api-a" };
+    const source = (baseUrl: string, name: string) => ({ customProviders: [{ id: a.defaultProvider, baseUrl, name, api: "openai-completions" as const, models: [] }] });
+    const key = memberGrantKey(a, undefined, source("https://a.invalid", "A"));
+    expect(key).toBeTruthy();
+    expect(memberGrantKey(a, undefined, source("https://a.invalid", "改名"))).toBe(key);
+    expect(memberGrantKey(a, undefined, source("https://b.invalid", "A"))).not.toBe(key);
+    expect(memberGrantKey(a, undefined, {})).not.toBe(key);
+    expect(memberGrantKey({ ...a, defaultProvider: "api-b" }, undefined, source("https://a.invalid", "A"))).not.toBe(key);
+  });
+
+  it("rejects delegation by ordinary members and out-of-scope discovery before materializing work", async () => {
+    const { fx, coder, designer, choose } = await setup();
+    choose(designer.id);
+    await (await fx.hub.sendUserMessage("做一份报告", { topicId: coder.topicId, requestId: "send1" }, BG)).wait(BG);
+    expect(await jobs(fx)).toHaveLength(0);
+    expect(results(fx)).toContain("只能");
+    const st = await fx.hub.harness.snapshot(KuloStateDoc, BG);
+    const cfg = await fx.hub.harness.snapshot(KuloSettingsDoc, BG);
+    expect(() => workspaceCandidates(st!, st!.topics![coder.topicId]!.conversationId, cfg!)).toThrow();
+  });
+});

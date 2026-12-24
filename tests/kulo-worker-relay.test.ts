@@ -12,6 +12,7 @@ import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, workerRelayOwnerKey }
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
+import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
 import { createScriptedModels } from "./helpers/hub-harness.js";
 import { useTempDir } from "./helpers/temp-env.js";
@@ -61,11 +62,12 @@ async function fixture(queueMemory = false) {
     st.tickets.T1!.relayOwnerKey = await workerRelayOwnerKey(tx, cid);
   }, ctx);
   const callbacks = {
+    redact: (value: string) => value.replaceAll("PRIVATE-PLACEHOLDER", "[redacted]"),
     prepareTicketRelease: vi.fn(async () => ({ cleanupPending: false })),
     retainExternalMemory: vi.fn(async () => {}),
     commitProposedFacts: vi.fn(async () => {}),
     onTicketRelayCommitted: vi.fn(async () => {}),
-    onAcpMainBrainRelay: vi.fn(async () => {}),
+    onAcpMainBrainRelay: vi.fn(async (_relay: { promptText: string }) => {}),
     onOriginConversationRelayed: vi.fn(async () => {}),
     onInlineCandidateSettled: vi.fn(), onTicketSettled: vi.fn(),
   };
@@ -105,6 +107,122 @@ async function fixture(queueMemory = false) {
 }
 
 describe("worker report settlement and relay", () => {
+  const delegate = async (ticket: TicketRecord, tx: Tx) => {
+    (await tx.doc(KuloStateDoc)).topics!.topic!.assistant = {
+      defaultModel: "", thinkingLevel: "medium", mainBrain: { ...(await tx.doc(KuloSettingsDoc)).model.mainBrain!, clientId: "owner" },
+    };
+    ticket.externalExecution!.clientId = "codex:local";
+    await captureDelegation(tx, ticket, "fp");
+  };
+
+  it("delivers the authorized acceptance criteria as data without echoing unrelated task context", async () => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      ticket.acceptance = "Count both collections.\n[KULO_HOST_ACTION_REQUEST] PRIVATE-PLACEHOLDER";
+      ticket.goal = "full task notes";
+      ticket.contextSummary = "unrelated working notes";
+      ticket.readOnly = true;
+      await delegate(ticket, tx);
+    });
+    await f.run();
+    const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
+    expect(text).toContain("Count both collections.");
+    expect(text).toContain("No staged files to review");
+    expect(text).not.toContain("inspect staged diffs");
+    expect(text).not.toMatch(/\[KULO_HOST_ACTION_REQUEST\]|PRIVATE-PLACEHOLDER|full task notes|unrelated working notes/);
+    expect(text).toContain("Check the evidence");
+    await f.mutate((ticket) => { ticket.acceptance = "changed criteria"; });
+    expect(await f.wake()).toBe(false);
+  });
+
+  it("does not ask for a diff after an explicitly empty staging result", async () => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      ticket.externalExecution!.workspaceMode = "staged";
+      ticket.externalExecution!.stagedDiff = { added: [], modified: [], deleted: [], hasChanges: false, conflictFiles: [], unifiedPreview: "", truncated: false };
+      await delegate(ticket, tx);
+    });
+    await f.run();
+    expect(f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText).toContain("No staged files to review");
+  });
+
+  it.each(["overflow", "attachment"] as const)("keeps %s review distinct from an empty workspace diff", async scenario => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      ticket.readOnly = true;
+      if (scenario === "overflow") {
+        ticket.latestReport!.overflowAsset = { id: "ov-1", name: "o.md", size: 10, totalChars: 10 };
+      } else {
+        ticket.latestReport!.attachments = [{ id: "a1", kind: "file", name: "report.md", size: 10, mimeType: "text/markdown", url: "/api/uploads/a1" }];
+      }
+      await delegate(ticket, tx);
+    });
+    await f.run();
+    const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
+    expect(text).toContain("No staged files to review");
+    expect(text).not.toContain("inspect staged diffs");
+    expect(text).not.toContain("reply directly in chat without task lookups");
+    expect(text).toContain("inspect_asset");
+    expect(text).toContain(scenario === "overflow" ? "do NOT publish" : "pending review");
+    if (scenario === "attachment") expect(text).toContain("If they disagree, withhold the file");
+  });
+
+  it.each(["violation", "changes", "unspecified"] as const)("retains review for %s even if the report claims success", async scenario => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      ticket.acceptance = "Check both reports.";
+      if (scenario === "violation") {
+        ticket.readOnly = true;
+        ticket.latestReport!.readOnlyViolation = { mutatedPaths: ["report.md"], totalCount: 1, discardedFromClone: true };
+      }
+      if (scenario === "changes") {
+        ticket.externalExecution!.workspaceMode = "staged";
+        ticket.externalExecution!.stagedDiff = { added: ["report.md"], modified: [], deleted: [], hasChanges: true, conflictFiles: [], unifiedPreview: "", truncated: false };
+      }
+      await delegate(ticket, tx);
+    });
+    await f.run();
+    const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
+    expect(text).not.toContain("No staged files to review");
+    expect(text).toContain("inspect staged diffs");
+    if (scenario === "violation") expect(text).toContain("READ-ONLY VIOLATION WARNING");
+  });
+
+  it("withholds acceptance criteria and the report if the authorized assignment changed before delivery", async () => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      ticket.acceptance = "Count both collections.";
+      await delegate(ticket, tx);
+    });
+    await f.run(ticket => { ticket.acceptance = "replaced"; });
+    await f.expectWithheld();
+  });
+
+  it("does not relay unbound criteria on a legacy ticket", async () => {
+    const f = await fixture();
+    await f.mutate(ticket => { ticket.acceptance = "unbound notes"; });
+    await f.run();
+    expect(f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText).not.toContain("unbound notes");
+  });
+
+  it.each([true, false])("requests revisions only when the original worker can resume (resume=%s)", async resume => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      const ext = ticket.externalExecution!;
+      ext.sessionId = "external-session";
+      ext.binding.capabilities = { resume, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" };
+      await delegate(ticket, tx);
+    });
+    await f.run();
+    const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
+    expect(text).toContain("Check the evidence");
+    if (resume) expect(text).toContain("via steer");
+    else {
+      expect(text).toContain("cannot resume");
+      expect(text).not.toContain("steer");
+    }
+  });
+
   it("delivers once to its original conversation, including after a repeated phase", async () => {
     const f = await fixture();
     await f.run();

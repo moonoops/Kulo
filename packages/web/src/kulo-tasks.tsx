@@ -12,7 +12,7 @@ import {
   type ResumeModelScope, type TicketAction, type TicketResumeOverrideAction,
 } from "./features/tasks/quota-resume-popover";
 import {
-  compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, formatTaskEndedAt, isTicketQuotaPaused,
+  canResumeTask, compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, formatTaskEndedAt, isTicketQuotaPaused,
   isTicketRunHealthStuck, labelFor, taskIsRecovering, taskStatusLabel, taskTimeLabel, ticketHasPendingWorkspaceApply,
 } from "./features/tasks/task-model";
 import { TaskFold, TaskTimeline } from "./features/tasks/task-timeline";
@@ -186,7 +186,7 @@ function TaskResult({ ticket, summary, connected }: { ticket: TicketRecord; summ
   const fullReport = detailedFiles ? deliv : display !== result ? result : undefined;
   return (
     <section className="kulo-task-detail-result" aria-labelledby="task-result-heading">
-      <h2 id="task-result-heading" className="kulo-group-title">{completed && (!ticket.handoff || ticket.handoff.stage === "delivered") ? t("交付结果", "Deliverables") : t("执行结果", "Execution result")}</h2>
+      <h2 id="task-result-heading" className="kulo-group-title">{completed && !ticket.handoff ? t("交付结果", "Deliverables") : t("执行结果", "Execution result")}</h2>
       {completed && <TaskDeliverables ticket={ticket} connected={connected} />}
       <article className="kulo-task-result-content"><KuloMarkdown text={display} /></article>
       {fullReport && fullReport !== display && (
@@ -422,7 +422,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             chip={quotaPaused ? t("额度暂停", "Quota paused") : t("任务疑似停滞", "Task appears stuck")}
           >
             <p className="text-sm text-foreground">
-              {quotaPaused
+              {!canResumeTask(ticket) ? t("当前无法恢复原会话，请先核查已有结果。", "This session cannot resume right now. Check the existing results first.") : quotaPaused
                 ? (ticket.quotaPause?.errorMessage ?? ticket.waiting?.detail ?? t("当前模型额度已耗尽，任务已暂停并保留既有改动。", "Model quota exhausted. Progress and staged changes are preserved."))
                 : (ticket.runHealthStuck?.reason ?? (resumeTicket.requestedModelId
                   ? t("任务持续重复或停滞，请重试。", "The task stalled or repeated steps. Try again.")
@@ -431,7 +431,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             <TaskQuotaActions
               ticket={resumeTicket}
               providers={p.providers} externalClients={p.externalClients} envs={p.envs} defaultProvider={p.defaultProvider} defaultModel={p.defaultModel}
-              canQueueActions={!disabled} onResumeOverride={p.onResumeOverride} onStop={quotaPaused ? (id) => runControl("stop", (tid) => p.onStop(tid)) : undefined}
+              canQueueActions={!disabled} onResumeOverride={p.onResumeOverride}
             />
           </WarnSection>
         )}
@@ -458,7 +458,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             <blockquote className="text-sm font-medium text-foreground">{question}</blockquote>
             {ui.submitted ? (
               <p className="text-xs text-muted">{t(`已接收回复（等待任务继续推进）：${ui.submitted.text}`, `Reply received (waiting for task to continue): ${ui.submitted.text}`)}</p>
-            ) : (
+            ) : ticket.handoff && !ticket.handoff.actions.includes("answer") ? null : (
               <div className="flex flex-col gap-3">
                 {options.length > 0 && (
                   <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("快捷选项", "Quick choices")}>

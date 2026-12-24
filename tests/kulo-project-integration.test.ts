@@ -24,6 +24,7 @@ import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import {
   createHubFixture, isOrchestratorContext, seedKuloTicket, textTurn, toolTurn,
 } from "./helpers/hub-harness.js";
+import { saveFixtureMember, fixtureStagedDir } from "./helpers/fixture-member.js";
 import {
   defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker,
   type MockExternalRunHelpers,
@@ -55,7 +56,6 @@ afterEach(() => {
 
 const waitSig = (p: Promise<void>, sig?: AbortSignal) =>
   Promise.race([p, new Promise<void>((r) => (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })))]);
-const isChildReq = (x: MockExternalRunHelpers) => x.req.developerInstructions?.includes("Subagent") || Boolean(x.req.prompt.includes("Goal: G:"));
 const REAL_EXISTS_SYNC = fs.existsSync;
 function spyClose(
   hub: KuloHub,
@@ -97,6 +97,7 @@ async function projectHubFx(workerOrOpts: ExtWorkerFn | ExtWorkerOpts, overrides
     prefix: "kulo-pint-", modelId: "gpt-4o", enableLocalEnv: cfgOver.enableLocalEnv ?? true, config: baseCfg(),
     respond: async (ctx) => isOrchestratorContext(ctx) ? textTurn("收到。") : textTurn("ok"),
   });
+  const coder = await saveFixtureMember(fx.hub, "Coder", "opencode", envId);
   const install = () => installMockExternalWorker(fx.hub, {
     envId,
     onRun: async (x) => {
@@ -127,7 +128,7 @@ async function projectHubFx(workerOrOpts: ExtWorkerFn | ExtWorkerOpts, overrides
   const state = () => fx.hub.harness.snapshot(KuloStateDoc, BG);
   const ticket = async (id: string) => (await fx.hub.inspectTicketDetail(id)).ticket;
   const dispatch = (commandId: string, over: Record<string, unknown> = {}) =>
-    fx.hub.dispatchTicket({ commandId, title: commandId, goal: commandId, scope: "p", role: "coder", ...over });
+    fx.hub.dispatchTicket({ commandId, title: commandId, goal: commandId, scope: "p", memberId: coder.id, ...over });
   const waitTicket = (id: string, expected: string) => waitFor(async () => {
     const t = await ticket(id);
     t.status === "failed" && expected !== "failed" && fail(`Failed: ${JSON.stringify(t.latestReport)}`);
@@ -191,7 +192,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         const key = txt.includes("ORD") ? "ordinary" : "project";
         const file = `${key}.txt`;
         const tk = await f.ticket(x.req.taskId);
-        const sDir = useTempDir("k-pint-stg-");
+        const sDir = await fixtureStagedDir(hub, x.req.taskId);
         writeFile(j(sDir, file), `${key}\n`);
         stagedDirs.set(x.req.taskId, { stagedDir: sDir, targetDir: tk.workspaceDir, file });
         x.setStagedDiff({
@@ -211,13 +212,13 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const p1 = await f.project("owned");
     eq(p1.workspaceDir.startsWith(f.localEnvRoot), false);
     const [top, ord] = [await f.hub.createTopic("项目", BG, p1.id), await f.hub.createTopic("普通", BG)];
-    const c1 = await f.dispatch("P-W", { role: "coder", originConversationId: top.conversationId, workspaceMode: "staged" });
+    const c1 = await f.dispatch("P-W", { originConversationId: top.conversationId, workspaceMode: "staged" });
     await f.waitTicket(c1.id, "ready");
     eq(fs.existsSync(j(p1.workspaceDir, "project.txt")), false);
     await f.hub.applyStagedChanges({ commandId: "ap-1", ticketId: c1.id });
     eq(rd(j(p1.workspaceDir, "project.txt")), "project\n");
 
-    const c2 = await f.dispatch("ORD", { role: "coder", originConversationId: ord.conversationId, projectId: p1.id, workspaceMode: "staged" });
+    const c2 = await f.dispatch("ORD", { originConversationId: ord.conversationId, projectId: p1.id, workspaceMode: "staged" });
     await f.waitTicket(c2.id, "ready");
     await f.hub.applyStagedChanges({ commandId: "ap-2", ticketId: c2.id });
     eq(rd(j(p1.workspaceDir, "ordinary.txt")), "ordinary\n");
@@ -266,7 +267,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         }
         const tk = await f.ticket(x.req.taskId);
         remWsDir = tk.workspaceDir;
-        remStagedDir = useTempDir("k-rem-stg-");
+        remStagedDir = await fixtureStagedDir(hub, x.req.taskId);
         writeFile(j(remStagedDir, "resumed.txt"), "remote ok\n");
         x.setStagedDiff({
           hasChanges: true, added: ["resumed.txt"], modified: [], deleted: [], conflictFiles: [],
@@ -289,7 +290,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const [pA, pB] = [await f.project("gone-A", "remote"), await f.project("ok-B", "remote")];
     await f.dispatch("off-hold");
     await waitFor(() => holdStarted);
-    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }), await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" })];
+    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }), await f.dispatch("off-B", { projectId: pB.id, workspaceMode: "staged" })];
     await rem.stop();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor("remote")?.online);
     holdGate.resolve();
@@ -316,12 +317,15 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     }, { maxConcurrentWorkers: 1 });
     const p1 = await f1.project("boot-p");
     const t1 = await f1.hub.createTopic("等待", BG, p1.id);
+    const c1 = await f1.dispatch("boot-w", {
+      originConversationId: t1.conversationId, executeAt: new Date(Date.now() + 1000).toISOString(),
+    });
     const desc = f1.hub.envManager.getEnvDescriptor.bind(f1.hub.envManager);
     const off = vi.spyOn(f1.hub.envManager, "getEnvDescriptor").mockImplementation((id) => {
       const v = desc(id);
       return v && id === "local" ? { ...v, online: false } : v;
     });
-    const c1 = await f1.dispatch("boot-w", { role: "coder", originConversationId: t1.conversationId });
+    await failCode(f1.dispatch("offline", { originConversationId: t1.conversationId }), "agent_device_offline");
     await waitFor(async () => {
       const tk = (await f1.state())?.tickets[c1.id];
       return tk?.status === "waiting" && tk.waiting?.reason === "env" && tk.activeTaskId === undefined;
@@ -355,7 +359,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         a && execFileSync("/bin/ps", ["-p", String(pid), "-o", "pid=,stat="], { encoding: "utf8" });
         resumed.push({ alive: a });
         await waitSig(resumeGate.promise, sig);
-        const sDir = useTempDir("k-res-stg-");
+        const sDir = await fixtureStagedDir(hub, x.req.taskId);
         writeFile(j(sDir, "resumed.txt"), "ok\n");
         x.setStagedDiff({
           hasChanges: true, added: ["resumed.txt"], modified: [], deleted: [], conflictFiles: [],
@@ -429,7 +433,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const held = (await f2.state())!;
     mo(held.tickets[legId], { status: "waiting", cleanupPending: false, waiting: { reason: "user" } });
     eq(Object.values(held.subagents ?? {}).every((s) => s.state !== "running"), true);
-    const cExt = await f2.dispatch("staged-ext", { role: "coder", projectId: p2.id, workspaceMode: "staged" });
+    const cExt = await f2.dispatch("staged-ext", { projectId: p2.id, workspaceMode: "staged" });
     await waitFor(() => resumed.length > 0);
     eq(resumed.every((r) => !r.alive), true);
     resumeGate.resolve();
@@ -438,42 +442,20 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     expect((await f2.state())?.slots.writeHolders).not.toContain(cExt.id);
     await f2.hub.steerTicket({ commandId: "cont-leg", ticketId: legId, text: "继续。", decisionOptionId: "restart-continue" });
     const fLeg = await f2.waitTicket(legId, "failed");
-    expect(fLeg.latestReport?.summary).toContain("Kulo 0.2.0");
+    expect(fLeg.latestReport).toMatchObject({ state: "failed", summary: expect.stringContaining("旧任务没有可核对的执行者") });
+    expect(fLeg.memberExecution).toBeUndefined();
   });
 
-  it("serializes writable teammates alongside read-only teammates within one parent slot", async () => {
+  it("serializes members writing to one project while allowing independent readers", async () => {
     const names = ["write-one", "write-two", "read-one", "read-two"] as const;
     const gates = new Map(names.map((n) => [n, createGate()]));
     const [started, active] = [new Set<string>(), new Set<string>()];
-    let [maxW, maxR, pStage] = [0, 0, 0];
+    let [maxW, maxR] = [0, 0];
     let nextStarted = false;
-    const childTaskIds: Record<string, string> = {};
     const f = await projectHubFx(async (x, hub) => {
-      if (!isChildReq(x)) {
-        if (x.req.prompt.includes("NEXT")) {
-          nextStarted = true;
-          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "next ok" });
-          x.finish("completed");
-          return;
-        }
-        if (pStage++ === 0) {
-          for (const name of names) {
-            const res = await x.callHubTool(hub, "kulo_collab_call", {
-              request_id: `req-${name}`,
-              agent_id: name.startsWith("write") ? "coder" : "scout",
-              goal: `G:${name}`,
-              mode: "async",
-            }) as { id: string };
-            childTaskIds[name] = res.id;
-          }
-          await hub.harness.commit(async (tx) => {
-            const t = (await tx.doc(KuloStateDoc)).tickets[x.req.taskId];
-            if (t) t.waiting = { reason: "user", since: Date.now(), detail: "wait children" };
-          }, BG);
-          x.finish("completed");
-          return;
-        }
-        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "协作完成" });
+      if (x.req.prompt.includes("NEXT")) {
+        nextStarted = true;
+        await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "next ok" });
         x.finish("completed");
         return;
       }
@@ -491,14 +473,25 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
       } finally {
         active.delete(name);
       }
-    }, { maxConcurrentWorkers: 4, maxSubagentsPerTicket: 4 });
+    }, { maxConcurrentWorkers: 4, roles: {}, externalClients: {} });
     const p = await f.project("team");
-    const par = await f.dispatch("PAR", { role: "architect", projectId: p.id });
+    const coder = await saveFixtureMember(f.hub, "Developer");
+    const checker = await saveFixtureMember(f.hub, "Checker");
+    const dispatch = (memberId: string, name: string, readOnly = false) => f.hub.dispatchTicket({
+      commandId: name, title: name, goal: `G:${name}`, scope: "p", memberId, projectId: p.id,
+      workspaceMode: readOnly ? "read_only" : "staged",
+    });
+    const w1Id = (await dispatch(coder.id, "write-one")).id;
+    await waitFor(() => started.has("write-one"));
+    const w2Id = (await dispatch(checker.id, "write-two")).id;
+    const r1 = await dispatch(checker.id, "read-one", true);
+    const r2 = await dispatch(checker.id, "read-two", true);
     await waitFor(() => ["write-one", "read-one", "read-two"].every((n) => started.has(n)));
-    const nxt = await f.dispatch("NEXT", { role: "coder", projectId: p.id });
+    const nxt = await dispatch(coder.id, "NEXT");
     const st = (await f.state())!;
-    const w1Id = childTaskIds["write-one"]!;
-    const w2Id = childTaskIds["write-two"]!;
+    const readers = [st.tickets[r1.id]!, st.tickets[r2.id]!];
+    expect(readers.every(t => t.memberExecution?.memberId === checker.id && t.readOnly && !t.parentTicketId)).toBe(true);
+    expect(readers[0]!.workerConversationId).not.toBe(readers[1]!.workerConversationId);
     eq([started.has("write-two"), (await f.ticket(w2Id)).status, nextStarted], [false, "queued", false]);
     eq([(await f.ticket(nxt.id)).status, st.slots.writeHolders, maxR], ["queued", [w1Id], 2]);
     gates.get("write-one")!.resolve();
@@ -514,7 +507,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     });
     eq([active.has("write-one"), active.has("read-one") && active.has("read-two"), maxW], [false, true, 1]);
     gates.forEach((g) => g.resolve());
-    await f.waitTicket(nxt.id, "ready");
+    await Promise.all([w1Id, w2Id, r1.id, r2.id, nxt.id].map(id => f.waitTicket(id, "ready")));
     eq([started.size, maxW, (await f.hub.getBoardSnapshot()).slots.used], [4, 1, 0]);
   });
 

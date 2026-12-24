@@ -252,7 +252,7 @@ function isValidRecord(r: StoredUploadRecord, id: string): boolean {
 }
 
 type CleanupOptions = { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number; expiredConversationIds?: ReadonlySet<number> };
-type CleanupModes = { draftsBefore?: number; incompleteBefore?: number; overflow?: { now: number; maxAgeMs: number; expiredConvs?: ReadonlySet<number> } };
+type CleanupModes = { draftsBefore?: number; incompleteBefore?: number; overflow?: { now: number; maxAgeMs?: number; expiredConvs?: ReadonlySet<number> } };
 type UploadMetaIn = {
   name?: string; mimeType?: string; ownerId?: string; idempotencyKey?: string; sourceProjectId?: string;
   internalOnly?: boolean; internalKind?: "tool-overflow"; checkReuse?: (record: StoredUploadRecord) => void;
@@ -549,7 +549,11 @@ export class KuloUploadStore {
       const draft = m.draftsBefore !== undefined && r.ownerId !== undefined && !r.referenceScopes?.length && !this.#scopes[id]?.length && r.createdAt < m.draftsBefore;
       const ov = m.overflow;
       const cids = ov?.expiredConvs?.size ? (r.referenceScopes ?? []).map((s) => /^conversation:(\d+)$/.exec(s)?.[1]).filter(Boolean).map(Number) : [];
-      const overflow = Boolean(ov && r.internalOnly && r.internalKind === "tool-overflow" && (r.createdAt < ov.now - ov.maxAgeMs || (cids.length > 0 && cids.every((c) => ov.expiredConvs!.has(c)))));
+      // The transcript may contain only the marker. Keep its sole full copy
+      // unless the caller supplied a retention window or retired every owner.
+      const overflow = Boolean(ov && r.internalOnly && r.internalKind === "tool-overflow" &&
+        ((ov.maxAgeMs !== undefined && ov.maxAgeMs > 0 && r.createdAt < ov.now - ov.maxAgeMs) ||
+          (cids.length > 0 && cids.every((c) => ov.expiredConvs!.has(c)))));
       return draft || overflow ? { paths: [loaded.filePath, path.join(this.dir, name)], id } : null;
     }
     if (m.incompleteBefore === undefined) return null;
@@ -563,7 +567,7 @@ export class KuloUploadStore {
     const now = o.now ?? Date.now();
     return {
       incompleteBefore: o.incompleteBefore ?? now - DAY_MS, draftsBefore: o.draftsBefore ?? now - 7 * DAY_MS,
-      overflow: { now, maxAgeMs: o.overflowMaxAgeMs ?? 14 * DAY_MS, expiredConvs: o.expiredConversationIds },
+      overflow: { now, maxAgeMs: o.overflowMaxAgeMs, expiredConvs: o.expiredConversationIds },
     };
   }
   #scanSync(m: CleanupModes): number {
@@ -584,7 +588,7 @@ export class KuloUploadStore {
   cleanupDrafts(before = Date.now() - 7 * DAY_MS): number { return this.#scanSync({ draftsBefore: before }); }
   cleanupIncompleteUploads(before = Date.now() - DAY_MS): number { return this.#scanSync({ incompleteBefore: before }); }
   cleanupToolOverflows(o: { maxAgeMs?: number; expiredConversationIds?: ReadonlySet<number>; now?: number } = {}): number {
-    return this.#scanSync({ overflow: { now: o.now ?? Date.now(), maxAgeMs: o.maxAgeMs ?? 14 * DAY_MS, expiredConvs: o.expiredConversationIds } });
+    return this.#scanSync({ overflow: { now: o.now ?? Date.now(), maxAgeMs: o.maxAgeMs, expiredConvs: o.expiredConversationIds } });
   }
   cleanupAll(options: CleanupOptions = {}): number { return this.#scanSync(this.#thresholds(options)); }
   async cleanupAllAsync(options: CleanupOptions = {}): Promise<number> {
@@ -623,7 +627,7 @@ export class KuloUploadStore {
   }
 
   buildMultimodalContent(
-    rawText: string, refs?: UploadRef[], options: { prefixText?: string } = {},
+    rawText: string, refs?: UploadRef[], options: { prefixText?: string; inlineOnly?: boolean } = {},
   ): { content: UserMessage["content"]; attachments: ChatAttachment[] } {
     const prefix = options.prefixText?.trimEnd() ?? "";
     const composed = prefix ? (rawText.trim() ? `${prefix}\n${rawText}` : prefix) : rawText;
@@ -631,28 +635,34 @@ export class KuloUploadStore {
     if (!loadedList.length) return { content: composed, attachments: [] };
     const attachments = loadedList.map((e) => this.toChatAttachment(e.record));
     const marker = `${MARKER_START}${JSON.stringify(attachments).replaceAll(">", "\\u003e")}${MARKER_END}`;
-    const lines = [CONTEXT_PREFIX, "以下附件已持久化保存到上传目录。图片作为视觉输入；音频如附有文字稿可据其理解内容，其余音视频仅提供资源路径，不代表模型已读取媒体内容："];
+    const lines = [CONTEXT_PREFIX, options.inlineOnly ? "以下是直接提供的输入材料。"
+      : "以下附件已持久化保存到上传目录。图片作为视觉输入；音频如附有文字稿可据其理解内容，其余音视频仅提供资源路径，不代表模型已读取媒体内容："];
     const images: ImageContent[] = [];
     for (const loaded of loadedList) {
       const { record: r, filePath } = loaded;
-      lines.push(`- [${r.kind}] ${r.name} (${r.mimeType}, ${fmtBytes(r.size)}) -> ${filePath}`);
+      lines.push(`- [${r.kind}] ${r.name} (${r.mimeType}, ${fmtBytes(r.size)})` + (options.inlineOnly ? "" : ` -> ${filePath}`));
+      let complete = false;
       if (r.kind === "audio" && r.transcript?.status !== "failed" && r.transcript?.text) {
         lines.push(`<audio_transcript>\n${r.transcript.text}\n</audio_transcript>`);
+        complete = true;
       }
       if (r.kind === "image") {
         try {
           images.push({ type: "image", data: this.readUploadBytes(loaded).toString("base64"), mimeType: r.mimeType });
-        } catch { lines.push(`  (图片读取失败，路径: ${filePath})`); }
+          complete = true;
+        } catch { if (!options.inlineOnly) lines.push(`  (图片读取失败，路径: ${filePath})`); }
       } else if (r.size <= MAX_INLINE_TEXT_BYTES && (r.mimeType.startsWith("text/") || TEXT_MIMES.has(r.mimeType))) {
         try {
           const bytes = this.readUploadBytes(loaded);
           if (bytes.byteLength > 0 && !bytes.subarray(0, Math.min(bytes.length, 4096)).includes(0)) {
             const raw = bytes.toString("utf8");
+            complete = raw.length <= MAX_INLINE_TEXT_CHARS;
             const txt = raw.length > MAX_INLINE_TEXT_CHARS ? `${raw.slice(0, MAX_INLINE_TEXT_CHARS)}\n... [truncated]` : raw;
             lines.push(`<file_content name="${r.name.replaceAll('"', '\\"')}">\n${txt}\n</file_content>`);
           }
         } catch { /* ignore */ }
       }
+      if (options.inlineOnly && !complete) throw new UploadError("只预览时无法完整读取这份附件，请提供可直接阅读的图片或短文本。");
     }
     const parts: Array<TextContent | ImageContent> = [
       { type: "text", text: composed ? `${marker}\n${composed}` : marker },

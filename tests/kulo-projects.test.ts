@@ -23,7 +23,7 @@ import { createProjectToolsExtension, type ProjectController } from "../packages
 import {
   allToolResults, createHubFixture, createScriptedModels, sendAndWait, textTurn, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { connectHubWs, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { createDeferred, registerCleanup, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
@@ -560,22 +560,25 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
   });
 
   it("replays interrupted topic-deletion & direct-stop cancellations across Hub restart", async () => {
-    const { roles } = defaultMockRolesAndClients();
     const f = await createHubFixture({
       prefix: "kulo-ps-", enableLocalEnv: true, modelId: "gpt-4o",
-      config: { roles: Object.fromEntries(Object.entries(roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])) },
     });
     const h = f.hub;
-    const off = mockLocalOffline(h);
+    const coder = await saveFixtureMember(h);
     const [t1, t2] = [await h.createTopic("删会话", BG), await h.createTopic("直停", BG)];
+    const schedule = { memberId: coder.id, executeAt: new Date(Date.now() + 86_400_000).toISOString(), envId: "local" };
+    await failCode(h.dispatchTicket({ ...schedule, commandId: "mismatch", title: "W", goal: "g", scope: "s",
+      role: "scout", originConversationId: t1.conversationId }), "member_unavailable");
     const [c1, c2] = [
-      await h.dispatchTicket({ commandId: "ow", title: "W1", goal: "g", scope: "s", role: "coder", envId: "local", originConversationId: t1.conversationId }),
-      await h.dispatchTicket({ commandId: "ds", title: "W2", goal: "g", scope: "s", role: "coder", envId: "local", originConversationId: t2.conversationId }),
+      await h.dispatchTicket({ ...schedule, commandId: "ow", title: "W1", goal: "g", scope: "s", originConversationId: t1.conversationId }),
+      await h.dispatchTicket({ ...schedule, commandId: "ds", title: "W2", goal: "g", scope: "s", originConversationId: t2.conversationId }),
     ];
-    await waitFor(async () => {
-      const st = await h.harness.snapshot(KuloStateDoc, BG);
-      return [c1.id, c2.id].every((id) => st?.tickets[id]?.status === "waiting" && st.tickets[id]?.activeTaskId === undefined);
-    });
+    const off = mockLocalOffline(h);
+    const pending = await h.harness.snapshot(KuloStateDoc, BG);
+    for (const task of [c1, c2]) {
+      const ticket = pending!.tickets[task.id]!;
+      eq([ticket.status, ticket.waiting?.reason, ticket.memberExecution?.memberId], ["waiting", "time", coder.id]);
+    }
 
     await failCode(h.deleteTopic(t1.id), "topic_tasks_running");
     const stopSpy = vi.spyOn(h, "stopTicket").mockRejectedValueOnce(new Error("stop err"));

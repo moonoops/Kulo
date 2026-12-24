@@ -19,7 +19,8 @@ import {
   collectContextTools, createHubFixture, createScriptedModels, isOrchestratorContext, reportTurn,
   sendAndWait, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { autoCleanup, createDeferred, registerCleanup, stubEnv, useTempDir, writeFile } from "./helpers/temp-env.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
@@ -200,14 +201,9 @@ async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boo
   let up: VoiceLiveOpenInput | undefined;
   const openLive = vi.fn(async (i: VoiceLiveOpenInput) => (up = i, conn));
   const answer = vi.fn((_ctx?: unknown) => textTurn("已处理"));
-  const { roles } = defaultMockRolesAndClients();
-  const extRoles = {
-    coder: { ...roles.coder!, dispatchPolicy: undefined },
-    developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
-  };
   const f = await createHubFixture({
     prefix: "kulo-vh-", enableLocalEnv: opts.localEnv ?? false, http: opts.http ?? true,
-    config: { roles: extRoles },
+    config: { roles: {} },
     respond: (ctx) => answer(ctx), hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive } });
   const enableCall = async (p: "gemini" | "openai" = "gemini") => f.hub.voice.configure({
     expectedRevision: (await f.hub.voice.snapshot()).revision,
@@ -520,7 +516,9 @@ describe("Hub voice integration", () => {
         return textTurn("待审");
       },
     });
+    const member = await saveFixtureMember(f.hub, "Developer");
     installMockExternalWorker(f.hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun: async (x) => {
         const audio = await f.hub.voice.synthesize("核对");
         const wavPath = path.join(x.req.cwd, "speech.wav");
@@ -532,7 +530,7 @@ describe("Hub voice integration", () => {
         x.finish("completed");
       },
     });
-    const ticket = await f.hub.dispatchTicket({ commandId: "wsr", title: "语音", goal: "合成", scope: "s", role: "developer" });
+    const ticket = await f.hub.dispatchTicket({ commandId: "wsr", title: "语音", goal: "合成", scope: "s", memberId: member.id });
     await waitForTicketStatus(f.hub, ticket.id, "ready", { timeoutMs: 12_000 });
     const staged = (await f.state())!.workerArtifacts?.[ticket.id];
     is(staged?.length, 1);

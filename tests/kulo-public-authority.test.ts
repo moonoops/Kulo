@@ -335,7 +335,7 @@ describe("connector authority, entry routes & candidates", () => {
     ([["desktop", true, true, true], ["phone", false, true, false], ["ssh", false, false, false]] as const).forEach(([peer, owner, manage, pub]) =>
       has(connAuth(`${peer}-client`), {
         principalId: peer, isVerifiedMobileConnector: true, isHubLocalDisplay: false,
-        isTrustedPairedPeer: owner, hasOwnerHubControl: owner, canManageDevices: manage, canManagePublicAccess: pub,
+        isTrustedPairedPeer: owner, hasSecureOwnerTransport: owner, hasOwnerHubControl: owner, canManageDevices: manage, canManagePublicAccess: pub,
       }),
     );
   });

@@ -13,7 +13,7 @@ import {
   buildManualModelConfig, enrichManualModelMetadata, modelConfigFromCatalog, type ModelPurposeFilter,
 } from "./api-model-list";
 import { TabStrip } from "./model-selection-fields";
-import { CUSTOM_API_OPTIONS, MAINSTREAM_PRESETS, getModelThinkingLevels, isOfficialPresetOrigin, type MainstreamPresetMeta } from "./settings-helpers";
+import { CUSTOM_API_OPTIONS, MAINSTREAM_PRESETS, getModelThinkingLevels, isOfficialPresetOrigin, suggestConnectionName, type MainstreamPresetMeta } from "./settings-helpers";
 
 interface ProviderEndpointFields {
   providerKind: "preset" | "third-party"; presetId: string; name: string;
@@ -21,9 +21,10 @@ interface ProviderEndpointFields {
 }
 export interface ApiProviderModalState extends ProviderEndpointFields {
   open: boolean; openSeq: number; mode: "create" | "edit" | "gateway" | "subscription";
-  editingProviderId?: string; hasSavedKey: boolean; initialModels: CustomModelConfig[];
+  editingProviderId?: string; hasSavedKey: boolean; initialModels: CustomModelConfig[]; supportsModelDiscovery?: boolean;
+  subscriptionCatalog?: ProviderModelItem[];
 }
-export type ApiProviderSavePayload = ProviderEndpointFields & { apiKey: string; models: CustomModelConfig[] };
+export type ApiProviderSavePayload = ProviderEndpointFields & { apiKey: string; models: CustomModelConfig[]; modelsChanged: boolean };
 type DraftState = Required<ProviderEndpointFields> & { apiKey: string; models: CustomModelConfig[]; manualModelId: string };
 
 const COMPACT_QUERY = "(max-width: 767px)";
@@ -38,7 +39,8 @@ const canRetainKey = (state: Pick<ApiProviderModalState, "hasSavedKey" | "baseUr
   try { return new URL(state.baseUrl).origin === new URL(url).origin; } catch { return false; }
 };
 const shouldAutoDiscover = (s: ApiProviderModalState) => {
-  if (s.mode === "create" || s.mode === "subscription") return false;
+  if (s.mode === "create") return false;
+  if (s.mode === "subscription") return s.supportsModelDiscovery === true && !!s.editingProviderId && s.subscriptionCatalog === undefined;
   if (s.api === "google-vertex" && isOfficialVertexBaseUrl(s.baseUrl)) return true;
   const url = s.baseUrl.trim();
   if (!url) return false;
@@ -64,10 +66,11 @@ const EMPTY_UI = {
 const ModalField = (p: FormFieldProps) => <FormField variant="secondary" mutedLabel {...p} />;
 
 export function ApiProviderModal({
-  state, saving, externalError, presets = MAINSTREAM_PRESETS, onClose, onSave, onDiscoverSubscription,
+  state, saving, externalError, presets = MAINSTREAM_PRESETS, connectionNames = [], onClose, onSave, onDiscoverSubscription,
 }: {
   state: ApiProviderModalState | null; saving: boolean; externalError?: string;
   presets?: readonly Pick<MainstreamPresetMeta, "id" | "name" | "api" | "baseUrl">[];
+  connectionNames?: readonly string[];
   onClose: () => void; onDiscoverSubscription: (providerId: string, signal: AbortSignal) => Promise<ProviderModelItem[]>;
   onSave: (payload: ApiProviderSavePayload) => Promise<void>;
 }) {
@@ -76,6 +79,10 @@ export function ApiProviderModal({
   if (state) lastStateRef.current = state;
   const active = state ?? lastStateRef.current;
   const isOpen = Boolean(state?.open);
+  const isSubscription = active?.mode === "subscription";
+  const initialCatalog = useMemo(() => isSubscription ? active.subscriptionCatalog?.filter(isConversationModel) : undefined, [active]);
+  const presetCatalog = isSubscription && active.supportsModelDiscovery === false;
+  const manualOnly = isSubscription && active.supportsModelDiscovery !== true && !initialCatalog?.length;
   const fallbackPreset = presets[0]?.id ?? MAINSTREAM_PRESETS[0]!.id;
 
   const compactEditor = useSyncExternalStore(subscribeCompact, isCompact, () => false);
@@ -84,6 +91,8 @@ export function ApiProviderModal({
   const [ui, setUi] = useState(EMPTY_UI);
   const { pane, expandedId, discovery, availQ, addedQ, availP, addedP, localError, pendingSaveError } = ui;
 
+  const nameRef = useRef<HTMLInputElement>(null);
+  const nameEdited = useRef(false);
   const apiKeyRef = useRef<HTMLInputElement>(null);
   const vertexProjectRef = useRef<HTMLInputElement>(null);
   const vertexLocationRef = useRef<HTMLInputElement>(null);
@@ -132,17 +141,20 @@ export function ApiProviderModal({
   useEffect(() => {
     if (!state?.open) return resetDiscovery(false, { expandedId: null });
     const next = makeDraft(state, fallbackPreset);
+    nameEdited.current = false;
     setDraft(next);
     setInitialSnap(snapDraft(next));
     const initVisible = state.mode === "subscription" ? state.initialModels.filter(isConversationModel) : state.initialModels;
-    setUi({ ...EMPTY_UI, pane: initVisible.length > 0 ? "added" : "catalog" });
+    setUi({
+      ...EMPTY_UI, pane: initVisible.length || manualOnly ? "added" : "catalog",
+      discovery: initialCatalog ? { ...EMPTY_DISC, models: initialCatalog, fetched: true } : EMPTY_DISC,
+    });
     if (shouldAutoDiscover(state)) void runDiscover(state, next);
     else abortDiscover();
     return abortDiscover;
   }, [state?.open, state?.openSeq]);
 
   const isGateway = active?.mode === "gateway";
-  const isSubscription = active?.mode === "subscription";
   const isVertex = !isSubscription && draft.api === "google-vertex";
   const retainsSavedKey = canRetainKey(active, draft.baseUrl);
   const officialCatalog = isVertex && isOfficialVertexBaseUrl(draft.baseUrl);
@@ -164,7 +176,9 @@ export function ApiProviderModal({
   const applyPreset = (id: string, kind: "preset" | "third-party" = draft.providerKind) => {
     const preset = presets.find((p) => p.id === id) ?? presets[0] ?? MAINSTREAM_PRESETS[0]!;
     resetDiscovery(true, { localError: undefined });
-    patchDraft(kind === "preset" ? { providerKind: kind, presetId: preset.id, name: preset.name, api: preset.api, baseUrl: preset.baseUrl } : { providerKind: kind });
+    const name = active?.mode === "create" && !nameEdited.current
+      ? suggestConnectionName(kind === "preset" ? preset.name : t("自定义 API", "Custom API"), connectionNames) : draft.name;
+    patchDraft(kind === "preset" ? { providerKind: kind, presetId: preset.id, name, api: preset.api, baseUrl: preset.baseUrl } : { providerKind: kind, name });
   };
   const resetField = (p: Partial<DraftState>) => {
     if (!officialCatalog) resetDiscovery(true, { localError: undefined });
@@ -220,6 +234,8 @@ export function ApiProviderModal({
   const submitSave = async () => {
     if (saving) return;
     const checks: Array<[boolean, string, typeof apiKeyRef?]> = [
+      [!draft.name.trim(), t("请填写名称", "Enter a name"), nameRef],
+      [isSubscription && connectionNames.some((n) => n.trim().toLowerCase() === draft.name.trim().toLowerCase()), t("该名称已被使用", "This name is already in use"), nameRef],
       [(draft.providerKind === "third-party" || isGateway) && !draft.baseUrl.trim(), t("请填写 BaseURL", "Enter a Base URL")],
       [isVertex && !draft.apiKey.trim() && !retainsSavedKey, t("请填写 API Key", "Enter an API key"), apiKeyRef],
       [isVertex && !draft.vertexProject.trim(), t("请填写 Google Cloud 项目 ID 或项目编号", "Enter a Google Cloud project ID or number"), vertexProjectRef],
@@ -235,7 +251,8 @@ export function ApiProviderModal({
     try { vertexConfig = isVertex ? normalizeVertexConfig({ vertexProject: draft.vertexProject, vertexLocation: draft.vertexLocation }) : undefined; }
     catch (err) { return patchUi({ localError: formatRedactedError(err, t("Vertex AI 项目或区域格式不正确", "Invalid Vertex AI project or region")) }); }
 
-    const models = draft.models.map((m): CustomModelConfig => (!isConversationModel(m) ? { ...m } : {
+    const modelsChanged = JSON.stringify(draft.models) !== JSON.stringify(active?.initialModels);
+    const models = !modelsChanged ? draft.models : draft.models.map((m): CustomModelConfig => (!isConversationModel(m) ? { ...m } : {
       ...m, contextWindow: m.contextWindow ?? DEFAULT_MODEL_CONTEXT_WINDOW, maxTokens: m.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS,
       thinkingLevels: getModelThinkingLevels(m, draft.api).map((l) => ({ ...l, label: l.label.trim(), value: l.value.trim() })),
     }));
@@ -247,8 +264,7 @@ export function ApiProviderModal({
     patchUi({ pendingSaveError: localError || externalError, localError: undefined });
     await onSave({
       providerKind: draft.providerKind, presetId: draft.presetId, api: draft.api, baseUrl: draft.baseUrl.trim(),
-      name: draft.name.trim() || (draft.providerKind === "preset" ? draft.presetId : t("自定义 API", "Custom API")),
-      ...vertexConfig, apiKey: draft.apiKey.trim(), models,
+      name: draft.name.trim(), ...vertexConfig, apiKey: draft.apiKey.trim(), models, modelsChanged,
     });
   };
 
@@ -258,7 +274,7 @@ export function ApiProviderModal({
       officialCatalog={officialCatalog} compact={compactEditor} models={filteredAvailable} total={discovery.models.length}
       selectedKeys={visibleSelected} loading={discovery.loading} error={discovery.error} hasFetched={discovery.fetched}
       search={availQ} onSearch={(q) => patchUi({ availQ: q })} disabled={false}
-      onDiscover={() => { if (!discovery.loading && active) void runDiscover(active, draft, true); }}
+      onDiscover={presetCatalog ? undefined : () => { if (!discovery.loading && active) void runDiscover(active, draft, true); }}
       onSelectionChange={handleAvailableSelection}
       purposeFilter={isSubscription ? undefined : availP} onPurposeFilterChange={isSubscription ? undefined : (p) => patchUi({ availP: p })}
     />
@@ -286,7 +302,7 @@ export function ApiProviderModal({
     <AppModal
       open={isOpen} onClose={onClose} size="lg" busy={saving} isDirty={dirty} confirmDiscardWhenDirty
       title={isSubscription ? t(`${active?.name} 模型`, `${active?.name} models`) : t("API 设置", "API settings")}
-      discardTitle={t("放弃 API 修改？", "Discard API changes?")}
+      discardTitle={isSubscription ? t("放弃订阅修改？", "Discard subscription changes?") : t("放弃 API 修改？", "Discard API changes?")}
       discardConfirmLabel={t("放弃修改", "Discard changes")} discardCancelLabel={t("继续编辑", "Keep editing")}
       headerAction={!isGateway && !isSubscription ? (
         <TabStrip
@@ -309,14 +325,16 @@ export function ApiProviderModal({
       }
     >
       <div inert={saving || undefined} className="contents">
-        {!isSubscription && (
-          <div className="kulo-form-grid">
-            {draft.providerKind === "preset" && !isGateway ? (
-              <SelectField
-                label={t("厂商", "Provider")} value={draft.presetId}
-                options={presets.map((p) => ({ value: p.id, label: p.name }))} onChange={(val) => applyPreset(val, "preset")}
-              />
-            ) : <ModalField label={t("名称", "Name")} value={draft.name} onChange={(name) => patchDraft({ name })} />}
+        <div className="kulo-form-grid">
+          {draft.providerKind === "preset" && !isGateway && !isSubscription && (
+            <SelectField
+              label={t("厂商", "Provider")} value={draft.presetId}
+              options={presets.map((p) => ({ value: p.id, label: p.name }))} onChange={(val) => applyPreset(val, "preset")}
+            />
+          )}
+          <ModalField label={t("名称", "Name")} value={draft.name} inputRef={nameRef} isRequired maxLength={80}
+            onChange={(name) => { nameEdited.current = true; patchDraft({ name }); patchUi({ localError: undefined }); }} />
+          {!isSubscription && (
             <SecretField
               label="API Key" value={draft.apiKey} hasSaved={retainsSavedKey} isRequired={isVertex && !retainsSavedKey}
               inputRef={apiKeyRef} savedPlaceholder="••••••••" placeholder={t("输入 API Key", "Enter an API key")}
@@ -325,8 +343,8 @@ export function ApiProviderModal({
                 patchDraft({ apiKey });
               }}
             />
-          </div>
-        )}
+          )}
+        </div>
         {(draft.providerKind === "third-party" || isGateway) && (
           <div className="kulo-form-grid">
             <SelectField label={t("API 格式", "API format")} value={draft.api} options={CUSTOM_API_OPTIONS} onChange={(api) => resetField({ api })} />
@@ -349,11 +367,11 @@ export function ApiProviderModal({
           <TabStrip
             ariaLabel={t("模型管理", "Manage models")} selectedKey={pane} onChange={(p) => patchUi({ pane: p })} rootClass="w-full"
             items={[
-              { id: "catalog", label: t("模型目录", "Model catalog"), content: availPane },
+              { id: "catalog", label: t("模型目录", "Model catalog"), content: availPane, disabled: manualOnly },
               { id: "added", label: `${t("已添加", "Added")} ${baseAddedList.length}`, content: addedPane },
             ]}
           />
-        ) : <div className="kulo-api-model-grid">{availPane}{addedPane}</div>}
+        ) : manualOnly ? addedPane : <div className="kulo-api-model-grid">{availPane}{addedPane}</div>}
       </div>
       {visibleError && <StatusAlert status="danger">{visibleError}</StatusAlert>}
     </AppModal>

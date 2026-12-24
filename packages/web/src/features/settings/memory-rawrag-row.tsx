@@ -276,8 +276,8 @@ export function MemoryRawRagRow({
 
   return <>
     <SwitchRow
-      label="RawRAG"
-      ariaLabel="RawRAG"
+      label={t("RawRAG 记忆索引", "RawRAG memory index")}
+      ariaLabel={t("RawRAG 记忆索引", "RawRAG memory index")}
       labelAction={headerChip}
       isSelected={Boolean(cfg?.enabled)}
       isDisabled={locked || !data}

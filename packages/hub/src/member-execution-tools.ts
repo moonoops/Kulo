@@ -1,0 +1,399 @@
+import type { Context } from "@earendil-works/chord/context";
+import {
+  defineDoc, defineExtension, defineTool, GenerationTask, hook, LiveDoc, type ConversationId, type Harness, type JsonObject,
+  type ToolExecutionApi, type ToolRegistration, type Tx,
+} from "@earendil-works/pi-durable";
+import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import type { EnvManager } from "@kulo/env";
+import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
+import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } from "./core/tool-helpers.js";
+import { asRecord, compact } from "./core/validation.js";
+import { checkedExecutionPath, executionFileInfo } from "./execution-files.js";
+import type { KuloProjects } from "./projects.js";
+import { spillOversizedReport } from "./report-overflow.js";
+import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
+import { readEnvDirPages } from "./skill-runtime.js";
+import * as S from "./state.js";
+import { cloneDurable, sha256Hex } from "./ticket-card-view.js";
+import { assertTicketProjectAuthorized, hasHardExecuteRedline, isInsideDir, pathApiForPlatform } from "./ticket-dispatch.js";
+import { currentReviewSource } from "./ticket-review-source.js";
+import type { ContentToolsOptions } from "./tools-content.js";
+import type { KuloUploadStore } from "./uploads.js";
+import { publishMemberUpdate } from "./workspace-delivery.js";
+import { splitShellArgs } from "./worker-permission-policy.js";
+
+type Ticket = Readonly<TicketRecord>;
+type MemberExecutionOptions = {
+  harness(): Harness;
+  projects(): KuloProjects;
+  envManager: EnvManager;
+  uploads: KuloUploadStore;
+  publishAsset: NonNullable<ContentToolsOptions["publishAsset"]>;
+  ticketAgentBlock(t: Ticket): string | undefined;
+  redact(text: string): string;
+  notifyTickets(): void;
+};
+
+// The restart gate looks for this durable request, including runs interrupted during tool calls.
+export const memberRequestId = (t: Ticket) => `kulo:worker-run:${t.id}:${t.runEpoch}`;
+
+// A blocked report on a running ticket would let the wait reconciler park
+// it before delivery. Persist the tool receipt privately until the scheduler
+// can publish the report and its delivery checkpoint in the same commit.
+export const MemberReportDoc = defineDoc<{
+  runEpoch?: number; report?: WorkerReportRecord; missing?: string[]; verified?: string[];
+} & JsonObject>({
+  kind: "kulo.member-report", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  checkpointWhen: () => true, initial: () => ({}),
+});
+
+export const missingMaterials = "未读到本次任务指定的原文件，无法核实结果。请提供可读取的文件或授权对应项目目录。";
+
+// Direct answers and tool reports share one output boundary. Never claim a
+// complete preview when the bounded text omitted part of the member's answer.
+export function memberReport(t: Ticket, uploads: KuloUploadStore, version: string, report: WorkerReportRecord): WorkerReportRecord {
+  const preview = t.memberExecution?.previewOnly;
+  const result = spillOversizedReport({
+    uploads: preview ? undefined : uploads, ticketId: t.id, runEpoch: t.runEpoch, version,
+    ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
+  });
+  if (preview && result.state === "ready" && (result.summary !== report.summary || result.deliverable !== report.deliverable)) {
+    return { ...result, state: "blocked", deliverable: result.deliverable ?? result.summary,
+      summary: "预览过长，当前只展示了部分内容。", question: "可以拆分预览，请指定先展示哪一部分。" };
+  }
+  return result;
+}
+
+function filePaths(t: Ticket, platform?: string) {
+  const path = pathApiForPlatform(platform);
+  // Darwin's temporary root can be displayed as /var or /private/var.
+  // Resolve known aliases back to the granted spelling before checking each
+  // component for symlinks. Do not follow arbitrary model-supplied links.
+  const canonical = (v: string) => platform === "darwin" ? v.replace(/^\/private\/(?=var\/|tmp\/)/, "/") : v;
+  const cwd = S.getEffectiveWorkspaceDir(t);
+  const resolve = (base: string, s: string) => {
+    const file = canonical(path.resolve(base, s));
+    for (const root of [t.scratchDir, cwd]) {
+      if (root && isInsideDir(path, canonical(root), file)) return path.join(root, path.relative(canonical(root), file));
+    }
+    if (t.projectId && S.getActiveStagedCwd(t) && isInsideDir(path, canonical(t.workspaceDir), file)) {
+      return path.join(cwd, path.relative(canonical(t.workspaceDir), file));
+    }
+    return file;
+  };
+  return { path, canonical, cwd, resolve };
+}
+
+// Only a failed read of a file explicitly called for in this assignment
+// blocks delivery. A missing optional file must not break unrelated work.
+function requiredFile(t: Ticket, raw: unknown, platform?: string) {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 4096) return;
+  const { path, canonical, cwd, resolve } = filePaths(t, platform);
+  const file = resolve(t.projectId ? cwd : t.scratchDir!, raw.replace(/^@/, ""));
+  const base = t.projectId ? cwd : t.scratchDir!;
+  const relative = isInsideDir(path, base, file) ? path.relative(base, file) : undefined;
+  const references = [file, relative, relative && t.projectId && path.join(t.workspaceDir, relative)];
+  const text = [t.title, t.goal, t.scope, t.assignment, t.acceptance, t.contextSummary].join("\n");
+  if (!references.some(ref => ref && (text.includes(ref) || text.includes(canonical(ref))))) return;
+  return sha256Hex(file);
+}
+
+// A single cat stream has no file boundaries. This only recognizes simple
+// inspection commands against multiple originals explicitly named by the job.
+// Do not rewrite shell commands, pipelines or intentional output redirections.
+function joinedOriginals(t: Ticket, command: string, platform?: string) {
+  if (!t.projectId || /[|<>$\x60]/.test(command)) return;
+  const files = new Set<string>();
+  for (const part of command.split(/&&|[;\n]/)) {
+    if (!part.trim()) continue;
+    const [bin, ...args] = splitShellArgs(part.trim()) ?? [];
+    const name = bin?.replace(/^\/(?:usr\/)?bin\//, "");
+    if (name === "ls" || name === "pwd") continue;
+    if (name !== "cat") return;
+    for (const arg of args) {
+      const key = !arg.startsWith("-") && requiredFile(t, arg, platform);
+      if (key) files.add(key);
+    }
+  }
+  return files.size > 1 ? files : undefined;
+}
+
+export function memberToolNames(t: Ticket, sandboxed: boolean) {
+  const allowed = new Set(["kulo_report"]);
+  if (t.memberExecution?.previewOnly) {
+    if (t.projectId) allowed.add("read");
+    return allowed;
+  }
+  if (t.memberExecution?.sourceEntryId && !t.parentTicketId && !t.schedule) allowed.add("kulo_service");
+  if (t.projectId || t.scratchDir) allowed.add("read");
+  if (t.scratchDir || (t.projectId && !t.readOnly)) {
+    allowed.add("write");
+    allowed.add("edit");
+    allowed.add("kulo_publish_asset");
+  }
+  // Shell code requires an OS-enforced boundary. A trusted file grant alone
+  // cannot constrain a command or the project script it invokes.
+  if (t.projectId && (sandboxed || t.readOnly || S.getActiveStagedCwd(t))) allowed.add("bash");
+  return allowed;
+}
+
+const denied = "本轮任务、成员或目录授权已变更，已停止执行。";
+class MemberExpired extends Error { constructor() { super(denied); } }
+async function activeMember(tx: Tx, cid: ConversationId, opts: MemberExecutionOptions) {
+  const state = await tx.doc(S.KuloStateDoc);
+  const id = state.conversationToTicket[String(cid)];
+  const t = id ? state.tickets[id] : undefined;
+  if (!t?.memberExecution || t.externalExecution || t.workerConversationId !== Number(cid)
+    || t.status !== "running" || t.waiting || t.cleanupPending || !state.slots.holders.includes(t.id)
+    || (t.workspaceStaging?.mode === "staged" && !S.getActiveStagedCwd(t))
+    || opts.ticketAgentBlock(t) || !await isWorkerRelayOriginCurrent(tx, t)) throw new MemberExpired();
+  const input = await tx.submissionByRequest(cid, memberRequestId(t));
+  const live = (await tx.doc(LiveDoc, cid)).run;
+  const pending = await tx.doc(MemberReportDoc, cid);
+  if (!input || input.status !== "placed" || live?.inputs.length !== 1 || live.inputs[0] !== input.id
+    || (pending.report && pending.runEpoch === t.runEpoch)) throw new MemberExpired();
+  if (t.reviewTicketId) await currentReviewSource(tx, t);
+  return { t, state, live, pending };
+}
+
+export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
+  const rejected = (err: unknown) => err instanceof MemberExpired
+    ? textToolResult(denied, { isError: true, control: { terminate: true } })
+    : toolErrorResult(opts.redact(err instanceof Error ? err.message : denied));
+  async function check(api: ToolExecutionApi, ctx: Context, name: string) {
+    ctx.abortSignal?.throwIfAborted();
+    return api.commit(async tx => {
+      const { t, state, pending } = await activeMember(tx, api.conversationId, opts);
+      if (name === "kulo_publish_asset" && pending.runEpoch === t.runEpoch && pending.missing?.length) throw new Error(missingMaterials);
+      const mode = state.ticketExecutionModes?.[t.id];
+      const allowed = memberToolNames(t, mode?.runEpoch === t.runEpoch && mode.mode === "sandboxed");
+      if (!allowed.has(name) || (t.latestReport && t.latestReport.state !== "progress")) throw new MemberExpired();
+      return cloneDurable(t);
+    }, ctx);
+  }
+
+  async function recordRead(api: ToolExecutionApi, ctx: Context, key: string, ok: boolean) {
+    await api.commit(async tx => {
+      const { t, pending } = await activeMember(tx, api.conversationId, opts);
+      if (pending.runEpoch !== t.runEpoch) {
+        pending.runEpoch = t.runEpoch;
+        delete pending.missing;
+        delete pending.verified;
+      }
+      if (ok) {
+        pending.verified = [...new Set([...(pending.verified ?? []), key])];
+        pending.missing = (pending.missing ?? []).filter(id => id !== key);
+      } else if (!pending.verified?.includes(key)) {
+        pending.missing = [...new Set([...(pending.missing ?? []), key])];
+      }
+    }, ctx);
+  }
+
+  async function checkedFile(t: Ticket, name: string, raw: unknown, api: ToolExecutionApi, ctx: Context) {
+    if (typeof raw !== "string" || !api.env) throw new Error("任务文件路径或执行环境不可用。");
+    const { path, cwd, resolve } = filePaths(t, opts.envManager.getEnvDescriptor(t.envId)?.platform);
+    const writing = name === "write" || name === "edit";
+    const scratchOnly = !t.projectId || (t.readOnly && (writing || name === "kulo_publish_asset"));
+    const target = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
+    if (!target.trim() || target.startsWith("~") || target.split(/[\\/]/).includes("..")
+      || /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$|\.git(?:[\\/]|$)|\.kulo-state(?:[\\/]|$)|\.secure(?:[\\/]|$))/iu.test(target)) {
+      throw new Error("文件必须位于任务授权范围内，不能访问凭据或内部状态。");
+    }
+    const abs = resolve(scratchOnly ? t.scratchDir! : cwd, target);
+    const assertActive = async () => { await check(api, ctx, name); };
+    // A relative read following a read-only report write must see that
+    // output, even when a project file happens to have the same name.
+    if (t.projectId && t.readOnly && name === "read" && t.scratchDir && !path.isAbsolute(target)) {
+      const output = resolve(t.scratchDir, target);
+      if (isInsideDir(path, t.scratchDir, output) && await executionFileInfo(api.env, t.scratchDir, ctx)) {
+        const checked = await checkedExecutionPath(api.env, t.scratchDir, output, ctx, { assertActive });
+        if (await executionFileInfo(api.env, checked, ctx)) return checked;
+      }
+    }
+    const scratch = t.scratchDir && isInsideDir(path, t.scratchDir, abs);
+    if (scratchOnly && !scratch) throw new Error(name === "read"
+      ? "该路径不在任务授权目录内，未读取文件。回读刚写的成果请沿用相对路径。缺少必要原件时请用 blocked 请求文件或目录授权，不能编造内容或声称已核验。"
+      : "请使用相对路径将成果写入任务临时目录，原目录未授权写入。");
+    if (scratch && (writing || name === "kulo_publish_asset") && isInsideDir(path, path.join(t.scratchDir!, "inputs"), abs)) {
+      throw new Error("输入材料只能读取，不能覆盖或作为生成的成果提交。");
+    }
+    const root = scratch ? t.scratchDir! : cwd;
+    if (!isInsideDir(path, root, abs)) throw new Error("文件必须位于任务授权范围内。");
+    return checkedExecutionPath(api.env, root, abs, ctx, { assertActive, allowDirectory: name === "read" && t.memberExecution?.previewOnly });
+  }
+
+  // A plain directory listing replaces shell-based discovery for previews.
+  // No command execution, recursion, symlinks or hidden credentials.
+  async function listDirectory(path: string, filter: unknown, api: ToolExecutionApi, ctx: Context) {
+    const names: string[] = [];
+    const query = typeof filter === "string" ? filter.toLowerCase() : "";
+    let scanned = 0, length = 0;
+    const limited = () => scanned >= 4096 || length >= 8000;
+    await readEnvDirPages(api.env!, path, ctx, {
+      pageSize: () => limited() ? 0 : 128,
+      onInvalidPage: () => { throw new Error("无法核对目录内容。"); },
+      onEntry: ({ name, kind }) => {
+        if (limited()) return;
+        scanned++;
+        if (!name || name.length > 255 || kind === "symlink" || /^(?:\.|credentials\.json$)|[\x00-\x1f\x7f/\\]/iu.test(name)
+          || !name.toLowerCase().includes(query)) return;
+        names.push(kind === "directory" ? name + "/" : name);
+        length += name.length + 2;
+      },
+    });
+    await check(api, ctx, "read");
+    return textToolResult(JSON.stringify({ entries: names.sort(), truncated: limited() }));
+  }
+
+  const wrap = (name: string) => ({
+    kind: "tool" as const, tool: name,
+    wrap: (tool: ToolRegistration): ToolRegistration => ({
+      ...tool,
+      ...(name === "kulo_publish_asset" ? {
+        description: "Stage a generated file from this task for review. pending_review is not a delivery receipt.",
+        parameters: toolObj({ path: reqStr("Path of an output file."), name: optStr(), mime_type: optStr(), caption: optStr() }),
+      } : {}),
+      replay: name === "read" || name === "kulo_publish_asset" ? "safe" : "unsafe",
+      execute: async (args, api, ctx) => {
+        let required: string | undefined;
+        try {
+          const t = await check(api, ctx, name);
+          await assertTicketProjectAuthorized(opts.projects(), opts.envManager, t, ctx);
+          const a = asRecord(args) ?? {};
+          const platform = opts.envManager.getEnvDescriptor(t.envId)?.platform;
+          if (name === "read") required = requiredFile(t, a.path, platform);
+          if (name === "bash") {
+            if (typeof a.command !== "string" || hasHardExecuteRedline(a.command)) {
+              return toolErrorResult("命令超出当前任务的执行权限。请说明阻塞原因，不要发布、提权或向外发送。");
+            }
+            const combined = joinedOriginals(t, a.command, platform);
+            if (combined) {
+              for (const key of combined) await recordRead(api, ctx, key, false);
+              return toolErrorResult("原文件可能没有结尾换行，合并输出无法区分来源。请用 read 分别读取每个文件再核对。");
+            }
+            const timeout = typeof a.timeout === "number" ? Math.min(a.timeout, 300) : 120;
+            await check(api, ctx, name);
+            const result = await tool.execute({ ...a, timeout }, api, ctx);
+            if (!result.isError && !/[;&|<>$\n]/.test(a.command)) {
+              const [bin, ...files] = splitShellArgs(a.command) ?? [];
+              if (bin && /^(?:\/(?:usr\/)?bin\/)?(?:cat|head|tail)$/.test(bin)) {
+                for (const file of files) {
+                  const key = !file.startsWith("-") && requiredFile(t, file, platform);
+                  if (key) await recordRead(api, ctx, key, true);
+                }
+              }
+            }
+            return result;
+          }
+          if (name === "kulo_publish_asset" && (a.ticket_id !== undefined || a.asset_id !== undefined)) {
+            return toolErrorResult("只能按路径提交当前任务生成的文件。");
+          }
+          const path = await checkedFile(t, name, a.path, api, ctx);
+          if (name === "read" && t.memberExecution?.previewOnly && (await executionFileInfo(api.env!, path, ctx))?.kind === "directory") {
+            return await listDirectory(path, a.filter, api, ctx);
+          }
+          // The relative path may resolve to an output in scratch. Reading
+          // that draft cannot supply evidence about a missing project file.
+          if (name === "read") required = requiredFile(t, path, platform);
+          await check(api, ctx, name);
+          const result = await tool.execute({ ...a, path }, api, ctx);
+          if (required) await recordRead(api, ctx, required, !result.isError);
+          return result;
+        } catch (err) {
+          ctx.abortSignal?.throwIfAborted();
+          if (required && !(err instanceof MemberExpired)) {
+            await recordRead(api, ctx, required, false);
+            return toolErrorResult(`${opts.redact(String(err))} 未读到指定原件。请核对目录或请求提供文件，不能编造内容或声称已核验。`);
+          }
+          return rejected(err);
+        }
+      },
+    }),
+  });
+
+  const report = defineTool({
+    name: "kulo_report", replay: "safe",
+    description: "Report this task's evidence. Use progress for a material milestone, blocked with one question when input is needed, failed for unresolved errors, ready after checking results. Files go to the original recipient for review. A final report ends this turn.",
+    parameters: toolObj({
+      state: strEnum(["progress", "blocked", "failed", "ready"]), summary: reqStr("Concise factual result in the user's language."),
+      question: optStr("Required for blocked."), deliverable: optStr("Evidence, actual checks and remaining limits."),
+      files: opt(arr(obj({ path: str({ minLength: 1, maxLength: 4096 }), name: optStr() }), { maxItems: 16 })),
+    }),
+    execute: async (a, api, ctx) => {
+      if (!a.summary.trim() || (a.state === "blocked" && !a.question?.trim())) return toolErrorResult("请简述结果，受阻时需提供具体问题。");
+      if (a.files?.length && a.state !== "ready") return toolErrorResult("只有完成报告能提交最终文件。");
+      try {
+        const t = await check(api, ctx, "kulo_report");
+        if (t.memberExecution?.previewOnly && a.files?.length) return toolErrorResult("本次只预览，请直接回复文本，不提交文件。");
+        if (a.state === "ready" && await api.commit(async tx => {
+          const { pending } = await activeMember(tx, api.conversationId, opts);
+          if (pending.runEpoch !== t.runEpoch || !pending.missing?.length) return false;
+          pending.report = { state: "blocked", summary: missingMaterials, question: missingMaterials, at: api.now() };
+          return true;
+        }, ctx)) return textToolResult(missingMaterials, { control: { terminate: true } });
+        for (const [idx, file] of (a.files ?? []).entries()) {
+          const path = await checkedFile(t, "kulo_publish_asset", file.path, api, ctx);
+          await check(api, ctx, "kulo_publish_asset");
+          await opts.publishAsset(compact({ path, name: file.name }), { ...api, callId: `${api.callId}:file:${idx}` }, ctx);
+        }
+        await api.commit(async tx => {
+          const { t: cur, pending } = await activeMember(tx, api.conversationId, opts);
+          if (cur.runEpoch !== t.runEpoch || (cur.latestReport && cur.latestReport.state !== "progress")) throw new MemberExpired();
+          const result = memberReport(cur, opts.uploads, api.callId, compact({
+            state: a.state, summary: opts.redact(a.summary.trim()), at: api.now(),
+            deliverable: a.deliverable?.trim() ? opts.redact(a.deliverable.trim()) : undefined,
+            question: a.state === "blocked" ? opts.redact(a.question!.trim()) : undefined,
+          }));
+          if (a.state === "progress") {
+            cur.latestReport = result;
+            cur.updatedAt = api.now();
+            await publishMemberUpdate(tx, cur);
+          } else {
+            pending.runEpoch = t.runEpoch;
+            pending.report = result;
+          }
+        }, ctx);
+        if (a.state === "progress") opts.notifyTickets();
+        return a.state === "progress" ? textToolResult("已记录进展，请继续执行。")
+          : textToolResult(t.memberExecution?.previewOnly ? "已记录预览结果。" : "已记录任务结果。暂存文件需另行确认应用。", { control: { terminate: true } });
+      } catch (err) {
+        ctx.abortSignal?.throwIfAborted();
+        return rejected(err);
+      }
+    },
+  });
+
+  return defineExtension({
+    name: "kulo-member-execution", tools: [report],
+    hooks: [hook(GenerationTask, {
+      beforeRequest: async ({ messages }, api, ctx) => {
+        try {
+          const preview = await opts.harness().commit(async tx => {
+            const { t, live } = await activeMember(tx, api.conversationId, opts);
+            if (live.taskId !== api.taskId) throw new MemberExpired();
+            return t.memberExecution?.previewOnly === true;
+          }, ctx);
+          if (!preview) return;
+          // A completed text preview has one output channel, the final answer.
+          // Keep the registered tool compatible with previously issued calls.
+          return { messages: messages.map(m => m.role === "system" && m.toolsAdded?.length
+            ? { ...m, toolsAdded: m.toolsAdded.map(tool => tool.name !== "kulo_report" ? tool : {
+              ...tool, description: "Report progress, a blocker or failure. Return a completed preview as the final answer.",
+              parameters: toolObj({ state: strEnum(["progress", "blocked", "failed"]),
+                summary: reqStr("Progress or problem."), question: optStr("Required for blocked.") }),
+            }) } : m) };
+        } catch (error) {
+          // Pi treats thrown hook errors as diagnostics. Explicitly mark
+          // this generation aborted; the mark cancels our own join via ctx.
+          if (!ctx.abortSignal?.aborted) {
+            if (!(error instanceof MemberExpired)) console.error("[MemberExecution]", opts.redact(String(error)));
+            try { await opts.harness().abortTask(api.taskId, ctx); }
+            catch (err) { if (!ctx.abortSignal?.aborted) console.error("[MemberExecutionAbort]", opts.redact(String(err))); }
+          }
+          return { messages: [] };
+        }
+      },
+    })],
+    wraps: ["read", "write", "edit", "bash", "kulo_publish_asset"].map(wrap),
+  });
+}

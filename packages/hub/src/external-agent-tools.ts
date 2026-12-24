@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import {
   EXTERNAL_AGENT_MCP_TOOL_NAMES, isEffectiveExternalReadOnly, redactSensitiveText,
-  type ConnectionUseOperation, type ExternalAgentMcpToolName, type RolePreset, type TicketRecord, type WorkerReportRecord,
+  type ConnectionUseOperation, type ExternalAgentMcpToolName, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 
@@ -13,14 +12,11 @@ const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 export interface ExternalAgentToolScope { envId: string; runId: string; taskId: string; runEpoch: number; }
 export interface ExternalAgentToolCall extends ExternalAgentToolScope { name: string; args: Record<string, unknown>; }
 export interface ExternalAgentReportFile { path: string; name?: string; mimeType?: string; caption?: string; }
-export interface ExternalAgentToolCandidate { id: string; label: string; whenToUse: string; readOnly: boolean; envId?: string; available?: boolean; }
-export interface ExternalAgentToolSnapshot { ticket: TicketRecord; role?: RolePreset; maxSubagents: number; children: Record<string, { taskId: string; fingerprint: string }>; }
-export interface ExternalAgentCollaborationRequest { requestId: string; fingerprint: string; agentId: string; goal: string; acceptance?: string; }
+export interface ExternalAgentToolSnapshot { ticket: TicketRecord; children: Record<string, { taskId: string; fingerprint: string }>; }
 export interface ExternalAgentToolHost {
+  service?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   read(s: ExternalAgentToolScope): Promise<ExternalAgentToolSnapshot>;
-  agents(s: ExternalAgentToolScope): Promise<ExternalAgentToolCandidate[]>;
   report(s: ExternalAgentToolScope, r: WorkerReportRecord, files?: ExternalAgentReportFile[]): Promise<unknown>;
-  delegate(s: ExternalAgentToolScope, req: ExternalAgentCollaborationRequest): Promise<unknown>;
   inspect(s: ExternalAgentToolScope, childTaskId: string): Promise<unknown>;
   memory?(s: ExternalAgentToolScope, tool: "kulo_memory_recall", args: Record<string, unknown>): Promise<unknown>;
   connectionsList?(s: ExternalAgentToolScope): Promise<unknown>;
@@ -31,7 +27,6 @@ export interface ExternalAgentToolHost {
   skill?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   web?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   livingSummary?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
-  collabCall?(s: ExternalAgentToolScope, req: ExternalAgentCollaborationRequest & { mode?: "sync" | "async" }): Promise<unknown>;
   redact?: (t: string) => string;
 }
 
@@ -104,10 +99,6 @@ function assertOptInt(val: unknown, min: number, max: number, msg: string) {
   if (val !== undefined && (typeof val !== "number" || !Number.isSafeInteger(val) || val < min || val > max)) badArg(msg);
 }
 
-export const externalAgentCollaborationFingerprint = (
-  i: Pick<ExternalAgentCollaborationRequest, "agentId" | "goal" | "acceptance">,
-): string => createHash("sha256").update(JSON.stringify({ agentId: i.agentId, goal: i.goal, acceptance: i.acceptance ?? null })).digest("hex");
-
 function parseConnOp(args: Record<string, unknown>, readOnly: boolean): ConnectionUseOperation {
   switch (String(args.operation)) {
     case "ssh": {
@@ -165,11 +156,6 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     if (!isTicketScopeMatch(snap.ticket, scope)) fail("external_task_scope_expired", "任务已结束或资格改变。");
     return snap;
   };
-  const assertCollab = (s: ExternalAgentToolSnapshot) => { if (s.ticket.delegation?.mode === "standard" || !s.role?.allowSubagents || s.role.enabled === false) fail("external_collaboration_disabled", "未开启 Hub 协作。"); };
-  const candidates = async (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot) => {
-    const ro = isEffectiveExternalReadOnly(snap.ticket);
-    return (await host.agents(s)).filter((a) => a.available !== false && (!a.envId || a.envId === snap.ticket.envId) && (!ro || a.readOnly));
-  };
   const cleanResult = (v: unknown): unknown => {
     const s = JSON.stringify(v);
     if (s === undefined || s.length > 128 * 1024) fail("external_task_result_too_large", "结果过大。");
@@ -178,6 +164,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
   const runGuarded = async (s: ExternalAgentToolScope, fn: () => Promise<unknown>) => { await read(s); return cleanResult(await fn()); };
   const noSecret = (code: string, msg: string, ...vals: Array<string | undefined>) => { if (vals.some((v) => v !== undefined && redact(v) !== v)) fail(code, msg); };
   const runMem = (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot, tool: "kulo_memory_recall", args: Record<string, unknown>) => {
+    if (snap.ticket.memberExecution) fail("external_memory_unavailable", "本任务只能使用已提供的授权上下文。");
     if (!host.memory) fail("external_memory_unavailable", "记忆服务未启用。");
     if (!snap.ticket.projectId) fail("external_memory_project_required", "非项目独立任务不访问共享项目记忆库。");
     return runGuarded(s, () => host.memory!(s, tool, args));
@@ -199,15 +186,21 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     if (!ALLOWED_TOOLS.has(call.name)) fail("external_task_tool_unknown", "不支持此工具。");
 
     switch (call.name as ExternalAgentMcpToolName) {
+      case "kulo_service":
+        if (!snap.ticket.memberExecution || snap.ticket.parentTicketId || snap.ticket.schedule) {
+          fail("external_task_scope_invalid", "只有当前委托的执行成员可以提交申请。");
+        }
+        return runCap(scope, host.service, call.args, "专业服务");
       case "kulo_task_context": {
         argsObj(call.args, []);
         const t = snap.ticket;
+        const e = t.externalExecution;
+        const stagedCwd = e?.stagedAppliedAt ? undefined : e?.stagedCwd;
         return cleanResult(compact({
           taskId: t.id, title: t.title, goal: t.goal, scope: t.scope, acceptance: t.acceptance, projectId: t.projectId,
-          workspaceDir: t.externalExecution?.stagedCwd ?? t.workspaceDir, workspaceMode: t.externalExecution?.workspaceMode,
-          stagedCwd: t.externalExecution?.stagedCwd, scratchNotesDir: t.scratchDir ? `${t.scratchDir}/notes` : undefined,
-          readOnly: isEffectiveExternalReadOnly(t), role: snap.role?.label,
-          allowSubagents: Boolean(snap.ticket.delegation?.mode !== "standard" && snap.role?.allowSubagents && snap.role.enabled !== false),
+          workspaceDir: stagedCwd ?? (e?.workspaceMode === "staged" ? undefined : t.workspaceDir), workspaceMode: e?.workspaceMode,
+          stagedCwd, scratchNotesDir: t.scratchDir ? `${t.scratchDir}/notes` : undefined,
+          readOnly: isEffectiveExternalReadOnly(t), member: t.memberExecution?.name, allowSubagents: false,
           hasConnections: Boolean(t.connectionIds?.length), children: Object.values(snap.children).map((c) => c.taskId),
         }));
       }
@@ -256,7 +249,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         return runMem(scope, snap, "kulo_memory_recall", compact({ query: textArg(a.query, "检索词", 3000)!, scope: "project", budget: optBudget(a.budget), max_tokens: a.max_tokens }));
       }
       case "kulo_memory_ingest":
-        fail("external_memory_readonly", "Worker 项目记忆为只读：请将新事实通过 kulo_task_report 的 proposed_facts 字段提交由宿主验收后写入。");
+        fail("external_memory_readonly", "当前任务不能写入共享记忆。");
       case "kulo_connections":
         argsObj(call.args, []);
         if (!host.connectionsList || !snap.ticket.connectionIds?.length) fail("external_connection_denied", "未授权连接。");
@@ -269,79 +262,18 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         const operation = parseConnOp(a, isEffectiveExternalReadOnly(snap.ticket));
         return runGuarded(scope, () => host.connectionUse!(scope, { connectionId, operation }));
       }
-      case "kulo_agents": {
-        argsObj(call.args, []); assertCollab(snap);
-        const agents = await candidates(scope, snap);
-        return runGuarded(scope, async () => ({ agents: agents.map(({ id, label, whenToUse, readOnly }) => ({ id, label, whenToUse, readOnly })) }));
-      }
-      case "kulo_request_collaboration": {
-        assertCollab(snap);
-        const a = argsObj(call.args, ["request_id", "agent_id", "goal", "acceptance"]);
-        const req: ExternalAgentCollaborationRequest = compact({
-          requestId: idArg(a.request_id, "请求编号"), agentId: idArg(a.agent_id, "智能体"),
-          goal: textArg(a.goal, "目标", 16000)!, acceptance: textArg(a.acceptance, "验收", 4000, true), fingerprint: "",
-        });
-        noSecret("external_collaboration_secret", "禁止携带凭据。", req.goal, req.acceptance);
-        req.fingerprint = externalAgentCollaborationFingerprint(req);
-        const prior = Object.hasOwn(snap.children, req.requestId) ? snap.children[req.requestId] : undefined;
-        if (prior) {
-          if (prior.fingerprint !== req.fingerprint) fail("external_collaboration_request_conflict", "请求编号冲突。");
-          return runGuarded(scope, () => host.inspect(scope, prior.taskId));
-        }
-        if (!Number.isSafeInteger(snap.maxSubagents) || Object.keys(snap.children).length >= snap.maxSubagents) fail("external_collaboration_limit", "已达子智能体上限。");
-        if (!(await candidates(scope, snap)).some((x) => x.id === req.agentId)) fail("external_collaboration_target_denied", "目标智能体不可用或越界。");
-        const latest = await read(scope);
-        assertCollab(latest);
-        if (Object.keys(latest.children).length >= latest.maxSubagents && !Object.hasOwn(latest.children, req.requestId)) fail("external_collaboration_limit", "已达子智能体上限。");
-        return cleanResult(await host.delegate(scope, req));
-      }
+      case "kulo_agents":
+      case "kulo_request_collaboration":
+      case "kulo_collab_call":
+        fail("external_collaboration_disabled", "执行中的任务不能再转派。请向原会话报告需要的协助。");
       case "kulo_child_task": {
-        assertCollab(snap);
+        // A restored run can inspect the children it already owns. Old
+        // permission flags never authorize listing roles or starting work.
         const childId = idArg(argsObj(call.args, ["task_id"]).task_id, "子任务编号");
-        if (!Object.values(snap.children).some((c) => c.taskId === childId)) fail("external_child_task_forbidden", "只能读取本任务子任务。");
+        if (snap.ticket.memberExecution || !Object.values(snap.children).some(c => c.taskId === childId)) {
+          fail("external_child_task_forbidden", "只能读取本任务已有的子任务。");
+        }
         return runGuarded(scope, () => host.inspect(scope, childId));
-      }
-      case "kulo_collab_call": {
-        assertCollab(snap);
-        const a = argsObj(call.args, ["request_id", "agent_id", "goal", "acceptance", "mode", "timeout_ms"]);
-        assertOptInt(a.timeout_ms, 1000, 300_000, "超时无效。");
-        let mode: "sync" | "async" | undefined;
-        if (a.mode !== undefined) {
-          if (a.mode === "sync" || a.mode === "sync_wait") mode = "sync";
-          else if (a.mode === "async" || a.mode === "async_report") mode = "async";
-          else badArg("协作模式无效。");
-        }
-        const req: ExternalAgentCollaborationRequest & { mode?: "sync" | "async" } = compact({
-          requestId: idArg(a.request_id, "请求编号"),
-          agentId: idArg(a.agent_id, "智能体"),
-          goal: textArg(a.goal, "目标", 16000)!,
-          acceptance: textArg(a.acceptance, "验收", 4000, true),
-          fingerprint: "",
-          mode,
-        });
-        noSecret("external_collaboration_secret", "禁止携带凭据。", req.goal, req.acceptance);
-        req.fingerprint = externalAgentCollaborationFingerprint(req);
-        const prior = Object.hasOwn(snap.children, req.requestId) ? snap.children[req.requestId] : undefined;
-        if (prior) {
-          if (prior.fingerprint !== req.fingerprint) fail("external_collaboration_request_conflict", "请求编号冲突。");
-          return runGuarded(scope, () => host.inspect(scope, prior.taskId));
-        }
-        if ((snap.ticket.collabDepth ?? 0) >= 2) fail("external_collaboration_depth_limit", "已达 Star 协作深度上限。");
-        if ((snap.ticket.collabAncestors ?? []).includes(req.agentId)) fail("external_collaboration_cycle", "检测到协作环路调用。");
-        if (!Number.isSafeInteger(snap.maxSubagents) || Object.keys(snap.children).length >= snap.maxSubagents) {
-          fail("external_collaboration_limit", "已达子智能体上限。");
-        }
-        if (!(await candidates(scope, snap)).some((x) => x.id === req.agentId)) {
-          fail("external_collaboration_target_denied", "目标智能体不可用或越界。");
-        }
-        const latest = await read(scope);
-        assertCollab(latest);
-        if ((latest.ticket.collabDepth ?? 0) >= 2) fail("external_collaboration_depth_limit", "已达 Star 协作深度上限。");
-        if ((latest.ticket.collabAncestors ?? []).includes(req.agentId)) fail("external_collaboration_cycle", "检测到协作环路调用。");
-        if (Object.keys(latest.children).length >= latest.maxSubagents && !Object.hasOwn(latest.children, req.requestId)) {
-          fail("external_collaboration_limit", "已达子智能体上限。");
-        }
-        return cleanResult(await (host.collabCall ? host.collabCall(scope, req) : host.delegate(scope, req)));
       }
       case "kulo_browser":
         return runCap(scope, host.browser, call.args, "浏览器");
@@ -354,6 +286,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
       case "kulo_web":
         return runCap(scope, host.web, call.args, "联网搜索与网页读取");
       case "kulo_living_summary": {
+        if (snap.ticket.memberExecution) fail("external_memory_unavailable", "本任务不能访问共享摘要。");
         const safeArgs = plainArgs(call.args);
         if (typeof safeArgs.summary === "string") noSecret("external_memory_secret", "禁止写入凭据。", safeArgs.summary);
         if (!host.livingSummary) fail("capability_unavailable", "Living Summary 能力未启用。");

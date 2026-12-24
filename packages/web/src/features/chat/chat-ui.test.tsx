@@ -28,6 +28,7 @@ import {
 } from "./conversation-message-row";
 import { resolveLiveWaitStatus, resolveToolActionLabel } from "./live-status";
 import { MediaMessage, pauseOtherMedia, registerMedia } from "./media-message";
+import { HistoryCitationContext } from "./memory-source";
 import { MessageActions, messageQuote, messageReply, replyPreview } from "./message-actions";
 import {
   ReliableOutbox,
@@ -238,6 +239,22 @@ describe("MessageContent, markdown, media, and response merging", () => {
   const mm = (x: Partial<proto.ChatAttachment> = {}) => ssr(<MediaMessage asset={{ ...aud, ...x }} />);
   const imgP = (id: string): proto.MessagePart => ({ partId: id, type: "image", assetId: id, asset: { ...img, id } });
 
+  it.each([false, true])("keeps malformed memory citations as text (streaming=%s)", streaming => {
+    const ref = "a1".repeat(20);
+    const link = (id: string) => `[**原文**](#kulo-source-${id})`;
+    const text = [
+      [ref.slice(1), ref + "0", ref.toUpperCase(), "z".repeat(40), ""].map(link).join(" "),
+      `[查看原话](#kulo-source-${ref}) [章节](#part) [网页](https://example.org/#kulo-source-x)`,
+    ].join("\n\n");
+    const html = ssr(
+      <HistoryCitationContext.Provider value={{ topicId: "root", navigate: noop, input: { current: null } }}>
+        <KuloMarkdown text={text} streaming={streaming} />
+      </HistoryCitationContext.Provider>,
+    );
+    expect(html.match(/<strong>原文<\/strong>/g)).toHaveLength(5);
+    expect(html.match(/<button\b/g)).toHaveLength(1);
+    has(html, ['href="#part"', 'href="https://example.org/#kulo-source-x"'], ['href="#kulo-source-']);
+  });
   it("labels watchos, gates invitations, blocks XSS/URLs", () => {
     const dev = (role: "user" | "assistant", k?: "watchos" | "ios" | "computer" | "android") =>
       mc({ id: 1, role, text: "hi", sourceDeviceKind: k });

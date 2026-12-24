@@ -6,12 +6,11 @@ import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { EnvManager, ExternalAgentService, SharedBrowserPool, WarmSessionPool } from "@kulo/env";
 import {
-  defaultRolePresets, type ExternalAgentRequest, type ExternalAgentResponse,
+  type ExternalAgentRequest, type ExternalAgentResponse,
   type ExternalAgentRun, type ExternalAgentStreamDelta, type ExternalClientConnection, type TicketRecord,
 } from "@kulo/protocol";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { SharedBrowserPoolError } from "../packages/env/src/shared-browser-pool.js";
-import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { applyExternalRunSnapshotToTicket, pollExternalWorkerRun } from "../packages/hub/src/scheduler-external-settle.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
@@ -22,7 +21,7 @@ import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
-import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
+import { createHubFixture, seedKuloTicket, textTurn } from "./helpers/hub-harness.js";
 import { createDeferred, makeExecutable, registerCleanup, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
 const j = path.join;
@@ -531,7 +530,7 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
     expect(finalTicket.externalExecution?.lastSequence).toBe(3);
   });
 
-  it("handles kulo_collab_call depth-2 fanout, 3-hop cycle A->B->C->A, parent stop cascade & sync_wait errors/timeouts", async () => {
+  it("rejects legacy fanout and cycles, can inspect owned old children and still cascades parent stop", async () => {
     const root = useTempDir("kulo-collab-chaos-");
     const ws = j(root, "ws");
     fs.mkdirSync(ws, { recursive: true });
@@ -570,46 +569,45 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
     vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation((_e, req) => svc.request(req));
 
     const tickets = () => fx.hub.harness.snapshot(KuloStateDoc, BG);
-    const waitRun = async (id: string) => {
-      await waitFor(async () => {
-        const tk = (await tickets())?.tickets[id];
-        return tk?.status === "running" && Boolean(tk.externalExecution?.runId);
+    const scopeOf = (tk: TicketRecord) => ({ envId: "local", runId: tk.externalExecution!.runId!, taskId: tk.id, runEpoch: tk.runEpoch });
+    // Restore pre-upgrade task snapshots with matching runs on our synthetic Env.
+    // The current Hub never dispatches a new role or creates a child.
+    const prior = async (role: string, key: string) => {
+      const id = "T-legacy-" + key, runId = "run-" + key;
+      const binding = mkNative(role).external!;
+      const grant = { projectId: proj.id, directoryId: proj.directoryId, grantRevision: proj.grantRevision };
+      await seedKuloTicket(fx.hub, "local", id, {
+        ...grant, role, status: "running", readOnly: true, workspaceDir: ws, startedRunningAt: Date.now(),
+        externalExecution: { binding, runId, workspaceMode: "read_only", allowSubagents: true },
+      });
+      await svc.request({
+        operation: "run", binding, ...grant, taskId: id, runEpoch: 1, requestId: runId, prompt: "synthetic pending task",
+        cwd: ws, readOnly: true, workspaceMode: "read_only", allowSubagents: false, timeoutMs: 30_000,
       });
       return (await tickets())!.tickets[id]!;
     };
-    const scopeOf = (tk: TicketRecord) => ({ envId: "local", runId: tk.externalExecution!.runId!, taskId: tk.id, runEpoch: tk.runEpoch });
-
-    const tA = await fx.hub.dispatchTicket({ commandId: "disp-a", title: "Root A", goal: "root", scope: ".", role: "alpha", projectId: proj.id });
-    const tkA = await waitRun(tA.id);
-    const [cB1, cB2] = await Promise.all([
-      realToolHandler!({ ...scopeOf(tkA), name: "kulo_collab_call", args: { request_id: "b1", agent_id: "beta", goal: "branch-1", mode: "sync_wait" } }),
-      realToolHandler!({ ...scopeOf(tkA), name: "kulo_collab_call", args: { request_id: "b2", agent_id: "gamma", goal: "branch-2", mode: "async_report" } }),
-    ]) as Array<{ id: string }>;
-    const tkB1 = await waitRun(cB1.id);
-    await waitRun(cB2.id);
-    expect([tkB1.collabDepth, tkB1.collabAncestors, tkB1.collabMode]).toEqual([1, [tkA.id], "sync_wait"]);
-
-    const [cC1, cC2] = await Promise.all([
-      realToolHandler!({ ...scopeOf(tkB1), name: "kulo_collab_call", args: { request_id: "c1", agent_id: "gamma", goal: "leaf-1", mode: "sync_wait" } }),
-      realToolHandler!({ ...scopeOf(tkB1), name: "kulo_collab_call", args: { request_id: "c2", agent_id: "delta", goal: "leaf-2", mode: "async_report" } }),
-    ]) as Array<{ id: string }>;
-    const tkC1 = await waitRun(cC1.id);
-    await waitRun(cC2.id);
-    expect([tkC1.collabDepth, tkC1.collabAncestors]).toEqual([2, [tkA.id, tkB1.id]]);
-
-    await expect(realToolHandler!({ ...scopeOf(tkC1), name: "kulo_collab_call", args: { request_id: "c-to-a", agent_id: "alpha", goal: "cycle", mode: "sync_wait" } })).rejects.toMatchObject({ code: "external_collaboration_depth_limit" });
-    await expect(realToolHandler!({ ...scopeOf(tkB1), name: "kulo_collab_call", args: { request_id: "b-to-a", agent_id: "alpha", goal: "cycle" } })).rejects.toMatchObject({ code: "collab_cycle_detected" });
-    await expect(realToolHandler!({ ...scopeOf(tkA), name: "kulo_collab_call", args: { request_id: "bad-to", agent_id: "beta", goal: "g", mode: "sync_wait", timeout_ms: 500 } })).rejects.toMatchObject({ code: "invalid_task_tool_arguments" });
-
-    // Direct 3-hop ancestor cycle guard A->B->C->A + sync_wait error propagation
-    const syncErrHandler = createExternalAgentToolHandler({
-      read: async () => ({ ticket: { ...tkC1, collabDepth: 1, collabAncestors: ["alpha", "beta", "gamma"] }, role: { ...defaultRolePresets().coder!, allowSubagents: true }, maxSubagents: 4, children: {} }),
-      agents: async () => ["alpha", "beta", "gamma", "delta"].map((id) => ({ id, label: id, whenToUse: id, readOnly: true, envId: "local", available: true })),
-      report: async () => ({}), delegate: async () => ({}), inspect: async () => ({}),
-      collabCall: async () => { throw new Error("sync_wait timed out"); },
-    });
-    await expect(syncErrHandler({ ...scopeOf(tkC1), name: "kulo_collab_call", args: { request_id: "hop3", agent_id: "alpha", goal: "cycle", mode: "sync_wait" } })).rejects.toMatchObject({ code: "external_collaboration_cycle" });
-    await expect(syncErrHandler({ ...scopeOf(tkC1), name: "kulo_collab_call", args: { request_id: "sync-err", agent_id: "delta", goal: "timeout", mode: "sync_wait" } })).rejects.toThrow("timed out");
+    const tkA = await prior("alpha", "a");
+    const cB1 = await prior("beta", "b1"), cB2 = await prior("gamma", "b2");
+    const cC1 = await prior("gamma", "c1"), cC2 = await prior("delta", "c2");
+    expect(svc.hasActiveRuns).toBe(true);
+    await fx.hub.harness.commit(async tx => {
+      const t = (await tx.doc(KuloStateDoc)).tickets;
+      for (const [parent, child] of [[tkA, cB1], [tkA, cB2], [cB1, cC1], [cB1, cC2]] as const) {
+        t[child.id]!.parentTicketId = parent.id;
+        const ext = t[parent.id]!.externalExecution!;
+        ext.children = { ...ext.children, [child.id]: { taskId: child.id, fingerprint: "legacy" } };
+      }
+    }, BG);
+    expect(Object.keys((await tickets())!.tickets[tkA.id]!.externalExecution!.children!)).toEqual([cB1.id, cB2.id]);
+    for (const tk of [tkA, cB1, cC1]) {
+      await Promise.all(["sync_wait", "async_report"].map(mode => expect(realToolHandler!({
+        ...scopeOf(tk), name: "kulo_collab_call", args: { request_id: "r", agent_id: "alpha", goal: "cycle", mode },
+      })).rejects.toMatchObject({ code: "external_collaboration_disabled" })));
+    }
+    const inspect = (id: string) => realToolHandler!({ ...scopeOf(tkA), name: "kulo_child_task", args: { task_id: id } });
+    await expect(inspect(cB1.id)).resolves.toMatchObject({ taskId: cB1.id });
+    await expect(inspect(cC1.id)).rejects.toMatchObject({ code: "external_child_task_forbidden" });
+    expect(Object.keys((await tickets())!.tickets)).toHaveLength(5);
 
     // Parent stop cascading cleanup stops A -> B1, B2 -> C1, C2 cleanly
     expect((await fx.hub.stopTicket(tkA.id, "stop cascade", BG)).status).toBe("stopped");
@@ -631,9 +629,8 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
 
     // Timeout settlement via pollExternalWorkerRun sets blocked report with preserved sessionId cleanly
     const toTicket: TicketRecord = {
-      ...tkC1, id: "T-TO", status: "running", runEpoch: 1,
-      externalExecution: { ...tkC1.externalExecution!, runId: "run-to" },
-      delegation: { ...tkC1.delegation!, admission: { runId: "run-to", runEpoch: 1, sentAt: 1 } },
+      ...cC1, id: "T-TO", status: "running", runEpoch: 1,
+      externalExecution: { ...cC1.externalExecution!, runId: "run-to" },
     };
     const toState = { tickets: { "T-TO": toTicket } };
     const projectState = await fx.hub.harness.snapshot(KuloProjectsDoc, BG);
@@ -651,7 +648,8 @@ describe("3. MainBrainAcpRunner, scheduler-external-settle & kulo_collab_call ch
       commit: toCommit, snapshot: readDoc, now: () => Date.now(), setTimer: () => () => {},
     } as never, {} as never);
     expect(toTicket.latestReport?.state).toBe("blocked");
-    expect(toTicket.latestReport?.summary).toContain("sessionId");
+    expect(toTicket.externalExecution?.sessionId).toBe("s-to");
+    expect(toTicket.latestReport?.summary).toContain("进度尚未核实");
   });
 });
 

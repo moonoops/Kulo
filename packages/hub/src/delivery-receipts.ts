@@ -3,6 +3,7 @@ import { defineDocFamily, type JsonObject, type Tx } from "@earendil-works/pi-du
 import { isAssistantItemAction, type ChatReplyReference, type ClientToHubMessage } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { isRecord } from "./core/validation.js";
+import type { ChatMessageSource } from "./chat-submissions.js";
 
 export type ReliableClientMessage = Extract<ClientToHubMessage, {
   type: "chat.send" | "chat.abort" | "chat.retry" | "ticket.steer" | "ticket.retry" | "ticket.stop" | "ticket.close" | "schedule.stop" | "schedule.delete" | "assistant.item_action";
@@ -13,6 +14,7 @@ export interface DeliveryAck {
 export interface DeliveryIntent {
   id: string; key: string; fingerprint: string; action: ReliableClientMessage["type"] | "ticket.resume_override";
   topicId?: string; legacyKey: string; legacyFingerprint: string; replayed?: boolean;
+  expectedWorkspaceTurnId?: string;
 }
 export type DeliveryReceiptIdentity = Pick<DeliveryIntent, "key" | "fingerprint" | "action">;
 export type DeliveryReceipt = JsonObject & {
@@ -41,13 +43,19 @@ function canonical(v: unknown): string {
 
 export const deliveryReceiptKey = (id: string) => sha(JSON.stringify(["kulo.delivery", 2, id]));
 
-export function clientDeliveryIntent(m: ReliableClientMessage, principalId = "local"): DeliveryIntent | undefined {
+export function clientDeliveryIntent(m: ReliableClientMessage, principalId = "local", source?: ChatMessageSource): DeliveryIntent | undefined {
   const raw = "commandId" in m ? m.commandId : "requestId" in m ? m.requestId : undefined;
   if (raw !== undefined && typeof raw !== "string") bad("消息标识无效。");
   const id = raw?.trim();
   if (!id) return undefined;
   if (!validId(id)) bad("消息标识无效。");
   const { requestId: _r, commandId: _c, ...pay } = m as unknown as Record<string, unknown>;
+  // The transport still owns uploads and authorization. Only the receipt follows a verified paired Watch.
+  if ((m.type === "chat.send" || m.type === "chat.abort" || m.type === "ticket.steer") &&
+      source?.kind === "watchos" && m.originDeviceId === source.deviceId) {
+    principalId = source.deviceId;
+    delete pay.originDeviceId;
+  }
   const isChat = m.type === "chat.send" || m.type === "chat.abort" || m.type === "chat.retry";
   if (isChat) pay.topicId = m.topicId || "root";
   if (m.type === "chat.send") {
@@ -57,6 +65,7 @@ export function clientDeliveryIntent(m: ReliableClientMessage, principalId = "lo
   return {
     id, key: deliveryReceiptKey(id), fingerprint: sha(canonical({ principalId, payload: pay })), action: m.type,
     ...(isChat ? { topicId: m.topicId || "root" } : {}),
+    ...((m.type === "chat.abort" || m.type === "chat.retry") && m.expectedWorkspaceTurnId ? { expectedWorkspaceTurnId: m.expectedWorkspaceTurnId } : {}),
     legacyKey: sha(JSON.stringify([principalId, id])), legacyFingerprint: sha(canonical(pay)),
   };
 }
@@ -80,6 +89,13 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
   if ("originDeviceId" in m && m.originDeviceId !== undefined && !validId(m.originDeviceId)) inv();
   if ("expectedConversationId" in m && m.expectedConversationId !== undefined && (!Number.isSafeInteger(m.expectedConversationId) || m.expectedConversationId < 1)) inv();
   if (m.type === "chat.send" && m.expectedAssistantRevision !== undefined && (!Number.isSafeInteger(m.expectedAssistantRevision) || m.expectedAssistantRevision < 0)) inv();
+  if (m.type === "chat.send") {
+    if (m.expectedWorkspaceRevision !== undefined && (!Number.isSafeInteger(m.expectedWorkspaceRevision) || m.expectedWorkspaceRevision < 0)) inv();
+    if (m.workspaceMentions !== undefined && (!Array.isArray(m.workspaceMentions) || m.workspaceMentions.length > 128 ||
+        !m.workspaceMentions.every(x => isRecord(x) && validId(x.id) && typeof x.name === "string" && x.name.length <= 128 &&
+          Number.isSafeInteger(x.start) && Number.isSafeInteger(x.end) && x.start >= 0 && x.end > x.start && x.end <= m.content?.length))) inv();
+  }
+  if ("expectedWorkspaceTurnId" in m && m.expectedWorkspaceTurnId !== undefined && (!validId(m.expectedWorkspaceTurnId) || !validId(m.requestId))) inv();
   if ("ticketId" in m && !validId(m.ticketId)) inv();
   if ("attachments" in m && m.attachments !== undefined && (!Array.isArray(m.attachments) || m.attachments.length > 16)) inv();
   if (m.type === "chat.send" || m.type === "ticket.steer") assertValidReplyReference(m.replyTo);

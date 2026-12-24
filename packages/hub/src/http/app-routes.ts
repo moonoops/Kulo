@@ -15,7 +15,7 @@ import { SideQuestionError } from "../side-questions.js";
 import { SkillError } from "../skills.js";
 import { assertTicketOperationInTx } from "../ticket-review.js";
 import { UiCardError } from "../ui-cards.js";
-import { hasPersonalAccess } from "./authority.js";
+import { hasPersonalAccess, isDesktopOwnerAuth } from "./authority.js";
 import { stagedReviewRoutes } from "./staged-review.js";
 import {
   assertAllowedKeys, assertHttpSameOrigin, createHubRouter, decodeUriParam,
@@ -258,6 +258,9 @@ const router = createHubRouter<Ctx>([
   ["POST", "/api/ui/cards/:cardId/actions", (c) => {
     const body = c.body as unknown as P.UiActionInput;
     if (!body || body.cardId !== c.params.cardId) throw new UiCardError("invalid_ui_action", "卡片操作格式无效。");
+    if (body.cardId.startsWith("uic_service_") && (!c.authority.hasOwnerHubControl || c.authority.isSshPrincipal) && !c.authority.isTrustedMobilePeer) {
+      throw new UiCardError("content_scope_denied", "请在受信任的 Kulo 客户端确认。", 403);
+    }
     return c.hub.submitUiAction(body, { approverPrincipalId: c.authority.principalId });
   }, { json: "any", maxBytes: 128 * 1024 }],
   mcpRow("GET", "/config", (_p, c) => c.hub.mcpApps.getConfig()),
@@ -311,6 +314,15 @@ const router = createHubRouter<Ctx>([
       }),
     });
   }, { json: "obj" }],
+  ["POST", "/api/projects/:id/reauthorize", async (c) => {
+    if (!isDesktopOwnerAuth(c.authority, c.parsedUrl)) throw projErr("project_owner_required", "请在授权电脑上重新授权目录。", 403);
+    const bad = () => projErr("invalid_project", "请确认要重新授权的设备和目录。");
+    const id = pid(c);
+    await prj(c).ensureAuthorized(id, BG, {
+      revision: reqInt(c.body.revision, bad, 1), deviceId: reqStr(c.body.deviceId, bad), workspaceDir: reqStr(c.body.workspaceDir, bad),
+    });
+    return { projects: await prj(c).list() };
+  }, { json: "obj", sameOrigin: { code: "project_owner_required", message: "请在 Kulo 中授权目录。" } }],
   ["PATCH", "/api/projects/:id", async (c) => {
     assertProjectDataPolicy(c.body.dataPolicy);
     assertProjectDataPolicy(c.body.data_policy);
@@ -346,7 +358,11 @@ const router = createHubRouter<Ctx>([
   }, { json: "obj" }],
   ["POST", "/api/tickets/:id/retry", async (c) => ({ ticket: await c.hub.retryTicket(pid(c)) })],
   ["GET", "/api/conversations/search", (c) => c.hub.searchConversations(
-    compact({ query: qStr(c, "q") ?? "", topicId: qStr(c, "topicId"), cursor: qStr(c, "cursor"), limit: qNum(c, "limit") }), qCtx(c),
+    compact({
+      query: qStr(c, "q") ?? "", topicId: qStr(c, "topicId"), cursor: qStr(c, "cursor"), limit: qNum(c, "limit"),
+      view: qStr(c, "view") as P.ConversationSearchInput["view"], scope: qStr(c, "scope") as P.ConversationSearchInput["scope"],
+      sender: qStr(c, "sender"), after: qNum(c, "after"), before: qNum(c, "before"),
+    }), qCtx(c),
   )],
   ["GET", /^\/api\/topics\/([^/]+)\/messages\/([^/]+)$/, (c) => c.hub.getTopicMessageWindow(decodeConversationTopicId(c.match![1]!), Number(c.match![2]), qCtx(c))],
   ["GET", /^\/api\/topics\/([^/]+)\/files$/, (c) => c.hub.listTopicFiles(decodeConversationTopicId(c.match![1]!), compact({ cursor: qStr(c, "cursor"), limit: qNum(c, "limit") }), qCtx(c))],

@@ -1,6 +1,7 @@
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { isUtf8 } from "node:buffer";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { preserveWindowsCoreEnv, resolveCrossPlatformSpawn } from "./platform-process.js";
@@ -12,6 +13,26 @@ export interface ExternalAgentPipeOptions {
   onStdout: (data: Uint8Array) => void; onStderr: (data: Uint8Array) => void;
 }
 export type ExternalAgentPipeFactory = (o: ExternalAgentPipeOptions) => Promise<ExternalAgentPipe>;
+
+/** The agent can exit between a permission request and its asynchronous reply. */
+export function nativeAgentPipe(proc: {
+  child: ChildProcessWithoutNullStreams; close(): void; cleanup(): Promise<boolean>;
+}): ExternalAgentPipe {
+  const { child, close, cleanup } = proc;
+  const exited = new Promise<number>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", code => resolve(code ?? -1));
+    // EPIPE is delivered asynchronously. Terminate only this transport and fail its pending RPCs.
+    child.stdin.on("error", error => { reject(error); close(); });
+  });
+  return {
+    exited, close, cleanup,
+    write(data) {
+      if (child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) return;
+      child.stdin.write(data);
+    },
+  };
+}
 export type RpcValue = Record<string, unknown>;
 export interface RpcHandlers {
   request: (method: string, params: RpcValue, id: string | number) => Promise<unknown>;
@@ -33,6 +54,26 @@ export const isSafeId = (v: unknown): v is string => typeof v === "string" && /^
 export const sha256 = (v: string | Buffer): string => createHash("sha256").update(v).digest("hex");
 export const errMsg = (e: unknown, fb: string): string => (e instanceof Error ? e.message : fb);
 export const errCode = (e: unknown): number | undefined => typeof (e as { code?: unknown } | null)?.code === "number" ? (e as { code: number }).code : undefined;
+
+class InvalidAcpText extends Error {}
+
+/** Do not silently replace malformed bytes on read or unpaired surrogates on write. */
+export function acpFileText(value: Buffer | string): string {
+  if (typeof value === "string") {
+    if (/[\uD800-\uDFFF]/u.test(value)) throw new InvalidAcpText();
+    return value;
+  }
+  if (!isUtf8(value)) throw new InvalidAcpText();
+  return value.toString("utf8");
+}
+
+function clientRequestError(e: unknown) {
+  const code = errCode(e) ?? -32603;
+  if (e instanceof InvalidAcpText) return { code, message: "ACP text file requires valid UTF-8." };
+  const message = code === -32601 && e instanceof Error && e.message ? e.message.slice(0, 200) : "Client refused the agent request";
+  return { code, message };
+}
+
 export const cleanupPipe = (p: ExternalAgentPipe): Promise<boolean> => p.cleanup?.() ?? p.exited.then(() => true, () => false);
 export const trim = (v: unknown, max?: number): string | undefined =>
   typeof v === "string" && v.trim() ? (max !== undefined ? v.trim().slice(0, max) : v.trim()) : undefined;
@@ -252,7 +293,7 @@ export class ExternalAgentRpc {
         const id = msg.id;
         void this.h.request(msg.method, params, id).then(
           (r) => this.#send({ id, result: r ?? {} }),
-          (e: unknown) => this.#send({ id, error: { code: errCode(e) ?? -32603, message: errCode(e) === -32601 && e instanceof Error && e.message ? e.message.slice(0, 200) : "Client refused the agent request" } }),
+          (e: unknown) => this.#send({ id, error: clientRequestError(e) }),
         );
       } else if (typeof msg.id === "number") {
         const e = msg.error ? asObj(msg.error) : undefined;

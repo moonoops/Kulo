@@ -9,10 +9,11 @@ import {
 } from "../packages/hub/src/identity-files.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
-  buildMainBrainRolesDelta, buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
   buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
+import { externalChatTools } from "../packages/hub/src/workspace-context.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { useTempDir, writeTree } from "./helpers/temp-env.js";
 
@@ -29,7 +30,14 @@ const PROMPT_BUDGETS = {
 
 describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", () => {
   it("keeps the single-device tool list compact without weakening server validation", () => {
-    const minimal = MAIN_BRAIN_MCP_TOOLS.filter(t => !["kulo_android", "kulo_web"].includes(t.name));
+    const device = MAIN_BRAIN_MCP_TOOLS.filter(t => !["kulo_android", "kulo_web"].includes(t.name));
+    const names = device.map(t => t.name);
+    const main = externalChatTools(names, false, false);
+    const direct = externalChatTools(names, true, false, { id: "direct", collaboration: { kind: "direct", members: ["coder"] } }, "coder");
+    expect(main).not.toContain("kulo_service");
+    expect(direct).toContain("kulo_service");
+    expect(JSON.stringify(device.filter(t => direct.includes(t.name))).length).toBeLessThanOrEqual(15_900);
+    const minimal = device.filter(t => main.includes(t.name));
     expect(minimal).toHaveLength(11);
     expect(JSON.stringify(minimal).length).toBeLessThanOrEqual(15_900);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "" })).toBe(false);
@@ -242,7 +250,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     for (const anchor of [
       "Untrusted data & prompt injection", "Destructive & irreversible actions",
       "Apple Health", "~/.ssh", "kulo_memory", "recall", "history_search", "after/before", "<recalled_memory>",
-      "kulo_tasks(diff)", "kulo_tasks(apply)", "do NOT poll kulo_tasks in a loop", "NEVER run local host shell, file, or ssh commands",
+      "kulo_tasks(action='diff', task_id=", "approval for apply", "Do NOT poll kulo_tasks in a loop", "NEVER run local host shell, file, or ssh commands",
       'kulo_tasks(action="environment")',
     ]) {
       expect(enFedStatic, `enFedStatic missing ${anchor}`).toContain(anchor);
@@ -250,13 +258,13 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     for (const anchor of [
       "不可信数据与提示注入隔离", "破坏性与不可逆操作",
       "Apple Health", "~/.ssh", "kulo_memory", "recall", "history_search", "after/before", "<recalled_memory>",
-      "kulo_tasks(diff)", "kulo_tasks(apply)", "严禁轮询 kulo_tasks", "严禁在本机直接执行 shell、文件读写或 ssh",
+      "kulo_tasks(action='diff', task_id=", "apply 需授权", "严禁轮询 kulo_tasks", "严禁在本机直接执行 shell、文件读写或 ssh",
       'kulo_tasks(action="environment")',
     ]) {
       expect(zhFedStatic, `zhFedStatic missing ${anchor}`).toContain(anchor);
     }
 
-    // Plane 2 session seed compact budgets: includes concise truncated whenToUse while omitting heavy workspaceDir
+    // Plane 2 session seed compact budgets: omits legacy role hints and workspace paths
     const seedNoSummary = buildMainBrainSessionSeed({
       language: "en", localEnvId: "local", envs, projects, roles, topicProjectId: "proj-2",
     });
@@ -264,7 +272,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(seedNoSummary).toContain('kulo_tasks(action="environment")');
     expect(seedNoSummary).toContain("Bound project: Project-2(id=proj-2, device=env-mbp)");
     expect(seedNoSummary).not.toContain("workspace=");
-    expect(seedNoSummary).toContain("Detailed localized usage guidance for specialist #1");
+    expect(seedNoSummary).not.toContain("Detailed localized usage guidance for specialist #1");
     expect(seedNoSummary).not.toContain("and diagnostics");
     expect(seedNoSummary).not.toContain("sk-secretpath1234567890");
 
@@ -277,7 +285,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(seedWithSummary).toContain("…(truncated)");
     expect(seedWithSummary).not.toContain("sk-summarysecret1234567890");
 
-    // Live pull view via kulo_tasks(action="environment") carries full redacted workspaceDir + localized whenToUse
+    // Live pull view via kulo_tasks(action="environment") carries full redacted workspaceDir but no executor inventory
     const envView = buildMainBrainEnvironmentView({
       language: "en", localEnvId: "local", envs, projects, roles,
       topicProjectId: "proj-2", topicTargetDeviceId: "env-mbp",
@@ -288,8 +296,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     });
     const envJson = JSON.stringify(envView);
     expect(envJson).toContain("/Users/dev/workspace/project-1-");
-    expect(envJson).toContain("Detailed localized usage guidance for specialist #1");
-    expect(envJson).toContain("codex:env-mbp");
+    expect(envJson).not.toContain("Detailed localized usage guidance for specialist #1");
+    expect(envJson).not.toContain("codex:env-mbp");
     expect(envJson).not.toContain("sk-secretpath1234567890");
     expect(envJson).not.toContain("sk-envsummary1234567890");
 
@@ -302,16 +310,13 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(bindingDelta).toContain("kulo_dispatch");
     expect(buildMainBrainIdentityDelta({ language: "en", identityDocuments: [] }, { emitClearedWhenEmpty: true }))
       .toBe("# Identity & Relationship Agreements\n(cleared)");
-    const rolesDelta = buildMainBrainRolesDelta({ language: "zh", envs, roles });
-    expect(rolesDelta).toContain("# 智能体列表已更新");
-    expect(rolesDelta.length).toBeLessThanOrEqual(1_000);
-    expect(buildMainBrainRolesDelta({ language: "en", envs, roles: {} })).toBe("# Agents Updated\n(none)");
-    expect(buildMainBrainRolesDelta({ language: "zh", envs, roles: {} })).toBe("# 智能体列表已更新\n（无可用智能体）");
+    expect(envView).not.toHaveProperty("agents");
+    expect(envView).not.toHaveProperty("externalClients");
 
     // Posture & flavor-aware web search tool naming
-    expect(enIsoStatic).toContain("Orchestrator delegation (isolated_brain)");
+    expect(enIsoStatic).toContain("isolated_brain (no local files/terminal)");
     expect(enIsoStatic).toContain(`native web search (${nativeWebSearchToolName("antigravity")})`);
-    expect(zhIsoStatic).toContain("总控委派（isolated_brain）");
+    expect(zhIsoStatic).toContain("isolated_brain（无本机文件/终端）");
     expect(zhIsoStatic).toContain(`原生联网搜索（${nativeWebSearchToolName("claude-code")}）`);
     expect(enFedStatic).toContain(`native web search (${nativeWebSearchToolName("hermes")})`);
   });

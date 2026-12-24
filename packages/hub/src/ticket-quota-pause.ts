@@ -12,11 +12,14 @@ import type { createWorkerTicketTask } from "./scheduler.js";
 import * as S from "./state.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { checkWorkerModelInTx } from "./worker-model-runtime.js";
-import { cloneDurable, isTicketClosed, resolveTicketExecMode, resolveWorkerEffectiveModel, sha256Hex, stagedInfoOf, type WorkerModelSelection } from "./ticket-card-view.js";
+import { cloneDurable, isTicketClosed, resolveTicketExecMode, resolveWorkerEffectiveModel, sha256Hex, stagedInfoOf, ticketResultDelivery, type WorkerModelSelection } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
+import { workerFollowUpBlock } from "./ticket-handoff.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
 import { assertTicketOperationInTx, pendingTicketResult, safeTicketCard, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
 import { workerRelayKey } from "./scheduler-relay.js";
+import { bindStagedReviewInTx, originalReviewIntent, requestedAgainInTx, requestedReviewInTx, reviewable } from "./staged-review.js";
+import type { TurnContextReader } from "./hub-kernel-ports.js";
 import { abortTicketConversations } from "./ticket-stop.js";
 import type { ApplyStagedChangesParams } from "./tools-router.js";
 import { recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
@@ -28,6 +31,12 @@ function fail(status: number, code: string, msg: string): never {
 }
 const isResumable = (t: Readonly<P.TicketRecord>) =>
   (t.status === "waiting" && t.waiting?.reason === "quota") || Boolean(t.runHealthStuck);
+
+function assertWorkerCanResume(t: Readonly<P.TicketRecord>) {
+  if (workerFollowUpBlock(t)) {
+    fail(409, "worker_session_resume_unsupported", "该客户端不支持恢复原会话，任务未重新执行。请先核对已有结果和已执行的操作，再决定是否另行派单。");
+  }
+}
 
 export function sanitizeTicketQuotaText(raw: string | undefined, redact?: (t: string) => string, maxLen = QUOTA_PAUSE_ERROR_MAX_CHARS) {
   const apply = (v: string) =>
@@ -61,7 +70,8 @@ export function classifyQuotaPauseFromUnanswered(i: {
   redact?: (text: string) => string; now: number;
 }): P.TicketQuotaPause | undefined {
   if (!i.unansweredReason) return undefined;
-  const eff = i.defaultModel
+  const member = i.ticket.memberExecution?.assistant;
+  const eff = member ? { provider: member.defaultProvider, modelId: member.defaultModel } : i.defaultModel
     ? resolveWorkerEffectiveModel({ ticket: i.ticket, rolePreset: i.rolePreset, defaultModel: i.defaultModel })
     : { provider: i.ticket.providerOverride ?? nonEmpty(i.rolePreset?.provider), modelId: i.ticket.modelOverride ?? nonEmpty(i.rolePreset?.modelId) ?? "" };
   return buildQuotaPause(classifyQuotaKind(i.unansweredReason, i.unansweredDetail, eff.modelId || undefined, "builtin"), { provider: eff.provider || undefined, modelId: eff.modelId || undefined }, i.unansweredDetail, i.redact, i.now);
@@ -70,9 +80,11 @@ export function classifyQuotaPauseFromUnanswered(i: {
 export function classifyQuotaPauseFromExternalFailure(i: {
   ticket: Readonly<P.TicketRecord>; error?: string; externalClientId?: string; redact?: (text: string) => string; now: number;
 }): P.TicketQuotaPause | undefined {
-  const modelId = i.ticket.externalExecution?.modelId ?? i.ticket.modelOverride;
-  const clientId = nonEmpty(i.externalClientId) || P.parseDirectExternalClientRoleId(i.ticket.role)
-    || (i.ticket.externalExecution ? P.externalClientConnectionId(i.ticket.externalExecution.binding) : undefined);
+  const member = i.ticket.memberExecution;
+  const modelId = member ? member.assistant.mainBrain?.modelId : i.ticket.externalExecution?.modelId ?? i.ticket.modelOverride;
+  const clientId = member ? member.assistant.mainBrain?.clientId
+    : nonEmpty(i.externalClientId) || P.parseDirectExternalClientRoleId(i.ticket.role)
+      || (i.ticket.externalExecution ? P.externalClientConnectionId(i.ticket.externalExecution.binding) : undefined);
   return buildQuotaPause(classifyQuotaKind("model_error", i.error, modelId, "external"), { externalClientId: clientId, modelId: modelId || undefined }, i.error, i.redact, i.now);
 }
 
@@ -115,7 +127,7 @@ export class TicketQuotaResumeService {
 
   #card(t: Readonly<P.TicketRecord>) {
     const cfg = this.d.liveSettings.get();
-    return S.toTicketCardView(t, cfg.roles, cfg.externalClients);
+    return S.toTicketCardView(t, t.memberExecution ? {} : cfg.roles, cfg.externalClients);
   }
 
   async #replayReceipt(r: Readonly<DR.DeliveryReceipt>, ctx: Context) {
@@ -166,11 +178,34 @@ export class TicketQuotaResumeService {
     await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
     await TD.assertTicketProjectAuthorized(d.projects, d.envManager, t, ctx, { checkRevision: true, bindingMsg: "项目位置或授权已变更，请创建新任务。" });
 
-    const rolePreset = cfg.roles[t.role];
+    const member = t.memberExecution?.assistant;
+    const rolePreset = member ? undefined : cfg.roles[t.role];
     let extClientToRefresh: string | undefined;
     let extThinking: { apply: boolean; value?: string } = { apply: false };
     let modelChanged = false;
-    if (t.externalExecution) {
+    if (member) {
+      // Validate before aborting a stuck run. The member grant pins both
+      // the provider account and model; a retry must not rewrite either.
+      const mb = member.mainBrain;
+      if ((reqP && reqP !== (mb ? mb.clientId : member.defaultProvider))
+        || (reqM && reqM !== (mb?.modelId ?? member.defaultModel))
+        || (reqT && reqT !== (mb?.thinkingLevel ?? member.thinkingLevel))) {
+        fail(409, "member_binding_conflict", "恢复原工作需使用原成员的模型与账号。请用原设置重试。");
+      }
+      await d.harness.commit(tx => checkWorkerModelInTx(tx, d.envManager, t), ctx);
+      if (mb) {
+        if (isQuotaPaused && t.externalExecution && P.isQuotaSupportedExternalAgentKind(t.externalExecution.binding.kind)) {
+          extClientToRefresh = mb.clientId;
+        }
+      } else {
+        try {
+          resolveModelThinkingSelection(d.models, member.defaultProvider || d.ports.fallbackProviderId,
+            member.defaultModel, member.thinkingLevel, { ...cfg.model, customProviders: cfg.model.customProviders ?? [] });
+        } catch (e) {
+          fail(400, "invalid_model", e instanceof Error ? e.message : "原成员模型已不可用。");
+        }
+      }
+    } else if (t.externalExecution) {
       const ext = t.externalExecution;
       if (ext.modelRequirement) {
         if (input.modelId !== undefined && input.modelId !== ext.modelRequirement.modelId) {
@@ -218,6 +253,8 @@ export class TicketQuotaResumeService {
       modelChanged = (nextEff.provider ?? d.ports.fallbackProviderId) !== (prevEff.provider ?? d.ports.fallbackProviderId) || nextEff.modelId !== prevEff.modelId;
     }
 
+    // A stuck worker must not be interrupted for a follow-up it cannot receive.
+    assertWorkerCanResume(t);
     let releaseCleanup = Boolean(t.cleanupPending);
     if (t.status === "running" || t.status === "pausing") {
       await abortTicketConversations(d.harness, t, snap, t.activeTaskId, ctx);
@@ -249,7 +286,8 @@ export class TicketQuotaResumeService {
         await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
         return { card: this.#card(live), resumed: false, created: false, updatedTicket: undefined as P.TicketRecord | undefined };
       }
-      if (live.externalExecution) {
+      assertWorkerCanResume(live);
+      if (!live.memberExecution && live.externalExecution) {
         if (reqM !== undefined) live.modelOverride = live.externalExecution.modelId = reqM;
         if (extThinking.apply) {
           if (extThinking.value !== undefined) live.thinkingOverride = live.externalExecution.thinkingLevel = extThinking.value;
@@ -258,13 +296,13 @@ export class TicketQuotaResumeService {
             delete live.externalExecution.thinkingLevel;
           }
         }
-      } else {
+      } else if (!live.memberExecution) {
         if (reqP !== undefined) live.providerOverride = reqP;
         if (reqM !== undefined) live.modelOverride = reqM;
         if (reqT !== undefined) live.thinkingOverride = reqT;
       }
       const now = Date.now();
-      const preserveEsc = !live.externalExecution && reqP === undefined && reqM === undefined && !live.providerOverride && !live.modelOverride && live.modelEscalation?.runEpoch === live.runEpoch;
+      const preserveEsc = !live.memberExecution && !live.externalExecution && reqP === undefined && reqM === undefined && !live.providerOverride && !live.modelOverride && live.modelEscalation?.runEpoch === live.runEpoch;
       delete live.quotaPause;
       delete live.runHealthStuck;
       if (!preserveEsc) delete live.modelEscalation;
@@ -293,6 +331,7 @@ export class TicketQuotaResumeService {
 
 type StagedApplyDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "delivery" | "runtimeGates"> & {
   actionConfirmations: KuloActionConfirmations; workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
+  turnContext: TurnContextReader;
 };
 
 function filterStagedDiff(prev: P.StagedWorkspaceDiffSummary, appliedSet: ReadonlySet<string>): P.StagedWorkspaceDiffSummary {
@@ -314,6 +353,25 @@ function filterStagedDiff(prev: P.StagedWorkspaceDiffSummary, appliedSet: Readon
   };
 }
 
+// computeStagedDiff hashes every changed entry. Only the empty set produces this digest.
+const emptyStagedDigest = sha256Hex("");
+function verifiedEmptyDiff(d?: P.StagedWorkspaceDiffSummary) {
+  const empty = (v: unknown) => Array.isArray(v) && v.length === 0;
+  return d?.hasChanges === false && d.digest === emptyStagedDigest && d.truncated === false && d.unifiedPreview === ""
+    && [d.added, d.modified, d.deleted, d.conflictFiles].every(empty)
+    && [d.emptyDirsAdded, d.emptyDirsDeleted, d.modeChanged, d.sensitivePaths, d.autoExecPaths].every(v => v === undefined || empty(v));
+}
+
+function clearedEmptyRun(t: Readonly<P.TicketRecord>) {
+  const e = t.externalExecution, delivery = ticketResultDelivery(t);
+  if (!t.projectId || t.status !== "ready" || t.latestReport?.state !== "ready" || t.cleanupPending !== false ||
+      t.activeTaskId !== undefined || (delivery !== "submitted" && delivery !== "inline") ||
+      e?.workspaceMode !== "staged" || e.uncertainReason || e.readOnlyViolation ||
+      e.stagedAppliedAt !== undefined || e.stagedCwd !== undefined || !verifiedEmptyDiff(e.stagedDiff) ||
+      e.runId !== `kulo:external:${t.id}:${t.runEpoch}`) return;
+  return e.runId;
+}
+
 export class TicketStagedApplyService {
   constructor(private readonly d: StagedApplyDeps) {}
 
@@ -326,10 +384,18 @@ export class TicketStagedApplyService {
       fail(409, "project_binding_changed", "项目目录或授权版本已变化，请创建新任务。");
     }
     const fresh = Boolean(t.workspaceStaging?.appliedAt || t.workspaceStaging?.discardedAt);
-    return this.d.envManager.prepareStagedWorkspace(t.envId, compact({
+    const prepared = await this.d.envManager.prepareStagedWorkspace(t.envId, compact({
       taskId: t.id, projectId: proj.id, sourceDir: proj.workspaceDir, directoryId: proj.directoryId,
       grantRevision: proj.grantRevision, fresh: fresh ? true : undefined,
     }));
+    // Built-in Env stages under <grant scratch>/staged/<task>. ACP uses
+    // <grant scratch>/<task>/staged and has a separate receipt validator.
+    const path = TD.pathApiForPlatform(proj.platform);
+    if (!proj.scratchRoot || !path.isAbsolute(proj.scratchRoot)
+      || prepared.stagedCwd !== path.join(proj.scratchRoot, "staged", t.id)) {
+      fail(409, "staged_workspace_changed", "暂存目录与本次项目授权不符，未写入文件。");
+    }
+    return prepared;
   }
 
   async inspectBuiltInStagedDiffSummary(t: Readonly<P.TicketRecord>): Promise<P.StagedWorkspaceDiffSummary | undefined> {
@@ -366,47 +432,80 @@ export class TicketStagedApplyService {
     return info.kind === "builtin" && info.active ? tryDiscard(() => this.d.envManager.discardStagedWorkspace(t.envId, t.id, t.projectId)) : false;
   }
 
-  async applyStagedChangesFromTool(params: ApplyStagedChangesParams, source: { conversationId: number; callId: string }, ctx: Context = BG) {
+  async requestUserReviewIfNeeded(ticketId: string, key: string, ctx: Context = BG) {
+    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    if (!t?.memberExecution?.sourceEntryId || !t.originConversationId || !S.hasPendingWorkspaceApply(t) ||
+        !await this.d.harness.commit(tx => requestedReviewInTx(tx, t, key), ctx)) return;
+    const commandId = `staged-review:${ticketId}:${t.runEpoch}:${key}`;
+    const source = { conversationId: t.originConversationId, callId: commandId };
+    await this.d.delivery.queueTicket(ticketId, () => this.#requestReview({ ticketId, commandId }, source, ctx, key));
+  }
+
+  applyStagedChangesFromTool(params: ApplyStagedChangesParams, source: { conversationId: number; callId: string }, ctx: Context = BG) {
+    return this.d.delivery.queueTicket(params.ticketId, () => this.#requestReview(params, source, ctx));
+  }
+
+  async #requestReview(params: ApplyStagedChangesParams, source: { conversationId: number; callId: string }, ctx: Context, relayKey?: string) {
     const d = this.d;
     const st = await d.harness.snapshot(S.KuloStateDoc, ctx);
     const t = st?.tickets[params.ticketId];
     const info = t ? stagedInfoOf(t) : { active: false as const };
     if (!t || !info.kind) fail(409, "staged_unavailable", "该任务没有可供应用的隔离副本。");
-    if (info.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+    if (params.originConversationId !== undefined && params.originConversationId !== source.conversationId) {
+      fail(403, "ticket_scope_denied", "不能跨会话申请合并其他对话的任务变更。");
+    }
     await d.harness.commit((tx) => assertTicketOperationInTx(tx, t, source.conversationId), ctx);
+    if (info.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
     // Only the user's explicit confirmation can apply a staged copy. A second
     // model call without askUser must not bypass the pending decision.
     if (P.isEffectiveExternalReadOnly(t)) fail(403, "staged_read_only", "只读任务不能应用暂存变更。");
-    if (S.isTicketUnfinished(t) || isTicketClosed(t) || t.cleanupPending) fail(409, "staged_unavailable", "当前任务尚不能应用暂存变更。");
-    const stagedDiff = info.diff?.digest ? info.diff : await this.inspectStagedDiff(t.id, undefined, ctx);
-    const expectedDigest = stagedDiff.digest;
-    if (!expectedDigest || !/^[a-f0-9]{64}$/.test(expectedDigest)) {
-      fail(409, "staged_digest_unavailable", "执行设备尚不支持核对暂存内容，请升级后重新确认。");
-    }
+    if (!reviewable(t)) fail(409, "staged_unavailable", "当前任务尚不能应用暂存变更。");
     const sel = params.paths?.length ? new Set(params.paths) : undefined;
-    const sensitivePaths = (stagedDiff?.sensitivePaths ?? []).filter((e) => !sel || sel.has(e));
-    const conflictFiles = (stagedDiff?.conflictFiles ?? []).filter((e) => !sel || sel.has(e));
-    const fingerprint = stagedApplyFingerprint({
-      ticketId: t.id, runEpoch: t.runEpoch, expectedDigest, paths: params.paths, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
-    });
-    const existing = await d.actionConfirmations.lookup(source.conversationId, "staged_apply", fingerprint, ctx);
-    if (existing?.status === "approved") {
-      const applied = await this.applyStagedChanges({ ...params, expectedRunEpoch: t.runEpoch, expectedDigest }, ctx);
-      await d.actionConfirmations.markExecuted(existing.id, ctx);
-      return applied;
+    const version = (diff: P.StagedWorkspaceDiffSummary) => {
+      if (!diff.hasChanges) fail(409, "staged_unavailable", "没有待应用的修改。");
+      if (!diff.digest || !/^[a-f0-9]{64}$/.test(diff.digest)) {
+        fail(409, "staged_digest_unavailable", "执行设备尚不支持核对暂存内容，请升级后重新确认。");
+      }
+      const payload = compact({
+        kind: "staged_apply" as const, ticketId: t.id, runEpoch: t.runEpoch, expectedDigest: diff.digest, commandId: params.commandId,
+        paths: sel ? [...sel] : undefined, allowConflicts: Boolean(params.allowConflicts),
+        sensitivePaths: (diff.sensitivePaths ?? []).filter(path => !sel || sel.has(path)),
+        conflictFiles: diff.conflictFiles.filter(path => !sel || sel.has(path)),
+      });
+      return { payload, fingerprint: stagedApplyFingerprint(payload) };
+    };
+    let target = version(info.diff?.digest ? info.diff : await this.inspectStagedDiff(t.id, undefined, ctx));
+    const bound = t.stagedReview?.runEpoch === t.runEpoch ? await d.actionConfirmations.getById(t.stagedReview.requestId, ctx)
+      : await d.actionConfirmations.lookup(source.conversationId, "staged_apply", target.fingerprint, ctx);
+    if (bound && bound.fingerprint !== target.fingerprint && (bound.status === "pending" || bound.status === "pending_orchestrator")) {
+      fail(409, "staged_review_pending", "本次修改已有确认请求，请先处理原申请。");
+    }
+    // Only a fresh, explicit user turn may ask again. A tool call never consumes
+    // a prior approval, including one whose write failed or was interrupted.
+    const resolved = bound?.status === "denied" || bound?.status === "approved";
+    const held = !relayKey && !bound && await d.harness.commit(tx => originalReviewIntent(tx, t), ctx) === "hold";
+    let renewal: { entryId: number; after: number } | undefined;
+    if (resolved || held || t.stagedReview?.declinedAt) {
+      const turn = TD.normalizeModelOriginTurn(params.originTurn, source.conversationId, params.originToolTaskId);
+      const entryId = turn ? turn.inputEntryIds.length === 1 ? turn.inputEntryIds[0] : undefined
+        : params.originToolTaskId ? (await d.turnContext.currentControlInput(source.conversationId, ctx, params.originToolTaskId))?.id : undefined;
+      const after = t.stagedReview?.declinedAt ?? bound?.resolvedAt ?? t.createdAt;
+      if (relayKey || !entryId || !await d.harness.commit(tx => requestedAgainInTx(tx, t, entryId, after), ctx)) {
+        return { status: "staged_review_closed", ticketId: t.id, message: "修改已保留。请等待用户明确要求重新申请。" };
+      }
+      renewal = { entryId, after };
+      target = version(await this.inspectStagedDiff(t.id, undefined, ctx));
     }
     const topicId = st?.conversationToTopic?.[String(source.conversationId)];
-    const built = buildStagedApplyConfirmCard({ ticketId: t.id, sensitivePaths, conflictFiles, allowConflicts: Boolean(params.allowConflicts) });
-    const { confirmation } = await d.actionConfirmations.ensurePendingCard(compact({
+    const { sensitivePaths, conflictFiles } = target.payload;
+    const built = buildStagedApplyConfirmCard({ ...target.payload, title: this.#redact(t.title) });
+    const { confirmation } = await d.actionConfirmations.ensurePendingCard({
       conversationId: source.conversationId, topicId: topicId || undefined, ticketId: t.id, callId: source.callId,
-      kind: "staged_apply" as const, fingerprint, cardInput: built.input, logicalIds: built.logicalIds,
-      payload: compact({
-        kind: "staged_apply" as const, ticketId: t.id, runEpoch: t.runEpoch, expectedDigest, commandId: params.commandId,
-        paths: params.paths?.length ? [...params.paths] : undefined, allowConflicts: Boolean(params.allowConflicts), sensitivePaths, conflictFiles,
-      }),
-    }), ctx);
+      kind: "staged_apply", ...target, cardInput: built.input, logicalIds: built.logicalIds,
+      bindInTx: (tx, request) => bindStagedReviewInTx(tx, t, request, relayKey, renewal),
+    }, ctx);
     const applyToolName = P.isMainBrainProviderId((t.relayAssistant ?? (await d.harness.snapshot(KuloSettingsDoc, ctx))?.model)?.mainBrain?.provider)
-      ? "kulo_tasks(action='apply')"
+      ? `kulo_tasks(action='apply', task_id=${JSON.stringify(t.id)})`
       : "kulo_apply_staged_changes";
     return {
       status: "awaiting_user_confirmation", cardId: confirmation.cardId, requestId: confirmation.id, ticketId: t.id, sensitivePaths, conflictFiles,
@@ -432,7 +531,30 @@ export class TicketStagedApplyService {
       fail(503, "device_offline", "执行设备离线，暂时无法读取隔离副本差异。");
     }
     if (info.kind === "external") {
-      const res = await d.envManager.requestExternalAgent(t.envId, compact({ operation: "diff" as const, taskId: t.id, filePath: filePath?.trim() || undefined }));
+      const path = filePath?.trim() || undefined;
+      let res: P.ExternalAgentResponse;
+      try {
+        res = await d.envManager.requestExternalAgent(t.envId, compact({ operation: "diff" as const, taskId: t.id, filePath: path }));
+      } catch (err) {
+        // Automatic discard is best-effort, so a surviving workspace always wins.
+        // A ticket summary can outlive its epoch. Cross-check the Env's final receipt.
+        const runId = clearedEmptyRun(t);
+        if (path || !runId || !(err instanceof Error) || err.message !== "Staged workspace unavailable") throw err;
+        const verify = () => d.harness.commit(async tx => {
+          await assertTicketOperationInTx(tx, t);
+          const live = (await tx.doc(S.KuloStateDoc)).tickets[t.id];
+          if (!live || clearedEmptyRun(live) !== runId || live.externalExecution?.sessionId !== t.externalExecution?.sessionId) throw err;
+        }, ctx);
+        await verify();
+        const receipt = await d.envManager.requestExternalAgent(t.envId, { operation: "inspect", runId, afterSequence: t.externalExecution?.lastSequence });
+        const run = TD.assertExternalRunMatch(receipt, runId, t, t.runEpoch);
+        if (run.state !== "completed" || run.quiescent !== true || run.error !== undefined || run.uncertainReason ||
+            run.readOnlyViolation || run.pendingReports?.length || !run.stagedCwd ||
+            run.sessionId !== t.externalExecution?.sessionId || !verifiedEmptyDiff(run.stagedDiff)) throw err;
+        await verify();
+        return { digest: emptyStagedDigest, hasChanges: false, added: [], modified: [], deleted: [], conflictFiles: [],
+          unifiedPreview: "", truncated: false, diff: "" };
+      }
       if (res.type !== "diff") throw new Error("客户端未返回有效的差异结果。");
       await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
       return redactCredentialData(res.diff, this.#redact);
@@ -531,6 +653,15 @@ export class TicketStagedApplyService {
         cur.updatedAt = now;
       }, ctx);
       if (unlocked) d.runtimeGates.resumeIfNotRecovering();
+      // A user can also apply the reviewed version from the task detail.
+      // Retire the matching card without reusing its approval or dispatching again.
+      if (params.originConversationId === undefined && t.stagedReview?.runEpoch === t.runEpoch &&
+          !t.stagedReview.declinedAt && t.stagedReview.digest === params.expectedDigest) {
+        await d.actionConfirmations.resolveProgrammatically(t.stagedReview.requestId, {
+          status: applied.cleanedUp ? "approved" : "denied",
+          resultSummary: applied.cleanedUp ? "已在任务详情应用" : "修改已变化，请重新查看差异",
+        }, ctx);
+      }
       await d.runtimeGates.broadcastTickets(ctx);
       const appliedTicket = (await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[params.ticketId];
       if (appliedTicket) {

@@ -525,6 +525,12 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
       "node_modules/@kulo/recovery/dist/index.js": "export const readReleaseManifest = async () => ({}); export const verifyRelease = async () => {};\n",
     });
     const realHubReq = createRequire(urlPath("../packages/hub/package.json"));
+    const cipherPkg = "better-sqlite3-multiple-ciphers";
+    const cipherRoot = path.dirname(realHubReq.resolve(`${cipherPkg}/package.json`));
+    const cipherDest = j(piStage, "node_modules", cipherPkg);
+    for (const sub of ["package.json", "lib", "prebuilds"]) {
+      fs.cpSync(j(cipherRoot, sub), j(cipherDest, sub), { recursive: true });
+    }
     const realPiDurRoot = path.resolve(path.dirname(realHubReq.resolve("@earendil-works/pi-durable/images/pi-images/node")), "../../..");
     const realPiImgRoot = path.dirname(createRequire(j(realPiDurRoot, "package.json")).resolve("@earendil-works/pi-images/pi-images.wasm"));
     fs.cpSync(realPiDurRoot, piDurDir, { recursive: true });
@@ -1883,7 +1889,7 @@ describe("desktop runtime with real Node backend", () => {
 
   let [sharedDir, tsconfigPath, sharedWebDir] = ["", "", ""];
   const tsxImport = createRequire(import.meta.url).resolve("tsx");
-  const runtimeTs = fileURLToPath(new URL("../packages/desktop/src/runtime.ts", import.meta.url));
+  const runtimeTs = fileURLToPath(new URL("./helpers/desktop-runtime.ts", import.meta.url));
   const runtimeDist = fileURLToPath(new URL("../packages/desktop/dist/runtime.js", import.meta.url));
   const lanIp = Object.values(os.networkInterfaces()).flat().find((e) => e && !e.internal && e.family === "IPv4")?.address;
   const getDevs = async (api: HubApiClient) => (await api.get<DevicesResp>("/api/devices")).data;
@@ -1930,7 +1936,7 @@ describe("desktop runtime with real Node backend", () => {
     return { url: `http://127.0.0.1:${port}`, state, close };
   }
 
-  function startRuntime(existingDataDir?: string, fault?: Fault) {
+  function startRuntime(existingDataDir?: string, fault?: Fault, freshStore = false) {
     const owned: string[] = [];
     const mk = (p: string) => {
       const d = mkDir(p);
@@ -1949,7 +1955,7 @@ describe("desktop runtime with real Node backend", () => {
       const preload = `process.on("message",m=>{if(m?.type!=="test-runtime-failure")return\nconst e=new Error("intentional backend failure "+m.token)\n${body}})`;
       execArgv.push("--import", `data:text/javascript,${encodeURIComponent(preload)}`);
     }
-    const child = fork(runtimeTs, [], {
+    const child = fork(runtimeTs, freshStore ? ["--fresh-test-store"] : [], {
       execPath: process.execPath, execArgv, cwd, stdio: ["ignore", "pipe", "pipe", "ipc"],
       env: {
         ...process.env, TSX_TSCONFIG_PATH: tsconfigPath, KULO_DESKTOP_DATA_DIR: dataDir,
@@ -2047,6 +2053,44 @@ describe("desktop runtime with real Node backend", () => {
         [{ code: 0, signal: null }, false, false]);
       await rej(fetch(`${r.url}/api/health`));
     }), 30_000);
+
+  it("recovers encrypted desktop data through the private unlock channel and reopens silently", () =>
+    withReady(async ({ rt, r, api }) => {
+      const prefs = "/api/collaboration/preferences";
+      is((await api.put(prefs, { revision: 0, text: "before restart" })).status, 200);
+      const request = async (action: string, body: string | Uint8Array) => fetch(new URL("/api/data/key/" + action, r.url), {
+        method: "POST", headers: { authorization: "Bearer " + r.token,
+          "content-type": typeof body === "string" ? "application/json" : "application/octet-stream" }, body,
+      });
+      const { data: initial } = await api.get<{ version: string }>("/api/data/status");
+      const downloaded = await request("start", JSON.stringify({ rotate: false, version: initial.version }));
+      is(downloaded.status, 200);
+      const bytes = new Uint8Array(await downloaded.arrayBuffer());
+      const path = j(rt.outsideDir, "desktop.kulokey");
+      fs.writeFileSync(path, bytes, { mode: 0o600 });
+      try { is((await request("confirm", bytes)).status, 200); }
+      finally { bytes.fill(0); }
+      await rt.stopClean();
+      for (const expected of [[false, true], []]) {
+        const next = startRuntime(rt.dataDir, undefined, true);
+        const prompts: boolean[] = [];
+        next.child.on("message", (m: { type?: string; id: number; failed: boolean }) => {
+          if (m.type !== "data-unlock") return;
+          prompts.push(m.failed);
+          const choice = prompts.length > expected.length ? { action: "exit" }
+            : { action: "file", path: prompts.length === 1 ? path + ".missing" : path };
+          next.child.send({ type: "data-unlock-response", id: m.id, choice });
+        });
+        try {
+          const ready = await next.ready;
+          eq(prompts, expected);
+          const restored = createHubApiClient(ready.url, ready.token);
+          mo((await restored.get(prefs)).data, { text: "before restart" });
+          await next.stopClean();
+          is(next.output().includes(path), false);
+        } finally { await next.cleanup(); }
+      }
+    }), 60_000);
 
   it.concurrent("reuses loopback origin/token on restart and toggles LAN join installer", () =>
     withReady(async ({ rt: r1, r: ready1, api: api1, paths }) => {

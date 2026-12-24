@@ -28,12 +28,12 @@ export const BLOCK_MODULE: Record<P.SettingsBlockName, P.SettingsAssistantModule
   model: "models", executor: "workers", roles: "workers", presentation: "identity", identity: "identity",
 };
 const SECTION_BLOCKS: Partial<Record<string, readonly P.SettingsBlockName[]>> = {
-  current: ["model", "executor", "roles", "identity", "presentation"],
-  models: ["model"], workers: ["executor", "roles"], identity: ["identity", "presentation"],
+  current: ["model", "executor", "identity", "presentation"],
+  models: ["model"], workers: ["executor"], identity: ["identity", "presentation"],
 };
 const BLOCK_FIELDS: Partial<Record<P.SettingsBlockName, readonly string[]>> = {
   model: ["defaultProvider", "defaultModel", "thinkingLevel"],
-  executor: ["maxConcurrentWorkers", "maxSubagentsPerTicket", "watchdogMinutes", "paused", "completedTaskDisplayHours", "autoArchiveEnabled", "autoArchiveDays"],
+  executor: ["maxConcurrentWorkers", "watchdogMinutes", "paused", "completedTaskDisplayHours", "autoArchiveEnabled", "autoArchiveDays"],
   presentation: ["agentName", "userName"],
 };
 const FIELD_LABELS: Record<string, string> = {
@@ -189,14 +189,15 @@ export const formatSettingsChangeLine = (
   return `${block === "roles" ? `${roles[key.split(".")[0]!]?.label ?? "角色"} · ` : ""}${FIELD_LABELS[leaf] ?? key}：${displayVal(before, leaf)} → ${displayVal(after, leaf)}`;
 };
 
-export function parseSettingsUpdateChanges(block: P.SettingsBlockName, rawChanges: string, roles: Record<string, P.RolePreset>) {
+const legacyRoleMessage = "旧角色已停用，请在 Agent 设置中选择成员和模型。";
+
+export function parseSettingsUpdateChanges(block: P.SettingsBlockName, rawChanges: string, _roles?: Record<string, P.RolePreset>) {
+  if (block === "roles") throw new Error(legacyRoleMessage);
   if (rawChanges.length > 8000) throw new Error("设置变更过长。");
   const changes = asRecord(JSON.parse(rawChanges));
   if (!changes || !Object.keys(changes).length) throw new Error("无效的设置变更。");
   for (const [key, value] of Object.entries(changes)) {
-    const ok = block === "roles"
-      ? /^[a-zA-Z0-9_-]+\.(?:label|whenToUse|prompt|enabled|readOnly|allowSubagents|provider|modelId|thinkingLevel)$/.test(key)
-      : BLOCK_FIELDS[block]?.includes(key);
+    const ok = BLOCK_FIELDS[block]?.includes(key);
     if (!ok || key.split(".").some((p) => p === "__proto__" || p === "constructor" || p === "prototype")) throw new Error("该设置请通过页面中的专用操作修改。");
     if (value !== null && !["string", "number", "boolean"].includes(typeof value)) throw new Error("设置值必须为文本、数字或开关。");
     const name = key.split(".").at(-1)!;
@@ -207,27 +208,14 @@ export function parseSettingsUpdateChanges(block: P.SettingsBlockName, rawChange
     const exp = BOOL_FIELDS.has(name) ? "boolean" : NUM_FIELDS.has(name) ? "number" : "string";
     if (typeof value !== exp || (typeof value === "number" && !Number.isFinite(value))) throw new Error(`设置字段 ${FIELD_LABELS[name] ?? name} 的类型无效。`);
   }
-  if (block === "roles" && Object.keys(changes).some((k) => roles[k.split(".")[0]!]?.external)) {
-    throw new Error("外部智能体请使用当前智能体页面的专用接入工具修改。");
-  }
   return changes;
 }
 
 export function validateSettingsModelChange(
-  block: "model" | "roles", changes: Record<string, unknown>, defaults: P.ModelGatewayConfig,
-  roles: Record<string, P.RolePreset>, providers: readonly P.ProviderCatalogItem[],
+  changes: Record<string, unknown>, defaults: P.ModelGatewayConfig, providers: readonly P.ProviderCatalogItem[],
 ) {
-  const targets: Array<[string | undefined, string, string | undefined]> = block === "model"
-    ? [[(changes.defaultProvider ?? defaults.defaultProvider) as string | undefined, (changes.defaultModel ?? defaults.defaultModel) as string, changes.thinkingLevel as string | undefined]]
-    : [...new Set(Object.keys(changes).filter((k) => /\.(?:provider|modelId|thinkingLevel)$/.test(k)).map((k) => k.split(".")[0]!))].map((rid) => {
-        const role = roles[rid];
-        if (!role) throw new Error("角色不存在。");
-        return [
-          ((changes[`${rid}.provider`] ?? role.provider) as string | undefined) || defaults.defaultProvider,
-          ((changes[`${rid}.modelId`] ?? role.modelId) as string | undefined) || defaults.defaultModel,
-          changes[`${rid}.thinkingLevel`] as string | undefined,
-        ];
-      });
+  const targets: Array<[string | undefined, string, string | undefined]> =
+    [[(changes.defaultProvider ?? defaults.defaultProvider) as string | undefined, (changes.defaultModel ?? defaults.defaultModel) as string, changes.thinkingLevel as string | undefined]];
   for (const [pid, mid, thinking] of targets) {
     if (!mid) {
       if (thinking && thinking !== "auto") throw new Error("请先选择模型再调整思考强度。");
@@ -236,7 +224,7 @@ export function validateSettingsModelChange(
     }
     const effId = pid || (!defaults.gatewayDisabled ? "kulo-gateway" : "");
     const p = effId ? providers.find((e) => e.id === effId) : undefined;
-    const m = p?.models.find((e) => e.id === mid);
+    const m = p?.configuredModels?.find((e) => e.id === mid) ?? p?.models.find((e) => e.id === mid);
     if (!p || !m) throw new Error("请选择已有连接中的有效模型；新模型请先通过模型配置卡片添加并保存。");
     if (!p.authenticated) throw new Error("请先在模型连接中完成认证。");
     if (thinking && thinking !== "auto" && !m.supportedThinkingLevels.includes(thinking)) throw new Error("所选模型不支持这个思考强度。");
@@ -412,7 +400,7 @@ export async function readSettingsSection(
     await commitSettingsDoc(rt.host.harness, (state) => rt.recordRevs(state, fromMain, callerConvId, revs));
   }
   const models = async () => ({ settings: s.blocks.model, providers: await rt.host.providers() });
-  const workers = { executor: s.blocks.executor, roles: s.blocks.roles };
+  const workers = { executor: s.blocks.executor };
   const identity = { presentation: s.blocks.presentation, identity: s.blocks.identity };
   const machines = () => ({ ...rt.host.deviceController?.()?.view(ctx?.clientId), machines: rt.host.envs() });
   const cid = ctx?.clientId;
@@ -429,7 +417,7 @@ export async function readSettingsSection(
     }
     case "capabilities": return rt.host.workspaceRead?.(cid ?? "main-chat") ?? { unavailable: true };
     case "connections": return rt.host.connections?.snapshot(cid) ?? { unavailable: true };
-    case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Scheduled tasks are created from main chat conversations and can be inspected, stopped, or removed on the Scheduled Tasks page." } : { unavailable: true };
+    case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Use Orchestrator or the ongoing tasks page to manage schedules, subscriptions and check-ins." } : { unavailable: true };
     case "archives": {
       const topics = (await rt.host.harness.snapshot(KuloStateDoc, BG))?.topics ?? {};
       return { conversations: Object.values(topics).filter((t) => t.archived && !t.deletedAt && !t.master && t.id !== "root") };
@@ -631,6 +619,9 @@ export async function executeSettingsDecision(
     const undo = decision === "undo" && view.status === "applied" && view.canUndo;
     const confirm = decision === "confirm" && view.status === "pending" && view.requiresConfirmation;
     if (!undo && !confirm) return;
+    // A card saved by the previous release may still be dismissed or read.
+    // Confirmation and undo both write settings, even without a new tool call.
+    if (action.block === "roles") throw new Error(legacyRoleMessage);
     rt.assertWritable(action.block!, clientId);
     const doc = await tx.doc(KuloSettingsDoc);
     const block = action.block!;

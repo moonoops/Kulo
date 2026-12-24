@@ -29,6 +29,9 @@ import * as MP from "./model-metadata-parser.js";
 import { KuloModelMetadataRegistry, type ModelMetadataRegistryOptions } from "./model-metadata-registry.js";
 import * as PC from "./provider-connections.js";
 import { fetchLiveProviderModels, supportsApiModelDiscovery, type RawDiscoveredModel } from "./provider-discovery.js";
+import { newOAuthAccountId, oauthAccountBase, oauthAccountName, oauthAccountProvider, withOAuthAccountNames } from "./subscription-accounts.js";
+import { withSubscriptionCatalog } from "./subscription-catalog.js";
+import { withGoSessions } from "./opencode-go.js";
 import { VERTEX_PUBLIC_CATALOG_URL } from "./vertex-public-catalog.js";
 
 export {
@@ -138,6 +141,7 @@ function apiKeyForOrigin(cred: Credential | undefined, baseUrl: string): string 
 
 interface InternalOAuthSession {
   sessionId: string; providerId: string; status: "pending" | "completed" | "failed" | "cancelled";
+  catalog?: AbortController;
   authUrl?: string; instructions?: string;
   deviceCode?: { userCode: string; verificationUri: string; expiresInSeconds?: number };
   infoMessages: string[]; progressMessage?: string; prompt?: P.OAuthPromptView;
@@ -146,6 +150,8 @@ interface InternalOAuthSession {
 }
 
 export class KuloProviderManager {
+  /** User-driven account replacement, distinct from SDK token refresh. */
+  beforeAccountChange?: (id: string) => Promise<void>;
   readonly stateDir: string;
   readonly credentials: CredentialStore;
   readonly modelsStore: FileModelsStore;
@@ -154,10 +160,11 @@ export class KuloProviderManager {
   readonly #nativeBuiltins = new Map<string, Provider<Api>>();
   readonly #builtinTemplates = new Map<string, readonly Model<Api>[]>();
   readonly #subSnapshots = new Map<string, string>();
-  readonly #builtinIds: ReadonlySet<string>;
   readonly #customMeta = new Map<string, P.CustomProviderConfig>();
   readonly #oauthSessions = new Map<string, InternalOAuthSession>();
-  readonly #liveBuiltinIds = new Map<string, ReadonlySet<string>>();
+  readonly #liveCatalogs = new Map<string, { ids: ReadonlySet<string>; models?: readonly Model<Api>[] }>();
+  readonly #restoredSubscriptions = new Set<string>();
+  #initialRefresh?: Promise<void>;
   readonly #refreshRevs = new Map<string, number>();
   #cfg: KuloModelConfig | null = null;
   #roles: Record<string, P.RolePreset> = {};
@@ -173,41 +180,73 @@ export class KuloProviderManager {
     this.credentials = options.credentials ?? new FileCredentialStore(path.join(this.stateDir, "credentials.json"));
     this.modelsStore = new FileModelsStore(path.join(this.stateDir, "models-cache.json"));
     this.metadataRegistry = options.metadataRegistry ?? new KuloModelMetadataRegistry({ stateDir: this.stateDir, ...options.metadataRegistryOptions });
-    this.models = createModels({ credentials: this.credentials, modelsStore: this.modelsStore, identity: { attribution: null } });
-    const builtins = builtinProviders();
-    this.#builtinIds = new Set(builtins.map((p) => p.id));
-    for (const p of builtins) {
-      this.#builtinTemplates.set(p.id, p.getModels());
-      const native: Provider<Api> = p.refreshModels ? {
-        ...p,
-        refreshModels: async (ctx: RefreshModelsContext) => {
-          let published: ReadonlySet<string> | undefined;
-          await p.refreshModels!({
-            ...ctx,
-            publish: async (pub) => {
-              const ok = await ctx.publish(pub);
-              if (ok && pub.persist?.models) published = new Set(pub.persist.models.map((m) => m.id));
-              return ok;
-            },
-          });
-          if (ctx.allowNetwork && !ctx.signal.aborted && published) {
-            this.#liveBuiltinIds.set(p.id, published);
-            this.#recordRefresh(p.id);
-          }
-        },
-      } : p;
-      this.#nativeBuiltins.set(p.id, native);
-      this.models.setProvider(native);
-    }
+    const credentials = withOAuthAccountNames(this.credentials, (id) => oauthAccountBase(id) ? this.#nativeBuiltins.get(id)?.name : undefined);
+    this.models = createModels({ credentials, modelsStore: this.modelsStore, identity: { attribution: null } });
+    for (const p of builtinProviders()) this.#registerBuiltin(withGoSessions(p));
+  }
+
+  #registerBuiltin(p: Provider<Api>) {
+    this.#builtinTemplates.set(p.id, p.getModels());
+    const native: Provider<Api> = p.refreshModels ? {
+      ...p,
+      refreshModels: async (ctx: RefreshModelsContext) => {
+        let published: ReadonlySet<string> | undefined;
+        await p.refreshModels!({
+          ...ctx,
+          publish: async (pub) => {
+            const ok = await ctx.publish(pub);
+            if (ok && pub.persist?.models) published = new Set(pub.persist.models.map((m) => m.id));
+            return ok;
+          },
+        });
+        if (ctx.allowNetwork && !ctx.signal.aborted && published) {
+          this.#liveCatalogs.set(p.id, { ids: published });
+          this.#recordRefresh(p.id);
+        }
+      },
+    } : withSubscriptionCatalog(p, () => this.#liveCatalogs.get(p.id)?.models, (models) => {
+      this.#liveCatalogs.set(p.id, { ids: new Set(models.map(m => m.id)), models });
+      this.#recordRefresh(p.id);
+    });
+    this.#nativeBuiltins.set(p.id, native);
+    this.models.setProvider(native);
+  }
+
+  #forgetAccount(id: string) {
+    this.models.deleteProvider(id);
+    this.#nativeBuiltins.delete(id);
+    this.#builtinTemplates.delete(id);
+    this.#subSnapshots.delete(id);
+    this.#liveCatalogs.delete(id);
+    this.#restoredSubscriptions.delete(id);
+    this.#refreshRevs.delete(id);
+  }
+
+  #setAccountName(id: string, name: string) {
+    this.#nativeBuiltins.set(id, { ...this.#nativeBuiltins.get(id)!, name });
+    this.models.setProvider({ ...this.#requireProvider(id), name });
   }
 
   #recordRefresh(id: string) { this.#refreshRevs.set(id, (this.#refreshRevs.get(id) ?? 0) + 1); }
-  #forceRefresh(id: string) {
-    return this.models.refresh({ providers: [id], allowNetwork: true, force: true, signal: AbortSignal.timeout(30_000) });
+  async #forceRefresh(id: string, cancel?: AbortSignal) {
+    this.#restoredSubscriptions.delete(id);
+    const timeout = AbortSignal.timeout(30_000);
+    return this.models.refresh({ providers: [id], allowNetwork: true, force: true, signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout });
   }
 
   async restoreOfflineCache() {
     if (this.#offlineRestored) return;
+    for (const { providerId: id, type } of await this.credentials.list()) {
+      if (type !== "oauth") continue;
+      const base = oauthAccountBase(id);
+      const native = this.#nativeBuiltins.get(base ?? id);
+      if (!native?.auth.oauth) continue;
+      const name = oauthAccountName(await this.credentials.read(id));
+      if (base) this.#registerBuiltin(oauthAccountProvider(id, name || native.name));
+      else if (name) this.#setAccountName(id, name);
+      if (native.refreshModels) this.#restoredSubscriptions.add(id);
+    }
+    this.#syncSubscriptionModels(this.#cfg?.subscriptionModels);
     this.#offlineRestored = true;
     await this.models.refresh({ allowNetwork: false }).catch(() => undefined);
   }
@@ -215,7 +254,7 @@ export class KuloProviderManager {
   async bindLegacyApiKeyOrigins(cfg: KuloModelConfig) {
     const endpoints: [string, string][] = [
       [GW_ID, cfg.baseUrl],
-      ...cfg.customProviders.filter((cp) => !this.#builtinIds.has(cp.id) && cp.id !== GW_ID).map((cp): [string, string] => [cp.id, cp.baseUrl]),
+      ...cfg.customProviders.filter((cp) => !this.#nativeBuiltins.has(cp.id) && !oauthAccountBase(cp.id) && cp.id !== GW_ID).map((cp): [string, string] => [cp.id, cp.baseUrl]),
     ];
     for (const [id, baseUrl] of endpoints) {
       const origin = PC.getOriginSafe(baseUrl);
@@ -265,11 +304,11 @@ export class KuloProviderManager {
     }
 
     const nextIds = new Set((cfg.customProviders ?? []).map((cp) => cp.id));
-    for (const prev of this.#customMeta.keys()) if (!nextIds.has(prev) && !this.#builtinIds.has(prev) && prev !== GW_ID) this.models.deleteProvider(prev);
+    for (const prev of this.#customMeta.keys()) if (!nextIds.has(prev) && !this.#nativeBuiltins.has(prev) && prev !== GW_ID) this.models.deleteProvider(prev);
     this.#customMeta.clear();
 
     for (const cp of cfg.customProviders ?? []) {
-      if (this.#builtinIds.has(cp.id) || cp.id === GW_ID) continue;
+      if (this.#nativeBuiltins.has(cp.id) || oauthAccountBase(cp.id) || cp.id === GW_ID) continue;
       const baseUrl = normalizeProviderBaseUrl(cp.baseUrl, cp.api);
       const modelBaseUrl = vertexUrl(cp.api, baseUrl, cp);
       this.#customMeta.set(cp.id, { ...cp, baseUrl, ...(cp.api === "google-vertex" ? P.normalizeVertexConfig(cp) : undefined) });
@@ -305,7 +344,7 @@ export class KuloProviderManager {
   }) {
     const apiFor = spec.resolveApi ?? (() => spec.api);
     const headers: ProviderHeaders | undefined = spec.api === "anthropic-messages" ? { "anthropic-version": "2023-06-01" } : undefined;
-    this.models.setProvider(createProvider({
+    this.models.setProvider(withGoSessions(createProvider({
       id: spec.id, name: spec.name, baseUrl: spec.baseUrl, ...(headers ? { headers } : {}),
       auth: { apiKey: { name: spec.apiKeyLabel, resolve: async ({ credential }) => spec.resolveAuth(credential) } },
       models: spec.models.filter(P.isConversationModel).map((m) => PC.createCustomModelEntry(spec.id, spec.modelBaseUrl, apiFor(m.id), m, spec.cw)),
@@ -330,7 +369,7 @@ export class KuloProviderManager {
         return [...merged.values()].filter(P.isConversationModel).map((m) => PC.createCustomModelEntry(spec.id, effModelUrl, apiFor(m.id), m, cw));
       },
       api: spec.allStreams ? allApiStreams() : API_STREAM_FACTORIES[spec.api](),
-    }));
+    })));
   }
 
   #syncSubscriptionModels(subs: Record<string, P.CustomModelConfig[]> | undefined) {
@@ -374,10 +413,19 @@ export class KuloProviderManager {
     const meta = this.#customMeta.get(p.id);
     const conn = this.#cfg ? PC.findProviderConnection(this.#cfg, p.id, undefined, { allowDisabledGateway: true }) : undefined;
     const customModels = meta?.models ?? conn?.models ?? PC.subscriptionModelsFor(this.#cfg?.subscriptionModels, p.id);
-    const builtin = this.#builtinIds.has(p.id);
+    const builtin = this.#nativeBuiltins.has(p.id);
     const configuredIds = PC.collectConfiguredModelIds(this.#cfg, this.#roles, p.id, customModels);
-    const liveIds = this.#liveBuiltinIds.get(p.id);
+    const liveIds = this.#liveCatalogs.get(p.id)?.ids;
+    // A static OAuth provider has no remote refresh. Expose its SDK catalog as
+    // candidates only. The serializer applies the account filter to both lists.
+    const subscription = builtin && check?.type === "oauth" && stored?.type === "oauth";
+    const templates = subscription && !p.refreshModels ? this.#builtinTemplates.get(p.id) : undefined;
+    const catalogIds = liveIds ?? (subscription
+      ? new Set(templates?.filter(P.isConversationModel).map(m => m.id)) : configuredIds);
     const api = meta?.api ?? (p.id === GW_ID ? this.#cfg?.apiMode : undefined);
+    const modelCatalogSource: P.ProviderCatalogItem["modelCatalogSource"] =
+      api === "google-vertex" && P.isOfficialVertexBaseUrl(p.baseUrl ?? "") ? "official-documentation"
+      : liveIds ? "remote" : templates || (builtin && !subscription && !configuredIds.size) ? "preset" : "configured";
     const vertex = meta ?? (p.id === GW_ID ? this.#cfg : undefined);
     return PC.serializeProviderCatalogItem(p, this.models, compact({
       builtin, preset: meta?.preset, isGateway: p.id === GW_ID ? true : undefined, api,
@@ -386,11 +434,10 @@ export class KuloProviderManager {
       customModels, authenticated: Boolean(check),
       authType: check?.type ?? (stored?.type === "oauth" ? "oauth" : stored ? "api_key" : undefined),
       authSource: check?.source, credential: stored,
-      modelIds: builtin && liveIds ? liveIds : configuredIds, configuredModelIds: configuredIds,
+      modelIds: catalogIds, configuredModelIds: configuredIds,
       supportsModelDiscovery: api ? supportsApiModelDiscovery(api) : Boolean(p.refreshModels),
       lookupMetadata: (id: string, hints?: { preset?: string; api?: P.CustomProviderApi }) => this.metadataRegistry.lookup(id, hints),
-      modelCatalogSource: (api === "google-vertex" && P.isOfficialVertexBaseUrl(p.baseUrl ?? "") ? "official-documentation"
-        : builtin ? (liveIds ? "remote" : configuredIds.size ? "configured" : "preset") : "configured") as P.ProviderCatalogItem["modelCatalogSource"],
+      modelCatalogSource,
     }));
   }
 
@@ -408,7 +455,7 @@ export class KuloProviderManager {
     const presetById = new Map((presetMeta?.builtinId ? this.models.getModels(presetMeta.builtinId) : []).map((m) => [m.id.toLowerCase(), m]));
     const globalById = new Map<string, Model<Api>>();
     const isAgg = (id: string) => id === "openrouter" || id === "github-copilot" || id === "amazon-bedrock" || id === "vercel-ai-gateway";
-    const sortedBuiltins = [...this.#builtinIds].sort((a, b) =>
+    const sortedBuiltins = [...this.#nativeBuiltins.keys()].filter((id) => !oauthAccountBase(id)).sort((a, b) =>
       (isAgg(a) ? 1 : 0) - (isAgg(b) ? 1 : 0) || (FEATURED_RANK.get(a) ?? 999) - (FEATURED_RANK.get(b) ?? 999));
     for (const id of sortedBuiltins) {
       for (const m of this.models.getModels(id)) {
@@ -481,7 +528,7 @@ export class KuloProviderManager {
     if (!modelId) throw new Error("请填写模型 ID");
     const { providerId, customMeta, presetMeta } = this.#resolveTargetMeta(req);
     const baseUrl = req.baseUrl?.trim() || customMeta?.baseUrl || presetMeta?.baseUrl || "";
-    const officialSource = Boolean((providerId && this.#builtinIds.has(providerId)) || (presetMeta && (!baseUrl || (presetMeta.baseUrl && PC.isSameOrigin(baseUrl, presetMeta.baseUrl)))));
+    const officialSource = Boolean((providerId && this.#nativeBuiltins.has(providerId)) || (presetMeta && (!baseUrl || (presetMeta.baseUrl && PC.isSameOrigin(baseUrl, presetMeta.baseUrl)))));
     if (req.refreshMetadata) await this.metadataRegistry.refresh();
     const model = this.#buildModelEnricher(presetMeta, req.api, officialSource)({ id: modelId });
     const api = (model.api && (P.CUSTOM_PROVIDER_APIS as readonly string[]).includes(model.api) ? model.api : req.api) as P.CustomProviderApi;
@@ -528,6 +575,14 @@ export class KuloProviderManager {
   }
 
   async listCatalog(): Promise<P.ProviderCatalogItem[]> {
+    // Keep boot offline. The first catalog readers share one request per
+    // restored login, even if multiple settings views mount together.
+    if (this.#restoredSubscriptions.size && !this.#initialRefresh) {
+      const ids = [...this.#restoredSubscriptions];
+      this.#initialRefresh = Promise.all(ids.map(id => this.#forceRefresh(id)))
+        .then(() => undefined).finally(() => { this.#initialRefresh = undefined; });
+    }
+    await this.#initialRefresh;
     const items = await Promise.all([...this.models.getProviders()].map((p) => this.#inspectProviderItem(p)));
     return items.sort((a, b) =>
       (a.id === GW_ID ? -1 : b.id === GW_ID ? 1 : a.builtin !== b.builtin ? (a.builtin ? 1 : -1)
@@ -543,19 +598,20 @@ export class KuloProviderManager {
     if (!provider.auth.apiKey) throw new Error(`Provider '${id}' does not support API key authentication`);
     const cleanKey = apiKey.trim();
     if (!cleanKey) throw new Error("API Key 不能为空");
+    await this.beforeAccountChange?.(id);
     const origin = id === GW_ID || this.#customMeta.has(id) ? PC.getOriginSafe(provider.baseUrl ?? "") : null;
     await this.credentials.modify(id, async (cur) => {
       const env = { ...(cur?.type === "api_key" ? cur.env : undefined), ...(origin ? { [API_KEY_ORIGIN_ENV]: origin } : {}) };
       return { type: "api_key", key: cleanKey, ...(Object.keys(env).length ? { env } : {}) };
     });
-    this.#liveBuiltinIds.delete(id);
+    this.#liveCatalogs.delete(id);
     await this.#forceRefresh(id).catch(() => undefined);
     return this.#inspectProviderItem(provider);
   }
 
   isOfficialNativeSearchAllowed(id: string): boolean {
     if (id === "google" || id === "google-vertex") return false;
-    if (this.#builtinIds.has(id)) return true;
+    if (this.#nativeBuiltins.has(id)) return true;
     const meta = this.#customMeta.get(id);
     if (!meta?.preset || meta.preset === "google" || meta.preset === "google-vertex") return false;
     const preset = PC.PRESET_BY_ID.get(meta.preset);
@@ -595,9 +651,47 @@ export class KuloProviderManager {
 
   async logout(id: string) {
     const p = this.models.getProvider(id);
+    if (p) await this.beforeAccountChange?.(id);
+    for (const s of this.#oauthSessions.values()) if (s.providerId === id && s.status === "pending") this.#cancelLogin(s, true);
     await this.models.logout(id);
-    this.#liveBuiltinIds.delete(id);
-    return p ? this.#inspectProviderItem(p) : null;
+    this.#liveCatalogs.delete(id);
+    this.#restoredSubscriptions.delete(id);
+    if (oauthAccountBase(id)) {
+      this.#forgetAccount(id);
+      await this.modelsStore.delete(id);
+      return null;
+    }
+    if (p?.auth.oauth) {
+      this.models.setProvider(p); // Supersede an in-flight catalog request on logout.
+      const original = builtinProviders().find((b) => b.id === id);
+      if (original && original.name !== p.name) this.#setAccountName(id, original.name);
+    }
+    return p ? this.getProviderCatalogItem(id) : null;
+  }
+
+  async #accountName(id: string, requested?: string) {
+    const base = oauthAccountBase(id) ?? id;
+    const hasLegacy = (await this.credentials.read(base))?.type === "oauth";
+    const used = new Set([...this.#nativeBuiltins.values()]
+      .filter((p) => p.id !== id && (oauthAccountBase(p.id) === base || (p.id === base && hasLegacy)))
+      .map((p) => p.name.trim().toLowerCase()));
+    const original = this.#nativeBuiltins.get(base)!.name;
+    let name = requested?.trim() ?? original;
+    if (requested === undefined) for (let n = 2; used.has(name.toLowerCase()); n++) name = `${original} ${n}`;
+    if (!name || name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) PC.settingsErr("连接名称无效。");
+    if (used.has(name.toLowerCase())) PC.settingsErr("订阅连接名称重复。", 409);
+    return name;
+  }
+
+  async renameSubscription(id: string, requested: string) {
+    if (!this.#nativeBuiltins.get(id)?.auth.oauth) PC.settingsErr("订阅连接不存在。");
+    const name = await this.#accountName(id, requested);
+    await this.credentials.modify(id, async (current) => {
+      if (current?.type !== "oauth") PC.settingsErr("订阅连接不存在。");
+      return { ...current, kuloConnectionName: name };
+    });
+    this.#setAccountName(id, name);
+    return this.getProviderCatalogItem(id);
   }
 
   async refreshProvider(id: string): Promise<P.ProviderCatalogItem> {
@@ -610,7 +704,7 @@ export class KuloProviderManager {
     }
     if (!provider.refreshModels) throw new Error("此供应商暂不支持实时获取模型列表，请手动添加模型。");
     const rev = this.#refreshRevs.get(id) ?? 0;
-    this.#liveBuiltinIds.delete(id);
+    this.#liveCatalogs.delete(id);
     const res = await this.#forceRefresh(id);
     if (res.errors.get(id)) throw res.errors.get(id);
     if (res.aborted) throw new Error("获取模型列表超时，请重试。");
@@ -618,9 +712,17 @@ export class KuloProviderManager {
     return this.#inspectProviderItem(provider);
   }
 
-  async startOAuthLogin(providerId: string, agentName = "Kulo"): Promise<P.OAuthSessionView> {
-    const provider = this.#requireProvider(providerId);
-    if (!provider.auth.oauth) throw new Error(`Provider '${providerId}' does not support OAuth authentication`);
+  async startOAuthLogin(providerId: string, agentName = "Kulo", options: P.ProviderOAuthOptions = {}): Promise<P.OAuthSessionView> {
+    if (!this.#nativeBuiltins.get(providerId)?.auth.oauth) PC.settingsErr("该服务商不支持订阅登录。");
+    if (options.create) {
+      if (oauthAccountBase(providerId)) PC.settingsErr("请使用原始服务商添加订阅。");
+      providerId = newOAuthAccountId(providerId);
+      const name = await this.#accountName(providerId, options.name);
+      this.#registerBuiltin(oauthAccountProvider(providerId, name));
+    } else if ([...this.#oauthSessions.values()].some((s) => s.providerId === providerId && s.status === "pending")) {
+      PC.settingsErr("此连接正在登录。", 409);
+    }
+    if (!options.create) await this.beforeAccountChange?.(providerId);
     const cutoff = Date.now() - 10 * 60_000;
     for (const [id, s] of this.#oauthSessions) if (s.status !== "pending" && s.createdAt < cutoff) this.#oauthSessions.delete(id);
     const sessionId = crypto.randomUUID();
@@ -660,11 +762,27 @@ export class KuloProviderManager {
     };
     void this.models.login(providerId, "oauth", interaction, { agentName, getDeviceId: () => getOrCreateDeviceId(this.stateDir) })
       .then(async () => {
-        s.prompt = undefined; s.status = "completed"; this.#liveBuiltinIds.delete(providerId);
-        await this.#forceRefresh(providerId).catch(() => undefined);
+        if (s.status !== "pending") return;
+        s.prompt = undefined; s.authUrl = undefined; s.deviceCode = undefined;
+        this.#liveCatalogs.delete(providerId);
+        // Clients select the first usable model once, when they see "completed".
+        // Login has committed, so a catalog failure must not remove the account.
+        if (this.#nativeBuiltins.get(providerId)?.refreshModels) {
+          const catalog = new AbortController();
+          s.catalog = catalog;
+          s.progressMessage = PC.localizeOAuthProgress("Enabling models");
+          const result = await this.#forceRefresh(providerId, catalog.signal).catch(() => undefined);
+          if (!catalog.signal.aborted && (!result || result.aborted || result.errors.has(providerId))) {
+            s.infoMessages.push("已登录，模型目录暂时不可用，请稍后刷新。");
+          }
+          s.catalog = undefined;
+        }
+        s.progressMessage = undefined;
+        if (s.status === "pending") s.status = "completed";
         pulse();
       })
       .catch((err) => {
+        if (options.create) this.#forgetAccount(providerId);
         s.prompt = undefined;
         s.status = ac.signal.aborted ? "cancelled" : "failed";
         s.error = ac.signal.aborted ? "已取消登录" : PC.localizeOAuthError(err instanceof Error ? err.message : String(err));
@@ -693,13 +811,22 @@ export class KuloProviderManager {
   cancelOAuthSession(sessionId: string): P.OAuthSessionView | null {
     const s = this.#oauthSessions.get(sessionId);
     if (!s) return null;
-    if (s.status === "pending") {
+    if (s.status === "pending") this.#cancelLogin(s, false);
+    return this.#toSessionView(s);
+  }
+
+  #cancelLogin(s: InternalOAuthSession, logout: boolean) {
+    if (s.catalog) {
+      // Closing the progress dialog after sign-in stops discovery only.
+      s.catalog.abort();
+      s.progressMessage = undefined;
+      if (!logout) { s.status = "completed"; return; }
+    } else {
       s.abortController.abort(new Error("OAuth login cancelled"));
       s.rejectPrompt?.(new Error("OAuth login cancelled"));
-      s.status = "cancelled";
-      s.error = "已取消登录";
     }
-    return this.#toSessionView(s);
+    s.status = "cancelled";
+    s.error = "已取消登录";
   }
 
   #toSessionView(s: InternalOAuthSession): P.OAuthSessionView {

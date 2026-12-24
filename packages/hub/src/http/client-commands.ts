@@ -9,6 +9,7 @@ import { DeviceConnectionError } from "../device-helpers.js";
 import type { DeviceInterconnectionManager } from "../devices.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
+import type { WriteTopicReads } from "../topic-reads.js";
 import type { ClientEventStream, PublishClientSnapshot } from "./client-event-stream.js";
 import { errMsg, isJsonSyntaxError, type HubHttpRouteContext } from "./context.js";
 
@@ -32,15 +33,17 @@ type CommandDevices = Pick<DeviceInterconnectionManager, "isLocalPrincipal" | "i
   Partial<Pick<DeviceInterconnectionManager, "mobileIdentity">>;
 type CommandHub = Pick<KuloHub, "isHandoverBarrierActive" | "hasSubmittedRequest" | "deliverClientMessage">;
 
-function resolveCommandSource(devices: CommandDevices, principalId: string, originDeviceId: unknown): ChatMessageSource | undefined {
-  if (typeof originDeviceId === "string" && !devices.isLocalPrincipal(principalId)) {
-    const origin = originDeviceId.trim();
-    const id = origin && origin.length <= 256 && !/[\u0000-\u001f]/.test(origin) ? devices.mobileIdentity?.(origin) : undefined;
-    if (id?.platform === "watchos" && id.companionDeviceId === principalId && devices.isActivePairedPrincipal(origin)) {
-      return devices.chatMessageSource(origin);
-    }
+function resolveCommandSource(devices: CommandDevices, principalId: string, known: boolean, origin: unknown): ChatMessageSource | undefined {
+  if (origin === undefined) return known ? devices.chatMessageSource(principalId) : undefined;
+  if (known && typeof origin === "string" && origin && origin === origin.trim() && origin.length <= 256 &&
+      !/[\u0000-\u001f]/.test(origin) && !devices.isLocalPrincipal(principalId) &&
+      devices.mobileIdentity?.(principalId)?.platform === "ios" && devices.isActivePairedPrincipal(origin)) {
+    const watch = devices.mobileIdentity(origin);
+    const source = devices.chatMessageSource(origin);
+    if (watch?.platform === "watchos" && watch.companionDeviceId === principalId &&
+        source?.kind === "watchos" && source.deviceId === origin) return source;
   }
-  return devices.chatMessageSource(principalId);
+  throw new DeviceConnectionError("手表与当前手机的配对已失效，请重新配对。", 403, "mobile_companion_mismatch");
 }
 
 export const isSharedClientCommand = (v: { type?: unknown }): v is P.ClientHttpCommand =>
@@ -107,9 +110,10 @@ export async function dispatchClientCommand(
     await session.selectTopic(msg);
     return { topicId: msg.topicId };
   }
-  if (msg.type === "ticket.steer" || msg.type === "ticket.close") return hub.deliverClientMessage(msg, principalId);
+  if (msg.type === "ticket.close") return hub.deliverClientMessage(msg, principalId);
+  const source = resolveCommandSource(devices, principalId, session.sourceDeviceKnown, msg.originDeviceId);
+  if (msg.type === "ticket.steer") return hub.deliverClientMessage(msg, principalId, BACKGROUND_CONTEXT, source);
   const topicId = msg.topicId || selectedTopic;
-  const source = session.sourceDeviceKnown ? resolveCommandSource(devices, principalId, msg.originDeviceId) : undefined;
   if (msg.type === "chat.abort") return hub.deliverClientMessage({ ...msg, topicId }, principalId, BACKGROUND_CONTEXT, source);
   if (msg.targetDeviceId !== undefined && (typeof msg.targetDeviceId !== "string" || msg.targetDeviceId.length > 256 || /[\u0000-\u001f]/.test(msg.targetDeviceId))) {
     throw new ProjectError(400, "invalid_device_target", "设备目标无效。");
@@ -128,8 +132,9 @@ export async function handleWatchClientRoutes(
   ctx: HubHttpRouteContext,
   deps: {
     devices: DeviceInterconnectionManager;
-    clientEvents: Pick<ClientEventStream, "open" | "publishReadCursors">;
-    apnsRuntime: Pick<ApnsPushRuntime, "onTopicsRead" | "onDeviceForeground">;
+    clientEvents: Pick<ClientEventStream, "open">;
+    writeTopicReads: WriteTopicReads;
+    apnsRuntime: Pick<ApnsPushRuntime, "onDeviceForeground">;
     publishClientSnapshot: PublishClientSnapshot;
     transportRoute(req: IncomingMessage): P.ConnectionRoute | undefined;
   },
@@ -195,12 +200,10 @@ export async function handleWatchClientRoutes(
       ctx.sendJson(res, 200, ctx.hub.getCurrentTicketBoard() satisfies P.ClientTicketBoardResponse);
     } else {
       const body = await ctx.readJsonObject(req);
-      const { topicReadAt, advancedTopicIds, readCursorDeviceIds } = devices.mobilePresence.report(principal, body, route);
+      const update = devices.mobilePresence.observePresence(principal, body, route);
       if (body.presence === "foreground") apnsRuntime.onDeviceForeground(principal);
-      if (advancedTopicIds.length) {
-        for (const peerId of readCursorDeviceIds) clientEvents.publishReadCursors(peerId, devices.mobilePresence.readCursors(peerId));
-        apnsRuntime.onTopicsRead(principal, advancedTopicIds);
-      }
+      if (update) assertClientCommandAvailable(ctx.hub, "topic.read");
+      const topicReadAt = await deps.writeTopicReads(principal, update);
       ctx.sendJson(res, 200, { ok: true, topicReadAt } satisfies P.MobilePresenceResponse);
     }
   } catch (error) {

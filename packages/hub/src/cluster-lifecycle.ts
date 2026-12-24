@@ -3,7 +3,10 @@ import { basename, join, resolve } from "node:path";
 import * as P from "@kulo/protocol";
 import * as E from "@kulo/env";
 import { LocalConnectionVault, createStandbyVaultNamespace, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
+import { assertPrivateVaultDir, writePrivateVaultFile } from "./connection-vault-errors.js";
 import { compact } from "./core/validation.js";
+import { copyDataKey, isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
+import { discardKeys, installPromotedDataKey, KEY_RECORD, openDataKeys } from "./data-key.js";
 import { StandbyReplicator } from "./cluster-sync.js";
 import * as S from "./cluster-sync-extras.js";
 import * as T from "./cluster-tls-identity.js";
@@ -59,13 +62,28 @@ const readSafe = <V>(f: string) => S.readSafeJson<V>(f) ?? null;
 const readDevs = (f: string) => { const p = readSafe<DevicesFileLite>(f); return p?.version === 1 && typeof p.hubId === "string" && Array.isArray(p.devices) ? p : null; };
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
-function pruneBackups(parent: string, prefix: string, keep = 3) {
+// A former standalone Hub may never have exported its key. Preserve its
+// device-bound record for the same lifetime as the corresponding local DB,
+// outside the archive and out of the replication tree.
+const archivedBinding = (hub: string, dir: string) => join(hub, ".secure", `data-key-${basename(dir)}.json`);
+function preserveBinding(hub: string, dir: string) {
+  const source = join(hub, KEY_RECORD), st = S.lstat(source);
+  if (!st) return;
+  assertPrivateVaultDir(join(hub, ".secure"), true);
+  if (!st.isFile() || st.nlink !== 1 || st.size >= 2048) fail("本机数据密钥信息异常，无法归档。");
+  writePrivateVaultFile(archivedBinding(hub, dir), fs.readFileSync(source));
+}
+
+function pruneBackups(parent: string, prefix: string, hub: string, keep = 3) {
   if (!fs.existsSync(parent)) return;
   try {
     const dirs = fs.readdirSync(parent).filter((n) => n.startsWith(prefix))
       .map((n) => ({ n, abs: join(parent, n), m: S.lstat(join(parent, n))?.mtimeMs ?? 0 }))
       .sort((a, b) => b.m - a.m || b.n.localeCompare(a.n));
-    for (const s of dirs.slice(keep)) S.rmrf(s.abs);
+    for (const s of dirs.slice(keep)) {
+      S.rmrf(s.abs);
+      if (!S.lstat(s.abs) && S.lstat(join(hub, ".secure"))?.isDirectory()) S.rmf(archivedBinding(hub, s.abs));
+    }
   } catch {}
 }
 
@@ -73,7 +91,7 @@ function copyTree(srcDir: string, dstDir: string, skip?: Set<string>) {
   if (!fs.existsSync(srcDir)) return;
   S.mkdir700(dstDir);
   for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (skip?.has(e.name)) continue;
+    if (e.name === ".secure" || skip?.has(e.name)) continue;
     const src = join(srcDir, e.name), dst = join(dstDir, e.name), st = fs.lstatSync(src);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) copyTree(src, dst);
@@ -120,7 +138,16 @@ async function resolveHealthPause(
   let unknown = prior?.hubId === hubId && prior.unverified === true;
   const store = !foreign && sameHub ? new AppleHealthStore(paths.hubStateDir) : undefined;
   let localMeta: S.AppleHealthClusterMeta | undefined;
-  try { localMeta = store?.getClusterMeta(); } catch { unknown = true; } finally { await store?.close(); }
+  let release: (() => void) | undefined;
+  try {
+    if (store && fs.existsSync(join(paths.hubStateDir, KEY_RECORD)) && !isProtectedDatabase(join(paths.hubStateDir, "health.sqlite"))) {
+      const local = await openDataKeys(paths.hubStateDir, o.keyStore);
+      try { release = registerDataKey(paths.hubStateDir, local.data); } finally { discardKeys(local); }
+    }
+    localMeta = store?.getClusterMeta();
+  } catch { unknown = true; } finally {
+    try { await store?.close(); } finally { release?.(); }
+  }
   let pause = false;
   try {
     const floor = S.advanceHealthClearFloor(
@@ -142,19 +169,34 @@ async function resolveHealthPause(
 export async function applyReplicaForPromotion(
   paths: ClusterPaths, o: ApplyReplicaPromotionOptions,
 ): Promise<{ hubId: string; epoch: number; archivedStandalonePath?: string }> {
-  const { dataDir, hubStateDir, standbyDir, peerConfigPath, clusterMembershipPath, clusterTransitionPath, standaloneBackupsDir } = paths;
-  const { nodeId, targetEpoch, reason, keyStore } = o;
-  const repDir = join(standbyDir, "replica"), jRep = (...p: string[]) => join(repDir, ...p), jHub = (...p: string[]) => join(hubStateDir, ...p);
+  const { dataDir, hubStateDir, standbyDir } = paths;
+  const { nodeId, targetEpoch, keyStore } = o;
+  const repDir = join(standbyDir, "replica");
   const rep = S.readReplicaState(repDir);
   if (!rep) fail("本地备用同步数据尚未就绪，无法提升为主机。");
   if (!S.isNonNegInt(targetEpoch) || !S.isNonNegInt(rep.epoch) || targetEpoch <= rep.epoch) fail(STALE_REPLICA);
-  if (!fs.existsSync(jRep(KULO_DB))) fail("备用副本缺少核心数据库，无法提升为主机。");
+  if (!fs.existsSync(join(repDir, KULO_DB))) fail("备用副本缺少核心数据库，无法提升为主机。");
+  const repDevs = readDevs(join(repDir, DEVS_FILE));
+  if (!repDevs || repDevs.hubId !== rep.hubId) fail("备用副本缺少有效的集群设备配置。");
+  const sender = o.primaryIdentityPublicKey ?? repDevs.identityPublicKey ?? repDevs.devices.find((d) => d.id === rep.primaryNodeId)?.identityPublicKey;
+  const nodeKeys = rep.dataKeyEnvelope && await S.ensureLocalClusterKeys({ dataDir, hubStateDir, standbyDir, keyStore });
+  const release = nodeKeys && S.registerReplicaKey(repDir, rep, nodeId, nodeKeys, sender);
+  try { return await promoteReplica(paths, o, rep, repDevs, nodeKeys); }
+  finally { release?.(); }
+}
+
+async function promoteReplica(
+  paths: ClusterPaths, o: ApplyReplicaPromotionOptions, rep: S.StandbyReplicaState, repDevs: DevicesFileLite,
+  nodeKeys?: E.ClusterNodeKeyMaterial,
+) {
+  const { dataDir, hubStateDir, standbyDir, peerConfigPath, clusterMembershipPath, clusterTransitionPath, standaloneBackupsDir } = paths;
+  const { nodeId, targetEpoch, reason, keyStore } = o;
+  const repDir = join(standbyDir, "replica"), jRep = (...p: string[]) => join(repDir, ...p), jHub = (...p: string[]) => join(hubStateDir, ...p);
+  const hubId = rep.hubId;
   S.verifyStagedHealthMeta(repDir, rep.healthMeta);
   for (const db of S.CLUSTER_SYNC_SQLITE_DBS) { const f = jRep(db); if (fs.existsSync(f)) S.verifySqliteQuickCheck(f, "数据库完整性校验失败："); }
   const memCheck = S.verifyReplicaBuiltinMemoryMeta(repDir, rep.builtinMemoryMeta);
   if (!memCheck.ok && reason === "handover") fail(`备用副本内置记忆状态未同步完成（${memCheck.reason}），请等待同步完成后重试。`);
-  const repDevs = readDevs(jRep(DEVS_FILE)), hubId = rep.hubId;
-  if (!repDevs || repDevs.hubId !== hubId) fail("备用副本缺少有效的集群设备配置。");
 
   const savedMem = E.readClusterMembership(clusterMembershipPath);
   const existMem = savedMem?.hubId === hubId && savedMem.nodeId === nodeId ? savedMem : undefined;
@@ -173,7 +215,7 @@ export async function applyReplicaForPromotion(
   const repSelf = repDevs.devices.find((d) => d.id === nodeId && d.pairedAt);
   const peer = repSelf?.publicAccess ? null : E.readPeerConfig(peerConfigPath);
   const localAccess = repSelf?.publicAccess ?? (peer?.deviceId === nodeId && (peer.hubId ?? peer.cluster?.hubId) === hubId ? peer.publicAccess : undefined);
-  const keys = await S.ensureLocalClusterKeys({ dataDir, hubStateDir, standbyDir, keyStore });
+  const keys = nodeKeys ?? await S.ensureLocalClusterKeys({ dataDir, hubStateDir, standbyDir, keyStore });
   const stage = (s: TransitionLog["stage"]) => writeJson(clusterTransitionPath, compact({
     version: 1 as const, action: "promote" as const, hubId, nodeId, targetEpoch, reason, stage: s, startedAt: Date.now(), primaryIdentityPublicKey: o.primaryIdentityPublicKey,
   }));
@@ -194,11 +236,12 @@ export async function applyReplicaForPromotion(
   if (foreign) {
     const dir = join(standaloneBackupsDir, `hub-${stamp()}`);
     S.mkdir700(dir);
+    preserveBinding(hubStateDir, dir);
     for (const e of fs.readdirSync(hubStateDir)) {
       if (PRESERVED_LOCAL.has(e) || (e === HEALTH_FAILOVER_PAUSE_FILE && hp.prior?.hubId === hubId)) continue;
       fs.renameSync(jHub(e), join(dir, e));
     }
-    archivedStandalonePath = dir; pruneBackups(standaloneBackupsDir, "hub-");
+    archivedStandalonePath = dir; pruneBackups(standaloneBackupsDir, "hub-", hubStateDir);
   }
 
   stage("copying");
@@ -248,6 +291,11 @@ export async function applyReplicaForPromotion(
     entries = await new LocalConnectionVault({ stateDir: repDir, helperStateDir: hubStateDir, namespaceOverride: createStandbyVaultNamespace(dataDir), keyStore }).entries();
   }
   if (entries !== null) await new LocalConnectionVault({ stateDir: hubStateDir, keyStore }).replaceAllEntries(entries);
+  const dataKey = copyDataKey(repDir);
+  if (dataKey) {
+    try { await installPromotedDataKey(hubStateDir, dataKey, keyStore); }
+    finally { dataKey.fill(0); }
+  }
 
   stage("finalizing");
   const { mobileSpkiSHA256: hostPin, mobileDirectEndpoints: hostEps, localPublicAccess: hostAcc, ...repFields } = repDevs;
@@ -344,11 +392,12 @@ export function archiveDivergedHubForConflict(paths: ClusterPaths, o: { remoteEp
   if (!fs.existsSync(join(paths.hubStateDir, KULO_DB))) return;
   const dir = join(paths.clusterConflictBackupsDir, `conflict-${stamp()}`);
   S.mkdir700(dir);
+  preserveBinding(paths.hubStateDir, dir);
   for (const n of S.CLUSTER_CONFLICT_CORE_FILES) {
     const src = join(paths.hubStateDir, n), st = S.lstat(src);
     if (st?.isFile() && !st.isSymbolicLink()) try { fs.copyFileSync(src, join(dir, n)); } catch {}
   }
-  pruneBackups(paths.clusterConflictBackupsDir, "conflict-");
+  pruneBackups(paths.clusterConflictBackupsDir, "conflict-", paths.hubStateDir);
   writeJson(paths.conflictNoticePath, { id: basename(dir), createdAt: Date.now(), epoch: o.remoteEpoch });
   return dir;
 }

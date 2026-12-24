@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { NEUTRAL_HEALTH_SUMMARY_EN, NEUTRAL_HEALTH_SUMMARY_ZH } from "../notifications/session-notification-format";
 import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
+import { CollaborationContext, type CollaborationContextValue } from "../collaboration/context";
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
 
@@ -29,15 +30,17 @@ vi.mock("../voice/voice-context", () => ({ useVoiceWorkspace: () => null }));
 
 const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id, title: id, ...patch });
 
-function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}) {
+function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}, context: Partial<CollaborationContextValue> = {}) {
   createPresses.length = 0;
-  return renderToStaticMarkup(<TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
+  return renderToStaticMarkup(<CollaborationContext.Provider value={{
+    agents: [], available: true, reload: vi.fn(async () => {}), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), ...context,
+  }}><TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
       settingsMode={false} settingsModule="appearance" onSelectSettingsModule={vi.fn()} onEnterSettings={vi.fn()}
       onExitSettings={vi.fn()} topics={topics} projects={[]} onProjectsChange={vi.fn()} onTopicsChange={vi.fn()}
       activeTopicId="recent" tickets={[]} envs={[]} settings={null} showProcess={false} onShowProcessChange={vi.fn()}
       onSettingsUpdated={vi.fn()} onCreateTopic={vi.fn(async () => {})} onSelectTopic={vi.fn()}
       onPatchTopic={vi.fn(async () => {})} onDeleteTopic={vi.fn(async () => {})} searchFocusRequest={0} searchQuery=""
-      onSearchQueryChange={vi.fn()} messagesCount={0} {...patch} />,);
+      onSearchQueryChange={vi.fn()} messagesCount={0} {...patch} /></CollaborationContext.Provider>);
 }
 
 function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}) {
@@ -86,20 +89,57 @@ describe("TopicsSidebar navigation", () => {
     }
   });
 
+  it("hides disabled direct chats, including after rename, while keeping ordinary namesakes", () => {
+    const agents = [
+      { id: "orchestrator", systemRole: "orchestrator" as const, name: "Planner", topicId: "plan" },
+      { id: "evolver", systemRole: "evolver" as const, name: "Reviewer", topicId: "review", enabled: false },
+      { id: "user", name: "Evolver", topicId: "ordinary" },
+    ].map(agent => ({ ...agent, instructions: "", memory: "", revision: 1 }));
+    const html = renderSidebar(agents.map(a => topic(a.topicId, {
+      title: a.name, collaboration: { kind: "direct", members: [a.id], revision: 1 },
+    })), {}, { agents });
+    expect(html).not.toContain("Reviewer");
+    expect(html.indexOf('aria-label="Planner"')).toBeGreaterThan(0);
+    expect(html.indexOf('aria-label="Evolver"')).toBeGreaterThan(html.indexOf('aria-label="Planner"'));
+  });
+
+  it("lists an agent once and keeps manual item completion and quick actions under the parent", () => {
+    const html = renderSidebar([
+      topic("coder", { title: "Coder", collaboration: { kind: "direct", members: ["agent"], revision: 1 } }),
+      topic("task", { title: "事项", collaboration: { kind: "item", parentId: "parent", members: ["agent"], done: true, revision: 1 } }),
+      topic("parent", { title: "开发", collaboration: { kind: "topic", members: ["agent"], revision: 1 } }),
+    ], { connected: true }, {
+      agents: [{ id: "agent", name: "Coder", topicId: "coder", instructions: "", memory: "", revision: 1 }],
+    });
+    expect(ids(html)).toEqual(["parent", "task"]);
+    expect(html).toContain('aria-label="Coder 设置"');
+    expect(html).toContain('aria-label="收起 开发"');
+    expect(html).toContain('aria-label="完成事项 事项"');
+    expect(html).toContain('data-done="true"');
+    expect(html).toContain('aria-label="置顶：事项"');
+    expect(html).toContain('aria-label="归档：事项"');
+    expect(html).not.toContain("line-through");
+  });
+
   it("manages create button state across topics, active projects, offline, and missing project", () => {
     const html = renderSidebar([], { connected: true });
     const footer = html.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/)?.[1]!;
-    const actions = Array.from(footer.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)).filter((b) => b[1]!.includes("kulo-navigation-create"));
+    const header = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/)?.[1]!;
+    const actions = Array.from(header.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)).filter((b) => b[1]!.includes("kulo-navigation-create"));
     expect(actions).toHaveLength(1);
     expect(actions[0]![1]).toContain("button--ghost");
-    expect(footer.indexOf("新建话题")).toBeLessThan(footer.indexOf("设置"));
-    expect(footer).toContain('aria-label="搜索话题"');
+    expect(header).toContain('aria-label="新建话题"');
+    expect(header).toContain('aria-label="搜索话题"');
+    expect(footer).toContain("设置");
+    expect(footer).not.toMatch(/新建话题|搜索话题|持续任务|已归档/);
 
     const onCreateTopic = vi.fn(async () => {});
+    const editTopic = vi.fn();
     const onSearchQueryChange = vi.fn();
-    renderSidebar([], { connected: true, onCreateTopic, onSearchQueryChange, searchQuery: "旧话题" });
+    renderSidebar([], { connected: true, onCreateTopic, onSearchQueryChange, searchQuery: "旧话题" }, { editTopic });
     createPresses[0]!();
-    expect(onCreateTopic).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(editTopic).toHaveBeenCalledExactlyOnceWith();
+    expect(onCreateTopic).not.toHaveBeenCalled();
     expect(onSearchQueryChange).toHaveBeenCalledExactlyOnceWith("");
 
     const project: ProjectView = { id: "project-1", name: "界面优化", deviceId: "local", deviceName: "本机",

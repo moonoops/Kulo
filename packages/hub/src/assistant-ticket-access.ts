@@ -4,6 +4,30 @@ import { bindingKey } from "./main-brain-state.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import { pendingTicketResult, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
+import type { StoredUploadRecord } from "./uploads.js";
+
+/** A report page is readable only by the verified assistant reviewing this
+ * exact delivery. A conversation reference alone cannot grant that access. */
+export async function submittedReportForReview(
+  tx: Pick<Tx, "doc">, cid: number, topicId: string, review: { requestId: string; assistant: TopicAssistant }, assetId: string,
+) {
+  const match = /^kulo:relay:([^:]+):(\d+)$/.exec(review.requestId);
+  if (!match || !review.assistant.mainBrain?.clientId) return;
+  const [t] = await visibleAssistantTickets(tx, cid, match[1]!, review.assistant);
+  if (!t?.delegation || !t.relayAssistant?.mainBrain?.clientId || t.originTopicId !== topicId
+    || t.finalRelay?.state !== "submitted" || String(t.runEpoch) !== match[2] || t.status !== "ready"
+    || t.latestReport?.state !== "ready" || t.latestReport.overflowAsset?.id !== assetId) return;
+  return t;
+}
+
+export function matchesReportUpload(t: Readonly<TicketRecord>, r: StoredUploadRecord): boolean {
+  const asset = t.latestReport?.overflowAsset;
+  const refs = r.referenceScopes ?? [];
+  return Boolean(asset && asset.id === r.id && asset.size === r.size && r.version === 2 && r.internalOnly && r.internalKind === undefined
+    && r.mimeType === "text/markdown" && r.ownerId === `agent:${t.workerConversationId}`
+    && refs.includes(`ticket:${t.id}`) && refs.includes(`conversation:${t.workerConversationId}`)
+    && refs.includes(`conversation:${t.originConversationId}`));
+}
 
 /** Assistant access is narrower than the user's task list. A client switch in
  * one conversation does not delegate existing reports to the new client. */

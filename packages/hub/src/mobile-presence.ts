@@ -39,6 +39,7 @@ export class MobilePresenceRegistry {
     private readonly idOf: (id: string) => MobileIdentity | undefined,
     private readonly deviceIds: () => Iterable<string>,
     private readonly now: () => number = () => Date.now(),
+    private readonly readScope?: (id: string) => string | undefined,
   ) {}
 
   #rec(id: string) { let r = this.#r.get(id); if (!r) this.#r.set(id, (r = { conns: new Set() })); return r; }
@@ -46,6 +47,11 @@ export class MobilePresenceRegistry {
   #phoneId(i: MobileIdentity) { const p = i.companionDeviceId; return i.platform === "watchos" && p && this.idOf(p)?.platform === "ios" ? p : undefined; }
   #owner(id: string) { const i = this.idOf(id); return i ? (this.#phoneId(i) ?? id) : undefined; }
   sharesCompanionGroup(a: string, b: string) { const o = this.#owner(a); return a !== b && o !== undefined && o === this.#owner(b); }
+  #readOwner(id: string) { return this.readScope ? this.readScope(id) : this.#owner(id); }
+  sharesReadScope(a: string, b: string) {
+    const owner = this.#readOwner(a);
+    return a !== b && owner !== undefined && owner === this.#readOwner(b);
+  }
   #watches(phoneId: string) {
     return this.idOf(phoneId)?.platform !== "ios" ? []
       : [...this.deviceIds()].filter((id) => { const i = this.idOf(id); return i?.platform === "watchos" && i.companionDeviceId === phoneId; });
@@ -99,6 +105,12 @@ export class MobilePresenceRegistry {
   }
 
   report(id: string, input: unknown, inferredRoute?: Route): P.MobilePresenceResponse & { advancedTopicIds: string[]; readCursorDeviceIds: string[] } {
+    const plan = this.prepareReads(id, this.observePresence(id, input, inferredRoute));
+    plan.apply();
+    return { ok: true, topicReadAt: plan.topicReadAt, advancedTopicIds: plan.advancedTopicIds, readCursorDeviceIds: plan.readCursorDeviceIds };
+  }
+
+  observePresence(id: string, input: unknown, inferredRoute?: Route) {
     const ident = this.#reqId(id), parsed = P.MobilePresenceReportSchema.safeParse(input);
     if (!parsed.success) devErr("移动设备在线状态格式无效。", 400, "invalid_presence");
     const r = parsed.data, wl = r.watchLinkState;
@@ -123,23 +135,27 @@ export class MobilePresenceRegistry {
     }
     if (wl) this.#phoneReport(id, wl, now, r.detachedDirect === false);
     if (relinkId) this.#observeLink(this.#rec(relinkId), id, "nearby", now);
-    const owner = phoneId ?? id, advancedTopicIds = this.#mergeCursors(owner, r.topicReadAt, now);
-    return { ok: true, topicReadAt: this.readCursors(id), advancedTopicIds, readCursorDeviceIds: advancedTopicIds.length ? [owner, ...this.#watches(owner)] : [] };
+    return r.topicReadAt;
   }
 
-  #mergeCursors(owner: string, update: Record<string, number> | undefined, at: number) {
-    if (!update) return [];
-    const cur = this.#c.get(owner) ?? new Map<string, number>(), adv: string[] = [];
-    for (const [tid, val] of Object.entries(update)) if (val <= at && val > (cur.get(tid) ?? 0)) { cur.set(tid, val); adv.push(tid); }
+  // Compute the next snapshot without exposing it to sockets or push routing before commit.
+  prepareReads(id: string, update: Record<string, number> | undefined) {
+    const owner = this.#readOwner(id) ?? devErr("设备没有会话访问权限。", 403, "topic_access_denied");
+    const cur = new Map(this.#c.get(owner)), adv: string[] = [], at = this.now();
+    for (const [tid, val] of Object.entries(update ?? {})) if (val <= at && val > (cur.get(tid) ?? 0)) { cur.set(tid, val); adv.push(tid); }
     if (cur.size > P.MOBILE_TOPIC_READ_LIMIT) {
       for (const [id] of [...cur].sort(([aId, a], [bId, b]) => b - a || aId.localeCompare(bId)).slice(P.MOBILE_TOPIC_READ_LIMIT)) cur.delete(id);
     }
-    if (adv.length) this.#c.set(owner, cur);
-    return adv.filter((id) => cur.has(id));
+    const advancedTopicIds = adv.filter((key) => cur.has(key));
+    const readCursorDeviceIds = advancedTopicIds.length ? [...this.deviceIds()].filter((p) => this.idOf(p) && this.#readOwner(p) === owner) : [];
+    return {
+      topicReadAt: Object.fromEntries(cur), advancedTopicIds, readCursorDeviceIds,
+      apply: () => { if (advancedTopicIds.length) this.#c.set(owner, cur); },
+    };
   }
 
-  readCursors(id: string): Record<string, number> { const o = this.#owner(id); return Object.fromEntries(o ? (this.#c.get(o) ?? []) : []); }
-  topicReadAt(id: string, topicId: string) { const o = this.#owner(id); return o ? this.#c.get(o)?.get(topicId) : undefined; }
+  readCursors(id: string): Record<string, number> { const o = this.#readOwner(id); return Object.fromEntries(o ? (this.#c.get(o) ?? []) : []); }
+  topicReadAt(id: string, topicId: string) { const o = this.#readOwner(id); return o ? this.#c.get(o)?.get(topicId) : undefined; }
   isWatchConfirmedDetached(watchId: string, phoneId: string, now = this.now()) {
     const i = this.idOf(watchId), l = this.#r.get(watchId)?.link;
     return !!i && this.#phoneId(i) === phoneId && l?.phoneId === phoneId && l.state === "detached" && fresh(l.observedAt, now);
@@ -166,5 +182,5 @@ export class MobilePresenceRegistry {
     this.#r.get(id)?.conns.clear(); this.#r.delete(id); this.#c.delete(id);
     for (const r of this.#r.values()) { if (r.link?.phoneId === id) delete r.link; if (r.phoneRep?.phoneId === id) delete r.phoneRep; }
   }
-  reset() { for (const r of this.#r.values()) r.conns.clear(); this.#r.clear(); this.#c.clear(); }
+  reset() { for (const r of this.#r.values()) r.conns.clear(); this.#r.clear(); if (!this.readScope) this.#c.clear(); }
 }

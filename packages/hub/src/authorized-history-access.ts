@@ -8,12 +8,14 @@ import {
 import { projectScope } from "./chat-project-scope.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { historyEntryText } from "./conversation-history.js";
+import { hasValidProjectGrant, projectScopeKey } from "./main-brain-scope.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
 import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
 import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope, type ForgottenTermEntry } from "./personality-doc.js";
+import { echoesForgottenPreference } from "./preference-replay.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, WorkerRelayEntry, isOrchestratorConversation } from "./state.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState, type HistoryGrant } from "./summary-source-doc.js";
@@ -21,8 +23,8 @@ import { ContentPublicationEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
+import { readWorkspaceAuthor, workspaceMember } from "./workspace-context.js";
 
-const memoryTools = new Set([...MEMORY_TOOL_ECHO_SKIP_NAMES, "kulo_memory", "kulo_history_search", "kulo_history_read"]);
 export const signature = (fields: unknown) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 export function denied(): never {
   throw new KuloHttpError(403, "history_access_changed", "原话不存在或已不可用，请重新查询。");
@@ -116,7 +118,17 @@ export async function historyAccess(tx: Tx, deps: HistoryAccessDeps) {
       || state.conversationToTopic?.[cid] !== topic.id || (topic.projectId && !shared)) continue;
     let scope;
     try { scope = projectScope(topic, projects); }
-    catch (err) { if (err instanceof ProjectError) continue; throw err; }
+    catch (err) {
+      if (!(err instanceof ProjectError)) throw err;
+      const p = topic.projectId ? projects.projects[topic.projectId] : undefined;
+      // An unreachable legacy directory blocks file I/O. Historical Hub messages
+      // retain their own grant, pinned to the exact original directory revision.
+      if (err.code !== "project_directory_unavailable" || !p || p.id !== topic.projectId || p.deletedAt !== undefined
+        || topic.collaboration || !projects.errors[p.id] || !hasValidProjectGrant(p)
+        || p.requiresAuthorization || projects.bindings[p.id] || projects.cleanup[p.deviceId + ":" + p.id]
+        || (topic.targetDeviceId && topic.targetDeviceId !== p.deviceId)) continue;
+      scope = projectScopeKey(p);
+    }
     const grant = consent.grants[cid] ?? { through: 0, floor: 0, revision: 0 };
     const selected = grant.selected === true && grant.scope === scope;
     const floor = selected ? grant.floor : Math.max(grant.through, grant.floor);
@@ -137,11 +149,51 @@ export async function historyAccess(tx: Tx, deps: HistoryAccessDeps) {
 }
 export type HistoryAccess = Awaited<ReturnType<typeof historyAccess>>;
 
-export function visibleSources(access: HistoryAccess, caller: number, scope: P.MemoryHistoryScope, ownerRead = false) {
+function participates(access: HistoryAccess, topic: P.TopicSummary, reader: string) {
+  const group = topic.collaboration;
+  if (!group?.members.includes(reader) || !workspaceMember(access.state, reader)) return false;
+  if (group.kind === "direct") return group.members.length === 1 && workspaceMember(access.state, reader)?.topicId === topic.id;
+  if (group.kind !== "item") return true;
+  const parent = group.parentId ? access.state.topics?.[group.parentId] : undefined;
+  return !!parent && parent.deletedAt == null && (parent.collaboration?.members ?? ["kulo"]).includes(reader);
+}
+
+// Readers and grants change independently of the text. A membership change
+// expires outstanding reads without forcing a full re-embedding of the group.
+export function sourceBinding(access: HistoryAccess, source: HistorySourceAccess) {
+  const c = source.topic.collaboration;
+  if (!c || source.topic.id === "root") return source.version;
+  const parent = c.parentId ? access.state.topics?.[c.parentId]?.collaboration : undefined;
+  return signature([source.version, c.kind, c.members, c.kind === "direct" ? null : c.revision, c.parentId, parent?.revision]);
+}
+
+export function historyView(access: HistoryAccess, caller: number, scope: P.MemoryHistoryScope, purpose: "search" | "preview" | "owner") {
   const here = access.allowed.get(caller);
-  if (!access.active || access.consent?.disabled || !here || (!ownerRead && here.topic.archived)) denied();
-  if ((scope === "project" && here.scope === null) || (scope === "personal" && here.scope !== null)) denied();
-  return [...access.allowed.values()].filter(s => scope === "conversation" ? s.cid === caller : s.scope === here.scope);
+  if (!access.active || access.consent?.disabled || !here || (purpose !== "owner" && here.topic.archived)) denied();
+  if ((scope === "project" && here.scope === null) || (scope === "personal" && here.scope !== null)) {
+    throw new KuloHttpError(403, "history_access_changed", "当前会话不支持这个检索范围。私聊请省略 scope，群聊或事项请传 conversation。");
+  }
+  const root = here.topic.id === "root";
+  const group = root ? undefined : here.topic.collaboration;
+  const shared = group && group.kind !== "direct";
+  const active = access.state.workspaceReplies?.[caller];
+  if (shared && purpose !== "owner" && active?.revision !== (here.topic.assistantRevision ?? 0)) denied();
+  const reader = !group ? "kulo" : shared ? active?.author.id : group.members[0];
+  const readers = purpose === "owner" && shared ? group.members : reader ? [reader] : [];
+  if (group && !readers.some(id => participates(access, here.topic, id))) denied();
+  const sources = [...access.allowed.values()].filter(source => {
+    if (source.cid === caller) return true;
+    if (scope === "conversation" || shared) return false;
+    const c = source.topic.collaboration;
+    if (!c || source.topic.id === "root") return !group && source.scope === here.scope;
+    // Expanded lookup is only for an explicit request in a private chat.
+    // Access to a directory never implies membership or grants to siblings.
+    if (purpose === "preview") return false;
+    if (root) return c.members.some(id => participates(access, source.topic, id));
+    return !!group && !!reader && c.kind !== "direct" && participates(access, source.topic, reader);
+  });
+  const key = signature([purpose, caller, scope, reader, sources.map(s => [s.cid, sourceBinding(access, s)])]);
+  return { here, sources, key, readers };
 }
 
 export function choices(access: HistoryAccess) {
@@ -184,6 +236,7 @@ function safe(t: string, ctx: HistoryAccess, source: HistorySourceAccess) {
 
 export interface AuthorizedText {
   id: number; start: number; end: number; text: string; role: "user" | "assistant"; createdAt: number;
+  author?: string;
 }
 
 /** Authorize complete turns. An assistant never gets a broader grant than its input.
@@ -198,7 +251,8 @@ export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, 
   })) return [];
   const output: AuthorizedText[] = [];
   const append = (e: EntryRecord, role: "user" | "assistant", text: string, createdAt: number) => {
-    if (safe(text, ctx, source)) output.push({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt });
+    const author = role === "assistant" ? (readWorkspaceAuthor(e.data) ?? readWorkspaceAuthor(first.data))?.name : undefined;
+    if (safe(text, ctx, source)) output.push(compact({ id: +e.id, start: +first.id, end: +last.id, text, role, createdAt, author }));
   };
   if (WorkerRelayEntry.is(first)) {
     const ticket = ctx.state.tickets[first.data.ticketId];
@@ -222,11 +276,13 @@ export function authorizedTurn(ctx: HistoryAccess, source: HistorySourceAccess, 
   const input = historyEntryText(first);
   if (!input?.text || !isSafeMemoryText(input.text) || !safe(input.text, ctx, source)) return [];
   output.push({ id: +first.id, start: +first.id, end: +last.id, text: input.text, role: "user", createdAt: input.createdAt });
-  if (turn.some(e => MemoryContextEntry.is(e) || e.model?.some(m => messageUsesTool(m, memoryTools)))) return output;
+  if (turn.some(e => MemoryContextEntry.is(e) || e.model?.some(m => messageUsesTool(m, MEMORY_TOOL_ECHO_SKIP_NAMES)))) return output;
   for (const e of turn) {
     if (!isNonToolCallAssistantEntry(e) && !ContentPublicationEntry.is(e)) continue;
     const s = historyEntryText(e);
-    if (s?.role === "assistant") append(e, s.role, s.text, s.createdAt);
+    if (s?.role === "assistant" && !echoesForgottenPreference(input.text, s.text, source.forgotten)) {
+      append(e, s.role, s.text, s.createdAt);
+    }
   }
   return output;
 }

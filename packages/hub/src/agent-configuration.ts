@@ -60,7 +60,7 @@ export interface AgentConfigurationOptions {
   connectedAccount?: (clientId: string) => string | undefined;
   projects?: () => Promise<NonNullable<P.AgentConfigurationWorkspace["projects"]>>;
   request: (envId: string, request: P.ExternalAgentRequest) => Promise<P.ExternalAgentResponse>;
-  saveRole: (input: OpMeta<AgentConfigurationCommit> & { role: P.RolePreset; models?: P.ExternalAgentModelInfo[] }) => Promise<P.KuloSettingsView>;
+  saveRole?: (input: OpMeta<AgentConfigurationCommit> & { role: P.RolePreset; models?: P.ExternalAgentModelInfo[] }) => Promise<P.KuloSettingsView>;
   saveClient?: (input: OpMeta<AgentConfigurationClientCommit> & { client: P.ExternalClientConnection }) => Promise<P.KuloSettingsView>;
   removeRole?: (input: OpMeta<AgentConfigurationRemovalCommit> & { agentId: string }) => Promise<P.KuloSettingsView>;
   verifyRoundtrip?: (draft: P.AgentConfigurationDraft, nonce: string, guard?: Guard) => Promise<{ sessionId?: string; version?: string }>;
@@ -396,7 +396,7 @@ export class KuloAgentConfiguration {
     const kinds = opts.kinds?.length ? [...new Set(opts.kinds.map(parseKind))] : [...P.AUTO_SCAN_EXTERNAL_AGENT_KINDS];
     const sv = this.#o.settings();
     // Scan finds the standard app. A custom profile on the same machine cannot verify it.
-    const conn = new Map(P.deriveConnectedExternalClients(sv.blocks.roles.value, sv.externalClients).map(c => [c.id, c]));
+    const conn = new Map(Object.values(sv.externalClients ?? {}).map(c => [c.id, c]));
     const redactMsg = (v: string) => P.redactSensitiveText(this.#o.redact?.(v) ?? v).slice(0, 400);
     const resolved = await Promise.all(scoped.filter((e) => e.online).flatMap((dev, di) => kinds.map(async (ck, ki) => {
       const item = catalogOf(ck);
@@ -486,7 +486,7 @@ export class KuloAgentConfiguration {
         let autoSuffix: number | undefined;
         if (input.createInstance === true && !resolvedAgentRef) {
           const existingIds = new Set(
-            P.deriveConnectedExternalClients(curSettings.blocks.roles.value, curSettings.externalClients).map((c) => c.id),
+            Object.keys(curSettings.externalClients ?? {}),
           );
           if (existingIds.has(P.externalClientConnectionId({ kind: ck, envId }))) {
             for (let i = 2; i < 1000; i += 1) {
@@ -775,6 +775,7 @@ export class KuloAgentConfiguration {
         role: cp(role), models: models ? cp(models) : undefined, accountRef: probeAccount(detection),
       });
       await this.#guard(cid, guard);
+      if (!this.#o.saveRole) fail(409, "agent_preset_retired", "旧角色预设已停用，请在智能体页面创建成员。");
       const settings = await this.#o.saveRole(compact({
         role, models: commit.models ? cp(commit.models) : undefined,
         expectedRevision: commit.expectedRevision, commandId: input.commandId, operationKey: key, fingerprint: fp, commit,

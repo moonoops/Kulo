@@ -176,7 +176,7 @@ function createWindowsKeyStore(): ConnectionVaultKeyStore {
     },
   };
 }
-function systemKeyStore(stateDir: string, dataDir?: string): ConnectionVaultKeyStore {
+export function systemKeyStore(stateDir: string, dataDir?: string): ConnectionVaultKeyStore {
   if (process.platform === "darwin") return new MacConnectionKeyStore(stateDir);
   if (process.platform === "linux") return new LinuxConnectionKeyStore({ stateDir, dataDir });
   if (process.platform === "win32") return createWindowsKeyStore();

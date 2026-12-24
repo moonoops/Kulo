@@ -1,5 +1,6 @@
 import { AgentDoc, defineExtension, type ConversationId, type Extension, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import { requestsChatAttachment } from "./attachment-request.js";
 import { kset } from "./capability-helpers.js";
 import { compact, isRecord, readNonEmptyString as nonEmpty } from "./core/validation.js";
 
@@ -237,7 +238,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("bash", CC, R, "w"), t("tool_search", ALL, R, "r"),
   t("web_fetch", OC, R, { category: "read", target: "url" }, kw("抓取网页 读取链接 URL", { preloadModules: ["capabilities", "models"] })),
   t("web_search", OC, R, { category: "read", target: "query" }, kw("联网搜索 网页查询", { requires: (s) => s.webSearchAvailable })),
-  t("kulo_dispatch", O, R, "w", kw("派单 后台工单 执行任务")),
+  t("kulo_dispatch", CH, R, "w"),
   t("kulo_status", O, R, "r", { tierFor: unSched, settingsKeywords: "查看工单状态 当前时间 定时队列", preloadModules: ["schedules"] }),
   t("kulo_steer", O, R, "w", kw("催办工单 补充指令 回复问题")),
   t("kulo_stop", O, R, "w", { tierFor: unSched, settingsKeywords: "停止工单 终止任务" }),
@@ -253,7 +254,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   t("kulo_desktop", CC, D, BY_ACT.desktop, { requires: (s) => trust(s) && s.computerUseDesktopEnabled !== false }),
   t("kulo_computer_handoff", ["chat", "computer-worker"], D, "c", { requires: (s) => trust(s) && !s.readOnly && (s.computerUseBrowserEnabled !== false || s.computerUseDesktopEnabled !== false) }),
   t("kulo_ui_show", O, R, "w"), od("kulo_ui_update", "w"), t("kulo_ui_diagram", CH, D, "w"),
-  t("kulo_publish_asset", OC, E, { category: "write", target: "file" }, { tierFor: (s) => (isComp(s.audience) ? D : E) }),
+  t("kulo_publish_asset", OC, E, { category: "write", target: "file" }, { tierFor: (s) => (s.audience === "chat" || isComp(s.audience) ? D : E) }),
   t("kulo_inspect_asset", O, R, "r", kw("查看附件 检查图片 预览产物 审查素材")),
   t("kulo_skill_read", ALL, R, { category: "read", target: "id" }), t("kulo_skill_materialize", C, D),
   ...g(pfx("kulo_project", "s _conversations _history"), O, D, "pr"),
@@ -282,8 +283,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
     p: ["kulo_model_calibrate", "kulo_model_configuration_prepare", "kulo_model_configuration_discover"],
   }),
   ...win((s) => s.settingsModule === "workers" && s.settingsActive === true, R, {
-    r: ["kulo_agent_configuration_read"], w: pfx("kulo_agent_configuration_", "save remove"),
-    p: pfx("kulo_agent_configuration_", "scan connect prepare update detect probe authenticate verify cancel"),
+    r: ["kulo_agent_configuration_scan"], w: ["kulo_agent_configuration_connect"],
   }),
   ...win((s) => s.settingsModule === "capabilities", R, { r: ["kulo_capabilities_read"], w: ["kulo_capability_configure"], p: ["kulo_image_draft"] }),
   ...win((s) => s.settingsModule === "capabilities", D, {
@@ -294,6 +294,8 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   ...win((s) => s.settingsModule === "machines" || Boolean(s.hasStagedDeviceJoin), R, { p: pfx("kulo_devices_", "manage ssh_add join leave") }),
   ...g(["kulo_assistant_digests", "kulo_assistant_event_read"], CH, D, "r", { requires: (s) => Boolean(s.assistantActive) }),
   ...g(["kulo_assistant_watch", "kulo_main_checkin"], CH, D, BY_ACT.watch),
+  t("kulo_service", ["chat", "computer-worker"], R, { category: "confirm", labelKey: "assistant_watch_write" }),
+  t("kulo_evolve", CH, R, { category: "confirm", labelKey: "assistant_watch_write" }),
   t("kulo_apple_health", CH, R, { category: "read", labelKey: "connection_read", target: { literal: "Apple Health" }, privateResult: true }),
   t("kulo_health_write", CH, D, { category: "write", privateResult: true }),
   od("kulo_assistant_read", "r", TM), od("kulo_assistant_configure", "w", TM), od("kulo_spark_mail", BY_ACT.spark, TC),
@@ -401,6 +403,15 @@ export async function resolveDeferredAddTools<Ctx>(
   ctx: Ctx, cands: readonly string[],
 ): Promise<string[]> {
   return api && typeof api.agent === "function" ? filterDeferredLoadableTools((await api.agent(ctx)).deferred, cands) : [];
+}
+
+// Preload the deferred publisher for a file request only. The tool still checks
+// the caller, file ownership and project grant before attaching anything.
+export function wantsChatAttachment(text: string): boolean {
+  if (requestsChatAttachment(text)) return true;
+  const content = text.slice(0, 4_000);
+  return /(?:文件|文档|报告|附件|表格|演示稿|幻灯片|网页|压缩包|html?|pdf|docx?|xlsx?|pptx?|csv|zip|markdown|\b(?:file|report|document|spreadsheet|slides|attachment)s?\b)/iu.test(content)
+    && /(?:导出|生成|整理|做成?|写成?|交付|给我|发我|发送|提供|下载|附上|打包|\b(?:create|make|export|send|share|attach|deliver|generate|save|write|download)\b)/iu.test(content);
 }
 
 export async function injectEventToolsInTx(tx: Tx, conversationId: ConversationId | number, names: readonly string[]): Promise<void> {

@@ -50,7 +50,7 @@ import { wrapRedactedStorage } from "../packages/hub/src/credential-redaction.js
 import { resolveComputerEnvBinding } from "../packages/hub/src/env-routing-policy.js";
 import { ExternalAgentQuotaService, parseAcpRegistryPayload } from "../packages/hub/src/external-agent-quotas.js";
 import {
-  createExternalAgentToolHandler, externalAgentCollaborationFingerprint as collabFp,
+  createExternalAgentToolHandler,
 } from "../packages/hub/src/external-agent-tools.js";
 import { MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
 import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, syncOpenAICompatibleModels } from "../packages/hub/src/models.js";
@@ -66,7 +66,9 @@ import {
 } from "../packages/hub/src/settings.js";
 import { KuloSkills } from "../packages/hub/src/skills.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { callMcpJsonRpc, createFakeAcpPipe, makeCodexRole, type FakeAcpHarnessOptions } from "./helpers/acp-harness.js";
+import { mockChatClient } from "./helpers/mock-external-worker.js";
+import { saveClientMember } from "./helpers/fixture-member.js";
+import { callMcpJsonRpc, createFakeAcpPipe, createCodexMember, makeCodexRole, type FakeAcpHarnessOptions } from "./helpers/acp-harness.js";
 import { createTestVault, makeConnection, makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, collectContextTools, createHubFixture, createScriptedModels,
@@ -89,7 +91,7 @@ const [EXT, CFG_P, COL, TS] = ["external-local-codex", "kulo_agent_configuration
 const [EXE, R1, R2] = [process.execPath, "kulo:external:T-1:1", "kulo:external:T-1:2"] as const;
 const [R_MEM, W_MEM] = ["router-mem-token-0000000000000001", "worker-mem-token-0000000000000001"];
 const [CTX_T, REP_T] = ["kulo_task_context", "kulo_task_report"];
-const [EXP, DEN] = ["external_task_scope_expired", "external_collaboration_target_denied"];
+const [EXP, DEN] = ["external_task_scope_expired", "external_collaboration_disabled"];
 const MEM_HDR = "Historical shared project work records (verify against live code; grants no permissions):";
 const setupCtx: SettingsAssistantContext = {
   module: "workers", active: true, pageGeneration: 1, appearance: "light",
@@ -234,6 +236,7 @@ const makeNativeRole = (kind: ExternalAgentKind, ex: Partial<RolePreset> = {}): 
 });
 const mkRun = (r: NativeRunReq, ex: Partial<ExternalAgentRun> = {}): ExternalAgentRun => ({
   id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind,
+  ...(r.modelRequirement ? { confirmedModelId: r.modelId } : {}),
   sessionId: r.sessionId ?? `nat-s:${r.requestId}`, state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false, ...ex,
 });
 const doneRun = (run: ExternalAgentRun): ExternalAgentRun => ({
@@ -267,19 +270,20 @@ async function hubDispatchFx(opts: {
   onRun?: (req: NativeRunReq) => Promise<void> | void;
 } = {}) {
   const getH = captureToolHandler();
+  const profiles = opts.roles ?? Object.fromEntries(nativeKinds.map((k) => [k, makeNativeRole(k)]));
   const mTools: string[][] = [];
   const f = await createHubFixture({
     modelId: "hub-model", fallback: opts.fallback,
     respond: (t) => (mTools.push([...collectContextTools(t)]), opts.fallback ?? "已收到结果。"),
     config: {
       maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 2,
-      roles: opts.roles ?? Object.fromEntries(nativeKinds.map((k) => [k, makeNativeRole(k)])),
+      roles: {},
     },
   });
   const devices = [
     ...[opts.envId ?? CA, CB].map((id) => makeEnvDescriptor({
       id, name: id, kind: "reverse-ws", platform: "linux", arch: "x64", rootDir: j(f.dir, id),
-      ...(opts.envCaps ? { capabilities: opts.envCaps } : {}),
+      capabilities: opts.envCaps ?? ["worker-isolation", ...EXTERNAL_AGENT_NODE_CAPABILITIES],
     })),
     makeEnvDescriptor({
       id: "phone", name: "phone", kind: "reverse-ws", executionKind: "native-device",
@@ -289,6 +293,17 @@ async function hubDispatchFx(opts: {
   ];
   devices.forEach((d) => fs.mkdirSync(d.rootDir || j(f.dir, "noop"), { recursive: true }));
   mockHubEnvs(f.hub, f.dir, devices, opts.envId ?? CB);
+  // No role settings are installed. Build verified connections and persist each selected member.
+  const members: Record<string, string> = {};
+  for (const [key, profile] of Object.entries(profiles)) {
+    const binding = profile.external;
+    if (!binding?.verifiedAt || !nativeKinds.some(kind => kind === binding.kind)) continue;
+    const client = mockChatClient(binding.kind as typeof nativeKinds[number], binding.envId);
+    if (binding.executable) client.executable = binding.executable;
+    client.models[0]!.id = profiles.codex?.modelId === undefined && binding.kind === "codex" ? "chosen-model" : profile.modelId || "chosen-model";
+    const saved = await saveClientMember(f.hub, "Test " + key, client);
+    members[key] = saved.id;
+  }
   const noPi = vi.fn(async () => boom("No Pi worker"));
   const wEnv = new NodeExecutionEnv({ cwd: j(f.dir, "mw") });
   vi.spyOn(wEnv, "createDir").mockImplementation(noPi);
@@ -305,7 +320,7 @@ async function hubDispatchFx(opts: {
       }
       admitted.push(clone(t!));
       await opts.onRun?.(req);
-      const run = mkRun(req, req.workspaceMode === "staged" ? { stagedCwd: j(f.dir, "staged", req.taskId) } : {});
+      const run = mkRun(req, req.workspaceMode === "staged" ? { stagedCwd: j(t!.scratchDir!, "staged") } : {});
       runs.set(run.id, run);
       if (opts.loseRunAck) {
         boom("Ack lost");
@@ -324,15 +339,19 @@ async function hubDispatchFx(opts: {
   });
   const settled = (id: string, st: TicketRecord["status"] = "ready") =>
     waitForTicketStatus(f.hub, id, st, { timeoutMs: 12_000, requireClean: true });
-  const dispatch = (cmd: string, ex: Partial<Parameters<KuloHub["dispatchTicket"]>[0]> = {}) =>
-    f.hub.dispatchTicket({ commandId: cmd, title: cmd, goal: "g", scope: "ws", role: "codex", ...ex });
+  const dispatch = (cmd: string, ex: Partial<Parameters<KuloHub["dispatchTicket"]>[0]> = {}) => {
+    const { role: name = "codex", ...request } = ex;
+    const memberId = members[name];
+    const workspaceMode = profiles[name]?.readOnly ? "read_only" : undefined;
+    return f.hub.dispatchTicket({ commandId: cmd, title: cmd, goal: "g", scope: "ws", memberId: memberId ?? name, workspaceMode, ...request });
+  };
   const runCalls = () => native.mock.calls.filter((c): c is [string, NativeRunReq] => c[1].operation === "run");
   const taskTool = (run: NativeRunReq, name: string, args: Rec = {}, scope: Partial<Parameters<ExternalAgentToolHandler>[0]> = {}) =>
     getH()({
       envId: run.binding.envId, taskId: run.taskId, runId: run.requestId,
       runEpoch: run.runEpoch, cwd: run.cwd, allowSubagents: run.allowSubagents, ...scope, name, args,
     });
-  return { ...f, native, mTools, noPi, execution, cleanup, runs, admitted, reqs, settled, dispatch, runCalls, taskTool };
+  return { ...f, members, native, mTools, noPi, execution, cleanup, runs, admitted, reqs, settled, dispatch, runCalls, taskTool };
 }
 
 async function lifecycleHub() {
@@ -521,9 +540,9 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     const otherProj = await f.hub.projects.create({ commandId: "p-o", name: "O", deviceId: CB, workspaceDir: j(f.dir, "other") });
     for (const [cmd, ex, code] of [
       ["bad-env", { envId: CB }, "agent_device_conflict"], ["bad-dom", { executionDomain: "android" as const }, "android_device_unavailable"],
-      ["bad-res", { role: "grok-bot" }, "external_agent_unverified"],
-      ["bad-unv", { role: "unverified" }, "external_agent_unverified"], ["bad-proj", { projectId: otherProj.id }, "agent_project_conflict"],
-      ["bad-int", { role: "reader" }, "builtin_worker_removed"],
+      ["bad-res", { role: "grok-bot" }, "member_delegation_denied"],
+      ["bad-unv", { role: "unverified" }, "member_delegation_denied"], ["bad-proj", { projectId: otherProj.id }, "agent_project_conflict"],
+      ["bad-int", { role: "reader" }, "member_delegation_denied"],
     ] as const) {
       await rej(f.dispatch(cmd, ex), { code });
     }
@@ -535,13 +554,13 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     const rView = fImg.hub.getSettingsView().blocks.roles;
     await rej(fImg.hub.updateSettingsBlock("roles", rView.revision, {
       ...rView.value, img: { id: "img", label: "img", whenToUse: "w", prompt: "p", provider: "openai", modelId: "gpt-image-1" },
-    }), /图像/);
+    }), /升级客户端|角色|图像/);
 
     const boundProj = await f.hub.projects.create({ commandId: "p-b", name: "B", deviceId: CA, workspaceDir: j(f.dir, "bound") });
     const c1 = await f.dispatch("def-model", { projectId: boundProj.id });
     is((await f.settled(c1.id)).projectId, boundProj.id);
     const r0 = f.runCalls()[1]![1];
-    eq([Object.hasOwn(r0, "modelId"), Object.hasOwn(r0, "thinkingLevel")], [false, false]);
+    eq([r0.modelId, r0.thinkingLevel], ["chosen-model", "high"]);
     const c2 = await f.dispatch("hi-think", { role: "codex-hi" });
     await f.settled(c2.id);
     is(f.runCalls()[2]![1].thinkingLevel, "high");
@@ -555,8 +574,8 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
       config: { stateDir: f.stateDir, identityDir: f.identityDir, localEnvRoot: f.localEnvRoot },
     });
     const spy = vi.spyOn(rest.hub.envManager, "requestExternalAgent").mockRejectedValue(new Error("Must not rerun"));
-    await rej(rest.hub.dispatchTicket({ commandId: "def-model", title: "s", goal: "s", scope: "s", role: "codex" }), { code: "dispatch_command_conflict" });
-    is((await rest.hub.dispatchTicket({ commandId: "def-model", title: "def-model", goal: "g", scope: "ws", role: "codex", projectId: boundProj.id })).id, c1.id);
+    await rej(rest.hub.dispatchTicket({ commandId: "def-model", title: "s", goal: "s", scope: "s", memberId: f.members.codex, workspaceMode: "read_only" }), { code: "dispatch_command_conflict" });
+    is((await rest.hub.dispatchTicket({ commandId: "def-model", title: "def-model", goal: "g", scope: "ws", memberId: f.members.codex, workspaceMode: "read_only", projectId: boundProj.id })).id, c1.id);
     called(spy, 0);
   });
 
@@ -583,7 +602,8 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     });
     const tMiss = await fMiss.settled((await fMiss.dispatch("miss-bin", { role: AGY })).id, "waiting");
     has(tMiss.latestReport?.summary, "executable was not found");
-    no(tMiss.latestReport?.question, "接收状态不明确");
+    expect(tMiss.latestReport?.question).toContain("不会自动改派");
+    expect(fMiss.runCalls()).toHaveLength(1);
 
     const fUnc = await hubDispatchFx();
     fUnc.native.mockImplementation(async (_id, req) => boom(req.operation === "run" ? "Closed before ack" : "Not found"));
@@ -628,7 +648,7 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     await fPerm.settled(cFol.id);
   });
 
-  it("handles collaboration host, yield slots & quickConnect/verify/staged discard", async () => {
+  it("prevents legacy child dispatch, releases slots & handles quickConnect/verify/staged discard", async () => {
     let [finP, finC] = [false, false];
     const f = await hubDispatchFx({
       maxConcurrentWorkers: 1,
@@ -642,26 +662,17 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     const parent = await f.dispatch("col-parent", { projectId: proj.id });
     await waitFor(() => f.runCalls().length === 1);
     const pRun = f.runCalls()[0]![1];
-    const agIds = ((await f.taskTool(pRun, "kulo_agents")) as any).agents.map((a: any) => a.id);
-    has(agIds, CC);
-    no(agIds, "remote-helper");
+    expect(pRun.allowSubagents).toBe(false);
+    await rej(f.taskTool(pRun, "kulo_agents"), DEN);
     await rej(f.taskTool(pRun, COL, { request_id: "d1", agent_id: "remote-helper", goal: "R" }), DEN);
     await rej(f.taskTool(pRun, CTX_T, {}, { runEpoch: 99 }), /执行资格/);
     const req = { request_id: "rev-1", agent_id: CC, goal: "Inspect manifest", acceptance: "No edits" };
-    const [r1, r2] = (await Promise.all([f.taskTool(pRun, COL, req), f.taskTool(pRun, COL, req)])) as any[];
-    const childId = (r1.id ?? r1.taskId)!;
-    eq([r2.id ?? r2.taskId, r1.requiresParentYield], [childId, true]);
-    eq((await tkt(f.hub, parent.id))?.externalExecution?.children?.["rev-1"], {
-      taskId: childId, fingerprint: collabFp({ agentId: req.agent_id, goal: req.goal, acceptance: req.acceptance }),
-    });
-    await rej(f.taskTool(pRun, COL, { ...req, goal: "Different" }), "external_collaboration_request_conflict");
+    await Promise.all([COL, "kulo_collab_call"].map(name => rej(f.taskTool(pRun, name, req), DEN)));
+    expect(Object.keys((await tkt(f.hub, parent.id))?.externalExecution?.children ?? {})).toHaveLength(0);
     await rej(f.taskTool(pRun, "kulo_child_task", { task_id: "T-9999" }), "external_child_task_forbidden");
     finP = true;
     await f.settled(parent.id);
-    await waitFor(() => f.runCalls().length === 2);
-    mo(f.runCalls()[1]![1], { taskId: childId, readOnly: true, workspaceMode: "read_only" });
-    finC = true;
-    await f.settled(childId);
+    expect(f.runCalls()).toHaveLength(1);
     is((await f.hub.getBoardSnapshot()).slots.used, 0);
 
     const fRed = await createHubFixture({ modelId: "hub-model", fallback: "OK" });
@@ -684,7 +695,7 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
         const text = nonce ? (vMode === "backticks" ? `\`\`\`\n${nonce}\n\`\`\`` : `Error: ${nonce}`) : `Done ${r.runEpoch}`;
         const run = mkRun(r, {
           sessionId: r.sessionId ?? "agy-s42", state: "completed", phase: "verifying", text, nextSequence: 3, quiescent: true,
-          stagedCwd: r.workspaceMode === "staged" ? `/tmp/st/${r.taskId}` : undefined,
+          stagedCwd: r.workspaceMode === "staged" ? j((await tkt(fRed.hub, r.taskId))!.scratchDir!, "staged") : undefined,
           stagedDiff: r.workspaceMode === "staged"
             ? { hasChanges: false, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", truncated: false }
             : undefined,
@@ -712,16 +723,22 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
     is((await verify("v-ok")).verifiedAt, ver.verifiedAt);
 
     const pDemo = await fRed.hub.projects.create({ commandId: "p-d", name: "Demo", deviceId: "mac", workspaceDir: j(fRed.dir, "demo") });
+    const connected = await fRed.hub.collaboration.saveAgent({
+      name: "Reviewer", instructions: "Review changes.", memory: "",
+      assistant: { defaultModel: "", thinkingLevel: "high", mainBrain: {
+        provider: "acp:antigravity", clientId: conn.clientId, modelId: "g4", thinkingLevel: "high",
+      } },
+    });
     const cDir = await fRed.hub.dispatchTicket({
-      commandId: "d-agy", title: "Dir", goal: "g", scope: "src/", role: `client:${AGY}:mac`, projectId: pDemo.id, thinkingLevel: "minimal",
+      commandId: "d-agy", title: "Dir", goal: "g", scope: "src/", memberId: connected.id, projectId: pDemo.id,
     });
     const tAfter = await waitForTicketStatus(fRed.hub, cDir.id, "ready");
     const dirReqs = () => redReqs.filter((r) => r.taskId === cDir.id);
     const recEvs = tAfter.externalExecution?.recentEvents ?? [];
     eq([
-      Object.hasOwn(dirReqs()[0]!, "thinkingLevel"), closeReqs.some((c) => c.discardStaged === true),
+      dirReqs()[0]!.thinkingLevel, closeReqs.some((c) => c.discardStaged === true),
       tAfter.externalExecution?.stagedCwd, recEvs.some((e) => e.type === "tool"), recEvs.some((e) => e.type === "message"),
-    ], [false, true, undefined, true, false]);
+    ], ["high", true, undefined, true, false]);
     is((await fRed.hub.inspectTicketDetail(cDir.id)).transcript.some((i) => i.text.includes("Read src/app.ts")), true);
     await fRed.hub.steerTicket({ commandId: "st-2", ticketId: cDir.id, text: "补一个边界检查" });
     await waitFor(() => dirReqs().length === 2);
@@ -778,7 +795,6 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
     const [faux, sa] = [f.scripted!.faux, f.hub.settingsAssistant];
     const dev = makeEnvDescriptor({ id: "fix-comp", name: "Mac", kind: "reverse-ws", rootDir: j(f.dir, "dev") });
     const devSpy = mockHubEnvs(f.hub, f.dir, [dev]);
-    const proj = await f.hub.projects.create({ commandId: "fix-p", name: "设置项目", deviceId: dev.id, workspaceDir: j(f.dir, "p") });
     const det = { kind: "codex" as const, installed: true, executable: "/usr/local/bin/codex", version: "fix-1", authenticated: null, models: [], capabilities: STD_CAPS };
     const native = vi.spyOn(f.hub.envManager, "requestExternalAgent").mockImplementation(async (_id, req): Promise<ExternalAgentResponse> => {
       const kind = req.operation === "detect" ? req.kind : req.operation === "probe" ? req.binding.kind : "codex";
@@ -806,42 +822,32 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
     };
     const hasCfg = (t: TranscriptContext) => [...collectContextTools(t)].some((n) => n.startsWith(CFG_P));
     const traces: TranscriptContext[] = [];
-    let [draft, saved]: [any, any] = [undefined, undefined];
-    const step = (prev: string, next: string) => (t: TranscriptContext) => ((draft = toolVal(t, prev)), cfgTool(next, { expected_revision: draft.revision }));
-
-    await turn([
-      (t) => (traces.push(t), cfgTool("read")),
-      (t) => (expect(toolVal(t, "read").projects).toContainEqual({ id: proj.id, name: proj.name, envId: dev.id }), cfgTool("prepare", { client_kind: "codex", env_id: dev.id })),
-      (t) => ((draft = toolVal(t, "prepare")), textTurn("已准备草稿")),
-    ], "连接 Codex", "flow-1", "已准备草稿");
-    await turn([
-      () => cfgTool("update", {
-        expected_revision: draft.revision, label: "本机助手", when_to_use: "代码修改", prompt: "遵守范围",
-        model_id: '["native","m"]', thinking_level: "high", default_for: ["coding"], project_ids: [proj.id],
-      }),
-      step("update", "detect"), step("detect", "probe"), step("probe", "save"),
-      (t) => ((saved = toolVal(t, "save")), textTurn("已保存停用角色")),
-    ], "配置并保存", "flow-2", "已保存停用角色");
-    mo(f.hub.getSettingsView().blocks.roles.value[saved.agentId], {
-      label: "本机助手", enabled: false, thinkingLevel: "high", dispatchPolicy: { defaultFor: ["coding"], projectIds: [proj.id] },
-    });
-    const updTool = traces[0]!.messages.flatMap((m) => (m.role === "system" ? m.toolsAdded ?? [] : [])).find((t) => t.name === `${CFG_P}update`)!;
-    noProps(updTool.parameters.properties, "read_only", "sandbox", "permissions", "mcp_servers");
+    const catalog = await turn([
+      (t) => (traces.push(t), cfgTool("scan", { env_id: dev.id })),
+      (t) => (expect(toolVal(t, "scan").devices).toContainEqual(expect.objectContaining({ id: dev.id })), textTurn("已扫描客户端")),
+    ], "查看可连接的客户端", "flow-1", "已扫描客户端");
+    expect(catalog.messages.length).toBeGreaterThan(0);
+    const names = [...collectContextTools(traces[0]!)].filter(n => n.startsWith(CFG_P)).sort();
+    eq(names, [CFG_P + "connect", CFG_P + "scan"]);
+    const connectTool = traces[0]!.messages.flatMap((m) => (m.role === "system" ? m.toolsAdded ?? [] : [])).find((t) => t.name === `${CFG_P}connect`)!;
+    noProps(connectTool.parameters.properties, "read_only", "sandbox", "permissions", "mcp_servers", "model_id", "prompt");
+    expect(connectTool.parameters.required).toContain("run_test");
 
     const pending = createDeferred<ExternalAgentResponse>();
-    await turn([() => cfgTool("prepare", { client_kind: "codex", env_id: dev.id }), (t) => ((draft = toolVal(t, "prepare")), textTurn("等待检查"))], "再准备", "flow-3", "等待检查");
+    const before = native.mock.calls.length;
     native.mockImplementationOnce(async () => pending.promise);
     const revTraces: TranscriptContext[] = [];
-    faux.setResponses([() => cfgTool("probe", { expected_revision: draft.revision }), (t) => (revTraces.push(t), textTurn("检查已停止"))]);
+    faux.setResponses([() => cfgTool("connect", { client_kind: "codex", env_id: dev.id, run_test: false }), (t) => (revTraces.push(t), textTurn("检查已停止"))]);
     try {
-      await send("检查连接", "flow-4");
-      await waitFor(() => native.mock.calls.length >= 3);
+      await send("连接 Codex，不跑测试", "flow-4");
+      await waitFor(() => native.mock.calls.length > before);
       sa.updateContext({ ...setupCtx, active: false, pageGeneration: 2 });
     } finally {
       pending.resolve({ type: "detection", detection: det });
     }
     await settled("检查已停止");
-    is(allToolResults(revTraces[0]!, `${CFG_P}probe`).at(-1)?.isError, true);
+    is(allToolResults(revTraces[0]!, `${CFG_P}connect`).at(-1)?.isError, true);
+    expect((await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!.externalClients?.[`codex:${dev.id}`]).toBeUndefined();
 
     const leaveTraces: TranscriptContext[] = [];
     await turn([(t) => (leaveTraces.push(t), textTurn("无配置入口"))], "查看模型页", "flow-5", "无配置入口", { ...setupCtx, module: "models", active: true, pageGeneration: 3 });
@@ -973,30 +979,26 @@ describe("Task-scoped external agent tools & loopback MCP transport", () => {
     const { snap, host, invoke } = makeToolFx();
     const col = (request_id: string, agent_id = "checker", goal = "R", ex: Rec = {}) => invoke(COL, { request_id, agent_id, goal, ...ex });
     const brief = (await invoke(CTX_T)) as Rec;
-    mo(brief, { taskId: "T-0001", workspaceDir: "/project", allowSubagents: true });
+    mo(brief, { taskId: "T-0001", workspaceDir: "/project", allowSubagents: false });
     noProps(brief, "originConversationId", "externalExecution", "connectionIds");
     for (const [fn, code] of [
       [() => invoke("kulo_task_exec", { command: "pwd" }), "external_task_tool_unknown"],
       [() => invoke(REP_T, { state: "ready", summary: "Done", task_id: "T-9999" }), "invalid_task_tool_arguments"],
-      [() => col("constructor"), "invalid_task_tool_arguments"],
-      [() => col("r1", "checker", "Use password=private-value"), "external_collaboration_secret"],
+      [() => col("constructor"), DEN],
+      [() => col("r1", "checker", "Use password=private-value"), DEN],
     ] as const) {
       await rej(fn(), code);
     }
     await invoke(REP_T, { state: "progress", summary: "password=private-value" });
     noJs(host.report.mock.calls, "private-value");
     snap.ticket.readOnly = true;
-    eq(await invoke("kulo_agents"), { agents: [{ id: "checker", label: "C", whenToUse: "R", readOnly: true }] });
-    for (const id of ["coder", "remote"]) {
-      await rej(col(id, id), DEN);
-    }
+    await rej(invoke("kulo_agents"), DEN);
+    for (const id of ["coder", "remote"]) await rej(col(id, id), DEN);
     snap.ticket.readOnly = false;
-    eq(await col("rev-1", "checker", "Review", { acceptance: "Regs" }), { taskId: "T-0002", state: "queued" });
-    snap.maxSubagents = 1;
-    eq(await col("rev-1", "checker", "Review", { acceptance: "Regs" }), { taskId: "T-0002", state: "completed", summary: "Reviewed" });
-    called(host.delegate);
-    await rej(col("rev-1", "checker", "Diff", { acceptance: "Regs" }), "external_collaboration_request_conflict");
-    await rej(col("rev-2", "checker", "Review", { acceptance: "Regs" }), "external_collaboration_limit");
+    snap.children["rev-1"] = { taskId: "T-0002", fingerprint: "prior" };
+    for (const goal of ["Review", "Changed", "Review"]) await rej(col("rev-1", "checker", goal), DEN);
+    called(host.delegate, 0);
+    called(host.agents, 0);
     mo(await invoke("kulo_child_task", { task_id: "T-0002" }), { summary: "Reviewed" });
     await rej(invoke("kulo_child_task", { task_id: "T-0003" }), "external_child_task_forbidden");
     for (const [mut, tool, code] of [
@@ -1008,12 +1010,8 @@ describe("Task-scoped external agent tools & loopback MCP transport", () => {
       await rej(invoke(tool), code);
     }
     delete snap.ticket.waiting;
-    snap.maxSubagents = 3;
-    host.agents = vi.fn(async () => ((snap.ticket.runEpoch += 1), [{ id: "checker", label: "C", whenToUse: "R", readOnly: true }]));
+    snap.ticket.runEpoch++;
     await rej(col("rev-3"), EXP);
-    const fp = collabFp({ agentId: "checker", goal: "Review" });
-    eq(fp, collabFp({ agentId: "checker", goal: "Review", acceptance: undefined }));
-    expect(fp).not.toBe(collabFp({ agentId: "coder", goal: "Review" }));
   });
 
   it("secures per-run loopback MCP transport, dynamic instructions & 256 KiB CJK deliverables", async () => {
@@ -1056,7 +1054,7 @@ describe("Task-scoped external agent tools & loopback MCP transport", () => {
 });
 
 describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watchdog", () => {
-  it("mounts default kulo-task MCP with shared memory, sealed connections, staging & worklog", async () => {
+  it("mounts member task MCP with isolated memory, sealed connections, staging & worklog", async () => {
     const root = useTempDir();
     const [stateDir, projDir] = [j(root, "state"), j(root, "proj-mem")];
     writeTree(projDir, { "index.ts": "export const v = 1;\n" });
@@ -1081,39 +1079,75 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
     });
     const out: any = {};
     const fake = createFakeAcpPipe({
+      codexModels: [{ id: "test-model", model: "test-model", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+      codexThreadModel: "test-model",
+      handlers: { "account/read": () => ({ account: { type: "chatgpt" }, userId: "fake-account" }) },
       onCodexTurn: async (params, pipe) => {
         out.prompt = ((params.input as any)?.[0]?.text) ?? "";
         const cfg = (fake.sent.find((m) => m.method === "thread/start")?.params?.config as any)["mcp_servers.kulo-task"];
         const m = mcpClient(cfg.url, cfg.http_headers.Authorization ?? cfg.http_headers.authorization ?? "");
         out.tools = await m.list();
         out.privCode = (await m.call("kulo_memory_recall", { query: "secret", bank: "private" })).body.error?.code ?? 0;
-        out.rec = await m.txt("kulo_memory_recall", { query: "API 错误约定" });
+        out.rec = (await m.call("kulo_memory_recall", { query: "API 错误约定" })).body.error?.code;
         out.ingestErr = (await m.call("kulo_memory_ingest", { title: "约定", content: "staged 默认启用" })).body.error?.code ?? 0;
         out.cList = await m.txt("kulo_connections");
         out.cUse = await m.txt("kulo_connection_use", { connection_id: conn.id, operation: "http", path: "/v1/health", method: "GET" });
         fs.writeFileSync(j(pipe.options.cwd, "summary.html"), "<h1>OK</h1>\n");
-        await m.call(REP_T, {
+        const report = await m.call(REP_T, {
           state: "ready", summary: "ok", deliverable: "summary.html",
           files: [{ path: "summary.html", name: "summary.html", mime_type: "text/html" }],
           proposed_facts: [{ title: "约定", content: "staged 默认启用" }],
         });
+        out.reportError = report.body.result?.isError ? report.body.result.content[0].text : report.body.error?.message;
         fake.completeCodexTurn();
       },
     });
-    bindExtSvc(hub, root, fake.pipeFactory, { toolHandler: getH(), grant: { id: proj.directoryId, projectId: proj.id, path: projDir } });
-    const card = await hub.dispatchTicket({ commandId: "dispatch-p3", title: "API", goal: "查阅共享记忆", scope: "**", role: "codex-dev", projectId: proj.id, connectionIds: [conn.id] });
+    const service = bindExtSvc(hub, root, fake.pipeFactory, { toolHandler: getH(), grant: { id: proj.directoryId, projectId: proj.id, path: projDir } });
+    const member = await createCodexMember(hub, service, fakeCodex, "Coder", "test-model");
+    const card = await hub.dispatchTicket({ commandId: "dispatch-p3", title: "API", goal: "检查 API 并生成报告", scope: "**", memberId: member.id, projectId: proj.id, connectionIds: [conn.id] });
     const done = await readyTkt(hub, card.id);
-    hasAll(out.tools, CTX_T, REP_T, "kulo_memory_recall", "kulo_connections", "kulo_connection_use", "kulo_browser", "kulo_desktop", "kulo_skill", "kulo_living_summary");
+    hasAll(out.tools, CTX_T, REP_T, "kulo_connections", "kulo_connection_use", "kulo_browser", "kulo_desktop", "kulo_skill");
+    no(out.tools, "kulo_memory_recall");
+    no(out.tools, "kulo_living_summary");
+    no(out.prompt, "ProjectError code");
+    is(out.rec, -32602);
     no(out.tools, "kulo_memory_ingest");
     no(out.tools, COL);
+    expect(out.reportError).toBeUndefined();
+    expect(done.latestReport?.proposedFacts).toBeUndefined();
     eq([out.privCode, out.ingestErr, execConn.mock.calls.length, done.latestReport?.attachments?.[0]?.name], [-32602, -32602, 1, "summary.html"]);
-    ([[out.prompt, "ProjectError code"], [out.rec, "ProjectError code"], [out.cList, conn.id], [out.cUse, "secret_present=true"]] as const)
+    ([[out.cList, conn.id], [out.cUse, "secret_present=true"]] as const)
       .forEach(([val, sub]) => has(val, sub));
     no(out.cList, secret);
     no(out.cUse, secret);
-    await waitFor(async () => (await hub.memoryRuntime.builtinMemory.store.recall("staged 默认启用", {
+    const hits = await hub.memoryRuntime.builtinMemory.store.recall("staged 默认启用", {
       callerRole: "worker", bank: "shared", projectId: proj.id, scopeFilter: "project", limit: 5,
-    })).length > 0);
+    });
+    expect(hits.some(h => h.content.includes("staged 默认启用"))).toBe(false);
+  });
+
+  it("never substitutes a same-named live file while the staged location is unknown", async () => {
+    const pending = (run: ExternalAgentRun) => ({ ...run, stagedCwd: undefined });
+    const f = await hubDispatchFx({
+      roles: { [CC]: makeNativeRole(CC, { readOnly: false }) }, ack: pending, inspect: pending,
+    });
+    const root = j(f.dir, "live");
+    writeTree(root, { "summary.html": "private-live-content" });
+    const proj = await f.hub.projects.create({ commandId: "live", name: "Live", deviceId: CA, workspaceDir: root });
+    const card = await f.dispatch("no-staged-cwd", { role: CC, projectId: proj.id, workspaceMode: "staged" });
+    const run = await waitFor(() => f.reqs.find(r => r.taskId === card.id));
+    expect(run.workspaceMode).toBe("staged");
+    const pendingContext = await f.taskTool(run, CTX_T);
+    expect(pendingContext).toMatchObject({ taskId: card.id, workspaceMode: "staged" });
+    expect(pendingContext).not.toHaveProperty("workspaceDir");
+    expect(pendingContext).not.toHaveProperty("stagedCwd");
+    for (const path of ["summary.html", j(root, "summary.html")]) {
+      await rej(f.taskTool(run, REP_T, {
+        state: "ready", summary: "should not attach", files: [{ path }],
+      }), "artifact_workspace_unavailable");
+    }
+    expect((await f.hub.harness.snapshot(KuloStateDoc, ctx))!.workerArtifacts?.[card.id]).toBeUndefined();
+    await f.hub.stopTicket(card.id, "end fixture");
   });
 
   it("preserves in-flight steer & Claude cache instructions, isolates review packs & effectiveReadOnly", async () => {
@@ -1163,9 +1197,7 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
     const roCard = await f.dispatch("d-ro", { role: "ro-codex", scope: "**" });
     roId = roCard.id;
     const roReq = await waitFor(() => reqOf(roCard.id));
-    const agents = ((await f.taskTool(roReq, "kulo_agents")) as any).agents.map((a: any) => a.id);
-    has(agents, "ro-claude");
-    no(agents, CC);
+    await rej(f.taskTool(roReq, "kulo_agents"), DEN);
     await rej(f.taskTool(roReq, COL, { request_id: "w1", agent_id: CC, goal: "Edit" }), DEN);
     has(String(((await f.taskTool(roReq, REP_T, { state: "ready", summary: "Done" })) as Rec).instruction ?? ""), "End your turn immediately");
     finRo = true;
@@ -1192,13 +1224,14 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
       },
     });
     bindExtSvc(hub, root, fake.pipeFactory);
+    const watcher = await saveClientMember(hub, "Watcher", { ...mockChatClient(AGY), executable: fakeAgy, models: [{ id: "gemini-4-neon", name: "Neon" }] });
     const old = Date.now() - 10_000;
     await seedKuloTicket(hub, "local", "T-perm", {
       role: "agy-coder", status: "running", workspaceDir: j(root, "workspace", "table", "T-perm"), createdAt: old, updatedAt: old, startedRunningAt: old,
       externalExecution: { binding: agyExt, runId: "run-perm-1", lastActivityAt: old, pendingPermissions: [{ id: "p-1", title: "Approve?", choices: [{ id: "yes", label: "Yes" }] }] },
     });
     const ents = async (kind: string) => (await hub.rootConversation.entries({}, 100, undefined, ctx)).items.filter((e) => e.kind === kind);
-    const card = await hub.dispatchTicket({ commandId: "d-st", title: "S", goal: "g", scope: "**", role: "agy-coder" });
+    const card = await hub.dispatchTicket({ commandId: "d-st", title: "S", goal: "g", scope: "**", memberId: watcher.id });
     await waitFor(async () => {
       const ids = (await ents("kulo.worker_watchdog")).map((e) => (e.data as any)?.ticketId);
       return ids.includes(card.id) && !ids.includes("T-perm");
@@ -1859,10 +1892,39 @@ describe("Native Codex, Claude Code & ACP drivers", () => {
     eq([okRes.models.length, applied.state().closed], [1, true]);
   });
 
+  it("rejects lossy ACP file reads without returning altered text, paths or file contents", async () => {
+    const f = await runDrv("dsh", {}, {}, true);
+    const file = j(f.cwd, "unreadable.txt");
+    const args = { sessionId: f.fake.latestSessionId, path: file };
+    fs.writeFileSync(file, Buffer.concat([Buffer.from("private line\n"), Buffer.from([0xe2, 0x82])]));
+    for (const [id, range] of [[710, {}], [711, { line: 1, limit: 1 }]] as const) {
+      const response = await f.rpc(id, "fs/read_text_file", { ...args, ...range });
+      expect(response.result).toBeUndefined();
+      eq(response.error, { code: -32603, message: "ACP text file requires valid UTF-8." });
+    }
+    const missing = await f.rpc(712, "fs/read_text_file", { ...args, path: j(f.cwd, "missing.txt") });
+    eq(missing.error.message, "Client refused the agent request");
+  });
+
+  it("preserves UTF-8 BOM, literal replacement characters and emoji across ACP reads and writes", async () => {
+    const f = await runDrv("dsh", {}, {}, true);
+    const file = j(f.cwd, "unicode.txt");
+    const args = { sessionId: f.fake.latestSessionId, path: file };
+    const content = "\uFEFF中文\uFFFD\r\n🌍";
+    mo(await f.rpc(713, "fs/write_text_file", { ...args, content }), { result: {} });
+    mo(await f.rpc(714, "fs/read_text_file", args), { result: { content } });
+    mo(await f.rpc(715, "fs/read_text_file", { ...args, line: 2, limit: 1 }), { result: { content: "🌍" } });
+    for (const [id, text] of [[716, "bad\uD800"], [717, "\uDC00bad"]] as const) {
+      const response = await f.rpc(id, "fs/write_text_file", { ...args, content: text });
+      eq(response.error, { code: -32603, message: "ACP text file requires valid UTF-8." });
+      eq(fs.readFileSync(file), Buffer.from(content));
+    }
+  });
+
   it("handles ACP fs/terminal, auto-mkdir, staged/readOnly guards & per-model efforts", async () => {
     const f = await runDrv("dsh", {}, { thinkingLevel: "high" }, true);
     mo(f.fake.latestPipe?.options, { args: ["--profile", "acp"], isolated: false });
-    eq(f.sentParams("initialize")?.clientCapabilities, { fs: { readTextFile: true, writeTextFile: true }, terminal: true });
+    eq(f.sentParams("initialize")?.clientCapabilities, { fs: { readTextFile: true, writeTextFile: true }, terminal: true, session: { tokenUsage: {} } });
     const [file, sid] = [j(f.root, "outside.txt"), f.fake.latestSessionId];
     mo(await f.rpc(701, "fs/write_text_file", { sessionId: sid, path: file, content: "a\nb" }), { result: {} });
     mo(await f.rpc(702, "fs/read_text_file", { sessionId: sid, path: file, line: 2, limit: 1 }), { result: { content: "b" } });
@@ -2117,7 +2179,8 @@ describe("External agent prompt layering, budgeting & runtime receipts", () => {
     hasAll(min.userPrompt, "Array<string>", "&lt;/task>", "&lt;/recalled_memory>");
     no(min.userPrompt, "[KULO_MEMORY_CONTEXT rec-1]");
     const full = mkPrompt({ allowSubagents: true, memoryEnabled: true, hasConnections: true });
-    hasAll(full.developerInstructions, COL, "requiresParentYield", "kulo_memory_recall", "kulo_connections");
+    noAll(full.developerInstructions, COL, "requiresParentYield");
+    hasAll(full.developerInstructions, "kulo_memory_recall", "kulo_connections");
 
     const bOff = budgetExternalContextSections({ reviewContext: "R".repeat(9_000), boardContext: "B".repeat(5_000), contextSummary: "C".repeat(6_000), recalledMemory: `[KULO_MEMORY_CONTEXT r2]\n${MEM_HDR}\n${"M".repeat(6_000)}`, memoryEnabled: false });
     expect([bOff.reviewContext, bOff.boardContext, bOff.contextSummary, bOff.recalledMemory].reduce((n, s) => n + (s?.length ?? 0), 0)).toBeLessThanOrEqual(16_000);
@@ -2177,7 +2240,8 @@ describe("External agent prompt layering, budgeting & runtime receipts", () => {
 
     const srv = (s.fake.sent.find((m) => m.method === "thread/start")?.params?.config as Record<string, { url: string; http_headers: Record<string, string> }>)["mcp_servers.kulo-task"]!;
     const mc = mcpClient(srv.url, srv.http_headers.Authorization ?? srv.http_headers.authorization ?? "");
-    has(await mc.list(), COL);
+    no(await mc.list(), COL);
+    has(await mc.list(), "kulo_child_task");
     await mc.call(REP_T, { state: "progress", summary: "ok" });
     mo(calls, [{ taskId: "T-1", envId: "local", name: REP_T }]);
 

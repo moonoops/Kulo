@@ -223,8 +223,29 @@ const API = {
   sk: "/api/skills", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
 };
 
+export interface AvatarCatalogFetchResult {
+  notModified: boolean;
+  etag?: string;
+  catalog?: P.KuloAvatarCatalogResponse;
+}
+
+export async function getAvatarCatalog(etag?: string, signal?: AbortSignal): Promise<AvatarCatalogFetchResult> {
+  const token = getAuthTokenFromUrl();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (etag) headers["If-None-Match"] = etag;
+  const res = await fetch("/api/avatars/catalog", { method: "GET", headers, ...(signal ? { signal } : {}) });
+  if (res.status === 304) return { notModified: true, etag: res.headers.get("etag") ?? etag };
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const e = (data ?? {}) as { error?: string; code?: string };
+    throw new KuloApiError(res.status, e.error || t(`请求失败 (HTTP ${res.status})`, `Request failed (HTTP ${res.status})`), e.code, undefined, undefined, undefined, data);
+  }
+  return { notModified: false, etag: res.headers.get("etag") ?? undefined, catalog: data as P.KuloAvatarCatalogResponse };
+}
+
 export const kuloRest = {
-  ensureMediaSession, uploadFile,
+  ensureMediaSession, uploadFile, getAvatarCatalog,
   getConnectionsWorkspace: qCli<P.ConnectionWorkspaceSnapshot>(API.c),
   saveConnection: pB<P.ConnectionSaveRequest, ConnRes>(API.c),
   prepareConnection: pB<P.ConnectionPrepareRequest, P.ConnectionSetupInput>(`${API.c}/prepare`),
@@ -246,7 +267,7 @@ export const kuloRest = {
   getAssistantWorkspace: g<Ast>(API.ast),
   configureAssistantNotifications: pB<{ enabled?: boolean; muteApp?: string; unmuteApp?: string }, Ast>(`${API.ast}/configure`),
   configureAssistantBackgroundModel: pB<{
-    mode: "auto" | "local-managed" | "kulo-provider"; engine?: P.AmbientLocalEngine;
+    mode: P.AssistantBackgroundModelStatus["mode"]; engine?: P.AmbientLocalEngine;
     modelId?: string; providerId?: string; confirmed?: boolean;
   }, AstConf & { proposal?: Record<string, unknown> }>(`${API.ast}/background-model`),
   configureAssistantSpark: pB<{ enabled: boolean }, Ast>(`${API.ast}/spark`),
@@ -295,7 +316,10 @@ export const kuloRest = {
   submitUiAction: (input: P.UiActionInput) => rest.post<P.UiActionReceipt>(`/api/ui/cards/${enc(input.cardId)}/actions`, input),
   getTopicHistory: (id: string, before: number) => rest.get<ChatHistoryPage>(`${API.top}/${enc(id)}/messages?before=${before}`),
   searchConversations: (i: P.ConversationSearchInput, signal?: AbortSignal) =>
-    rest.get<P.ConversationSearchPage>(`/api/conversations/search${qs({ q: i.query, topicId: i.topicId || undefined, cursor: i.cursor || undefined, limit: i.limit })}`, { signal }),
+    rest.get<P.ConversationSearchPage>(`/api/conversations/search${qs({
+      q: i.query, topicId: i.topicId || undefined, cursor: i.cursor || undefined, limit: i.limit,
+      view: i.view, scope: i.scope, sender: i.sender, after: i.after, before: i.before,
+    })}`, { signal }),
   getTopicMessageWindow: (id: string, messageId: number, signal?: AbortSignal) =>
     rest.get<P.ConversationMessageWindow>(`${API.top}/${enc(id)}/messages/${messageId}`, { signal }),
   listTopicFiles: (id: string, i: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
@@ -303,6 +327,7 @@ export const kuloRest = {
   listTopics: g<{ items: TopS[] }>(API.top),
   listProjects: g<{ projects: PrjV[] }>(API.prj),
   createProject: pB<P.CreateProjectInput, { project: PrjV }>(API.prj),
+  reauthorizeProject: idB<Pick<PrjV, "revision" | "deviceId" | "workspaceDir">, { projects: PrjV[] }>(API.prj, "/reauthorize"),
   patchProject: idB<{ name?: string; notes?: string; expectedRevision?: number }, { project: PrjV }>(API.prj, "", "patch"),
   deleteProject: delStop<{ deleted: string; projects: PrjV[]; topics: TopS[] }>(API.prj),
   listProjectDirectories: (deviceId: string, path?: string, signal?: AbortSignal) =>
@@ -373,13 +398,15 @@ export const kuloRest = {
     syncProv(rest.post<{ provider: P.ProviderCatalogItem }>(`${API.prov}/${enc(id)}/api-key`, { apiKey })),
   logoutProvider: (id: string) =>
     syncProv(rest.del<{ ok: boolean; provider: P.ProviderCatalogItem | null }>(`${API.prov}/${enc(id)}/auth`), id),
+  renameProvider: (id: string, name: string) =>
+    syncProv(rest.post<{ ok: true; provider: P.ProviderCatalogItem }>(`${API.prov}/${enc(id)}/rename`, { name })),
   refreshProviderModels: (id: string, opts?: SigOpt) =>
     syncProv(rest.post<{ provider: P.ProviderCatalogItem }>(`${API.prov}/${enc(id)}/refresh`, undefined, opts)),
   discoverProviderModels: (body: P.DiscoverModelsRequest, opts?: SigOpt) =>
     rest.post<P.DiscoverModelsResponse>(`${API.prov}/discover-models`, body, opts),
   resolveModelMetadata: (body: P.ResolveModelMetadataRequest, opts?: SigOpt) =>
     rest.post<P.ResolveModelMetadataResponse>(`${API.prov}/resolve-model`, body, opts),
-  startProviderOAuth: idR<ProvOAuth>(API.prov, "/oauth/start"),
+  startProviderOAuth: idOpt<P.ProviderOAuthOptions, ProvOAuth>(API.prov, "/oauth/start"),
   getProviderOAuth: idR<ProvOAuth>(`${API.prov}/oauth`, "", "get"),
   respondProviderOAuth: (id: string, promptId: string | undefined, value: string) =>
     rest.post<ProvOAuth>(`${API.prov}/oauth/${enc(id)}/respond`, { promptId, value }),

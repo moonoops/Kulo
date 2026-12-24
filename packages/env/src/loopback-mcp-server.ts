@@ -1,7 +1,7 @@
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, redactSensitiveText,
+  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
@@ -73,6 +73,8 @@ export interface LoopbackMcpServer<N extends string = string> {
 
 async function startLoopbackMcp<N extends string>(cfg: {
   serverName: N; label: string; instructions: string; tools: readonly McpToolDef[];
+  normalizeArgs?: (name: string, args: unknown) => unknown;
+  invalidArgsHint?: (name: string, args: unknown) => string | undefined;
   validateArgs: (name: string, args: unknown) => args is Record<string, unknown>;
   invoke: (name: string, args: Record<string, unknown>, callId?: string) => Promise<unknown>;
   redact?: (text: string) => string; requestTimeoutMs: number;
@@ -149,8 +151,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (msg.method === "tools/list") return reply({ tools: cfg.tools });
     if (msg.method !== "tools/call") return fail(-32601, "Method not found");
     const params = msg.params;
-    const args = isObj(params) ? (params.arguments === undefined ? {} : params.arguments) : undefined;
-    if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name) || !cfg.validateArgs(params.name, args)) {
+    if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name)) {
+      return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
+    }
+    const rawArgs = params.arguments === undefined ? {} : params.arguments;
+    const args = cfg.normalizeArgs ? cfg.normalizeArgs(params.name, rawArgs) : rawArgs;
+    if (!cfg.validateArgs(params.name, args)) {
+      const hint = cfg.invalidArgsHint?.(params.name, args);
+      if (hint) return reply({ isError: true, content: [{ type: "text", text: hint }] });
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
     try {
@@ -311,25 +319,27 @@ export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
 }
 export type ExternalAgentMcpServer = LoopbackMcpServer<string>;
 
-type ExtGroup = "core" | "collab" | "bmem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living";
+type ExtGroup = "core" | "retired" | "children" | "bmem" | "conn" | "browser" | "desktop" | "android" | "skill" | "web" | "living" | "service";
+const serviceTool = T("kulo_service", "Request a scoped service in the original thread. directory/list for options. orchestrator/list or history(id), create with plan_json {title, schedule, steps:[{memberId,instruction,once?,optional?}], notify: failure or always, source?:{kind:lark,chatId}, target?:{kind:lark,documentId}, profile?}. Use daily or weekly with hour, minute, timezone, daysOfWeek. change takes {id,version,action,at?}. evolver/submit takes text only. Never approve or impersonate the user.", O({
+  service: S(64), action: S(64), id: S(256), plan_json: S(30_000), text: S(4000),
+}, ["service", "action"]), false);
+// Keep wire names recognizable for older nodes, without offering a callable
+// schema even if a stale run still asks to enable these tools.
+const retired = <N extends ExternalAgentMcpToolName>(name: N) => ["retired", T(name, "Retired tool.", O({}), true)] as const;
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
+  kulo_service: ["service", serviceTool],
   kulo_task_context: ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
   kulo_task_report: ["core", T("kulo_task_report", "Report progress, blocked question, or final results/files.", O({
     state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000), deliverable: S(60_000), question: S(2000),
     files: A(O({ path: S(4096), name: S(180), mime_type: S(120), caption: S(500) }, ["path"])),
     proposed_facts: A(O({ title: S(240), content: S(8000), category: S(64) }, ["content"]), 16),
   }, ["state", "summary"]), false)],
-  kulo_agents: ["collab", T("kulo_agents", "List eligible collaboration agents.", O({}), true)],
-  kulo_request_collaboration: ["collab", T("kulo_request_collaboration", "Dispatch child task to eligible agent.", O({
-    request_id: S(120), agent_id: S(120), goal: S(16_000), acceptance: S(4000),
-  }, ["request_id", "agent_id", "goal"]), false)],
-  kulo_child_task: ["collab", T("kulo_child_task", "Read child task state and result.", O({ task_id: S(120) }, ["task_id"]), true)],
-  kulo_collab_call: ["collab", T("kulo_collab_call", "Call a peer or specialist agent for bounded synchronous or async collaboration.", O({
-    request_id: S(120), agent_id: S(120), goal: S(16_000), acceptance: S(4000),
-    mode: E(["sync_wait", "async_report"]), timeout_ms: I(1000, 300_000),
-  }, ["request_id", "agent_id", "goal"]), false)],
+  kulo_agents: retired("kulo_agents"),
+  kulo_request_collaboration: retired("kulo_request_collaboration"),
+  kulo_child_task: ["children", T("kulo_child_task", "Read an existing child task's state and result.", O({ task_id: S(120) }, ["task_id"]), true)],
+  kulo_collab_call: retired("kulo_collab_call"),
   kulo_memory_recall: ["bmem", T("kulo_memory_recall", "Recall shared project memory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
-  kulo_memory_ingest: ["bmem", T("kulo_memory_ingest", "Retain verified project facts.", O({ title: S(240), content: S(24_000) }, ["title", "content"]), false)],
+  kulo_memory_ingest: retired("kulo_memory_ingest"),
   kulo_connections: ["conn", T("kulo_connections", "List authorized connections.", O({}), true)],
   kulo_connection_use: ["conn", T("kulo_connection_use", "Run authorized connection action.", O({
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
@@ -357,7 +367,8 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
   const tools = EXT_SPECS.filter(([g, d]) => {
     if (allowSet && !allowSet.has(d.name)) return false;
     if (g === "core") return true;
-    if (g === "collab") return Boolean(o.allowSubagents);
+    if (g === "retired") return false;
+    if (g === "children") return Boolean(allowSet) || o.allowSubagents;
     if (g === "bmem") return allowSet ? o.memoryEnabled !== false : Boolean(o.memoryEnabled);
     if (g === "conn") return allowSet ? o.hasConnections !== false : Boolean(o.hasConnections);
     if (g === "browser") return allowSet ? o.browserPoolEnabled !== false : Boolean(o.browserPoolEnabled);
@@ -369,8 +380,8 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
   const hasAny = (...names: string[]) => names.some((n) => byName.has(n));
   const instructions = [
     hasAny("kulo_task_context", "kulo_task_report") ? "Use kulo_task_context and kulo_task_report for task metadata and reports." : "",
-    hasAny("kulo_agents", "kulo_request_collaboration", "kulo_child_task", "kulo_collab_call") ? "Use kulo_agents/kulo_request_collaboration/kulo_child_task/kulo_collab_call when needed." : "",
-    hasAny("kulo_memory_recall", "kulo_memory_ingest") ? "Use kulo_memory_* for shared project memory." : "",
+    hasAny("kulo_child_task") ? "Only inspect previously linked children via kulo_child_task. No delegation." : "",
+    hasAny("kulo_memory_recall") ? "Read shared project memory with kulo_memory_recall." : "",
     hasAny("kulo_connections", "kulo_connection_use") ? "Use kulo_connections/kulo_connection_use for external connections." : "",
     hasAny("kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary")
       ? `Additional enabled tools: ${tools.filter((t) => ["kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"].includes(t.name)).map((t) => t.name).join(", ")}.` : "",
@@ -382,7 +393,6 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
       if (!def || !isObj(args) || !validBySchema(args, def.inputSchema, true)) return false;
       if (!validateSharedToolSemantics(name, args)) return false;
       if (name === "kulo_living_summary") return args.action === "read" || nonBlank(args.summary);
-      if (name === "kulo_collab_call") return nonBlank(args.request_id) && nonBlank(args.agent_id) && nonBlank(args.goal);
       return true;
     },
     invoke: (name, args) => o.handler({
@@ -416,32 +426,35 @@ const LIFE_ACTIONS = [
 ] as const;
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
-  kulo_memory: T("kulo_memory", "Recall facts by query or UTC after/before (YYYY-MM-DD). Limit 3-4 calls. Retain saves one concise fact (no secrets/health). Use history_search (query <=1024, phrase <=256, personal/project, sort=chronological for timelines, nextCursor) & history_read(ref) for exact quotes. Keep citation, verify dates/counts, state gaps.", O({
+  kulo_service: serviceTool,
+  kulo_memory: T("kulo_memory", "recall: facts by query or UTC after/before (YYYY-MM-DD). retain: one fact, no secrets/health. history_search: nonempty query <=1024 (phrase <=256), role, after/before, sort=chronological for timelines, limit <=20. Keep subject, vary one clue. For more repeat with cursor=nextCursor. history_read: exact ref, optional offset/max_chars only. Stop once supported, max 3-4 calls. Verify dates/counts and cite key evidence.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
-    mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), ref: S(40), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
+    mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
+    ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Delegate to an external specialist. For exact models use agent + model_id from kulo_tasks environment. Prefer default workspace_mode, inline_wait_ms up to 24000. If background_running, inform the user and end the turn. Do not poll. Await Kulo relay.", O({
+  kulo_dispatch: T("kulo_dispatch", "Run as yourself. Only Kulo may choose a member_id from kulo_tasks(members). Include matching assignment_versions. Use the member's own model. Keep task_id for follow-up. If background_running, end turn without polling.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
-    project_id: S(120), agent: S(200), model_id: S(256), task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
-    read_only: B(), workspace_dir: S(4096), workspace_mode: E(["staged", "direct", "read_only"]),
+    project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
+    task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
+    read_only: B(), workspace_mode: E(["staged", "direct", "read_only"]),
     inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "Inspect, steer or stop tasks, review staged changes and approvals. Environment lists devices, projects and agents. Ready means finished. Check pending diffs before reporting applied.", O({
-    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment"]),
+  kulo_tasks: T("kulo_tasks", "status lists task_id. members: Kulo only, duties and rules. environment: devices and projects. inspect, diff, apply, steer, stop and approve_permission require task_id. Permission also needs numeric run_epoch (runEpoch), permission_id and mode (decide + choice_id or ask_user).", O({
+    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members"]),
     task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
     request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
   }, ["action"]), false),
-  kulo_messages: T("kulo_messages", "Read notification digests/events, Feishu/Lark direct bridge, Spark Mail, or propose L2 reply/draft cards.", O({
+  kulo_messages: T("kulo_messages", "Read digests (24h default), events, Lark (336h max) or Spark. Propose L2 replies/drafts.", O({
     action: E([
       "digests", "event_read", "lark_status", "lark_sync", "lark_chats", "lark_read", "lark_search",
       "lark_propose_reply", "spark_status", "spark_emails", "spark_search", "spark_thread", "spark_events",
       "spark_propose_draft",
     ]),
-    query: S(500), app: S(120), hours: I(1, 336), limit: I(1, 50), event_ids: A(S(160), 10),
+    query: S(500), app: S(120), hours: I(1, MAX_ASSISTANT_HISTORY_HOURS), limit: I(1, 50), event_ids: A(S(160), 10),
     profile: S(120), chat_id: S(160), text: S(4000), title: S(120),
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
@@ -487,7 +500,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     name: S(120), type_label: S(120), instructions: S(8000),
   }, []), false),
   kulo_web: makeWebTool(),
-  kulo_present: T("kulo_present", "Present rich UI cards, inline diagrams, media assets, spoken TTS, or image/video generation.", O({
+  kulo_present: T("kulo_present", "Show UI, diagrams, speech or media. Attach files via publish_asset with asset_id. Only published confirms delivery.", O({
     action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status"]),
     title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),
     actions: A(O({ id: S(64), label: S(120), kind: E(["submit", "cancel"]), fields_json: S(16_384) }, ["id", "label", "kind"]), 12),
@@ -515,29 +528,115 @@ const mainValidators = new Map<string, SchemaField>(MAIN_BRAIN_MCP_TOOL_NAMES.ma
 export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
   MAIN_BRAIN_MCP_TOOL_NAMES.map(name => ({ ...MAIN_BRAIN_SPEC_MAP[name], inputSchema: advertisedSchema(MAIN_BRAIN_SPEC_MAP[name].inputSchema) }));
 
+/** Apply the same page ceiling before both ACP permission checks and MCP dispatch.
+ * Only a requested page size may shrink. All other fields still pass the strict schema. */
+export function normalizeMainBrainMemoryArgs(name: string, args: unknown): unknown {
+  if (name === "kulo_memory" && isObj(args) && args.action === "history_search"
+    && typeof args.limit === "number" && Number.isSafeInteger(args.limit) && args.limit > 20) {
+    return { ...args, limit: 20 };
+  }
+  return args;
+}
+
+// An ACP denial ends some clients' turns. A recognized read-only input mistake can
+// instead receive a local error. Never forward these requests or discard their filters.
+const readMistakeSchema = O({
+  action: E(["recall", "history_search"]), query: S(3000, 0), query_text: S(1024), scope: MAIN_BRAIN_SPEC_MAP.kulo_memory.inputSchema.properties!.scope!,
+  after: S(64), before: S(64), date: S(64), since: S(64), until: S(64), limit: I(1, 20),
+  role: E(["user", "assistant"]), budget: E(["low", "mid", "high"]),
+  sort: E(["relevance", "chronological", "newest"]), sort_by: S(32), offset: I(0, Number.MAX_SAFE_INTEGER),
+  mode: E(["phrase", "keywords"]), cursor: S(1024),
+}, ["action"]);
+const readLimitMistake = O({
+  action: E(["history_read"]), ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER),
+  limit: I(1, 6000), length: I(1, 6000), maxChars: I(1, 6000),
+}, ["action", "ref"]);
+const readRefMistake = O({
+  action: E(["history_read"]), id: S(64), source_ref: S(64), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
+}, ["action"]);
+export function memoryReadInputHint(name: string, args: unknown): string | undefined {
+  if (name !== "kulo_memory" || !isObj(args)) return;
+  if (args.action === undefined && nonBlank(args.query)
+    && Object.keys(args).every(k => ["query", "limit", "sort", "after", "before"].includes(k))
+    && [args.after, args.before].every(x => x === undefined || (typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)))
+    && validateMainBrainToolArguments(name, { ...args, action: "history_search" })) {
+    return "No search was run. Supply action=history_search for original messages, or action=recall for summaries.";
+  }
+  if (args.action === "history_read" && validBySchema(args, readRefMistake, true)
+    && (args.id === undefined) !== (args.source_ref === undefined) && parseHistoryCitationRef(args.id ?? args.source_ref)) {
+    return "No history was read. Send the exact source identifier as ref, with optional offset and max_chars.";
+  }
+  if (args.action === "history_read" && parseHistoryCitationRef(args.ref) && validBySchema(args, readLimitMistake, true)
+    && ["limit", "length", "maxChars"].filter(k => Object.hasOwn(args, k)).length === 1) {
+    return "No history was read. Retry history_read with the exact ref, optional offset and max_chars (1–6000) only.";
+  }
+  if (!validBySchema(args, readMistakeSchema, true)) return;
+  if (args.query_text !== undefined) {
+    if (args.action !== "history_search" || !nonBlank(args.query_text)) return;
+    return "No search was run. Send a single query field for the search text. Omit query_text.";
+  }
+  if (args.offset !== undefined) {
+    if (args.action !== "history_search") return;
+    return "No search was run. Repeat the same history_search with cursor=nextCursor from the previous result, without offset.";
+  }
+  if (args.sort === "newest" || args.sort_by !== undefined) {
+    if (args.action !== "history_search") return;
+    return "No search was run. Use only sort=relevance or sort=chronological (oldest first). Omit sort_by.";
+  }
+  if (args.date !== undefined || args.since !== undefined || args.until !== undefined) {
+    return "No search was run. Use after and before (YYYY-MM-DD) for dates. For one day set both to that day.";
+  }
+  if (args.action === "history_search" && !nonBlank(args.query)) {
+    return "No search was run. Supply a nonempty query with specific keywords, or answer from the evidence already returned.";
+  }
+}
+
+export function mainBrainReadInputHint(name: string, args: unknown): string | undefined {
+  if (name === "kulo_tasks" && isObj(args) && (args.action === "inspect" || args.action === "diff")
+    && (args.task_id === undefined || (typeof args.task_id === "string" && !args.task_id.trim()))
+    && Object.keys(args).every(k => ["action", "task_id", "file_path"].includes(k))
+    && validBySchema({ ...args, task_id: "_" }, mainValidators.get(name)!, true)) {
+    return "No task was read. Copy task_id from the dispatch receipt or kulo_tasks(action='status') and retry this lookup. Do not repeat the work.";
+  }
+  return memoryReadInputHint(name, args);
+}
+
+function mainBrainInvalidInputHint(name: string, args: unknown): string | undefined {
+  if (isObj(args) && name === "kulo_tasks" && typeof args.action === "string" && ["steer", "stop", "apply", "approve_permission"].includes(args.action) && !nonBlank(args.task_id)) {
+    return "No action taken. This operation requires the exact task_id from the current event, dispatch receipt or kulo_tasks(action='status').";
+  }
+  if (isObj(args) && name === "kulo_dispatch" && Object.hasOwn(args, "workspace_dir")) {
+    return "No action taken. Use project_id for an authorized project. Never pass a raw path.";
+  }
+  if (isObj(args) && name === "kulo_dispatch" && ["agent", "role", "model_id", "model_override", "provider_override"].some(k => Object.hasOwn(args, k))) {
+    return "No action taken. Use your own configured model. Only Kulo may select a member_id from kulo_tasks(action='members'). If unavailable, explain why and stop.";
+  }
+  return mainBrainReadInputHint(name, args);
+}
+
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
   const schema = mainValidators.get(name);
   if (!schema || !isObj(value) || !validBySchema(value, schema, true)) return false;
   if (name === "kulo_memory") {
-    if (value.action === "history_read") return typeof value.ref === "string" && /^[a-f0-9]{40}$/.test(value.ref)
+    if (value.action === "history_read") return !!parseHistoryCitationRef(value.ref)
       && Object.keys(value).every(k => ["action", "ref", "offset", "max_chars"].includes(k));
     if (value.ref !== undefined || value.offset !== undefined || value.max_chars !== undefined) return false;
     if (value.action === "history_search") {
       const maxLen = value.mode === "phrase" ? 256 : 1024;
       return typeof value.query === "string" && nonBlank(value.query) && value.query.length <= maxLen;
     }
-    if (value.cursor !== undefined || value.mode !== undefined || value.sort !== undefined) return false;
+    if (value.cursor !== undefined || value.mode !== undefined || value.sort !== undefined || value.role !== undefined) return false;
     if (value.action === "retain") return nonBlank(value.content);
     return nonBlank(value.query) || (value.action === "recall" && (nonBlank(value.after) || nonBlank(value.before)));
   }
   if (name === "kulo_dispatch") {
     return nonBlank(value.goal) && (value.repeat_every_seconds === undefined || nonBlank(value.execute_at))
-      && (value.model_id === undefined || (nonBlank(value.agent) && isExactModelId(value.model_id)))
+      && (value.member_id === undefined || nonBlank(value.member_id))
       && !(value.read_only === true && value.workspace_mode !== undefined && value.workspace_mode !== "read_only");
   }
   if (name === "kulo_tasks") {
     const act = value.action;
-    if (act === "status" || act === "environment") return true;
+    if (act === "status" || act === "environment" || act === "members") return true;
     if (act === "inspect" || act === "stop" || act === "diff" || act === "apply") return nonBlank(value.task_id);
     if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);
     if (act === "approve_permission") {
@@ -548,6 +647,7 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   }
   if (name === "kulo_messages") {
     const act = value.action;
+    if (act !== "digests" && typeof value.hours === "number" && value.hours > 336) return false;
     if (act === "event_read") return Array.isArray(value.event_ids) && value.event_ids.length > 0;
     if (act === "lark_read") return nonBlank(value.chat_id);
     if (act === "lark_propose_reply") return nonBlank(value.chat_id) && nonBlank(value.text);
@@ -617,6 +717,7 @@ export function startMainBrainMcp(o: MainBrainMcpOptions): Promise<MainBrainMcpS
       ? `Kulo main-brain controls: ${tools.map((t) => t.name).join(", ")}.`
       : "Kulo main-brain controls: none enabled.",
     tools, redact: o.redact, requestTimeoutMs: 90_000,
+    normalizeArgs: normalizeMainBrainMemoryArgs, invalidArgsHint: mainBrainInvalidInputHint,
     validateArgs: (name, args): args is Record<string, unknown> =>
       enabledNames.has(name) && validateMainBrainToolArguments(name, args),
     invoke: (name, args, callId) => o.handler({

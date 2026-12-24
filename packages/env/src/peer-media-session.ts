@@ -181,10 +181,14 @@ export function proxyPeerHttpRequest(o: ProxyPeerHttpOptions): void {
   const pushMut = /^(?:PUT|POST|PATCH|DELETE)$/i.test(req.method ?? "") &&
     /^\/api\/(?:mobile\/push\/(?:config$|devices\/)|push\/channels(?:\/|$))/.test(p);
   const pr = o.pinnedHttpsRoute;
-  const securePush = target.origin === hub.origin && !target.searchParams.has("token") && (target.protocol === "http:" || target.protocol === "https:") &&
+  const secureRoute = target.origin === hub.origin && !target.searchParams.has("token") && (target.protocol === "http:" || target.protocol === "https:") &&
     (isLoopback(target.origin) || (target.protocol === "https:" && isValidSpkiSha256(o.activeSpkiSHA256) &&
       pr?.origin === target.origin && pr.spkiSHA256 === o.activeSpkiSHA256 && o.httpsAgent instanceof https.Agent && pr.agent === o.httpsAgent));
-  if (pushMut && !securePush) {
+  // Paired PC/Mac clients use this tunnel for data operations. Never send key bytes on an insecure route.
+  if (p.startsWith("/api/data/") && (!secureRoute || target.search)) {
+    return jsonReply(res, 403, { code: "data_secure_transport_required", error: "请通过安全连接接入主机，再备份或恢复数据。" });
+  }
+  if (pushMut && !secureRoute) {
     return jsonReply(res, 403, { code: "apns_secure_transport_required", error: "当前到主机的连接未启用端到端加密，已阻止发送推送凭据。" });
   }
   target.searchParams.delete("token");

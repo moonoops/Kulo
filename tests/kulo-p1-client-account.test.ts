@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { AgentConfigurationDoc } from "../packages/hub/src/agent-configuration.js";
-import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloSettingsDoc, bindingFromExternalClient } from "../packages/hub/src/settings.js";
 import { buildMainBrainEnvironmentView, buildMainBrainSessionSeed } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
@@ -18,8 +18,8 @@ function assertPublic(value: unknown) {
   expect(data).not.toContain(B);
 }
 
-async function fixture() {
-  const fx = await createHubFixture({ http: true, enableLocalEnv: false });
+async function fixture(noRoles = false) {
+  const fx = await createHubFixture({ http: true, enableLocalEnv: false, ...(noRoles ? { config: { roles: {} } } : {}) });
   const { hub } = fx;
   const env = makeEnvDescriptor({ id: base.envId, name: "Mac", rootDir: fx.dir, kind: "reverse-ws", capabilities: ["external-agents"] });
   vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => id === env.id ? env : undefined);
@@ -71,6 +71,21 @@ async function fixture() {
 }
 
 describe("Codex device account attestation", () => {
+  it("connects, verifies, renames and removes a client without any old Worker presets", async () => {
+    const { hub, connect, client, snapshot } = await fixture(true);
+    expect((await snapshot()).roles).toEqual({});
+    await connect("clean");
+    await hub.refreshExternalClientModels(cid);
+    expect((await hub.verifyExternalClient(cid)).enabledRoleIds).toEqual([]);
+    const { revisions } = await snapshot();
+    await hub.renameExternalClient(cid, "本机", revisions.roles);
+    expect(await client()).toMatchObject({ label: "本机", accountRef: A, verifiedAt: expect.any(Number) });
+    await expect(hub.removeExternalClient(cid, revisions.roles)).rejects.toMatchObject({ status: 409 });
+    await hub.removeExternalClient(cid);
+    expect(await client()).toBeUndefined();
+    expect((await snapshot()).roles).toEqual({});
+  });
+
   it("keeps evidence in durable and live settings across restart, out of public settings, receipts, scans and model context", async () => {
     const { fx, hub, agent, api, connect, client, snapshot } = await fixture();
     const connected = await connect("first");
@@ -110,13 +125,16 @@ describe("Codex device account attestation", () => {
 
   it("invalidates every bound role and stale receipt on refresh, and rollback cannot resurrect proof", async () => {
     const { hub, agent, state, draft, client, snapshot } = await fixture();
-    const saved = await agent.save(await draft());
-    assertPublic(saved);
+    await expect(agent.save(await draft())).rejects.toMatchObject({ code: "agent_preset_retired" });
+    expect(await client()).toBeUndefined();
+    assertPublic(await agent.quickConnect({ ...base, commandId: "connect", runTest: true }));
     expect(await client()).toMatchObject({ accountRef: A, verifiedAt: expect.any(Number) });
-    const { value, revision } = saved.settings.blocks.roles;
-    const role = value[saved.agentId]!;
-    const changed = await hub.updateSettingsBlock("roles", revision, { [role.id]: role, alias: { ...role, id: "alias" } });
-    assertPublic(changed);
+    // Seed pre-cutover aliases. No current operation may create or re-enable one.
+    await hub.harness.commit(async tx => {
+      const doc = await tx.doc(KuloSettingsDoc);
+      const role = { ...P.defaultRolePresets().coder!, externalClientId: cid, external: bindingFromExternalClient(doc.externalClients![cid]!) };
+      doc.roles = { [role.id]: role, alias: { ...role, id: "alias" } };
+    }, BG);
     expect((await client())?.accountRef).toBe(A);
     await hub.verifyExternalClient(cid, { commandId: "same" });
     state.accountRef = B;
@@ -136,7 +154,10 @@ describe("Codex device account attestation", () => {
     expect((await client())?.verifiedAt).toBeUndefined();
     for (const r of Object.values((await snapshot()).roles)) expect(r.enabled).toBe(false);
     const fresh = await hub.verifyExternalClient(cid, { commandId: "new" });
-    expect(fresh.enabledRoleIds.sort()).toEqual([role.id, "alias"].sort());
+    expect(fresh.enabledRoleIds).toEqual([]);
+    const archived = Object.values((await snapshot()).roles);
+    expect(archived).toHaveLength(2);
+    expect(archived.every(r => r.enabled === false)).toBe(true);
     expect(await client()).toMatchObject({ accountRef: B, verifiedAt: expect.any(Number) });
   });
 

@@ -9,10 +9,11 @@ import * as P from "@kulo/protocol";
 import { preserveWindowsCoreEnv } from "@kulo/env";
 import type { AssistantBackgroundModelPersisted } from "./assistant-state.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
-import { compact, isRecord } from "./core/validation.js";
+import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
 import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID, QWEN_CHAT_TEMPLATE_THINKING_RE } from "./provider-connections.js";
 import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
+import { resolveModelThinkingSelection } from "./models.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries } from "./zero-tool-thinking.js";
 
 const GIB = 1024 ** 3;
@@ -25,20 +26,44 @@ interface AmbientModelConfigSlice {
   subscriptionModels?: Record<string, P.CustomModelConfig[]>; defaultProvider?: string; defaultModel?: string;
 }
 export interface CompleteZeroToolMultimodalJsonImage { data: string; mimeType: "image/jpeg" | "image/png" | "image/webp"; }
-export interface CompleteZeroToolMultimodalJsonInput {
-  systemPrompt: string; userText?: string; images?: CompleteZeroToolMultimodalJsonImage[];
+interface ZeroToolOptions {
+  thinkingLevel?: P.ThinkingEffort;
+  onModelResolved?: (version: string) => void;
+  beforeSend?: () => Promise<void>;
+  onUsage?: (tokens?: number, costUSD?: number) => void;
+  systemPrompt: string;
   maxTokens?: number; signal?: AbortSignal; preferMainModel?: boolean; allowCloudFallback?: boolean;
 }
+export interface CompleteZeroToolMultimodalJsonInput extends ZeroToolOptions {
+  userText?: string; images?: CompleteZeroToolMultimodalJsonImage[];
+}
+type BackgroundTextInput = Omit<ZeroToolOptions, "preferMainModel"> & { userContent: string; localOnly?: boolean };
+type LocalContent = string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
+type BackgroundUsage = {
+  provider: string; model: string; input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number;
+};
+type MainModelSelection = { provider: string; modelId: string } | undefined;
 export interface AmbientModelServiceHost {
-  stateDir: string; models: Models; defaultModel(): { provider: string; modelId: string };
+  orchestrator?: () => Promise<P.TopicAssistant | undefined>;
+  stateDir: string; models: Models; defaultModel(): MainModelSelection | Promise<MainModelSelection>;
   modelConfig?: () => AmbientModelConfigSlice; persistedConfig(): Promise<AssistantBackgroundModelPersisted>;
   saveConfig(next: AssistantBackgroundModelPersisted): Promise<void>; redact(text: string): string; onStatusChanged?: () => void;
+  onUsage?: (usage: BackgroundUsage) => void | Promise<void>;
+  onNeedsConsent?: () => void;
   commandRunner?: (cmd: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   hardwareProbe?: () => { hostName: string; platform: string; arch: string; cpu: string; memoryBytes: number; diskFreeBytes: number; detectedRuntimes: string[] };
 }
 interface ManagedOwnerRecord { pid: number; fingerprint: string; engine: P.AmbientLocalEngine; modelId: string; port: number; mode: "managed" | "borrowed"; }
 
 const codedError = (code: string, status?: number, msg = code) => Object.assign(new Error(msg), status === undefined ? { code } : { code, status });
+const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+function localUsage(data: unknown) {
+  const usage = asRecord(data);
+  const prompt = count(usage?.prompt_tokens);
+  const cacheRead = Math.min(count(asRecord(usage?.prompt_tokens_details)?.cached_tokens) ?? 0, prompt ?? 0);
+  return { input: prompt === undefined ? undefined : prompt - cacheRead, output: count(usage?.completion_tokens),
+    cacheRead, totalTokens: count(usage?.total_tokens) };
+}
 const defaultPort = (engine: P.AmbientLocalEngine | undefined) => (engine === "omlx" ? 18_741 : 11_434);
 const killProcessGroup = (pid: number) => { try { process.kill(process.platform !== "win32" ? -pid : pid, "SIGTERM"); } catch {} };
 
@@ -113,6 +138,8 @@ export class AmbientModelService {
   #endpoint?: string;
   #bearerToken?: string;
   #lastError?: string;
+  #requestError?: { revision: number; message: string };
+  #requests = new AbortController();
   #job?: P.AssistantBackgroundModelJob;
   #closed = false;
   #opSeq = 0;
@@ -165,7 +192,7 @@ export class AmbientModelService {
       }
       return {
         ...hw,
-        recommendedMode: "auto",
+        recommendedMode: "kulo-provider",
         reason: `本机可用内存（${ram}GB）或剩余磁盘空间偏紧，建议选用较便宜的在线模型或局域网模型，避免常驻本机模型拖慢系统。`,
       };
     }
@@ -173,11 +200,11 @@ export class AmbientModelService {
       return local("ollama", ramGiB >= 30 ? "qwen3:8b" : "qwen3:4b", ramGiB >= 30 ? 5.5 : 3,
         `本机为 ${hw.platform}/${hw.arch}（${ram}GB 内存），推荐使用 Ollama 常驻轻量模型跑后台摘要。`);
     }
-    return { ...hw, recommendedMode: "auto", reason: "当前宿主机资源有限，建议选用较便宜的在线模型或局域网模型进行后台处理。" };
+    return { ...hw, recommendedMode: "kulo-provider", reason: "当前宿主机资源有限，建议选用较便宜的在线模型或局域网模型进行后台处理。" };
   }
 
   async #resolveProviderModel(providerId?: string, modelId?: string): Promise<{ model: Model<Api> } | { reason: string }> {
-    const pid = providerId?.trim() ?? ""; const mid = modelId?.trim() ?? "";
+    const pid = readNonEmptyString(providerId), mid = readNonEmptyString(modelId);
     if (!pid || !mid) return { reason: "请选择有效的供应商与对话模型。" };
     if (!P.isConversationModel({ id: mid }) || NON_CHAT_RE.test(mid)) return { reason: "仅支持选择对话文本模型作为后台处理模型。" };
     const mc = this.#h.modelConfig?.();
@@ -192,7 +219,7 @@ export class AmbientModelService {
       if (conn?.kind !== "gateway" && conn?.kind !== "custom") isBuiltin = true;
     }
     const model = this.#h.models.getModel(pid, mid);
-    if (!model) return { reason: "所选后台模型不可用或尚未注册。" };
+    if (!model || model.provider !== pid || model.id !== mid) return { reason: "所选模型不可用或尚未注册。" };
     if (typeof this.#h.models.checkAuth === "function") {
       const auth = await this.#h.models.checkAuth(pid).catch(() => undefined);
       if (!auth) return { reason: "所选供应商尚未认证或密钥已失效。" };
@@ -201,32 +228,70 @@ export class AmbientModelService {
     return { model };
   }
 
+  async #resolveMainModel() {
+    const main = await this.#h.defaultModel();
+    if (!main) return undefined;
+    const res = await this.#resolveProviderModel(main.provider, main.modelId);
+    return "model" in res ? res.model : undefined;
+  }
+
   async #resolveActiveModel(cfg: AssistantBackgroundModelPersisted, preferMain: boolean) {
-    if (!preferMain && cfg.mode === "kulo-provider" && cfg.providerId && cfg.modelId) {
-      const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
-      if ("model" in res) return res.model;
-    }
-    const fb = this.#h.defaultModel();
-    return this.#h.models.getModel(fb.provider, fb.modelId);
+    if (preferMain) return this.#resolveMainModel();
+    if (cfg.mode !== "kulo-provider") return undefined;
+    const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
+    return "model" in res ? res.model : undefined;
   }
 
   async status(): Promise<P.AssistantBackgroundModelStatus> {
     const cfg = await this.#h.persistedConfig();
-    let running = cfg.mode === "local-managed" ? this.#running : true;
-    let error = cfg.mode === "local-managed" ? this.#lastError : undefined;
-    if (cfg.mode === "kulo-provider" && "reason" in (await this.#resolveProviderModel(cfg.providerId, cfg.modelId))) {
-      running = false;
-      error = "已选后台模型不可用，当前临时回退至默认模型";
+    const job = this.#job ? { ...this.#job } : undefined;
+    if (cfg.mode !== "local-managed" && cfg.mode !== "kulo-provider") {
+      return compact({ mode: "off" as const, running: false, revision: cfg.revision, job,
+        engine: cfg.engine, modelId: cfg.engine ? cfg.modelId : undefined });
+    }
+    let error = this.#requestError?.revision === cfg.revision ? this.#requestError.message : undefined;
+    if (cfg.mode === "kulo-provider") {
+      const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
+      if ("reason" in res) error = `已选后台模型不可用。${res.reason}`;
+    } else {
+      error = this.#lastError ?? error;
     }
     return compact({
-      mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId, running,
+      mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId,
+      running: !error && (cfg.mode === "kulo-provider" || this.#running),
       endpoint: cfg.mode === "local-managed" ? this.#endpoint : undefined, error,
-      job: this.#job ? { ...this.#job } : undefined, revision: cfg.revision,
+      job, revision: cfg.revision,
     });
   }
 
-  async configureAutoOrProvider(input: { mode: "auto" | "kulo-provider"; providerId?: string; modelId?: string }) {
-    const pid = input.providerId?.trim(); const mid = input.modelId?.trim();
+  #resetRequests() {
+    this.#requests.abort(codedError("assistant_model_disabled"));
+    this.#requests = new AbortController();
+    this.#requestError = undefined;
+  }
+
+  async bindingChanged() {
+    ++this.#opSeq;
+    this.#resetRequests();
+    this.#execAbort?.abort();
+    if ((await this.#h.persistedConfig()).mode !== "local-managed") await this.#stopManagedProcess();
+    this.#h.onStatusChanged?.();
+  }
+
+  #checkRevision(expected: number | undefined, current: AssistantBackgroundModelPersisted) {
+    if (expected !== undefined && expected !== current.revision) {
+      throw codedError("background_model_changed", 409, "推理设置已变更，请刷新后重试。");
+    }
+  }
+
+  async configure(input: { mode: "off" | "kulo-provider"; providerId?: string; modelId?: string; onlyIfProviderId?: string; expectedRevision?: number }) {
+    const pid = readNonEmptyString(input.providerId), mid = readNonEmptyString(input.modelId);
+    if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
+    // A different device can switch accounts while the removal dialog is open.
+    if (input.mode === "off" && input.onlyIfProviderId !== undefined) {
+      const seq = this.#opSeq, current = await this.#h.persistedConfig();
+      if (seq !== this.#opSeq || current.mode !== "kulo-provider" || current.providerId !== input.onlyIfProviderId) return this.status();
+    }
     if (input.mode === "kulo-provider") {
       const res = await this.#resolveProviderModel(pid, mid);
       if ("reason" in res) throw Object.assign(new Error(res.reason), { status: 400 });
@@ -240,16 +305,21 @@ export class AmbientModelService {
     if (this.#closed || mySeq !== this.#opSeq) return this.status();
     const prev = await this.#h.persistedConfig();
     if (this.#closed || mySeq !== this.#opSeq) return this.status();
+    this.#checkRevision(input.expectedRevision, prev);
     this.#lastError = undefined;
+    const keepEngine = input.mode === "off" ? prev.engine : undefined;
     await this.#h.saveConfig(compact({
       mode: input.mode, providerId: input.mode === "kulo-provider" ? pid || undefined : undefined,
-      modelId: input.mode === "kulo-provider" ? mid || undefined : undefined, revision: prev.revision + 1,
+      engine: keepEngine, modelId: input.mode === "kulo-provider" ? mid || undefined : keepEngine ? prev.modelId : undefined,
+      revision: prev.revision + 1,
     }));
+    this.#resetRequests();
     this.#h.onStatusChanged?.();
     return this.status();
   }
 
-  async deployLocalManaged(input: { engine: P.AmbientLocalEngine; modelId: string }) {
+  async deployLocalManaged(input: { engine: P.AmbientLocalEngine; modelId: string; expectedRevision?: number }) {
+    if (input.expectedRevision !== undefined) this.#checkRevision(input.expectedRevision, await this.#h.persistedConfig());
     if (this.#closed) throw new Error("Ambient model service is closed");
     if (this.#job?.status === "running" || this.#job?.status === "queued") {
       throw Object.assign(new Error("本机模型正在配置中，请等待完成或先取消当前部署。"), { status: 409 });
@@ -293,7 +363,9 @@ export class AmbientModelService {
       if (preempted()) { await this.#stopManagedProcess(); return this.status(); }
       const prev = await this.#h.persistedConfig();
       if (preempted()) { await this.#stopManagedProcess(); return this.status(); }
+      this.#checkRevision(input.expectedRevision, prev);
       await this.#h.saveConfig({ mode: "local-managed", engine: input.engine, modelId: input.modelId, port, revision: prev.revision + 1 });
+      this.#resetRequests();
       notify("本机加速已就绪", "completed");
       return this.status();
     } catch (error) {
@@ -307,61 +379,130 @@ export class AmbientModelService {
 
   async willUseCloudModel(preferMain = false) {
     const cfg = await this.#h.persistedConfig();
-    if (!preferMain && cfg.mode === "local-managed" && cfg.modelId && this.#running && this.#endpoint) return false;
     const m = await this.#resolveActiveModel(cfg, preferMain);
     return Boolean(m && !isLoopbackBaseUrl(m.baseUrl));
   }
 
-  async completeDedicatedBackgroundJson(input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; localOnly?: boolean }) {
-    if (this.#closed) return undefined;
-    const cfg = await this.#h.persistedConfig();
-    if (input.localOnly && cfg.mode !== "local-managed") return undefined;
-    if (cfg.mode === "local-managed") return this.#completeLocal(cfg, input.systemPrompt, this.#h.redact(input.userContent), input.maxTokens ?? 800, input.signal);
-    if (cfg.mode === "kulo-provider") {
-      const m = await this.#resolveActiveModel(cfg, false);
-      if (!m) return undefined;
-      try { return await this.#completeModel(m, input, input.userContent, input.maxTokens ?? 800); } catch { return undefined; }
+  async completeDedicatedBackgroundJson(input: BackgroundTextInput) {
+    try {
+      return await this.completeZeroToolJson({ ...input, preferMainModel: false, maxTokens: input.maxTokens ?? 800 });
+    } catch (error) {
+      if (this.#closed || input.signal?.aborted || isRecord(error) && typeof error.code === "string"
+        && /^(assistant_model_|ambient_cloud_fallback_disallowed)/.test(error.code)) return undefined;
+      throw error;
     }
-    return undefined;
+  }
+
+  async #recordUsage(provider: string, model: string, usage?: Omit<BackgroundUsage, "provider" | "model">) {
+    if (!this.#h.onUsage) return;
+    const tokens = compact({
+      input: count(usage?.input), output: count(usage?.output), cacheRead: count(usage?.cacheRead),
+      cacheWrite: count(usage?.cacheWrite), totalTokens: count(usage?.totalTokens),
+    });
+    await this.#h.onUsage(Object.values(tokens).some(Boolean) ? { provider, model, ...tokens } : { provider, model });
   }
 
   async #completeLocal(
-    cfg: AssistantBackgroundModelPersisted, systemPrompt: string,
-    userContent: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>,
-    maxTokens: number, signal?: AbortSignal,
+    cfg: AssistantBackgroundModelPersisted, systemPrompt: string, userContent: LocalContent,
+    maxTokens: number, signal?: AbortSignal, usage?: ZeroToolOptions["onUsage"],
   ) {
-    if (!cfg.modelId || !this.#running || !this.#endpoint || this.#closed) return undefined;
+    if (!cfg.modelId || !this.#running || !this.#endpoint || this.#closed) throw codedError("assistant_model_unavailable");
     signal?.throwIfAborted();
-    try {
-      const disableThinking = cfg.engine === "omlx" || QWEN_CHAT_TEMPLATE_THINKING_RE.test(cfg.modelId);
-      const res = await loopbackJsonPost(cfg.port ?? defaultPort(cfg.engine), "/v1/chat/completions", {
-        model: cfg.modelId, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userContent }],
-        temperature: 0.1, max_tokens: maxTokens,
-        ...(disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-      }, { bearerToken: this.#bearerToken, timeoutMs: 18_000, signal });
-      if (res.status >= 200 && res.status < 300) {
-        const content = (JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }> })?.choices?.[0]?.message?.content;
-        if (typeof content === "string" && content.trim()) return this.#h.redact(content);
-      }
-    } catch {}
-    return undefined;
+    const disableThinking = cfg.engine === "omlx" || QWEN_CHAT_TEMPLATE_THINKING_RE.test(cfg.modelId);
+    const res = await loopbackJsonPost(cfg.port ?? defaultPort(cfg.engine), "/v1/chat/completions", {
+      model: cfg.modelId, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userContent }],
+      temperature: 0.1, max_tokens: maxTokens,
+      ...(disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    }, { bearerToken: this.#bearerToken, timeoutMs: 18_000, signal });
+    if (res.status < 200 || res.status >= 300) throw codedError("assistant_model_request_failed");
+    const body = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }>; usage?: unknown };
+    await this.#recordUsage("local-managed", cfg.modelId, localUsage(body?.usage));
+    usage?.(localUsage(body?.usage).totalTokens, 0);
+    const content = body?.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || !content.trim()) throw codedError("assistant_model_invalid_response");
+    return this.#h.redact(content);
   }
 
-  async completeZeroToolJson(input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; preferMainModel?: boolean; allowCloudFallback?: boolean }) {
+  async #complete(
+    input: ZeroToolOptions & { localOnly?: boolean }, content: UserMessage["content"], localContent: LocalContent,
+    foregroundHealth?: { canUseCloud(): boolean },
+  ) {
+    if (this.#closed) throw codedError("ambient_model_closed");
+    const main = input.preferMainModel === true;
+    const lifetime = this.#requests.signal;
+    const signal = main ? input.signal : input.signal ? AbortSignal.any([lifetime, input.signal]) : lifetime;
     const cfg = await this.#h.persistedConfig();
-    if (!input.preferMainModel && cfg.mode === "local-managed") {
-      const local = await this.#completeLocal(cfg, input.systemPrompt, this.#h.redact(input.userContent), input.maxTokens ?? 800, input.signal);
-      if (local) return local;
+    signal?.throwIfAborted();
+    const local = !main && cfg.mode === "local-managed";
+    if (input.localOnly && !local) throw codedError("assistant_model_disabled");
+    if (!main && !local && cfg.mode !== "kulo-provider") {
+      if (!cfg.consent && !cfg.engine && !input.localOnly) this.#h.onNeedsConsent?.();
+      throw codedError("assistant_model_disabled");
     }
-    const model = await this.#resolveActiveModel(cfg, Boolean(input.preferMainModel));
-    if (!model) throw new Error("assistant_model_unavailable");
-    return this.#completeModel(model, input, input.userContent, input.maxTokens ?? 1_200);
+    const maxTokens = input.maxTokens ?? (local ? 800 : 1_200);
+    const model = await this.#resolveActiveModel(cfg, main);
+    // A separately configured background destination must not inherit a different model's effort.
+    const agent = !main && model && await this.#h.orchestrator?.();
+    const thinkingLevel = agent && agent.defaultProvider === model?.provider && agent.defaultModel === model?.id
+      ? agent.thinkingLevel : undefined;
+    signal?.throwIfAborted();
+    if (!local && !model) throw codedError("assistant_model_unavailable");
+    if (model && Array.isArray(content) && content.some((part) => part.type === "image") && !model.input?.includes("image")) {
+      throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
+    }
+    const beforeSend = async () => {
+      if (!main) {
+        const now = await this.#h.persistedConfig();
+        if (now.revision !== cfg.revision || now.mode !== cfg.mode || now.modelId !== cfg.modelId || now.providerId !== cfg.providerId) {
+          throw codedError("assistant_model_disabled");
+        }
+      }
+      await input.beforeSend?.();
+      signal?.throwIfAborted();
+    };
+    try {
+      if (local) await beforeSend();
+      input.onModelResolved?.(local ? `local-managed/${cfg.modelId}` : `${model!.provider}/${model!.id}`);
+      const text = local
+        ? await this.#completeLocal(cfg, input.systemPrompt, localContent, maxTokens, signal, input.onUsage)
+        : await this.#completeModel(model!, { ...input, signal, beforeSend, thinkingLevel }, content, maxTokens, foregroundHealth);
+      if (!main && !lifetime.aborted) this.#requestError = undefined;
+      signal?.throwIfAborted();
+      return text;
+    } catch (error) {
+      if (main || input.signal?.aborted || this.#closed) throw error;
+      if (lifetime.aborted) throw codedError("assistant_model_disabled");
+      const code = asRecord(error)?.code;
+      if (code === "ambient_cloud_fallback_disallowed" || code === "assistant_model_invalid_response"
+        || code === "assistant_multimodal_invalid_response" || code === "assistant_model_unavailable") throw error;
+      this.#requestError = { revision: cfg.revision, message: "后台模型请求失败，请检查连接和可用额度。" };
+      throw codedError(code === "assistant_model_thinking_configuration" ? code : "assistant_model_request_failed");
+    }
+  }
+
+  async completeZeroToolJson(input: BackgroundTextInput & { preferMainModel?: boolean }) {
+    const text = this.#h.redact(input.userContent);
+    return this.#complete(input, text, text);
+  }
+
+  async requireDirect(provider: string, modelId: string) {
+    const res = await this.#resolveProviderModel(provider, modelId);
+    if ("reason" in res) throw codedError("assistant_model_unavailable", 409, res.reason);
+    return res.model;
+  }
+
+  /** A bounded text-only step. Never creates an Agent session or opens tools. */
+  async completeBoundText(provider: string, modelId: string, input: BackgroundTextInput) {
+    const model = await this.requireDirect(provider, modelId);
+    await input.beforeSend?.();
+    input.onModelResolved?.(`${model.provider}/${model.id}`);
+    return this.#completeModel(model, input, this.#h.redact(input.userContent), input.maxTokens ?? 1200);
   }
 
   async completeZeroToolMultimodalJson(
     input: CompleteZeroToolMultimodalJsonInput, foregroundHealth?: { canUseCloud(): boolean },
   ) {
-    if (this.#closed) throw new Error("ambient_model_closed");
+    if (this.#closed) throw codedError("ambient_model_closed");
     const images = input.images ?? [];
     if (input.userText != null && typeof input.userText !== "string") throw codedError("invalid_multimodal_input", 400);
     const userText = input.userText?.trim() ?? "";
@@ -377,19 +518,7 @@ export class AmbientModelService {
       const { data, mimeType } = normalizeMultimodalImage(img);
       parts.push({ type: "image", data, mimeType }); openAiParts.push({ type: "image_url", image_url: { url: `data:${mimeType};base64,${data}` } });
     }
-    const cfg = await this.#h.persistedConfig();
-    const baseTokens = Math.max(1, Math.trunc(input.maxTokens ?? 4_096));
-    if (!input.preferMainModel && cfg.mode === "local-managed") {
-      const local = await this.#completeLocal(cfg, input.systemPrompt, openAiParts, baseTokens, input.signal);
-      if (local) return local;
-    }
-    const canImage = (m: Model<Api>) => Array.isArray(m.input) && m.input.includes("image");
-    let model = await this.#resolveActiveModel(cfg, Boolean(input.preferMainModel));
-    if (images.length > 0 && !input.preferMainModel && model && !canImage(model)) model = await this.#resolveActiveModel(cfg, true);
-    if (!model) throw codedError("assistant_model_unavailable");
-    if (images.length > 0 && !canImage(model)) throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
-    input.signal?.throwIfAborted();
-    return this.#completeModel(model, input, parts, baseTokens, foregroundHealth);
+    return this.#complete({ ...input, maxTokens: Math.max(1, Math.trunc(input.maxTokens ?? 4_096)) }, parts, openAiParts, foregroundHealth);
   }
 
   async #completeModel(
@@ -405,22 +534,44 @@ export class AmbientModelService {
       if (foregroundHealth && !foregroundHealth.canUseCloud()) throw deny();
     };
     checkAllowed(model);
-    const minThinking = resolveZeroToolThinkingLevel(model, this.#h.models);
-    const needsHeadroom = minThinking !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages");
+    const config = this.#h.modelConfig?.();
+    const selection = input.thinkingLevel === undefined ? undefined : resolveModelThinkingSelection(
+      this.#h.models, model.provider, model.id, input.thinkingLevel, { ...config, customProviders: config?.customProviders ?? [] });
+    if (selection && selection.model.modelId !== model.id) {
+      // The chat resolver encodes custom effort mappings in a virtual model reference.
+      const mapped = this.#h.models.getModel(model.provider, selection.model.modelId);
+      if (!mapped || mapped.id !== model.id || mapped.provider !== model.provider || mapped.baseUrl !== model.baseUrl) {
+        throw codedError("assistant_model_thinking_configuration");
+      }
+      model = mapped;
+    }
+    const effort = selection?.thinkingLevel ?? resolveZeroToolThinkingLevel(model, this.#h.models);
+    const needsHeadroom = effort !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages" && !input.onUsage);
     const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
-    const userContent = typeof content === "string" ? this.#h.redact(content) : content;
     const msg = await this.#h.models.completeSimple(model, {
-      systemPrompt: input.systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+      systemPrompt: input.systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
     }, {
       signal: input.signal, maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
       cacheRetention: "none", disableNativeTools: true,
-      ...(minThinking !== "off" ? { reasoning: minThinking } : {}),
-      onPayload: (payload: unknown, resolved: Model<Api> = model) => {
+      ...(effort !== "off" ? { reasoning: effort } : {}),
+      onPayload: async (payload: unknown, resolved: Model<Api> = model) => {
+        if (input.beforeSend) {
+          if (resolved.provider !== model.provider || resolved.id !== model.id || resolved.baseUrl !== model.baseUrl) {
+            throw codedError("assistant_model_unavailable");
+          }
+          await input.beforeSend();
+        }
+        if (input.preferMainModel) {
+          // The user may have changed or disconnected the account while the SDK prepared the request.
+          const current = await this.#resolveMainModel();
+          if (!current || current.provider !== model.provider || current.id !== model.id || current.baseUrl !== model.baseUrl ||
+            resolved.provider !== model.provider || resolved.id !== model.id) throw codedError("assistant_model_unavailable");
+        }
         input.signal?.throwIfAborted();
         checkAllowed(resolved);
         if (isGoogleThinkingApi(model.api)) return suppressGoogleThoughtSummaries(model.api, payload);
         if (
-          minThinking === "off"
+          effort === "off"
           && resolved.api === "openai-completions"
           && isLoopbackBaseUrl(resolved.baseUrl)
           && QWEN_CHAT_TEMPLATE_THINKING_RE.test(resolved.id)
@@ -432,8 +583,16 @@ export class AmbientModelService {
         return undefined;
       },
     } as Parameters<Models["completeSimple"]>[2]);
+    if (!input.preferMainModel) {
+      input.onUsage?.(count(msg.usage?.totalTokens), msg.usage?.cost?.total);
+      await this.#recordUsage(model.provider, model.id, msg.usage);
+      if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+        throw codedError(/thinking ?(?:budget|level)/i.test(msg.errorMessage ?? "")
+          ? "assistant_model_thinking_configuration" : "assistant_model_request_failed");
+      }
+    }
     if (msg.stopReason !== "stop" || msg.content.some((p) => p.type === "toolCall")) {
-      throw Array.isArray(content) ? codedError("assistant_multimodal_invalid_response") : new Error("assistant_model_invalid_response");
+      throw codedError(Array.isArray(content) ? "assistant_multimodal_invalid_response" : "assistant_model_invalid_response");
     }
     return this.#h.redact(msg.content.filter((p) => p.type === "text").map((p) => p.text).join("\n"));
   }
@@ -451,6 +610,7 @@ export class AmbientModelService {
   }
 
   async close() {
+    this.#requests.abort(codedError("ambient_model_closed"));
     this.#closed = true; ++this.#opSeq; this.#execAbort?.abort(); this.#execAbort = null;
     await this.#stopManagedProcess();
   }

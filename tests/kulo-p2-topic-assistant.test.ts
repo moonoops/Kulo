@@ -10,7 +10,8 @@ import { confirmPendingMainTool } from "../packages/hub/src/main-brain-routing.j
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
-import { defaultMockExternalRole, defaultMockExternalClient, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { waitFor } from "./helpers/temp-env.js";
 
 const capabilities: P.ExternalAgentCapabilities = {
@@ -237,17 +238,11 @@ describe("topic-local assistant routing", () => {
   it("returns a worker report to its original native session without passing later API messages in either direction", async () => {
     const f = await scenario();
     const { hub } = f;
-    const role = defaultMockExternalRole({ id: "coder", allowSubagents: false, readOnly: true });
-    const workerClient = defaultMockExternalClient();
-    await hub.harness.commit(async tx => {
-      const cfg = await tx.doc(KuloSettingsDoc);
-      cfg.roles = { [role.id]: role };
-      cfg.externalClients![workerClient.id] = workerClient;
-    }, BG);
-    await hub.refreshLiveSettings(BG);
+    const member = await saveFixtureMember(hub);
     const current = vi.mocked(hub.envManager.requestExternalAgent).getMockImplementation()!;
     let complete: (() => void) | undefined;
     const worker = installMockExternalWorker(hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun(run) { complete = () => { run.emitText("ORIGINAL_TASK_EVIDENCE"); run.finish("completed"); }; },
     });
     const work = worker.spy.getMockImplementation()!;
@@ -259,7 +254,7 @@ describe("topic-local assistant routing", () => {
     await f.send(topic, "original user request");
     const ticket = await hub.dispatchTicket({
       commandId: randomUUID(), title: "Inspect", goal: "Inspect one file", acceptance: "Provide evidence",
-      scope: "read-only", envId: "local", role: role.id, originConversationId: topic.conversationId,
+      scope: "read-only", envId: "local", memberId: member.id, workspaceMode: "read_only", originConversationId: topic.conversationId,
     }, BG);
     await waitFor(async () => Boolean(complete), 4000);
     expect((await f.change(topic, apiChoice)).status).toBe(200);

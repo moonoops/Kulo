@@ -3,6 +3,7 @@ import { Button, Spinner, TextArea, TextField } from "@heroui/react";
 import type { TicketCardView, TopicSummary } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
+import { disabledDirect } from "../collaboration/workspace-agents";
 import { isComposingKeyboardEvent } from "../shortcuts/shortcuts";
 import { handleComposerEnter } from "../../kulo-composer";
 import { listenAll } from "./message-motion";
@@ -30,6 +31,7 @@ export function getFrozenTargetUnavailableReason(
     if (!options.topics?.length) return undefined;
     const topic = options.topics.find((item) => item.id === target.topicId);
     if (!topic || topic.deletedAt !== undefined) return draftSaved("原话题已删除", "The original topic was deleted");
+    if (disabledDirect(topic)) return draftSaved("Agent 已关闭", "The Agent is disabled");
     if (topic.archived && !topic.master) return draftSaved("原话题已归档，请还原后再发送", "The original topic is archived. Restore it before sending");
     if (target.conversationId !== undefined && topic.conversationId !== undefined && topic.conversationId !== target.conversationId) return draftSaved("原会话已归档", "The original conversation has been archived");
     return undefined;

@@ -26,6 +26,7 @@ export interface RawRagChunk {
 
 export interface RawRagDialogueTurn {
   eid: number;
+  breakBefore?: boolean;
   role: "user" | "assistant";
   createdAt: number;
   text: string;
@@ -227,7 +228,7 @@ export function chunkDialogueTurnsForRawRag(
       continue;
     }
     const prev = run.at(-1);
-    if (prev && !withinRawRagWindowGap(prev.createdAt, t.createdAt)) {
+    if (prev && (t.breakBefore || !withinRawRagWindowGap(prev.createdAt, t.createdAt))) {
       flushRun(run);
       run = [t];
     } else {

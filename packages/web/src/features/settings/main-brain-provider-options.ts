@@ -212,7 +212,7 @@ export function chatModelPicker(
         || !canUseExternalChat(app) || groups.some(g => g.providerId === key)) continue;
     const group = buildMainBrainGroupForKind(app.kind, { [id]: app });
     if (!group?.models.length) continue;
-    const name = app.kind === "acp" ? app.label?.trim() || app.agentRef?.trim() || group.label : group.label;
+    const name = app.label?.trim() || (app.kind === "acp" ? app.agentRef?.trim() : undefined) || group.label;
     const device = devices.get(app.envId) || app.envId;
     groups.push({ ...group, providerId: key, label: `${name} · ${device}` });
     apps.set(key, app);

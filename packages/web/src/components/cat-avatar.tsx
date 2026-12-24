@@ -4,7 +4,7 @@ import { ensureMediaSession, resolveAssetUrl } from "../kulo-api";
 import {
   CAT_NATIVE_FRAME_SIZE, CAT_SHEET_GRID, CAT_SHEET_URLS,
   getAnimalAvatar, getCatAppearance, getCatAppearanceCrop, isCustomAvatarUrl,
-  type CatAppearance,
+  useAvatarCatalog, type CatAppearance,
 } from "./cat-catalog";
 import {
   CAT_REACTION_COOLDOWN_MS, catAppearanceForState, catCanReact, catIsSleeping,
@@ -45,22 +45,23 @@ function loadSheet(el: HTMLElement, sheet: number, onReady?: () => void) {
 }
 
 function ImageMascotAvatar({
-  kind, styleId, appearance, src, state, animated, reactionKey, className,
+  kind, styleId, appearance, src, fallbackSrc, state, animated, reactionKey, className,
 }: {
-  kind: "animal" | "custom"; styleId?: string; appearance: string; src: string;
+  kind: "animal" | "custom"; styleId?: string; appearance: string; src: string; fallbackSrc?: string;
   state: CatState; animated: boolean; reactionKey: number; className: string;
 }) {
   const reduced = useReducedContentMotion();
   const elRef = useRef<HTMLSpanElement>(null);
   const lastReactAt = useRef(-Infinity);
   const lastReactionKey = useRef(reactionKey);
-  const [loadState, setLoadState] = useState<{ src: string; status?: "ready" | "error"; retried: boolean; retryKey: number }>({
+  const [loadState, setLoadState] = useState<{ src: string; activeSrc: string; status?: "ready" | "error"; retried: boolean; retryKey: number }>({
     src,
+    activeSrc: src,
     retried: false,
     retryKey: 0,
   });
   const [reacting, setReacting] = useState(false);
-  const cur = loadState.src === src ? loadState : { src, retried: false, retryKey: 0 };
+  const cur = loadState.src === src ? loadState : { src, activeSrc: src, retried: false, retryKey: 0 };
   const still = !animated || reduced || getReducedContentMotion();
 
   useEffect(() => {
@@ -111,13 +112,17 @@ function ImageMascotAvatar({
 
   const activeMotion = !still && (reacting || state === "thinking" || state === "working" || state === "listening" || state === "speaking");
   const handleError = () => {
-    if (kind === "custom" && src.startsWith("/api/uploads/") && !cur.retried) {
-      void ensureMediaSession(true)
-        .then(() => setLoadState({ src, retried: true, retryKey: cur.retryKey + 1 }))
-        .catch(() => setLoadState({ src, status: "error", retried: true, retryKey: cur.retryKey }));
+    if (kind === "animal" && fallbackSrc && cur.activeSrc !== fallbackSrc) {
+      setLoadState({ src, activeSrc: fallbackSrc, retried: true, retryKey: cur.retryKey + 1 });
       return;
     }
-    setLoadState({ src, status: "error", retried: true, retryKey: cur.retryKey });
+    if (kind === "custom" && src.startsWith("/api/uploads/") && !cur.retried) {
+      void ensureMediaSession(true)
+        .then(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey + 1 }))
+        .catch(() => setLoadState({ src, activeSrc: src, status: "error", retried: true, retryKey: cur.retryKey }));
+      return;
+    }
+    setLoadState({ src, activeSrc: cur.activeSrc, status: "error", retried: true, retryKey: cur.retryKey });
   };
 
   return (
@@ -134,14 +139,14 @@ function ImageMascotAvatar({
       data-reduced-motion={String(still)}
       aria-hidden="true"
     >
-      {src && (
+      {cur.activeSrc && (
         <img
-          key={`${src}:${cur.retryKey}`}
-          src={src}
+          key={`${cur.activeSrc}:${cur.retryKey}`}
+          src={cur.activeSrc}
           alt=""
           className="kulo-cat-avatar-image"
           draggable={false}
-          onLoad={() => setLoadState({ src, status: "ready", retried: cur.retried, retryKey: cur.retryKey })}
+          onLoad={() => setLoadState({ src, activeSrc: cur.activeSrc, status: "ready", retried: cur.retried, retryKey: cur.retryKey })}
           onError={handleError}
         />
       )}
@@ -242,6 +247,7 @@ function SpriteCatAvatar({
 export function CatAvatar({ state = "idle", appearance = "auto", animated = true, attentionTarget = null, reactionKey = 0, className = "" }: {
   state?: CatState; appearance?: CatAppearance; animated?: boolean; attentionTarget?: HTMLElement | null; reactionKey?: number; className?: string;
 }) {
+  useAvatarCatalog();
   const animal = getAnimalAvatar(appearance);
   if (animal) {
     return (
@@ -249,7 +255,8 @@ export function CatAvatar({ state = "idle", appearance = "auto", animated = true
         kind="animal"
         styleId={animal.style}
         appearance={animal.id}
-        src={animal.src}
+        src={resolveAssetUrl(animal.src)}
+        fallbackSrc={animal.fallbackSrc ? resolveAssetUrl(animal.fallbackSrc) : undefined}
         state={state}
         animated={animated}
         reactionKey={reactionKey}

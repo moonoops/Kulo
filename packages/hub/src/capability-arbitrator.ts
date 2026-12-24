@@ -10,6 +10,7 @@ const MAIN_CORE_TOOLS = [
   "kulo_tasks",
   "kulo_messages",
   "kulo_schedule",
+  "kulo_service",
   "kulo_life",
 ] as const;
 
@@ -18,10 +19,9 @@ const WORKER_PROJECT_MEMORY_TOOLS = [
   "kulo_living_summary",
 ] as const;
 
-const WORKER_COLLAB_TOOLS = [
+const RETIRED_COLLAB_TOOLS = [
   "kulo_agents",
   "kulo_request_collaboration",
-  "kulo_child_task",
   "kulo_collab_call",
 ] as const;
 
@@ -61,11 +61,9 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
     enable("kulo_task_context");
     enable("kulo_task_report");
 
-    if (input.host.allowCollab) {
-      for (const tool of WORKER_COLLAB_TOOLS) enable(tool);
-    } else {
-      for (const tool of WORKER_COLLAB_TOOLS) suppress(tool, "collab_disabled");
-    }
+    for (const tool of RETIRED_COLLAB_TOOLS) suppress(tool, "collab_disabled");
+    if (input.host.allowCollab) enable("kulo_child_task");
+    else suppress("kulo_child_task", "collab_disabled");
 
     if (input.scope === "worker_project") {
       suppress("kulo_memory_ingest", "tier2_readonly");

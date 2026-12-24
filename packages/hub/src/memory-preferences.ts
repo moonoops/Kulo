@@ -10,9 +10,9 @@ import { projectScope } from "./chat-project-scope.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
-import { isSafeMemoryText, plainJson } from "./memory-helpers.js";
+import { plainJson } from "./memory-helpers.js";
 import { historyQuery } from "./history-relevance.js";
-import { hasAppleHealthPrivateMarkers } from "./living-summary.js";
+import { safePreference as safe, sensitivePreference as sensitive } from "./memory-preferences-safety.js";
 import { preferenceInstruction, preferenceSubject, tidyPreference as tidy } from "./memory-preference-language.js";
 import type { PreferenceRecord, PreferenceSource, PreferenceState, PreferenceVersion } from "./memory-preferences-state.js";
 import { findMatchingForgottenTerm, normalizeForgetTerm, PersonalityDoc } from "./personality.js";
@@ -20,7 +20,8 @@ import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveActiveRootConversationId } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
-import { isSuspiciousMemoryInstruction } from "./working-memory.js";
+import { isMemberMemoryRequest } from "./workspace-memory-language.js";
+import { isScopedWorkspace } from "./workspace-context.js";
 
 export { preferenceInstruction };
 
@@ -33,21 +34,14 @@ type Access = Omit<PreferenceAccess, "harness">;
 const hash = (...parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const invalid = () => new KuloHttpError(400, "preference_invalid", "请输入一条 2 到 120 字的长期偏好，避免填写密钥、健康资料或授权指令。");
 const conflict = () => new KuloHttpError(409, "preference_changed", "偏好或访问权限已更新，请核对后再保存。");
-const sensitive = /地址|住址|门牌|身份证|护照|手机号|电话|收入|银行卡|信用卡|工资|宗教|出生|address|phone number|salary|passport/i;
-const prohibited = /密码|密钥|私钥|口令|验证码|访问令牌|病历|诊断|用药|服药|过敏|病史|医疗|病情|疾病|password|passphrase|secret|api[_ -]?key|token\b|private key|health record|diagnosis|medication|\[KULO_|[<>]|[\x00-\x1f\x7f]/i;
-function safe(raw: string, redact: Access["redact"]) {
-  return raw.length <= 500 && !raw.includes(P.SENSITIVE_TEXT_REDACTION) && isSafeMemoryText(raw) && !isSuspiciousMemoryInstruction(raw)
-    && !prohibited.test(raw) && !hasAppleHealthPrivateMarkers(raw) && !P.isInternalCoordinatorPromptText(raw)
-    && !P.isSilentCoordinatorReplyText(raw) && P.redactSecrets(P.redactSensitiveText(redact(raw))) === raw;
-}
-
 const preferenceKey = (text: string, grant: string | null) => hash(grant, preferenceSubject(text));
 
 // Older records can store opposite values under different keys. Compare their
 // current meanings before relevance ranking, retaining ids and history for review.
-function currentPreferences(entries: readonly PreferenceRecord[]) {
+function currentPreferences(c: Current) {
   const current = new Map<string, PreferenceRecord>();
-  for (const entry of entries) {
+  for (const entry of c.doc.preferences?.entries ?? []) {
+    if (!c.hasOwnerSource(entry)) continue;
     const key = preferenceKey(entry.text, entry.sources[0]!.grant);
     const previous = current.get(key);
     if (!previous || previous.updatedAt <= entry.updatedAt) current.set(key, entry);
@@ -60,6 +54,7 @@ async function context(tx: Pick<Tx, "doc">) {
     tx.doc(BuiltinMemoryDoc), tx.doc(KuloStateDoc), tx.doc(KuloProjectsDoc), tx.doc(PersonalityDoc),
   ]);
   const topic = (cid: number) => {
+    if (isScopedWorkspace(state, cid)) return;
     const id = state.conversationToTopic?.[String(cid)];
     const t = id && state.topics?.[id];
     if (!t || t.conversationId !== cid || t.deletedAt != null || t.draft || t.origin === "proactive" || !isOrchestratorConversation(cid, state)) return;
@@ -78,7 +73,10 @@ async function context(tx: Pick<Tx, "doc">) {
     return t && t.grant === source.grant && !doc.preferences?.revokedSources?.[source.cid + ":" + source.entry] ? t : undefined;
   };
   const revision = () => hash(doc.revision, doc.engineEpoch, doc.clearTargetEpoch, doc.preferences?.revision, personality.forgottenTerms?.length);
-  return { doc, topic, valid, forgotten, personality, revision };
+  // Old native turns could create defaults from another Agent's private chat.
+  // Exclude these before comparing keys, without deleting any stored history.
+  const hasOwnerSource = (v: PreferenceVersion) => v.sources.some(s => !isScopedWorkspace(state, s.cid));
+  return { doc, topic, valid, forgotten, personality, revision, hasOwnerSource };
 }
 type Current = Awaited<ReturnType<typeof context>>;
 const newState = (): PreferenceState => ({ revision: 0, entries: [], proposals: [], dismissed: {} });
@@ -144,7 +142,7 @@ async function project(tx: Tx, c: Current, access: Access): Promise<P.MemoryPref
       projectName: c.valid(item.sources[0]!)?.projectName, edited: item.edited,
     }));
   }
-  const current = currentPreferences(p.entries);
+  const current = currentPreferences(c);
   for (const proposal of p.proposals) {
     const source = await readSource(tx, c, access, proposal.source);
     const existing = current.get(preferenceKey(proposal.text, proposal.source.grant));
@@ -183,7 +181,7 @@ function recordExplicitPreference(c: Current, a: Access, source: PreferenceSourc
   c.doc.preferences ??= newState();
   const p = c.doc.preferences;
   const canonical = preferenceKey(text, source.grant);
-  const existing = currentPreferences(p.entries).get(canonical);
+  const existing = currentPreferences(c).get(canonical);
   const key = existing?.key ?? canonical;
   const seen = (s: PreferenceSource) => s.cid === source.cid && s.entry === source.entry;
   if (p.dismissed[hash("once", source.cid, source.entry)] || p.dismissed[hash(key, text, existing?.version ?? 0)]) return;
@@ -220,7 +218,7 @@ export async function capturePreferencesInTx(
     const entry = Number(first.id);
     if (entry <= floor || (ids && !ids.includes(entry)) || c.doc.preferences?.revokedSources?.[cid + ":" + entry]) continue;
     const raw = sourceText(c, access, first, origin.grant);
-    if (!raw) continue;
+    if (!raw || isMemberMemoryRequest(raw)) continue;
     const at = asRecord(first.data)?.createdAt ?? first.model?.[0]?.timestamp;
     const source = { cid, entry, grant: origin.grant, at: typeof at === "number" ? at : Date.now() };
     const instruction = preferenceInstruction(raw);
@@ -256,7 +254,7 @@ export async function recallDefaults(d: PreferenceAccess, conversation: string, 
     const hits: BuiltinMemoryRecallHit[] = [];
     if (!here || (here.topic.projectId ?? null) !== (projectId ?? null) || !usable(c, d, here.grant)) return hits;
     const matches = matchDefaults(query);
-    const current = [...currentPreferences(c.doc.preferences?.entries ?? []).values()]
+    const current = [...currentPreferences(c).values()]
       .filter(e => matches(e.text) && safe(e.text, d.redact)).sort((a, b) => b.updatedAt - a.updatedAt);
     for (const e of current) {
       for (const s of e.sources) {
@@ -295,7 +293,7 @@ export async function preferenceMarkdown(d: PreferenceAccess, target: { projectI
     // Use the same concepts as original-message search for confirmed defaults.
     // Expanded terms never qualify sensitive preferences for disclosure.
     const matches = matchDefaults(query);
-    const sorted = [...currentPreferences(entries).values()].map(item => {
+    const sorted = [...currentPreferences(c).values()].map(item => {
       return { item, rank: relevance(item.text, terms) + Number(matches(item.text)) };
     })
       .filter(({ item, rank }) => (rank || !sensitive.test(item.text)) && !c.forgotten(item.text, item.sources[0]!.cid) && safe(item.text, d.redact))
@@ -338,7 +336,7 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
         if (!safe(change.text, d.redact) || c.forgotten(text, item.sources[0]!.cid) || [...text].length < 2 || [...text].length > 120) throw invalid();
         if (text === item.text) return null;
         const key = preferenceKey(text, item.sources[0]!.grant);
-        if (p.entries.some(e => e.id !== item.id && (e.key === key || preferenceKey(e.text, e.sources[0]!.grant) === key))) throw conflict();
+        if (p.entries.some(e => e.id !== item.id && c.hasOwnerSource(e) && (e.key === key || preferenceKey(e.text, e.sources[0]!.grant) === key))) throw conflict();
         replace(p, item, text, plainJson(item.sources), true);
         item.key = key;
         p.proposals = p.proposals.filter(e => e.key !== key);
@@ -351,6 +349,7 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
         p.revokedSources ??= {};
         const revoked = p.revokedSources;
         for (const v of [item, ...item.previous]) {
+          if (!c.hasOwnerSource(v)) continue;
           terms.add(v.text);
           for (const s of v.sources) {
             const source = await readSource(tx, c, d, s);
@@ -382,7 +381,7 @@ export async function updatePreferences(d: PreferenceWriter, change: P.MemoryPre
       if (!suggestion || !visible.proposals.some(e => e.id === change.id)) throw conflict();
       const { key, text, source } = suggestion;
       if (change.action === "accept") {
-        const item = p.entries.find(e => e.key === key);
+        const item = p.entries.find(e => e.key === key && c.hasOwnerSource(e));
         if (item) replace(p, item, text, [plainJson(source)], false);
         else add(p, key, text, plainJson(source));
         c.doc.summaryRevision = (c.doc.summaryRevision ?? 0) + 1;

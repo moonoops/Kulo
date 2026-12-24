@@ -33,6 +33,19 @@ function wrapVoicePrompt(spoken: string, opts?: { withFrameNote?: boolean; uiCon
 }
 
 describe("voice delegation auto-recall query cleaning", () => {
+  it("keeps original requests separate from generated member routing context", () => {
+    const source = '[KULO_MESSAGE_SOURCE]\n{"sentAt":1}';
+    const agent = '[KULO_AGENT_ASSIGNMENT]\n{"version":1,"targets":[{"agentId":"abc"}]}\nUse each verified agentId as member_id for the assigned part.';
+    const note = '[KULO_MEMBER_ASSIGNMENT]\n{"required":["abc"]}';
+    for (const metadata of [source + "\n\n" + note, source + "\n\n" + agent + "\n" + note, agent + "\n\n" + source]) {
+      const content = "@Coder 检查构建\n\n" + metadata;
+      expect(stripVoiceDelegationScaffolding(content)).toBe("@Coder 检查构建");
+      const entry = { kind: "pi.user", data: {}, model: [{ role: "user", content }] } as unknown as EntryRecord;
+      expect(extractRawUserQuery(entry)).toBe("@Coder 检查构建");
+    }
+    expect(stripVoiceDelegationScaffolding("请解释\n\n" + note)).toBe("请解释\n\n" + note);
+  });
+
   it("extracts only clean spoken text from kulo.voice.delegation with rawUserText and legacy entries", () => {
     const withRaw: EntryRecord = {
       id: 10 as never,

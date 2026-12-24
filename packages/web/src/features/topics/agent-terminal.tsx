@@ -2,12 +2,14 @@ import { useEffect, useRef, useState, type Ref } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { CatAvatar } from "../../components/cat-avatar";
+import { isCatAppearance } from "../../components/cat-catalog";
 import { CAT_SUCCESS_MS, type CatState } from "../../components/cat-motion";
 import { CatPicker } from "../../components/cat-picker";
 import { useCatPreferences } from "../../components/cat-preferences";
 import { useComposerAttention } from "../../components/use-composer-attention";
 import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as tr, useI18n } from "../../kulo-i18n";
+import { useCollaboration } from "../collaboration/context";
 import { taskCompletedAt, taskIsRecovering, taskNeedsAttention, taskStatusLabel } from "../tasks/task-model";
 import { hasSidebarVoiceCall, VoiceCallPanel } from "../voice/voice-call-panel";
 import { useVoiceWorkspace, type VoiceWorkspace } from "../voice/voice-context";
@@ -139,17 +141,21 @@ export function AgentProfileCard(p: {
   const { agentName: name, connected: on } = p;
   const { t } = useI18n();
   const { appearance, animated } = useCatPreferences();
+  const { agents, editAgent } = useCollaboration();
+  const main = agents.find((a) => a.id === "kulo");
+  const avatar = main?.avatar;
   const [key, setKey] = useState(0);
   const open = () => {
     setKey((v) => v + 1);
     p.onOpenChat();
   };
+  const portrait = <CatAvatar state={p.activity.state} appearance={isCatAppearance(avatar) ? avatar : appearance} animated={animated}
+    className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} />;
   return (
     <div className="kulo-agent-profile-header" data-call-view={p.callView}>
-      <CatPicker connected={on} settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}>
-        <CatAvatar state={p.activity.state} appearance={appearance} animated={animated}
-          className="kulo-agent-profile-avatar" attentionTarget={p.attentionTarget} reactionKey={key} />
-      </CatPicker>
+      {main ? <Button isIconOnly variant="ghost" className="kulo-cat-picker-trigger" onPress={() => editAgent(main.id)}
+        aria-label={t(`${name} 设置`, `${name} settings`)}>{portrait}</Button>
+        : <CatPicker connected={on} settings={p.settings} onSettingsUpdated={p.onSettingsUpdated}>{portrait}</CatPicker>}
       <Button ref={p.buttonRef} variant="ghost" className="kulo-agent-profile-overview"
         aria-label={t(`${name} 主会话`, `${name} main chat`)} aria-current={p.selected ? "page" : undefined} onPress={open}>
         <span className="flex w-full min-w-0 flex-1 flex-col items-start gap-1">
@@ -159,9 +165,7 @@ export function AgentProfileCard(p: {
               <i data-connected={on} aria-hidden="true" className={`size-1.5 flex-none rounded-full ${on ? "bg-success" : "bg-muted"}`} />{on ? t("在线", "Online") : t("重连中", "Reconnecting")}
             </span>
           </span>
-          <span className="max-w-full truncate text-xs text-muted" role={p.callView && on ? "status" : undefined} aria-atomic={p.callView && on ? "true" : undefined}>
-            {p.callView && on ? p.activity.label : t("主会话", "Main chat")}
-          </span>
+          {p.callView && on && <span className="max-w-full truncate text-xs text-muted" role="status" aria-atomic="true">{p.activity.label}</span>}
         </span>
       </Button>
     </div>

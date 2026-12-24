@@ -1,3 +1,4 @@
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -130,7 +131,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     const first = f.reqs.find((r) => Boolean(secsOf(r).kulo_orchestrator))!;
     eq(secOrder(first), [
       "kulo_identity", "kulo_orchestrator", "kulo_memory",
-      "kulo_roles", "kulo_skills", "kulo_envs", "kulo_projects",
+      "kulo_skills", "kulo_envs", "kulo_projects",
     ]);
     const uTxt = contentText(first.messages.find((m) => m.role === "user")?.content);
     expect(uTxt).toMatch(
@@ -145,12 +146,12 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     lacks(Object.values(sec).join("\n"), ["kulo_board", "kulo_wait"]);
 
     const tools = toolsOf(first);
-    eq(tools.length, 21);
+    eq(tools.length, 23);
     eq(tools, expect.arrayContaining([
       "kulo_dispatch", "kulo_steer", "kulo_stop", "kulo_status", "web_fetch", "web_search",
       "read", "write", "edit", "bash", "tool_search", "kulo_ui_show", "kulo_skill_read",
       "kulo_memory_recall", "kulo_memory_retain", "kulo_inspect_asset", "kulo_history_search",
-      "kulo_history_read", "kulo_apple_health", "kulo_home_assistant", "kulo_lark_bridge",
+      "kulo_history_read", "kulo_apple_health", "kulo_home_assistant", "kulo_lark_bridge", "kulo_service", "kulo_evolve",
     ]));
     noTools(tools, ["kulo_health_write", "kulo_ui_diagram", "kulo_synthesize_speech"]);
     const callable = (await f.hub.rootConversation.agent(ctx)).callable.map((t) => t.name);
@@ -179,7 +180,11 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       const s = secsOf(f.reqs.at(-1)!);
       has(s.kulo_identity, [idHdr]);
       has(s.kulo_orchestrator, ["internal thinking/reasoning", langHint]);
-      has(s.kulo_roles, [roleTxt]);
+      eq(s.kulo_roles, undefined);
+      lacks(s.kulo_orchestrator, [roleTxt, "Worker Roles"]);
+      has(s.kulo_orchestrator, ['kulo_status(action="members")', "member_id"]);
+      has(s.kulo_orchestrator, ["kulo_publish_asset", "published", "assignment_versions"]);
+      has(s.kulo_memory, ["kulo_history_search", "kulo_history_read", "kulo_memory_recall"]);
     }
     const customDoc = "# Custom Identity\nKeep my own exact wording.\n";
     await f.hub.identityFiles.save({
@@ -193,7 +198,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     await sendAndWait(f.hub, "关闭后再测");
     const off = f.reqs.at(-1)!;
     no(Boolean(secsOf(off).kulo_memory));
-    eq(toolsOf(off).length, 19);
+    eq(toolsOf(off).length, 21);
     noTools(toolsOf(off), ["kulo_memory_recall", "kulo_memory_retain"]);
 
     const vs = await f.hub.voice.snapshot();
@@ -213,6 +218,17 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     const compReq = f.reqs.find(isComp);
     expect(compReq).toBeDefined();
     has(JSON.stringify(compReq!.messages[1]), [DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS]);
+  });
+
+  it("keeps ordinary chat lean and provides file delivery on a requested report turn", async () => {
+    const f = await promptHub({ enableLocalEnv: true });
+    await sendAndWait(f.hub, "你好");
+    expect(toolsOf(f.reqs.at(-1)!)).not.toContain("kulo_publish_asset");
+    await sendAndWait(f.hub, "请做一份可下载的 HTML 对比报告");
+    const report = f.reqs.at(-1)!;
+    expect(toolsOf(report)).toContain("kulo_publish_asset");
+    expect(secsOf(report).kulo_orchestrator).toMatch(/published/);
+    expect(secsOf(report).kulo_orchestrator).toMatch(/本地路径|local paths/);
   });
 
   it("prunes cross-audience tools and capabilities on External Workers & scopes", async () => {
@@ -238,14 +254,15 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       enableLocalEnv: true,
       config: { roles: { architect: archRole }, externalClients: { [extClient.id]: extClient } },
     });
+    const architect = await saveFixtureMember(f.hub, "Architect");
     const ticket = await f.hub.dispatchTicket({
       commandId: "arch-mandate", title: "Arch", goal: "Verify",
-      scope: "packages/protocol and packages/hub", acceptance: "All checks verified", role: "architect",
+      scope: "packages/protocol and packages/hub", acceptance: "All checks verified", memberId: architect.id,
     });
     await waitForTicketStatus(f.hub, ticket.id, "ready", { timeoutMs: 10_000 });
     expect(mockWorker.spy).toHaveBeenCalled();
     const wReq = capturedReqs[0]!;
-    has(wReq.developerInstructions ?? "", ["external specialist agent"]);
+    has(wReq.developerInstructions ?? "", ['Act as "Architect"', "Never delegate"]);
     has(wReq.prompt ?? "", ["All checks verified"]);
     lacks(wReq.developerInstructions ?? "", ["genui-cards", "kulo_ui_show", "kulo_synthesize_speech"]);
     const wTools = wReq.enabledMcpTools ?? [];
@@ -263,9 +280,9 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       },
       promptCapabilities: { image: true },
     });
-    expect(projCaps.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_collab_call", "kulo_connections"]));
+    expect(projCaps.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_child_task", "kulo_connections"]));
     eq([projCaps.suppressedReasons.kulo_memory_ingest, projCaps.suppressedReasons.kulo_present], ["tier2_readonly", "worker_with_vision"]);
-    noTools(projCaps.enabledMcpTools, ["kulo_dispatch", "kulo_desktop", "kulo_android", "kulo_memory_ingest"]);
+    noTools(projCaps.enabledMcpTools, ["kulo_agents", "kulo_request_collaboration", "kulo_collab_call", "kulo_dispatch", "kulo_desktop", "kulo_android", "kulo_memory_ingest"]);
 
     const ephReadOnlyCaps = arbitrateCapabilities({
       scope: "worker_ephemeral",
@@ -305,9 +322,27 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       enabledMcpTools: ["kulo_task_context", "kulo_web"],
     });
     eq(lwRunReq.taskTools, false);
-    has(lwRunReq.developerInstructions ?? "", ["Read-only mode: delegated task from Kulo"]);
+    has(lwRunReq.developerInstructions ?? "", ["Read-only mode: reply directly without modifying files."]);
     lacks(lwRunReq.developerInstructions ?? "", ["kulo_task_report", "kulo_memory_recall", "kulo_living_summary", "kulo_collab_call"]);
     expect(lwRunReq.enabledMcpTools).toContain("kulo_web");
+  });
+
+  it("avoids repeating a long goal as the scope without dropping independent task restrictions", () => {
+    const goal = "Read the following rows. " + "Example row. ".repeat(250) + "</task>";
+    const ticket = {
+      id: "T-scope", commandId: "cmd-scope", title: "Analyze", goal, scope: goal, projectId: "p",
+      acceptance: "Report the subtotal.", role: "scout", status: "running" as const, envId: "local",
+      workspaceDir: "/tmp/ws", createdAt: 1, updatedAt: 1,
+    };
+    const render = (scope: string) => buildExternalAgentPrompt({
+      ticket: { ...ticket, scope }, bindingKind: "acp", workspaceMode: "read_only", materialized: [],
+    }).userPrompt;
+    const same = render(goal);
+    expect(same.match(/Read the following rows/g)).toHaveLength(1);
+    has(same, ["&lt;/task>", "Authorized Scope: Same as the goal above.", "Acceptance Criteria: Report the subtotal."]);
+    const distinct = render(goal + " Only use the first column.");
+    expect(distinct.match(/Read the following rows/g)).toHaveLength(2);
+    has(distinct, ["Authorized Scope: Read the following rows.", "&lt;/task> Only use the first column."]);
   });
 
   it("enforces self-ref, bilingual roles, recent-work, V1-V5 migration", async () => {
@@ -329,7 +364,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       "kulo_assistant_read", "kulo_assistant_configure", "kulo_settings_read(section='models')",
     ]);
     const sWorkers = buildSettingsAssistantPrompt({ promptContext: "activeModule=workers", module: "workers" });
-    has(sWorkers, ["Third-Party Agents", "single-layer star"]);
+    has(sWorkers, ["Third-Party Agent connection", "Only Kulo can delegate"]);
     lacks(sWorkers, ["run on the built-in engine"]);
     const roleSec = orchSecs(useTempDir("kulo-roles-cap-"), {
       getRoles: () => ({
@@ -337,9 +372,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
         checker: { ...defaultRolePresets("en").checker!, allowSubagents: true, readOnly: true, external: { kind: "codex", envId: "local", verifiedAt: 1 } },
       }),
     }).find((s) => s.key === "kulo_roles")!;
-    const renderedRoles = String(await roleSec.render({ conversationId: Number(ROOT_CONVERSATION_ID), read: { snapshot: async () => undefined } } as never, ctx));
-    has(renderedRoles, ["read-write", "read-only"]);
-    lacks(renderedRoles, ["· subagents", "· read-only subagents"]);
+    expect(roleSec).toBeUndefined();
     has(TPL_ZH["identity-agreement.md"], ["统一身份表述"]);
     has(TPL_EN["identity-agreement.md"], ["Unified self-reference"]);
 
@@ -359,7 +392,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       localEnvId: "local",
     });
     has(builtEn.developerInstructions, [
-      "Cross-Device Guard", "MBA", "Workspace Mode: read_only", "external specialist agent",
+      "Cross-Device Guard", "MBA", "Workspace Mode: read_only", "Do not delegate or start new work",
     ]);
     const cScout: RolePreset = { ...enR.scout!, label: "My Custom Scout", prompt: "Always inspect SQL schemas first." };
     const builtCustom = buildExternalAgentPrompt({

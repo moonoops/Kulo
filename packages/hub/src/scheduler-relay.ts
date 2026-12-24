@@ -5,6 +5,8 @@ import { canonicalFingerprint } from "./capability-helpers.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
 import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc } from "./settings-doc.js";
+import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 import { currentDelegationOwner } from "./ticket-delegation.js";
@@ -46,6 +48,19 @@ export function matchesWorkerRelayRun(live: Ticket, expected: Ticket) {
   return live === expected || canonicalFingerprint(runIdentity(live)) === canonicalFingerprint(runIdentity(expected));
 }
 
+export async function memberInputsCurrent(tx: ReadTx, t: Ticket) {
+  if (!t.memberExecution?.prerequisites?.length) return true;
+  const st = await tx.doc(KuloStateDoc);
+  for (const ref of t.memberExecution?.prerequisites ?? []) {
+    const prior = st.tickets[ref.ticketId];
+    if (!prior || prior.originConversationId !== t.originConversationId || prior.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId ||
+        prior.status !== "ready" || prior.finalRelay?.state === "withheld" || prior.runEpoch !== ref.runEpoch || prior.finalRelay?.key !== ref.key ||
+        workerRelayKey(prior) !== ref.key || !await isWorkerProjectGrantCurrent(tx, prior) || !await currentDelegationOwner(tx, prior) ||
+        (prior.memberExecution?.memoryGrant && !workspaceMemoryGrantCurrent(st, prior.memberExecution, await tx.doc(BuiltinMemoryDoc)))) return false;
+  }
+  return true;
+}
+
 /** Call only in the transaction which consumes the result. Never infer a missing conversation. */
 export async function resolveWorkerRelayOrigin(tx: ReadTx, expected: Ticket): Promise<string | undefined> {
   const st = await tx.doc(KuloStateDoc);
@@ -72,6 +87,8 @@ export async function resolveWorkerRelayOrigin(tx: ReadTx, expected: Ticket): Pr
       || topic.archivedFromRoot || topic.deletedAt !== undefined || (topic.projectId && topic.projectId !== t.projectId)) return undefined;
   }
   if (!await isWorkerProjectGrantCurrent(tx, t)) return undefined;
+  if (!await memberInputsCurrent(tx, t)) return undefined;
+  if (t.memberExecution?.memoryGrant && !workspaceMemoryGrantCurrent(st, t.memberExecution, await tx.doc(BuiltinMemoryDoc))) return undefined;
   // A completed response can still be waiting for delivery when memory consent changes.
   // Keep it on the ticket. Never wake a fresh native session with the old context.
   if (t.externalExecution && t.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx)) return undefined;
@@ -133,6 +150,12 @@ export async function isWorkerRelayCommitted(tx: ReadTx, ticketId: string, key: 
     || (receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline") || t.deliveryClaim === "inline_waiting"
     || receipt.key !== key || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId)
     || workerRelayKey(t) !== key) return false;
+  for (const ref of receipt.combined ?? []) {
+    const peer = (await tx.doc(KuloStateDoc)).tickets[ref.ticketId];
+    if (!peer || peer.originConversationId !== t.originConversationId ||
+        peer.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId || peer.finalRelay?.state !== "submitted" ||
+        peer.finalRelay.key !== ref.key || workerRelayKey(peer) !== ref.key || !await isWorkerRelayOriginCurrent(tx, peer)) return false;
+  }
   return isWorkerRelayOriginCurrent(tx, t);
 }
 

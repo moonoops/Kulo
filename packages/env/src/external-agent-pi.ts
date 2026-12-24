@@ -3,6 +3,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as P from "@kulo/protocol";
 import * as R from "./external-agent-rpc.js";
+import { piTokenUsage } from "./external-agent-usage.js";
 import { externalRuntimePaths, nativeAgentEnvironment, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { resolveDriverImages } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
@@ -358,6 +359,8 @@ export async function connectPi(
 
   const st = {
     sid: ctx.sessionId,
+    promptModel: undefined as PiModelRef | undefined,
+    usageIds: new Set<string>(),
     contextWindow: 0,
     closed: false,
     settled: false,
@@ -424,6 +427,7 @@ export async function connectPi(
 
   const finalizeSettled = async (evAborted: boolean) => {
     if (st.settled || probe) return;
+    st.promptModel = undefined;
     if (!st.closed) {
       try {
         const statsRes = await sendCommand({ type: "get_session_stats" }, 1_500);
@@ -524,6 +528,15 @@ export async function connectPi(
         st.lastError = trim(m.errorMessage) || st.lastError || "Pi model request failed";
       } else if (stopReason === "aborted") {
         st.aborted = true;
+      }
+      const target = st.promptModel, responseId = asStr(m.responseId);
+      if (target && st.sid && (!m.provider || target.provider === m.provider) && (!m.model || target.modelId === m.model)
+        && (!responseId || !st.usageIds.has(responseId))) {
+        const reported = piTokenUsage(m.usage);
+        if (reported) {
+          if (responseId) st.usageIds.add(responseId);
+          ctx.tokenUsage?.(reported, st.sid);
+        }
       }
       const used = extractUsageTokens(asObj(m.usage));
       if (used !== undefined) reportContextUsage(used, st.contextWindow);
@@ -716,6 +729,7 @@ export async function connectPi(
     const patchedMedia = mediaPatch?.registerTurnMedia(effectivePrompt, ctx.attachments) ?? [];
     if (patchedMedia.length > 0) ctx.observe?.({ sentImages: true });
 
+    st.promptModel = !requestedModel || confirmedModelId === ctx.modelId ? parsePiModelRef(confirmedModelId) : undefined;
     await sendCommand(
       {
         type: "prompt",

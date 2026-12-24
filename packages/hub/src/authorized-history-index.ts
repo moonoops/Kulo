@@ -70,6 +70,7 @@ function parseWindowEids(raw: string | null | undefined, fallbackEid: number): n
 
 export type HistoryPosition = { cid: number; version: string; last: number };
 export type HistoryCandidate = { cid: number; eid: number; first_id: number; last_id: number; digest: string; version: string };
+export type PendingHistoryChunk = { id: number; cid: number; version: string; text: string; windowEids: number[] };
 export type HistoryLink = HistoryCandidate & { caller: number; scope: P.MemoryHistoryScope; offset: number; policy: string };
 export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
 // Skip other projects' posting lists early. This hint is never an access grant.
@@ -122,7 +123,7 @@ export class AuthorizedHistoryIndex {
       const addChunk = db.prepare(`INSERT OR IGNORE INTO semantic_chunks
         (cid,eid,project,role,created,first_id,last_id,digest,offset,text,window_eids) VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
       const allFrags = db.prepare("SELECT offset,normalized FROM fragments WHERE cid=? AND eid=? ORDER BY offset ASC");
-      const prevFrag = db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1");
+      const prevFrag = db.prepare("SELECT eid,role,created,normalized,last_id FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1");
       const existingAnchor = db.prepare("SELECT 1 FROM semantic_chunks WHERE cid=? AND eid=? LIMIT 1");
       const reconstruct = (cid: number, eid: number, fallback: string) => {
         const frags = allFrags.all(cid, eid) as Array<{ offset: number; normalized: string }>;
@@ -159,15 +160,20 @@ export class AuthorizedHistoryIndex {
         const turns: RawRagDialogueTurn[] = [];
         const usedAnchors = new Set<number>();
         const emitOnly = new Set(list.map((t) => t.eid));
-        const prior = prevFrag.get(cid, list[0]!.eid) as { eid: number; role: string; created: number; normalized: string } | undefined;
-        if (prior && withinRawRagWindowGap(prior.created, list[0]!.created)) {
+        const prior = prevFrag.get(cid, list[0]!.eid) as { eid: number; role: string; created: number; normalized: string; last_id: number } | undefined;
+        if (prior && prior.last_id + 1 >= list[0]!.first_id && withinRawRagWindowGap(prior.created, list[0]!.created)) {
           const priorText = reconstruct(cid, prior.eid, prior.normalized);
           if (priorText.length <= RAWRAG_WINDOW_MAX_CHARS) {
             turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: priorText });
             if (existingAnchor.get(cid, prior.eid)) usedAnchors.add(prior.eid);
           }
         }
-        for (const t of list) turns.push({ eid: t.eid, role: t.role, createdAt: t.created, text: t.text });
+        // Older caches have no turn-boundary markers. Do not infer that two
+        // fragments were adjacent if an intervening entry could be private.
+        for (const [i, t] of list.entries()) turns.push({
+          eid: t.eid, role: t.role, createdAt: t.created, text: t.text,
+          breakBefore: i > 0 && list[i - 1]!.last_id + 1 < t.first_id,
+        });
         for (const ch of chunkDialogueTurnsForRawRag(turns, { usedAnchorEids: usedAnchors, emitOnlyEids: emitOnly })) {
           const meta = byEid.get(ch.anchorEid);
           if (!meta) continue;
@@ -200,10 +206,11 @@ export class AuthorizedHistoryIndex {
     // Never report completed cleanup while an old WAL still holds removed fragments.
     if (this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy !== 0) throw new Error("History index busy");
   }
-  write(source: HistorySourceAccess, last: number, items: readonly AuthorizedText[]) {
+  write(source: HistorySourceAccess, last: number, items: readonly AuthorizedText[], breaks?: ReadonlySet<number>) {
     this.#db.transaction(db => {
       const cid = source.cid;
       db.prepare("DELETE FROM positions WHERE cid=? AND (version<>? OR last>?)").run(cid, source.version, last);
+      const previous = items.length ? db.prepare("SELECT last FROM positions WHERE cid=?").get(cid)?.last : undefined;
       db.prepare("INSERT INTO positions VALUES(?,?,?) ON CONFLICT(cid) DO UPDATE SET last=excluded.last")
         .run(cid, source.version, last);
       const add = db.prepare(`INSERT OR IGNORE INTO fragments
@@ -230,8 +237,10 @@ export class AuthorizedHistoryIndex {
         const turns: RawRagDialogueTurn[] = [];
         const usedAnchors = new Set<number>();
         const emitOnly = new Set(items.map((i) => i.id));
-        const prior = db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 ORDER BY eid DESC LIMIT 1")
-          .get(cid, items[0]!.id) as { eid: number; role: string; created: number; normalized: string } | undefined;
+        // A page containing only withheld turns has advanced the cursor beyond
+        // the last visible fragment. Preserve that gap when the next page arrives.
+        const prior = previous == null ? undefined : db.prepare("SELECT eid,role,created,normalized FROM fragments WHERE cid=? AND eid<? AND offset=0 AND last_id=? ORDER BY eid DESC LIMIT 1")
+          .get(cid, items[0]!.id, previous) as { eid: number; role: string; created: number; normalized: string } | undefined;
         if (prior && withinRawRagWindowGap(prior.created, items[0]!.createdAt)) {
           if (prior.normalized.length <= RAWRAG_WINDOW_MAX_CHARS) {
             turns.push({ eid: prior.eid, role: prior.role === "assistant" ? "assistant" : "user", createdAt: prior.created, text: prior.normalized });
@@ -240,7 +249,9 @@ export class AuthorizedHistoryIndex {
             }
           }
         }
-        for (const item of items) turns.push({ eid: item.id, role: item.role, createdAt: item.createdAt, text: item.text });
+        for (const item of items) turns.push({
+          eid: item.id, role: item.role, createdAt: item.createdAt, text: item.text, breakBefore: breaks?.has(item.id),
+        });
         for (const ch of chunkDialogueTurnsForRawRag(turns, { usedAnchorEids: usedAnchors, emitOnlyEids: emitOnly })) {
           const entry = itemMeta.get(ch.anchorEid);
           if (!entry) continue;
@@ -253,21 +264,28 @@ export class AuthorizedHistoryIndex {
     });
   }
   related(sources: readonly HistorySourceAccess[], query: HistoryQuery, limit: number, excluded: ReadonlySet<number>,
-    search?: Pick<P.MemoryHistorySearch, "after" | "before">) {
+    search?: Pick<P.MemoryHistorySearch, "after" | "before" | "role">) {
     if (!sources.length) return [];
     this.#select(sources);
     // Only score messages from currently visible sources. Do not rank by global
     // FTS statistics, which depend on unrelated projects.
     // Fetch a bounded set per concept, then score each fragment against ALL
     // concepts. An older match may have made the cut only via its rarest term.
-    const bucket = partition(sources[0]!.topic.projectId);
+    const partitions = new Set(sources.map(s => partition(s.topic.projectId)));
+    const bucket = partitions.size === 1 ? [...partitions][0] + " AND " : "";
     const filters = [
-      query.userClaim && !query.reply ? " AND f.role='user'" : "",
+      search?.role === "assistant" ? " AND f.role='assistant'"
+        : search?.role === "user" || (query.userClaim && !query.reply) ? " AND f.role='user'" : "",
       search?.after != null ? " AND f.created>=?" : "",
       search?.before != null ? " AND f.created<?" : "",
     ].join("");
     const bounds = [search?.after, search?.before].filter((value): value is number => value != null);
-    const votes = query.expressions.map(() => `SELECT id FROM (
+    // A unique combination of common words may predate every individual
+    // posting-list cutoff. Give their intersection one bounded vote under
+    // exactly the same scope, version, omission, role and time constraints.
+    const expressions = query.expressions.map(expr => "(" + expr + ")");
+    if (expressions.length > 1) expressions.push(expressions.join(" AND "));
+    const votes = expressions.map(() => `SELECT id FROM (
       SELECT lexemes.rowid AS id FROM lexemes JOIN fragments f ON f.id=lexemes.rowid
       JOIN selected s ON s.cid=f.cid JOIN positions p ON p.cid=s.cid AND p.version=s.version
       WHERE lexemes MATCH ? AND f.eid NOT IN omitted${filters}
@@ -275,8 +293,8 @@ export class AuthorizedHistoryIndex {
     const rows = this.#db.prepare(`WITH omitted AS (SELECT value FROM json_each(?)), votes AS (${votes})
       SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.created,f.offset,f.normalized,f.role
       FROM votes o JOIN fragments f ON f.id=o.id JOIN selected s ON s.cid=f.cid`)
-      .all(JSON.stringify([...excluded]), ...query.expressions.flatMap(expr => [bucket + " AND (" + expr + ")", ...bounds])) as HistoryFragment[];
-    const candidates = rankHistory(rows, query, limit, !!search);
+      .all(JSON.stringify([...excluded]), ...expressions.flatMap(expr => [bucket + expr, ...bounds])) as HistoryFragment[];
+    const candidates = rankHistory(rows, query, limit, !!search, !!search?.role);
     // A short correction often omits the subject entirely. Look only at the
     // immediately following user message of this same topic. The reader must
     // authorize each candidate again, even if it came from this lookup.
@@ -286,7 +304,7 @@ export class AuthorizedHistoryIndex {
     const hits: (HistoryCandidate & { position: number; role: "user" | "assistant"; created: number })[] = [];
     const seen = new Set<number>();
     for (const candidate of candidates) {
-      const next = following.get(candidate.cid, candidate.eid) as HistoryFragment | undefined;
+      const next = search?.role === "assistant" ? undefined : following.get(candidate.cid, candidate.eid) as HistoryFragment | undefined;
       if (next && !seen.has(next.eid) && !excluded.has(next.eid)
         && next.created >= (search?.after ?? 0) && next.created < (search?.before ?? Infinity)
         && /^(?:(?:更正|不对|后来|最终|最后|还是|现在|临时|时间|地点|已经|又)[，,：: ]*){0,3}(?:改[为到在成用]|换[为到成]|取消了|推迟到|调整为|延期到|instead\b|actually\b)/iu.test(next.normalized)) {
@@ -323,6 +341,7 @@ export class AuthorizedHistoryIndex {
       where.push("EXISTS (SELECT 1 FROM fragments r WHERE r.cid=f.cid AND r.eid=f.eid AND instr(r.normalized,?)>0)");
       params.push(t);
     }
+    if (input.role !== undefined) { where.push("f.role=?"); params.push(input.role); }
     if (input.after !== undefined) { where.push("f.created>=?"); params.push(input.after); }
     if (input.before !== undefined) { where.push("f.created<?"); params.push(input.before); }
     // Preserve the assistant transcript for "what did you say?" but don't
@@ -345,12 +364,13 @@ export class AuthorizedHistoryIndex {
       JOIN positions p USING(cid) JOIN fragments f USING(cid,eid) WHERE ref=? LIMIT 1`).get(ref) as HistoryLink | undefined;
     return hit ?? denied();
   }
-  pendingChunks(modelKey: string, limit = 24): Array<{ id: number; cid: number; version: string; text: string }> {
-    return this.#db.prepare(`SELECT sc.id, sc.cid, p.version, sc.text
+  pendingChunks(modelKey: string, limit = 24): PendingHistoryChunk[] {
+    const rows = this.#db.prepare(`SELECT sc.id, sc.cid, p.version, sc.text, sc.eid, sc.window_eids
       FROM semantic_chunks sc JOIN positions p ON p.cid=sc.cid
       LEFT JOIN chunk_vectors v ON v.chunk_id=sc.id AND v.model_key=?
       WHERE v.chunk_id IS NULL ORDER BY sc.created DESC, sc.id DESC LIMIT ?`)
-      .all(modelKey, limit) as Array<{ id: number; cid: number; version: string; text: string }>;
+      .all(modelKey, limit) as Array<{ id: number; cid: number; version: string; text: string; eid: number; window_eids: string | null }>;
+    return rows.map(({ eid, window_eids, ...row }) => ({ ...row, windowEids: parseWindowEids(window_eids, eid) }));
   }
   putChunkVectors(modelKey: string, items: ReadonlyArray<{ id: number; cid: number; version: string; vector: Float32Array }>): number {
     if (!items.length) return 0;
@@ -378,13 +398,13 @@ export class AuthorizedHistoryIndex {
     const indexedChunks = Number((this.#db.prepare("SELECT COUNT(*) AS cnt FROM chunk_vectors WHERE model_key=?").get(modelKey) as { cnt?: number } | undefined)?.cnt ?? 0);
     return { totalChunks, indexedChunks };
   }
-  neighbors(cid: number, eid: number): { prev?: HistoryCandidate; next?: HistoryCandidate } {
+  neighbors(cid: number, eid: number) {
     const prev = this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,p.version
       FROM fragments f JOIN positions p ON p.cid=f.cid
-      WHERE f.cid=? AND f.eid<? AND f.offset=0 ORDER BY f.eid DESC LIMIT 1`).get(cid, eid) as HistoryCandidate | undefined;
+      WHERE f.cid=? AND f.eid<? AND f.offset=0 ORDER BY f.eid DESC LIMIT 2`).all(cid, eid) as HistoryCandidate[];
     const next = this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,p.version
       FROM fragments f JOIN positions p ON p.cid=f.cid
-      WHERE f.cid=? AND f.eid>? AND f.offset=0 ORDER BY f.eid ASC LIMIT 1`).get(cid, eid) as HistoryCandidate | undefined;
+      WHERE f.cid=? AND f.eid>? AND f.offset=0 ORDER BY f.eid ASC LIMIT 2`).all(cid, eid) as HistoryCandidate[];
     return { prev, next };
   }
   candidatesByEids(cid: number, eids: readonly number[]): Map<number, HistoryCandidate> {
@@ -398,7 +418,7 @@ export class AuthorizedHistoryIndex {
     for (const r of rows) out.set(r.eid, r);
     return out;
   }
-  previewTexts(items: ReadonlyArray<{ cid: number; eid: number; position?: number }>): Map<number, string> {
+  previewTexts(items: ReadonlyArray<{ cid: number; eid: number; position?: number }>, singleTurn = false): Map<number, string> {
     const out = new Map<number, string>();
     if (!items.length) return out;
     const stmtFirst = this.#db.prepare("SELECT text FROM semantic_chunks WHERE cid=? AND eid=? ORDER BY offset ASC LIMIT 1");
@@ -412,8 +432,10 @@ export class AuthorizedHistoryIndex {
     for (const { cid, eid, position } of items) {
       if (out.has(eid)) continue;
       const pos = typeof position === "number" && Number.isFinite(position) && position > 0 ? Math.trunc(position) : 0;
-      const row = (pos > 0 ? stmtNear.get(cid, eid, pos, pos) : stmtFirst.get(cid, eid)) as { text?: string } | undefined;
-      if (row?.text) { out.set(eid, row.text); continue; }
+      if (!singleTurn) {
+        const row = (pos > 0 ? stmtNear.get(cid, eid, pos, pos) : stmtFirst.get(cid, eid)) as { text?: string } | undefined;
+        if (row?.text) { out.set(eid, row.text); continue; }
+      }
       const f = (pos > 0 ? fbNear.get(cid, eid, pos, pos) : fbFirst.get(cid, eid)) as { normalized?: string } | undefined;
       if (f?.normalized) out.set(eid, f.normalized);
     }
@@ -423,13 +445,13 @@ export class AuthorizedHistoryIndex {
     sources: readonly HistorySourceAccess[],
     queryVector: Float32Array,
     modelKey: string,
-    opts: { limit: number; role?: "user" | "all"; after?: number; before?: number; excluded?: ReadonlySet<number>; minCosine?: number; relativeDrop?: number },
+    opts: { limit: number; role?: "user" | "assistant" | "all"; after?: number; before?: number; excluded?: ReadonlySet<number>; minCosine?: number; relativeDrop?: number },
   ): Array<HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number; windowEids: number[] }> {
     const normQ = l2Normalize(queryVector);
     if (!sources.length || !normQ) return [];
     this.#select(sources);
     const filters = [
-      opts.role === "user" ? " AND sc.role='user'" : "",
+      opts.role === "user" ? " AND sc.role='user'" : opts.role === "assistant" ? " AND sc.role='assistant'" : "",
       opts.after != null ? " AND sc.created>=?" : "",
       opts.before != null ? " AND sc.created<?" : "",
     ].join("");
@@ -444,17 +466,21 @@ export class AuthorizedHistoryIndex {
     const minCos = opts.minCosine ?? 0.35;
     const byEid = new Map<number, HistoryCandidate & { position: number; text: string; score: number; role: "user" | "assistant"; created: number; windowEids: number[] }>();
     for (const r of rows) {
-      const windowEids = parseWindowEids(r.window_eids, r.eid);
-      if (opts.excluded?.has(r.eid) && !windowEids.some((id) => !opts.excluded!.has(id))) continue;
+      if (opts.excluded?.has(r.eid)) continue;
       const vec = blobToFloat32(r.vector);
       if (!vec || vec.length !== normQ.length) continue;
       const score = dotProduct(normQ, vec);
       if (score < minCos) continue;
       const prev = byEid.get(r.eid);
       if (!prev || score > prev.score) {
+        const all = parseWindowEids(r.window_eids, r.eid);
+        // Keep only the SQL-filtered anchor for a bounded request. No adjacent
+        // speaker, excluded question or other date can appear in the reranker.
+        const bounded = all.length > 1 && (opts.role && opts.role !== "all" || bounds.length || all.some(id => opts.excluded?.has(id)));
         byEid.set(r.eid, {
           cid: r.cid, eid: r.eid, first_id: r.first_id, last_id: r.last_id, digest: r.digest,
-          version: r.version, windowEids, position: r.offset, text: r.text, score, role: r.role, created: r.created,
+          version: r.version, windowEids: bounded ? [r.eid] : all, position: r.offset, text: bounded ? "" : r.text,
+          score, role: r.role, created: r.created,
         });
       }
     }

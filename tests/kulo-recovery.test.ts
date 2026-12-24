@@ -844,13 +844,19 @@ describe("boot-gate persistence & read-only auto-resume proof", () => {
 });
 
 describe("Hub restart auto-resume gate integration", () => {
-  it("auto-resumes read-only tickets & blocks failover, outwardActions & cross-node", async () => {
+  it("rechecks legacy read-only work without guessing an executor and blocks failover, outwardActions & cross-node", async () => {
     const posRoot = td("kulo-rg-");
     const posId = await seedLegacyAndClose(posRoot, "rg-pos");
-    const { hub: posHub } = await openRgHub(posRoot, () => textTurn("ok"));
+    let legacyRuns = 0;
+    const { hub: posHub } = await openRgHub(posRoot, req => {
+      if (!isOrch(req)) legacyRuns++;
+      return textTurn("ok");
+    });
     eq([posHub.bootGate.wasGracefulRestart, posHub.bootGate.bootWasFailover, posHub.bootGate.crashLoopTripped], [true, false, false]);
     const posSettled = await waitStatus(posHub, posId, "failed", { timeoutMs: 10_000 });
-    expect(posSettled.latestReport?.summary).toContain("内置 Coding Worker 已在 Kulo 0.2.0 移除");
+    expect(posSettled.latestReport?.summary).toContain("旧任务没有可核对的执行者");
+    expect(posSettled.memberExecution).toBeUndefined();
+    expect(legacyRuns).toBe(0);
     expect(posSettled.runEpoch).toBeGreaterThanOrEqual(2);
 
     const verifyBlocked = async (root: string, id: string, checkBoot: (h: KuloHub) => void, over?: KuloHubConfigOverrides) => {
@@ -940,7 +946,8 @@ describe("Hub restart auto-resume gate integration", () => {
     await steer("c-3");
     await pause(150);
     const wFinal = (await stateOf(hub)).tickets["T-0001"]!;
-    eq([wFinal.runEpoch, wDone.latestReport?.summary.includes("内置 Coding Worker 已在 Kulo 0.2.0 移除")], [w.runEpoch + 1, true]);
+    eq([wFinal.runEpoch, workerCalls, wFinal.memberExecution], [w.runEpoch + 1, 0, undefined]);
+    expect(wDone.latestReport?.summary).toContain("请明确选择当前成员后重新发起");
   });
 
   it("trips crash-loop fuse, redacts sentinel secrets & preserves externalExecution", async () => {

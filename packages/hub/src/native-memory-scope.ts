@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { AssistantEntry, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord } from "./core/validation.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
 import { PersonalityDoc } from "./personality-doc.js";
@@ -44,11 +47,41 @@ export async function nativeMemoryScopeInTx(tx: Pick<Tx, "doc">) {
   return version(mem, personality.forgottenTerms);
 }
 
+export async function apiAdmissionScope(tx: Pick<Tx, "doc">) {
+  const memory = await tx.doc(BuiltinMemoryDoc);
+  if (!memory.enabled || memory.unverifiedReplica) return;
+  return version(memory, (await tx.doc(PersonalityDoc)).forgottenTerms);
+}
+
+// pi-durable writes API answers without metadata. Only the host's stamp at
+// admission can vouch for them: the scope at completion would bless a late
+// response after a clear. Never infer ownership for a truncated or mixed turn.
+function verifiedApiPairs(entries: readonly EntryRecord[], key: string, project: string | null) {
+  const ids = new Set<number>();
+  for (const turn of transcriptPrivacyTurns(entries)) {
+    const input = entries[turn.from]!, answer = entries[turn.to - 1]!;
+    const rows = entries.slice(turn.from, turn.to);
+    const assistants = rows.filter(e => AssistantEntry.is(e));
+    if (!assistants.length) continue;
+    if (KuloUserEntry.is(input) && input.data.apiMemoryScope === key && input.data.projectScope === project && !turn.private
+      && isNonToolCallAssistantEntry(answer) && assistants.every(e => e.data === undefined)
+      && !rows.some(e => e.kind === "kulo.voice.delegation" || e.kind === "kulo.workspace.reply"
+        || asRecord(e.data)?.privateContext || asRecord(e.data)?.excludeFromMemory || asRecord(e.data)?.relayRequestIds)) {
+      ids.add(Number(input.id));
+      ids.add(Number(answer.id));
+    } else if (assistants.some(e => asRecord(e.data)?.memoryScope !== key)) {
+      ids.clear();
+    }
+  }
+  return ids;
+}
+
 // After revocation, a fresh client can only replay the contiguous suffix with proof of the new scope.
 // Keep the current input for private-turn classification even before there is a first trusted reply.
-export function memoryScopedHistory(entries: readonly EntryRecord[], currentIds: readonly number[], key?: string) {
+export function memoryScopedHistory(entries: readonly EntryRecord[], currentIds: readonly number[], key?: string, project: string | null = null) {
   if (!key) return entries;
+  const pairs = verifiedApiPairs(entries, key, project);
   const lastInvalid = entries.findLastIndex((e) => AssistantEntry.is(e) && asRecord(e.data)?.memoryScope !== key);
   const start = entries.findIndex((e, i) => i > lastInvalid && AssistantEntry.is(e) && asRecord(e.data)?.memoryScope === key);
-  return entries.filter((e, i) => (start >= 0 && i >= start) || currentIds.includes(Number(e.id)));
+  return entries.filter((e, i) => (start >= 0 && i >= start) || pairs.has(Number(e.id)) || currentIds.includes(Number(e.id)));
 }

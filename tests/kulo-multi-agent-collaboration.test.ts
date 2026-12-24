@@ -1,3 +1,4 @@
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type WebSocket from "ws";
@@ -281,16 +282,19 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
       redact: (t) => t,
     });
     const callScope = { envId: "local", runId: "run-1", taskId: "T-0001", runEpoch: 1 };
-    const okRes = await collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-1", agent_id: "scout", goal: "Check auth", mode: "sync_wait" } });
-    eq([okRes, collabCalls], [{ taskId: "T-0002", state: "ready", summary: "ok" }, [{ requestId: "c-1", agentId: "scout", mode: "sync" }]]);
+    await rejT(
+      collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-1", agent_id: "scout", goal: "Check auth", mode: "sync_wait" } }),
+      /不能再转派/,
+    );
+    eq(collabCalls, []);
     await rejT(
       collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-2", agent_id: "architect", goal: "Loop" } }),
-      /协作环路|cycle/i,
+      /不能再转派/,
     );
     activeCollabTicket = mkT("T-0001", { ...activeCollabTicket, collabDepth: 2 });
     await rejT(
       collabHandler({ ...callScope, name: "kulo_collab_call", args: { request_id: "c-3", agent_id: "scout", goal: "Too deep" } }),
-      /深度上限|depth/i,
+      /不能再转派/,
     );
   });
 
@@ -417,7 +421,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
       putT(s, "T-0001", { status: "ready", connectionIds: ["conn-s"], latestReport: { state: "ready", summary: "done", at: 500 } });
     }, BG);
     const revCard = await hf.dispatchTicket({
-      commandId: "rev-1", title: "复核", goal: "核查", scope: "packages/hub", role: "coder", reviewTicketId: "T-0001", originConversationId: rc,
+      commandId: "rev-1", title: "复核", goal: "核查", scope: "packages/hub", memberId: (await saveFixtureMember(hf)).id, reviewTicketId: "T-0001", originConversationId: rc,
     }, BG);
     const snap = (await hf.harness.snapshot(KuloStateDoc, BG))!;
     const rt = snap.tickets[revCard.id]!;
@@ -444,7 +448,7 @@ describe("worker & subagent templates", () => {
       promptCapabilities: { image: true },
     });
     expect(workerCaps.enabledMcpTools).toEqual(expect.arrayContaining([
-      "kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_collab_call", "kulo_connections", "kulo_connection_use",
+      "kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_child_task", "kulo_connections", "kulo_connection_use",
     ]));
     noTools: {
       for (const bad of ["kulo_desktop", "kulo_memory_ingest", "kulo_present", "kulo_dispatch"]) {

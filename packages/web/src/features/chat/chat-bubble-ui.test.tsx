@@ -122,14 +122,14 @@ describe("chat display & user profile preferences", () => {
     expect(vars.get("--kulo-assistant-bubble-bg")).toBe("#1E2938");
   });
 
-  it("defaults user avatar to cute paper-shiba and preserves sibling presentation fields on sync", async () => {
+  it("defaults user avatar to high-contrast shiba, migrates legacy aliases, and preserves sibling presentation fields on sync", async () => {
     expect(parseUserProfilePreferences(undefined)).toEqual({
       userName: "",
-      userAvatar: "paper-shiba",
+      userAvatar: "shiba",
     });
     expect(parseUserProfilePreferences({ userName: "小艺\n注入", userAvatar: "clay-capybara" })).toEqual({
       userName: "小艺 注入",
-      userAvatar: "clay-capybara",
+      userAvatar: "capybara",
     });
 
     const initial = makeSettings({
@@ -142,7 +142,7 @@ describe("chat display & user profile preferences", () => {
             language: "zh-CN",
             avatar: "sunglasses",
             userName: "阿明",
-            userAvatar: "paper-shiba",
+            userAvatar: "shiba",
           },
         },
       },
@@ -160,14 +160,14 @@ describe("chat display & user profile preferences", () => {
     expect(savedValues[0]).toMatchObject({
       avatar: "beret",
       userName: "阿明",
-      userAvatar: "paper-shiba",
+      userAvatar: "shiba",
     });
 
-    await syncPresentationAvatar(initial, { userAvatar: "clay-capybara" }, undefined, api);
+    await syncPresentationAvatar(initial, { userAvatar: "capybara" }, undefined, api);
     expect(savedValues[1]).toMatchObject({
       avatar: "sunglasses",
       userName: "阿明",
-      userAvatar: "clay-capybara",
+      userAvatar: "capybara",
     });
 
     await syncPresentationAvatar(initial, { userName: null }, undefined, api);
@@ -215,7 +215,7 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
     saveChatDisplayPreferences({ chatStyle: "bubble", userBubbleColor: "blue", assistantBubbleColor: "mist" });
     saveUserProfilePreferences({ userName: "阿卡", userAvatar: "clay-capybara" });
     expect(getChatDisplayPreferences().chatStyle).toBe("bubble");
-    expect(getUserProfilePreferences().userAvatar).toBe("clay-capybara");
+    expect(getUserProfilePreferences().userAvatar).toBe("capybara");
 
     const bubbleHtml = ssr(<ConversationMessageList {...commonProps} />);
     has(bubbleHtml, [
@@ -226,7 +226,7 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
       "kulo-chat-cat-avatar",
       'data-continued="true"',
       'data-spacer="true"',
-      "/mascots/animals/clay-capybara.webp",
+      "/mascots/animals/capybara.webp",
     ]);
 
     // Non-markdown parts (like GenUI fallback / code part) render outside .kulo-assistant-bubble
@@ -288,7 +288,7 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
       "kulo-chat-breakout",
       "kulo-personal-bot-avatar",
       "kulo-user-avatar",
-      "/mascots/animals/paper-red-panda.webp",
+      "/mascots/animals/red-panda.webp",
       "晨报",
     ]);
   });
@@ -296,7 +296,7 @@ describe("bubble mode rendering across main chat, personal bots, and settings", 
   it("reveals reply bubble color swatches and avatar preview when switched to bubble style in Settings", () => {
     stubStorage();
     saveChatDisplayPreferences({ chatStyle: "bubble", userBubbleColor: "indigo", assistantBubbleColor: "sage" });
-    saveUserProfilePreferences({ userName: "阿卡", userAvatar: "paper-shiba" });
+    saveUserProfilePreferences({ userName: "阿卡", userAvatar: "shiba" });
     const html = ssr(<AppearanceModule settings={makeSettings()} />);
     has(html, [
       "对方气泡底色",

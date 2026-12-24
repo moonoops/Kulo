@@ -74,6 +74,7 @@ const initHubState = () => ({
   showProcess: readStored<boolean>("kulo:show-process", false),
   ...emptyTopicChat(readStored<string>("kulo:active-topic", "root"), false),
   topics: [] as P.TopicSummary[], topicsLoaded: false, topicActivities: {} as Record<string, P.TopicActivity>,
+  topicReadAt: undefined as Record<string, number> | undefined, topicReadHubId: undefined as string | undefined,
   projects: [] as P.ProjectView[], agentTerminal: null as AgentTerminalState | null,
   tickets: [] as P.TicketCardView[], assistantItems: [] as P.AssistantItemView[],
   ticketsLoaded: false, schedulesLoaded: false, ticketSnapshotVersion: 0,
@@ -198,7 +199,9 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
     if (typeof id.hubId !== "string" || !id.hubId || typeof id.principalId !== "string" || !id.principalId) {
       throw new Error(t("中枢返回了无效的交付身份", "The Hub returned an invalid delivery identity"));
     }
-    const scope = JSON.stringify([window.location.origin, id.hubId, id.principalId]);
+    // A restored snapshot may reuse old conversation ids. Never replay pending
+    // messages from the replaced database into that new conversation history.
+    const scope = JSON.stringify([window.location.origin, id.hubId, id.principalId, ...(id.generation ? [id.generation] : [])]);
     deviceInvitationCopies.setScope(scope);
     providerCatalog.setScope(scope);
     void providerCatalog.ensure();
@@ -382,7 +385,7 @@ export function useKuloHubConnection() {
     listen(document, "visibilitychange", refreshCatalog);
     try {
       const saved = localStorage.getItem(SCOPE_KEY), id: unknown = saved ? JSON.parse(saved) : null;
-      if (saved && Array.isArray(id) && id.length === 3 && id.every((x) => typeof x === "string") && id[0] === window.location.origin) ops.bindOutbox(saved);
+      if (saved && Array.isArray(id) && (id.length === 3 || id.length === 4) && id.every((x) => typeof x === "string") && id[0] === window.location.origin) ops.bindOutbox(saved);
     } catch (e) {
       ops.patch({ globalError: e instanceof Error ? t(`无法读取待发队列身份：${e.message}`, `Unable to read the pending queue identity: ${e.message}`) : t("无法读取待发队列身份", "Unable to read the pending queue identity") });
     }

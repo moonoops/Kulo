@@ -31,7 +31,7 @@ import {
 import {
   WORKING_MEMORY_SUMMARY_MAX_CHARS, normalizeMemorySummary,
 } from "../packages/hub/src/working-memory.js";
-import { createHubFixture, contentText, sendAndWait, textTurn } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture, contentText, sendAndWait, textTurn } from "./helpers/hub-harness.js";
 import { useTempDir } from "./helpers/temp-env.js";
 
 const assistant = defineEntry<JsonObject>(AssistantEntry.kind);
@@ -493,6 +493,7 @@ describe("Round 2 (R2.4) Cross-Session Semantic Superseding & Gentler Freshness 
     });
     const bm = fx.hub.memoryRuntime.builtinMemory;
 
+    await configureFauxBackground(fx.hub);
     // Seed Session 1 record directly in memory.sqlite (NOT present in Session 2's working memory bucket!)
     const retained = await bm.store.retain({
       callerRole: "router", bank: "private", scopeKind: "global", source: "flush",
@@ -776,7 +777,39 @@ describe("Round 2 (R2.6) Speaker-Safe Framing, Tail-Anchored Conditional Chunkin
     expect(framed.length).toBeLessThanOrEqual(800);
   });
 
-  it("attaches authorized ±1 neighbor snippets on history.search() while strictly excluding private/health/trivial/stale turns", async () => {
+  it("keeps the nearest question and its same-speaker antecedent inside the existing snippet budget", async () => {
+    const { hub } = await createHubFixture();
+    const history = hub.memoryRuntime.builtinMemory.history;
+    const src = await hub.createTopic("Weekend plans");
+    const caller = await hub.createTopic("Question");
+    const t0 = Date.UTC(2025, 5, 1, 10);
+    await hub.harness.commit(async tx => {
+      for (const [i, text] of [
+        "Jo: I travelled on Friday. " + "extra ".repeat(80),
+        "Bo: Which city did you visit?",
+        "Jo: I stopped in Lisbon.",
+        "Bo: What was the weather like?",
+        "Ki: I stayed in Zurich.",
+      ].entries()) {
+        const timestamp = t0 + 1000 * i;
+        await tx.appendEntry(KuloUserEntry, src.conversationId as ConversationId, {
+          data: { kuloContentVersion: 1, text, attachments: [], createdAt: timestamp, projectScope: null },
+          model: [{ role: "user", content: text, timestamp }],
+        });
+      }
+    }, BG);
+    await history.drain();
+    const hit = (await history.search(caller.conversationId, { query: "Lisbon", mode: "phrase" })).matches[0]!;
+    const page = await history.read(caller.conversationId, { ref: hit.ref });
+    for (const result of [hit, page]) {
+      expect(result.prevContext?.text).toContain("Jo: I travelled on Friday.");
+      expect(result.prevContext?.text).toContain("Bo: Which city did you visit?");
+      expect(result.prevContext!.text.length).toBeLessThanOrEqual(360);
+      expect(result.nextContext?.text).toBe("Bo: What was the weather like?");
+    }
+  });
+
+  it("attaches authorized neighbor snippets on history.search() while strictly excluding private/health/trivial/stale turns", async () => {
     const { hub } = await createHubFixture();
     const history = hub.memoryRuntime.builtinMemory.history;
     const src = await hub.createTopic("TripChat");

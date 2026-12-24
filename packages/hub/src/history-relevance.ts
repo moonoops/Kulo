@@ -100,10 +100,19 @@ export function historyQuery(normalized: string): HistoryQuery | undefined {
   return { groups: groups.slice(0, 24), expressions, reply, userClaim, english, normalized };
 }
 
+// A Chinese recall question can be a single unpunctuated string. Require
+// a recall cue, since words like 什么 and 谁 also occur in statements.
+export function chineseRecallQuestion(text: string) {
+  if (!/谁|什么|哪[里儿天家个种位]|几[点号次天个]|多少|怎么|何时|多久|来着/u.test(text)) return false;
+  if (/(?:谁|什么|怎么|多少|哪[里儿天家个种位])(?:都|也|皆|均)/u.test(text)) return false;
+  return (implicitRecall.test(text) || /记得|之前|以前|上[次回周个月]|那[次天年]|当时|曾经|最[初早后]|第[一二三]次|前[几阵]|原来|后来/u.test(text))
+    && asksAboutHistory(text);
+}
+
 export function naturalHistorySearch(raw: string) {
   const len = raw.match(/[\p{L}\d]/gu)?.length ?? 0;
   if (len < 5) return false;
-  if (/[?？]$/.test(raw)) return true;
+  if (/[?？]$/.test(raw) || chineseRecallQuestion(raw)) return true;
   return raw.trim().split(/\s+/).length >= 3;
 }
 

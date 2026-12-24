@@ -2,6 +2,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KuloHub, KuloHubServer } from "@kulo/hub";
 import type { DevicePeerConfig } from "@kulo/protocol";
+import { createDataUnlockChannel } from "./data-unlock.js";
 import {
   buildRuntimeEnvironment, loadDesktopRuntimeOptions, prepareDesktopRuntime,
   readDesktopRuntimePort, resolveDesktopRuntimePaths, saveDesktopRuntimePort,
@@ -30,13 +31,15 @@ export async function runDesktopPrepareStateStorage() {
   const { paths } = isolateProcess();
   const [{ claimKuloRuntime }, { prepareStateStorage }] = await Promise.all([import("@kulo/env/local-instance"), import("@kulo/hub")]);
   const owner = claimKuloRuntime(paths.stateDir);
-  try { await prepareStateStorage(paths.stateDir); } finally { owner.close(); }
+  try { await prepareStateStorage(paths.stateDir, { preflight: true }); } finally { owner.close(); }
 }
 const sendErr = (message: string, code?: number) => {
   if (process.connected) process.send?.({ type: "error", message }, () => { if (code !== undefined) process.exit(code); });
   else { console.error(message); if (code !== undefined) process.exit(code); }
 };
-export async function runDesktopRuntime() {
+export async function runDesktopRuntime(optionsOverride: {
+  keyStore?: { getOrCreateKey(namespace: string, create?: boolean): Promise<Buffer> };
+} = {}) {
   if (!process.send) throw new Error("Kulo 后台服务需要由桌面客户端启动。");
   const { options, paths } = isolateProcess(), { dataDir, stateDir, identityDir, workspaceDir, peerConfigPath } = paths;
   const token = prepareDesktopRuntime(paths);
@@ -46,6 +49,10 @@ export async function runDesktopRuntime() {
   let roles: import("@kulo/env").DeviceRoleTransitions | undefined, owner: import("@kulo/env").LocalInstanceOwner | undefined;
   let stopping = false, finishing: Promise<void> | undefined, exitCode = 0, startupDone!: () => void;
   const startup = new Promise<void>((r) => { startupDone = r; }), resources: RuntimeResources = {}, close = createRuntimeShutdown(resources);
+  const unlock = createDataUnlockChannel(request => {
+    process.send!(request, error => { if (error) unlock.cancel(); });
+  });
+  let restarting: Promise<void> | undefined;
   const safeText = (raw: string) => {
     let text = (hub ? hub.connectionManager.redact(raw) : raw).replaceAll(token, "[已隐藏]");
     for (const s of [peer?.envToken, peer?.clientToken, peer?.standby?.syncToken]) if (s) text = text.replaceAll(s, "[已隐藏]");
@@ -55,13 +62,14 @@ export async function runDesktopRuntime() {
   const stop = (code: number) => {
     if (code !== 0) exitCode = code;
     return finishing ??= (async () => {
-      stopping = true; await startup; await roles?.settled();
+      stopping = true; unlock.cancel(); await startup; await roles?.settled(); await restarting;
       try { await close(); } catch (e) { sendErr(safeMsg(e)); exitCode = 1; }
       owner?.close(); process.exit(exitCode);
     })();
   };
   const fatal = (e: unknown) => { sendErr(safeMsg(e)); void stop(1); };
   process.on("message", (m: unknown) => {
+    unlock.receive(m);
     const type = m && typeof m === "object" ? (m as { type?: unknown }).type : undefined;
     if (type === "shutdown") void stop(0);
     else if (type === "system-resume" && !stopping) resources.server?.probeConnection?.();
@@ -91,6 +99,7 @@ export async function runDesktopRuntime() {
     const sharedProt = [join(dataDir, "chromium"), ...getClusterProtectedPaths(clusterPaths)];
     await recoverInterruptedClusterTransition(clusterPaths);
     const startPeer = async (cfg: DevicePeerConfig) => {
+      if (stopping || restarting) throw new Error("Kulo 正在关闭或恢复数据。");
       if (!cfg.publicAccess?.enabled || cfg.publicAccess.allowRelay === false) await publicIngress.stop();
       await closeActive(); peer = cfg; sandbox = undefined;
       return bind(await startDevicePeer(cfg, {
@@ -98,11 +107,15 @@ export async function runDesktopRuntime() {
         protectedPaths: [stateDir, ...sharedProt], roleTransitions: roles, standbyHost: createStandbyHostBridge({ paths: clusterPaths }), onLog,
       }));
     };
-    const startHub = async (): Promise<string> => {
+    const startHub = async (restore = false): Promise<string> => {
+      if (stopping || (restarting && !restore)) throw new Error("Kulo 正在关闭或恢复数据。");
       await closeActive(); peer = undefined;
-      const { KuloHub, startKuloHubServer } = await import("@kulo/hub");
+      const { KuloHub, startKuloHubServer, readDataKeyFile } = await import("@kulo/hub");
       const extraProtectedPaths = [dirname(peerConfigPath), ...sharedProt];
-      hub = await KuloHub.open({ config: {
+      hub = await KuloHub.open({ dataProtection: {
+        keyStore: optionsOverride.keyStore,
+        unlock: async failed => stopping ? undefined : unlock.unlock(failed, readDataKeyFile),
+      }, config: {
         stateDir, identityDir, localEnvRoot: workspaceDir, authToken: token, host: "127.0.0.1", port,
         envTokens: {}, workerEnvIds: [], enableLocalEnv: true, extraProtectedPaths,
         ...(options.appRoot ? { customization: {
@@ -112,10 +125,33 @@ export async function runDesktopRuntime() {
       } });
       resources.hub = hub;
       try {
+        const active = hub;
+        let finish: (() => void) | undefined;
+        const release = () => { if (finish) { finish(); finish = undefined; restarting = undefined; } };
         hub.envManager.protectPaths(extraProtectedPaths);
         const srv: KuloHubServer = bind(await startKuloHubServer(hub, {
           runtimeOwner: owner, publicIngress, port, webDistDir: options.webDir,
           peerConfigPath, peerRootDir: workspaceDir, roleTransitions: roles, clusterPaths,
+          clusterKeyStore: optionsOverride.keyStore,
+          dataRestart: {
+            close: async () => {
+              await roles?.settled();
+              if (hub !== active || stopping || restarting) throw new Error("Kulo 运行状态已更改。");
+              restarting = new Promise<void>(resolve => { finish = resolve; });
+              await closeActive();
+            },
+            start: async () => {
+              if (!finish || hub || peer) throw new Error("Kulo 服务已切换。");
+              // The restore coordinator can retry once with the previous data.
+              const url = await startHub(true);
+              if (process.connected) process.send?.({ type: "data-restarted", mcpAppSandboxOrigin: sandbox }, () => {});
+              return url;
+            },
+            onFailure: () => {
+              if (finish && !stopping) fatal(new Error("Kulo 恢复后未能重新启动。"));
+            },
+            onSettled: release,
+          },
         }));
         sandbox = srv.mcpAppSandboxOrigin; return srv.url;
       } catch (e) {
@@ -132,7 +168,9 @@ export async function runDesktopRuntime() {
     await new Promise<void>((res, rej) => {
       process.send!({ type: "ready", url: readyUrl, token, ...(sandbox ? { mcpAppSandboxOrigin: sandbox } : {}) }, (e) => (e ? rej(e) : res()));
     });
-  } catch (e) { sendErr(safeMsg(e)); startupDone(); await stop(1); }
+  } catch (e) {
+    if (!stopping) { sendErr(safeMsg(e)); startupDone(); await stop(1); }
+  }
   finally { startupDone(); }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

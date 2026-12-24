@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { Button, Popover, Tabs } from "@heroui/react";
+import { Button, Popover } from "@heroui/react";
 import { type KuloSettingsView } from "@kulo/protocol";
 import { errMsg, kuloRest, ensureMediaSession, resolveAssetUrl } from "../kulo-api";
 import { useI18n } from "../kulo-i18n";
@@ -7,8 +7,8 @@ import { KuloIcon } from "../kulo-icon";
 import { syncPresentationAvatar } from "./avatar-sync";
 import { CatAvatar } from "./cat-avatar";
 import {
-  ANIMAL_AVATARS_BY_STYLE, AVATAR_STYLE_TABS, getAnimalAvatar, isCatSpriteAppearance,
-  isCustomAvatarUrl, type AnimalAvatarStyleId,
+  getAnimalAvatar, isCatSpriteAppearance, isCustomAvatarUrl,
+  resolveCanonicalAvatarId, syncAvatarCatalogFromHub, useAvatarCatalog,
 } from "./cat-catalog";
 import {
   DEFAULT_USER_AVATAR, saveUserProfilePreferences, useUserProfilePreferences,
@@ -20,14 +20,6 @@ import "./user-avatar.css";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
-const USER_AVATAR_TABS = AVATAR_STYLE_TABS.filter(
-  (tab): tab is { readonly id: AnimalAvatarStyleId; readonly labelZh: string; readonly labelEn: string } => tab.id !== "cat",
-);
-const DEFAULT_FALLBACK_SRC = getAnimalAvatar(DEFAULT_USER_AVATAR)!.src;
-
-function userAvatarTabFor(avatar: string): AnimalAvatarStyleId {
-  return getAnimalAvatar(avatar)?.style ?? "paper";
-}
 
 export function UserAvatar({
   avatar,
@@ -40,17 +32,21 @@ export function UserAvatar({
   size?: number;
   className?: string;
 }) {
-  const effective = avatar ?? DEFAULT_USER_AVATAR;
+  const catalog = useAvatarCatalog();
+  const effective = avatar ?? catalog.defaultUserAvatar ?? DEFAULT_USER_AVATAR;
   const animal = getAnimalAvatar(effective);
   const custom = isCustomAvatarUrl(effective);
-  const src = animal ? animal.src : custom ? resolveAssetUrl(effective) : "";
-  const [loadState, setLoadState] = useState<{ src: string; retried: boolean; retryKey: number; failed: boolean }>({
+  const fallbackDefault = getAnimalAvatar(catalog.defaultUserAvatar)?.src ?? `/mascots/animals/${DEFAULT_USER_AVATAR}.webp`;
+  const src = animal ? resolveAssetUrl(animal.src) : custom ? resolveAssetUrl(effective) : "";
+  const fallbackSrc = animal?.fallbackSrc ? resolveAssetUrl(animal.fallbackSrc) : resolveAssetUrl(fallbackDefault);
+  const [loadState, setLoadState] = useState<{ src: string; activeSrc: string; retried: boolean; retryKey: number; failed: boolean }>({
     src,
+    activeSrc: src,
     retried: false,
     retryKey: 0,
     failed: false,
   });
-  const cur = loadState.src === src ? loadState : { src, retried: false, retryKey: 0, failed: false };
+  const cur = loadState.src === src ? loadState : { src, activeSrc: src, retried: false, retryKey: 0, failed: false };
 
   useEffect(() => {
     if (custom && effective.startsWith("/api/uploads/")) {
@@ -71,21 +67,25 @@ export function UserAvatar({
     );
   }
 
-  const displaySrc = cur.failed || !src ? DEFAULT_FALLBACK_SRC : src;
+  const displaySrc = cur.failed || !cur.activeSrc ? resolveAssetUrl(fallbackDefault) : cur.activeSrc;
   const handleError = () => {
-    if (custom && effective.startsWith("/api/uploads/") && !cur.retried) {
-      void ensureMediaSession(true)
-        .then(() => setLoadState({ src, retried: true, retryKey: cur.retryKey + 1, failed: false }))
-        .catch(() => setLoadState({ src, retried: true, retryKey: cur.retryKey, failed: true }));
+    if (!custom && fallbackSrc && cur.activeSrc !== fallbackSrc) {
+      setLoadState({ src, activeSrc: fallbackSrc, retried: true, retryKey: cur.retryKey + 1, failed: false });
       return;
     }
-    if (!cur.failed) setLoadState({ src, retried: true, retryKey: cur.retryKey, failed: true });
+    if (custom && effective.startsWith("/api/uploads/") && !cur.retried) {
+      void ensureMediaSession(true)
+        .then(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey + 1, failed: false }))
+        .catch(() => setLoadState({ src, activeSrc: src, retried: true, retryKey: cur.retryKey, failed: true }));
+      return;
+    }
+    if (!cur.failed) setLoadState({ src, activeSrc: cur.activeSrc, retried: true, retryKey: cur.retryKey, failed: true });
   };
 
   return (
     <span
       className={`kulo-user-avatar ${className}`.trim()}
-      data-avatar={effective}
+      data-avatar={animal ? animal.id : effective}
       data-avatar-kind={custom ? "custom" : "animal"}
       style={{ width: size, height: size }}
       title={name || undefined}
@@ -126,12 +126,19 @@ export function UserAvatarPicker({
 }) {
   const { t } = useI18n();
   const profile = useUserProfilePreferences();
+  const catalog = useAvatarCatalog();
   const fileRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
-  const [styleTab, setStyleTab] = useState<AnimalAvatarStyleId>(() => userAvatarTabFor(profile.userAvatar));
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (connected) void syncAvatarCatalogFromHub();
+  }, [connected]);
+
+  const activeAvatar = resolveCanonicalAvatarId(profile.userAvatar);
+  const defaultAvatar = catalog.defaultUserAvatar || DEFAULT_USER_AVATAR;
 
   const customAvatars = useMemo(() => {
     const saved = (settings?.blocks.presentation.value.userCustomAvatars ?? []).filter(isCustomAvatarUrl);
@@ -144,8 +151,8 @@ export function UserAvatarPicker({
   const handleOpenChange = (next: boolean) => {
     if (!next && (uploading || busy)) return;
     if (next) {
-      setStyleTab(userAvatarTabFor(profile.userAvatar));
       setActionError(null);
+      if (connected) void syncAvatarCatalogFromHub();
     }
     setOpen(next);
   };
@@ -164,7 +171,7 @@ export function UserAvatarPicker({
   };
 
   const handleReset = async () => {
-    await choose(DEFAULT_USER_AVATAR);
+    await choose(defaultAvatar);
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -208,18 +215,16 @@ export function UserAvatarPicker({
       const removingActive = profile.userAvatar === url;
       await syncPresentationAvatar(
         settings,
-        { removeUserCustomAvatar: url, ...(removingActive ? { userAvatar: DEFAULT_USER_AVATAR } : {}) },
+        { removeUserCustomAvatar: url, ...(removingActive ? { userAvatar: defaultAvatar } : {}) },
         onSettingsUpdated,
       );
-      if (removingActive) saveUserProfilePreferences({ userAvatar: DEFAULT_USER_AVATAR });
+      if (removingActive) saveUserProfilePreferences({ userAvatar: defaultAvatar });
     } catch (err) {
       setActionError(errMsg(err, "删除头像失败，请重试", "Could not remove avatar. Please retry"));
     } finally {
       setBusy(false);
     }
   };
-
-  const items = ANIMAL_AVATARS_BY_STYLE[styleTab];
 
   return (
     <Popover isOpen={open} onOpenChange={handleOpenChange}>
@@ -234,23 +239,6 @@ export function UserAvatarPicker({
       </Button>
       <Popover.Content placement={placement} className="kulo-cat-picker-popover">
         <Popover.Dialog className="kulo-cat-picker-dialog" aria-label={t("选择我的头像", "Choose my avatar")}>
-          <Tabs
-            selectedKey={styleTab}
-            onSelectionChange={(key) => setStyleTab(String(key) as AnimalAvatarStyleId)}
-            className="kulo-cat-picker-tabs"
-          >
-            <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-              <Tabs.List className="w-max" aria-label={t("头像风格", "Avatar style")}>
-                {USER_AVATAR_TABS.map((tab) => (
-                  <Tabs.Tab key={tab.id} id={tab.id} className="w-auto shrink-0 whitespace-nowrap">
-                    {t(tab.labelZh, tab.labelEn)}
-                    <Tabs.Indicator />
-                  </Tabs.Tab>
-                ))}
-              </Tabs.List>
-            </Tabs.ListContainer>
-          </Tabs>
-
           {profile.error && (
             <StatusAlert status="danger">
               {profile.error === "read"
@@ -261,8 +249,8 @@ export function UserAvatarPicker({
           {actionError && <StatusAlert status="danger">{actionError}</StatusAlert>}
 
           <div className="kulo-cat-picker-gallery scrollbar" role="group" aria-label={t("选择头像", "Choose avatar")}>
-            {items.map((a) => {
-              const selected = profile.userAvatar === a.id;
+            {catalog.avatars.map((a) => {
+              const selected = activeAvatar === a.id;
               const label = t(a.labelZh, a.labelEn);
               return (
                 <Button
@@ -337,7 +325,7 @@ export function UserAvatarPicker({
                 <KuloIcon name="image" size={16} />
                 {t("上传头像", "Upload avatar")}
               </Button>
-              {profile.userAvatar !== DEFAULT_USER_AVATAR && (
+              {activeAvatar !== defaultAvatar && (
                 <Button
                   size="sm"
                   variant="ghost"

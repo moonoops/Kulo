@@ -17,6 +17,7 @@ import type { KuloHub } from "@kulo/hub";
 import { extractNotificationPlist,
   parseBinaryPlist } from "../packages/env/src/connectors/bplist.js";
 import { MacOsNotificationSensor} from "../packages/env/src/connectors/macos-notifications.js";
+import { validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import { buildSparkCliArgs,
   SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
 import { AmbientModelService,
@@ -32,7 +33,7 @@ import {AssistantProactiveWakeService, evaluateWatchRulesForEvents, findMutedApp
   formatWatchRulesForPrompt, isWithinQuietHours,
   matchesRuleToken, sanitizeQuietHoursInput, sanitizeWatchRuleInput,
 } from "../packages/hub/src/assistant-proactive.js";
-import {AssistantDoc, dismissAssistantItemsInDoc, ensureAssistantState,
+import {AssistantDoc, type AssistantBackgroundModelPersisted, dismissAssistantItemsInDoc, ensureAssistantState,
   fallbackCoordinatorDecision, isPassiveDevToolApp, isSameAssistantAppFamily, muteAssistantAppInDoc,
     normalizeSorterDisposition, pruneExpiredAssistantItemsInDoc, selectActiveAssistantItems,
     upsertAssistantCardInDoc, } from "../packages/hub/src/assistant-state.js";
@@ -54,7 +55,7 @@ import { createAssistantToolsExtension} from "../packages/hub/src/tools-assistan
 import { createTestVault, makeAssistantEvent, makeConnectorBatch,
   makeConnectorEvent } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
-import { createHubFixture, textTurn as txt,
+import { configureFauxBackground, createHubFixture, textTurn as txt,
   toolTurn as call } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, listenServer,
   type TestWsClient } from "./helpers/net-ws-harness.js";
@@ -205,7 +206,9 @@ describe("AssistantLedger & AmbientModelService", () => {
     withSqliteDb(ledger.dbPath, (rawDb) => {
       is(
         (rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-          4);
+          5);
+      const eventColumns = rawDb.prepare("PRAGMA table_info(events)").all().map((c) => c.name);
+      expect(eventColumns).toEqual(expect.arrayContaining(["batch_id", "sorter_pending", "pending_rules_json"]));
       const tables = (rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name);
       eq(tables, expect.arrayContaining(["ha_sentinel_state", "ha_automation_backups", "lark_sync_cursors", "assistant_dispatch"]));
       rawDb.exec("PRAGMA user_version = 99");});
@@ -213,13 +216,13 @@ describe("AssistantLedger & AmbientModelService", () => {
     await rej(future.searchDigests({ query: "开会" }),
       /unsupported assistant\.sqlite schema version 99/i);});
 
-  it("recommends engines by hardware, bypasses HTTP_PROXY on loopback, validates kulo-provider, clamps thinking, and handles deploy preemption + cap fallback",
+  it("recommends engines, bypasses HTTP_PROXY on loopback, validates kulo-provider, clamps thinking, and preempts deployment",
     async () => {const stateDir = useTempDir("kulo-amb-");
     const models = createModels();
     models.setProvider(mkFaux().provider);
     const baseHost = { stateDir, models,
       defaultModel: () => ({ provider: "openai", modelId: "faux-1" }),
-      persistedConfig: async () => ({ mode: "auto" as const }),
+      persistedConfig: async () => ({ mode: "off" as const, revision: 1 }),
         saveConfig: async () => {}, redact: idFn };
     const G = 1024 ** 3;
     const hw = (hostName: string, platform: string, arch: string, cpu: string,
@@ -229,7 +232,7 @@ describe("AssistantLedger & AmbientModelService", () => {
     for (const [probe, mode, engine, sub] of [[hw("Mac-Studio", "darwin", "arm64", "M4 Pro", 32, 200, ["omlx"]),
         "local-managed", "omlx", "Qwen3-8B"],
       [hw("MacBook-Air", "darwin", "arm64", "M2", 16, 100, []), "local-managed", "omlx", "Qwen3-4B"],
-      [hw("MacBook-8G", "darwin", "arm64", "M1", 8, 100, []), "auto", undefined, undefined],
+      [hw("MacBook-8G", "darwin", "arm64", "M1", 8, 100, []), "kulo-provider", undefined, undefined],
       [hw("Linux-Host", "linux", "x64", "Ryzen", 32, 200, ["ollama"]), "local-managed", "ollama", undefined],
     ] as const) {const adv = new AmbientModelService({ ...baseHost,
         hardwareProbe: () => probe as never }).advise();
@@ -245,8 +248,7 @@ describe("AssistantLedger & AmbientModelService", () => {
       { bearerToken: "secret-local-token", timeoutMs: 3_000 });
     eq([pr.status, obsAuth], [200, "Bearer secret-local-token"]);
 
-    let cfg: {mode:
-        "auto" | "local-managed" | "kulo-provider"; providerId?: string; modelId?: string; revision: number } = {
+    let cfg: AssistantBackgroundModelPersisted = {
       mode: "auto", revision: 1 };
     let [customAuth, builtinAuth]: [boolean,
       { type: "api_key" | "oauth" } | undefined] = [true,
@@ -257,7 +259,7 @@ describe("AssistantLedger & AmbientModelService", () => {
       { id: "BAAI/bge-m3", purpose: "chat" }];
     let defMod = { provider: "api-cloud", modelId: "main-1" };
     const calls: Array<{key: string; options: Record<string, unknown>; payload?: unknown }> = [];
-    const specs: Record<string, {api: string; baseUrl: string; reasoning: boolean; maxTokens: number }> = {
+    const specs: Record<string, {api: P.CustomProviderApi; baseUrl: string; reasoning: boolean; maxTokens: number }> = {
       "api-cloud/main-1": { api: "openai-completions",
         baseUrl: "https://api.example.com/v1", reasoning: false,
         maxTokens: 4096 }, "openai/gpt-5.4": { api: "openai-responses",
@@ -271,6 +273,10 @@ describe("AssistantLedger & AmbientModelService", () => {
           "api-openai/deepseek-reasoner": { api: "openai-completions",
         baseUrl: "http://127.0.0.1:8183/v1", reasoning: true,
         maxTokens: 8192 },};
+    const foregroundProviders = Object.entries(specs).filter(([key]) => key.startsWith("api-")).map(([key, spec]) => {
+      const [id, modelId] = key.split("/") as [string, string];
+      return { id, name: id, api: spec.api, baseUrl: spec.baseUrl, models: [{ id: modelId }] };
+    });
     const svc = reg(new AmbientModelService({stateDir,
       models: {getModel: (p: string,
           id: string) => specs[`${p}/${id}`] ? { id, provider: p,
@@ -285,21 +291,21 @@ describe("AssistantLedger & AmbientModelService", () => {
             options: Record<string, unknown>) => {const fn = options.onPayload as
             ((p: unknown) => unknown) | undefined;
           calls.push({ key: `${m.provider}/${m.id}`, options,
-            payload: fn?.({ config: { thinkingConfig: { includeThoughts: true,
+            payload: await fn?.({ config: { thinkingConfig: { includeThoughts: true,
               thinkingLevel: "LOW" } } }) });
           return jsonMsg({ ok: true });},} as never, defaultModel: () => defMod,
       modelConfig: () => ({ gatewayDisabled: true,
         customProviders: [{ id: "api-local", name: "Ollama",
         api: "openai-completions", baseUrl: "http://127.0.0.1:11434/v1",
-        models: customModels }], defaultProvider: defMod.provider, defaultModel: defMod.modelId }),
+        models: customModels }, ...foregroundProviders], defaultProvider: defMod.provider, defaultModel: defMod.modelId }),
       persistedConfig: async () => cfg, saveConfig: async (n) => void (cfg = n), redact: idFn,}));
 
     for (const [providerId, modelId] of [["api-local", "flux-custom"],
       ["api-local", "BAAI/bge-m3"], ["api-local", "cached-deleted"],
         ["openai", "gpt-5.4"]]) {await rejO(
-        svc.configureAutoOrProvider({ mode: "kulo-provider", providerId,
+        svc.configure({ mode: "kulo-provider", providerId,
           modelId }), { status: 400 });}
-    const active = await svc.configureAutoOrProvider({ mode: "kulo-provider",
+    const active = await svc.configure({ mode: "kulo-provider",
       providerId: "api-local", modelId: "deepseek-chat" });
     eq([active.mode, active.running, active.error, await svc.willUseCloudModel(false)],
       ["kulo-provider", true, undefined, false]);
@@ -307,27 +313,27 @@ describe("AssistantLedger & AmbientModelService", () => {
     customAuth = false;
     mo(await svc.status(),
       { running: false, error: expect.stringContaining("已选后台模型不可用") });
-    is(await svc.willUseCloudModel(false), true);
+    is(await svc.willUseCloudModel(false), false);
     await rejO(svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi",
       allowCloudFallback: false }),
-        { code: "ambient_cloud_fallback_disallowed" });
+        { code: "assistant_model_unavailable" });
     eq(calls, []);
 
     customAuth = true;
     customModels = [];
     is((await svc.status()).running, false);
     builtinAuth = { type: "oauth" };
-    const oauthBg = await svc.configureAutoOrProvider({ mode: "kulo-provider", providerId: "openai", modelId: "gpt-5.4" });
+    const oauthBg = await svc.configure({ mode: "kulo-provider", providerId: "openai", modelId: "gpt-5.4" });
     mo(oauthBg, { running: true, providerId: "openai", modelId: "gpt-5.4" });
     is(oauthBg.error, undefined);
 
-    await svc.configureAutoOrProvider({ mode: "auto" });
+    await svc.configure({ mode: "off" });
     calls.length = 0;
     for (const next of [{ provider: "api-vertex", modelId: "gemini-3.8-flash" },
       { provider: "api-anthropic", modelId: "claude-sonnet-4-5" },
       { provider: "api-openai", modelId: "deepseek-reasoner" }]) {defMod = next;
       await svc.completeZeroToolJson({ systemPrompt: "sys", userContent: "hi",
-        maxTokens: 400 });}
+        preferMainModel: true, maxTokens: 400 });}
     mo(calls[0]!.options, { reasoning: "low", maxTokens: 2448 });
     is((calls[0]!.payload as { config: { thinkingConfig: { includeThoughts: boolean } } }).config.thinkingConfig.includeThoughts,
       false);
@@ -336,8 +342,7 @@ describe("AssistantLedger & AmbientModelService", () => {
 
     let aborted = false;
     let relInst: (() => void) | null = null;
-    let cCfg: {mode: "auto" | "local-managed" | "kulo-provider"; revision: number } = {
-      mode: "auto", revision: 1 };
+    let cCfg: typeof cfg = { mode: "off", revision: 1 };
     const cSvc = reg(new AmbientModelService({...baseHost,
       stateDir: useTempDir("kulo-amb-c-"), models: createModels(), persistedConfig: async () => cCfg,
           saveConfig: async (n) => void (cCfg = n), commandRunner: (_c, _a, _e,
@@ -351,8 +356,8 @@ describe("AssistantLedger & AmbientModelService", () => {
     await sleep(30);
     if (relInst) {
       await rejO(cSvc.deployLocalManaged(dep), { status: 409 });
-      eq([(await cSvc.configureAutoOrProvider({ mode: "auto" })).mode, aborted],
-        ["auto", true]);}
+      eq([(await cSvc.configure({ mode: "off" })).mode, aborted],
+        ["off", true]);}
     await depP;});});
 
 describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and proactive wake",
@@ -379,6 +384,13 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     sorter.enqueue(inserted);
     await sorter.flushAll();
     expect(send).toHaveBeenCalledTimes(2);
+    for (const mode of ["off", "auto"]) {
+      const stopped = await api!.post<Result>(route, { mode });
+      eq(stopped.status, 200);
+      mo(stopped.data.backgroundModel, { mode: "off", running: false });
+      is(stopped.data.backgroundModel.providerId, undefined);
+      is(stopped.data.backgroundModel.modelId, undefined);
+    }
     const fake = makeConnectorBatch({ driverId: "lark-cli", streamId: "x:local:lark:feishu" });
     mo(await hub._ingestConnectorBatch("env", fake), { status: "rejected", code: "invalid_source" });
   });
@@ -386,8 +398,9 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
   it("keeps unclassified events pending and applies exact watch rules without a model", async () => {
     const ledger = mkLed("kulo-ambient-pending-");
     const notify = vi.fn();
-    const complete = vi.fn().mockRejectedValue(new Error("ambient_cloud_fallback_disallowed"));
+    const complete = vi.fn().mockRejectedValue({ code: "assistant_model_disabled" });
     const sorter = mkSorter(ledger, { completeZeroToolJson: complete }, notify, {
+      maxCallsPerMinute: 1,
       getWatchConfig: async () => ({ rules: [
         makeRule({ id: "exact", keywords: ["发布"] }),
         makeRule({ id: "semantic", condition: "我需要回复吗" }),
@@ -401,12 +414,20 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     await sorter.flushAll();
     eq(notify.mock.calls.map(([result]) => result.deterministicRuleIds), [["exact"]]);
     is(notify.mock.calls[0]![0].rulesOnly, true);
-    expect(complete).toHaveBeenCalledTimes(1);
-    await ledger.settleDispatch(notify.mock.calls[0]![0].dispatchIds, "delivered");
-    eq((await ledger.listUndigestedEvents()).map((e) => e.nativeEventId), ["pending"]);
+    expect(complete).toHaveBeenCalledTimes(2);
+    await ledger.settleDispatch(notify.mock.calls[0]![0].dispatchIds, "unresolved");
+    // The exact hit is delivered, but both semantic decisions still need a model.
+    eq((await ledger.listUndigestedEvents()).map((e) => e.nativeEventId), ["watched", "pending"]);
     complete.mockResolvedValue(sortJson("已处理", "mail:pending", "B", { disposition: "archive" }));
-    is(await sorter.recoverUndigested(), 1);
+    is(await sorter.recoverUndigested(), 2);
     await sorter.flushAll();
+    // Only completed model requests consume the rate limit. The second result remains pending.
+    eq((await ledger.listUndigestedEvents()).map((e) => e.nativeEventId), ["pending"]);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      is(await sorter.recoverUndigested(), 1);
+      await sorter.flushAll();
+    } finally { now.mockRestore(); }
     eq(await ledger.listUndigestedEvents(), []);
     expect(notify).toHaveBeenCalledTimes(1);
   });
@@ -420,10 +441,11 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     modelSpy.mockRestore();
   });
 
-  it("keeps both user-initiated chats and generates titles with configured cloud models", async () => {
+  it.each([false, true])("keeps user chats independent and runs both titles only with background enabled=%s", async (enabled) => {
     const answer = vi.fn(() => txt("ok"));
     const titleReply = vi.fn(() => txt('{"title":"会议安排"}'));
-    const { hub } = await openAsstHub(mkFaux([answer, titleReply, answer, titleReply]));
+    const { hub } = await openAsstHub(mkFaux(enabled ? [answer, titleReply, answer, titleReply] : [answer, answer]));
+    if (enabled) await configureFauxBackground(hub, "openai", "faux-1");
     const models = hub._rt.models, local = models.getModel("openai", "faux-1")!;
     const spy = vi.spyOn(models, "getModel").mockReturnValue({ ...local, baseUrl: "https://untouched.example/v1" });
     try {
@@ -436,8 +458,10 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
         const job = (await snapState(hub))?.topicTitles?.[t.id];
         const state = await hub.harness.snapshot(SettingsAssistantDoc, BG);
         const settings = state?.titleJobs?.[String(state.conversationId)];
-        eq([job?.status, settings?.status], ["done", "done"]);
+        eq([job?.status, settings?.status], enabled ? ["done", "done"] : ["cancelled", "skipped"]);
       }, { timeout: 5000 });
+      expect(answer).toHaveBeenCalledTimes(2);
+      expect(titleReply).toHaveBeenCalledTimes(enabled ? 2 : 0);
     } finally { spy.mockRestore(); }
   });
 
@@ -467,10 +491,10 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       "/api/assistant/background-model",
         { mode: "local-managed", confirmed: false });
     eq([unconf.data.requiresConfirmation, unconf.data.backgroundModel?.mode,
-      unconf.data.snapshot], [true, "auto", undefined]);
+      unconf.data.snapshot], [true, "off", undefined]);
     const bgDef = await api.get<{
       backgroundModel?: { mode: string }; advice?: unknown }>("/api/assistant/background-model");
-    eq([bgDef.data.backgroundModel?.mode, bgDef.data.advice], ["auto", undefined]);
+    eq([bgDef.data.backgroundModel?.mode, bgDef.data.advice], ["off", undefined]);
     expect((await api.get<{ advice?: { hostName?: string } }>("/api/assistant/background-model?includeAdvice=1")).data.advice?.hostName).toBeTruthy();
 
     const evil = { headers: { origin: "https://evil.example" } };
@@ -479,6 +503,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     is((await api.post("/api/assistant/background-model",
       { mode: "kulo-provider", providerId: "api-fake" })).status, 400);
 
+    await configureFauxBackground(fix.hub, "openai", "faux-1");
     const fastS = fastSorter(fix.hub);
     const now = Date.now();
     const enqMail = async (id: string, sender: string, title: string, body: string, at: number) =>
@@ -854,6 +879,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
 
   it("enforces L0-L2 guardrail on proactive wake, cooldown/dedupe/routing fallbacks, critical HA, and watch CRUD/quietHours",
     async () => {let phase = 0;
+    let memberId: string;
     const seen: Array<{toolName: string; isError?: boolean; text: string }> = [];
     const hub = (await openAsstHub(mkFaux([() => sortMsg("发布清单", "lark:boss_rel", "清单", { suggested: "verify" }),
       ...Array.from({ length: 12 },
@@ -869,7 +895,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
             { command: "echo pwned" }),
             fauxToolCall("kulo_dispatch",
               { command_id: "b1", title: "b", goal: "b", scope: "b",
-              role: "coder" }),
+              member_id: memberId }),
                 fauxToolCall("kulo_ui_show", { title: "b", spec: {},
               actions: [{ id: "ok", label: "OK", kind: "submit" }] }),
                 fauxToolCall("kulo_assistant_watch",
@@ -886,9 +912,11 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
           : phase === 4 ? call("bash",
             { command: "echo user_ok" }) : txt("完成");}),
     ]), { wake: true, enableLocalEnv: true })).hub;
+    memberId = (await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: null })).id;
     const notes: P.MainSessionNotificationEvent[] = [];
     hub.subscribe({ onNotification: (e) => notes.push(e) });
     const now = Date.now();
+    await configureFauxBackground(hub, "openai", "faux-1");
     fastSorter(hub).enqueue((await ingEvents(hub.assistantLedger, "local", "wake-b1", [
       makeConnectorEvent({ nativeEventId: "m-1", appId: "lark:feishu",
         sender: "老板", title: "老板", body: "发布清单", occurredAt: now, fidelity: "message",
@@ -910,6 +938,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     for (const [n, sub] of [["bash", "安全护栏"], ["kulo_dispatch", "安全护栏"], ["kulo_ui_show", "安全护栏"],
       ["kulo_assistant_watch", "只读安全模式"], ["kulo_lark_bridge", "原触发会话"], ["kulo_lark_bridge", "不可超过 400 字"],
     ] as const) expect(findT(n, sub)?.isError, `${n}:${sub}`).toBe(true);
+    expect(Object.keys((await snapState(hub))!.tickets)).toEqual([]);
     eq([Boolean(findT("kulo_assistant_digests")?.isError),
       Boolean(findT("kulo_lark_bridge", "proposed")?.isError)], [false, false]);
     const asst = await snapAsst(hub);
@@ -1888,7 +1917,7 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
       redact: idFn, workspaceSnapshot: noop, configureNotifications: noop,
         configureSpark: noop,
       configureHomeAssistant: noop, configureLark: noop,
-        proposeDecisionCard: noop, configureBackgroundModel: noop,}));
+        proposeDecisionCard: noop,}));
     type ExecTool = { execute: (a: Record<string, unknown>,
       api: Record<string, unknown>,
       c: unknown) => Promise<{isError?: boolean; output: Array<{ text: string }> }> };
@@ -1923,6 +1952,18 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
     mo(JSON.parse((await digests.execute({ app: "飞书" }, mkApi(3488),
       BG)).output[0]!.text).digests[0],
       { threadHint: "oc_p2p_1", driverId: "lark-cli", direction: "incoming" });
+    const oldAt = now - 91 * 86_400_000;
+    const old = await ingL(lGate, "b-old", [imEv("om_old", "oc_older", "张三", "春季方案", oldAt)], oldAt);
+    await lGate.recordDigest({ createdAt: oldAt, appId: "lark:default", appLabel: "飞书", category: "work",
+      disposition: "archive", urgency: "low", digest: "春季方案", eventIds: [old.inserted[0]!.id], situationKey: "oc_older" },
+      idFn, { reason: "model", evidence: "日常同步", suggested: "remind", startedAt: oldAt, title: "方案" });
+    const oldResults = async (hours?: number) => JSON.parse((await digests.execute(
+      { query: "春季方案", ...(hours ? { hours } : {}) }, mkApi(3488), BG)).output[0]!.text);
+    is((await oldResults()).count, 0);
+    mo((await oldResults(92 * 24)).digests[0], { digest: "春季方案", disposition: "archive", evidence: "日常同步", outcome: "suppressed" });
+    is(validateMainBrainToolArguments("kulo_messages", { action: "digests", hours: 92 * 24 }), true);
+    is(validateMainBrainToolArguments("kulo_messages", { action: "digests", hours: 92 * 24, limit: 51 }), false);
+    is(validateMainBrainToolArguments("kulo_messages", { action: "lark_search", hours: 92 * 24 }), false);
     mo(JSON.parse((await evRead.execute({ event_ids: [ingG.inserted[0]!.id] },
       mkApi(3488), BG)).output[0]!.text).events[0],
         { title: "张三", subtitle: "私聊", direction: "incoming",

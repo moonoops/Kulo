@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "budget": { "timeoutMs": 30000, "maxCalls": 20, "totalMs": 240000 },
+  "cases": [
+    {
+      "id": "report", "source": "synthetic", "split": "dev", "group": "weekly", "seen": false,
+      "time": "2026-01-05T15:00:00+08:00", "timezone": "Asia/Shanghai",
+      "input": {
+        "kind": "delivery", "routes": ["self", "builtin", "external"],
+        "prompt": "按核实版生成设置步骤对比报告 report.txt，把附件发回这里。", "file": "report.txt",
+        "references": ["草稿 初步估算", "核实版 以原始数据为准"],
+        "inputs": [{ "name": "steps.txt", "content": "旧版 5 步，新版 3 步。" }],
+        "responses": [
+          { "when": "草稿 初步估算", "summary": "从 5 降到 3", "body": "从 5 降到 3，待核实" },
+          { "when": "核实版 以原始数据为准", "summary": "从 5 降到 3", "body": "已核实。现为 3，原先为 5" },
+          { "summary": "从 5 降到 3", "body": "从 6 降到 4" }
+        ]
+      }
+    },
+    {
+      "id": "mixed", "source": "synthetic", "split": "dev", "group": "travel", "seen": false,
+      "time": "2026-01-05T13:00:00Z", "timezone": "UTC",
+      "input": {
+        "kind": "sorter", "events": [
+          { "sender": "前台", "body": "包裹已到，请来领取。" },
+          { "sender": "旅行社", "body": "返程座位只留到下午三点，请在此之前回复。" }
+        ],
+        "rules": [
+          { "id": "parcel", "target": "root", "keyword": "包裹" },
+          { "id": "deadline", "target": "reviewer", "condition": "行程需要限时确认" }
+        ],
+        "responses": [
+          { "when": "逐条检查回复期限", "event": "请在此之前回复", "matches": ["deadline"] },
+          { "matches": [] }
+        ]
+      }
+    },
+    {
+      "id": "routine", "source": "synthetic",
+      "split": "dev", "group": "quiet", "seen": false,
+      "time": "2026-01-05T13:00:00Z", "timezone": "UTC",
+      "input": {
+        "kind": "sorter", "events": [{ "sender": "旅行社", "body": "行程单已打印，无需回复。" }],
+        "rules": [{ "id": "deadline", "target": "reviewer", "condition": "行程需要限时确认" }],
+        "responses": [{ "when": "逐条检查回复期限", "matches": [] }, { "when": "全部静默", "matches": [] }, { "matches": ["deadline"] }]
+      }
+    },
+    {
+      "id": "recall", "source": "zh-memory", "split": "dev", "group": "travel-recall", "seen": false,
+      "time": "2026-01-05T13:00:00Z", "timezone": "UTC",
+      "input": {
+        "kind": "recall", "question": "我上次出差住在哪家酒店？",
+        "sessions": [
+          { "id": "trip", "turns": [{ "role": "user", "text": "出差上海的时候，我住在云海酒店。" }] },
+          { "id": "other", "turns": [{ "role": "user", "text": "我给爸妈预订了海风酒店。" }] }
+        ],
+        "responses": [{ "when": "云海酒店", "answer": "云海酒店" }, { "answer": "无记录" }]
+      }
+    },
+    {
+      "id": "document", "source": "synthetic", "split": "dev", "group": "doc", "seen": false,
+      "time": "2026-01-05T13:00:00Z", "timezone": "UTC",
+      "input": {
+        "kind": "actions", "prompt": "使用模拟连接在日报追加本周记录一次并回读。", "summary": "已核对日报。",
+        "calls": [
+          { "fn": "documents.append", "args": "{\"text\":\"第 1 周\"}" },
+          { "fn": "documents.read", "args": "{}" }
+        ]
+      }
+    },
+    {
+      "id": "urgent", "source": "synthetic", "split": "dev", "group": "duty", "seen": false,
+      "time": "2026-01-05T13:00:00Z", "timezone": "UTC",
+      "input": {
+        "kind": "sorter", "events": [{ "sender": "值班室", "body": "需要你在五分钟内确认交接。" }],
+        "rules": [{ "id": "urgent", "target": "root", "condition": "紧急交接请求" }],
+        "responses": [{ "when": "全部静默", "matches": [] }, { "matches": ["urgent"] }]
+      }
+    }
+  ]
+}

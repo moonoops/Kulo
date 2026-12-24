@@ -10,6 +10,7 @@ import { AuthorizedHistoryIndex } from "../packages/hub/src/authorized-history-i
 import type { HistorySourceAccess } from "../packages/hub/src/authorized-history-access.js";
 import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { KuloHttpError } from "../packages/hub/src/core/errors.js";
 import { asksAboutHistory, historyQuery, naturalHistorySearch } from "../packages/hub/src/history-relevance.js";
 import { hasAppleHealthPrivateMarkers } from "../packages/hub/src/living-summary.js";
 import { createMainBrainAutoRecall } from "../packages/hub/src/main-brain-auto-recall.js";
@@ -82,8 +83,12 @@ const srv = http.createServer((req, res) => {
       const delayMs = m ? Number(m[1]) : ${opts.delayAllMs ?? 0};
       const label = m ? m[2] : first;
       fs.appendFileSync(orderFile, JSON.stringify({ op: "embed", pid: process.pid, label }) + "\\n");
+      if (label === "drop-socket") { res.destroy(); return; }
       if (label === "crash-now") {
         await new Promise((r) => setTimeout(r, 40));
+        // A socket can close before the parent sees the child's exit.
+        res.destroy();
+        await new Promise((r) => setTimeout(r, 15));
         process.exit(1);
       }
       if (label === "hold") await new Promise((r) => setTimeout(r, 200));
@@ -122,6 +127,11 @@ describe("Round 1 (R1.1) llama-server GPU runtime resilience, priority queue, so
 
     // 1. Warm load, start a slow background RPC, wait until the server begins it, then queue bg2 before fg1.
     await rt.embed(TEST_PRESET, ["warmup"], "query");
+    // Revoking an already queued document batch must not trip the model circuit breaker.
+    await expect(rt.embed(TEST_PRESET, ["never-sent"], "document", {
+      authorize: async () => { throw new KuloHttpError(403, "history_access_changed", "grant changed"); },
+    })).rejects.toMatchObject({ status: 403, code: "history_access_changed" });
+    expect(fs.readFileSync(orderFile, "utf8")).not.toContain("never-sent");
     const waitLog = async (substr: string) => {
       const deadline = Date.now() + 5_000;
       while (Date.now() < deadline) {
@@ -241,11 +251,12 @@ describe("Round 1 (R1.1) llama-server GPU runtime resilience, priority queue, so
     const embedLabels = log.filter((e) => e.op === "embed").map((e) => e.label);
     expect(embedLabels.indexOf("bg-fair")).toBeLessThan(embedLabels.indexOf("fg-7"));
 
+    await expect(rt.embed(TEST_PRESET, ["drop-socket"], "query")).rejects.toMatchObject({ code: "rawrag_worker_io" });
     const crashP = rt.embed(TEST_PRESET, ["crash-now"], "query");
     await waitLog('"crash-now"');
     const queuedP = rt.embed(TEST_PRESET, ["queued-after-crash"], "query");
-    await expect(crashP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
-    await expect(queuedP).rejects.toMatchObject({ code: "rawrag_worker_stopped" });
+    await Promise.all([crashP, queuedP].map(p => expect(p).rejects.toMatchObject({ code: "rawrag_worker_stopped" })));
+    expect(fs.readFileSync(orderFile, "utf8")).not.toContain("queued-after-crash");
   });
 });
 
@@ -321,6 +332,20 @@ describe("Round 1 (R1.2) RawRAG cosine calibration, soft rerank fusion, and role
       const permScores = p.map((i, idx) => ({ index: idx, score: items[i]!.score }));
       expect(rankMemoryRerankHits(permPool, permScores, 3).map((r) => r.id)).toEqual(["B", "A", "C"]);
     }
+  });
+
+  it("does not join a semantic window across a withheld page of history", () => {
+    const index = new AuthorizedHistoryIndex(useTempDir("r1-grant-gap-"));
+    cleanups.push(() => index.close());
+    const source = { cid: 1, version: "v1", topic: {} } as HistorySourceAccess;
+    const line = (id: number) => ({
+      id, start: id, end: id, createdAt: Date.UTC(2026, 0, 1) + id * 1000, role: "user" as const, text: "公开记录第 " + id + " 条",
+    });
+    index.write(source, 1, [line(1)]);
+    index.write(source, 2, []);
+    index.write(source, 3, [line(3)]);
+    const chunks = index.pendingChunks("isolated-test");
+    expect(chunks.map(c => c.windowEids)).toEqual([[3], [1]]);
   });
 
   it("unlocks assistant turns in FTS related() for 3rd-person queries while gating 1st-person claims", () => {

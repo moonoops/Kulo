@@ -5,7 +5,7 @@ import {
   type ExecutionTrustMode, type ExternalAgentKind, type MainBrainPosture,
 } from "@kulo/protocol";
 import { isProtectedAcpPath, resolveAcpPath } from "./external-agent-drivers.js";
-import { MAIN_BRAIN_MCP_SERVER_NAME, validateMainBrainToolArguments } from "./loopback-mcp-server.js";
+import { MAIN_BRAIN_MCP_SERVER_NAME, mainBrainReadInputHint, normalizeMainBrainMemoryArgs, validateMainBrainToolArguments } from "./loopback-mcp-server.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 
 /**
@@ -204,11 +204,12 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   // agy 1.6 wraps MCP calls as "execute". Never let this wrapper fall through to native command approvals.
   if (r.kind === "antigravity" && r.toolName === "call_mcp_tool") {
     const raw = obj(r.rawInput), name = str(raw.ToolName);
+    const args = normalizeMainBrainMemoryArgs(name, raw.Arguments);
     const once = r.choices.filter(c => c.kind === "allow_once");
     const id = pickPermissionChoice(once, true);
     if (r.toolKind !== "execute" || r.locations?.length || r.title !== `MCP Tool ${name}` ||
         raw.ServerName !== MAIN_BRAIN_MCP_SERVER_NAME || Object.keys(raw).length !== 3 ||
-        !validateMainBrainToolArguments(name, raw.Arguments) ||
+        (!validateMainBrainToolArguments(name, args) && !mainBrainReadInputHint(name, args)) ||
         (r.enabledMcpTools !== undefined && !r.enabledMcpTools.includes(name)) ||
         !id || r.choices.filter(c => c.id === id).length !== 1) {
       return decide(false, "other", "unverified MCP request or no single-use grant", true);
@@ -217,7 +218,7 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   }
   if (isAllowedMainBrainPermission(r.title, r.toolName)) return decide(true, "kulo_tool", "Kulo MCP tool");
   if (r.posture !== "federated_os") {
-    return decide(false, "other", "isolated main brain may only use Kulo MCP tools and web search; dispatch local work with kulo_dispatch", true);
+    return decide(false, "other", "isolated main brain may only use available Kulo MCP tools and web search. For authorized local work use kulo_dispatch if available.", true);
   }
   const trusted = r.trustMode === "trusted";
   const home = r.homeDir ?? os.homedir();
@@ -230,12 +231,12 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   const cmdText = c.command ?? (c.category === "other" ? r.title : "");
   const cmdRedline = cmdText ? findMainBrainCommandRedline(cmdText) : undefined;
   if (cmdRedline) {
-    return decide(false, c.category === "other" ? "other" : "command", `destructive command blocked (${cmdRedline}); ask the user, then run it through kulo_dispatch so Kulo's approval card covers it`, true);
+    return decide(false, c.category === "other" ? "other" : "command", `destructive command blocked (${cmdRedline}). Explain the risk and ask for explicit authorization. Do not bypass this denial.`, true);
   }
   if (c.category === "command") {
     return trusted
       ? decide(true, "command", "trusted execution mode")
-      : decide(false, "command", "sandboxed execution mode: commands the agent flags as dangerous must run through kulo_dispatch");
+      : decide(false, "command", "sandboxed execution mode: this command is blocked. Use only approved operations within the original scope.");
   }
   if (c.category === "read") return decide(true, "read", "read-only operation");
   if (c.category === "other") {
@@ -248,6 +249,6 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   const roots = [r.cwd, os.tmpdir()].map(safeResolve);
   const outside = abs.find((p) => !roots.some((root) => within(p, root)));
   return outside
-    ? decide(false, "edit", `sandboxed execution mode: ${outside} is outside the main-brain workspace (${roots[0]}); use kulo_dispatch for other locations`)
+    ? decide(false, "edit", `sandboxed execution mode: ${outside} is outside the main-brain workspace (${roots[0]}). Only work in authorized projects.`)
     : decide(true, "edit", "inside the main-brain workspace");
 }

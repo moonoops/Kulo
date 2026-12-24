@@ -11,8 +11,8 @@ import { readBoundedResponseText } from "./core/http-client.js";
 import { asRecord, compact, readNonEmptyString } from "./core/validation.js";
 import { detectedToolHints, matchesAccountProbe, probeAccount, sameClientBinding, withoutAccountRef } from "./external-client-evidence.js";
 import {
-  applySettingsBlockUpdate, bindingFromExternalClient, KuloSettingsDoc,
-  SettingsUpdateError, syncExternalClientsInSettings, type KuloDurableSettings,
+  applyExternalClientUpdate, applySettingsBlockUpdate, bindingFromExternalClient, KuloSettingsDoc,
+  SettingsUpdateError, type KuloDurableSettings,
 } from "./settings.js";
 import { isTicketUnfinished, KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
@@ -231,7 +231,6 @@ export class ExternalAgentQuotaService {
   }
 }
 
-const DETACH_KEYS = ["external", "externalClientId", "dispatchPolicy", "modelId", "provider", "serviceTier"] as const;
 function adminErr(status: 400 | 403 | 409, msg: string): never {
   throw new SettingsUpdateError(status, msg);
 }
@@ -262,7 +261,6 @@ export class ExternalClientAdminService {
   async #commitSettings<T>(ctx: Context, fn: (tx: Tx, doc: KuloDurableSettings) => Promise<T> | T): Promise<{ view: P.KuloSettingsView; out: T }> {
     const { nextDoc, out } = await this.#d.harness.commit(async (tx) => {
       const doc = await tx.doc(KuloSettingsDoc);
-      syncExternalClientsInSettings(doc);
       const result = await fn(tx, doc);
       return { nextDoc: cloneDurable(doc) as KuloDurableSettings, out: result };
     }, ctx);
@@ -302,7 +300,7 @@ export class ExternalClientAdminService {
   }
   async #commitPatch(
     cleanId: string, existing: P.ExternalClientConnection, detection: P.ExternalAgentDetection | undefined,
-    opts: { version?: string; verifiedAt?: number; expectedRevision: number; conflictMsg: string; summary: (k: string) => string; enableIfUnverified?: boolean },
+    opts: { version?: string; verifiedAt?: number; expectedRevision: number; conflictMsg: string; summary: (k: string) => string },
     ctx: Context,
   ) {
     const now = opts.verifiedAt ?? Date.now();
@@ -324,23 +322,8 @@ export class ExternalClientAdminService {
         capabilityHints: detection ? detectedToolHints(detection) : undefined,
         models: detection ? cloneDurable(detection.models) : [], updatedAt: now,
       });
-      const nextRoles = cloneDurable(doc.roles);
-      const enabledRoleIds: string[] = [];
-      for (const role of Object.values(nextRoles)) {
-        if (!isRoleBound(role, cleanId)) continue;
-        role.externalClientId = cleanId;
-        role.external = bindingFromExternalClient(merged);
-        if (revoke) role.enabled = false;
-        else if (opts.enableIfUnverified && !wasV && role.enabled === false) {
-          role.enabled = true;
-          enabledRoleIds.push(role.id);
-        }
-      }
-      applySettingsBlockUpdate(doc, "roles", opts.expectedRevision, nextRoles, {
-        externalAgents: true, clientModels: { [cleanId]: merged.models },
-        upsertClients: { [cleanId]: merged }, summaryOverride: opts.summary(merged.kind),
-      });
-      return { updated: cloneDurable(doc.externalClients?.[cleanId] ?? merged), enabledRoleIds };
+      applyExternalClientUpdate(doc, opts.expectedRevision, cleanId, merged, opts.summary(merged.kind));
+      return { updated: cloneDurable(merged), enabledRoleIds: [] as string[] };
     });
     return { view, ...out };
   }
@@ -378,7 +361,7 @@ export class ExternalClientAdminService {
     const verifiedAt = Date.now();
     const version = ev.version ?? detection.version;
     const { view, enabledRoleIds } = await this.#commitPatch(id, existing, detection, {
-      version: version ?? existing.version, verifiedAt, expectedRevision: rolesRevision, enableIfUnverified: true,
+      version: version ?? existing.version, verifiedAt, expectedRevision: rolesRevision,
       conflictMsg: "验证期间配置已变动。", summary: (k) => `完成外部客户端连接验证（${k}）`,
     }, ctx);
     const result: P.ExternalAgentVerifyClientResult = compact({
@@ -393,18 +376,12 @@ export class ExternalClientAdminService {
     const clean = typeof label === "string" ? label.trim() : "";
     if (!clean || clean.length > 120 || /[\x00-\x1f\x7f]/.test(clean)) adminErr(400, "请输入 1 至 120 字符的有效名称。");
     const { view } = await this.#commitSettings(ctx, async (_tx, doc) => {
-      const clients = P.deriveConnectedExternalClients(doc.roles, doc.externalClients);
-      const existing = clients.find((c) => c.id === id);
+      const existing = doc.externalClients?.[id];
       if (!existing) adminErr(400, "外部客户端尚未连接。");
-      const now = Date.now();
-      const upsert = doc.externalClients?.[id] ? undefined : { [id]: { ...existing, label: clean, updatedAt: now } };
-      applySettingsBlockUpdate(doc, "roles", expectedRevision ?? doc.revisions.roles, doc.roles, {
-        externalAgents: true,
-        ...(upsert ? { upsertClients: upsert } : { clientPatches: { [id]: { label: clean, updatedAt: now } } }),
-        summaryOverride: `重命名外部客户端（${clean}）`,
-      });
+      applyExternalClientUpdate(doc, expectedRevision ?? doc.revisions.roles, id, { ...existing, label: clean, updatedAt: Date.now() },
+        "重命名外部客户端（" + clean + "）");
     });
-    const client = view.externalClients?.[id] ?? P.deriveConnectedExternalClients(view.blocks.roles.value, view.externalClients).find((c) => c.id === id);
+    const client = view.externalClients?.[id];
     if (!client) adminErr(400, "外部客户端尚未连接。");
     return { settings: view, client };
   }
@@ -421,16 +398,7 @@ export class ExternalClientAdminService {
       if (active) adminErr(409, "请先停止该客户端下未结束任务。");
       const chat = doc.model.mainBrain;
       const removedKind = doc.externalClients?.[id]?.kind;
-      const nextRoles = cloneDurable(doc.roles);
-      for (const rid of boundIds) {
-        const r = nextRoles[rid];
-        if (!r) continue;
-        for (const k of DETACH_KEYS) delete r[k];
-        r.thinkingLevel = "auto";
-      }
-      applySettingsBlockUpdate(doc, "roles", expectedRevision ?? doc.revisions.roles, nextRoles, {
-        externalAgents: true, removeClientIds: [id], summaryOverride: `移除外部客户端连接（${id}）`,
-      });
+      applyExternalClientUpdate(doc, expectedRevision ?? doc.revisions.roles, id, undefined, "移除外部客户端连接（" + id + "）");
       // With no substitute configured, reopen the first-chat choice. Never silently switch to an API.
       if (chat && !doc.model.defaultModel.trim() && (chat.clientId === id ||
         (!chat.clientId && removedKind && P.parseMainBrainProviderId(chat.provider) === removedKind

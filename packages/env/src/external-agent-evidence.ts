@@ -90,10 +90,13 @@ export function attachMatchingHistory(d: P.ExternalAgentDetection, binding: P.Ex
   }
 }
 
-export function buildAcpCapabilityHints(kind: P.ExternalAgentKind, caps: RpcValue, postureOverride?: P.MainBrainPosture): P.AgentCapabilityHints {
+type DriverCapabilityHints = P.AgentCapabilityHints & { nativeResume?: boolean };
+
+export function buildAcpCapabilityHints(kind: P.ExternalAgentKind, caps: RpcValue, postureOverride?: P.MainBrainPosture): DriverCapabilityHints {
   const flavor = getAcpFlavor(kind), hints = flavor?.capabilityHints;
   const promptCaps = asObj(caps.promptCapabilities);
   return {
+    nativeResume: Boolean(caps.loadSession || asObj(caps.sessionCapabilities).resume),
     httpMcp: Boolean(asObj(caps.mcpCapabilities).http || flavor?.supportsHttpMcpWithoutCap),
     nativeWebSearch: hints?.nativeWebSearch ?? false,
     imageInput: Boolean(promptCaps.image),
@@ -103,10 +106,10 @@ export function buildAcpCapabilityHints(kind: P.ExternalAgentKind, caps: RpcValu
   };
 }
 
-/** The v0.2.0 validator only accepts four keys in capabilityHints. Its existing
- * collaboration bit represents whether the native client can mount Kulo MCP. */
-export function setWireHints(det: P.ExternalAgentDetection, hints: P.AgentCapabilityHints) {
-  const { httpMcp, ...wire } = hints;
+/** Keep driver-only observations in the existing capability bits on the wire. */
+export function setWireHints(det: P.ExternalAgentDetection, hints: DriverCapabilityHints) {
+  const { httpMcp, nativeResume, ...wire } = hints;
   det.capabilityHints = wire;
+  if (nativeResume !== undefined) det.capabilities.resume = nativeResume;
   if (httpMcp !== undefined) det.capabilities.collaboration = httpMcp;
 }

@@ -131,7 +131,7 @@ describe("settings controls and layout accessibility", () => {
     setLanguage("zh-CN");
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
-    expect(identity).toContain("启用内置记忆");
+    expect(identity).toContain("启用记忆");
     cnt(identity, /data-inert="true"/g, 3);
 
     for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 3], [true, 14, 3], [false, 30, 2]] as const) {
@@ -305,6 +305,7 @@ describe("settings assistant boundaries and visible states", () => {
     const ms = getSettingsAssistantShortcuts("models", true, "dark");
     eq(ms.map((s) => s.label), ["自动接入供应商", "校准模型配置", "排查调用失败", "推荐本机模型"]);
     expect(ms[3]?.kind).toBe("ask");
+    expect(ms[3]).toMatchObject({ prompt: expect.stringContaining("直连") });
     eq(getSettingsAssistantShortcuts("capabilities", true, "dark", "image").map((s) => s.label), ["从已有供应商添加", "添加图像模型", "调用规则"]);
     for (const { id } of SETTINGS_MODULES.filter((m) => !["appearance", "models", "workers", "capabilities"].includes(m.id))) {
       eq(getSettingsAssistantShortcuts(id, true, "dark"), []);

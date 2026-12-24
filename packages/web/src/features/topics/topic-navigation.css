@@ -1,0 +1,33 @@
+@reference "../../kulo.css";
+
+.kulo-topic-tree .kulo-topic-row {
+  color: var(--foreground);
+  --kulo-topic-action-size: 24px;
+  --kulo-topic-action-gap: 0px;
+  --kulo-topic-action-inset: 2px;
+}
+.kulo-topic-tree .kulo-topic-row[data-tree="topic"] { --kulo-topic-row-height: max(42px, var(--kulo-navigation-row-height)); }
+.kulo-topic-tree .kulo-topic-row[data-tree="item"] {
+  margin-inline-start: 28px;
+  padding-inline-start: 6px;
+}
+.kulo-topic-tree .kulo-topic-row[data-done="true"] .kulo-topic-label {
+  color: var(--muted);
+  font-weight: 400;
+}
+.kulo-topic-tree .kulo-topic-row[data-done="true"] .checkbox { opacity: .65; }
+.kulo-topic-tree .kulo-topic-disclosure {
+  width: 22px;
+  min-width: 22px;
+  height: var(--kulo-control-height-compact);
+  padding: 0;
+}
+.kulo-topic-tree .kulo-topic-row[data-tree="topic"] .kulo-topic-select { padding-inline-start: 0; }
+.kulo-topic-tree .kulo-topic-label { gap: var(--kulo-control-gap); }
+.kulo-topic-tree .kulo-topic-state { width: auto; grid-template-columns: auto auto; }
+.kulo-topic-tree .kulo-topic-state-slot:empty { display: none; }
+
+@media (pointer: coarse) {
+  .kulo-topic-tree .kulo-topic-row { --kulo-topic-action-size: 44px; }
+  .kulo-topic-tree .kulo-topic-disclosure { width: 36px; min-width: 36px; height: 44px; }
+}

@@ -112,6 +112,25 @@ export const MainCheckinScheduleSpecSchema = z.discriminatedUnion("kind", [
 ]);
 export type MainCheckinScheduleSpec = z.infer<typeof MainCheckinScheduleSpecSchema>;
 
+// A service approval specifies the exact operators and destinations. The
+// public check-in CRUD schema deliberately cannot create or alter these.
+export const ApprovedRecurringPlanSchema = z.strictObject({
+  requestId: nonempty.max(256), version: z.int().positive(),
+  topicId: nonempty.max(128), boundConversationId: z.int().positive(), sourceEntryId: z.int().positive(),
+  title: nonempty.max(120), notify: z.enum(["always", "failure"]),
+  schedule: z.union([MainCheckinScheduleSpecSchema, z.strictObject({ kind: z.literal("once"), at: timestampMs })]),
+  steps: z.array(z.strictObject({
+    memberId: nonempty.max(128), instruction: nonempty.max(8_000),
+    once: z.boolean().optional(), optional: z.boolean().optional(),
+  })).min(1).max(12),
+  profile: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/).optional(),
+  source: z.strictObject({ kind: z.literal("lark"), chatId: z.string().regex(/^oc_[a-zA-Z0-9_-]{1,120}$/) }).optional(),
+  target: z.strictObject({ kind: z.literal("lark"), documentId: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/) }).optional(),
+  expiresAt: timestampMs.optional(), evolverId: nonempty.max(256).optional(),
+}).refine(p => !p.steps[0]?.optional && (!p.steps[0]?.once || p.schedule.kind === "once"))
+  .refine(p => !p.evolverId || p.steps.length === 1 && !p.target && !p.source);
+export type ApprovedRecurringPlan = z.infer<typeof ApprovedRecurringPlanSchema>;
+
 export const MainCheckinSchema = z.strictObject({
   id: nonempty.max(64), version: z.int().min(1), domain: MainCheckinDomainSchema, title: nonempty.max(120),
   delivery: z.enum(["always", "lark_changes"]).optional(),
@@ -175,12 +194,25 @@ export function formatSideQuestionInsertDraft(answerText: string, existingDraft?
 
 // --- Conversation Search & File Query ---
 
-export interface ConversationSearchInput { query: string; topicId?: string; cursor?: string; limit?: number }
+export interface ConversationSearchInput {
+  query: string; topicId?: string; cursor?: string; limit?: number;
+  /** A scoped history view can browse messages without a search term. */
+  view?: "messages" | "files" | "media" | "links";
+  scope?: "family";
+  /** User or stable captured agent id. Date bounds are [after, before) in milliseconds. */
+  sender?: string; after?: number; before?: number;
+}
+export type ConversationSearchFile = Pick<ChatAttachment, "id" | "name" | "size" | "kind">;
 export interface ConversationSearchMatch {
   kind: "topic" | "message"; topicId: string; topicTitle: string; archived?: boolean; projectId?: string;
   messageId?: number; role?: "user" | "assistant" | "dispatch"; createdAt?: number; excerpt: string;
+  author?: ChatDisplayItem["author"]; files?: ConversationSearchFile[];
 }
-export interface ConversationSearchPage { items: ConversationSearchMatch[]; nextCursor?: string }
+export interface ConversationSearchPage {
+  items: ConversationSearchMatch[]; nextCursor?: string;
+  senders?: Pick<NonNullable<ChatDisplayItem["author"]>, "id" | "name">[];
+  partialFileText?: boolean;
+}
 export interface ConversationMessageWindow { topicId: string; conversationId?: number; messageId: number; messages: ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
 export interface ConversationFile { asset: ChatAttachment; messageId: number; role: "user" | "assistant" | "dispatch"; createdAt?: number }
 export interface ConversationFilesPage { items: ConversationFile[]; total: number; nextCursor?: string }

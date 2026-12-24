@@ -184,7 +184,7 @@ it("allows explicit chat-only operation without mounting ungranted tools on an A
 
 it("blocks old free-input-as-approval runs before any choice or automatic replay is dispatched", async () => {
   const requests: string[] = [];
-  const { fx: { hub }, project, acp } = await createCodexHubFixture({
+  const { fx: { hub }, project, acp, member } = await createCodexHubFixture({
     roleId: "old-codex", projName: "Legacy", files: { "report.txt": "draft" },
     onCodexTurn: () => {},
     onReq: async (req, next) => {
@@ -207,7 +207,7 @@ it("blocks old free-input-as-approval runs before any choice or automatic replay
   }));
   const ticket = await hub.dispatchTicket({
     commandId: "legacy-question", title: "Test", goal: "Review", scope: "report.txt",
-    role: "old-codex", projectId: project.id, workspaceMode: "staged",
+    memberId: member.id, projectId: project.id, workspaceMode: "staged",
   });
   const outcome = await waitFor(async () => {
     const t = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets?.[ticket.id];

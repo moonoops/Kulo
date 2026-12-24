@@ -244,7 +244,7 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
         )}
       </div>
       <WorkbenchDrawer open={!showInlineLeft && p.sheet === "left"} onClose={p.onCloseSheet} placement="left" contentClassName="max-w-[300px]" label={p.leftLabel} closeLabel={t("关闭导航", "Close navigation")} showHeading>{p.leftContent}</WorkbenchDrawer>
-      <WorkbenchDrawer open={!showInlineRight && p.sheet === "right"} onClose={p.onCloseSheet} placement="right" contentClassName={settingsMode ? "w-full max-w-[420px]" : "max-w-[332px]"} label={p.rightLabel} closeLabel={settingsMode ? t("关闭设置对话", "Close settings chat") : t("关闭任务栏", "Close task panel")} headerActions={p.rightHeaderActions}>{p.rightContent}</WorkbenchDrawer>
+      <WorkbenchDrawer open={!showInlineRight && p.sheet === "right"} onClose={p.onCloseSheet} placement="right" contentClassName={settingsMode ? "w-full max-w-[420px]" : "max-w-[332px]"} label={p.rightLabel} closeLabel={settingsMode ? t("关闭设置对话", "Close settings chat") : t(`关闭${p.rightLabel}`, `Close ${p.rightLabel}`)} headerActions={p.rightHeaderActions}>{p.rightContent}</WorkbenchDrawer>
     </div>
   );
 }

@@ -153,7 +153,7 @@ const pushMutations = [
 ] as const;
 
 describe("desktop peer credential transport, Hub owner authority, and outbound 401/403 preservation", () => {
-  it("blocks plaintext non-loopback push mutations locally with zero upstream bytes and preserves oversized 401/403", async () => {
+  it("passes data transfers over the pinned Hub route, blocks insecure transfers before sending bytes and preserves oversized 401/403", async () => {
     const net = await mkTestNet();
     const received: string[] = [];
     let [bodyBytes, wireBytes] = [0, 0];
@@ -192,18 +192,28 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
     const submit = () => net.request(local + "/api/mobile/push/config", "PUT", body);
     is((await submit()).status, 200);
     eq([received, bodyBytes], [["PUT /api/mobile/push/config"], Buffer.byteLength(S(body))]);
+    const restore = () => net.request(local + "/api/data/restore/verify", "POST", body);
+    for (const action of ["status", "backup", "restore/verify", "key/start"]) {
+      const response = action === "status" ? await net.request(local + "/api/data/status")
+        : await net.request(local + "/api/data/" + action, "POST", body);
+      is(response.status, 200);
+    }
+    expect(received.slice(1)).toEqual(["GET /api/data/status", "POST /api/data/backup", "POST /api/data/restore/verify", "POST /api/data/key/start"]);
     for (const h of ["127.0.0.1", "[::1]", "localhost"]) {
       origin = `http://${h}:${plainPort}`;
       selPin = undefined;
       is((await submit()).status, 200);
+      is((await restore()).status, 200);
     }
     const okSnap = [bodyBytes, received.length, wireBytes];
     expect(wireBytes).toBeGreaterThan(0);
     for (const h of ["192.168.20.1", "127.0.0.2"]) {
       origin = `http://${h}:${plainPort}`;
+      expect(await restore()).toMatchObject({ status: 403, body: { code: "data_secure_transport_required" } });
       for (const [m, r] of pushMutations) expect(await net.request(local + r, m, body), `${m} ${r}`).toMatchObject({ status: 403, body: { code: "apns_secure_transport_required" } });
     }
     origin = pinBind.origin;
+    mo(await restore(), { status: 403 });
     mo(await submit(), { status: 403 });
     selPin = pin;
     origin = `https://other-peer.test:${tlsPort}`;

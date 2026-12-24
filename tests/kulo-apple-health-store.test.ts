@@ -427,6 +427,11 @@ describe("Apple Health SQLite store", () => {
     await pr.store.ingest("phone", GOLD, cfg);
     await pr.store.executeIdempotentWrite({ idempotencyKey: "old", action: "w", payload: {} }, () => 1);
     is(await pr.store.prune(0), 0);
+    const hotBefore = hot.map(pr.cnt);
+    setNow(GOLD.syncedAt + 120 * DAY);
+    is(await pr.store.prune(0), 0);
+    await pr.pub([["body", { ...bd(), hkUuid: "preserve:old" }]]);
+    eq(hot.map(pr.cnt), hotBefore);
     const coldBefore = cold.map(pr.cnt);
     setNow(GOLD.syncedAt + 31 * DAY);
     is(await pr.store.pruneHotData(30) > 0, true);
@@ -436,8 +441,14 @@ describe("Apple Health SQLite store", () => {
     is(pr.cnt("health_characteristics"), 1);
     const nonChar = cold.filter((x) => x !== "health_characteristics");
     eq(nonChar.map(pr.cnt), nonChar.map(() => 0));
-    await pr.store.ingest("phone", GOLD, cfg);
+    await pr.store.ingest("phone", GOLD, () => ({ ...cfg(), retentionDays: 30 as const }));
     eq(hot.slice(0, 4).map(pr.cnt), [0, 0, 0, 0]);
+    setNow(GOLD.syncedAt + 120 * DAY);
+    const permanent = openStore("kulo-permanent-");
+    await permanent.store.ingest("phone", GOLD, cfg);
+    eq(hot.slice(0, 4).map(permanent.cnt), hotBefore.slice(0, 4));
+    await permanent.store.clearAll(0);
+    eq(hot.map(permanent.cnt), hot.map(() => 0));
 
     setNow(T);
     const h = openStore();
@@ -1780,7 +1791,7 @@ function mkAmb(main: Partial<Model<Api>> | null = {}, bg?: Partial<Model<Api>>) 
   const checkAuth = vi.spyOn(models, "checkAuth").mockResolvedValue({ type: "api_key" });
   const complete = vi.spyOn(models, "completeSimple").mockResolvedValue(fauxAssistantMessage("ok"));
   const pCfg = vi.fn<AmbientModelServiceHost["persistedConfig"]>().mockResolvedValue(
-    bg ? { mode: "kulo-provider", modelId: sec.id, providerId: sec.provider, revision: 1 } : { mode: "auto", revision: 1 },
+    { mode: "kulo-provider", modelId: bg ? sec.id : model.id, providerId: bg ? sec.provider : model.provider, revision: 1 },
   );
   const svc = new AmbientModelService({
     stateDir: "/nonexistent/kulo-u", models, persistedConfig: pCfg,
@@ -1833,7 +1844,7 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     for (const [m, bg, code] of [
       [{ input: ["text"] }, undefined, "assistant_vision_model_unavailable"],
       [null, undefined, "assistant_model_unavailable"],
-      [{}, { input: ["text"], baseUrl: "http://127.0.0.1:8181/v1" }, "ambient_cloud_fallback_disallowed"],
+      [{}, { input: ["text"], baseUrl: "http://127.0.0.1:8181/v1" }, "assistant_vision_model_unavailable"],
     ] as const) await rej(mkAmb(m as never, bg as never).runM({ images: [mkImg()], allowCloudFallback: false }), { code });
     is(await mkAmb({ baseUrl: "http://127.0.0.1:8181/v1" }).runM({ images: [mkImg()], allowCloudFallback: false }), "ok");
 

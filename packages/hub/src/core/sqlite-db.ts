@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, backup as sqliteBackup, type StatementSync } from "node:sqlite";
+import { type DatabaseSync, backup as sqliteBackup, type StatementSync } from "node:sqlite";
+import { backupDatabase, isProtectedDatabase, openDatabase } from "./protected-sqlite.js";
 
 export type SqliteTransactionMode = "IMMEDIATE" | "DEFERRED" | "EXCLUSIVE";
 export interface SqliteQuickCheckResult { ok: boolean; messages: string[] }
@@ -63,7 +64,7 @@ export class SqliteDb {
         }
       } else if (!readOnly) fs.closeSync(fs.openSync(this.filePath, "wx", this.#opts.mode ?? 0o600));
     }
-    const db = readOnly ? new DatabaseSync(this.filePath, { readOnly: true }) : new DatabaseSync(this.filePath);
+    const db = openDatabase(this.filePath, { readOnly });
     try {
       const pragmas = [`PRAGMA busy_timeout = ${this.#opts.busyTimeoutMs ?? 5000}`];
       if (!readOnly && !isMemory && this.#opts.wal !== false) pragmas.push("PRAGMA journal_mode = WAL");
@@ -98,6 +99,7 @@ export class SqliteDb {
     this.open().exec(`PRAGMA user_version = ${version};`);
   }
   async backupTo(destPath: string, options?: { rate?: number }): Promise<void> {
+    if (isProtectedDatabase(this.filePath)) return backupDatabase(this.filePath, destPath);
     await (options ? sqliteBackup(this.open(), destPath, options) : sqliteBackup(this.open(), destPath));
   }
 }

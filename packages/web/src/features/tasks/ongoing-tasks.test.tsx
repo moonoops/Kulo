@@ -1,8 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { OngoingTask } from "@kulo/protocol";
 import { KuloApiError, rest } from "../../kulo-api-rest";
 import { OngoingTaskRow } from "./ongoing-tasks-panel";
+import { KuloTaskRail } from "./task-rail";
+import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { applyPlanAction, displayTime, independentPlanCount, localDateTime, planAction, readOngoingTasks, taskActionDescription } from "./ongoing-tasks";
 
 const next = Date.UTC(2030, 0, 2, 1);
@@ -15,6 +17,35 @@ const row: OngoingTask = {
 const html = (task: OngoingTask, expanded = true) => renderToStaticMarkup(
   <OngoingTaskRow row={task} expanded={expanded} busy={false} onToggle={() => {}} onChoose={() => {}} />,
 );
+
+describe("ongoing plans in the task rail", () => {
+  const dom = createDomHarness();
+  beforeAll(() => dom.setup());
+  afterEach(async () => { vi.restoreAllMocks(); await dom.cleanup(); });
+  afterAll(() => dom.teardown());
+
+  it("loads ongoing plans only when requested and keeps the reminders pane mounted", async () => {
+    const read = vi.spyOn(rest, "get").mockResolvedValue({ tasks: [row] });
+    const rail = (tab: "alerts" | "ongoing", connected = true) => dom.mount(
+      <KuloTaskRail tickets={[]} onProject={() => {}} ongoing={{}} tab={tab} connected={connected} />,
+    );
+    await rail("alerts");
+    const alerts = dom.q('[role="tabpanel"]');
+    expect(alerts.textContent).toContain("暂无后台任务");
+    expect(read).not.toHaveBeenCalled();
+    await rail("ongoing", false);
+    expect(dom.document!.body.textContent).toContain("与中枢连接已断开");
+    expect(read).not.toHaveBeenCalled();
+    await rail("ongoing");
+    expect(dom.q('[role="tab"][aria-selected="true"]').textContent).toBe("持续任务");
+    expect(read).toHaveBeenCalledWith("/api/ongoing-tasks", expect.anything());
+    expect(dom.document!.body.textContent).toContain(row.title);
+    await rail("alerts");
+    expect(dom.q('[role="tabpanel"]')).toBe(alerts);
+    expect(dom.q('[role="tab"][aria-selected="true"]').textContent).toBe("提醒事项");
+    expect(alerts.textContent).not.toContain(row.title);
+  });
+});
 
 describe("ongoing plans", () => {
   it("shows private results and scope only in details, with the allowed actions for this source", () => {

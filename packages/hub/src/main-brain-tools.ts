@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  CheckinSourcesSchema, MainCheckinScheduleSpecSchema,
+  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS,
   type AssistantItemView, type AssistantPendingAction, type AssistantWatchRule,
-  type AssistantWorkspaceSnapshot, type MainBrainMcpToolName, type MainCheckinScheduleSpec,
+  type AssistantWorkspaceSnapshot, type MainBrainMcpToolName, type MainCheckinScheduleSpec, type TopicAssistant,
 } from "@kulo/protocol";
 import type { AssistantCoordinator } from "./assistant-engine.js";
+import { findAssistantHistory, readAssistantHistory } from "./assistant-history-view.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
 import type { AssistantDurableState } from "./assistant-state.js";
@@ -43,6 +44,8 @@ export interface MainBrainScheduleDeps {
 }
 
 export interface MainBrainCapabilitySource {
+  relayRequestId?: string;
+  assistant?: TopicAssistant;
   conversationId: number;
   topicId: string;
   envId: string;
@@ -64,7 +67,7 @@ export interface MainBrainCapabilitiesDeps {
 }
 export type MainBrainCapabilityToolName = Exclude<
   MainBrainMcpToolName,
-  "kulo_memory" | "kulo_dispatch" | "kulo_tasks" | "kulo_messages" | "kulo_schedule"
+  "kulo_memory" | "kulo_dispatch" | "kulo_tasks" | "kulo_messages" | "kulo_schedule" | "kulo_service"
 >;
 export const MAIN_BRAIN_CAPABILITY_TOOL_MAP: Readonly<Record<MainBrainCapabilityToolName, keyof MainBrainCapabilitiesDeps>> = {
   kulo_browser: "browser",
@@ -146,33 +149,16 @@ export async function dispatchMainBrainMessages(
   const a = h.argsObj(rawArgs, MESSAGES_FIELDS);
   const action = h.reqText(a.action, "action", 40);
   if (action === "digests") {
-    const hours = h.optInt(a.hours, "hours", 1, 336) ?? 24;
-    const limit = h.optInt(a.limit, "limit", 1, 50) ?? 20;
-    const items = await deps.ledger.searchDigests({
-      query: h.optText(a.query, "query", 500),
-      appId: h.optText(a.app, "app", 120),
-      sinceMs: Date.now() - hours * 3_600_000,
-      limit,
-      foldShadowedNotifications: true,
+    return findAssistantHistory(deps.ledger, {
+      query: h.optText(a.query, "query", 500), appId: h.optText(a.app, "app", 120),
+      hours: h.optInt(a.hours, "hours", 1, MAX_ASSISTANT_HISTORY_HOURS) ?? 24,
+      limit: h.optInt(a.limit, "limit", 1, 50) ?? 20,
     });
-    return {
-      untrustedData: true, count: items.length,
-      digests: items.map(({ createdAt, appLabel: app, disposition: _d, situationKey: _k, ...rest }) =>
-        compact({ ...rest, at: new Date(createdAt).toISOString(), app })),
-    };
   }
   if (action === "event_read") {
     const ids = h.optStrArr(a.event_ids, "event_ids", 10, 160);
     if (!ids?.length) h.badArg("需要至少一个 event_id。");
-    const events = await deps.ledger.readEventsByIds(ids, deps.redact);
-    return {
-      untrustedData: true,
-      events: events.map((ev) => compact({
-        id: ev.id, at: new Date(ev.occurredAt).toISOString(), app: ev.appLabel, appId: ev.appId,
-        driverId: ev.driverId, title: ev.title, subtitle: ev.subtitle, threadHint: ev.threadHint,
-        direction: ev.direction, messageMeta: ev.messageMeta, sender: ev.sender ?? ev.title, excerpt: ev.body.slice(0, 600),
-      })),
-    };
+    return readAssistantHistory(deps.ledger, ids, deps.redact);
   }
   if (action === "lark_status") return deps.larkConnector.status();
   if (action === "lark_sync") return deps.larkConnector.syncNow();

@@ -9,6 +9,7 @@ export const ASSISTANT_FYI_TTL_MS = 2 * 60 * 60 * 1_000;
 export const ASSISTANT_ALERT_TTL_MS = 12 * 60 * 60 * 1_000;
 export const ASSISTANT_HA_ALERT_TTL_MS = 24 * 60 * 60 * 1_000;
 export const MAX_ASSISTANT_WATCH_RULES = 32;
+export const MAX_ASSISTANT_HISTORY_HOURS = 3650 * 24;
 
 export type ConnectorDriverId = "macos-notifications" | "spark-mail" | "home-assistant" | "lark-cli";
 export type ConnectorCallRequest = {
@@ -65,7 +66,7 @@ export interface AssistantDismissTarget { id: string; expectedRevision: number; 
 export type AmbientLocalEngine = "omlx" | "ollama";
 export interface AssistantBackgroundModelAdvice {
   hostName: string; platform: string; arch: string; cpu: string; memoryBytes: number; diskFreeBytes: number;
-  detectedRuntimes: string[]; recommendedMode: "local-managed" | "auto"; recommendedEngine?: AmbientLocalEngine;
+  detectedRuntimes: string[]; recommendedMode: "local-managed" | "kulo-provider"; recommendedEngine?: AmbientLocalEngine;
   recommendedModelId?: string; estimatedRamGb?: number; reason: string;
 }
 export interface AssistantBackgroundModelJob {
@@ -73,7 +74,7 @@ export interface AssistantBackgroundModelJob {
   status: "queued" | "running" | "completed" | "failed"; progress?: string; error?: string; updatedAt: number;
 }
 export interface AssistantBackgroundModelStatus {
-  mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string;
+  mode: "off" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string;
   providerId?: string; running: boolean; endpoint?: string; error?: string; job?: AssistantBackgroundModelJob; revision: number;
 }
 export interface SparkConnectorSnapshot {

@@ -5,7 +5,7 @@ import { evaluateTicketAgentBlock, resolveAgentDispatch } from "../packages/hub/
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
-import { defaultMockExternalClient, defaultMockExternalRole } from "./helpers/mock-external-worker.js";
+import { mockChatClient, defaultMockExternalRole } from "./helpers/mock-external-worker.js";
 import { waitFor } from "./helpers/temp-env.js";
 import { toTicketCardView } from "../packages/hub/src/ticket-card-view.js";
 
@@ -16,7 +16,7 @@ type Request = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 afterEach(() => vi.restoreAllMocks());
 
 function directory() {
-  const client = defaultMockExternalClient();
+  const client = mockChatClient();
   client.version = version;
   client.accountRef = accountRef;
   client.models.push({ id: exact, name: "Astra", efforts: ["medium"], effortCapability: "supported" });
@@ -59,17 +59,23 @@ async function fixture(opts: { fixed?: string; direct?: boolean; old?: boolean; 
     throw new Error("unexpected request");
   });
   const ticket = async (id: string) => (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[id]!;
-  return { hub, request, ticket, requests, role, client, run };
+  const member = await hub.collaboration.saveAgent({ name: "Worker", instructions: "Review only.", memory: "",
+    assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+      provider: "acp:codex", clientId: client.id, modelId: exact, thinkingLevel: "medium",
+    } },
+  });
+  const job = { commandId: args.commandId, title: args.title, goal: args.goal, scope: args.scope, memberId: member.id, workspaceMode: "read_only" as const };
+  return { hub, request, ticket, requests, role, client, run, job };
 }
 
 it("records the exact request, resolved model and native confirmation separately, without leaking the account", async () => {
   const f = await fixture();
-  const card = await f.hub.dispatchTicket({ ...args, role: P.directExternalClientRoleId(f.client.id), thinkingLevel: "medium" });
+  const card = await f.hub.dispatchTicket(f.job);
   await waitFor(async () => (await f.ticket(card.id)).status === "ready");
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]).toMatchObject({ modelId: exact, modelRequirement, readOnly: true });
-  expect((await f.ticket(card.id)).externalExecution).toMatchObject({ modelId: exact, modelRequirement, confirmedModelId: exact, configuredModelId: null });
-  expect(card.role).toBe(f.role.id);
+  expect((await f.ticket(card.id)).externalExecution).toMatchObject({ modelId: exact, modelRequirement, confirmedModelId: exact, configuredModelId: exact });
+  expect(card.role).toBe(f.job.memberId);
   expect(card.requestedModelId).toBe(exact);
   expect(card.externalModelId).toBeUndefined();
   expect(toTicketCardView(await f.ticket(card.id), {})).toMatchObject({ requestedModelId: exact, externalModelId: exact });
@@ -97,13 +103,11 @@ it.each([{ old: true }, { fixed: "mock-model-default" }, { ambiguous: true }])("
   expect(f.request).not.toHaveBeenCalled();
 });
 
-it("keeps an unconfigured Codex role on its resolved default across recovery", async () => {
+it("refuses a node that cannot confirm the chosen member model without falling back to a legacy default", async () => {
   const f = await fixture({ old: true });
-  const card = await f.hub.dispatchTicket({ ...args, modelId: undefined });
-  const t = await f.ticket(card.id);
-  expect(t.externalExecution?.modelRequirement).toBeUndefined();
-  expect(t.externalExecution?.modelId).toBe("mock-model-default");
-  expect(evaluateTicketAgentBlock(t, { worker: f.role }, { [f.client.id]: f.client })).toBeUndefined();
+  await expect(f.hub.dispatchTicket(f.job)).rejects.toMatchObject({ code: "external_model_upgrade_required" });
+  expect(f.request).not.toHaveBeenCalled();
+  expect(f.hub.getCurrentTicketBoard().tickets).toHaveLength(0);
 });
 
 it("does not switch isolated main-brain clients behind an explicit binding", () => {
@@ -117,10 +121,10 @@ it("does not switch isolated main-brain clients behind an explicit binding", () 
 it("supports a verified direct client without roles and rejects changing the model on replay", async () => {
   const f = await fixture({ direct: true });
   const role = P.directExternalClientRoleId(f.client.id);
-  const card = await f.hub.dispatchTicket({ ...args, role });
+  const card = await f.hub.dispatchTicket(f.job);
   await waitFor(async () => (await f.ticket(card.id)).status === "ready");
   expect(f.requests[0]).toMatchObject({ modelRequirement, modelId: exact });
-  await expect(f.hub.dispatchTicket({ ...args, role, modelId: "mock-model-default" })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
+  await expect(f.hub.dispatchTicket({ ...f.job, role, modelId: "mock-model-default" })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
   await expect(f.hub.dispatchTicket({ ...args, role, modelId: undefined })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
   expect(f.requests).toHaveLength(1);
 });
@@ -154,7 +158,7 @@ it.each(["missing proof", "wrong proof", "stale account", "new version", "old no
       run.events.push({ sequence: 1, at: Date.now(), type: "message", text: marker });
       return { type: "run", run };
     });
-    const card = await f.hub.dispatchTicket(args);
+    const card = await f.hub.dispatchTicket(f.job);
     await waitFor(async () => (await f.ticket(card.id)).latestReport?.state === "blocked" && cancels.length > 0);
     expect(f.requests).toHaveLength(1);
     expect(cancels).toEqual([f.requests[0]!.requestId]);
@@ -166,9 +170,9 @@ it.each(["missing proof", "wrong proof", "stale account", "new version", "old no
   },
 );
 
-it("rejects role, account and verification drift on recovery while keeping a valid default selection", async () => {
+it("ignores role changes and rejects account and verification drift on recovery", async () => {
   const f = await fixture();
-  const card = await f.hub.dispatchTicket(args);
+  const card = await f.hub.dispatchTicket(f.job);
   await waitFor(async () => (await f.ticket(card.id)).status === "ready");
   const ticket = await f.ticket(card.id);
   const current = (c: Partial<P.ExternalClientConnection>, r: Partial<P.RolePreset> = {}) => evaluateTicketAgentBlock(
@@ -177,23 +181,23 @@ it("rejects role, account and verification drift on recovery while keeping a val
   expect(current({})).toBeUndefined();
   for (const change of [{ accountRef: "c".repeat(64) }, { accountRef: undefined }, { verifiedAt: undefined }, { envId: "other" },
     { version: "other" }, { executable: "/wrong" }, { agentRef: "other" }, { models: [] }]) expect(current(change)).toBeTruthy();
-  expect(current({}, { modelId: "different" })).toBeTruthy();
+  expect(current({}, { modelId: "different" })).toBeUndefined();
   await f.hub.harness.commit(async (tx) => {
     (await tx.doc(KuloSettingsDoc)).externalClients![f.client.id]!.accountRef = "d".repeat(64);
   }, ctx);
-  await expect(f.hub.steerTicket({ ticketId: card.id, commandId: "steer", text: "next" })).rejects.toMatchObject({ code: "external_model_changed" });
+  await expect(f.hub.steerTicket({ ticketId: card.id, commandId: "steer", text: "next" })).rejects.toMatchObject({ code: "member_binding_changed" });
   expect(f.requests).toHaveLength(1);
 });
 
 it("rejects an override of the exact model while paused for quota", async () => {
   const f = await fixture();
-  const card = await f.hub.dispatchTicket(args);
+  const card = await f.hub.dispatchTicket(f.job);
   await waitFor(async () => (await f.ticket(card.id)).finalRelay?.state === "submitted");
   await f.hub.harness.commit(async (tx) => {
     const t = (await tx.doc(KuloStateDoc)).tickets[card.id]!;
     t.status = "waiting";
     t.waiting = { reason: "quota", detail: "quota", since: Date.now() };
   }, ctx);
-  await expect(f.hub.resumeTicketWithOverride(card.id, { modelId: "mock-model-default" })).rejects.toMatchObject({ code: "external_model_role_conflict" });
+  await expect(f.hub.resumeTicketWithOverride(card.id, { modelId: "mock-model-default" })).rejects.toMatchObject({ code: "member_binding_conflict" });
   expect(f.requests).toHaveLength(1);
 });

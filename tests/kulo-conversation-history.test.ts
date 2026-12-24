@@ -56,10 +56,11 @@ import { consumedOutboxReceipts, mergeChatSubmissions, reconcileSubmissions,
   type PendingSubmissionBackup, type ReliableOutboxRecord } from "../packages/web/src/features/chat/reliable-outbox.js";
 import { evaluateTopicConversationFrame } from "../packages/web/src/features/shell/root-rotation.js";
 import { makeTopicSummary, makeUiFormCard } from "./helpers/domain-fixtures.js";
-import { createHubFixture, createScriptedModels, extractSystemText, sendAndWait,
+import { configureFauxBackground, createHubFixture, createScriptedModels, extractSystemText, sendAndWait,
   textTurn, toolTurn, waitForTopicSettled, type HubFixture, type HubFixtureOptions,
   type ScriptedFn } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { connectHubWs, createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv } from "./helpers/push-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
@@ -132,12 +133,9 @@ const mkTkt = (over: Partial<TicketRecord> & { id: string }): TicketRecord => ({
 
 async function baseHub(opts: HubFixtureOptions & { stateDir?: string } = {}) {
   const { stateDir, ...rest } = opts;
-  const mockRoles = Object.fromEntries(
-    Object.entries(defaultMockRolesAndClients().roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]),
-  );
   const f = await createHubFixture({
     prefix: "kulo-ch-", enableLocalEnv: true, ...rest,
-    config: { roles: mockRoles, ...(stateDir ? { stateDir } : {}), ...rest.config },
+    config: { ...(stateDir ? { stateDir } : {}), ...rest.config },
   });
   const { hub: h } = f;
   const snap = <T>(doc: T) => h.harness.snapshot(doc as never, ctx) as Promise<any>;
@@ -308,6 +306,13 @@ describe("complete conversation history", () => {
     has((await fRe.rd(shared, { conversationId: sib.id }, a.id)).text, "同项目");
     await rej(fRe.rd(foreign, { conversationId: oth.id }, a.id), "history_forbidden");
     const p1 = await fRe.srch("同词", { scope: "project", limit: 1 }, a.id);
+    await fRe.tx((st) => { st.topics[sib.rec.id].collaboration = { kind: "topic", members: ["kulo"], revision: 1 }; });
+    eq(await fRe.ids("同词", { scope: "project" }, a.id), [local]);
+    eq(await fRe.ids("同词", { scope: "project" }, sib.id), [shared]);
+    await rej(fRe.rd(shared, { conversationId: sib.id }, a.id), "history_forbidden");
+    await rej(fRe.rd(local, { conversationId: a.id }, sib.id), "history_forbidden");
+    await rej(fRe.srch("同词", { scope: "project", cursor: p1.nextCursor }, a.id), "history_cursor_changed");
+    await fRe.tx((st) => { delete st.topics[sib.rec.id].collaboration; });
     await fRe.tx((st) => (st.topics[sib.rec.id].projectId = "p-b"));
     eq(await fRe.ids("同词", { scope: "project" }, a.id), [local]);
     await rej(fRe.srch("同词", { scope: "project", cursor: p1.nextCursor }, a.id),
@@ -390,6 +395,76 @@ describe("complete conversation history", () => {
 });
 
 describe("user conversation HTTP queries & file indexing", () => {
+  it("bounds file body matching to scoped UTF-8 uploads, after redaction, without returning the body", async () => {
+    const f = await queryFx();
+    const page = (q: string, view = "files") => f.apiS(`topicId=root&view=${view}&q=${encodeURIComponent(q)}`);
+    const plain = f.upload("验收.md", { bytes: Buffer.from("校验字段 MatchBody 仅保存在文件中") });
+    const other = f.upload("另一个.md", { bytes: Buffer.from("unapproved-body"), bind: false });
+    const big = f.upload("大文档.md", { bytes: Buffer.alloc(256 * 1024 + 1, "x") });
+    const binary = f.upload("二进制.txt", { bytes: Buffer.from("binary-body\0") });
+    const id = await f.pub("检查附件", f.root, [plain, other, big, binary]);
+    const read = vi.spyOn(f.hub.uploads, "readUploadBytes");
+    const redact = f.hub.connectionManager.redact.bind(f.hub.connectionManager);
+    vi.spyOn(f.hub.connectionManager, "redact").mockImplementation((t) => redact(t).replaceAll("校验字段", "[已隐藏]"));
+    expect((await page("matchbody")).data).toMatchObject({ partialFileText: true, items: [{ messageId: id, files: [{ id: plain.id }] }] });
+    expect(read.mock.calls.map(([u]) => u.record.id)).toEqual([plain.id, binary.id]);
+    const messages = (await page("MatchBody", "messages")).data;
+    expect(messages.items.map((m) => m.messageId)).toEqual([id]);
+    no(messages, "仅保存在文件中");
+    for (const q of ["校验字段", "binary-body", "unapproved-body", "xxxxx"]) eq((await page(q)).data.items, []);
+    eq((await page("大文档")).data.items[0]?.files?.map((f) => f.id), [big.id]);
+    read.mockClear();
+    await f.emptySq("MatchBody");
+    await page("");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("scopes message, file, link, sender and date filters before pagination, even across sibling items", async () => {
+    const f = await queryFx();
+    const group = await f.hub.createTopic("协作");
+    const item = await f.hub.createTopic("当前事项");
+    const sibling = await f.hub.createTopic("关联事项");
+    const hidden = await f.hub.createTopic("归档事项");
+    await f.stTx((st) => {
+      st.topics![group.id]!.collaboration = { kind: "topic", members: ["kulo"], revision: 1 };
+      for (const t of [item, sibling, hidden]) st.topics![t.id]!.collaboration = {
+        kind: "item", parentId: group.id, members: ["kulo"], revision: 1,
+      };
+      st.topics![hidden.id]!.archived = true;
+    });
+    const cid = item.conversationId as ConversationId;
+    const a = f.upload("需求.txt", { cid }), b = f.upload("清单.txt", { cid });
+    const privateFile = f.upload("不可见.txt", { bind: false });
+    const early = await f.user("范围 https://example.com", group.conversationId as ConversationId);
+    const attachment = await f.pub("范围", cid, [a, b, privateFile]);
+    const last = await f.user("范围", sibling.conversationId as ConversationId);
+    await f.user("范围", hidden.conversationId as ConversationId);
+    await f.user("范围");
+    const base = `topicId=${item.id}&scope=family`;
+    const page = await f.apiS(`view=messages&${base}&limit=1`);
+    mo(page, { status: 200, data: { items: [{ messageId: last }] } });
+    expect(page.data.senders?.map((s) => s.id).sort()).toEqual(["kulo", "user"]);
+    const next = `&cursor=${page.data.nextCursor}`;
+    is((await f.apiS(`view=messages&${base}&sender=user${next}`)).status, 409);
+    is((await f.apiS(`view=files&${base}${next}`)).status, 409);
+    eq((await f.apiS(`view=messages&${base}${next}`)).data.items.map((m) => m.messageId), [attachment, early]);
+    eq((await f.apiS(`view=links&${base}`)).data.items.map((m) => m.messageId), [early]);
+    eq((await f.apiS(`view=messages&topicId=${item.id}`)).data.items.map((m) => m.messageId), [attachment]);
+    const at = page.data.items[0]!.createdAt!;
+    eq((await f.apiS(`view=messages&${base}&after=${at}&before=${at + 1}&sender=user`)).data.items[0]?.messageId, last);
+    is((await f.apiS(`view=messages&${base}&before=${at}`)).data.items.some((m) => m.messageId === last), false);
+    const files = await f.apiS(`view=files&${base}`);
+    eq(files.data.items[0]?.files?.map((file) => file.id), [a.id, b.id]);
+    no(files.data, privateFile.name);
+    eq((await f.apiS(`view=files&${base}&q=需求&sender=kulo`)).data.items[0]?.files?.map((file) => file.id), [a.id]);
+    eq((await f.apiS(`view=media&${base}`)).data.items, []);
+    for (const params of ["view=messages", "view=files&topicId=root&scope=family", "view=bad&topicId=root",
+      "view=messages&after=bad&topicId=root", "view=messages&after=3&before=3&topicId=root",
+    ]) is((await f.apiS(params)).status, 400);
+    await f.stTx((st) => { st.topics![sibling.id]!.archived = true; });
+    is((await f.apiS(`view=messages&${base}${next}`)).status, 409);
+  });
+
   it("compacted text, titles, archived topics, deduplicated & non-voice files", async () => {
     const f = await queryFx();
     const { hub } = f;
@@ -638,8 +713,9 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     no(inputs.slice(prevIn).join("\n"), synth);
     is((await f.view()).messages.find((m) => m.requestId === "red-reply")?.replyTo?.text, "原消息 [已隐藏]");
 
+    const coder = await saveFixtureMember(f.hub);
     const tk = await f.hub.dispatchTicket({
-      commandId: "future", title: "稍后", goal: "等待", scope: f.stateDir, role: "coder",
+      commandId: "future", title: "稍后", goal: "等待", scope: f.stateDir, memberId: coder.id,
       executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     await waitFor(async () => (await f.detail(tk.id)).ticket.waiting?.reason === "time");
@@ -686,7 +762,9 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
     let hitRun = false;
     const wIn: string[] = [];
     const fr = await replyFx(() => textTurn("已收到"));
+    const runningCoder = await saveFixtureMember(fr.hub);
     installMockExternalWorker(fr.hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun: async (x) => {
         wIn.push(x.req.prompt);
         if (!hitRun) {
@@ -698,7 +776,7 @@ describe("chat reply references, durable timestamps, and bounded retention", () 
       },
     });
     const runTk = await fr.hub.dispatchTicket({ commandId: "run", title: "运行",
-      goal: "执行", scope: fr.stateDir, role: "coder" });
+      goal: "执行", scope: fr.stateDir, memberId: runningCoder.id });
     await waitFor(() => hitRun);
     await fr.deliver({ type: "ticket.steer", commandId: "run-reply", ticketId: runTk.id,
       text: "按原文改", replyTo });
@@ -1008,8 +1086,18 @@ describe("Side Question (/btw) protocol & Hub integration", () => {
     await rej(ttlSvc.sendMessage(ttlSq.record.id, { question: "late" }, ctx),
       "side_question_expired", 410);
     const expDoc = await sqDoc();
-    eq([expDoc?.activeByTopic.root, expDoc?.records[ttlSq.record.id], await ttlSvc.getActiveSideQuestion("root",
-      ctx)], [undefined, undefined, null]);
+    eq([expDoc?.activeByTopic.root, expDoc?.records[ttlSq.record.id]?.status, await ttlSvc.getActiveSideQuestion("root",
+      ctx)], [undefined, "expired", null]);
+    is((await ttlSvc.getSideQuestion(ttlSq.record.id, ctx)).record.conversationId, ttlSq.record.conversationId);
+    is((await ttlSvc.pruneExpired(ctx)).expiredCount, 0);
+    await hub.harness.commit(async tx => {
+      const doc = await tx.doc(SideQuestionsDoc);
+      for (let i = 0; i < 65; i++) doc.records["old-" + i] = { ...s1.record, id: "old-" + i, status: "closed" };
+    }, ctx);
+    const later = await ttlSvc.createSideQuestion("root", { title: "still kept" }, ctx);
+    await ttlSvc.closeSideQuestion(later.record.id);
+    is((await sqDoc())?.records["old-0"]?.status, "closed");
+    is((await sqDoc())?.records[created.record.id]?.status, "closed");
 
     const [vaultSec, keySec] = ["KULO_VAULT_SENTINEL_SECRET_774411", "sk-proj-sentinel0123456789abcdefABCDEF012345"];
     hub.connectionManager.rememberSecrets([vaultSec]);
@@ -1049,6 +1137,7 @@ const isTitle = (r: TranscriptContext) => extractSystemText(r).includes(TITLE_SY
 
 async function titleHubFx(opts: HubFixtureOptions & { stateDir?: string } = {}) {
   const f = await baseHub({ provider: "title-test", modelId: "test", ...opts });
+  if (!opts.models && !opts.stateDir) await configureFauxBackground(f.hub, "title-test", "test");
   const job = async (id: string) => (await f.snap(KuloStateDoc))?.topicTitles?.[id];
   const send = (topicId: string, text: string) => sendAndWait(f.hub, text, { topicId });
   const sendMsg = (topicId: string, text: string) => f.hub.sendUserMessage(text, { topicId });
@@ -1284,6 +1373,7 @@ describe("native Gemini title thinking & controlled restart retry", () => {
     };
     let hub = await openTestHub(init);
     await hub.setProviderApiKey(prov, "synthetic-local-key");
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: prov, modelId: "gemini-4-hydrogen" });
     registerCleanup(() => hub.close());
     return {
       get hub() { return hub; },
@@ -1327,8 +1417,7 @@ describe("native Gemini title thinking & controlled restart retry", () => {
       && (await f.tJob(t2.id))?.retryCount === 1 && (await f.tJob(t2.id))?.status === "failed",
     );
     const [j1, js] = [(await f.tJob(t1.id))!, (await f.sJob(sId))!];
-    expect(j1.conversationId).not.toBe(f1.conversationId);
-    expect(js.conversationId).not.toBe(sf.conversationId);
+    expect([f1, sf, j1, js].every(job => job.conversationId == null)).toBe(true);
     eq([j1.retryCount, js.retryCount, f.reqs.filter((r) => r.title).length], [1, 1, 6]);
 
     f.setReject(() => false);

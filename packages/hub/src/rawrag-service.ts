@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import type { Harness } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { HistorySourceAccess } from "./authorized-history-access.js";
-import type { AuthorizedHistoryIndex, HistoryCandidate } from "./authorized-history-index.js";
+import type { AuthorizedHistoryIndex, HistoryCandidate, PendingHistoryChunk } from "./authorized-history-index.js";
 import type { BuiltinMemoryRecallHit, BuiltinMemoryStore } from "./builtin-memory-store.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
@@ -35,8 +35,9 @@ const PROVIDER_INDEX_BATCH = 16;
 const BACKOFF_MS = [30_000, 120_000, 300_000] as const;
 
 const isNonBreakerLocalError = (err: unknown): boolean =>
-  err instanceof LocalRawRagError
-  && (err.code === "rawrag_model_unprepared" || err.code === "rawrag_caller_budget_exceeded");
+  (err instanceof KuloHttpError && err.code === "history_access_changed")
+  || (err instanceof LocalRawRagError
+  && (err.code === "rawrag_model_unprepared" || err.code === "rawrag_caller_budget_exceeded"));
 
 export class RawRagError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -61,6 +62,7 @@ export interface RawRagServiceDeps {
   getHarness: () => Harness;
   store: BuiltinMemoryStore;
   historyIndex: AuthorizedHistoryIndex;
+  authorizeHistoryIndex?: (chunks: readonly PendingHistoryChunk[]) => Promise<void>;
   redact: (text: string) => string;
   isMemoryActive: () => boolean;
   isPaused?: () => boolean;
@@ -78,11 +80,13 @@ export interface RawRagHistoryCandidateInput {
   ftsHits: ReadonlyArray<HistoryCandidate & { position?: number; role?: "user" | "assistant"; created?: number }>;
   mode: "evidence" | "search";
   limit: number;
-  role: "user" | "all";
+  role: "user" | "assistant" | "all";
   after?: number;
   before?: number;
   excluded?: ReadonlySet<number>;
   expired?: () => boolean;
+  accessKey?: string;
+  authorize?: (candidates?: readonly (HistoryCandidate & { windowEids?: number[] })[]) => Promise<void>;
   diversify?: boolean;
 }
 
@@ -162,6 +166,16 @@ export class RawRagService {
   #now = () => this.#d.now?.() ?? Date.now();
   #sanitize = (raw: string) => P.redactSensitiveText(this.#d.redact(raw)).replace(/\s+/g, " ").trim();
   #activeModelKey = () => (this.#cfg.enabled ? computeRawRagModelKey(this.#cfg.embedding) : undefined);
+
+  #guard(authorize?: () => Promise<void>) {
+    const revision = this.#cfg.revision, epoch = this.#d.getClearEpoch();
+    return async () => {
+      await authorize?.();
+      if (!this.isEnabled() || revision !== this.#cfg.revision || epoch !== this.#d.getClearEpoch()) {
+        throw new KuloHttpError(403, "history_access_changed", "记忆权限或检索模型已变更。");
+      }
+    };
+  }
 
   isEnabled(): boolean {
     return !this.#closed && this.#d.isMemoryActive() && !this.#d.isPaused?.() && this.#cfg.enabled && Boolean(this.#cfg.embedding);
@@ -498,17 +512,19 @@ export class RawRagService {
     texts: readonly string[],
     inputType: "query" | "document",
     timeoutMs: number,
-    opts: { softDeadline?: boolean; priority?: "interactive" | "background"; onLateVectors?: (vecs: Float32Array[]) => void } = {},
+    opts: { softDeadline?: boolean; priority?: "interactive" | "background"; onLateVectors?: (vecs: Float32Array[]) => void; authorize?: () => Promise<void> } = {},
   ): Promise<Float32Array[]> {
     const ref = this.#cfg.embedding;
     if (!ref) fail(400, "rawrag_unconfigured", "未配置 Embedding 模型。");
     const safeTexts = texts.map((t) => this.#sanitize(t) || " ");
     const resolved = await this.#resolveRef("embedding", ref);
+    await opts.authorize?.();
     if (resolved.kind === "local") {
       return this.local.embed(resolved.presetId, safeTexts, inputType, {
         ...(opts.softDeadline ? { softTimeoutMs: timeoutMs } : { timeoutMs }),
         priority: opts.priority,
         onLateVectors: opts.onLateVectors,
+        authorize: opts.authorize,
       });
     }
     if (resolved.kind === "provider") {
@@ -522,16 +538,18 @@ export class RawRagService {
     documents: readonly string[],
     topN: number,
     timeoutMs: number,
-    opts: { softDeadline?: boolean } = {},
+    opts: { softDeadline?: boolean; authorize?: () => Promise<void> } = {},
   ): Promise<RawRagRerankHit[]> {
     const ref = this.#cfg.rerank;
     if (!ref) return [];
     const safeQuery = this.#sanitize(query);
     const safeDocs = documents.map((d) => this.#sanitize(d));
     const resolved = await this.#resolveRef("rerank", ref);
+    await opts.authorize?.();
     if (resolved.kind === "local") {
       return this.local.rerank(resolved.presetId, safeQuery, safeDocs, {
         topN,
+        authorize: opts.authorize,
         ...(opts.softDeadline ? { softTimeoutMs: timeoutMs } : { timeoutMs }),
       });
     }
@@ -543,29 +561,35 @@ export class RawRagService {
 
   async embedQueryForRecall(
     query: string,
-    opts: { timeoutMs: number; softDeadline?: boolean },
+    opts: { timeoutMs: number; softDeadline?: boolean; accessKey?: string; authorize?: () => Promise<void> },
   ): Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined> {
     if (!this.isEnabled() || this.#isBreakerOpen("embedding")) return undefined;
     const modelKey = this.#activeModelKey();
     const clean = this.#sanitize(query);
     if (!modelKey || !clean) return undefined;
-    const cacheKey = `${modelKey}\0${clean}`;
+    const authorize = this.#guard(opts.authorize);
+    const cacheKey = createHash("sha256").update(JSON.stringify([modelKey, this.#d.getClearEpoch(), opts.accessKey, clean])).digest("hex");
     const cached = this.#queryCache.get(cacheKey);
-    if (cached) return { queryVector: cached, embeddingModel: modelKey };
+    if (cached) {
+      await authorize();
+      return { queryVector: cached, embeddingModel: modelKey };
+    }
     if (this.#cfg.embedding?.source === "local" && this.#cfg.embedding.presetId) {
       const st = await this.local.getStatus("embedding", this.#cfg.embedding.presetId);
       if (st.state !== "ready") return undefined;
     }
     try {
       const vecs = await this.#embedRaw([clean], "query", opts.timeoutMs, {
+        authorize,
         softDeadline: opts.softDeadline ?? true,
         priority: "interactive",
         onLateVectors: (lateVecs) => {
-          if (lateVecs[0] && this.#activeModelKey() === modelKey) this.#cacheQueryVector(cacheKey, lateVecs[0]);
+          if (!opts.authorize && lateVecs[0] && this.isEnabled() && this.#activeModelKey() === modelKey) this.#cacheQueryVector(cacheKey, lateVecs[0]);
         },
       });
       const vec = vecs[0];
       if (!vec) return undefined;
+      await authorize();
       this.#recordSuccess("embedding");
       this.#cacheQueryVector(cacheKey, vec);
       return { queryVector: vec, embeddingModel: modelKey };
@@ -583,6 +607,7 @@ export class RawRagService {
     topN: number,
     timeoutMs: number,
     softDeadline = true,
+    authorize?: () => Promise<void>,
   ): Promise<RawRagRerankHit[] | undefined> {
     if (!this.isEnabled() || !this.#cfg.rerank || this.#isBreakerOpen("rerank") || !docs.length) return undefined;
     if (this.#cfg.rerank.source === "local" && this.#cfg.rerank.presetId) {
@@ -590,7 +615,9 @@ export class RawRagService {
       if (st.state !== "ready") return undefined;
     }
     try {
-      const hits = await this.#rerankRaw(query, docs, topN, timeoutMs, { softDeadline });
+      const guard = this.#guard(authorize);
+      const hits = await this.#rerankRaw(query, docs, topN, timeoutMs, { softDeadline, authorize: guard });
+      await guard();
       this.#recordSuccess("rerank");
       return hits;
     } catch (err) {
@@ -625,8 +652,10 @@ export class RawRagService {
     input: RawRagHistoryCandidateInput,
   ): Promise<Array<HistoryCandidate & { position: number; semantic: boolean; windowEids?: number[] }> | undefined> {
     if (!this.isEnabled() || input.expired?.()) return undefined;
-    const isDeep = input.mode === "search";
+    const isDeep = input.mode === "search" && !input.expired;
+    const authorize = this.#guard(input.authorize);
     const emb = await this.embedQueryForRecall(input.query, {
+      authorize, accessKey: input.accessKey,
       timeoutMs: isDeep ? 4_000 : 450,
       softDeadline: true,
     });
@@ -725,12 +754,20 @@ export class RawRagService {
       const missing = merged.filter((m) => !m.item.text).map((m) => ({
         cid: m.item.cid, eid: m.item.eid, position: m.item.position,
       }));
-      const previews = missing.length ? this.#d.historyIndex.previewTexts(missing) : new Map<number, string>();
+      const previews = missing.length ? this.#d.historyIndex.previewTexts(missing, true) : new Map<number, string>();
       const docs = merged.map((m) => formatDocForRerank(
-        m.item.text ?? previews.get(m.item.eid) ?? "",
+        m.item.text || previews.get(m.item.eid) || "",
         { createdAt: m.item.created, role: m.item.role },
       ));
-      const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 12_000 : 1_000, true);
+      // Revalidate each window against the transcript before handing any text to
+      // a provider. Queued local RPCs and late results also recheck the grant.
+      let checked = false;
+      const reranked = await this.#tryRerank(input.query, docs, merged.length, isDeep ? 12_000 : 1_000, true, async () => {
+        if (!checked) await input.authorize?.(merged.map(m => m.item));
+        checked = true;
+        await authorize();
+      });
+      await authorize();
       if (reranked?.length) {
         const fused = fuseRerankAndRrf(merged, reranked, {
           mode: input.mode,
@@ -781,7 +818,9 @@ export class RawRagService {
           if (!chunks.length) break;
           let vecs: Float32Array[];
           try {
-            vecs = await this.#embedRaw(chunks.map((c) => c.text), "document", 30_000, { priority: "background" });
+            const authorize = this.#guard(() => this.#d.authorizeHistoryIndex?.(chunks) ?? Promise.resolve());
+            vecs = await this.#embedRaw(chunks.map((c) => c.text), "document", 30_000, { priority: "background", authorize });
+            await authorize();
             this.#recordSuccess("embedding");
           } catch (err) {
             if (!isNonBreakerLocalError(err)) this.#recordFailure("embedding", err);
@@ -803,7 +842,7 @@ export class RawRagService {
           if (!mems.length) break;
           let vecs: Float32Array[];
           try {
-            vecs = await this.#embedRaw(mems.map((m) => m.content), "document", 30_000, { priority: "background" });
+            vecs = await this.#embedRaw(mems.map((m) => m.content), "document", 30_000, { priority: "background", authorize: this.#guard() });
             this.#recordSuccess("embedding");
           } catch (err) {
             if (!isNonBreakerLocalError(err)) this.#recordFailure("embedding", err);

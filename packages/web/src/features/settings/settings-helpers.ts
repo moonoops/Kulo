@@ -71,7 +71,8 @@ export function getModelThinkingLevels(
 export function modelEffortOptions(model: ProviderModelItem | undefined): Array<{ value: ThinkingEffort; label: string }> {
   if (model?.reasoning === false || model?.thinkingEnabled === false) return [{ value: "off", label: translate("关闭", "Off") }];
   if (model?.thinkingLevels?.length) return model.thinkingLevels.map((lvl) => ({ value: lvl.id, label: lvl.label }));
-  return EFFORT_OPTIONS.filter((opt) => !model || model.supportedThinkingLevels.includes(opt.value))
+  return EFFORT_OPTIONS.filter((opt) => !model || (model.supportedThinkingLevels.includes(opt.value)
+    && model.thinkingLevelMap?.[opt.value as BuiltinThinkingEffort] !== null))
     .map((opt) => ({ ...opt, label: settingsBuiltinLabel(opt.label) }));
 }
 export function clampModelEffort(effort: ThinkingEffort, model: ProviderModelItem): ThinkingEffort {
@@ -132,6 +133,17 @@ export const SUBSCRIPTION_PROVIDERS = [
   { id: "radius", label: "Radius" },
 ] as const;
 
+export function suggestConnectionName(base: string, names: readonly string[]) {
+  const taken = new Set(names.map((name) => name.trim().toLowerCase()));
+  let name = base, index = 1;
+  while (taken.has(name.toLowerCase())) name = `${base} ${++index}`;
+  return name;
+}
+
+export function subscriptionLabel(p: ProviderCatalogItem) {
+  return p.name?.trim() || SUBSCRIPTION_PROVIDERS.find((s) => s.id === (p.oauthProviderId ?? p.id))?.label || p.id;
+}
+
 export const MODALITIES: Array<{ value: ModelModality; label: string }> = [
   { value: "text", label: "文本" }, { value: "image", label: "图片" },
   { value: "audio", label: "音频" }, { value: "video", label: "视频" }, { value: "pdf", label: "PDF" },
@@ -156,14 +168,6 @@ export function normalizeWireForApi(wire: string, api: CustomProviderApi): strin
   const lower = wire.trim().toLowerCase();
   if (isGoogleApi(api) && !GOOGLE_WIRE_EFFORTS.has(lower)) return "high";
   return lower || "medium";
-}
-export function allocateCustomProviderId(rawBase: string, existingIds: Set<string>, builtinIds: Set<string>): string {
-  let slug = rawBase.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "custom";
-  if (slug === "kulo-gateway" || builtinIds.has(slug)) slug = `api-${slug}`;
-  if (!existingIds.has(slug) && !builtinIds.has(slug)) return slug;
-  let i = 2;
-  while (existingIds.has(`${slug}-${i}`) || builtinIds.has(`${slug}-${i}`)) i += 1;
-  return `${slug}-${i}`;
 }
 export interface ProviderModelGroup {
   providerId: string;
@@ -266,6 +270,11 @@ export function countConfiguredModelsForProvider(
   return list ? new Set(list.map((m) => m.id).filter(Boolean)).size : (buildProviderModelGroups(modelValue, providers).find((g) => g.providerId === providerId)?.models.length ?? 0);
 }
 
+export function hasSubscriptionPresets(p: ProviderCatalogItem): boolean {
+  return p.builtin && p.authenticated && p.authType === "oauth"
+    && p.modelCatalogSource === "preset" && p.supportsModelDiscovery === false;
+}
+
 export function buildProviderModelGroups(
   modelValue: KuloSettingsView["blocks"]["model"]["value"], providers: ProviderCatalogItem[],
 ): ProviderModelGroup[] {
@@ -280,14 +289,14 @@ export function buildProviderModelGroups(
       return isConversationModel(item) ? [item] : [];
     });
   };
-  const pushSub = (p: ProviderCatalogItem, label: string) => {
+  const pushSub = (p: ProviderCatalogItem) => {
     if (!p.authenticated || p.authType !== "oauth" || seenProviders.has(p.id)) return;
     seenProviders.add(p.id);
     const configured = p.configuredModels ?? collect(p.id, modelValue.subscriptionModels?.[p.id]);
     const configuredIds = new Set(configured.map((m) => m.id));
-    const catalog = p.modelCatalogSource === "preset" ? [] : p.models;
+    const catalog = p.modelCatalogSource !== "preset" || hasSubscriptionPresets(p) ? p.models : [];
     const models = [...configured, ...catalog.filter((m) => !configuredIds.has(m.id))].filter(isConversationModel);
-    if (models.length > 0) groups.push({ providerId: p.id, label, models });
+    if (models.length > 0) groups.push({ providerId: p.id, label: subscriptionLabel(p), models });
   };
   if (!modelValue.gatewayDisabled) {
     seenProviders.add("kulo-gateway");
@@ -300,9 +309,9 @@ export function buildProviderModelGroups(
   }
   for (const sub of SUBSCRIPTION_PROVIDERS) {
     const cat = byId.get(sub.id);
-    if (cat) pushSub(cat, sub.label);
+    if (cat) pushSub(cat);
   }
-  for (const p of providers) if (p.builtin && !p.isGateway) pushSub(p, p.name);
+  for (const p of providers) if (p.builtin && !p.isGateway) pushSub(p);
   const labels = distinctLabels(groups, g => g.label, g => g.providerId);
   return groups.map(g => ({ ...g, label: labels.get(g.providerId)! }));
 }

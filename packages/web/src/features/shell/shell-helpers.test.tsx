@@ -5,6 +5,7 @@ import { deferred, findElements, renderWithHooks, resetReactHarness, visibleText
 import { setLanguage } from "../../kulo-i18n";
 import { transitionSettingsLayout as trans } from "./settings-transition";
 import { TopicContextMenu } from "./topic-context-menu";
+import { useSettingsRailCollapsed } from "./use-workbench-state";
 import {
   clampRailWidth as clampW, computeRightRailBounds as bounds, defaultSettingsRailWidth as defW, parseRailWidthPreference as parseW, readSettingsRailWidth as readW,
   RESIZE_KEYBOARD_LARGE_STEP as LARGE, RESIZE_KEYBOARD_STEP as STEP, SETTINGS_RAIL_MAX_WIDTH as MAX, SETTINGS_RAIL_MIN_WIDTH as MIN, SETTINGS_RAIL_WIDTH_STORAGE_KEY as KEY,
@@ -71,6 +72,37 @@ it("TopicContextMenu ACP & rail resize", () => {
     writeW(null);
     return true;
   })()], [null, true]);
+});
+
+it.each(["Macintosh; Intel Mac OS X", "X11; Linux x86_64"])("defaults the settings chat to closed on %s and remembers subsequent toggles", (platform) => {
+  vi.stubGlobal("navigator", { userAgent: `Mozilla/5.0 (${platform}) Electron/45.3.3` });
+  const oldKey = "kulo:settings-right-collapsed";
+  const chatKey = "kulo:right-collapsed";
+  const stored = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => stored.set(k, v) });
+  const mount = () => {
+    resetReactHarness();
+    return renderWithHooks(useSettingsRailCollapsed);
+  };
+  expect(mount()[0]).toBe(true);
+  expect(stored.size).toBe(0);
+  stored.set(oldKey, "false");
+  stored.set(chatKey, "false");
+  const [collapsed, toggle] = mount();
+  expect(collapsed).toBe(true);
+  toggle((c) => !c);
+  expect(renderWithHooks(useSettingsRailCollapsed)[0]).toBe(false);
+  const [collapsedAfterReload, close] = mount();
+  expect(collapsedAfterReload).toBe(false);
+  close(true);
+  renderWithHooks(useSettingsRailCollapsed);
+  expect(mount()[0]).toBe(true);
+  expect([stored.get(oldKey), stored.get(chatKey)]).toEqual(["false", "false"]);
+});
+
+it("keeps the previous settings chat default on other platforms", () => {
+  vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Windows NT 10.0) Electron/45.3.3" });
+  expect(renderWithHooks(useSettingsRailCollapsed)[0]).toBe(false);
 });
 
 it("settings transitions", async () => {

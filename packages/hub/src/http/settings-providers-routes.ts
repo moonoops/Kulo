@@ -201,6 +201,7 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/settings/:block", (c) => {
     const block = c.params.block! as P.SettingsBlockName;
     if (!VALID_BLOCKS.has(block)) return jsonResponse(404, { error: `Unknown settings block '${block}'` });
+    if (block === "roles") return jsonResponse(409, { code: "legacy_roles_retired", error: "请升级客户端，在 Agent 设置中选择成员与模型。" });
     if (block === "executor" && c.body.value && typeof c.body.value === "object" && Object.hasOwn(c.body.value, "executionTrustMode")) {
       const reqMode = (c.body.value as Record<string, unknown>).executionTrustMode;
       const curMode = c.hub.getSettingsView().blocks.executor.value.executionTrustMode;
@@ -280,7 +281,14 @@ const router = createHubRouter<HubHttpRouteContext>([
   }), { json: "any" }],
   ["DELETE", "/api/providers/:id/auth", async (c) => ({ ok: true, provider: await c.hub.logoutProvider(c.params.id!) })],
   ["POST", "/api/providers/:id/refresh", async (c) => ({ provider: await c.hub.refreshProviderModels(c.params.id!) })],
-  ["POST", "/api/providers/:id/oauth/start", async (c) => ({ session: await c.hub.startProviderOAuth(c.params.id!) })],
+  ["POST", "/api/providers/:id/rename", async (c) => ({
+    ok: true, provider: await c.hub.renameSubscription(c.params.id!, reqStr(c.body.name, c.err, 80).trim()),
+  }), { keys: ["name"] }],
+  ["POST", "/api/providers/:id/oauth/start", async (c) => ({
+    session: await c.hub.startProviderOAuth(c.params.id!, compact({
+      create: optBool(c.body.create, c.err), name: optStr(c.body.name, c.err),
+    })),
+  }), { keys: ["create", "name"] }],
 ]);
 
 export async function handleSettingsProvidersRoutes(ctx: HubHttpRouteContext): Promise<boolean> {

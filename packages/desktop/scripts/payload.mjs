@@ -470,6 +470,14 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   const protocol = await pkgRoot(createRequire(hb("package.json")), "@kulo/protocol"), root = await fs.realpath(stage);
   check([hub, envPkg, recovery, cli, protocol].every((d) => contained(root, d)), "部署的工作区依赖指向安装包外部。");
 
+  const cipher = await pkgRoot(createRequire(hb("package.json")), "better-sqlite3-multiple-ciphers");
+  const prebuilds = join(cipher, "prebuilds");
+  check(contained(root, cipher), "加密数据库运行时指向安装包外部。");
+  assertDirNoLink(await fs.lstat(prebuilds), "加密数据库运行时目录无效。");
+  const targets = new Set([`${plat}-${arch}.node`, ...(plat === "linux" ? [`linuxmusl-${arch}.node`] : [])]);
+  for (const target of targets) await assertRegularFile(join(prebuilds, target));
+  for (const name of await fs.readdir(prebuilds)) if (!targets.has(name)) await rmForce(join(prebuilds, name));
+
   await preserveConnectorBroker(stage, {
     workspaceRoot: srcRoot, basePayloadRoot: opts.basePayloadRoot, platform: plat, arch,
     required: Boolean(opts.requireConnector), verifyManifest: Boolean(opts.verifyConnectorManifest),
@@ -616,6 +624,8 @@ export async function runPackagedSmokeTest(nodePath, appDir, runtimeDir, opts = 
     "const { createRequire } = await import('node:module'); const { join } = await import('node:path'); const { pathToFileURL } = await import('node:url');",
     "await import('@kulo/hub');",
     "const hubEntry = createRequire(join(process.cwd(), 'package.json')).resolve('@kulo/hub');",
+    "const Cipher = createRequire(hubEntry)('better-sqlite3-multiple-ciphers'); const db = new Cipher(':memory:');",
+    "db.pragma('cipher=sqlcipher'); if (db.pragma('cipher', {simple:true}) !== 'sqlcipher') throw new Error('加密数据库自检失败。'); db.close();",
     "const piImagesNode = createRequire(hubEntry).resolve('@earendil-works/pi-durable/images/pi-images/node');",
     "const { createNodePiImages } = await import(pathToFileURL(piImagesNode).href);",
     "const piImages = await createNodePiImages({ worker: false, idleMs: 0 });",

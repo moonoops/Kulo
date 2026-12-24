@@ -498,7 +498,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       const srv = await startExternalAgentMcp({
         runId, taskId, runEpoch: 1, cwd, allowSubagents, memoryEnabled: true, memoryMode: "builtin",
         browserPoolEnabled: true, desktopEnabled: true, androidAvailable,
-        enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_collab_call", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"],
+        enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_agents", "kulo_request_collaboration", "kulo_collab_call", "kulo_memory_ingest", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"],
         handler: (inv) => cap.getExt()({ ...inv, envId: "local" }),
       });
       registerCleanup(() => srv.close());
@@ -583,16 +583,20 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       (await tx.doc(KuloStateDoc)).tickets["T-PROJ"]!.grantRevision = projA.grantRevision;
     }, BG);
 
-    // Collab call: dispatch, depth=2 limit, cycle detection
-    const dispSpy = vi.spyOn(hub._rt.ticketDispatch, "dispatchTicket").mockResolvedValue({ id: "T-SUB", status: "queued" } as never);
-    const okCollab = await mcProj.call("kulo_collab_call", { request_id: "col-1", agent_id: "checker", goal: "Review diff", mode: "sync_wait" });
-    expect(okCollab.json.id).toBe("T-SUB");
-    expect(dispSpy).toHaveBeenCalled();
-
+    // Even a restored external task with allowSubagents may not create work.
+    const dispSpy = vi.spyOn(hub._rt.ticketDispatch, "dispatchTicket");
     const mcDep = await startWorkerMcp("T-DEP2", wDepth.runId, wDepth.ws, true);
-    expect((await mcDep.call("kulo_collab_call", { request_id: "col-d", agent_id: "checker", goal: "Too deep" })).isError).toBe(true);
     const mcCyc = await startWorkerMcp("T-CYC", wCycle.runId, wCycle.ws, true);
-    expect((await mcCyc.call("kulo_collab_call", { request_id: "col-c", agent_id: "checker", goal: "Cycle" })).isError).toBe(true);
+    for (const session of [mcProj, mcDep, mcCyc]) {
+      const tools = await session.list();
+      expect(tools).not.toContain("kulo_memory_ingest");
+      expect((await session.call("kulo_memory_ingest", { title: "fact", content: "skip" })).error?.code).toBe(-32602);
+      for (const name of ["kulo_agents", "kulo_collab_call", "kulo_request_collaboration"]) {
+        expect(tools).not.toContain(name);
+        expect((await session.call(name, { request_id: "col-1", agent_id: "checker", goal: "Review diff" })).error?.code).toBe(-32602);
+      }
+    }
+    expect(dispSpy).not.toHaveBeenCalled();
 
     // kulo_task_report: secret rejection + clean proposed_facts + staged file
     expect((await mcProj.call("kulo_task_report", {
@@ -758,7 +762,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     }
   });
 
-  it("4. Main Brain dispatch fixes: default-role routing, workspace_dir/mode, staged diff/apply, inline delivery, worker auto-perm & prelaunch reject", async () => {
+  it("4. Main Brain dispatch fixes: member routing, project binding, staged diff/apply, inline delivery, worker auto-perm & prelaunch reject", async () => {
     const dir = useTempDir("kulo-020-dispatch-");
     const projDir = j(dir, "proj-alpha");
     const subDir = j(projDir, "packages", "api");
@@ -766,7 +770,6 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     writeFile(j(projDir, "app.ts"), "export const v = 1;\n");
     const outsideDir = useTempDir("kulo-020-outside-");
 
-    const stagedCloneDir = j(dir, "staged-clone");
     const cap = captureHandlers();
     const fx = await createHubFixture({
       enableLocalEnv: true,
@@ -796,13 +799,19 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       const cfg = await tx.doc(KuloSettingsDoc);
       cfg.externalClients = {
         "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1, models: [], updatedAt: 1 },
-        "opencode:local": { id: "opencode:local", kind: "opencode", envId: "local", verifiedAt: 1, models: [], updatedAt: 1 },
-        "antigravity:local": { id: "antigravity:local", kind: "antigravity", envId: "local", label: "Agy Local", verifiedAt: 1, models: [], updatedAt: 1 },
+        "opencode:local": { id: "opencode:local", kind: "opencode", envId: "local", verifiedAt: 1, models: [{ id: "test-oc", name: "OC" }], updatedAt: 1 },
+        "antigravity:local": { id: "antigravity:local", kind: "antigravity", envId: "local", label: "Agy Local", verifiedAt: 1, models: [{ id: "test-agy", name: "AGY" }], updatedAt: 1 },
       };
-      cfg.model.mainBrain = { enabled: true, provider: "acp:hermes", posture: "federated_os" };
+      cfg.model.mainBrain = { provider: "acp:antigravity", clientId: "antigravity:local", modelId: "test-agy", thinkingLevel: "medium" };
     }, BG);
     await hub._applyLiveSettings((await hub.harness.snapshot(KuloSettingsDoc, BG))!, BG);
 
+    const alt = await hub.collaboration.saveAgent({
+      name: "Editor", instructions: "Maintains test code\nPrivate second line", memory: "private-only",
+      assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+        provider: "acp:opencode", clientId: "opencode:local", modelId: "test-oc", thinkingLevel: "medium",
+      } },
+    });
     const proj = await hub.projects.create({ commandId: "p-disp-1", name: "Alpha", deviceId: "local", workspaceDir: projDir }, BG);
     const localRoot = hub.envManager.getEnvDescriptor("local")!.rootDir!;
     const managedSub = j(localRoot, "scratch-work");
@@ -817,13 +826,15 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     };
     const stagedDiffDetail = { ...stagedDiffSummary, diff: stagedDiffSummary.unifiedPreview };
     const runs = new Map<string, any>();
+    const snapshot = async (id: string) => (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[id]!;
     vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
       if (req.operation === "run") {
         if (mode === "prelaunch_reject") {
           throw new Error("Previous execution cleanup is pending for this workspace");
         }
+        const stagedCloneDir = j((await snapshot(req.taskId)).scratchDir!, "staged");
         const run: any = {
-          id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+          id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind, confirmedModelId: req.modelId,
           state: mode === "fast_ready" ? "completed" : mode === "perm_auto" ? "waiting" : "running",
           text: mode === "fast_ready" ? "Fast inline worker answer" : "",
           events: [],
@@ -886,53 +897,72 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     registerCleanup(() => mbMcp.close());
     const cli = mcpClient(mbMcp.server.url, mbMcp.server.headers[0]!.value);
 
-    // 4A. Explicit agent wins even when a default external role exists and task_kind is omitted
+    // 4A. Get the eligible member on demand, with neither private notes nor connection details.
+    const directory = await cli.call("kulo_tasks", { action: "members" });
+    expect(directory.json.members).toEqual([{ id: alt.id, name: "Editor", duty: "Maintains test code", available: true }]);
+    expect(directory.text).not.toMatch(/private-only|second line|opencode:local|test-oc/);
     const dAlt = await cli.call("kulo_dispatch", {
-      goal: "Update helper function", agent: "ext-alt", project_id: proj.id, inline_wait_ms: 0,
+      goal: "Update helper function", member_id: alt.id, project_id: proj.id, inline_wait_ms: 0,
     });
-    if (dAlt.isError) throw new Error(dAlt.text); expect(dAlt.isError).toBe(false);
-    expect(dAlt.json.ticket.role).toBe("ext-alt");
+    expect(dAlt.isError, dAlt.text).toBe(false);
+    expect(dAlt.json.task_id).toBe(dAlt.json.ticket.id);
+    expect(dAlt.json.background_running).toBe(true);
+    expect((await snapshot(dAlt.json.task_id)).memberExecution).toMatchObject({ memberId: alt.id, authorId: "kulo", mode: "delegated" });
+    expect((await snapshot(dAlt.json.task_id)).externalExecution).toMatchObject({ clientId: "opencode:local", modelId: "test-oc", allowSubagents: false });
 
-    // 4B. Connected external client id (raw) is directly dispatchable and wins over defaults
-    const dRawCli = await cli.call("kulo_dispatch", {
-      goal: "Inspect logs", agent: "antigravity:local", read_only: true, inline_wait_ms: 0,
-    });
-    expect(dRawCli.isError).toBe(false);
-    expect(dRawCli.json.ticket.role).toBe("client:antigravity:local");
+    // 4B. A raw connection / legacy role is never an agent and cannot override a model.
+    for (const old of [{ agent: "ext-alt" }, { agent: "antigravity:local" }, { member_id: alt.id, model_id: "test-agy" }, { member_id: "ext-default" }]) {
+      expect((await cli.call("kulo_dispatch", { goal: "No-op", ...old })).isError).toBe(true);
+    }
+    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(1);
+    for (const action of ["inspect", "diff", "apply", "steer", "stop"]) {
+      const missing = await cli.call("kulo_tasks", { action });
+      expect(missing.isError).toBe(true);
+      expect(missing.text).toContain("task_id");
+    }
+    const status = await cli.call("kulo_tasks", { action: "status" });
+    expect(status.json.tickets[0].task_id).toBe(dAlt.json.task_id);
 
-    // 4C. Omitted agent + omitted/general task_kind infers taskKind and matches default role (no 409)
+    // 4C. Even coding defaults to the speaker when no member is selected.
     const dInf = await cli.call("kulo_dispatch", {
       goal: "Implement unit test suite", task_kind: "general", project_id: proj.id, inline_wait_ms: 0,
     });
-    expect(dInf.isError).toBe(false);
-    expect(dInf.json.ticket.role).toBe("ext-default");
+    expect(dInf.isError, dInf.text).toBe(false);
+    expect((await snapshot(dInf.json.task_id)).memberExecution).toMatchObject({ memberId: "kulo", mode: "self" });
 
-    // 4D. workspace_dir binds to authorized project (subdir) + validates workspace_mode + rejects unauthorized/protected dirs
+    // 4D. Bind projects by ID, validate mode and reject all raw paths, including authorized subdirectories.
     const dWsProj = await cli.call("kulo_dispatch", {
-      goal: "Edit api route", agent: "ext-alt", workspace_dir: subDir, workspace_mode: "staged", inline_wait_ms: 0,
+      goal: "Edit api route", member_id: alt.id, project_id: proj.id, workspace_mode: "staged", inline_wait_ms: 0,
     });
     expect(dWsProj.isError).toBe(false);
     expect(dWsProj.json.ticket.projectId).toBe(proj.id);
 
     const dWsDirectSandboxed = await cli.call("kulo_dispatch", {
-      goal: "Edit directly", agent: "ext-alt", workspace_dir: projDir, workspace_mode: "direct", inline_wait_ms: 0,
+      goal: "Edit directly", member_id: alt.id, project_id: proj.id, workspace_mode: "direct", inline_wait_ms: 0,
     });
     expect(dWsDirectSandboxed.isError).toBe(true);
     expect(dWsDirectSandboxed.text).toMatch(/staged|direct/);
 
     const dWsManaged = await cli.call("kulo_dispatch", {
-      goal: "Write temp output", agent: "ext-alt", workspace_dir: managedSub, inline_wait_ms: 0,
+      goal: "Write temp output", member_id: alt.id, workspace_dir: managedSub, inline_wait_ms: 0,
     });
-    expect(dWsManaged.isError).toBe(false);
+    expect(dWsManaged.isError).toBe(true);
+    expect(dWsManaged.text).toContain("project_id");
+    expect((await cli.call("kulo_dispatch", { goal: "No-op", workspace_dir: subDir })).isError).toBe(true);
+    const scratch = await cli.call("kulo_dispatch", {
+      goal: "Write temp output", member_id: alt.id, inline_wait_ms: 0,
+    });
+    expect(scratch.isError, scratch.text).toBe(false);
+    expect(scratch.json.ticket.workspaceDir).not.toBe(managedSub);
 
     const dWsOutside = await cli.call("kulo_dispatch", {
-      goal: "Write outside", agent: "ext-alt", workspace_dir: outsideDir, inline_wait_ms: 0,
+      goal: "Write outside", member_id: alt.id, workspace_dir: outsideDir, inline_wait_ms: 0,
     });
     expect(dWsOutside.isError).toBe(true);
-    expect(dWsOutside.text).toMatch(/授权项目|根目录/);
+    expect(dWsOutside.text).toContain("project_id");
 
     const dWsProtected = await cli.call("kulo_dispatch", {
-      goal: "Read ssh", agent: "ext-alt", workspace_dir: "/Users/demo/.ssh", read_only: true, inline_wait_ms: 0,
+      goal: "Read ssh", member_id: alt.id, workspace_dir: "/Users/demo/.ssh", read_only: true, inline_wait_ms: 0,
     });
     expect(dWsProtected.isError).toBe(true);
 
@@ -946,7 +976,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
         ...tk.externalExecution!,
         runId: "r-staged-1",
         workspaceMode: "staged",
-        stagedCwd: j(dir, "staged-clone"),
+        stagedCwd: j(tk.scratchDir!, "staged"),
         stagedDiff: stagedDiffSummary,
       };
     }, BG);
@@ -957,7 +987,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const askRes = await cli.call("kulo_tasks", { action: "apply", task_id: stagedTid, ask_user: true });
     expect(askRes.isError).toBe(false);
     expect(askRes.json.status).toBe("awaiting_user_confirmation");
-    expect(askRes.json.message).toContain("kulo_tasks(action='apply')");
+    expect(askRes.json.message).toContain(`kulo_tasks(action='apply', task_id="${stagedTid}")`);
 
     const applyRes = await cli.call("kulo_tasks", { action: "apply", task_id: stagedTid });
     expect(applyRes.isError).toBe(false);
@@ -966,7 +996,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     expect(applyRes.json.appliedModified).toBeUndefined();
 
     // Clear earlier slow tickets so 4F/4G/4H have immediate free slots and no write conflicts on proj.id
-    for (const tid of [dAlt.json.ticket.id, dRawCli.json.ticket.id, dInf.json.ticket.id, dWsManaged.json.ticket.id]) {
+    for (const tid of [dAlt.json.ticket.id, dInf.json.ticket.id, scratch.json.ticket.id]) {
       await hub.stopTicket(tid, "cleanup before inline test", BG).catch(() => {});
     }
 
@@ -974,9 +1004,10 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     mode = "fast_ready";
     const beforeRelays = (await hub.rootConversation.entries({}, 200, undefined, BG)).items.filter((e) => WorkerRelayEntry.is(e)).length;
     const dInline = await cli.call("kulo_dispatch", {
-      goal: "Quick check", agent: "ext-alt", read_only: true, inline_wait_ms: 4_000,
+      goal: "Quick check", read_only: true, inline_wait_ms: 4_000,
     });
     expect(dInline.isError).toBe(false);
+    expect((await snapshot(dInline.json.task_id)).memberExecution?.mode).toBe("self");
     expect(dInline.json.inline_delivery).toMatchObject({ state: "ready", deliverable: "Fast inline worker answer" });
     const afterRelays = (await hub.rootConversation.entries({}, 200, undefined, BG)).items.filter((e) => WorkerRelayEntry.is(e)).length;
     expect(afterRelays).toBe(beforeRelays);
@@ -988,7 +1019,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     mode = "perm_auto";
     const enqueueRelaySpy = vi.spyOn(hub._rt.mainBrain!.runner, "enqueueRelay");
     const dPerm = await cli.call("kulo_dispatch", {
-      goal: "Edit app.ts in project", agent: "ext-alt", project_id: proj2.id, inline_wait_ms: 4_000,
+      goal: "Edit app.ts in project", project_id: proj2.id, inline_wait_ms: 4_000,
     });
     expect(dPerm.isError).toBe(false);
     expect(dPerm.json.inline_delivery?.deliverable).toBe("Resolved in-scope permission cleanly");
@@ -997,6 +1028,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
     // Pure policy checks for worker permission safety redlines
     const sampleTicket = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[dPerm.json.ticket.id]!;
+    const stagedCloneDir = j(sampleTicket.scratchDir!, "staged");
     expect(evaluateInScopeWorkerPermission(sampleTicket, {
       id: "p-exec", title: "Run rm -rf", toolKind: "execute", locations: [j(stagedCloneDir, "app.ts")],
       choices: [{ id: "allow-once", label: "Allow once", kind: "allow_once" }],
@@ -1063,7 +1095,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     // 4H. Deterministic prelaunch rejection clears runId and fails cleanly with real error (not "Run not found" / stuck waiting)
     mode = "prelaunch_reject";
     const dRej = await cli.call("kulo_dispatch", {
-      goal: "Trigger prelaunch conflict", agent: "ext-alt", read_only: true, inline_wait_ms: 0,
+      goal: "Trigger prelaunch conflict", member_id: alt.id, read_only: true, inline_wait_ms: 0,
     });
     expect(dRej.isError).toBe(false);
     const rejTid = dRej.json.ticket.id as string;
@@ -1113,7 +1145,12 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       envCapabilities: ["external-agent-structured-dispatch-v1"],
       livingSummary: "Unique Living Summary Marker",
     });
-    expect(workerRunReq.prompt).toContain("Unique Living Summary Marker");
+    expect(workerRunReq.prompt).not.toContain("Unique Living Summary Marker");
+    const historical = buildExternalAgentRunRequest({
+      ticket: { ...sampleTicket, memberExecution: undefined }, runEpoch: 1, runId: "r-old", isResumingNativeSession: false,
+      materialized: [], hasConnections: false, memoryEnabled: true, livingSummary: "Historical scope",
+    });
+    expect(historical.prompt.split("Historical scope")).toHaveLength(2);
     expect(workerRunReq.livingSummary).toBeUndefined();
   });
 });

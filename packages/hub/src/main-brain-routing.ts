@@ -4,10 +4,13 @@ import * as P from "@kulo/protocol";
 import { compact } from "./core/validation.js";
 import type { MainBrainRunnerDeps, MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
 import * as DS from "./main-brain-delta-sync.js";
+import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { MainBrainScopeError } from "./main-brain-scope.js";
 import { isDetachedOwner, getMainBrainBinding } from "./main-brain-state.js";
 import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
+import { workspacePrompt } from "./workspace-context.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 
 export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, requestId?: string) {
@@ -24,7 +27,10 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     const pending = !detached && !requestId && topic && Object.values(st.tickets ?? {})
       .filter(t => t.originConversationId === cid && t.projectId === (topic.projectId ?? undefined) && isTicketUnfinished(t))
       .slice(0, 4).map(t => t.id);
-    return cloneDurable({ mb: route?.mainBrain, prev, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
+    const memory = await tx.doc(BuiltinMemoryDoc);
+    const workspace = workspacePrompt(st, cid, d.getSettings().presentation?.agentName, "chat", memory.enabled && !memory.unverifiedReplica);
+    if (workspace.author && st.workspaceReplies?.[String(cid)]) workspace.author = st.workspaceReplies[String(cid)]!.author;
+    return cloneDurable({ mb: route?.mainBrain, workspace, prev, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }
 
@@ -76,20 +82,6 @@ export async function mainSkillBundles(d: MainBrainRunnerDeps, settings: MainBra
   return paths.filter(p => typeof p === "string" && path.isAbsolute(p) && !p.split(/[\\/]/).includes(".."));
 }
 
-export function hasVerifiedExternalWorkers(roles?: Readonly<Record<string, P.RolePreset>>): boolean {
-  return Object.values(roles ?? {}).some((r) => r.enabled !== false && Boolean(r.external?.verifiedAt));
-}
-export function resolveEffectiveMainBrainPosture(
-  kind: P.ExternalAgentKind,
-  explicitPosture: P.MainBrainPosture | undefined,
-  roles?: Readonly<Record<string, P.RolePreset>>,
-  postureExplicit?: boolean,
-): P.MainBrainPosture {
-  if (explicitPosture && (postureExplicit ?? true)) return explicitPosture;
-  if (kind === "hermes" && hasVerifiedExternalWorkers(roles)) return "isolated_brain";
-  return explicitPosture ?? P.mainBrainPostureForKind(kind);
-}
-
 export function selectMainClient(
   deps: MainBrainRunnerDeps,
   settings: MainBrainSettingsSlice,
@@ -120,7 +112,7 @@ export async function prewarmMainClient(deps: MainBrainRunnerDeps, envId?: strin
   })();
   if (!resolvedBinding) return undefined;
   const targetEnvId = envId ?? resolvedBinding.envId;
-  const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, settings.roles, mb?.postureExplicit === true);
+  const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, mb?.postureExplicit === true);
   const safeSkillBundles = await mainSkillBundles(deps, settings, targetKind);
   const envDesc = deps.envManager.getEnvDescriptor(targetEnvId);
   const prewarmCwd = posture === "federated_os"

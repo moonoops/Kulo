@@ -13,7 +13,7 @@ import {
 } from "@kulo/protocol";
 import { buildRelayOuterApnsPayload } from "../packages/hub/src/apns-e2ee.js";
 import { ApnsRelaySender, type ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
-import type { ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
+import { ApnsPushRuntime, type ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
 import type { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
 import type { MobileConnectorStatus } from "../packages/hub/src/mobile-connector.js";
@@ -122,6 +122,26 @@ async function rtHarness(init: { tickets?: TicketCardView[]; topics?: TopicSumma
 }
 
 describe("Hub push routing", () => {
+  it("binds an encrypted group reply to its original membership only for compatible devices", async () => {
+    const group = mkTopic("design", { conversationId: 7, assistantRevision: 4,
+      collaboration: { kind: "topic", revision: 11, members: ["kulo", "coder"] } });
+    const h = await rtHarness({ topics: [group] });
+    await h.register("tablet");
+    h.runtime.setWorkspaceReplySupport("phone", true);
+    h.notify();
+    h.events.onTopics([{ ...group, collaboration: { kind: "topic", revision: 12, members: ["kulo"] } }]);
+    await h.flush();
+    const alerts = h.alerts();
+    is(alerts.length, 2);
+    eq(alerts.find(a => a.wire.relayToken === grant("phone").relayToken)?.inner.replyTarget,
+      { expectedConversationId: 7, expectedAssistantRevision: 4, expectedWorkspaceRevision: 11 });
+    expect(alerts.find(a => a.wire.relayToken === grant("tablet").relayToken)?.inner).not.toHaveProperty("replyTarget");
+    for (const { wire } of alerts) expect(JSON.stringify(wire)).not.toMatch(/replyTarget|expectedWorkspaceRevision|coder/);
+    h.runtime.setWorkspaceReplySupport("phone", false);
+    await h.send();
+    for (const { inner } of h.alerts().slice(2)) expect(inner).not.toHaveProperty("replyTarget");
+  });
+
   it("enforces fresh foreground sockets, preserves dial badges, and rejects stale/invalid presence", async () => {
     const h = await rtHarness();
     const s1 = { readyState: 1 };
@@ -318,6 +338,16 @@ describe("Hub push routing", () => {
 });
 
 describe("iPhone and Apple Watch notification routing", () => {
+  it("suppresses delayed notifications for replies already read, without suppressing a later reply", async () => {
+    const h = await rtHarness();
+    h.mobilePresence.report("phone", { topicReadAt: { design: epoch } });
+    h.clock.now = epoch + 1000;
+    await h.send({ messageAt: epoch });
+    expect(h.reqs()).toHaveLength(0);
+    await h.send({ messageAt: epoch + 1 });
+    expect(h.reqs()).toHaveLength(1);
+  });
+
   it.each(["WebSocket", "HTTPS"])("suppresses phone+Watch for foreground phone on %s", async (tr) => {
     const h = await rtHarness();
     await h.regWatch();
@@ -510,9 +540,14 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     rel.resolve();
     await q.flush();
     const k = e2eeKey("phone");
-    eq([peak, q.reqs().length, q.badge(), q.alerts().at(-1)?.inner.b], [2, 66, 66, "newest copy"]);
-    is(q.alerts().some((a) => a.wire.collapseIdHash === blindId("hub", "queued-0", k)), false);
-    is(q.alerts().filter((a) => a.wire.collapseIdHash === blindId("hub", "queued-64", k)).length, 1);
+    eq([peak, q.reqs().length, q.badge()], [2, 66, 66]);
+    // Two independent pushes can finish preparation in either order.
+    // Check every surviving ID and the exact payload of the replacement.
+    const delivered = q.alerts();
+    const retained = ["event-1", "event-2", ...Array.from({ length: 64 }, (_, i) => "queued-" + (i + 1))];
+    eq(delivered.map(a => a.wire.collapseIdHash).sort(), retained.map(id => blindId("hub", id, k)).sort());
+    const replaced = blindId("hub", "queued-64", k);
+    eq(delivered.filter(a => a.wire.collapseIdHash === replaced).map(a => a.inner.b), ["newest copy"]);
 
     const pDir = useTempDir("kulo-apns-prom-");
     const sDir = useTempDir("kulo-apns-stby-");
@@ -683,6 +718,21 @@ describe("APNs HTTP routes", () => {
     mo(JSON.parse(fs.readFileSync(rPath, "utf8")), { version: 1, enabled: true });
     const off = ApnsPushConfigViewSchema.parse(await jsonRes(push("config", "PUT", { pushRelayEnabled: false })));
     mo(off, { pushRelayEnabled: false, relayPolicy: { enabled: false }, contentPreview: "full" });
+  });
+
+  it("negotiates workspace alerts for only the requesting mobile device on register and reconnect", async () => {
+    const a = await pair("New phone");
+    const b = await pair("Earlier tablet");
+    const opt = vi.spyOn(ApnsPushRuntime.prototype, "setWorkspaceReplySupport");
+    try {
+      await jsonRes(mob(a, "register?workspaceReplies=1", "POST", { ...regFix, apnsToken: randomBytes(32).toString("hex") }, v2Hdr));
+      await jsonRes(mob(b, "status", "GET", undefined, v2Hdr));
+      await jsonRes(mob(a, "status?workspaceReplies=1", "GET", undefined, v2Hdr));
+      await jsonRes(mob(a, "status", "GET", undefined, v2Hdr));
+      eq(opt.mock.calls, [[a.deviceId, true], [b.deviceId, false], [a.deviceId, true], [a.deviceId, false]]);
+    } finally {
+      opt.mockRestore();
+    }
   });
 
   it("scopes registrations, evicts activities, purges unpairs, enforces test rate limits, and binds Watch", async () => {

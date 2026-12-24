@@ -19,6 +19,7 @@ import { fetchSearchPageAdapter, runSearchAdapter } from "./search-adapters.js";
 import { SEARCH_DEFAULT_URLS as DEFAULT_URLS, SEARCH_RETRYABLE as RETRYABLE } from "./search-mcp.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
 import { CoordinatorEventEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary } from "./state.js";
+import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { fetchWebPage } from "./web-content.js";
 
 const MAX_PLANS = 64, IS = "invalid_search", NATIVE_MSG = "旧原生搜索方案需要迁移到模型设置。";
@@ -554,10 +555,11 @@ export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineJsonT
   },
 });
 
-const isBoundary = (e: EntryRecord) => (UserEntry.is(e) && !isLegacyInternalUserEntry(e)) || e.kind === "kulo.user";
+const isBoundary = (e: EntryRecord) => e.kind === WORKSPACE_REPLY || (UserEntry.is(e) && !isLegacyInternalUserEntry(e)) || e.kind === "kulo.user";
 
 function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
-  if (isRecoveryInputBoundary(entry)) {
+  if (isRecoveryInputBoundary(entry) || entry.kind === WORKSPACE_REPLY) {
+    const workspaceAuthor = readWorkspaceAuthor(entry.data);
     const isCoord = CoordinatorEventEntry.is(entry) || isLegacyInternalUserEntry(entry);
     const rawData = isRecord(entry.data) ? entry.data : undefined;
     const sourceEntryKind = CoordinatorEventEntry.is(entry) && typeof rawData?.sourceEntryKind === "string"
@@ -573,7 +575,7 @@ function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
       })
       : isCoord
         ? compact({ ...(sourceEntryKind ? { sourceEntryKind } : {}) })
-        : undefined;
+        : workspaceAuthor ? { workspaceAuthor } : undefined;
     return compact({
       id: entry.id, conversationId: entry.conversationId,
       kind: isLegacyInternalUserEntry(entry) ? CoordinatorEventEntry.kind : entry.kind,

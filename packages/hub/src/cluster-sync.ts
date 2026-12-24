@@ -7,6 +7,7 @@ import { encryptClusterEnvelope, type ClusterEncryptedEnvelope, type ClusterNode
 import { ConnectionVaultError, LocalConnectionVault, createStandbyVaultNamespace, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
 import { SerialQueue, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
+import { copyDataKey, registerDataKey } from "./core/protected-sqlite.js";
 import * as S from "./cluster-sync-extras.js";
 
 export * from "./cluster-sync-extras.js";
@@ -135,7 +136,14 @@ export class ClusterSyncService {
     let snap = this.#latestSnap();
     if (!snap) { await this.flushNow(); snap = this.#latestSnap(); }
     if (!snap) syncErr(503, "sync_snapshot_unavailable", "同步快照尚未就绪。");
-    return this.#seal(snap.generation, nodeId, nonce, S.manifestEnvelopeResource(snap.manifest), pub, snap.manifest);
+    const { generation, manifest } = snap;
+    const key = copyDataKey(this.#o.stateDir);
+    if (!!key !== !!manifest.requiredCapabilities?.includes(S.CLUSTER_ENCRYPTED_SQLITE_CAPABILITY)) {
+      key?.fill(0);
+      syncErr(503, "sync_key_unavailable", "同步快照的数据库密钥不可用。");
+    }
+    const payload = key ? { ...manifest, dataKeyEnvelope: this.#seal(generation, nodeId, nonce, "sqlite-key", pub, key, true) } : manifest;
+    return this.#seal(generation, nodeId, nonce, S.manifestEnvelopeResource(manifest), pub, payload);
   }
 
   async serveSqlitePages(nodeId: string, nonce: string, body: { generation?: unknown; db?: unknown; pages?: unknown }): Promise<Env> {
@@ -199,7 +207,7 @@ export class ClusterSyncService {
   #pubKey(id: string) { return this.#o.resolveStandbyPublicKey(id) ?? syncErr(409, "standby_key_missing", "备用主机尚未上报加密公钥，请稍后重试。"); }
 
   #seal(generation: number, targetNodeId: string, requestNonce: string, resourceId: string, recipientX25519PublicKey: string, payload: unknown, zero = false) {
-    const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+    const plaintext = Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload), "utf8");
     try {
       return encryptClusterEnvelope({
         plaintext, hubId: this.#o.getHubId(), epoch: this.#o.getClusterEpoch(), generation,
@@ -232,6 +240,9 @@ export class ClusterSyncService {
     const gen = this.#meta.generation + 1, nextMeta: S.ClusterSyncMeta = { version: 1, generation: gen, vaultRevision: this.#meta.vaultRevision };
     const snapDir = join(this.#root, `gen-${gen}-${randomBytes(4).toString("hex")}`), filesDir = join(snapDir, "files");
     S.mkdir700(filesDir);
+    const key = copyDataKey(o.stateDir);
+    const release = key && registerDataKey(snapDir, key);
+    key?.fill(0);
     try {
       const vaultEntries = !dirty || dirty.has("vault") ? await o.readVaultEntries() : [...prev!.vaultEntries];
       const sqlite: S.ClusterSyncSqliteEntry[] = [];
@@ -239,7 +250,12 @@ export class ClusterSyncService {
         const dst = join(snapDir, db);
         if (dirty && !dirty.has(dbDirty(db))) {
           const p = prev!.manifest.sqlite.find((i) => i.name === db);
-          if (p) { S.linkOrCopyFile(join(prev!.dir, db), dst); sqlite.push({ ...p }); }
+          if (p) {
+            const source = join(prev!.dir, db);
+            if (release && db === "health.sqlite") fs.copyFileSync(source, dst, fs.constants.COPYFILE_FICLONE);
+            else S.linkOrCopyFile(source, dst);
+            sqlite.push({ ...p });
+          }
           continue;
         }
         const ok = db === "kulo.sqlite" ? await S.backupSnapshotSqlite(join(o.stateDir, db), dst) : await S.backupExtraSqlite(o, db, dst);
@@ -271,7 +287,7 @@ export class ClusterSyncService {
       this.#dirty = true;
       for (const k of allDirty || !prev ? ALL_DIRTY : consumed) this.#dk.add(k);
       S.rmrf(snapDir); throw e;
-    }
+    } finally { release?.(); }
   }
 
   #collectTier3(filesDir: string, nextMeta: S.ClusterSyncMeta): S.ClusterSyncFileEntry[] {
@@ -432,11 +448,13 @@ export class StandbyReplicator {
         const m = await S.fetchEncryptedJson<Manifest>(ctx, "GET", "/api/cluster/sync/manifest", undefined, "manifest");
         S.validateSnapshotForStaging(m);
         if (m.hubId !== this.#c.hubId) fail("同步清单集群标识不匹配。");
+        if (prev?.hubId === m.hubId && prev.dataKeyEnvelope && !m.dataKeyEnvelope) fail("拒绝使用未加密的数据库覆盖加密副本。");
         S.assertRecordedHealthFloor(S.advanceHealthClearFloor(this.#c.standbyDir, m.hubId, prev?.hubId === m.hubId ? prev.healthMeta : undefined), m.healthMeta);
         if (m.clusterEpoch < this.#c.getClusterEpoch()) fail("拒绝低代次主机的过期同步清单。");
         if (prev?.hubId === m.hubId && (m.clusterEpoch < prev.epoch || (m.clusterEpoch === prev.epoch && m.generation < prev.generation))) fail("拒绝回退到旧代次的同步快照。");
         const synced = prev?.hubId === m.hubId && prev.epoch === m.clusterEpoch && prev.generation === m.generation &&
-          sameHealth(prev.healthMeta, m.healthMeta) && !prev.pendingVaultEnvelope && (o.minGen === undefined || prev.generation >= o.minGen);
+          sameHealth(prev.healthMeta, m.healthMeta) && !!prev.dataKeyEnvelope === !!m.dataKeyEnvelope &&
+          !prev.pendingVaultEnvelope && (o.minGen === undefined || prev.generation >= o.minGen);
         let next: RepState;
         if (synced) next = { ...prev };
         else {
@@ -468,8 +486,9 @@ export class StandbyReplicator {
 
   async #stageAndCommit(m: Manifest, prev: RepState | null, ctx: ReqCtx): Promise<RepState> {
     const rep = this.#rep, c = this.#c, stage = join(this.#stg, `gen-${m.generation}-${randomBytes(4).toString("hex")}`);
-    S.mkdir700(stage);
+    const release = S.registerReplicaKey(stage, m, c.nodeId, ctx.keys, ctx.senderIdentityPub);
     try {
+      S.mkdir700(stage);
       for (const db of m.sqlite) await this.#syncDb(m.generation, db, join(rep, db.name), join(stage, db.name), ctx);
       for (const f of m.files) {
         if (!S.isSafeSyncRelativePath(f.path)) fail(`同步清单包含非法路径：${f.path}`);
@@ -530,11 +549,11 @@ export class StandbyReplicator {
         version: 1 as const, hubId: m.hubId, primaryNodeId: m.primaryNodeId, epoch: m.clusterEpoch,
         generation: m.generation, vaultRevision: m.vaultRevision, syncedAt: Date.now(),
         pendingVaultEnvelope, uploadsComplete: this.#missingUploads(m) === 0,
-        builtinMemoryMeta: m.builtinMemoryMeta, healthMeta: m.healthMeta,
+        builtinMemoryMeta: m.builtinMemoryMeta, healthMeta: m.healthMeta, dataKeyEnvelope: m.dataKeyEnvelope,
       });
       this.#writeState(next);
       return next;
-    } finally { S.rmrf(stage); }
+    } finally { release?.(); S.rmrf(stage); }
   }
 
   async #syncDb(generation: number, entry: S.ClusterSyncSqliteEntry, existingPath: string, stagedPath: string, ctx: ReqCtx) {

@@ -27,7 +27,8 @@ import {
   createScriptedModels, extractSkillCatalog, seedKuloTicket, textTurn, toolResultText,
   toolTurn, waitForTicketStatus, waitForTopicSettled, type ScriptedFn, type ScriptedHandler,
 } from "./helpers/hub-harness.js";
-import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectHubWs, connectWsClient, createMockHttpServer, startEnvAgent,
   waitWsClosed, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv as stubCleanEnv } from "./helpers/push-harness.js";
@@ -919,7 +920,7 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     gate = g.promise;
     const f2 = await mkHub({
       bindHost: "127.0.0.1", enableLocalEnv: true, withTitleRouter: true,
-      roles: { ...defaultMockRolesAndClients().roles, developer: defaultMockExternalRole({ id: "developer", label: "Developer" }) },
+      roles: {}, externalClients: {},
     });
     const [h2, sa2] = [f2.hub, f2.hub.settingsAssistant];
     const c2 = await h2.capabilities.configure({ commandId: "ic", ...cfgPayload });
@@ -954,8 +955,9 @@ describe("capability workflow & multi-device skill worker resolution", () => {
         x.finish("completed");
       },
     });
+    const developer = await saveFixtureMember(h2, "Developer");
     const tk = await h2.dispatchTicket({ commandId: "wm", title: "asset", goal: "gen",
-      scope: "task", role: "developer" });
+      scope: "task", memberId: developer.id });
     const wt = await waitForTicketStatus(h2, tk.id, "waiting", { timeoutMs: 20_000 });
     const wj = (await h2.mediaJobs.list())[0]!;
     eq([wt.runEpoch >= wj.source.runEpoch!, wt.waiting?.externalJobIds?.includes(wj.id)], [true, true]);
@@ -1018,12 +1020,13 @@ describe("capability workflow & multi-device skill worker resolution", () => {
       };
       const f = await mkHub({
         bindHost: "127.0.0.1", enableLocalEnv: true,
-        ...defaultMockRolesAndClients(),
+        roles: {}, externalClients: {},
         respond: (ctx) => {
           reqs.push(ctx);
           return mainOps[mainStep] ? toolTurn(mainOps[mainStep]!.name, mainOps[mainStep++]!.args) : textTurn("ack");
         },
       });
+      const member = await saveFixtureMember(f.hub);
       f.hub.connectionManager.rememberSecrets(["false"]);
       installMockExternalWorker(f.hub, {
         onRun: async (x) => {
@@ -1045,8 +1048,8 @@ describe("capability workflow & multi-device skill worker resolution", () => {
         workerFn = fn;
         const tk = projId
           ? await f.hub.dispatchTicket({ commandId: cmdId, title: "S", goal: "G",
-            scope: "P", role: "coder", projectId: projId })
-          : await createProjectAndDispatch(f.hub, ws, { tag: cmdId }).then((r) => ((projId = r.project.id), r.card));
+            scope: "P", memberId: member.id, projectId: projId })
+          : await createProjectAndDispatch(f.hub, ws, { tag: cmdId, memberId: member.id }).then((r) => ((projId = r.project.id), r.card));
         await waitForTicketStatus(f.hub, tk.id, "ready", { timeoutMs: 15_000, requireClean: true });
         return { ticket: (await f.hub.inspectTicketDetail(tk.id)).ticket };
       };

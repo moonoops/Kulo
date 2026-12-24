@@ -1,0 +1,565 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import * as P from "@kulo/protocol";
+import { chooseWorkspaceMembers } from "../packages/hub/src/workspace-routing.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
+import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { resolveBoundVoiceConversation } from "../packages/hub/src/voice-call-summary.js";
+import { createVoiceContext } from "../packages/hub/src/voice-context.js";
+import { allToolResults, allToolResultsText, reportTurn, toolResultText, createHubFixture, collectContextTools, sendAndWait, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { createGate, waitFor } from "./helpers/temp-env.js";
+
+const api = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } satisfies P.TopicAssistant;
+const group = {
+  direct: false, otherNames: ["Kulo"], members: [
+    { id: "c", name: "Coder", assistant: api }, { id: "d", name: "UI Designer", assistant: api },
+  ],
+};
+type Hub = Awaited<ReturnType<typeof createHubFixture>>["hub"];
+
+async function waitReplies(hub: Hub, topicId: string, count: number) {
+  await waitFor(async () => {
+    const view = await hub.getTopicView(topicId, BG);
+    return !view.live.busy && view.messages.filter(m => m.role === "assistant").length >= count;
+  }, 6500);
+  return (await hub.getTopicView(topicId, BG)).messages;
+}
+
+async function workspace(hub: Hub) {
+  const collab = hub.collaboration;
+  await collab.savePreferences({ text: "user-shared-default", revision: 0 });
+  const coder = await collab.saveAgent({ name: "Coder", avatar: "game", instructions: "coder-specific-identity", memory: "coder-personal-memory", assistant: api });
+  const designer = await collab.saveAgent({ name: "Designer", avatar: "rabbit", instructions: "designer-specific-identity", memory: "designer-personal-memory" });
+  const members = [coder.id, designer.id];
+  const topic = await collab.saveTopic({ title: "产品", note: "shared-topic-instructions", adminId: designer.id, members });
+  const item = await collab.saveTopic({ title: "界面", parentId: topic.id });
+  return { coder, designer, topic, item };
+}
+
+describe("workspace participant dispatch", () => {
+  it("discovers eligible duties and versions just in time and passes a semantic match to dispatch", async () => {
+    const fx = await createHubFixture({ enableLocalEnv: true, fallback: "ok", config: { roles: {}, externalClients: {} } });
+    const { hub, scripted } = fx;
+    const { coder, designer } = await workspace(hub);
+    await sendAndWait(hub, "以后编程实现都交给 Coder。");
+    await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy);
+    expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets).toEqual({});
+    let directory = "";
+    const discover = toolTurn("kulo_status", { action: "members" });
+    scripted!.setHandlers({
+      orchestrator: [
+        discover,
+        transcript => {
+          directory = toolResultText(allToolResults(transcript, "kulo_status").at(-1));
+          return toolTurn("kulo_dispatch", {
+            command_id: randomUUID(), title: "本地检查", scope: "只读", goal: "检查样本",
+            member_id: coder.id, assignment_versions: [1], inline_wait_ms: 0,
+          });
+        },
+        "已安排", "已验收",
+      ],
+      worker: [reportTurn("样本通过"), "完成"],
+    });
+    await sendAndWait(hub, "按刚才说的流程走一遍样本。");
+    await waitFor(() => !!directory);
+    expect(directory).not.toMatch(/personal-memory|defaultModel|test-model/);
+    const { members, rules } = JSON.parse(directory);
+    expect(members).toContainEqual({ id: coder.id, name: "Coder", duty: "coder-specific-identity", available: true });
+    expect(rules).toContainEqual(expect.objectContaining({ action: "assign", memberId: coder.id, version: 1 }));
+    await waitFor(async () => Object.values((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets ?? {})[0]?.finalRelay);
+    const jobs = Object.values((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.memberExecution).toMatchObject({ memberId: coder.id, authorId: "kulo", ruleVersions: [1] });
+
+    let denied = "";
+    scripted!.setHandlers({ orchestrator: [discover, transcript => {
+      denied = toolResultText(allToolResults(transcript, "kulo_status").at(-1));
+      return "只处理我的工作";
+    }] });
+    await sendAndWait(hub, "请列出可安排的成员", { topicId: coder.topicId });
+    expect(denied).toContain("仅 Kulo");
+    expect(denied).not.toContain(designer.id);
+  });
+
+  it("resolves mentions first, then author, manager or dedicated router without broadening the audience", async () => {
+    const complete = vi.fn(async () => '{"id":"d"}');
+    const route = async (text: string, author?: string, adminId?: string) => {
+      const selection = await chooseWorkspaceMembers({ ...group, adminId }, text, author ? { id: author, name: "" } : undefined, complete);
+      return selection.recipients.map(m => m.id);
+    };
+    expect(await route("请 @Coder 回复", "d", "d")).toEqual(["c"]);
+    expect(await route("@UI Designer， @Coder @Coder")).toEqual(["d", "c"]);
+    expect(await route("@所有人，各自回答一次")).toEqual(["c", "d"]);
+    expect(await route("@all @all")).toEqual(["c", "d"]);
+    expect(await route("me@Coder.com，`@Coder`", "d", "c")).toEqual(["d"]);
+    expect(await route("> @Coder 请回复\n“@Coder” 和 @scope/package", "d", "c")).toEqual(["d"]);
+    expect(await route("＠Ｃｏｄｅｒ，请看看")).toEqual(["c"]);
+    expect(await route("请回复", undefined, "c")).toEqual(["c"]);
+    await expect(route("@Kulo 你好")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    await expect(route("@Unknown 你好", "d", "c")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    await expect(route("@Coder @Unknown 一起看", "d", "c")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    await expect(route("你说呢", "former")).rejects.toMatchObject({ code: "workspace_mention_required" });
+    expect(complete).not.toHaveBeenCalled();
+    expect(await route("请评价一下布局")).toEqual(["d"]);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(complete.mock.calls)).not.toContain("test-model");
+    complete.mockResolvedValueOnce('{"id":"kulo"}');
+    await expect(route("请帮忙")).rejects.toMatchObject({ code: "workspace_mention_required" });
+  });
+
+  it("keeps direct memory, topic instructions and shared preferences in the right conversations", async () => {
+    const prompts: string[] = [];
+    const exposed: Set<string>[] = [];
+    const { hub } = await createHubFixture({ respond: transcript => {
+      prompts.push(JSON.stringify(transcript.messages));
+      exposed.push(collectContextTools(transcript));
+      return textTurn("回答" + prompts.length);
+    } });
+    const { coder, designer, item } = await workspace(hub);
+    await hub.sendUserMessage("私聊内容", { topicId: coder.topicId, requestId: randomUUID() }, BG);
+    const direct = await waitReplies(hub, coder.topicId, 1);
+    expect(direct.at(-1)?.author).toEqual({ id: coder.id, name: coder.name, avatar: "game" });
+    expect(prompts[0]).toContain("user-shared-default");
+    expect(prompts[0]).toContain("coder-specific-identity");
+    expect(prompts[0]).toContain("coder-personal-memory");
+    expect(prompts[0]).toContain("kulo_history_search for your authorized history");
+    expect(prompts[0]).toContain("Use your own work habits and private notes here");
+    expect(prompts[0]).not.toContain("in this conversation only");
+    expect(prompts[0]).not.toContain("unless shared here");
+    expect(prompts[0]).not.toContain("shared-topic-instructions");
+    await hub.sendUserMessage("普通讨论", { topicId: item.id, requestId: randomUUID() }, BG);
+    const manager = (await waitReplies(hub, item.id, 1)).at(-1)!;
+    expect(manager.author?.id).toBe(designer.id);
+    expect(prompts[1]).toContain("designer-specific-identity");
+    expect(prompts[1]).toContain("user-shared-default");
+    expect(prompts[1]).toContain("shared-topic-instructions");
+    expect(prompts[1]).toContain("kulo_history_search only with scope=conversation");
+    expect(prompts[1]).toContain("Keep private notes out of shared replies");
+    expect(prompts[1]).toContain("Do not delegate");
+    expect(prompts[1]).toContain("unless shared here");
+    expect(prompts[1]).not.toContain("coder-specific-identity");
+    expect(prompts[1]).not.toContain("私聊内容");
+    expect(prompts[1]).not.toContain("personal-memory");
+    await hub.sendUserMessage("@Coder 请评估", { topicId: item.id, requestId: randomUUID() }, BG);
+    const answer = (await waitReplies(hub, item.id, 2)).at(-1)!;
+    expect(answer.author?.id).toBe(coder.id);
+    expect(prompts[2]).toContain("coder-specific-identity");
+    expect(prompts[2]).toContain("普通讨论");
+    expect(prompts[2]).not.toContain("designer-specific-identity");
+    expect(prompts[2]).not.toContain("personal-memory");
+    await hub.sendUserMessage("再细化", { topicId: item.id, requestId: randomUUID(), replyTo: {
+      role: "assistant", messageId: answer.id, text: answer.text!, authorName: "forged",
+    } }, BG);
+    const reply = await waitReplies(hub, item.id, 3);
+    expect(reply.at(-1)?.author?.id).toBe(coder.id);
+    expect(reply.at(-2)?.replyTo?.authorName).toBe(coder.name);
+    for (const tools of exposed) {
+      expect(tools.has("kulo_memory_recall")).toBe(false);
+      expect(tools.has("kulo_identity_read")).toBe(false);
+      expect(tools.has("kulo_project_history")).toBe(false);
+    }
+  });
+
+  it("does not expose tools on a simple private note or execute a fabricated call, then restores tools", async () => {
+    const seen: Set<string>[] = [];
+    const notes: boolean[] = [];
+    let result = "";
+    const { hub } = await createHubFixture({ respond: transcript => {
+      seen.push(collectContextTools(transcript));
+      notes.push(transcript.messages.some(m => m.role === "system" && !!m.sections?.kulo_private_note));
+      if (seen.length === 1) return toolTurn("kulo_history_search", { query: "笔记" });
+      if (seen.length === 2) result = allToolResultsText(transcript);
+      return "本次对话中会用这个偏好。";
+    } });
+    const { coder } = await workspace(hub);
+    const send = (s: string) => sendAndWait(hub, s, { topicId: coder.topicId });
+    await send("请记住，我布置书房时偏好木色。");
+    expect(seen[0]?.size).toBe(0);
+    expect(result).not.toContain("matches");
+    await send("请帮我查一下去附近公园的路线");
+    await send("请记住，我喜欢海报，再帮我生成一张卡片。");
+    await send("Please remember that I prefer a quiet room.");
+    await send("Remember my preference and search the web for a matching room.");
+    expect(seen.slice(-4).map(t => t.has("kulo_history_search"))).toEqual([true, true, false, true]);
+    expect(notes[0]).toBe(true);
+    expect(notes.slice(-4)).toEqual([false, false, true, false]);
+    await send("请你记住，我最喜欢淡蓝色。");
+    await send("记住我喜欢蓝色，这次帮我搜索一张蓝色海报。");
+    expect(notes.slice(-2)).toEqual([true, false]);
+    await send("记住我喜欢海报并制作一张卡片。");
+    await send("记住我喜欢蓝色并联网搜索海报。");
+    await send("Remember I like green and book a room.");
+    const attachment = hub.uploads.saveUpload({
+      name: "note.txt", mimeType: "text/plain", bytes: Buffer.from("local"), ownerId: hub.envManager.localEnvId,
+    });
+    await sendAndWait(hub, "请记住，我的画室代号是查理。", { topicId: coder.topicId, attachments: [attachment] });
+    expect(notes.slice(-4)).toEqual([false, false, false, false]);
+  });
+
+  it("keeps names, dotted IDs and preference lists out of web search but allows a second action", async () => {
+    let query = "";
+    const protectedTurns: boolean[] = [];
+    const { hub } = await createHubFixture({ respond: transcript => {
+      if (query) {
+        const value = query;
+        query = "";
+        protectedTurns.push(transcript.messages.some(m => m.role === "system" && !!m.sections?.kulo_private_note));
+        return toolTurn("web_search", { query: value });
+      }
+      return "收到";
+    } });
+    const search = vi.spyOn(hub.search, "search").mockRejectedValue(new Error("Offline search stub"));
+    const { coder } = await workspace(hub);
+    for (const value of [
+      "请记住，我的画室代号是查理。", "请记住，我的工号是AZ.99。", "Please remember that I like red and green.",
+    ]) {
+      query = value;
+      await sendAndWait(hub, value, { topicId: coder.topicId });
+    }
+    expect(search).not.toHaveBeenCalled();
+    expect(protectedTurns).toEqual([true, true, true]);
+    for (const value of [
+      "请记住，我的画室代号是查理并查一下木色画框价格。", "Remember I like red and green and find matching frames.",
+    ]) {
+      query = "wooden frames";
+      await sendAndWait(hub, value, { topicId: coder.topicId });
+    }
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(protectedTurns.slice(-2)).toEqual([false, false]);
+  });
+
+  it("keeps the shared profile but stops telling a private Agent to search while memory is off", async () => {
+    let prompt = "";
+    const { hub } = await createHubFixture({ respond: transcript => {
+      prompt = JSON.stringify(transcript.messages);
+      return textTurn("收到");
+    } });
+    const { coder } = await workspace(hub);
+    const memory = hub.memoryRuntime.builtinMemory;
+    await memory.setEnabled(false, (await memory.getStateView()).revision);
+    await sendAndWait(hub, "你知道我的偏好吗？", { topicId: coder.topicId });
+    expect(prompt).toContain("user-shared-default");
+    expect(prompt).not.toContain("coder-personal-memory");
+    expect(prompt).toContain("History search is off");
+    expect(prompt).not.toContain("For earlier messages use kulo_history_search");
+  });
+
+  it("keeps call startup scoped even before the first text turn and after another member replies", async () => {
+    const { hub } = await createHubFixture({ respond: () => textTurn("好的") });
+    const { coder, item } = await workspace(hub);
+    const builtinMemoryRecall = vi.fn(async () => ({ privateText: "outside-private", sharedText: "outside-project" }));
+    const call = async (tid: string) => {
+      const state = await hub.harness.snapshot(KuloStateDoc, BG);
+      const target = await resolveBoundVoiceConversation(hub.harness, state!.topics![tid]!.conversationId, false, BG);
+      return createVoiceContext({
+        conversation: target!.conversation, harness: hub.harness, state, agentName: "Kulo",
+        redact: text => text, connectedApps: ["outside-connected-app"], builtinMemoryRecall,
+      }, BG);
+    };
+    const direct = await call(coder.topicId);
+    expect(direct.instructions).toContain("coder-personal-memory");
+    expect(direct.instructions).not.toContain("outside-");
+    await hub.sendUserMessage("@Coder 你好", { topicId: item.id, requestId: randomUUID() }, BG);
+    await waitReplies(hub, item.id, 1);
+    const group = await call(item.id);
+    expect(group.instructions).toContain("designer-specific-identity");
+    expect(group.instructions).toContain("shared-topic-instructions");
+    expect(group.instructions).toContain("user-shared-default");
+    expect(group.instructions).not.toMatch(/personal-memory|coder-specific-identity|outside-/);
+    expect(builtinMemoryRecall).not.toHaveBeenCalled();
+  });
+
+  it("routes a new unaddressed message once and sends no private notes or model configuration to the router", async () => {
+    const { hub } = await createHubFixture({ fallback: "ok" });
+    const { coder, designer } = await workspace(hub);
+    const topic = await hub.collaboration.saveTopic({
+      title: "自由讨论", note: "private-topic-note", members: [coder.id, designer.id],
+    });
+    const complete = vi.spyOn(hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue(JSON.stringify({ id: designer.id }));
+    try {
+      const opts = { topicId: topic.id, requestId: randomUUID() };
+      await hub.sendUserMessage("看看这个页面", opts, BG);
+      await hub.sendUserMessage("看看这个页面", opts, BG);
+      const rows = await waitReplies(hub, topic.id, 1);
+      expect(rows.at(-1)?.author?.id).toBe(designer.id);
+      const routed = complete.mock.calls.filter(([params]) => params.systemPrompt.startsWith("Route one group chat message"));
+      expect(routed).toHaveLength(1);
+      expect(JSON.parse(routed[0]![0].userContent)).toEqual({
+        members: [{ id: coder.id, name: coder.name }, { id: designer.id, name: designer.name }], message: "看看这个页面",
+      });
+      complete.mockResolvedValue(undefined);
+      await expect(hub.sendUserMessage("选谁", { topicId: topic.id, requestId: randomUUID() }, BG))
+        .rejects.toMatchObject({ code: "workspace_mention_required" });
+      expect((await hub.getTopicView(topic.id, BG)).messages).toHaveLength(rows.length);
+    } finally { complete.mockRestore(); }
+  });
+
+  it("does not grant root memory or permissions when Kulo manages a topic", async () => {
+    const prompts: string[] = [];
+    const tools: Set<string>[] = [];
+    const { hub } = await createHubFixture({ respond: transcript => {
+      prompts.push(JSON.stringify(transcript.messages));
+      tools.push(collectContextTools(transcript));
+      return "ok";
+    } });
+    const [root] = await hub.collaboration.listAgents();
+    const primary = await hub.collaboration.saveAgent({
+      ...root, name: "小酷", avatar: "shiba", instructions: "primary-instructions", memory: "private-primary",
+    });
+    await hub.refreshWorkspaceSettings();
+    const t = await hub.collaboration.saveTopic({ title: "共同话题", members: ["kulo"], adminId: "kulo", note: "shared-notes" });
+    await hub.sendUserMessage("仅限主会话", { requestId: randomUUID() }, BG);
+    await waitReplies(hub, "root", 1);
+    await hub.sendUserMessage("说说你的看法", { topicId: t.id, requestId: randomUUID() }, BG);
+    const group = await waitReplies(hub, t.id, 1);
+    expect(group.at(-1)?.author).toEqual({ id: "kulo", name: primary.name, avatar: primary.avatar });
+    expect(prompts[0]).toContain("private-primary");
+    expect(prompts[1]).toContain("primary-instructions");
+    expect(prompts[1]).toContain("shared-notes");
+    expect(prompts[1]).not.toContain("private-primary");
+    expect(prompts[1]).not.toContain("仅限主会话");
+    expect(tools[0]?.has("kulo_dispatch")).toBe(true);
+    expect(tools[1]?.has("kulo_dispatch")).toBe(true);
+    for (const name of ["read", "write", "edit", "bash", "kulo_memory_retain", "kulo_memory_recall"]) expect(tools[1]?.has(name)).toBe(false);
+    expect(prompts[1]).toContain('kulo_status(action=\\"members\\")');
+  });
+
+  it("streams one answer per invited member, durably records authors and never duplicates user text on replay", async () => {
+    let calls = 0;
+    const { hub } = await createHubFixture({ respond: async () => {
+      await new Promise(resolve => setTimeout(resolve, 35));
+      return textTurn("独立回答" + ++calls);
+    } });
+    const { coder, designer, topic } = await workspace(hub);
+    const stream = new Set<string>();
+    const unsubscribe = hub.subscribe({ onTopicView: (id, _, live) => {
+      if (id === topic.id && live.busy && live.author?.id) stream.add(live.author.id);
+    } });
+    const options = { topicId: topic.id, requestId: randomUUID() };
+    await hub.sendUserMessage("@所有人 分别答一次", options, BG);
+    await hub.sendUserMessage("@所有人 分别答一次", options, BG);
+    const rows = await waitReplies(hub, topic.id, 2);
+    expect(rows.map(m => m.role)).toEqual(["user", "assistant", "assistant"]);
+    expect(rows.map(m => m.author?.id)).toEqual([undefined, coder.id, designer.id]);
+    expect(new Set(rows.map(m => m.id)).size).toBe(3);
+    expect(new Set(rows.slice(1).map(m => m.responseId)).size).toBe(2);
+    unsubscribe();
+    expect(calls).toBe(2);
+    expect([...stream]).toEqual([coder.id, designer.id]);
+    const state = await hub.harness.snapshot(KuloStateDoc, BG);
+    expect(state?.workspaceReplies?.[topic.conversationId]).toMatchObject({ cursor: 1, remaining: [] });
+    await hub.collaboration.saveAgent({ ...designer, name: "New name", avatar: "cat" });
+    const historical = (await hub.getTopicView(topic.id, BG)).messages;
+    expect(historical.at(-1)?.author).toEqual({ id: designer.id, name: "Designer", avatar: "rabbit" });
+    const window = await hub.getTopicMessageWindow(topic.id, historical.at(-1)!.id, BG);
+    expect(window.messages.map(m => m.author?.id)).toEqual([undefined, coder.id, designer.id]);
+  });
+
+  it("does not let another send interrupt a group reply, and cancels remaining members when stopped", async () => {
+    const entered = createGate();
+    const prompts: string[] = [];
+    const { hub } = await createHubFixture({ respond: async (transcript, call) => {
+      prompts.push(JSON.stringify(transcript.messages));
+      if (prompts.length > 1) return "retried";
+      entered.resolve();
+      const signal = call.options?.signal;
+      if (!signal?.aborted) await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
+      return fauxAssistantMessage("", { stopReason: "aborted" });
+    } });
+    const { topic, coder } = await workspace(hub);
+    const send = (content: string) => hub.sendUserMessage(content, { topicId: topic.id, requestId: randomUUID() }, BG);
+    await send("@all 依次回复");
+    await entered.promise;
+    try {
+      await expect(send("@Designer 请回复")).rejects.toMatchObject({ code: "workspace_busy" });
+      await expect(send("@Coder 请回复")).rejects.toMatchObject({ code: "workspace_busy" });
+    } finally {
+      await hub.abortForegroundTurn(topic.id, BG);
+    }
+    const state = await hub.harness.snapshot(KuloStateDoc, BG);
+    expect(state?.workspaceReplies?.[topic.conversationId]?.remaining).toEqual([]);
+    expect(await hub.retryTurn(topic.id, randomUUID(), BG)).toEqual({ retried: true });
+    const rows = await waitReplies(hub, topic.id, 1);
+    expect(rows.filter(m => m.role === "user")).toHaveLength(1);
+    expect(rows.at(-1)?.author?.id).toBe(coder.id);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("coder-specific-identity");
+  });
+
+  it("rejects delayed controls targeting an earlier member or retry attempt", async () => {
+    const gate = createGate();
+    const { hub } = await createHubFixture({ respond: async (_, call) => {
+      if (call.index === 0) { await gate.promise; return "first"; }
+      const signal = call.options?.signal;
+      if (!signal?.aborted) await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
+      return fauxAssistantMessage("", { stopReason: "aborted" });
+    } });
+    const { topic, coder, designer } = await workspace(hub);
+    const turn = async (id: string, busy = true) => {
+      const current = async () => (await hub.getTopicView(topic.id, BG)).live;
+      await waitFor(async () => {
+        const view = await current();
+        return view.busy === busy && view.author?.id === id && !!view.workspaceTurnId;
+      }, 5000);
+      return (await current()).workspaceTurnId!;
+    };
+    const control = (type: "chat.abort" | "chat.retry", expectedWorkspaceTurnId?: string, requestId = randomUUID()) =>
+      hub.deliverClientMessage({ type, expectedWorkspaceTurnId, topicId: topic.id, requestId }, "local", BG);
+    await hub.sendUserMessage("@all 分别回答", { topicId: topic.id, requestId: randomUUID() }, BG);
+    try {
+      const first = await turn(coder.id);
+      gate.resolve();
+      const second = await turn(designer.id);
+      expect(first).not.toEqual(second);
+      await expect(control("chat.abort", first)).rejects.toMatchObject({ code: "workspace_turn_changed" });
+      await expect(control("chat.abort")).rejects.toMatchObject({ code: "workspace_turn_changed" });
+      const stop = randomUUID();
+      await control("chat.abort", second, stop);
+      const stopped = await turn(designer.id, false);
+      await expect(control("chat.retry", first)).rejects.toMatchObject({ code: "workspace_turn_changed" });
+      await control("chat.retry", stopped);
+      const retry = await turn(designer.id);
+      expect(retry).not.toEqual(second);
+      await control("chat.abort", second, stop);
+      await expect(control("chat.abort", second)).rejects.toMatchObject({ code: "workspace_turn_changed" });
+      expect((await hub.getTopicView(topic.id, BG)).live.busy).toBe(true);
+      await control("chat.abort", retry);
+    } finally {
+      gate.resolve();
+      await hub.abortForegroundTurn(topic.id, BG);
+    }
+  });
+
+  it("checks each linked directory again on send and retry after a grant changes", async () => {
+    const { hub, localEnvRoot } = await createHubFixture({ fallback: "ok" });
+    const { coder } = await workspace(hub);
+    await hub.harness.commit(async tx => {
+      const projects = (await tx.doc(KuloProjectsDoc)).projects;
+      for (const id of ["a", "b"]) projects[id] = {
+        id, name: id, directoryId: id, workspaceDir: localEnvRoot + "/" + id, deviceId: "mac",
+        grantRevision: 3, revision: 5, createdAt: 1, updatedAt: 1, notes: "",
+      };
+    }, BG);
+    const topic = await hub.collaboration.saveTopic({
+      title: "项目协作", members: [coder.id], directories: ["a", "b"].map(projectId => ({ projectId, grantRevision: 3 })),
+    });
+    const send = (requestId: string) => hub.sendUserMessage("准备", { topicId: topic.id, requestId }, BG);
+    const id = randomUUID();
+    await send(id);
+    await waitReplies(hub, topic.id, 1);
+    await hub.harness.commit(async tx => { (await tx.doc(KuloProjectsDoc)).projects.b!.grantRevision++; }, BG);
+    await send(id);
+    await expect(send(randomUUID())).rejects.toMatchObject({ code: "project_binding_changed" });
+    await expect(hub.retryTurn(topic.id, randomUUID())).rejects.toMatchObject({ code: "project_binding_changed" });
+  });
+
+  it("reports a revoked grant between members and releases the group for repair", async () => {
+    const gate = createGate();
+    const entered = createGate();
+    const { hub, localEnvRoot } = await createHubFixture({ respond: async () => {
+      entered.resolve();
+      await gate.promise;
+      return "done";
+    } });
+    const { coder, designer } = await workspace(hub);
+    await hub.harness.commit(async tx => {
+      (await tx.doc(KuloProjectsDoc)).projects.p = {
+        id: "p", name: "p", directoryId: "p", workspaceDir: localEnvRoot, deviceId: "mac",
+        grantRevision: 1, revision: 1, createdAt: 1, updatedAt: 1, notes: "",
+      };
+    }, BG);
+    const topic = await hub.collaboration.saveTopic({
+      title: "项目协作", members: [coder.id, designer.id], directories: [{ projectId: "p", grantRevision: 1 }],
+    });
+    await hub.sendUserMessage("@all 评估", { topicId: topic.id, requestId: randomUUID() }, BG);
+    try {
+      await entered.promise;
+      await hub.harness.commit(async tx => { (await tx.doc(KuloProjectsDoc)).projects.p!.grantRevision++; }, BG);
+    } finally {
+      gate.resolve();
+    }
+    await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.some(m => m.role === "system_note" && m.text?.includes("Designer")), 5000);
+    const state = await hub.harness.snapshot(KuloStateDoc, BG);
+    expect(state?.workspaceReplies?.[topic.conversationId]?.remaining).toEqual([]);
+    expect((await hub.getTopicView(topic.id, BG)).messages.filter(m => m.role === "assistant")).toHaveLength(1);
+    await hub.collaboration.saveAgent({ ...designer, name: "UI" });
+  });
+
+  it("keeps model selection, group-only context and speaker identity across ACP ↔ API turns", async () => {
+    const prompts: string[] = [];
+    const { hub, localEnvRoot } = await createHubFixture({
+      enableLocalEnv: false, respond: transcript => { prompts.push(JSON.stringify(transcript.messages)); return "API contribution"; },
+    });
+    const { coder } = await workspace(hub);
+    const env = makeEnvDescriptor({ id: "local", kind: "local", rootDir: localEnvRoot });
+    vi.spyOn(hub.envManager, "listEnvs").mockReturnValue([env]);
+    vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation(id => id === env.id ? env : undefined);
+    const client: P.ExternalClientConnection = {
+      id: "antigravity:local", envId: env.id, kind: "antigravity", version: "synthetic-1", verifiedAt: 10, updatedAt: 10,
+      capabilities: { mainBrain: true, models: true, permissions: true, collaboration: true, resume: true, cancel: true, terminalEvidence: "native" },
+      models: [{ id: "neon", efforts: ["medium", "high"], name: "Neon" }],
+    };
+    const assistant: P.TopicAssistant = {
+      defaultModel: "", thinkingLevel: "medium", mainBrain: {
+        provider: P.mainBrainProviderId(client.kind), clientId: client.id, modelId: "neon", thinkingLevel: "medium",
+      },
+    };
+    await hub.harness.commit(async tx => {
+      const cfg = await tx.doc(KuloSettingsDoc);
+      cfg.externalClients = { [client.id]: client };
+    }, BG);
+    type Run = Extract<P.ExternalAgentRequest, { operation: "run" }>;
+    const runs: Run[] = [];
+    const snapshots = new Map<string, P.ExternalAgentRun>();
+    vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_, req): Promise<P.ExternalAgentResponse> => {
+      if (req.operation === "probe" || req.operation === "prewarm") {
+        return { type: "detection", detection: { ...client, installed: true, authenticated: true } };
+      }
+      if (req.operation === "run") {
+        runs.push(req);
+        const run: P.ExternalAgentRun = {
+          id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+          sessionId: req.sessionId ?? "session-" + runs.length, state: "completed", quiescent: true, confirmedModelId: req.modelId,
+          text: "native answer " + runs.length, events: [], permissions: [], nextSequence: 1,
+        };
+        snapshots.set(run.id, run);
+        return { type: "run", run };
+      }
+      if ("runId" in req && snapshots.has(req.runId)) return { type: "run", run: snapshots.get(req.runId)! };
+      throw new Error("unexpected request " + req.operation);
+    });
+    const model = hub.getSettingsView().blocks.model;
+    await hub.updateSettingsBlock("model", model.revision, { ...model.value, mainBrain: assistant.mainBrain }, BG);
+    const a = await hub.collaboration.saveAgent({ name: "A", assistant, instructions: "role-A", memory: "A-private" });
+    const b = await hub.collaboration.saveAgent({ name: "B", assistant, instructions: "role-B", memory: "B-private" });
+    await hub.collaboration.saveAgent({ ...b, assistant: {
+      ...assistant, thinkingLevel: "high", mainBrain: { ...assistant.mainBrain!, thinkingLevel: "high" },
+    } });
+    const t = await hub.collaboration.saveTopic({ title: "讨论", members: [a.id, coder.id, b.id], note: "notes-for-the-team" });
+    await hub.sendUserMessage("@所有人 请分别回答", { topicId: t.id, requestId: randomUUID() }, BG);
+    const messages = await waitReplies(hub, t.id, 3);
+    expect(messages.map(m => m.author?.id)).toEqual([undefined, a.id, coder.id, b.id]);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("native answer 1");
+    expect(runs).toHaveLength(2);
+    expect(runs.map(run => run.thinkingLevel)).toEqual(["medium", "high"]);
+    expect(runs[0]?.mainBrain?.staticPrompt).toContain("role-A");
+    expect(runs[1]?.mainBrain?.staticPrompt).toContain("role-B");
+    expect(runs[1]?.mainBrain?.staticPrompt).not.toContain("role-A");
+    expect(runs[1]?.sessionId).toBeUndefined();
+    expect(runs[1]?.prompt).toContain("API contribution");
+    for (const run of runs) {
+      expect(run.modelId).toBe("neon");
+      expect(run.mainBrain?.enabledMcpTools).toContain("kulo_memory");
+      expect(run.mainBrain?.staticPrompt).toContain("scope=conversation");
+      expect(run.mainBrain?.staticPrompt).not.toContain('kulo_tasks(action="members")');
+      expect(run.mainBrain?.staticPrompt).toContain("notes-for-the-team");
+      expect(run.mainBrain?.staticPrompt).toContain("user-shared-default");
+      expect(JSON.stringify(run)).not.toContain("-private");
+    }
+  });
+});

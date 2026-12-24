@@ -18,7 +18,6 @@ import {
 import { namedDispatchDevices as namedDevs } from "../packages/hub/src/agent-routing.js";
 import { canSwitchEnvDuringRecovery as canSw, detectSenderLocalSignals as hasLocalSig, hasExplicitSenderReference as hasSenderRef, hasWorkerIsolation, resolveComputerEnvBinding, resolveNamedOrContextualEnv as resolveNamed } from "../packages/hub/src/env-routing-policy.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { EnvManager } from "../packages/env/src/bridge.js";
 import { ComputerPreviewService } from "../packages/env/src/computer-preview.js";
 import type { ComputerUseService } from "../packages/env/src/computer-use.js";
@@ -46,7 +45,8 @@ import { computerUseSessionId, createComputerUseTools, type ComputerUseScope } f
 import { ComputerPreviewClient, type PreviewSocket } from "../packages/web/src/features/computer-preview/preview-client.js";
 import { makeEnvDescriptor, makeRolePreset } from "./helpers/domain-fixtures.js";
 import { allToolResults, createHubFixture, createScriptedModels, lastUserText, reportTurn, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
-import { defaultMockExternalClient, defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient, listenServer, startEnvAgent, type WsTestClient } from "./helpers/net-ws-harness.js";
 import { createGate, registerCleanup, stubEnv, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
@@ -108,7 +108,6 @@ const mkIntent = (name: string, agentId?: string, kind?: ExternalAgentKind): Age
 });
 
 type ToolAct = { name: string; args: Record<string, unknown> };
-const ALL_KINDS: AgentTaskKind[] = ["coding", "debugging", "review", "architecture", "design", "research", "writing"];
 const dCall = (command_id: string, x: Record<string, unknown> = {}): ToolAct => ({
   name: "kulo_dispatch", args: { command_id, title: "t", goal: "g", scope: "s", task_kind: "coding", ...x },
 });
@@ -123,17 +122,12 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
   const actions = new Map<string, ToolAct | ToolAct[] | (() => Promise<ToolAct[]>)>();
   const inputs = new Map<string, string>();
   const errs: string[] = [];
-  const initMock = opts.enableLocalEnv ? defaultMockRolesAndClients({ envId: "local", roleId: "ext-local" }) : { roles: {}, externalClients: {} };
-  if (initMock.roles["ext-local"]) {
-    initMock.roles["ext-local"] = { ...initMock.roles["ext-local"], dispatchPolicy: { defaultFor: ALL_KINDS } };
-  }
   const fx = await createHubFixture({
     http: true, enableLocalEnv: opts.enableLocalEnv ?? false,
     config: {
       ...(opts.localEnvName ? { localEnvName: opts.localEnvName } : {}),
       maxConcurrentWorkers: opts.maxConcurrentWorkers ?? 3,
-      roles: initMock.roles,
-      externalClients: initMock.externalClients,
+      roles: {}, externalClients: {},
     },
     orchestrator: async (req: TranscriptContext) => {
       const last = req.messages.at(-1);
@@ -158,18 +152,6 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
       run.finish("completed");
     },
   });
-  const ensureExternalRole = async (envId: string, roleId = `ext-${envId}`, withDefault = true) => {
-    const view = fx.hub.getSettingsView().blocks.roles;
-    if (view.value[roleId]) return;
-    await fx.hub.harness.commit(async (tx) => {
-      const doc = await tx.doc(KuloSettingsDoc);
-      const client = defaultMockExternalClient({ kind: "codex", envId });
-      doc.externalClients = { ...(doc.externalClients ?? {}), [client.id]: client };
-      const role = defaultMockExternalRole({ id: roleId, kind: "codex", envId, clientId: client.id });
-      doc.roles[roleId] = { ...role, dispatchPolicy: withDefault ? { defaultFor: ALL_KINDS } : undefined };
-    }, ctx);
-    await fx.hub.refreshLiveSettings(ctx);
-  };
   const em = fx.hub.envManager;
   vi.spyOn(em, "createWorkerExecutionEnv").mockImplementation((_i, cwd) => new NodeExecutionEnv({ cwd }));
   vi.spyOn(em, "releaseWorkerExecutionEnv").mockResolvedValue({ cleanupPending: false });
@@ -192,7 +174,6 @@ async function createPairedHub(opts: { enableLocalEnv?: boolean; localEnvName?: 
       platform: process.platform, arch: process.arch, rootDir: dev.rootDir, capabilities,
     });
     mo(await c.nextJson(), { type: "hub.registered", envId: dev.deviceId });
-    if (capabilities.includes("worker-isolation")) await ensureExternalRole(dev.deviceId);
     return c;
   };
   const connectChat = async (dev: DevicePeerConfig) => {
@@ -680,16 +661,17 @@ describe("Agent Routing Intent, Resolution & Config", () => {
       };
     };
 
-    for (const m of ["prepare", "verify", "save", "remove"] as const) {
-      const cap = vi.fn(async (_i: { commandId: string }) => ({}));
-      const inv = wrap({ [m]: cap } as unknown as AgentConfigurationToolsOptions["service"]);
-      const args = { client_kind: "antigravity", env_id: "local", agent_id: "ext-test", expected_revision: 1, run_test: true };
-      for (const cid of ["call_legacy-1:plain", "call_s|fc_1", "call_s|fc_1", "call_s|fc_2"]) await inv(m, args, cid);
-      const ids = cap.mock.calls.map(([i]) => i.commandId);
-      eq(ids[0], "call_legacy-1:plain");
-      ok(/^agent-call-[a-f0-9]{64}$/.test(ids[1]!), ids[2] === ids[1]);
-      no(ids[3] === ids[1]);
-    }
+    const cap = vi.fn(async (_i: { commandId: string }) => ({}));
+    const mock = { quickConnect: cap } as unknown as AgentConfigurationToolsOptions["service"];
+    const exposed = createAgentConfigurationToolsExtension({ service: mock, context: async () => sCtx });
+    eq(exposed.tools!.map(t => t.name), ["kulo_agent_configuration_scan", "kulo_agent_configuration_connect"]);
+    const connect = wrap(mock);
+    const args = { client_kind: "antigravity", env_id: "local", run_test: true };
+    for (const cid of ["call_legacy-1:plain", "call_s|fc_1", "call_s|fc_1", "call_s|fc_2"]) await connect("connect", args, cid);
+    const ids = cap.mock.calls.map(([i]) => i.commandId);
+    eq(ids[0], "call_legacy-1:plain");
+    ok(/^agent-call-[a-f0-9]{64}$/.test(ids[1]!), ids[2] === ids[1]);
+    no(ids[3] === ids[1]);
 
     const { models } = createScriptedModels({ provider: "setup", modelId: "chat" });
     const harness = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, ctx);
@@ -729,25 +711,16 @@ describe("Agent Routing Intent, Resolution & Config", () => {
       return first;
     };
 
-    const prep = await replay("prepare", { client_kind: "antigravity", env_id: "local", agent_id: "" }, "call_p|1");
-    const probed = await inv("probe", { expected_revision: prep.revision }, "call_pr|2");
-    const ver = await replay("verify", { expected_revision: probed.revision, run_test: true }, "call_v|3");
-    const saved = await replay("save", { expected_revision: ver.revision }, "call_s|4");
-    await replay("remove", { agent_id: saved.agentId, expected_revision: settings.blocks.roles.revision }, "call_r|5");
-    eq([verifyRoundtrip.mock.calls.length, saveRole.mock.calls.length, removeRole.mock.calls.length], [1, 1, 1]);
-
-    verifyRoundtrip.mockClear();
-    saveRole.mockClear();
     const conn = await replay("connect", { client_kind: "antigravity", env_id: "local", run_test: true }, "call_c|1");
     mo(conn, { clientId: "antigravity:local", enabled: true, verificationLevel: "roundtrip" });
-    eq([verifyRoundtrip.mock.calls.length, saveClient.mock.calls.length, saveRole.mock.calls.length], [1, 1, 0]);
+    eq([verifyRoundtrip.mock.calls.length, saveClient.mock.calls.length, saveRole.mock.calls.length, removeRole.mock.calls.length], [1, 1, 0, 0]);
     const scanCand = (await inv("scan", {}, "call_sc|2")).candidates.find((i: any) => i.kind === "antigravity");
     mo(scanCand, { alreadyConnected: true, connectedVerified: true });
 
     const invCode = { code: "invalid_agent_configuration_id" };
     await rej(service.prepare({ clientId: "win|op", kind: "antigravity", envId: "local", commandId: "safe" }), invCode);
-    await rej(inv("prepare", { client_kind: "antigravity", env_id: "local|dev" }, "call_p|9"), invCode);
-    await rej(inv("remove", { agent_id: "ext|agent", expected_revision: 1 }, "call_r|9"), invCode);
+    await rej(inv("connect", { client_kind: "antigravity", env_id: "local|dev", run_test: true }, "call_p|9"), invCode);
+    await rej(service.remove({ clientId: "win-a", agentId: "ext|agent", expectedRevision: 1, commandId: "safe" }), invCode);
   });
 });
 
@@ -755,7 +728,7 @@ describe("Multi-Device Env Routing Policy", () => {
   it("enforces local signals, envBinding, recovery, guards, phone fallback", () => {
     const local = makeEnvDescriptor({ id: "local", name: "Macmini.local", rootDir: "/tmp/hub", capabilities: ["fs", "bash", "worker-isolation"] });
     const macBook = mkEnv("device-mbp", { name: "Dev-Laptop.local", capabilities: ["fs", "bash", "browser"] });
-    const phone = mkMob("pixel", "android", { name: "K90Ultra", capabilities: ["android-native-v1"] });
+    const phone = mkMob("pixel", "android", { name: "Pixel 9", capabilities: ["android-native-v1"] });
     const isLocal = (id: string) => id === "local";
     const bind = (over: Partial<Parameters<typeof resolveComputerEnvBinding>[0]>) =>
       resolveComputerEnvBinding({ sourceEnvId: "laptop-a", userMessage: "调研", localEnv: local, pickFallbackEnvId: () => "local", ...over });
@@ -869,6 +842,7 @@ describe("Multi-Device Env Routing Policy", () => {
     const laptopEnv = await f.connectEnv(laptop, ["fs", "worker-isolation"]);
     await f.connectEnv(noSandbox, ["fs", "bash"]);
     const chat = await f.connectChat(laptop);
+    const member = await f.hub.collaboration.saveAgent({ name: "Analyst", instructions: "", memory: "" });
     const sc = (id: string, x: Record<string, unknown> = {}) => dCall(id, x);
     const run = async (tag: string, call: ToolAct | ToolAct[], reqId: string, text: string, extra?: Record<string, unknown>) => {
       f.actions.set(tag, call);
@@ -881,23 +855,23 @@ describe("Multi-Device Env Routing Policy", () => {
 
     await runMatch(
       "[gen]", "c-gen", { target_scope: "hub_local" }, "对比 SQLite WAL 和 Raft", "local",
-      { envBinding: "agent_bound", senderSource: { deviceId: laptop.deviceId } },
+      { envBinding: "hub_local", memberExecution: { memberId: "kulo", mode: "self" }, senderSource: { deviceId: laptop.deviceId } },
     );
-    await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "agent_bound" });
+    await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "sender_local" });
 
     const up = f.hub.uploads.saveUpload({ name: "q3.md", mimeType: "text/markdown", bytes: Buffer.from("# Q3\n") });
     f.hub.uploads.bindAttachments([up], "conversation:1");
     const phone = mkAnd("phone-1", "Android");
     f.mockEnvs(phone);
-    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id], role: "ext-local" }));
+    f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id], member_id: member.id }));
     await f.hub.sendUserMessage("[pa] 总结报告", {
       principalId: phone.id, requestId: "r-pa", source: { deviceId: phone.id, name: phone.name, kind: "android" },
     });
-    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "agent_bound" });
+    mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "hub_local", memberExecution: { memberId: member.id } });
 
     await rej(
       f.hub.dispatchTicket({ commandId: "no-sb", title: "t", goal: "g", scope: "s", role: "coder", envId: noSandbox.deviceId }),
-      { code: "builtin_worker_removed" },
+      { code: "member_unavailable" },
     );
 
     await run(
@@ -905,8 +879,8 @@ describe("Multi-Device Env Routing Policy", () => {
       "r-both", "在 MacMini 和 Macbook 上测试 browser use",
     );
     ok(Boolean(await f.waitReady("c-bm", "local")));
-    mo(await f.waitReady("c-bl", laptop.deviceId), { envBinding: "agent_bound" });
-    mo(await f.readyIdle("c-bs", laptop.deviceId), { envBinding: "agent_bound" });
+    mo(await f.waitReady("c-bl", laptop.deviceId), { envBinding: "sender_local" });
+    mo(await f.readyIdle("c-bs", laptop.deviceId), { envBinding: "sender_local" });
 
     await laptopEnv.close();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor(laptop.deviceId)?.online);
@@ -921,7 +895,7 @@ describe("Multi-Device Env Routing Policy", () => {
     );
 
     for (const [tag, call, reqId, text, errText, extra] of [
-      ["[piv]", sc("c-piv", { env_id: "local", role: "ext-local" }), "r-piv", "现在检查这台电脑上的日志", "不能改派到绑定其他设备的外部 Agent"],
+      ["[piv]", sc("c-piv", { env_id: "local", member_id: member.id }), "r-piv", "现在检查这台电脑上的日志", "该消息默认在"],
       ["[gmm]", sc("c-gmm", { goal: "Inspect Macmini.local ~/Library" }), "r-gmm", "查是否还有残留", "未传入目标 env_id"],
       ["[lck]", sc("c-lck", { env_id: laptop.deviceId }), "r-lck", "跑浏览器检查", "当前会话已锁定执行设备", { targetDeviceId: "local" }],
     ] as Array<[string, ToolAct, string, string, string, Record<string, unknown>?]>) {
@@ -989,12 +963,13 @@ describe("Multi-Device Env Routing Policy", () => {
     vi.spyOn(f.hub.envManager, "cancelAndroid").mockImplementation(async (_id, r) => ({
       version: 1, controlId: r.controlId, ticketId: r.ticketId, runEpoch: r.runEpoch, quiescent: true,
     }));
+    const member = await saveFixtureMember(f.hub, "Analyst", "opencode", a.deviceId);
     for (const [dev, kind, tag, cmd, msg, match, envId] of [
       [andPh, "android", "[ph]", "c-ph", "检查手机状态", { executionDomain: "android", workspaceDir: "", androidDeviceIds: [andPh.id] }, a.deviceId],
       [iphone, "ios", "[ios]", "c-ios", "整理周报", { executionDomain: "computer" }],
       [emptyAnd, "android", "[emp]", "c-emp", "查日志", { executionDomain: "computer" }],
     ] as Array<[EnvNodeDescriptor, "android" | "ios", string, string, string, Record<string, unknown>, string?]>) {
-      f.actions.set(tag, dCall(cmd, { role: `ext-${a.deviceId}`, env_id: a.deviceId }));
+      f.actions.set(tag, dCall(cmd, { member_id: member.id, env_id: a.deviceId }));
       await f.hub.sendUserMessage(`${tag} ${msg}`, {
         principalId: dev.id, requestId: `r-${cmd}`, source: { deviceId: dev.id, name: dev.name, kind },
       });
@@ -1004,7 +979,7 @@ describe("Multi-Device Env Routing Policy", () => {
     const pr = (targetDeviceId: string) => f.patchRoot({ targetDeviceId });
     await rej(
       f.hub.dispatchTicket({
-        title: "t", goal: "g", scope: "s", commandId: "ios-and", role: `ext-${a.deviceId}`,
+        title: "t", goal: "g", scope: "s", commandId: "ios-and", memberId: member.id,
         executionDomain: "android", envId: iphone.id, androidDeviceIds: [iphone.id],
       }),
       { status: 409, code: "android_device_unavailable" },
@@ -1409,11 +1384,8 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
 
   it("stops computer_handoff atomically across card, resolve, steer", async () => {
     let workerRuns = 0;
-    const { roles: hoRoles, externalClients: hoClients } = defaultMockRolesAndClients();
-    hoRoles.coder = { ...hoRoles.coder!, dispatchPolicy: undefined };
-    const fx = await createHubFixture({
-      enableLocalEnv: true, orchestrator: "ok", config: { roles: hoRoles, externalClients: hoClients },
-    });
+    const fx = await createHubFixture({ enableLocalEnv: true, orchestrator: "ok", config: { roles: {}, externalClients: {} } });
+    const member = await saveFixtureMember(fx.hub);
     installMockExternalWorker(fx.hub, {
       onRun: async (run) => {
         workerRuns += 1;
@@ -1441,7 +1413,7 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
     });
     const tkt = async (id: string) => (await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[id];
     const waitHo = async (cmd: string, n: number) => {
-      const card = await fx.hub.dispatchTicket({ commandId: cmd, title: `L${n}`, goal: "L", scope: "browser", role: "coder" });
+      const card = await fx.hub.dispatchTicket({ commandId: cmd, title: `L${n}`, goal: "L", scope: "browser", memberId: member.id });
       const cardId = await waitFor(async () => {
         const live = await tkt(card.id);
         const stopOpt = live?.waiting?.options?.find((o) => o.id === "cancel")?.action === "stop";

@@ -10,6 +10,7 @@ import {
 import { RecoveryManager, readReleaseIdentity, verifyReleaseIdentity } from "@kulo/recovery";
 import { buildRuntimeEnvironment } from "./runtime-config.js";
 import { startNodeService, type NodeService } from "./child-service.js";
+import { chooseDataUnlock } from "./data-unlock.js";
 import * as cfg from "./desktop-config.js";
 import { registerTrustedIpc, writeSecureFileSync } from "./desktop-fs.js";
 import * as menu from "./desktop-menu.js";
@@ -361,7 +362,14 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const env = buildRuntimeEnvironment(process.env, { dataDir, webDir, ...(!mode ? { appRoot: root, trustedRoot: appDir, shellVersion: ver } : {}) });
   const spawnSvc = <T>(e: string, ev: NodeJS.ProcessEnv, validateReady: (m: unknown) => T | undefined, onExit: (c: number | null, s: NodeJS.Signals | null) => void) =>
-    startNodeService<T>({ nodePath, entry: e, cwd: dataDir, env: ev, onOutput: (s) => log(s.trimEnd()), validateReady, onExit });
+    startNodeService<T>({
+      nodePath, entry: e, cwd: dataDir, env: ev, onOutput: (s) => log(s.trimEnd()), validateReady, onExit,
+      onDataUnlock: e === entry ? async failed => {
+        const choice = await chooseDataUnlock(dialog, failed, locale() === "en");
+        if (choice.action === "exit" && !st.quitting) app.quit();
+        return choice;
+      } : undefined,
+    });
   const service = spawnSvc<RuntimeReady>(entry, env, (m) => {
     if (!m || typeof m !== "object") return;
     const v = m as { type?: unknown; url?: unknown; token?: unknown; mcpAppSandboxOrigin?: unknown };
@@ -375,6 +383,13 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
   const ready = await service.ready;
   if (st.quitting) return;
   st.token = ready.token; st.conn = ready;
+  const html = fs.readFileSync(join(webDir, "index.html"), "utf8");
+  service.child.on("message", (m: unknown) => {
+    const msg = m as { type?: unknown; mcpAppSandboxOrigin?: unknown } | null;
+    if (msg?.type !== "data-restarted" || st.runtime !== service || !st.origin || st.quitting) return;
+    const sandbox = cfg.localHttpOrigin(msg.mcpAppSandboxOrigin);
+    st.csp = cfg.desktopContentSecurityPolicy(html, st.origin, Boolean(mode), { mcpAppSandboxOrigin: sandbox !== ready.url ? sandbox : undefined });
+  });
   let uiOrigin = ready.url;
   if (mode) {
     const server = spawnSvc<string>(
@@ -391,7 +406,7 @@ async function startServices(mode: cfg.DevelopmentMode | undefined) {
     ...(st.attempt ? { compositionId: st.attempt.releaseId } : {}),
   };
   if (!await mountRendererWindow({
-    origin: uiOrigin, html: fs.readFileSync(join(webDir, "index.html"), "utf8"),
+    origin: uiOrigin, html,
     title: mode ? `${appName} · 开发模式` : appName, dev: Boolean(mode),
     sandbox: ready.mcpAppSandboxOrigin, status, controlDir: mode?.controlDir,
     beforeReveal: async () => {
@@ -451,7 +466,7 @@ function requestStart(mode: cfg.DevelopmentMode | undefined, failure?: { attempt
       if (failure && !await recordFailed(failure.error)) throw failure.error;
       for (let i = 0; i < 3; i++) {
         try { await startServices(mode); return; }
-        catch (e) { st.booting = false; bootIntentQueue.clear(); if (mode || !await recordFailed(e) || i === 2) throw e; }
+        catch (e) { st.booting = false; bootIntentQueue.clear(); if (st.quitting) return; if (mode || !await recordFailed(e) || i === 2) throw e; }
       }
     } catch (e) {
       st.booting = false; st.rolledBackFrom = undefined; bootIntentQueue.clear();
@@ -497,6 +512,7 @@ if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
       routes: [
         { channel: "kulo:open-file", fn: (_e, id, target) => fileActions.openFile(id, target) },
         { channel: "kulo:save-file", fn: (_e, id) => fileActions.saveFile(id) },
+        { channel: "kulo:save-protected-data", min: 3, max: 3, fn: (_e, kind, version, rotate) => fileActions.saveProtectedData(kind, version, rotate) },
         { channel: "kulo:ui-ready", fn: (e) => { uiReady.acknowledge(e.sender.id, e.senderFrame!.origin); } },
         { channel: "kulo:notify", fn: (_e, p) => notifs.notify(p) },
         { channel: "kulo:badge-set", fn: (_e, v) => { const n = normalizeDesktopBadgeCount(v); if (n === null) throw new Error("应用角标参数无效。"); applyBadge(n); } },

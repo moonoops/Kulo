@@ -32,6 +32,7 @@ export interface PreferenceState {
   dismissed: Record<string, boolean>;
   /** Boolean entries predate scoped forgetting and are part of the global history version. */
   revokedSources?: Record<string, boolean | "scoped">;
+  revokedSourceTimes?: Record<string, number>;
   /** Legacy strings are global cleanup receipts. Scoped receipts must survive retries and restart. */
   cleanup?: { ids: string[]; terms: Array<string | { term: string; projectId: string | null }> };
 }

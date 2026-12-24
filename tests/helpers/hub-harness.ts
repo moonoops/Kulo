@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
@@ -341,6 +342,14 @@ export async function createHubFixture(options: HubFixtureOptions = {}) {
   };
 }
 
+/** Select the scripted model explicitly for tests that exercise background work. */
+export async function configureFauxBackground(hub: KuloHub, providerId = "openai", modelId = "test-model") {
+  const orig = hub._rt.models.checkAuth.bind(hub._rt.models);
+  vi.spyOn(hub._rt.models, "checkAuth").mockImplementation(async (id) =>
+    id === providerId ? { type: "oauth" as const } : orig(id));
+  return hub.ambientModel.configure({ mode: "kulo-provider", providerId, modelId });
+}
+
 export async function sendAndWait(
   hub: KuloHub,
   text: string,
@@ -403,7 +412,7 @@ export async function setExecutionTrustMode(
 export async function createProjectAndDispatch(
   hub: KuloHub,
   projectDir: string,
-  opts: { tag?: string; role?: string; deviceId?: string; goal?: string; scope?: string } = {},
+  opts: { tag?: string; memberId: string; deviceId?: string; goal?: string; scope?: string },
 ) {
   fs.mkdirSync(projectDir, { recursive: true });
   const tag = opts.tag ?? "task";
@@ -418,7 +427,7 @@ export async function createProjectAndDispatch(
     title: `Ticket ${tag}`,
     goal: opts.goal ?? `Goal ${tag}`,
     scope: opts.scope ?? "proj",
-    role: opts.role ?? "coder",
+    memberId: opts.memberId,
     projectId: project.id,
   });
   return { projectDir, project, card };

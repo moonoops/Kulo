@@ -22,12 +22,14 @@ import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { buildLiveToolActionMeta, classifyToolAction, finalizeToolActionMeta } from "./tool-surface.js";
 import { pruneIdleDeferredToolsInTx, resolveSettingsPreloadedTools, type ToolSurfaceRuntimeState } from "./tool-surface.js";
+import { workspacePreloads, workspaceTopic } from "./workspace-context.js";
 import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.js";
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry, type KuloUiCards } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import {
   VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText, type OrderedVoiceTurn,
 } from "./voice-call-projection.js";
+import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnId } from "./workspace-context.js";
 import { voiceBriefFields } from "./voice-brief.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
@@ -124,6 +126,7 @@ function formatUiAction(raw: string, cmds: ReadonlyMap<string, P.UiActionReceipt
 }
 export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): Msg[] {
   const items: Msg[] = [];
+  let author: P.WorkspaceAuthor | undefined;
   const pend = new Map<string, NonNullable<Msg["toolCalls"]>[number]>();
   const red = opts.redactToolText ?? P.redactSensitiveText;
   let budget = 32_768;
@@ -139,6 +142,16 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
   const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
 
   for (const e of es) {
+    if (KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY) {
+      author = readWorkspaceAuthor(e.data);
+      if (e.kind === WORKSPACE_REPLY) {
+        srcs.length = sugs.length = mcps.length = 0;
+        continue;
+      }
+    }
+    if (e.kind === S.WorkerRelayEntry.kind || (e.kind === S.CoordinatorEventEntry.kind && asRecord(e.data)?.sourceEntryKind === S.WorkerRelayEntry.kind)) {
+      author = readWorkspaceAuthor(e.data) ?? author;
+    }
     if (S.isRecoveryInputBoundary(e)) automatic = isAutomaticInput(e);
     if (S.WorkerRecoveryEntry.is(e) || (S.CoordinatorEventEntry.is(e) && e.data?.sourceEntryKind === S.WorkerRecoveryEntry.kind)) {
       recov = true;
@@ -157,9 +170,15 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
     }
     const at = entryTimestamp(e);
     const id = Number(e.id);
-    const push = (role: Msg["role"], data: Record<string, unknown>) => items.push(compact({ id, role, createdAt: at, ...data }) as Msg);
+    const push = (role: Msg["role"], data: Record<string, unknown>) => items.push(compact({
+      id, role, createdAt: at, author: role === "assistant" ? readWorkspaceAuthor(e.data) ?? author : undefined, ...data,
+    }) as Msg);
     const note = (text: string, extra?: Record<string, unknown>) => { if (text) push("system_note", { text, ...extra }); };
 
+    if (e.kind === WORKSPACE_INTERRUPTED && isRecord(e.data)) {
+      note(red(String(e.data.text ?? "")), { createdAt: e.data.createdAt });
+      continue;
+    }
     if (VoiceTranscriptEntry.is(e)) {
       const text = red(String(e.data.text ?? "")).trim();
       const cid = nonEmpty(e.data.callId);
@@ -323,7 +342,7 @@ export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries):
   const inbox = v.docs["pi.inbox"] as { items?: unknown[] } | undefined;
   const queuedCount = Array.isArray(inbox?.items) ? inbox.items.length : 0;
   let lastIdx = respEs.length - 1;
-  while (lastIdx >= 0 && !S.isRecoveryInputBoundary(respEs[lastIdx]!)) lastIdx--;
+  while (lastIdx >= 0 && !S.isRecoveryInputBoundary(respEs[lastIdx]!) && respEs[lastIdx]!.kind !== WORKSPACE_REPLY) lastIdx--;
   if (lastIdx >= 0 && S.WorkerRecoveryEntry.is(respEs[lastIdx]!)) return { busy: Boolean(live?.run), activeTools: [], queuedCount };
   const tx: string[] = [];
   const th: string[] = [];
@@ -412,8 +431,16 @@ export class HubMessageProjection {
     return [...base, ...this.decorateChatMessages(extractDisplayMessages(q.entries, this.#opts()), cid).map((it) => ({ ...it, ...q.deliveries.get(it.id) }))];
   }
   projectTopicLiveState(v: View, cid: number, conv?: D.Conversation): Live {
-    const live = extractLiveState(v, this.#proj(cid, v.entries));
-    return mergeMainBrainLiveOverlay({ ...live, context: this.#d.getContextGuard().projectLiveContext(v, cid, conv) }, this.#d.getMainBrainLiveOverlay?.(cid));
+    const entries = this.#proj(cid, v.entries);
+    const live = extractLiveState(v, entries);
+    const anchor = entries.findLast(e => KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY);
+    const author = readWorkspaceAuthor(anchor?.data);
+    const overlay = this.#d.getMainBrainLiveOverlay?.(cid);
+    if (anchor && author) {
+      live.author = author;
+      live.workspaceTurnId = workspaceTurnId(cid, Number(anchor.id), v.docs["pi.live"] as D.LiveState, overlay?.responseId);
+    }
+    return mergeMainBrainLiveOverlay({ ...live, context: this.#d.getContextGuard().projectLiveContext(v, cid, conv) }, overlay);
   }
   async pruneCompactedConversationTools(cid: D.ConversationId, minId: number, ctx: Ctx) {
     const d = this.#d;
@@ -437,6 +464,7 @@ export class HubMessageProjection {
     }
     const cNum = Number(cid);
     const isCfg = isActiveSettingsConversation(cNum, cfg);
+    keep(...workspacePreloads(workspaceTopic(st, cNum)));
     if (isCfg) keep(...resolveSettingsPreloadedTools(d.getSettingsSurfaceState(cfg?.conversationId === cNum ? cfg.turnContext : cfg?.conversations?.[String(cNum)]?.turnContext)));
     if (S.isOrchestratorConversation(cid, st) || isCfg) {
       const root = Number(D.ROOT_CONVERSATION_ID);

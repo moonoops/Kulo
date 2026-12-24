@@ -179,7 +179,9 @@ export interface PersonalBotChatOptions {
   now?: () => number;
 }
 
-const ICON_AVATAR_RE = /^icon:[a-z0-9-]{1,32}$/;
+const isIconAvatar = (value: string) => value.startsWith("icon:avatar-")
+  ? P.KULO_AVATAR_PRESET_RE.test(value.slice("icon:avatar-".length))
+  : /^icon:[a-z0-9-]{1,32}$/.test(value);
 const UPLOAD_AVATAR_RE = /^\/api\/uploads\/(att_[a-z0-9_]{6,48})$/;
 
 function sanitizeRemoteAvatarUrl(raw: unknown): string | undefined {
@@ -196,7 +198,7 @@ function sanitizeStoredAvatarUrl(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 1024) return undefined;
-  if (ICON_AVATAR_RE.test(trimmed) || UPLOAD_AVATAR_RE.test(trimmed)) return trimmed;
+  if (isIconAvatar(trimmed) || UPLOAD_AVATAR_RE.test(trimmed)) return trimmed;
   return sanitizeRemoteAvatarUrl(trimmed);
 }
 
@@ -206,7 +208,7 @@ function normalizeOwnerAvatarUrl(raw: string): { avatarUrl?: string; uploadId?: 
   if (trimmed.length > 1024) {
     throw new KuloHttpError(400, "invalid_bot_avatar", "头像地址过长。");
   }
-  if (ICON_AVATAR_RE.test(trimmed)) return { avatarUrl: trimmed };
+  if (isIconAvatar(trimmed)) return { avatarUrl: trimmed };
   const uploadMatch = UPLOAD_AVATAR_RE.exec(trimmed);
   if (uploadMatch) return { avatarUrl: trimmed, uploadId: uploadMatch[1] };
   const httpsUrl = sanitizeRemoteAvatarUrl(trimmed);

@@ -8,6 +8,8 @@ import type {
 import { isSensitiveNotificationPayload } from "@kulo/protocol";
 import { asRecord, compact } from "../core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable } from "../host-path.js";
+import { planError } from "../ongoing-plan.js";
+import { recurringLarkAccess, type RecurringLarkAccount } from "../recurring-lark.js";
 import {
   buildImConnectorEvent, classifyOrganizationKind, extractCalendarEventsFromData, extractChatDirectoryFromData,
   extractImMessagesFromData, extractSentMessageId, formatLarkLocalIso, larkErrorDiag, larkImArgs, larkProfileArgs,
@@ -426,6 +428,27 @@ export class LarkConnectorService {
     return cfg.selectedProfiles.length
       ? cfg.selectedProfiles.filter((p) => SAFE_PROFILE_RE.test(p))
       : (await this.listProfiles()).filter((p) => p.ready).map((p) => p.name);
+  }
+
+  async recurringAccount(requested?: string): Promise<RecurringLarkAccount> {
+    const cfg = await this.#host.persistedConfig();
+    if (this.#closed || !cfg.enabled) throw planError("飞书连接已停用。");
+    const profiles = await this.#targetProfiles(cfg);
+    const profile = requested ?? (profiles.length === 1 ? profiles[0] : undefined);
+    if (!profile || !SAFE_PROFILE_RE.test(profile) || !profiles.includes(profile)) throw planError("请明确选择已授权的飞书账号。");
+    const auth = await this.#inspectProfileAuth(profile);
+    if (!auth.view.ready || !auth.appId || !auth.openId) throw planError("无法核对飞书个人账号。");
+    return { profile, fingerprint: revisionOf([profile, accountOf(profile, auth), scopeOf(auth)]) };
+  }
+
+  recurringAccess(account: RecurringLarkAccount) {
+    return recurringLarkAccess(account.profile, async (args, authorize) => {
+      const live = await this.recurringAccount(account.profile);
+      if (live.fingerprint !== account.fingerprint) throw planError("飞书账号或权限已改变，请重新确认。");
+      await authorize();
+      if (this.#closed) throw planError("飞书连接已停用。");
+      return this.#runCli(args, 20_000);
+    }, this.#host.redact);
   }
 
   async status(options: { force?: boolean } = {}): Promise<LarkConnectorSnapshot> {

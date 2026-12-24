@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { arr, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
+import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
@@ -12,7 +12,9 @@ import {
 } from "./prompts/tool-descriptions.js";
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
-import { KuloStateDoc } from "./state.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { workspaceAssignmentRules } from "./workspace-assignment.js";
+import { workspaceActor, workspaceCandidates } from "./workspace-executor.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
@@ -20,12 +22,21 @@ import { createMemoryForgetTool } from "./tools-memory.js";
 import { createWebSearchTool } from "./search.js";
 import { createWebFetchTool, type WebFetchToolOptions } from "./web-fetch-tool.js";
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const BOARD_KINDS = ["verified", "decision", "constraint", "handoff", "correction"] as const;
+
+export type MemberSettings = Parameters<typeof workspaceCandidates>[2];
+
+// A candidate list is only for the Kulo turn that can make the decision. Leave
+// instructions, private notes and account bindings out of the tool response.
+export function workspaceDispatchOptions(st: Readonly<KuloDurableState> | undefined, cid: number, settings: MemberSettings) {
+  if (!st || workspaceActor(st, cid) !== "kulo") return;
+  return { members: workspaceCandidates(st, cid, settings), rules: workspaceAssignmentRules(st, cid) };
+}
 
 export interface DispatchTicketParams {
   commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; attachmentIds?: string[];
+  memberId?: string; assignmentVersions?: number[];
   workspaceMode?: P.ExternalWorkspaceMode; role?: string; modelId?: string; providerOverride?: string; modelOverride?: string;
   taskKind?: P.AgentTaskKind; thinkingLevel?: P.ThinkingEffort; envId?: string; targetScope?: P.DispatchTargetScope;
   executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir?: string; projectId?: string;
@@ -58,6 +69,7 @@ export interface SteerTicketParams {
 }
 export interface ApplyStagedChangesParams {
   expectedRunEpoch?: number; expectedDigest?: string;
+  originTurn?: { conversationId: number; inputEntryIds: readonly number[] }; originToolTaskId?: number;
   commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId?: number;
 }
 export interface AskUserForTicketParams {
@@ -70,6 +82,8 @@ export interface CloseTicketParams {
 
 type ToolSource = { conversationId: number; callId: string };
 export interface OrchestratorController {
+  getMemberSettings?(): MemberSettings;
+  getMemberWork?(cid: number, taskId: number, context: Context): Promise<unknown[] | undefined>;
   connections?: ConnectionToolController; hostActions?: HostActionController;
   webFetchContext?: Omit<WebFetchToolOptions, "getSearch">;
   showDeviceInvitation?(conversationId: number, callId: string): Promise<void>;
@@ -120,10 +134,10 @@ const clip = (v: string | undefined, max: number) => {
 };
 
 const compactTicket = (t: P.TicketCardView) => compact({
-  id: t.id, title: t.title, status: t.status, role: t.role, envId: t.envId,
+  id: t.id, title: t.title, status: t.status, executor: t.handoff?.executor, envId: t.envId,
   executionDomain: t.executionDomain, externalAgentKind: t.externalAgentKind, projectId: t.projectId,
   originTopicId: t.originTopicId, boardId: t.boardId, reviewTicketId: t.reviewTicketId,
-  pendingWorkspaceApply: t.pendingWorkspaceApply ? true : undefined,
+  pendingWorkspaceApply: t.pendingWorkspaceApply ? true : undefined, stagedDraft: t.stagedDraft || undefined,
   waiting: t.waiting, schedule: t.schedule, stoppedReason: clip(t.stoppedReason, 200),
   recovery: t.recovery, subagentSummary: t.subagentSummary,
   androidDeviceIds: t.androidDeviceIds?.length ? t.androidDeviceIds : undefined, updatedAt: t.updatedAt,
@@ -187,41 +201,46 @@ export function createOrchestratorToolsExtension(
     },
   });
 
+  const dispatchParameters = toolObj({
+    command_id: reqStr("Idempotency key."), title: reqStr("Short title (3-6 words)."),
+    user_summary: optStr("One-line summary."), goal: reqStr(KULO_DISPATCH_GOAL_DESCRIPTION),
+    scope: reqStr("Allowed files/modules and exclusions."), acceptance: optStr("Verification criteria."),
+    assignment: optStr("Extra instructions."), context_summary: optStr("Redacted task context."),
+    attachment_ids: opt(arr(str(), { maxItems: 16, description: "Attachment IDs." })),
+    workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
+    target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
+    execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION),
+    repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION), preference_ids: optStrArr("Required preference IDs for a scheduled task."),
+    member_id: opt(str({ minLength: 1, maxLength: 200, description: "Kulo only. Use exact id from kulo_status(action='members'). Omit for self." })),
+    assignment_versions: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { maxItems: 64, description: "Kulo only. Include applicable rule versions from members." })),
+    task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }), env_id: optStr("Target device ID."),
+    execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
+    source_request_id: optStr("Source requestId."),
+    android_device_ids: opt(arr(str(), { maxItems: 8, description: "Android device IDs." })),
+    project_id: optStr("Project ID."), connection_ids: optStrArr("Connection IDs."),
+    inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Inline wait ms (0-30000)." })),
+    supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }), { description: "Replaced tickets." })),
+    board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
+    review_ticket_id: optStr("Ticket ID to review."), inherit_browser_session: optBool("Inherit chat browser session."),
+  });
+  const validDispatch = compile(dispatchParameters).check;
   const dispatchTool = defineTool({
     name: "kulo_dispatch", description: KULO_DISPATCH_DESCRIPTION, replay: "safe",
-    parameters: toolObj({
-      command_id: reqStr("Idempotency key."), title: reqStr("Short title (3-6 words)."),
-      user_summary: optStr("One-line summary."), goal: reqStr(KULO_DISPATCH_GOAL_DESCRIPTION),
-      scope: reqStr("Allowed files/modules and exclusions."), acceptance: optStr("Verification criteria."),
-      assignment: optStr("Extra instructions."), context_summary: optStr("Redacted task context."),
-      attachment_ids: opt(arr(str(), { maxItems: 16, description: "Attachment IDs." })),
-      workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
-      target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
-      execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION),
-      repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION), preference_ids: optStrArr("Required preference IDs for a scheduled task."),
-      role: optStr("Worker or external role."), model_id: optStr("Required exact worker model ID, with role."), provider_override: optStr("Provider override."),
-      model_override: optStr("Model override."), task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }),
-      thinking_level: optEnum(THINKING_LEVELS, { description: "Thinking effort." }), env_id: optStr("Target device ID."),
-      execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
-      source_request_id: optStr("Source requestId."),
-      android_device_ids: opt(arr(str(), { maxItems: 8, description: "Android device IDs." })),
-      project_id: optStr("Project ID."), connection_ids: optStrArr("Connection IDs."),
-      workspace_dir: optStr("Absolute working dir."),
-      inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Inline wait ms (0-30000)." })),
-      supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }), { description: "Replaced tickets." })),
-      board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
-      review_ticket_id: optStr("Ticket ID to review."), inherit_browser_session: optBool("Inherit chat browser session."),
-    }),
+    parameters: dispatchParameters,
     execute: async (a, api, ctx) => {
+      // Restored direct calls can bypass model-side validation. Do not silently
+      // convert obsolete targets and overrides into valid self-execution.
+      if (!validDispatch(a)) return H.toolErrorResult("未创建任务。请按当前参数提交，选人用 member_id，指定目录用 project_id，沿用成员自己的模型。");
+      if (a.member_id !== undefined && !a.member_id.trim()) return H.toolErrorResult("请选择有效的成员，或省略 member_id 由自己执行。");
       const params: DispatchTicketParams = {
         commandId: a.command_id, title: a.title, userSummary: a.user_summary, goal: a.goal, scope: a.scope,
         acceptance: a.acceptance, assignment: a.assignment, contextSummary: a.context_summary,
         attachmentIds: a.attachment_ids, workspaceMode: a.workspace_mode as P.ExternalWorkspaceMode | undefined,
-        executeAt: a.execute_at, repeatEverySeconds: a.repeat_every_seconds, role: a.role, preferenceIds: a.preference_ids,
-        providerOverride: a.provider_override, modelOverride: a.model_override, modelId: a.model_id, taskKind: a.task_kind,
-        thinkingLevel: a.thinking_level as P.ThinkingEffort | undefined, envId: a.env_id, targetScope: a.target_scope,
+        executeAt: a.execute_at, repeatEverySeconds: a.repeat_every_seconds, preferenceIds: a.preference_ids,
+        memberId: a.member_id, assignmentVersions: a.assignment_versions, taskKind: a.task_kind,
+        envId: a.env_id, targetScope: a.target_scope,
         executionDomain: a.execution_domain, androidDeviceIds: a.android_device_ids, projectId: a.project_id,
-        connectionIds: a.connection_ids, workspaceDir: a.workspace_dir, inlineWaitMs: a.inline_wait_ms,
+        connectionIds: a.connection_ids, inlineWaitMs: a.inline_wait_ms,
         supersedes: a.supersedes?.map((s) => ({ ticketId: s.ticket_id, reason: s.reason })), ...originIds(api),
         sourceRequestId: a.source_request_id, boardId: a.board_id?.trim() || undefined,
         boardTitle: a.board_title?.trim() || undefined, reviewTicketId: a.review_ticket_id?.trim() || undefined,
@@ -235,7 +254,7 @@ export function createOrchestratorToolsExtension(
         sources: out.inlineDelivery?.sources?.length ? out.inlineDelivery.sources : undefined,
       });
       return H.jsonToolResult(compact({
-        ticket: out.ticket, inline_delivery: out.inlineDelivery,
+        ticket_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
         browser_session_inherited: out.browserSessionInherited,
         browser_session_inherit_reason: out.browserSessionInheritReason,
         blocked_by_pending_merge: out.blockedByPendingMerge ? {
@@ -293,12 +312,19 @@ export function createOrchestratorToolsExtension(
     name: "kulo_status", replay: "safe",
     description:
       "Inspect current time/timezone, compact table tickets (default top 15 non-closed; "
-      + "use kulo_inspect for full details), slots, and execution nodes.",
+      + "use kulo_inspect for full details), slots, and execution nodes. Kulo may request action='members' to list eligible members, duties, availability and assignment rules.",
     parameters: toolObj({
+      action: optEnum(["status", "members"] as const),
       include_closed: optBool("Include closed tickets."),
       limit: optNum("Max tickets (1-50, default 15)."),
     }),
     execute: async (a, api, ctx) => {
+      if (a.action === "members") {
+        const { state, allowed, isSettings } = await isMainOrchestratorApi(api, ctx);
+        const options = allowed && !isSettings && ctl.getMemberSettings
+          ? workspaceDispatchOptions(state, Number(api.conversationId), ctl.getMemberSettings()) : undefined;
+        return options ? H.jsonToolResult(options) : H.toolErrorResult("仅 Kulo 可以在对话中查看分工和候选成员。当前成员请自行办理。");
+      }
       const board = await ctl.getBoardSnapshot(ctx, Number(api.conversationId));
       const limit = a.limit !== undefined && Number.isFinite(a.limit)
         ? Math.max(1, Math.min(50, Math.trunc(a.limit))) : 15;
@@ -307,7 +333,11 @@ export function createOrchestratorToolsExtension(
       const ordered = [...filtered].sort((x, y) =>
         statusPrio(x) - statusPrio(y) || y.updatedAt - x.updatedAt || x.id.localeCompare(y.id));
       const selected = ordered.slice(0, limit).map(compactTicket);
+      const cid = Number(api.conversationId), taskId = Number(api.taskId);
+      const work = Number.isSafeInteger(cid) && cid > 0 && Number.isSafeInteger(taskId) && taskId > 0
+        ? await ctl.getMemberWork?.(cid, taskId, ctx) : undefined;
       return H.jsonToolResult({
+        ...(work && { member_work: work.slice(0, limit) }),
         tickets: selected, total_tickets: filtered.length, truncated: ordered.length > selected.length,
         slots: board.slots, envs: board.envs.map(compactEnv),
         current_time: new Date(api.now()).toISOString(),
@@ -319,9 +349,9 @@ export function createOrchestratorToolsExtension(
   const inspectTool = defineTool({
     name: "kulo_inspect", deferred: true, replay: "safe",
     description:
-      "Read-only lightweight inspection of a Worker ticket's live generation stream, active tool calls, "
+      "Read-only lightweight inspection of a task's live generation stream, active tool calls, "
       + "run failures, and latest 10 transcript entries. Use upon [KULO_WORKER_WATCHDOG] or when asked what "
-      + "a running Worker is doing. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
+      + "is running. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
     parameters: toolObj({ ticket_id: reqStr("Ticket ID.") }),
     execute: async (a, api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx, Number(api.conversationId))),
   });
@@ -359,7 +389,7 @@ export function createOrchestratorToolsExtension(
 
   const ticketAskUserTool = defMain(
     "kulo_ticket_ask_user",
-    "Escalate a waiting/blocked Worker Ticket to the user ONLY when human judgment or risk consent is needed. "
+    "Escalate a waiting/blocked task to the user ONLY when human judgment or risk consent is needed. "
     + "Provide a concise question in the conversation language (no internal IDs/logs) and clickable options "
     + "(set action='stop' on any option that cancels/declines/ends the ticket); shows an interactive card "
     + "without blocking chat. 关键词：向用户确认 任务决策卡片 升级用户确认",
@@ -382,7 +412,7 @@ export function createOrchestratorToolsExtension(
 
   const inspectStagedDiffTool = defMain(
     "kulo_inspect_staged_diff",
-    "Inspect the isolated staged workspace diff produced by a Worker or external Agent Ticket before merging "
+    "Inspect the isolated staged workspace diff produced by a task before merging "
     + "back into the project directory. Omit file_path for summary, or specify file_path for full unified diff. "
     + "关键词：查看暂存改动 代码差异 diff 审查补丁",
     { ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") },
@@ -393,7 +423,7 @@ export function createOrchestratorToolsExtension(
 
   const applyStagedChangesTool = defMain(
     "kulo_apply_staged_changes",
-    "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory "
+    "Merge reviewed staged workspace changes back into the authorized project directory "
     + "only after the user confirms the exact reviewed version. Always leave edits staged when requested. "
     + "关键词：合并暂存改动 应用代码补丁 落地工作区修改",
     {
@@ -407,7 +437,7 @@ export function createOrchestratorToolsExtension(
       const input: ApplyStagedChangesParams = {
         commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
         allowConflicts: a.allow_conflicts, askUser: a.ask_user,
-        originConversationId: Number(api.conversationId),
+        ...originIds(api),
       };
       return pretty(ctl.applyStagedChangesFromTool
         ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx)

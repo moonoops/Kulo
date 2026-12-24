@@ -515,21 +515,46 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     registerCleanup(() => warmPool.closeAll());
     const turnUrls: string[] = [];
     const toolCallsSeen: string[] = [];
+    const retainedByTurn: string[] = [];
+    const turnCredentials = new Set<string>();
+    // agy retains the previous MCP registration until session/close is acknowledged.
+    const registered = new WeakSet<object>();
+    const staleMounts: string[] = [];
+    const closes: string[] = [];
+    let failClose = false;
     let warmSid = "";
     let resolveTurn!: () => void;
     let turnDone = new Promise<void>((r) => { resolveTurn = r; });
     const agyWarmPipe = createFakeAcpPipe({
       sessionIdPrefix: "warm-agy-s",
       availableCommands: [{ name: "plan" }],
+      handlers: {
+        "session/close": (msg, pipe) => {
+          closes.push(String(msg.params?.sessionId));
+          if (failClose) return void pipe.replyError(msg.id!, -32000, "session close failed");
+          registered.delete(pipe);
+          return {};
+        },
+      },
       onTurn: async (turn) => {
+        const pipe = agyWarmPipe.latestPipe!;
+        if (registered.has(pipe)) {
+          staleMounts.push(turn.sessionId);
+          turn.finish("end_turn");
+          return;
+        }
+        registered.add(pipe);
         expect(turn.mcpUrl).toBeTruthy();
         expect(turn.mcpAuth).toBeTruthy();
         turnUrls.push(turn.mcpUrl!);
-        const res = await mcpClient(turn.mcpUrl!, turn.mcpAuth!).call("kulo_messages", { action: "lark_status" });
+        turnCredentials.add(turn.mcpAuth!);
+        const client = mcpClient(turn.mcpUrl!, turn.mcpAuth!);
+        const res = await client.call("kulo_messages", { action: "lark_status" });
         expect(res.status).toBe(200);
         expect(res.body.error).toBeUndefined();
         expect(res.body.result).toBeDefined();
         expect((res.body.result as { isError?: boolean }).isError).toBeUndefined();
+        await client.call("kulo_memory", { action: "retain", content: turn.promptText });
         turn.emitText(`mcp-ok-${turnUrls.length}`);
         turn.finish("end_turn");
       },
@@ -546,7 +571,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
           operation: "run",
           binding: { kind: "antigravity", envId: "local" },
           taskId: "mb-agy-warm",
-          runEpoch: sessionId ? 2 : 1,
+          runEpoch: turnUrls.length + 1,
           requestId,
           sessionId,
           prompt: `turn-${requestId}`,
@@ -556,7 +581,11 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
           timeoutMs: 5_000,
           mainBrain: { mode: "main_brain", conversationId: 3, turnToken: `tok-${requestId}`, agentName: "kulo-main", posture: "isolated_brain", warmSession: true },
         },
-        toolHandler: async (inv) => { toolCallsSeen.push(`${inv.turnToken}:${inv.name}`); return { ok: true }; },
+        toolHandler: async (inv) => {
+          if (inv.name === "kulo_memory") retainedByTurn.push(`${inv.turnToken}:${inv.args.content}`);
+          else toolCallsSeen.push(`${inv.turnToken}:${inv.name}`);
+          return { ok: true };
+        },
         event: () => {},
         session: (sid) => { warmSid = sid; },
         submitted: () => {},
@@ -564,15 +593,34 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
       });
       await turnDone;
       launched.driver.close();
+      await launched.driver.cleanup?.();
       await launched.mcp.close();
     };
     await runWarmAgyTurn("warm-1");
-    await runWarmAgyTurn("warm-2", warmSid);
+    const initialSid = warmSid;
+    failClose = true;
+    await runWarmAgyTurn("warm-2", initialSid);
+    expect(staleMounts).toEqual([]);
+    expect(closes).toEqual([initialSid, initialSid]);
+    expect(warmSid).toBe(initialSid);
     expect(agyWarmPipe.pipes).toHaveLength(1);
     expect(agyWarmPipe.pipes[0]!.options.args).toContain("--process-per-session");
     expect(turnUrls).toHaveLength(2);
     expect(turnUrls[0]).not.toBe(turnUrls[1]);
     expect(toolCallsSeen).toEqual(["tok-warm-1:kulo_messages", "tok-warm-2:kulo_messages"]);
+    failClose = false;
+    await runWarmAgyTurn("warm-3", initialSid);
+    expect(agyWarmPipe.pipes).toHaveLength(2);
+    expect(staleMounts).toEqual([]);
+    expect(warmSid).toBe(initialSid);
+    expect(toolCallsSeen.at(-1)).toBe("tok-warm-3:kulo_messages");
+    expect(turnCredentials.size).toBe(3);
+    expect(retainedByTurn).toEqual(["tok-warm-1:turn-warm-1", "tok-warm-2:turn-warm-2", "tok-warm-3:turn-warm-3"]);
+    const mounts = agyWarmPipe.sent.filter(m => m.method === "session/new" || m.method === "session/resume");
+    expect(mounts.map(m => (m.params?.mcpServers as { name: string }[]).map(s => s.name)))
+      .toEqual([["kulo-brain"], ["kulo-brain"], ["kulo-brain"]]);
+    expect(agyWarmPipe.sent.filter(m => ["session/new", "session/resume", "session/close"].includes(m.method!))
+      .map(m => m.method)).toEqual(["session/new", "session/close", "session/resume", "session/close", "session/resume", "session/close"]);
 
     // Fail closed if Main Brain ACP client does not advertise HTTP MCP
     const noHttpPipe = createFakeAcpPipe({ httpMcp: false, availableCommands: [{ name: "plan" }] });
@@ -769,38 +817,35 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     await expect(collabHandler({
       ...TOOL_SCOPE, name: "kulo_collab_call", args: { request_id: "c1", agent_id: "checker", goal: "verify", mode: "sync_wait" },
-    })).rejects.toMatchObject({ code: "external_collaboration_depth_limit" });
+    })).rejects.toMatchObject({ code: "external_collaboration_disabled" });
 
     curTicket = makeTicket({ collabDepth: 1, collabAncestors: ["planner", "coder"] });
     await expect(collabHandler({
       ...TOOL_SCOPE, name: "kulo_collab_call", args: { request_id: "c2", agent_id: "planner", goal: "cycle", mode: "async_report" },
-    })).rejects.toMatchObject({ code: "external_collaboration_cycle" });
+    })).rejects.toMatchObject({ code: "external_collaboration_disabled" });
 
-    const okCollab = await collabHandler({
+    await expect(collabHandler({
       ...TOOL_SCOPE, name: "kulo_collab_call", args: { request_id: "c3", agent_id: "checker", goal: "review", mode: "sync_wait" },
-    });
-    expect(okCollab).toEqual({ taskId: "T-CHILD", status: "queued" });
-    expect(collabSpy).toHaveBeenCalledWith(TOOL_SCOPE, expect.objectContaining({ agentId: "checker", mode: "sync" }));
+    })).rejects.toMatchObject({ code: "external_collaboration_disabled" });
+    expect(collabSpy).not.toHaveBeenCalled();
 
     const root = useTempDir("kulo-guard-");
     const [stateDir, mainWs, projWs, identityDir] = [j(root, "state"), j(root, "main-ws"), j(root, "project-ws"), j(root, "identity")];
     for (const d of [stateDir, mainWs, projWs, identityDir]) fs.mkdirSync(d, { recursive: true });
 
-    let hasWorkers = false;
     const guardExt = createOrchestratorCodingGuardExtension({
       stateDir, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
       getLiveIdentityDir: () => identityDir, getExecutionTrustMode: () => "sandboxed",
       envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (t) => t, assertChatReadTarget: async () => {},
       getProject: async (pid) => ({ id: pid, name: "P", workspaceDir: projWs, deviceId: "local" } as never),
-      hasExternalWorkers: () => hasWorkers,
     });
 
     const stateDoc: KuloDurableState = {
       ...KuloStateDoc.definition.initial(),
       topics: { root: { id: "root", conversationId: Number(ROOT_CONVERSATION_ID), title: "Root", master: true, projectId: "proj-1", createdAt: 1, updatedAt: 1 } },
       conversationToTopic: { [String(ROOT_CONVERSATION_ID)]: "root" },
-      tickets: { "T-LOCK": makeTicket({ id: "T-LOCK", status: "running", readOnly: false, workspaceDir: projWs }) },
+      tickets: { "T-LOCK": makeTicket({ id: "T-LOCK", status: "closed", readOnly: false, workspaceDir: projWs }) },
     };
     const api = {
       conversationId: ROOT_CONVERSATION_ID, taskId: 1,
@@ -821,7 +866,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect((await toolFor("read").execute({ path: j(os.homedir(), ".ssh", "id_ed25519") } as never, api, BG)).isError).toBe(true);
     expect((await toolFor("bash").execute({ command: `cat ${j(stateDir, "kulo-state.sqlite")}` } as never, api, BG)).isError).toBe(true);
 
-    hasWorkers = true;
+    stateDoc.tickets["T-LOCK"]!.status = "running";
     expect((await toolFor("write").execute({ path: j(projWs, "app.ts"), content: "x" } as never, api, BG)).isError).toBe(true);
     expect((await toolFor("bash").execute({ command: "echo hi > app.ts" } as never, api, BG)).isError).toBe(true);
     expect((await toolFor("read").execute({ path: j(projWs, "app.ts") } as never, api, BG)).isError).toBeUndefined();

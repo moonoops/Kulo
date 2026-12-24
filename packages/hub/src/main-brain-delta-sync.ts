@@ -1,9 +1,11 @@
+import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { createHash } from "node:crypto";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import {
   EXTERNAL_CLIENT_KIND_LABELS, externalClientDisplayName, isMainBrainProviderId, isVisionImageMime,
-  normalizeExternalAudioMimeType, redactSensitiveText,
+  addExternalAgentTokenUsage, isExternalAccountRef, isExternalAgentTokenUsage, mainBrainProviderId,
+  normalizeExternalAudioMimeType, redactSensitiveText, type ExternalAgentTokenUsage,
   type ChatAttachment, type ChatReplyReference, type EnvNodeDescriptor,
   type ExternalAgentBinding, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentRun,
   type ExternalClientConnection, type LiveStreamState, type MainBrainInstructionDeliveryState,
@@ -14,7 +16,7 @@ export { stripVoiceDelegationScaffolding };
 import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat-submissions.js";
 import { compact, isRecord } from "./core/validation.js";
 import {
-  buildMainBrainBindingDelta, buildMainBrainIdentityDelta, buildMainBrainRolesDelta,
+  buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, formatMainBrainMessageHeader,
   type MainBrainPromptContext,
 } from "./prompts/main-brain-acp.js";
@@ -43,6 +45,24 @@ export interface MainBrainFallbackInput {
 }
 export interface MainBrainFallbackResult {
   category: MainBrainErrorCategory; reason: MainBrainFailureReason; message: string; usedLocalModel: boolean;
+}
+
+/** An ACP end_turn can follow a denied operation, even after earlier tools took effect. */
+export class EmptyMainBrainResponse extends Error {
+  readonly blocked: boolean;
+  constructor(events: readonly { type: string; text: string }[]) {
+    const blocked = events.some(e => e.type === "state" && e.text.startsWith("Blocked main-brain permission ("));
+    super(blocked ? "Main brain turn ended without text after a denied operation" : "Main brain turn completed without a text response");
+    this.blocked = blocked;
+  }
+}
+
+/** A verified acceptance is progress only. Never infer completion from an empty ACP turn. */
+export function backgroundDispatchReceipt(events: ExternalAgentRun["events"], language: string | undefined,
+  dispatchedInput?: number, latestInput?: number): string {
+  const empty = new EmptyMainBrainResponse(events);
+  if (empty.blocked || dispatchedInput === undefined || dispatchedInput !== latestInput) throw empty;
+  return isEnLang(language) ? "Kulo accepted the background task. The result is still pending." : "后台已接收任务，结果待确认。";
 }
 
 const REASON_MAP: Record<MainBrainErrorCategory, MainBrainFailureReason> = {
@@ -166,6 +186,15 @@ export function fixedMainBrainFallbackMessage(
 
 export async function generateMainBrainFallback(input: MainBrainFallbackInput): Promise<MainBrainFallbackResult> {
   const category = classifyError(input.error), reason = REASON_MAP[category] ?? "main_brain";
+  if (input.error instanceof EmptyMainBrainResponse) {
+    const en = isEnLang(input.language), brand = brandLabel(input.clientKind, en);
+    const message = en
+      ? (input.error.blocked ? `Kulo blocked a tool request and ${brand} stopped without replying.` : `${brand} ended this turn without replying.`)
+        + " Check for completed actions before retrying."
+      : (input.error.blocked ? `Kulo 拦截了一次工具请求，${brand} 随后停止，未返回答复。` : `${brand} 结束了本轮对话，没有返回答复。`)
+        + "重试前请先检查已执行的操作，以免重复。";
+    return { category, reason, message, usedLocalModel: false };
+  }
   if (input.clientKind === "codex" && input.error instanceof Error && input.error.message === "codex_dispatch_approval_required") {
     const message = isEnLang(input.language)
       ? "Codex requires approval to delegate this task. The current session cannot request it, so the task was not sent."
@@ -325,7 +354,7 @@ export function buildMainBrainAttachmentPromptContext(opts: {
     const dur = [rec.duration, rec.recordedDuration].find((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
     const dim = typeof rec.width === "number" && rec.width > 0 && typeof rec.height === "number" && rec.height > 0 ? `, ${rec.width}x${rec.height}` : "";
     const meta = `${rec.mimeType}, ${fmtBytes(rec.size)}${dur !== undefined ? `, ${Math.max(1, Math.round(dur))}s` : ""}${dim}`;
-    const hint = `可经 kulo_dispatch 传入 attachments:["${rec.id}"]`, line = (tag: string) => `- [${tag}] id=${rec.id} name=${name} (${meta})`;
+    const hint = `仅在有权限且需要执行时，可经 kulo_dispatch 传入 attachments:["${rec.id}"]`, line = (tag: string) => `- [${tag}] id=${rec.id} name=${name} (${meta})`;
     const emitFile = (tag: string, raw: string) => {
       lines.push(line(tag));
       emitBlock("file_content", `id="${escAttr(rec.id)}" name="${escAttr(name)}"`, raw, Math.min(MAX_INLINE_TEXT_CHARS, budget));
@@ -519,11 +548,36 @@ export const clientToExternalBinding = (c: ExternalClientConnection): ExternalAg
   cdpUrl: c.cdpUrl, experimental: c.experimental, version: c.version, verifiedAt: c.verifiedAt, capabilities: c.capabilities,
 });
 
+export interface MainBrainReplyUsage {
+  modelId: string; provider: string; tokenUsage?: ExternalAgentTokenUsage;
+  data: { usageClientId: string; usageClientLabel: string; usageAccountRef?: string };
+}
+
+/** Preserve the selected connection at the time of the reply, even if it is later renamed or removed. */
+export function mainBrainReplyUsage(
+  client: ExternalClientConnection, device: string | undefined, modelId: string,
+  reported?: ExternalAgentTokenUsage, carried?: MainBrainReplyUsage,
+): MainBrainReplyUsage {
+  const provider = mainBrainProviderId(client.kind);
+  const usageAccountRef = client.kind === "codex" && isExternalAccountRef(client.accountRef) ? client.accountRef : undefined;
+  const usageClientLabel = [externalClientDisplayName(client), device?.trim()].filter(Boolean).join(" · ");
+  // A deferred steer may finish on a different connection. Never debit its predecessor to this one.
+  const same = carried && carried.modelId === modelId && carried.provider === provider &&
+    carried.data.usageClientId === client.id && carried.data.usageAccountRef === usageAccountRef;
+  return {
+    modelId, provider, tokenUsage: addExternalAgentTokenUsage(same ? carried.tokenUsage : undefined, reported),
+    data: compact({ usageClientId: client.id, usageClientLabel, usageAccountRef }),
+  };
+}
+
 export const buildMainBrainAssistantMessage = (
-  text: string, model: string, timestamp: number, provider = "acp:antigravity",
+  text: string, model: string, timestamp: number, provider = "acp:antigravity", reported?: ExternalAgentTokenUsage,
 ): AssistantMessage => ({
   role: "assistant", content: [{ type: "text", text }], api: "google-generative-ai", provider, model,
-  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  usage: {
+    ...(isExternalAgentTokenUsage(reported) ? reported : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }),
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
   stopReason: "stop", timestamp,
 });
 
@@ -538,7 +592,11 @@ export function buildMainBrainDeltaContext(opts: {
   const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean }> = [];
   const privateIds = privateEntryIds(orderedEntries);
 
+  let speaker: string | undefined;
   for (const entry of orderedEntries) {
+    if (KuloUserEntry.is(entry) || UserEntry.is(entry) || entry.kind === WORKSPACE_REPLY || entry.kind === "kulo.voice.delegation") {
+      speaker = readWorkspaceAuthor(entry.data)?.name;
+    }
     const id = Number(entry.id);
     if (queued.has(id) || (minQ !== undefined && id >= minQ)) continue;
     const isVoiceDelegation = entry.kind === "kulo.voice.delegation";
@@ -569,6 +627,7 @@ export function buildMainBrainDeltaContext(opts: {
       if (!ext.retryPromptText) continue;
       ext.text = ext.retryPromptText;
     }
+    if (AssistantEntry.is(entry)) ext.role = readWorkspaceAuthor(entry.data)?.name ?? speaker ?? ext.role;
     const head = ext.isUser ? formatMainBrainMessageHeader({ receivedAt: ext.createdAt, source: ext.source, envs, redact, fallbackToNow: false }) : "";
     cands.push({ entry, id, priv: marksPrivateHealthTurn(entry), line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}` });
   }
@@ -592,9 +651,12 @@ export function buildMainBrainDeltaContext(opts: {
     highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id);
   }
   const truncated = resetSession && kept.length < cands.length;
-  const header = truncated
-    ? "以下为本次会话未同步的历史或后台事件（更早历史可用 kulo_memory(history_search) 查询），请自然衔接上下文（勿复述此标记）："
-    : "以下为本次会话未同步的历史或后台事件，请自然衔接上下文（勿复述此标记）：";
+  const header = opts.handover
+    ? "以下为较早的对话摘录。助手旧答不代表用户确认。当前称呼、偏好和约定以本轮要求及已提供的最新 USER.md、MEMORY.md 为准，只从旧对话补充未冲突的事实。"
+      + (truncated ? "较早内容已截断。" : "")
+    : truncated
+      ? "以下为本次会话未同步的历史或后台事件（历史已截断，仅在已授权检索时按需查找原话），请自然衔接上下文（勿复述此标记）："
+      : "以下为本次会话未同步的历史或后台事件，请自然衔接上下文（勿复述此标记）：";
   const deltaPrefix = kept.length
     ? `<kulo_conversation_sync>\n${header}\n${kept.map((i) => i.line).join("\n")}\n</kulo_conversation_sync>`
     : "";
@@ -603,10 +665,6 @@ export function buildMainBrainDeltaContext(opts: {
 
 export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;
 export const shortPromptHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
-
-export const computeMainBrainRolesHash = (
-  ctx: Pick<MainBrainPromptContext, "language" | "envs" | "roles" | "externalClients" | "redact">,
-): string => shortPromptHash(buildMainBrainRolesDelta(ctx));
 
 export function planMainBrainTurnInstructions(opts: {
   promptCtx: MainBrainPromptContext;
@@ -620,7 +678,6 @@ export function planMainBrainTurnInstructions(opts: {
   staticHash: string;
   bindingHash: string;
   identityHash: string;
-  rolesHash: string;
   sessionSeed?: string;
   contextDelta?: string;
 } {
@@ -633,8 +690,6 @@ export function planMainBrainTurnInstructions(opts: {
     { emitClearedWhenEmpty: true },
   );
   const identityHash = shortPromptHash(identityDelta);
-  const rolesDelta = buildMainBrainRolesDelta(promptCtx);
-  const rolesHash = shortPromptHash(rolesDelta);
   const sessionSeed = reanchor ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }) || undefined) : undefined;
   const deltaParts: string[] = [];
   if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
@@ -644,11 +699,8 @@ export function planMainBrainTurnInstructions(opts: {
   if (!reanchor && prev?.identityHash !== undefined && prev.identityHash !== identityHash) {
     deltaParts.push(identityDelta);
   }
-  if (!reanchor && prev?.rolesHash !== undefined && prev.rolesHash !== rolesHash) {
-    deltaParts.push(rolesDelta);
-  }
   const contextDelta = deltaParts.filter(Boolean).join("\n\n") || undefined;
-  return { staticPrompt, staticHash, bindingHash, identityHash, rolesHash, sessionSeed, contextDelta };
+  return { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta };
 }
 
 export function shouldReanchorMainBrainInstructions(
@@ -668,7 +720,6 @@ export function advanceMainBrainInstructionState(opts: {
   staticHash: string;
   bindingHash: string;
   identityHash: string;
-  rolesHash?: string;
   preferencesHash?: string;
   compacted?: boolean;
   usedTokens?: number;
@@ -689,7 +740,6 @@ export function advanceMainBrainInstructionState(opts: {
     staticHash: opts.staticHash,
     bindingHash: opts.bindingHash,
     identityHash: opts.identityHash,
-    ...(opts.rolesHash ? { rolesHash: opts.rolesHash } : {}),
     ...(opts.preferencesHash ? { preferencesHash: opts.preferencesHash } : {}),
     turnsSinceBootstrap,
     ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}),

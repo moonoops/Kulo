@@ -1,4 +1,6 @@
+import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, withCancel, type Context as Ctx } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import * as D from "@earendil-works/pi-durable";
@@ -7,9 +9,9 @@ import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
-import { own, safeInt, vals } from "./capability-helpers.js";
+import { isErrCode, own, safeInt, sha256, vals } from "./capability-helpers.js";
 import { startApiContext } from "./topic-api-handover.js";
-import { assistantConflict, assistantFromModel, assistantFingerprint, validateTopicAssistant, isAssistantAvailable } from "./topic-assistant.js";
+import { assistantConflict, primaryAssistant, assistantFingerprint, validateTopicAssistant, isAssistantAvailable, checkAssistantModel, type CheckAssistantModel } from "./topic-assistant.js";
 import { mainBrainWorkspace, resolveMainBrainScope } from "./main-brain-scope.js";
 import { clientToExternalBinding } from "./main-brain-delta-sync.js";
 import { chatProjectScope } from "./chat-project-scope.js";
@@ -33,6 +35,10 @@ import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import type { KuloUploadStore } from "./uploads.js";
 import type { KuloVoiceCalls } from "./voice-calls.js";
+import { WorkspaceCollaboration } from "./workspace-collaboration.js";
+import { workspaceToolConfig } from "./workspace-context.js";
+import { assertWorkspaceAgentEnabled } from "./workspace-system-agents.js";
+import { childItems } from "./workspace-rules.js";
 
 type Topic = P.TopicSummary;
 type Msg = P.ChatDisplayItem;
@@ -87,10 +93,11 @@ export interface TopicEventListener {
   onRootView?: (m: Msg[], l: Live) => void; onTopics?: (t: Topic[]) => void; onNotification?: (e: P.MainSessionNotificationEvent) => void;
 }
 export interface HubTopicManagerDeps {
+  checkAssistantModel?: CheckAssistantModel;
   harness: D.Harness; settingsStore: LiveSettingsStore; envManager: Pick<EnvManager, "getEnvDescriptor"> & Partial<Pick<EnvManager, "requestExternalAgent" | "localEnvId">>;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
   uploads: KuloUploadStore; projects: KuloProjects; connectionManager: Pick<KuloConnections, "redact" | "redactionRevision">;
-  listeners: ReadonlySet<TopicEventListener>; voiceCalls: Pick<KuloVoiceCalls, "topicUpdated">;
+  listeners: ReadonlySet<TopicEventListener>; voiceCalls: Pick<KuloVoiceCalls, "topicUpdated" | "recheckTargets">;
   contextCompaction: {
     isCompacting?: (cid: number) => boolean;
     pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown>;
@@ -100,9 +107,9 @@ export interface HubTopicManagerDeps {
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
   orchestrator: {
     resolveAgent: (assistant?: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
-    extensions: (r: boolean) => D.Extension[]; tools: (r: boolean) => D.ToolRegistration[]; redactionExt: D.Extension; mainWorkspaceDir: string;
+    extensions: (r: boolean) => D.Extension[]; tools: (r: boolean) => D.ToolRegistration[]; mainWorkspaceDir: string;
   };
-  completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
+  completeBackgroundTitle: CompleteBackgroundTitle;
   projection: {
     hydrateMessages: (es: readonly D.EntryRecord[], cid: number, c?: Ctx) => Promise<Msg[]>;
     projectTopicMessages: (v: D.ConversationView, cid: number) => Msg[]; projectTopicLiveState: (v: D.ConversationView, cid: number, c?: D.Conversation) => Live;
@@ -119,6 +126,7 @@ const cancelTitle = (st: State, id: string) => {
 const cutoff = (days?: number) => Date.now() - (days ?? 7) * 86_400_000;
 
 export class HubTopicManager {
+  readonly collaboration: WorkspaceCollaboration;
   readonly #d: HubTopicManagerDeps;
   readonly #c = new Map<string, WatchedTopicCache>();
   readonly #tc = new Map<string, string>();
@@ -132,9 +140,20 @@ export class HubTopicManager {
   constructor(deps: HubTopicManagerDeps) {
     this.#d = deps;
     this.#tt = new KuloTopicTitles({
-      harness: deps.harness, agent: () => deps.orchestrator.resolveAgent(), publish: (t) => this.emitTopics(t),
-      extensions: () => [deps.orchestrator.redactionExt], redact: this.#red,
-      ...(deps.completeBackgroundTitle ? { completeBackgroundTitle: deps.completeBackgroundTitle } : {}),
+      harness: deps.harness, publish: (t) => this.emitTopics(t), redact: this.#red,
+      completeBackgroundTitle: deps.completeBackgroundTitle,
+    });
+    this.collaboration = new WorkspaceCollaboration({
+      harness: deps.harness, uploads: deps.uploads, redact: this.#red, checkAssistantModel: deps.checkAssistantModel,
+      resolveAgent: deps.orchestrator.resolveAgent,
+      busy: (tx, cid, st) => this.#workspaceBusy(tx, cid, st),
+      configure: async (tx, cid, topic, cwd) => {
+        await D.configure(tx, cid, this.#spec(topic.id === "root", cwd ?? deps.orchestrator.mainWorkspaceDir, topic.assistant, topic));
+      },
+      publish: async ctx => this.emitTopics(await this.listTopics(ctx)),
+      closeSideQuestions: (tx, id, cid, reason) => this.#offSq(tx, id, cid, reason),
+      abortSideQuestions: (ids, ctx) => this.#abortSq(ids, ctx),
+      recheckVoiceTargets: () => deps.voiceCalls.recheckTargets(),
     });
   }
   #red = (t: string) => this.#d.connectionManager.redact(t);
@@ -150,7 +169,10 @@ export class HubTopicManager {
   }
   #offSq = (tx: D.Tx, id: string, cid: number, r: string, now = Date.now()) => offlineSideQuestionsInTx(tx, { topicId: id, conversationId: cid, reason: r, now, redact: this.#red });
   #abortSq = (ids: number[], ctx: Ctx) => (ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve());
-  #spec = (r: boolean, cwd: string, assistant?: P.TopicAssistant) => ({ ...this.#d.orchestrator.resolveAgent(assistant), extensions: this.#d.orchestrator.extensions(r), tools: this.#d.orchestrator.tools(r), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS });
+  #spec = (r: boolean, cwd: string, assistant?: P.TopicAssistant, topic?: Topic) => ({
+    ...this.#d.orchestrator.resolveAgent(assistant), extensions: this.#d.orchestrator.extensions(r),
+    ...workspaceToolConfig(topic, this.#d.orchestrator.tools(r)), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
+  });
   async #drop(id: string, c: WatchedTopicCache, abortCtx?: Ctx) {
     if (abortCtx) {
       await abortConversationSafely(this.#d.harness, c.conversation, abortCtx);
@@ -167,9 +189,18 @@ export class HubTopicManager {
   }
   async #busy(tx: D.Tx, cid: number, st?: State) {
     const [live, inbox] = await Promise.all([tx.doc(D.LiveDoc, cid as D.ConversationId), tx.doc(D.InboxDoc, cid as D.ConversationId)]);
-    return Boolean(live.run || inbox.items.length || st?.pausedChats?.[String(cid)]?.length || this.#d.isMainBrainBusy?.(cid));
+    const queuedMembers = st?.workspaceReplies?.[String(cid)]?.remaining.length;
+    return Boolean(live.run || inbox.items.length || st?.pausedChats?.[String(cid)]?.length
+      || (queuedMembers && !live.runFailure) || this.#d.isMainBrainBusy?.(cid));
   }
-  #canArch = (t: Topic, cut: number) => t.id !== "root" && !t.master && !t.deletedAt && !t.archived && t.updatedAt < cut && !this.#act.has(t.id) && !this.#c.get(t.id)?.live.busy;
+  async #workspaceBusy(tx: D.Tx, cid: number, st: State) {
+    return Boolean(this.#d.contextCompaction.isCompacting?.(cid) || await this.#busy(tx, cid, st)
+      || (await tx.doc(D.LiveDoc, cid as D.ConversationId)).compactions?.length
+      || Object.values((await tx.doc(PendingChatAttachmentsDoc)).messages).some(d => d.conversationId === cid));
+  }
+  #canArch = (t: Topic, cut: number) => t.id !== "root" && t.collaboration?.kind !== "direct"
+    && (t.collaboration?.kind !== "item" || t.collaboration.done)
+    && !t.master && !t.deletedAt && !t.archived && t.updatedAt < cut && !this.#act.has(t.id) && !this.#c.get(t.id)?.live.busy;
   getCache(id: string) { return this.#c.get(id); }
   hasCache(id: string) { return this.#c.has(id); }
   listWatchedCaches() { return [...this.#c.values()]; }
@@ -254,6 +285,9 @@ export class HubTopicManager {
       const archived: Topic[] = [];
       const sqIds: number[] = [];
       const prot = new Set<string>();
+      for (const t of vals(st.topics)) {
+        if (t.collaboration?.parentId && !t.archived && !t.deletedAt) prot.add(`t:${t.collaboration.parentId}`);
+      }
       for (const tk of vals(st.tickets)) {
         if (!S.isTicketUnfinished(tk) && !tk.cleanupPending && !S.hasPendingWorkspaceApply(tk) && tk.updatedAt < cut) continue;
         if (tk.originTopicId) prot.add(`t:${tk.originTopicId}`);
@@ -265,6 +299,8 @@ export class HubTopicManager {
         const ats = recent.items.map((e) => entryTimestamp(e) ?? chatReceiptData(e.data).createdAt).filter((a): a is number => a != null);
         if (ats.some((at) => at >= cut) || (recent.next && !ats.length)) continue;
         t.archived = true;
+        if (t.collaboration) t.collaboration.revision++;
+        if (st.workspaceReplies) delete st.workspaceReplies[String(t.conversationId)];
         archived.push(clone(t));
         sqIds.push(...(await this.#offSq(tx, t.id, t.conversationId, "话题已自动归档")));
       }
@@ -289,7 +325,7 @@ export class HubTopicManager {
       S.ensureDefaultRootTopic(st, this.#d.settingsStore.getAgentName());
       if (proj) assertProjectBinding(await tx.doc(KuloProjectsDoc), proj.id, proj.revision);
       const cfg = await tx.doc(KuloSettingsDoc);
-      const assistant = cfg.model.mainBrain || cfg.model.defaultModel?.trim() ? assistantFromModel(cfg.model, cfg.externalClients) : undefined;
+      const assistant = primaryAssistant(st, cfg);
       if (assistant && !assistant.mainBrain) await D.configure(tx, conv.id, this.#d.orchestrator.resolveAgent(assistant));
       const clean = title?.trim();
       const rec: Topic = compact({
@@ -309,20 +345,20 @@ export class HubTopicManager {
     const check = async (tx: D.Tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const topic = liveTopic(st, id);
+      if (topic.collaboration) fail(409, "workspace_agent_managed", "请在 Agent 设置中更换模型。");
       const cid = topic.conversationId;
       if (cid !== patch.expectedConversationId || (topic.assistantRevision ?? 0) !== patch.expectedAssistantRevision) throw assistantConflict();
       if (topic.archived) fail(409, "topic_archived", "请先还原话题，再切换 AI。");
       const projectScope = await chatProjectScope(tx, topic);
-      if (this.#d.contextCompaction.isCompacting?.(cid) || await this.#busy(tx, cid, st)
-          || (await tx.doc(D.LiveDoc, cid as D.ConversationId)).compactions?.length
-          || Object.values((await tx.doc(PendingChatAttachmentsDoc)).messages).some(d => d.conversationId === cid)) {
+      if (await this.#workspaceBusy(tx, cid, st)) {
         fail(409, "topic_assistant_busy", "请等待当前回复结束，或停止后再切换 AI。");
       }
       const cfg = await tx.doc(KuloSettingsDoc);
-      const assistant = validateTopicAssistant(patch.assistant, cfg);
+      const available = await checkAssistantModel(patch.assistant, this.#d.checkAssistantModel);
+      const assistant = validateTopicAssistant(patch.assistant, cfg, available);
       const mb = assistant.mainBrain, client = mb?.clientId ? cfg.externalClients?.[mb.clientId] : undefined;
       const device = client && env.getEnvDescriptor(client.envId);
-      if (!isAssistantAvailable(assistant, cfg, device ? [device] : [])) fail(409, "topic_assistant_unavailable", "所选 AI 暂不可用，请检查设备和连接。");
+      if (!isAssistantAvailable(assistant, cfg, device ? [device] : [], available)) fail(409, "topic_assistant_unavailable", "所选 AI 暂不可用，请检查设备和连接。");
       const token = JSON.stringify([projectScope, topic.targetDeviceId, cfg.revisions.model,
         client && mb && assistantFingerprint(client, mb), client?.verifiedAt]);
       return { st, topic, assistant, client, token, projectScope };
@@ -350,18 +386,26 @@ export class HubTopicManager {
     const result = await this.#tx(async tx => {
       const { st, topic, assistant, token, projectScope } = await check(tx);
       if (first.token !== token) throw assistantConflict();
+      const prior = topic.assistant;
+      topic.assistant = assistant;
+      topic.assistantRevision = (topic.assistantRevision ?? 0) + 1;
+      topic.updatedAt = Date.now();
+      const rootAgent = topic.id === "root" && st.workspaceAgents?.kulo;
+      if (rootAgent) {
+        rootAgent.assistant = clone(assistant);
+        rootAgent.revision++;
+        if (!isDeepStrictEqual(prior && clone(prior), assistant)) rootAgent.bindingRevision = (rootAgent.bindingRevision ?? 1) + 1;
+      }
+      const updates = rootAgent ? await this.collaboration.syncFollowingAgents(tx) : [];
       if (!assistant.mainBrain) {
-        const prior = topic.assistant;
         if (prior?.mainBrain || prior?.defaultProvider !== assistant.defaultProvider || prior?.defaultModel !== assistant.defaultModel) {
           await startApiContext(tx, topic.conversationId, projectScope);
         }
         await D.configure(tx, topic.conversationId as D.ConversationId, this.#d.orchestrator.resolveAgent(assistant));
       }
-      topic.assistant = assistant;
-      topic.assistantRevision = (topic.assistantRevision ?? 0) + 1;
-      topic.updatedAt = Date.now();
-      return { topic: clone(topic), all: S.listSortedTopics(st) };
+      return { topic: clone(topic), all: S.listSortedTopics(st), updates };
     }, ctx);
+    await this.collaboration.publishSystemAgentChanges(result.updates);
     this.emitTopics(result.all);
     return result.topic;
   }
@@ -371,8 +415,13 @@ export class HubTopicManager {
       const st = await tx.doc(S.KuloStateDoc);
       S.ensureDefaultRootTopic(st, this.#d.settingsStore.getAgentName());
       const t = liveTopic(st, id);
+      if (t.collaboration?.kind === "direct") assertWorkspaceAgentEnabled(st, t.collaboration.members[0]);
+      if (t.collaboration?.kind === "direct" && (patch.title !== undefined || patch.archived)) {
+        fail(409, "workspace_direct_managed", "请在 Agent 设置中管理该会话。");
+      }
       if (patch.title?.trim()) {
         t.title = patch.title.trim().slice(0, 120);
+        if (t.collaboration) t.collaboration.revision++;
         delete t.draft;
         cancelTitle(st, id);
       }
@@ -381,10 +430,28 @@ export class HubTopicManager {
       let sqIds: number[] = [];
       if (patch.archived !== undefined) {
         if ((t.master || t.id === "root") && patch.archived) throw new Error("默认主对话不可归档");
-        t.archived = Boolean(patch.archived);
-        if (t.archived) {
-          staged = S.discardPendingTopicStagedTickets(st, id, Date.now());
-          sqIds = await this.#offSq(tx, id, t.conversationId, "话题已归档");
+        const parentId = t.collaboration?.parentId;
+        if (parentId && !patch.archived && liveTopic(st, parentId).archived) {
+          fail(409, "parent_archived", "请先还原所属话题。");
+        }
+        const children = childItems(st, id).filter(c => patch.archived ? !c.archived : c.collaboration?.archivedWithParent);
+        for (const row of [t, ...children]) {
+          if (row.collaboration && patch.archived && (await this.#workspaceBusy(tx, row.conversationId, st)
+              || S.findBlockingTopicTickets(st, row.id, row.conversationId).length)) {
+            fail(409, "collaboration_busy", "请等待相关对话和任务结束后再归档。");
+          }
+          row.archived = Boolean(patch.archived);
+          if (row.collaboration) {
+            if (row.id !== id && row.archived) row.collaboration.archivedWithParent = true;
+            else delete row.collaboration.archivedWithParent;
+            row.collaboration.revision++;
+            row.updatedAt = Date.now();
+          }
+          if (row.archived) {
+            if (st.workspaceReplies) delete st.workspaceReplies[String(row.conversationId)];
+            staged.push(...S.discardPendingTopicStagedTickets(st, row.id, Date.now()));
+            sqIds.push(...await this.#offSq(tx, row.id, row.conversationId, "话题已归档"));
+          }
         }
       }
       if (patch.targetDeviceId !== undefined) {
@@ -393,7 +460,7 @@ export class HubTopicManager {
         if (t.projectId && (target || changed)) fail(409, "project_topic_device_locked", "项目会话已绑定项目所在设备，不能单独修改目标设备。");
         if (!t.projectId && changed) {
           assertTargetDeviceOnline(this.#d.envManager, target);
-          if (await this.#busy(tx, t.conversationId)) fail(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
+          if (await this.#busy(tx, t.conversationId, st)) fail(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
           if (target) t.targetDeviceId = target;
           else delete t.targetDeviceId;
         }
@@ -417,6 +484,9 @@ export class HubTopicManager {
       const st = await tx.doc(S.KuloStateDoc);
       const t = liveTopic(st, id);
       if (t.master) fail(400, "default_topic", "默认主对话不可删除。");
+      if (t.collaboration?.kind === "direct") fail(409, "workspace_direct_managed", "请在 Agent 设置中管理该会话。");
+      if (childItems(st, id).length) fail(409, "topic_has_items", "请先删除该话题下的事项。");
+      if (st.workspaceReplies) delete st.workspaceReplies[String(t.conversationId)];
       const unf = S.findBlockingTopicTickets(st, id, t.conversationId);
       if (unf.length && !opts.stopTasks) fail(409, "topic_tasks_running", "会话仍有进行中或待合入的任务，请停止或合并相关任务后删除。", { activeTickets: unf.map((x) => x.id) });
       const at = Date.now();
@@ -497,6 +567,20 @@ export class HubTopicManager {
         const r = this.#d.uploads.getUpload(assetId)?.record;
         return !r || (r.ownerId != null && !r.referenceScopes?.includes(`conversation:${cid}`)) ? undefined : redactCredentialData(this.#d.uploads.toChatAttachment(r), this.#red);
       },
+      attachmentText: (asset, cid) => {
+        const loaded = this.#d.uploads.getUpload(asset.id);
+        const r = loaded?.record;
+        if (!loaded || !r?.referenceScopes?.includes(`conversation:${cid}`) || r.kind !== "file"
+          || r.mimeType !== asset.mimeType || r.size !== asset.size || r.presentation != null) return;
+        try {
+          const bytes = this.#d.uploads.readUploadBytes(loaded);
+          if (!isUtf8(bytes) || bytes.includes(0) || (r.sha256 && sha256(bytes) !== r.sha256)) return;
+          return this.#red(bytes.toString("utf8"));
+        } catch (e) {
+          if (!isErrCode(e, "ENOENT", "EACCES", "EPERM", "ELOOP", "ESTALE")) throw e;
+          return undefined;
+        }
+      },
     }));
   }
   searchConversations(i: P.ConversationSearchInput, ctx: Ctx = BG) { return this.#qsvc().search(i, ctx); }
@@ -510,7 +594,7 @@ export class HubTopicManager {
     const conv = await this.#conv(t.conversationId, ctx);
     if (!conv) fail(500, "conversation_missing", "会话引用的对话记录不存在。");
     const cwd = t.projectId ? (await this.#d.projects.get(t.projectId, ctx)).workspaceDir : this.#d.orchestrator.mainWorkspaceDir;
-    await conv.configure(this.#spec(id === "root", cwd, t.assistant), ctx);
+    await conv.configure(this.#spec(id === "root", cwd, t.assistant, t), ctx);
     return this.ensureTopicWatched(id, conv, ctx);
   }
   async ensureTopicWatched(id: string, conv: D.Conversation, ctx: Ctx): Promise<WatchedTopicCache> {
@@ -654,6 +738,8 @@ export function parseTopicTitle(raw: string): string | null {
 }
 export function titleGenerationFailure(e: unknown): TitleFail {
   if (e instanceof TitleError) return e.failure;
+  if (isErrCode(e, "assistant_model_thinking_configuration")) return { code: "thinking_configuration", message: "Provider rejected the model thinking configuration." };
+  if (isErrCode(e, "assistant_model_request_failed")) return { code: "provider_error", message: "Provider rejected the title request." };
   return e instanceof SyntaxError || (e instanceof Error && e.message === BAD_TITLE)
     ? { code: "invalid_response", message: "Title response was not valid bounded JSON." }
     : { code: "generation_error", message: "Title generation did not complete." };
@@ -667,6 +753,27 @@ export function completedTopicTitle(status: string, m: AssistantMessage | undefi
   if (status !== "done" || m?.stopReason !== "stop") throw new Error("Title generation did not complete");
   return parseTopicTitle(m.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
 }
+export type CompleteBackgroundTitle = (input: {
+  systemPrompt: string; userContent: string; maxTokens: number; signal?: AbortSignal; localOnly?: boolean;
+}) => Promise<string>;
+export async function generateBackgroundTitle(
+  host: { harness: D.Harness; completeBackgroundTitle: CompleteBackgroundTitle },
+  job: Pick<S.TopicTitleJob, "conversationId" | "localOnly">, systemPrompt: string, userContent: string, ctx: Ctx,
+) {
+  // A legacy job can already have a finished answer. Never resubmit it to its old conversation's model.
+  if (job.conversationId != null) {
+    const conv = await host.harness.conversation(job.conversationId as D.ConversationId, ctx);
+    const message = (await conv?.entries({}, 8, undefined, ctx))?.items.find(D.AssistantEntry.is)?.model?.[0];
+    if (message?.role === "assistant") return completedTopicTitle("done", message);
+  }
+  try {
+    const raw = await host.completeBackgroundTitle({ systemPrompt, userContent, maxTokens: 160, signal: ctx.abortSignal, localOnly: job.localOnly });
+    return parseTopicTitle(raw);
+  } catch (error) {
+    if (isErrCode(error, "assistant_model_disabled")) return undefined;
+    throw error;
+  }
+}
 export function retryFailedTopicTitle(j: Pick<S.TopicTitleJob, "retryCount" | "failure" | "conversationId"> & { status: string }) {
   if (j.status !== "failed" || (j.retryCount ?? 0) >= 1 || j.failure?.code === "invalid_response") return;
   Object.assign(j, { status: "pending", retryCount: (j.retryCount ?? 0) + 1 });
@@ -678,10 +785,8 @@ const titleEligible = (st: Readonly<State> | undefined, id: string, reqP = true)
   const j = st?.topicTitles?.[id];
   return Boolean(t && !t.deletedAt && !t.master && j && t.title === j.fallbackTitle && (!reqP || j.status === "pending"));
 };
-interface TopicTitleHost {
-  harness: D.Harness; agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
-  publish: (ts: Topic[]) => void; extensions?: () => D.Extension[]; redact?: (t: string) => string;
-  completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal; localOnly?: boolean }) => Promise<string | undefined>;
+interface TopicTitleHost extends Pick<HubTopicManagerDeps, "harness" | "completeBackgroundTitle"> {
+  publish: (ts: Topic[]) => void; redact?: (t: string) => string;
 }
 export class KuloTopicTitles {
   readonly #h: TopicTitleHost;
@@ -722,7 +827,6 @@ export class KuloTopicTitles {
     this.#act.set(id, run);
   }
   async #gen(id: string, reply?: string) {
-    const { harness: h, agent, completeBackgroundTitle: bg } = this.#h;
     const ctx = this.#life.context;
     const job = await this.#tx((st) => {
       if (!titleEligible(st, id)) return;
@@ -733,36 +837,8 @@ export class KuloTopicTitles {
     });
     if (!job) return void this.#pend.delete(id);
     const uc = JSON.stringify({ user: job.userText, attachments: job.attachmentNames, assistant: job.assistantText });
-    if (job.conversationId == null && bg) {
-      try {
-        const raw = await bg(compact({ systemPrompt: TITLE_INSTRUCTIONS, userContent: uc, signal: ctx.abortSignal, localOnly: job.localOnly }));
-        if (raw) return this.#finish(id, "done", parseTopicTitle(raw));
-      } catch {
-        // Fallback to a one-turn title conversation below.
-      }
-    }
-    if (job.localOnly) return this.#closed ? undefined : this.#finish(id, "cancelled");
-    let conv = job.conversationId == null ? undefined : await h.conversation(job.conversationId as D.ConversationId, ctx);
-    if (!conv) {
-      const selected = agent();
-      if (!selected.model.modelId.trim()) return this.#finish(id, "cancelled");
-      conv = await h.createConversation({
-        ownership: { kind: "ownerless" },
-        agent: { ...selected, extensions: this.#h.extensions?.() ?? [], tools: [], modelTools: [], maxTurns: 1, instructions: TITLE_INSTRUCTIONS },
-      }, ctx);
-      const cid = Number(conv.id);
-      if (!(await this.#tx((st) => {
-        if (!titleEligible(st, id)) return false;
-        st.topicTitles![id]!.conversationId = cid;
-        return true;
-      }))) return void this.#pend.delete(id);
-    }
-    const sub = await conv.submit({ type: "input", whenBusy: "reject", requestId: `kulo:topic-title:${id}`, content: uc }, ctx);
-    const settled = await sub.wait(ctx);
-    const entry = (await conv.entries({}, 8, undefined, ctx)).items.find(D.AssistantEntry.is);
-    if (!entry || !D.AssistantEntry.is(entry)) throw new Error("Title generation returned no response");
-    const m = entry.model?.[0];
-    await this.#finish(id, "done", completedTopicTitle(settled.status, m?.role === "assistant" ? m : undefined));
+    const title = await generateBackgroundTitle(this.#h, job, TITLE_INSTRUCTIONS, uc, ctx);
+    if (!this.#closed) await this.#finish(id, title === undefined ? "cancelled" : "done", title);
   }
   async #finish(id: string, status: "done" | "failed" | "cancelled", title?: string | null, failure?: TitleFail) {
     const ts = await this.#tx((st) => {

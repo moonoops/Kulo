@@ -6,7 +6,7 @@ export const AGENT_TASK_KINDS = ["coding", "debugging", "review", "architecture"
 export type AgentTaskKind = typeof AGENT_TASK_KINDS[number];
 export interface AgentDispatchPolicy { defaultFor: AgentTaskKind[]; projectIds?: string[] }
 export interface AgentRoutingTarget { name: string; agentId?: string; kind?: ExternalAgentKind; envId?: string; internal?: boolean }
-export interface AgentDispatchIntent { version: 1; targets: AgentRoutingTarget[] }
+export interface AgentDispatchIntent { version: 1; targets: AgentRoutingTarget[]; sequential?: boolean }
 export interface AgentAssignment {
   agentId: string; source: "explicit" | "default" | "orchestrator" | "manual";
   taskKind?: AgentTaskKind; requestedName?: string; sourceEntryId?: number;
@@ -117,7 +117,7 @@ export interface AcpRegistryTemplate {
 }
 
 export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
-  "kulo_task_context", "kulo_task_report", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
+  "kulo_task_context", "kulo_task_report", "kulo_service", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
   "kulo_memory_recall", "kulo_memory_ingest",
   "kulo_connections", "kulo_connection_use",
   "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary", "kulo_collab_call",
@@ -125,12 +125,12 @@ export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
 
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
-  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule",
+  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service",
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present",
 ] as const;
 // Rebuild old native sessions for scoped memory and the revised dispatch/check-in tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 6;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 8;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
@@ -245,6 +245,30 @@ export function resolveExternalModelEffortPolicy(
 }
 
 export interface ExternalAgentContextUsage { usedTokens: number; contextWindow?: number; percent?: number; updatedAt: number }
+
+/** Counts reported for this run only. Cache tokens are excluded from input. */
+export interface ExternalAgentTokenUsage {
+  input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number;
+}
+
+const usageFields = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const;
+export function isExternalAgentTokenUsage(value: unknown): value is ExternalAgentTokenUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== usageFields.length) return false;
+  const u = value as ExternalAgentTokenUsage;
+  return usageFields.every((key) => Object.hasOwn(u, key) && Number.isSafeInteger(u[key]) && u[key] >= 0)
+    && u.totalTokens > 0 && u.totalTokens >= u.input + u.output + u.cacheRead + u.cacheWrite;
+}
+
+/** Add disjoint responses. Poll/stream snapshots of the same run must replace one another. */
+export function addExternalAgentTokenUsage(a?: ExternalAgentTokenUsage, b?: ExternalAgentTokenUsage): ExternalAgentTokenUsage | undefined {
+  if (!isExternalAgentTokenUsage(a)) return isExternalAgentTokenUsage(b) ? b : undefined;
+  if (!isExternalAgentTokenUsage(b)) return a;
+  const sum = {
+    input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite, totalTokens: a.totalTokens + b.totalTokens,
+  };
+  return isExternalAgentTokenUsage(sum) ? sum : undefined;
+}
 
 export function normalizeExternalContextUsage(input: { usedTokens?: unknown; contextWindow?: unknown; updatedAt?: unknown }): ExternalAgentContextUsage | undefined {
   if (typeof input.usedTokens !== "number" || !Number.isFinite(input.usedTokens) || input.usedTokens < 0) return undefined;
@@ -482,7 +506,7 @@ export interface ExternalAgentRun {
   permissions: ExternalAgentPermission[]; nextSequence: number; quiescent?: boolean;
   stagedCwd?: string; scratchNotesDir?: string; stagedDiff?: StagedWorkspaceDiffSummary;
   readOnlyViolation?: ReadOnlyViolationSummary; pendingReports?: ExternalAgentPendingReport[];
-  latestQuota?: ExternalAgentQuotaProbeResult; contextUsage?: ExternalAgentContextUsage;
+  latestQuota?: ExternalAgentQuotaProbeResult; contextUsage?: ExternalAgentContextUsage; tokenUsage?: ExternalAgentTokenUsage;
   activeSessionMode?: string; compacted?: boolean; error?: string;
 }
 
@@ -490,7 +514,7 @@ export interface ExternalAgentStreamDelta {
   envId: string; runId: string; taskId: string; runEpoch: number; sequence: number;
   event?: ExternalAgentRuntimeEvent; state?: ExternalAgentRun["state"]; sessionId?: string;
   textDelta?: string; thinkingDelta?: string; error?: string;
-  contextUsage?: ExternalAgentContextUsage; activeSessionMode?: string; compacted?: boolean;
+  contextUsage?: ExternalAgentContextUsage; tokenUsage?: ExternalAgentTokenUsage; activeSessionMode?: string; compacted?: boolean;
 }
 
 export type ExternalAgentRequest =

@@ -5,7 +5,7 @@ import {
   previewText, redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type ConnectionWorkspaceSnapshot,
   type KuloSettingsView, type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary,
 } from "@kulo/protocol";
-import { isCatAppearance } from "../../components/cat-catalog";
+import { isCatAppearance, resolveCanonicalAvatarId, syncAvatarCatalogFromHub, useAvatarCatalog } from "../../components/cat-catalog";
 import { getCatPreferences, saveCatPreferences } from "../../components/cat-preferences";
 import {
   DEFAULT_USER_AVATAR, getUserProfilePreferences, isUserAvatarValue, saveUserProfilePreferences,
@@ -64,10 +64,28 @@ const fallbackDetail = (c: TicketCardView): TicketDetailSnapshot => ({
   transcript: [], live: { busy: c.status === "running" || c.status === "pausing", activeTools: [], queuedCount: 0 },
 });
 
+export function useSettingsRailCollapsed() {
+  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
+  const collapsedByDefault = /Macintosh|Linux/.test(ua) && !/Android|Mobile/.test(ua);
+  // The previous version wrote "false" on every fresh mount, even before settings were opened.
+  const key = collapsedByDefault ? "kulo:settings-right-collapsed:v2" : "kulo:settings-right-collapsed";
+  const [collapsed, setCollapsed] = useState(() => {
+    const stored = readStored<unknown>(key, null);
+    return typeof stored === "boolean" ? stored : collapsedByDefault;
+  });
+  const previous = useRef(collapsed);
+  useEffect(() => {
+    if (previous.current === collapsed) return;
+    previous.current = collapsed;
+    writeStored(key, collapsed);
+  }, [key, collapsed]);
+  return [collapsed, setCollapsed] as const;
+}
+
 export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   const { connected, subscriptionsReady, settings, setSettings, settingsAssistant: sa, sendWs, sendWsWithAck } = hub;
   const { sizeClass, settingsMode: mode, setSettingsMode: setMode, settingsDirty: dirty, setSettingsDirty: setDirty, setSheet, setProjectedTicketId: setTicket } = sh;
-  const [rightCollapsed, setRightCollapsed] = useState(() => readStored("kulo:settings-right-collapsed", false));
+  const [rightCollapsed, setRightCollapsed] = useSettingsRailCollapsed();
   const [railWidth, setRailWidth] = useState<number | null>(readSettingsRailWidth);
   const home = useHomeCollections(connected);
   const taskRefresh = useMemo(() => ({}), [hub.tickets, hub.assistantItems, hub.projects, hub.topics, hub.capabilitiesUpdateVersion, settings?.globalRevision]);
@@ -86,8 +104,8 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   };
   const revealAsst = () => {
     setNav((c) => ({ ...c, focusSeq: c.focusSeq + 1 }));
-    setRightCollapsed(false);
-    if (sizeClass !== "expanded") setSheet("right");
+    if (sizeClass === "expanded") setRightCollapsed(false);
+    else setSheet("right");
   };
   const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView }) => {
     const page = opts?.page ?? modulePage(module, opts?.intent?.intent);
@@ -123,10 +141,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     if (!mode || nav.module !== "capabilities" || nav.capView !== "image") patchNav({ imgReq: undefined });
     if (!mode || nav.module !== "permissions") patchNav({ perm: null });
   }, [mode, nav.module, nav.capView, patchNav]);
-  useEffect(() => {
-    writeStored("kulo:settings-right-collapsed", rightCollapsed);
-    writeSettingsRailWidth(railWidth);
-  }, [rightCollapsed, railWidth]);
+  useEffect(() => writeSettingsRailWidth(railWidth), [railWidth]);
   useEffect(() => (!mode ? undefined : listenAll([[window, "beforeunload", (e) => {
     if (!rt.current.dirty && !settingsSaveActivity.getSnapshot()) return;
     e.preventDefault();
@@ -140,6 +155,10 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       rt.current.runGuarded(() => rt.current.enterTarget("permissions", { intent: null, perm: { id: crypto.randomUUID(), kind: d.kind!, ...(d.envId ? { envId: d.envId } : {}) } }));
     }],
   ]), []);
+  const avatarCatalog = useAvatarCatalog();
+  useEffect(() => {
+    if (connected) void syncAvatarCatalogFromHub();
+  }, [connected]);
   useEffect(() => {
     if (!connected || !settings) return;
     const hubLang = settings.blocks.presentation.value.language;
@@ -153,17 +172,22 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       rt.current.synced = true;
       void syncPresentationLanguage(settings, getLanguage(), acceptSettings);
     }
-    const hubAvatar = settings.blocks.presentation.value.avatar;
+    const rawHubAvatar = settings.blocks.presentation.value.avatar;
+    const hubAvatar = rawHubAvatar ? resolveCanonicalAvatarId(rawHubAvatar) : rawHubAvatar;
     if (hubAvatar && isCatAppearance(hubAvatar) && hubAvatar !== rt.current.adoptedAvatar) {
       rt.current.adoptedAvatar = hubAvatar;
       if (getCatPreferences().appearance !== hubAvatar) saveCatPreferences({ appearance: hubAvatar });
     }
-    const hubUserAvatar = settings.blocks.presentation.value.userAvatar;
-    const resolvedUserAvatar = isUserAvatarValue(hubUserAvatar) ? hubUserAvatar : DEFAULT_USER_AVATAR;
-    if (hubUserAvatar !== rt.current.adoptedUserAvatar) {
-      rt.current.adoptedUserAvatar = hubUserAvatar;
-      if (getUserProfilePreferences().userAvatar !== resolvedUserAvatar) {
-        saveUserProfilePreferences({ userAvatar: resolvedUserAvatar });
+    const rawHubUserAvatar = settings.blocks.presentation.value.userAvatar;
+    const hubUserAvatar = rawHubUserAvatar ? resolveCanonicalAvatarId(rawHubUserAvatar) : rawHubUserAvatar;
+    const userAvatarValid = isUserAvatarValue(hubUserAvatar);
+    if (!rawHubUserAvatar || userAvatarValid || avatarCatalog.source === "server") {
+      const resolvedUserAvatar = userAvatarValid ? hubUserAvatar : avatarCatalog.defaultUserAvatar || DEFAULT_USER_AVATAR;
+      if (hubUserAvatar !== rt.current.adoptedUserAvatar) {
+        rt.current.adoptedUserAvatar = hubUserAvatar;
+        if (getUserProfilePreferences().userAvatar !== resolvedUserAvatar) {
+          saveUserProfilePreferences({ userAvatar: resolvedUserAvatar });
+        }
       }
     }
     const hubUserName = settings.blocks.presentation.value.userName ?? "";
@@ -173,7 +197,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
         saveUserProfilePreferences({ userName: hubUserName });
       }
     }
-  }, [connected, settings, acceptSettings]);
+  }, [connected, settings, acceptSettings, avatarCatalog.version, avatarCatalog.source, avatarCatalog.defaultUserAvatar]);
 
   const onNavAsst = useCallback((entry: SettingsAssistantEntryIntent) => new Promise<void>((resolve, reject) => {
     const dest = SETTINGS_MODULES.find((i) => i.id === entry.module);
@@ -277,7 +301,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       onCapabilityViewChange: (capView: CapabilityView) => patchNav({ capView }),
       onCapabilityRequest: reqCapAsst, onCapabilitiesRefresh: caps.refresh,
       connectionsLoading: conns.loading, connectionsError: conns.error, assistantWorkspace: asstWs.snapshot,
-      onAssistantWorkspaceUpdated: asstWs.setSnapshot, assistantBusy: sa.live.busy, onNavigateSettings: onNavAsst,
+      onAssistantWorkspaceUpdated: asstWs.setSnapshot, onNavigateSettings: onNavAsst,
       onRequestAssistantPrompt: (prompt: string) => {
         patchNav({ target: undefined });
         revealAsst();

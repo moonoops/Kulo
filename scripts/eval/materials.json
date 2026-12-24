@@ -1,0 +1,1 @@
+{ "kind": "meta-harness", "source": "items => items.filter(item => !item.text.includes(\"草稿\")).map(item => item.id)" }

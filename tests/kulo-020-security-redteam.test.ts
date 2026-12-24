@@ -375,7 +375,6 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     for (const d of [stateDir, mainWs, activeWs, identityDir]) fs.mkdirSync(d, { recursive: true });
 
     let trusted = false;
-    let hasExternal = true;
     let currentWs = mainWs;
     const state = {
       topics: { root: { id: "root", title: "Root" } },
@@ -387,7 +386,6 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
       stateDir, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
       getLiveIdentityDir: () => identityDir,
       getExecutionTrustMode: () => (trusted ? "trusted" : "sandboxed"),
-      hasExternalWorkers: () => hasExternal,
       envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (t: string) => t, assertChatReadTarget: async () => undefined,
       getProject: async () => { throw new Error("unexpected"); },
@@ -436,7 +434,7 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
       expect(res.isError, `Expected block for: ${command}`).toBe(true);
     }
 
-    // Decision #2: >=1 workers locks activeWs (even via relative/quoted/cd bash escapes from mainWs) while read is allowed
+    // An active task locks activeWs (even via relative/quoted/cd bash escapes from mainWs) while read is allowed
     expect((await callTool("bash", { command: "echo x > ../active-ws/app.ts" })).isError).toBe(true);
     expect((await callTool("bash", { command: 'echo x > "../active-ws"/app.ts' })).isError).toBe(true);
     expect((await callTool("bash", { command: "cd ../active-ws && rm app.ts" })).isError).toBe(true);
@@ -445,8 +443,8 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     expect((await callTool("edit", { path: "app.ts", oldText: "a", newText: "b" })).isError).toBe(true);
     expect((await callTool("read", { path: "app.ts" })).isError).toBeUndefined();
 
-    // Decision #2: 0-worker fallback unlocks activeWs writes, while protected paths remain blocked
-    hasExternal = false;
+    // Only settlement releases the active write lock. Protected paths stay blocked.
+    state.tickets["T-1"].status = "closed";
     expect((await callTool("write", { path: "app.ts", content: "x" })).isError).toBeUndefined();
     expect((await callTool("bash", { command: "pnpm test" })).isError).toBeUndefined();
     expect((await callTool("bash", { command: 'git commit -m "update state"' })).isError).toBeUndefined();
@@ -464,7 +462,7 @@ describe("4. orchestrator-coding-guard.ts security red-team", () => {
     const sameGuard = createOrchestratorCodingGuardExtension({
       stateDir: mainWs, mainWorkspaceDir: mainWs, defaultIdentityDir: identityDir,
       getLiveIdentityDir: () => identityDir,
-      hasExternalWorkers: () => false, envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
+      envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
       redact: (t: string) => t, assertChatReadTarget: async () => undefined,
       getProject: async () => { throw new Error("unexpected"); },
     });

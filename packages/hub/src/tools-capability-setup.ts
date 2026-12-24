@@ -467,7 +467,7 @@ export interface ProjectController {
   moveProjectTopic(topicId: string, projectId: string | null, context: Context): Promise<P.TopicSummary>;
   renameProjectTopic(topicId: string, title: string, context: Context): Promise<P.TopicSummary>;
   restoreProjectTopic(topicId: string, context: Context): Promise<P.TopicSummary>;
-  searchProjectHistory(projectId: string, query: string, context: Context): Promise<ProjectHistoryMatch[]>;
+  searchProjectHistory(projectId: string, query: string, context: Context, topicId: string): Promise<ProjectHistoryMatch[]>;
 }
 
 async function activeTopic(api: ToolExecutionApi, ctx: Context) {
@@ -516,7 +516,7 @@ export function createProjectToolsExtension(c: ProjectController) {
     ["kulo_conversation_restore", "unsafe", "Restore a soft-deleted conversation (`topic_id`) without restarting old tasks. 关键词：恢复对话 还原话题 找回已删会话",
       { topic_id: reqStr() }, (a, ctx) => c.restoreProjectTopic(a.topic_id, ctx)],
     ["kulo_project_history", "safe", "Search messages across other active conversations in `project_id`. 关键词：项目历史检索 搜索项目聊天记录 跨话题查找",
-      { project_id: reqStr(), query: reqStr() }, (a, ctx) => c.searchProjectHistory(a.project_id, a.query, ctx)],
+      { project_id: reqStr(), query: reqStr() }, (a, ctx, tid) => c.searchProjectHistory(a.project_id, a.query, ctx, tid!), { requireTopic: true }],
   ];
   return defineExtension({
     name: "kulo-projects",

@@ -1,5 +1,7 @@
 import { defineDoc, type ConversationId, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { purgePreferences, type PreferenceState } from "./memory-preferences-state.js";
+import { KuloStateDoc } from "./state.js";
+import { revokeWorkspaceSources } from "./workspace-memory-state.js";
 import type {
   BuiltinMemoryCategory, BuiltinMemoryDurability, BuiltinMemoryEvidenceLevel,
   BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank, RawRagConfig,
@@ -86,6 +88,7 @@ export async function markMemoryDeletion(tx: Tx, purge: BuiltinMemoryPendingPurg
   doc.pendingPurges.push(purge);
   const ids = new Set(purge.conversationIds ?? []);
   purgePreferences(doc, [...ids]);
+  if (ids.size) revokeWorkspaceSources(await tx.doc(KuloStateDoc), [...ids]);
   for (const id of ids) {
     const head = Number(await tx.latestEntryId(id as ConversationId) ?? 0);
     invalidateHistoryConsent(doc, id, head);
@@ -108,11 +111,14 @@ export async function markMemoryDeletion(tx: Tx, purge: BuiltinMemoryPendingPurg
 export async function invalidateMovedSummary(tx: Tx, conversationId: number): Promise<void> {
   const doc = await tx.doc(BuiltinMemoryDoc);
   purgePreferences(doc, [conversationId]);
+  revokeWorkspaceSources(await tx.doc(KuloStateDoc), [conversationId]);
   const key = String(conversationId);
   const head = Number(await tx.latestEntryId(conversationId as ConversationId) ?? 0);
   invalidateHistoryConsent(doc, conversationId, head);
   doc.historyFloors ??= {};
   doc.historyFloors[key] = Math.max(doc.historyFloors[key] ?? 0, head);
+  // Idle extraction must not republish turns from a former scope.
+  if ((doc.floorCursors[key]?.cutoffEntryId ?? 0) < head) doc.floorCursors[key] = { cutoffEntryId: head };
   delete doc.summarySources?.[key];
   for (const [id, file] of Object.entries(doc.summaryFiles ?? {})) {
     if (file.conversationId === conversationId) delete doc.summaryFiles![id];

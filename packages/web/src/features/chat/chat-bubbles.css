@@ -17,7 +17,6 @@
   flex: none;
   width: var(--kulo-chat-avatar-size);
   height: var(--kulo-chat-avatar-size);
-  margin-top: 2px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -30,8 +29,13 @@
 }
 
 .kulo-chat-row-avatar .kulo-user-avatar {
-  width: var(--kulo-chat-avatar-size);
-  height: var(--kulo-chat-avatar-size);
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.kulo-chat-row-avatar .kulo-workspace-avatar {
+  max-width: 100%;
+  max-height: 100%;
 }
 
 .kulo-chat-row-avatar .kulo-cat-avatar.kulo-chat-cat-avatar {
@@ -46,6 +50,7 @@
 }
 
 .kulo-chat-row-body {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -59,6 +64,39 @@
 
 .kulo-chat-row[data-role="assistant"] > .kulo-chat-row-body {
   align-items: flex-start;
+}
+
+.kulo-chat-day, .kulo-chat-sender {
+  color: var(--muted);
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+}
+.kulo-chat-day { text-align: center; }
+.kulo-chat-row:has(.kulo-chat-sender) { padding-top: var(--kulo-space-2); }
+.kulo-chat-sender {
+  position: absolute;
+  inset-block-end: calc(100% + 2px);
+  max-width: 100%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+}
+.kulo-chat-row[data-role="user"] .kulo-chat-sender { inset-inline-end: 0; }
+.kulo-chat-row[data-role="assistant"] .kulo-chat-sender { inset-inline-start: 0; }
+.kulo-chat-row:has(:focus-visible) .kulo-chat-sender { opacity: 1; }
+@media (hover: hover) {
+  .kulo-chat-row:has(:is(.kulo-chat-row-avatar, .kulo-message-reply, .kulo-assistant-bubble, .kulo-chat-user-text,
+    .kulo-chat-breakout, .kulo-chat-artifact, .kulo-chat-image, .kulo-inline-diagram, video, audio):hover) .kulo-chat-sender { opacity: 1; }
+}
+@media (hover: none) {
+  .kulo-chat-row:is(:focus-within, :active) .kulo-chat-sender { opacity: 1; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .kulo-chat-row:has(.kulo-chat-sender) .kulo-message-footer { opacity: 1; }
+  .kulo-chat-row:has(.kulo-chat-sender):not(:hover, :focus-within) .kulo-message-actions { opacity: 0; }
 }
 
 /* Assistant adaptive bubble surface (text/markdown only; heavy cards break out cleanly). */

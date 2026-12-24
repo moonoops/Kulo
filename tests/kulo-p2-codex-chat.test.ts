@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { AssistantEntry, type ConversationId } from "@earendil-works/pi-durable";
 import { join } from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
 import * as P from "@kulo/protocol";
@@ -8,6 +9,7 @@ import {
   EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse,
 } from "../packages/env/src/external-agents.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { isValidExternalStreamDelta } from "../packages/env/src/external-agent-validation.js";
 import { clearNativeInputs, syncNativeInputs } from "../packages/hub/src/native-input-cards.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
@@ -98,6 +100,38 @@ async function fixture(rootDir = useTempDir("kulo-p2-codex-")) {
   };
   return { fake, detection: probe.detection, base, ask, waiting, read, inspect, start, reply, finish, calls, native, service };
 }
+
+it("keeps Codex per-call usage distinct from repeated snapshots and native thread totals", async () => {
+  const f = await fixture();
+  const deltas: P.ExternalAgentStreamDelta[] = [];
+  f.service.setStreamDeltaHandler(d => deltas.push(d));
+  const emit = (totalTokens: number, turnId = "native-turn-1", tid = threadId) =>
+    f.fake.emit({ method: "thread/tokenUsage/updated", params: {
+      threadId: tid, turnId, tokenUsage: {
+        total: { totalTokens },
+        last: { inputTokens: 100, cachedInputTokens: 40, cacheWriteInputTokens: 10, outputTokens: 15, reasoningOutputTokens: 5, totalTokens: 115 },
+      },
+    } });
+  const run = await f.start();
+  emit(10115);
+  emit(10115);
+  emit(10230);
+  emit(10345, "other-turn");
+  emit(10345, "native-turn-1", "other-thread");
+  const expected = { input: 100, output: 30, cacheRead: 80, cacheWrite: 20, totalTokens: 230 };
+  expect((await f.finish(run.id)).tokenUsage).toEqual(expected);
+  const terminal = deltas.find(d => d.state === "completed");
+  expect(terminal?.tokenUsage).toEqual(expected);
+  expect(isValidExternalStreamDelta(terminal)).toBe(true);
+  expect(isValidExternalStreamDelta({ ...terminal, tokenUsage: { ...expected, totalTokens: 4 } })).toBe(false);
+  expect(isValidExternalStreamDelta({ ...terminal, tokenUsage: { ...expected, email: "untrusted" } })).toBe(false);
+  const next = await f.start({ ...f.base, runEpoch: 2, requestId: "mb-next", sessionId: threadId });
+  emit(10230);
+  f.fake.emit({ method: "thread/tokenUsage/updated", params: {
+    threadId, turnId: "native-turn-2", tokenUsage: { total: { totalTokens: 40000 } },
+  } });
+  expect((await f.finish(next.id, "native-turn-2")).tokenUsage).toBeUndefined();
+});
 
 it("uses Codex native chat, isolated MCP delegation, read-only sandbox, and resumes only a confirmed thread", async () => {
   const f = await fixture();
@@ -292,7 +326,7 @@ it("closes the input on changed authorization or terminal run without sending th
 });
 
 it("keeps a dispatched worker question separate from command approval and resumes the same run", async () => {
-  const { fx: { hub }, project, acp } = await createCodexHubFixture({
+  const { fx: { hub }, project, acp, member } = await createCodexHubFixture({
     roleId: "codex-questions", projName: "Demo", files: { "src/index.ts": "let n = 0" },
     onCodexTurn: (_params, pipe, { acp }) => {
       const params = { threadId: acp.latestThreadId, turnId: acp.latestTurnId };
@@ -304,7 +338,7 @@ it("keeps a dispatched worker question separate from command approval and resume
   });
   const ticket = await hub.dispatchTicket({
     commandId: "native-questions", title: "报告", goal: "写一份报告", scope: "src/**",
-    role: "codex-questions", projectId: project.id, workspaceMode: "staged",
+    memberId: member.id, projectId: project.id, workspaceMode: "staged",
   });
   const current = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticket.id]!;
   const q = await waitFor(async () => {
@@ -364,12 +398,12 @@ it("rebuilds a pre-upgrade tool surface, routes a native question from the main 
   const { hub, localEnvRoot } = await createHubFixture({ enableLocalEnv: false, respond: () => { throw new Error("Unexpected API fallback"); } });
   const id = "codex:local";
   const client: P.ExternalClientConnection = {
-    ...f.base.binding, id, capabilities: f.detection.capabilities,
+    ...f.base.binding, id, label: "Work", capabilities: f.detection.capabilities,
     version: f.detection.version, accountRef: f.detection.accountRef, verifiedAt: 123, updatedAt: 123,
     models: f.detection.models,
   };
   const node = makeEnvDescriptor({
-    id: envId, rootDir: localEnvRoot, kind: "local", capabilities: [...EXTERNAL_AGENT_NODE_CAPABILITIES],
+    id: envId, name: "Studio", rootDir: localEnvRoot, kind: "local", capabilities: [...EXTERNAL_AGENT_NODE_CAPABILITIES],
   });
   const starts: Run[] = [];
   vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((which) => which === envId ? node : undefined);
@@ -402,11 +436,24 @@ it("rebuilds a pre-upgrade tool surface, routes a native question from the main 
   await hub.submitUiAction({ cardId: c.cardId, commandId: "native-main-answer", revision: c.revision, actionId: c.actions[0]!.id,
     values: { text0: "邮件", text1: "日程" } });
   expect((await f.reply(201)).result).toEqual({ answers: { format: { answers: ["邮件"] }, topic: { answers: ["日程"] } } });
+  f.fake.emit({ method: "thread/tokenUsage/updated", params: { threadId, turnId: "native-turn-1", tokenUsage: {
+    total: { totalTokens: 20300 }, last: { inputTokens: 240, cachedInputTokens: 90, outputTokens: 60, totalTokens: 300 },
+  } } });
   await finish(1);
+  const conv = (await hub.harness.conversation(topic.conversationId as ConversationId, BG))!;
+  const reply = (await conv.entries({}, 20, undefined, BG)).items.find(e => AssistantEntry.is(e));
+  expect(reply?.data).toMatchObject({ usageClientId: id, usageClientLabel: "Work · Studio", usageAccountRef: client.accountRef });
+  expect(reply?.model?.[0]).toMatchObject({ provider: "acp:codex", model: modelId,
+    usage: { input: 150, cacheRead: 90, output: 60, totalTokens: 300 } });
+  expect(JSON.stringify(reply?.model)).not.toContain(client.accountRef);
+  expect(JSON.stringify(await hub.getTopicView(topic.id, BG))).not.toContain(client.accountRef);
   expect(starts).toHaveLength(1);
   await send(2);
   expect(starts[1]!.sessionId).toBe(threadId);
   await finish(2);
+  const second = (await conv.entries({ order: "descending" }, 20, undefined, BG)).items.find(e => AssistantEntry.is(e));
+  expect(second?.model?.[0]).toMatchObject({ usage: { totalTokens: 0 } });
+  expect(second?.data).toMatchObject({ usageClientId: id });
   await hub.harness.commit(async tx => {
     const d = await tx.doc(MainBrainStateDoc);
     const session = d.sessions[String(topic.conversationId)]!;
@@ -458,6 +505,12 @@ it("hands a read-only task from a native Codex main turn to agy through the actu
   await hub.updateSettingsBlock("model", block.revision, { ...block.value,
     mainBrain: { clientId: c.id, provider: "acp:codex", modelId, thinkingLevel: "medium" },
   }, BG);
+  const agy = await hub.collaboration.saveAgent({
+    name: "agy", instructions: "Review code without edits.", memory: "",
+    assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+      provider: "acp:antigravity", clientId: agyClient.id, modelId: neon, thinkingLevel: "medium",
+    } },
+  });
   const topic = await hub.createTopic("协作");
   await hub.sendUserMessage("请让 agy 只读复核", { topicId: topic.id, requestId: "reverse-mcp" }, BG);
   await waitFor(() => f.fake.sent.some((m) => m.method === "turn/start"), 5000);
@@ -468,7 +521,7 @@ it("hands a read-only task from a native Codex main turn to agy through the actu
     expect((mcp as { tools?: unknown }).tools).toEqual({ kulo_dispatch: { approval_mode: "approve" } });
     const resp = await callMcpJsonRpc(mcp.url, Object.values(mcp.http_headers)[0]!, {
       jsonrpc: "2.0", id: 21, method: "tools/call", params: {
-        name: "kulo_dispatch", arguments: { goal: "Review", agent: role.id, read_only: true, inline_wait_ms: 0 },
+        name: "kulo_dispatch", arguments: { goal: "Review", member_id: agy.id, read_only: true, inline_wait_ms: 0 },
       },
     });
     const result = resp.body.result as { isError?: boolean; content: { text: string }[] };
@@ -480,6 +533,7 @@ it("hands a read-only task from a native Codex main turn to agy through the actu
       return t.status !== "running" && t.status !== "queued" && t;
     }, 7000);
     expect(t.status).toBe("ready");
+    expect(t.memberExecution?.memberId).toBe(agy.id);
     expect(t.latestReport?.deliverable).toBe("Agy reviewed.");
     expect(t.originConversationId).toBe(topic.conversationId);
     expect(runs.filter(r => !r.mainBrain)).toHaveLength(1);

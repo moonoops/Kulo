@@ -4,6 +4,7 @@ import path from "node:path";
 import * as P from "@kulo/protocol";
 import { parseCodexRateLimitsSnapshot, quotaStatus, runQuotaProbe } from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
+import { CodexTurnUsage } from "./external-agent-usage.js";
 import { approvedAgentEnv, attachDriverPipe, augmentedNativePath, createExternalPipeFactory, externalRuntimePaths, headersMap, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { prependKuloInstructions, resolveDriverImages } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
@@ -127,6 +128,7 @@ export async function connectCodex(
     ctx.dispatchServer === servers[0] && /^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(ctx.dispatchServer.url)
       ? ctx.dispatchServer : undefined;
   if (ctx.connectionCheck && isResuming) throw new Error("连接测试不能续接已有会话。");
+  const usage = new CodexTurnUsage();
   const st = {
     sid: ctx.sessionId, turnId: undefined as string | undefined,
     dispatchDenied: false, dispatchSucceeded: false,
@@ -180,7 +182,11 @@ export async function connectCodex(
     notification: (method, p) => {
       if (required && !st.submitted) return;
       if (p.threadId && p.threadId !== st.sid) return;
-      if (method === "item/agentMessage/delta") {
+      if (method === "thread/tokenUsage/updated") {
+        if (st.submitted && st.sid && p.threadId === st.sid && (!st.turnId || st.turnId === p.turnId)) {
+          usage.observe(asStr(p.turnId), p.tokenUsage);
+        }
+      } else if (method === "item/agentMessage/delta") {
         st.sawDelta = true;
         const d = asStr(p.delta);
         if (d) st.sawOut = true;
@@ -215,6 +221,9 @@ export async function connectCodex(
         flushInt();
       } else if (method === "turn/completed") {
         const turn = asObj(p.turn);
+        const turnId = asStr(turn.id) || st.turnId;
+        const reported = turnId && (!st.turnId || st.turnId === turnId) && usage.get(turnId);
+        if (reported && st.sid && !st.closed) ctx.tokenUsage?.(reported, st.sid);
         const status = asStr(turn.status);
         const err = asStr(asObj(turn.error).message) || undefined;
         if (status === "completed" && st.dispatchDenied && !st.dispatchSucceeded) {

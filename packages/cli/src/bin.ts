@@ -6,14 +6,14 @@ import { KULO_VERSION } from "@kulo/protocol";
 import type { TuiChatOptions } from "./tui-chat.js";
 import { createHostController, loadDotEnv, onSignal, parseCliArgs, resolveWebDistDir, runHeadlessHostCli } from "./headless-host.js";
 
-const STR_FLAGS = ["host", "port", "state-dir", "root", "connect", "id", "name", "token", "invite"] as const;
+const STR_FLAGS = ["host", "port", "state-dir", "key-file", "root", "connect", "id", "name", "token", "invite"] as const;
 const BOOL_FLAGS = ["no-open", "no-tui", "no-local-env"] as const;
 const HELP = `Kulo v${KULO_VERSION} — SuperAgent on Pi Durable + Pi Env
 用法: kulo [dev|open|join|host|hub|env|chat|--version] [options]
   dev [--port 7788] [--no-tui] [--standalone] | open [--no-open]
   join --hub <url> --invite <token> [--spki <sha256>] [--root ~/Kulo] [--no-open]
-  host [--data-dir <dir>] [--port <p>] [--host 127.0.0.1] [--channel release|dev] [--no-local-env]
-  hub [--host 0.0.0.0] [--port 7788] [--state-dir ./.kulo-state] [--no-local-env]
+  host [--data-dir <dir>] [--port <p>] [--host 127.0.0.1] [--channel release|dev] [--no-local-env] [--key-file <file>]
+  hub [--host 0.0.0.0] [--port 7788] [--state-dir ./.kulo-state] [--no-local-env] [--key-file <file>]
   env --connect ws://127.0.0.1:7788/ws/env --id <id> [--root ./workspace] [--token <token>]
   chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>] [--spki <sha256>]`;
 
@@ -61,7 +61,7 @@ async function main(rt: { close?: () => Promise<void> }): Promise<void> {
     const loadHub = () => (hubModP ??= import("@kulo/hub"));
     const noTui = sub !== "dev" || flags.has("no-tui") || !process.stdin.isTTY;
     const ctrl = createHostController({
-      envMod, token: initToken, dataDir: path.dirname(dir), stateDir: dir,
+      envMod, token: initToken, dataDir: path.dirname(dir), stateDir: dir, keyFile: flags.str("key-file"),
       explicitStateDir: stateDir ? path.resolve(stateDir) : undefined, peerConfigPath: envMod.getPeerConfigPath(),
       host: flags.str("host"), port: flags.str("port") ? Number.parseInt(flags.str("port")!, 10) : undefined,
       webDistDir: resolveWebDistDir(), noLocalEnv: flags.has("no-local-env"), allowRoleSwitch: sub !== "hub" && noTui,

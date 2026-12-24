@@ -19,7 +19,7 @@ export async function executionFileInfo(env: ExecutionEnv, target: string, ctx: 
 }
 
 export async function checkedExecutionPath(
-  env: ExecutionEnv, rootPath: string, targetPath: string, ctx: Context, opts: { createParents?: boolean; assertActive: () => Promise<void> },
+  env: ExecutionEnv, rootPath: string, targetPath: string, ctx: Context, opts: { createParents?: boolean; allowDirectory?: boolean; assertActive: () => Promise<void> },
 ): Promise<string> {
   if (!targetPath || targetPath.length > 4096 || /[\x00-\x1f\x7f]/.test(targetPath) || targetPath.replace(/\\/g, "/").split("/").includes("..")) {
     fail(400, "invalid_execution_path", "目标路径无效。");
@@ -29,6 +29,7 @@ export async function checkedExecutionPath(
   if (!rInfo || rInfo.kind !== "directory") fail(400, "invalid_execution_path", "执行根目录不可用或为符号链接。");
   const canonRoot = getOrThrow(await env.canonicalPath(root, ctx)), abs = getOrThrow(await env.absolutePath(targetPath, ctx));
   const lexRoot = isWithinExecPath(abs, root) ? root : canonRoot;
+  if (opts.allowDirectory && normExecPath(abs) === normExecPath(lexRoot)) return abs;
   if (!isWithinExecPath(abs, lexRoot) || normExecPath(abs) === normExecPath(lexRoot)) fail(400, "invalid_execution_path", "目标必须位于当前授权目录内。");
   const parts = normExecPath(abs).slice(normExecPath(lexRoot).length + 1).split("/");
   if (parts.some((p) => !p || p === "." || p === "..")) fail(400, "invalid_execution_path", "目标路径无效。");
@@ -42,7 +43,7 @@ export async function checkedExecutionPath(
       info = await executionFileInfo(env, seg, ctx);
     }
     if (info?.kind === "symlink") fail(403, "execution_symlink_denied", "目标路径不能包含符号链接。");
-    if (i < parts.length - 1) {
+    if (i < parts.length - 1 || (opts.allowDirectory && info?.kind === "directory")) {
       if (info && info.kind !== "directory") fail(400, "invalid_execution_path", "目标父目录不可用。");
       if (info && !isWithinExecPath(getOrThrow(await env.canonicalPath(seg, ctx)), canonRoot)) fail(403, "execution_path_outside", "目标实际位置超出授权目录。");
     } else if (info && info.kind !== "file") fail(400, "invalid_execution_path", "目标不是普通文件。");

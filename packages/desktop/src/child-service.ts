@@ -1,10 +1,12 @@
 import { fork, type ChildProcess } from "node:child_process";
+import type { DataUnlockChoice } from "./data-unlock.js";
 
 export interface NodeService<T> { child: ChildProcess; ready: Promise<T>; close(): Promise<void> }
 
 export function startNodeService<T>(opts: {
   nodePath: string; entry: string; cwd: string; env: NodeJS.ProcessEnv;
   validateReady(message: unknown): T | undefined;
+  onDataUnlock?(failed: boolean): Promise<DataUnlockChoice>;
   onExit?(code: number | null, signal: NodeJS.Signals | null): void;
   onOutput?(text: string): void; startupTimeoutMs?: number; shutdownTimeoutMs?: number;
 }): NodeService<T> {
@@ -21,8 +23,26 @@ export function startNodeService<T>(opts: {
       settled = true; clearTimeout(startupTimer); reject(new Error(msg));
       if (kill) child.kill("SIGTERM");
     };
-    startupTimer = setTimeout(() => fail("Kulo 后台服务启动超时。", true), opts.startupTimeoutMs ?? 90_000);
+    const arm = () => { startupTimer = setTimeout(() => fail("Kulo 后台服务启动超时。", true), opts.startupTimeoutMs ?? 90_000); };
+    let prompting = false;
+    arm();
     child.on("message", (msg: unknown) => {
+      const request = msg as { type?: unknown; failed?: unknown; id?: unknown } | null;
+      if (opts.onDataUnlock && request?.type === "data-unlock" && typeof request.failed === "boolean"
+          && Number.isSafeInteger(request.id) && !prompting && !closing && (!settled || readyOk)) {
+        prompting = true;
+        clearTimeout(startupTimer);
+        const reply = (choice: DataUnlockChoice) => {
+          prompting = false;
+          if (closing || !child.connected) return;
+          if (!settled) arm();
+          child.send({ type: "data-unlock-response", id: request.id, choice }, e => {
+            if (e && !closing) fail("无法连接 Kulo 后台服务。", true);
+          });
+        };
+        void opts.onDataUnlock(request.failed).then(reply, () => reply({ action: "exit" }));
+        return;
+      }
       if (settled) return;
       if (msg && typeof msg === "object" && (msg as { type?: unknown }).type === "error") {
         const d = (msg as { message?: unknown }).message;

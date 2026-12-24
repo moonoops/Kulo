@@ -64,7 +64,7 @@ export async function openWatchTestHub({ enableLocalEnv = false } = {}) {
     const tls = (pathname: string, method = "GET", body?: unknown, token?: string, extraHeaders?: Record<string, string>) =>
       pinnedFetch(new URL(pathname, origin), init(method, body, token, extraHeaders),
         { expectedSpkiSHA256: seed.spkiSHA256, timeoutMs: 10_000 });
-    const pair = async (invite: MobileInvitationData, platform: "watchos" | "ios", deviceName: string) =>
+    const pair = async (invite: MobileInvitationData, platform: "watchos" | "ios" | "android", deviceName: string) =>
       json<MobilePairingProfile>(await tls("/api/mobile/pair", "POST", {
         invitationId: invite.invitationId, invitationToken: invite.invitationToken,
         attemptId: randomUUID(), installationId: randomUUID(), deviceName,
@@ -78,7 +78,10 @@ export async function openWatchTestHub({ enableLocalEnv = false } = {}) {
       const response = await tls(pathname, method, body, token, extraHeaders);
       return { status: response.status, data: await response.text() };
     };
-    return { hub, server, phone, watch, origin, admin, request, close };
+    const pairAndroid = async () => pair(invitation(await json<MobileInvitation>(
+      await admin("/api/mobile/invitations", "POST"), 201,
+    )), "android", "Test Android");
+    return { hub, server, phone, watch, origin, admin, request, pairAndroid, close };
   } catch (error) {
     await close();
     throw error;

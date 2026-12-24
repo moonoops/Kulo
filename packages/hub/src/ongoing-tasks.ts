@@ -1,11 +1,13 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { LiveDoc, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import { OngoingTaskActionInputSchema, type MainCheckinPausedReason, type OngoingTaskActionInput, type TicketRecord } from "@kulo/protocol";
+import { OngoingPauseUntilSchema, OngoingTaskActionInputSchema, type MainCheckinPausedReason, type OngoingTaskActionInput, type TicketRecord } from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { KuloMainCheckinsDoc, type MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import { planError, planSources, reasonText, revisePlan, revocationReason, watchSources, type PlanRevoke } from "./ongoing-plan.js";
 import { taskRows, type RunRef, type TaskListHost, type TaskRow } from "./ongoing-task-list.js";
+import { pauseControl, pauseScope, type ResumeInput } from "./ongoing-pause.js";
+import { approvedCheckinId, checkApprovedOrigin, KuloRecurringRunsDoc, runEvidence, type ApprovedBindings, type ApprovedRecurringPlan } from "./recurring-plan.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { KuloStateDoc, transitionTicketStatus } from "./state.js";
 import { computeNextRepeatRunAt, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
@@ -23,10 +25,53 @@ type Effect = {
 const missing = () => new KuloHttpError(404, "ongoing_not_found", "持续任务不存在。");
 
 export class OngoingTasks {
-  constructor(private readonly host: Host) {}
+  constructor(private readonly host: Host) {
+    host.scheduler.pauses.listener = {
+      resume: (tx, input, now, denied) => this.#resumeTemporary(tx, input, now, denied),
+      changed: () => host.changed(),
+    };
+  }
 
   async list() {
     return this.host.harness.commit(async (tx) => ({ tasks: (await taskRows(tx, this.host, Date.now())).map((r) => r.view) }), BG);
+  }
+
+  async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings) {
+    if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
+    const id = await this.host.scheduler.createApproved(input, expected);
+    const row = await this.host.harness.commit(async tx => (await taskRows(tx, this.host, Date.now(), "checkin:" + id))[0]?.view, BG);
+    if (!row) throw missing();
+    await this.host.changed();
+    return row;
+  }
+
+  // Trusted service revocation also runs during startup reconciliation.
+  // It can only withdraw a grant. User changes go through act() below.
+  async pauseApproved(requestId: string) {
+    const effect = await this.host.harness.commit(async tx => {
+      const doc = await tx.doc(KuloMainCheckinsDoc);
+      const r = doc.checkins[approvedCheckinId(requestId)];
+      if (!r?.work || r.work.request.requestId !== requestId || r.work.revoked || r.work.completed || r.plan?.cancelledAt) return;
+      const timer = await this.host.scheduler.controlInTx(tx, r, { action: "pause" }, Date.now());
+      r.work.revoked = true;
+      if (!r.work.uncertain) r.plan!.pauseReason = "计划授权已失效，请重新确认。";
+      doc.revision++;
+      return { timer };
+    }, BG);
+    if (effect) {
+      await this.#finish(effect);
+      if (this.host.canMutate()) await this.host.changed();
+    }
+  }
+
+  async approvedHistory(id: string, topicId: string, limit = 10) {
+    return this.host.harness.commit(async tx => {
+      const rec = (await tx.doc(KuloMainCheckinsDoc)).checkins[id.replace(/^checkin:/, "")];
+      if (!rec?.work || rec.topicId !== topicId || !await checkApprovedOrigin(tx, rec.work.request)) throw missing();
+      const runs = (await tx.doc(KuloRecurringRunsDoc)).runs;
+      return Object.values(runs).filter(run => run.checkinId === rec.id)
+        .sort((a, b) => b.startedAt - a.startedAt).slice(0, Math.min(100, Math.max(0, limit))).map(runEvidence);
+    }, BG);
   }
 
   async act(raw: unknown) {
@@ -45,6 +90,58 @@ export class OngoingTasks {
     await this.#finish(effect);
     await this.host.changed();
     return this.list();
+  }
+
+  /** Approve exactly the selected versions together. A stale selection
+   * cannot leave a partially paused set of plans. */
+  async pauseUntil(changes: readonly { id: string; version: string }[], until: number) {
+    const parsed = OngoingPauseUntilSchema.safeParse({ changes, until });
+    if (!parsed.success) throw planError("请选择要暂停的计划及期限。");
+    const effects = await this.host.harness.commit(async tx => {
+      if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
+      const now = Date.now();
+      if (until <= now) throw planError("请选择未来的恢复时间。");
+      const rows = new Map((await taskRows(tx, this.host, now)).map(r => [r.view.id, r]));
+      const pending: Effect[] = [];
+      for (const { id, version } of parsed.data.changes) {
+        const row = rows.get(id);
+        if (!row || row.view.version !== version || row.view.status !== "active" || !row.view.actions.includes("pause")) {
+          throw planError("计划已变化或正在执行，请重新核对要暂停的名单。");
+        }
+        const expiry = row.watch?.expiresAt ?? row.checkin?.work?.request.expiresAt;
+        const single = row.checkin?.schedule.kind === "once" || row.ticket && !row.ticket.schedule?.repeatEverySeconds;
+        if (expiry !== undefined && expiry <= until || single && (!row.view.nextRunAt || row.view.nextRunAt <= until)) {
+          throw planError("暂停期间有计划将到期，请先核对时间。");
+        }
+        pending.push(await this.#change(tx, row, { id, version, action: "pause" }, now));
+        pauseControl(row)!.pausedUntil = until;
+      }
+      const paused = new Map((await taskRows(tx, this.host, now)).map(r => [r.view.id, r]));
+      for (const { id } of parsed.data.changes) await this.host.scheduler.pauses.schedule(tx, paused.get(id)!, until);
+      return pending;
+    }, BG);
+    await Promise.all(effects.map(e => this.#finish(e)));
+    await this.host.changed();
+    return this.list();
+  }
+
+  async #resumeTemporary(tx: Tx, input: ResumeInput, now: number, denied: boolean) {
+    const [row] = await taskRows(tx, this.host, now, input.id);
+    if (!row) return false;
+    const plan = pauseControl(row);
+    if (!plan || plan.pausedUntil !== input.until || plan.revision !== input.revision) return false;
+    const { id, version, actions, status } = row.view;
+    if (denied || !this.host.canMutate() || version !== input.version || status !== "paused" ||
+        !actions.includes("resume") || (await pauseScope(tx, row))?.scope !== input.scope) {
+      delete plan.pausedUntil;
+      plan.revision++;
+      if (status === "paused") plan.pauseReason = "计划或授权已变化，请核对后恢复。";
+      if (row.checkin) (await tx.doc(KuloMainCheckinsDoc)).revision++;
+      if (row.watch) (await tx.doc(AssistantDoc)).revision++;
+      return true;
+    }
+    await this.#change(tx, row, { id, version, action: "resume" }, now);
+    return true;
   }
 
   async revoke(target: PlanRevoke) {
@@ -111,18 +208,25 @@ export class OngoingTasks {
     }
     if (action === "pause" && ticket.waiting?.reason !== "time") return {};
     const timer = ticket.activeTaskId as TaskId | undefined;
-    const until = action === "skip" ? computeNextRepeatRunAt(s, Math.max(s.nextRunAt ?? 0, now)) : input.at ?? view.resumeAt;
+    const base = s.onceFor ?? s.nextRunAt ?? now;
+    const until = action === "skip" ? computeNextRepeatRunAt({ ...s, nextRunAt: null }, Math.max(base, now)) : input.at ?? view.resumeAt;
     if (action === "pause") {
       ticket.runEpoch++;
       ticket.activeTaskId = ticket.wakePending = undefined;
       ticket.waiting = { reason: "time", since: now, detail: plan.pauseReason };
       ticket.updatedAt = now;
+      if (s.onceFor && s.nextRunAt) plan.pausedSlot = { at: s.nextRunAt, originalAt: s.onceFor };
       s.nextRunAt = null;
+      delete s.onceFor;
     } else {
       if (!until || until <= now) throw planError("请选择未来的执行时间。");
-      if (input.at && s.repeatEverySeconds && input.at >= computeNextRepeatRunAt(s, s.nextRunAt ?? now)) {
+      if (input.at && s.repeatEverySeconds && input.at >= computeNextRepeatRunAt({ ...s, nextRunAt: null }, base)) {
         throw planError("请将本次执行安排在下一周期前。");
       }
+      if (input.at && s.repeatEverySeconds) s.onceFor = base;
+      else if (action === "resume" && plan.pausedSlot?.at === until) s.onceFor = plan.pausedSlot.originalAt;
+      else delete s.onceFor;
+      delete plan.pausedSlot;
       if (!s.repeatEverySeconds) s.executeAt = until;
       delete plan.pauseReason;
       await this.#scheduleTicket(tx, ticket, until, now);

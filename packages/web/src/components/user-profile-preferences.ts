@@ -1,13 +1,13 @@
 /** Persisted local cache for user display profile (preferred name & cute avatar), synced with Hub presentation settings. */
 import { useSyncExternalStore } from "react";
 import {
-  isAnimalAvatarId, isCatSpriteAppearance, isCustomAvatarUrl,
+  isAnimalAvatarId, isCatSpriteAppearance, isCustomAvatarUrl, resolveCanonicalAvatarId,
   type AnimalAvatarId, type CatAppearanceId, type CustomAvatarUrl,
 } from "./cat-catalog";
 
 export type UserAvatarValue = AnimalAvatarId | CatAppearanceId | CustomAvatarUrl;
 
-export const DEFAULT_USER_AVATAR: UserAvatarValue = "paper-shiba";
+export const DEFAULT_USER_AVATAR: UserAvatarValue = "shiba";
 export const USER_PROFILE_STORAGE_KEY = "kulo:user-profile";
 
 export interface UserProfilePreferences {
@@ -43,9 +43,10 @@ export function parseUserProfilePreferences(raw: unknown): UserProfilePreference
     ? (value as Record<string, unknown>)
     : {};
   const rawName = typeof o.userName === "string" ? o.userName.replace(/[\r\n\0]+/g, " ").trim().slice(0, 80) : "";
+  const rawAvatar = typeof o.userAvatar === "string" ? resolveCanonicalAvatarId(o.userAvatar) : o.userAvatar;
   return {
     userName: rawName,
-    userAvatar: isUserAvatarValue(o.userAvatar) ? o.userAvatar : DEFAULT_USER_AVATAR,
+    userAvatar: isUserAvatarValue(rawAvatar) ? rawAvatar : DEFAULT_USER_AVATAR,
   };
 }
 
@@ -64,7 +65,7 @@ export function saveUserProfilePreferences(patch: Partial<UserProfilePreferences
   const nextName = patch.userName !== undefined
     ? patch.userName.replace(/[\r\n\0]+/g, " ").trim().slice(0, 80)
     : cur.userName;
-  const nextAvatar = patch.userAvatar !== undefined ? patch.userAvatar : cur.userAvatar;
+  const nextAvatar = patch.userAvatar !== undefined ? resolveCanonicalAvatarId(patch.userAvatar) : cur.userAvatar;
   if (!isUserAvatarValue(nextAvatar)) throw new TypeError("Invalid user avatar preference");
   const next: UserProfilePreferences = { userName: nextName, userAvatar: nextAvatar };
   try {

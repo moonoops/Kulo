@@ -10,7 +10,7 @@ import {
 } from "@kulo/protocol";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import { extractAgentDispatchIntent } from "../packages/hub/src/agent-routing.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { buildMainBrainDeltaContext, mergeMainBrainLiveOverlay } from "../packages/hub/src/main-brain-delta-sync.js";
@@ -349,26 +349,26 @@ describe("daily-quality behavioral evals (W4.2)", () => {
       identityDocuments: [{ file: "SOUL.md", text: "Stay calm. Secret sk-docsecret1234567890 must be masked." }],
       redact: (t) => t.replace(/custom-token/g, "[REDACTED]"),
     });
-    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "Kulo(proj-kulo@env-mbp)", "Scout (id=scout,", 'kulo_tasks(action="environment")']);
-    expect(enP).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890|sk-docsecret1234567890|侦察/);
+    has(enP, ["# Multi-Device Dispatch Ownership (3+1)", "local/always-on", "Default to English", "Kulo(proj-kulo@env-mbp)", 'kulo_tasks(action="members")', 'kulo_tasks(action="environment")']);
+    expect(enP).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890|sk-docsecret1234567890|Scout|Codex Worker|侦察/);
     const enEnv = JSON.stringify(buildMainBrainEnvironmentView({
       language: "en", localEnvId: "env-studio", envs,
       projects: [{ ...projects[0]!, workspaceDir: "/Users/dev/Documents/Moco-sk-secretpath1234567890" }],
       roles: { codex: { ...roles.codex!, whenToUse: "Use for reviews without leaking Bearer tok_rolesecret1234567890 across packages." } },
     }));
-    has(enEnv, ["/Users/dev/Documents/Moco-", "Use for reviews without leaking"]);
-    expect(enEnv).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890/);
+    has(enEnv, ["/Users/dev/Documents/Moco-"]);
+    expect(enEnv).not.toMatch(/sk-secretpath1234567890|tok_rolesecret1234567890|Use for reviews|"agents"/);
     expect(buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain" })).toContain("local/always-on");
     expect(buildMainBrainSessionSeed({ language: "en", localEnvId: "env-studio", envs, projects, roles })).toContain("Kulo(proj-kulo@env-mbp)");
 
     const zhP = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", localEnvId: "env-studio", envs, projects, roles });
     has(zhP, ["# 多设备派单归属原则（3+1）", "本机/常驻", "默认使用中文回复", "Kulo(proj-kulo@env-mbp)"]);
-    eq(extractAgentDispatchIntent("@codex 帮我检查构建日志", roles, envs)?.targets, [expect.objectContaining({ agentId: "codex", kind: "codex" })]);
-
     const fx = await openEvalHub({ onAcpTurn: reply("agent-assigned-ok") });
-    await fx.send("@codex check build", "e-at");
+    const coder = await saveFixtureMember(fx.hub, "Coder", "codex");
+    await fx.send("@Coder check build", "e-at");
     await fx.waitReply("agent-assigned-ok");
-    has(fx.seenPrompts[0]!, ["[KULO_AGENT_ASSIGNMENT]", '"agentId":"codex"']);
+    has(fx.seenPrompts[0]!, ["[KULO_AGENT_ASSIGNMENT]", `"agentId":"${coder.id}"`]);
+    expect(fx.seenPrompts[0]!).not.toContain('"agentId":"codex"');
     eq(fx.paid(), 0);
   });
 });

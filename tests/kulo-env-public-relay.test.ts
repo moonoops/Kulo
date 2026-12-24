@@ -202,7 +202,7 @@ describe("public ingress, relay mux & relay server", () => {
   it("discovers PPPoE IPs & handles ingress hello/quota/busy/handoff", async () => {
     const snap = {
       eth0: [ifa("192.168.10.2"), ifa("127.0.0.1", true)],
-      ppp0: [ifa("8.8.8.8"), ifa("2606:4700:4700::1111"), ifa("100.72.0.2")],
+      ppp0: [ifa("8.8.8.8"), ifa("2606:4700:4700::1111"), ifa("100.64.0.2")],
       tailscale0: [ifa("100.64.10.1"), ifa("fd7a:115c:a1e0::1")], utun4: [ifa("8.8.4.4")],
       docker0: [ifa("1.1.1.1")], wg0: [ifa("1.0.0.1")], ppp1: [ifa("8.8.8.8"), ifa("9.9.9.9", true)],
     };

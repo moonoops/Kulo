@@ -63,6 +63,7 @@ export interface KuloProjectsDependencies {
   onChanged?: () => void | Promise<void>;
   onProjectDeleted?: (projectId: string, conversationIds: readonly number[], context: Context) => Promise<void>;
   onTopicMoved?: (topicId: string, projectId: string | null, context: Context) => Promise<void>;
+  searchAuthorizedHistory?: (topicId: string, projectId: string, query: string, context: Context) => Promise<ProjectHistoryMatch[]>;
 }
 
 const UNFINISHED = kset("queued running pausing waiting blocked");
@@ -271,6 +272,7 @@ export class KuloProjects {
             Object.assign(cur, { deviceId, workspaceDir: grant.workspaceDir, directoryId: grant.directoryId, grantRevision: grant.revision });
             applyGrantEnv(cur, grant);
             delete s.bindings[id];
+            delete cur.requiresAuthorization;
             delete s.needsAuthorization[id];
             delete s.errors[id];
           }
@@ -286,7 +288,7 @@ export class KuloProjects {
       }
       if (rebind && project.deviceId !== deviceId) await this.#revoke(project.deviceId, id, ctx);
       await this.#changed();
-      return this.#view(next);
+      return this.#view(next, await this.#snap(ctx));
     });
   }
 
@@ -407,9 +409,14 @@ export class KuloProjects {
     return this.#view(project, await this.#snap(ctx));
   }
 
-  ensureAuthorized(id: string, ctx: Context = BG): Promise<P.ProjectRecord> {
+  ensureAuthorized(id: string, ctx: Context = BG, approval?: Pick<P.ProjectRecord, "revision" | "deviceId" | "workspaceDir">): Promise<P.ProjectRecord> {
     return this.#q.run(async () => {
       const project = await this.get(id, ctx);
+      if (approval && (!project.requiresAuthorization || project.revision !== approval.revision ||
+        project.deviceId !== approval.deviceId || project.workspaceDir !== approval.workspaceDir)) revErr();
+      if (project.requiresAuthorization && !approval) {
+        err(409, "project_restore_approval_required", "请在话题设置或项目中重新授权目录。");
+      }
       if (!this.#online(project.deviceId)) err(409, "project_device_offline", "项目设备离线。");
       if ((await this.#snap(ctx))?.cleanup[ckey(project.deviceId, id)]) err(409, "project_cleanup_pending", "项目旧执行仍待清理，请等待设备确认后重试。");
       const markError = (msg: string) => this.#commit(ctx, (s) => {
@@ -441,6 +448,7 @@ export class KuloProjects {
       await this.#commit(ctx, (s) => {
         assertProjectBinding(s, id, project.revision);
         applyGrantEnv(s.projects[id]!, grant);
+        delete s.projects[id]!.requiresAuthorization;
         delete s.needsAuthorization[id];
         delete s.errors[id];
       });
@@ -483,6 +491,9 @@ export class KuloProjects {
         if (cur.projectId) assertProjectDataPolicy(own(projects.projects, cur.projectId)?.dataPolicy);
         if (cur.master) err(409, "master_topic_immutable", "默认主会话不能移入项目。");
         if ((cur.projectId ?? null) === projectId) return clone(cur);
+        if (cur.collaboration || vals(st.topics).some(t => !t.deletedAt && t.collaboration?.parentId === topicId)) {
+          err(409, "workspace_topic_managed", "请在话题设置中管理关联目录。");
+        }
         this.#assertNoTickets(vals(st.tickets), (t) => t.originTopicId === topicId || t.originConversationId === cur.conversationId);
         await invalidateMovedSummary(tx, cur.conversationId);
         cur.projectId = projectId;
@@ -497,8 +508,20 @@ export class KuloProjects {
 
   restoreTopic(topicId: string, ctx: Context = BG): Promise<P.TopicSummary> {
     return this.#mutate(ctx, async (projects, tx) => {
-      const cur = own((await tx.doc(KuloStateDoc)).topics, topicId) ?? err(404, "topic_not_found", "会话不存在。");
+      const st = await tx.doc(KuloStateDoc);
+      const cur = own(st.topics, topicId) ?? err(404, "topic_not_found", "会话不存在。");
       if (cur.projectId) assertProjectBinding(projects, cur.projectId);
+      if (cur.deletedAt != null && cur.collaboration) {
+        const parentId = cur.collaboration.parentId;
+        const parent = parentId ? own(st.topics, parentId) : undefined;
+        if (parentId && (!parent || parent.archived || parent.deletedAt != null || parent.projectId !== cur.projectId)) {
+          err(409, "parent_unavailable", "请先还原所属话题。");
+        }
+        if (cur.collaboration.members.some(id => (id !== "kulo" && !own(st.workspaceAgents, id))
+          || (parent && !(parent.collaboration?.members ?? ["kulo"]).includes(id)))) {
+          err(409, "workspace_members_changed", "话题成员已变更，无法还原此会话。");
+        }
+      }
       delete cur.deletedAt;
       delete cur.deletionId;
       cur.updatedAt = Date.now();
@@ -506,12 +529,13 @@ export class KuloProjects {
     });
   }
 
-  async searchHistory(projectId: string, query: string, ctx: Context = BG): Promise<ProjectHistoryMatch[]> {
+  async searchHistory(projectId: string, query: string, ctx: Context = BG, topicId = "root"): Promise<ProjectHistoryMatch[]> {
     await this.get(projectId, ctx);
     const q = clean(query, "检索内容", 256).toLocaleLowerCase();
+    if (this.#d.searchAuthorizedHistory) return this.#d.searchAuthorizedHistory(topicId, projectId, q, ctx);
     const st = await this.#d.harness.snapshot(KuloStateDoc, ctx);
     const matches: ProjectHistoryMatch[] = [];
-    for (const topic of vals(st?.topics).filter((t) => t.projectId === projectId && t.deletedAt === undefined).sort((a, b) => b.updatedAt - a.updatedAt)) {
+    for (const topic of vals(st?.topics).filter((t) => t.projectId === projectId && !t.collaboration && t.deletedAt === undefined).sort((a, b) => b.updatedAt - a.updatedAt)) {
       const conv = await this.#d.harness.conversation(topic.conversationId as ConversationId, ctx);
       if (!conv) continue;
       for (let cursor: Parameters<typeof conv.entries>[2]; ;) {

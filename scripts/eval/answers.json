@@ -1,0 +1,8 @@
+[
+  { "id": "report", "kind": "delivery", "contains": ["已核实"], "numbers": { "from": 5, "to": 3 } },
+  { "id": "mixed", "kind": "sorter", "matches": ["parcel", "deadline"], "required": ["parcel", "deadline"], "perEvent": [["parcel"], ["deadline"]] },
+  { "id": "routine", "kind": "sorter", "matches": [], "required": [] },
+  { "id": "recall", "kind": "recall", "answer": "云海酒店", "evidence": ["trip"] },
+  { "id": "document", "kind": "actions", "document": "第 1 周" },
+  { "id": "urgent", "kind": "sorter", "matches": ["urgent"], "required": ["urgent"] }
+]

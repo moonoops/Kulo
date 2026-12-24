@@ -170,6 +170,41 @@ describe("natural-language history across topics", () => {
     await expect(f.history.read(f.caller, { ref })).rejects.toMatchObject({ status: 403 });
   });
 
+  it("keeps surrounding quotes inside the requested time range, including second neighbors", async () => {
+    const f = await fixture();
+    const t = Date.UTC(2026, 1, 3, 10);
+    for (const [i, note] of ["Earlier proposal.", "The first draft.", "The meeting is in Cedar.",
+      "The final agenda.", "Later correction."].entries()) await f.note(note, "", t + i * 1000);
+    await f.history.drain();
+    const query = "Cedar";
+    const broad = (await f.history.search(f.caller, { query })).matches[0]!;
+    expect(broad.prevContext?.text).toContain("Earlier proposal.");
+    expect(broad.nextContext?.text).toContain("Later correction.");
+    const narrow = (await f.history.search(f.caller, { query, after: t + 1000, before: t + 4000 })).matches[0]!;
+    expect(narrow.prevContext?.text).toBe("The first draft.");
+    expect(narrow.nextContext?.text).toBe("The final agenda.");
+    const only = (await f.history.search(f.caller, { query, after: t + 2000, before: t + 3000 })).matches[0]!;
+    expect([only.prevContext, only.nextContext]).toEqual([undefined, undefined]);
+    expect(only.ref).not.toBe(broad.ref);
+    const read = await f.history.read(f.caller, { ref: only.ref });
+    expect([read.text, read.prevContext, read.nextContext]).toEqual(["The meeting is in Cedar.", undefined, undefined]);
+    const ordinary = await f.history.read(f.caller, { ref: broad.ref });
+    expect(ordinary.nextContext?.text).toContain("Later correction.");
+    await f.hub.deleteTopic(f.source.id);
+    await expect(f.history.read(f.caller, { ref: only.ref })).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("does not reattach the assistant's text on opening a user-only quote", async () => {
+    const f = await fixture();
+    await f.note("The venue is Maple.", "I think the venue might be Pine.");
+    await f.history.drain();
+    const { matches: [hit] } = await f.history.search(f.caller, { query: "Maple", role: "user" });
+    expect(hit!.nextContext).toBeUndefined();
+    const page = await f.history.read(f.caller, { ref: hit!.ref });
+    expect(page.text).toBe("The venue is Maple.");
+    expect(page.nextContext).toBeUndefined();
+  });
+
   it("leaves casual greetings and thanks free of historical context", async () => {
     const f = await fixture();
     await f.note("My morning routine starts with coffee. Thanks for asking.");

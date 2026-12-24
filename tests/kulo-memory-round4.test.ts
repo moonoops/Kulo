@@ -269,6 +269,10 @@ describe("Round 4 (R4.1) Multi-Turn Sliding-Window Chunking, v5 Migration & Priv
     });
     expect(boundedSearch.matches.every((m) => m.createdAt < t0 + 15_000)).toBe(true);
     expect(boundedSearch.matches.some((m) => m.excerpt.includes("Higashiyama"))).toBe(false);
+    expect(boundedSearch.matches).toHaveLength(1);
+    expect(JSON.stringify(boundedSearch.matches)).not.toContain("Higashiyama");
+    const boundedRead = await history.read(caller.conversationId, { ref: boundedSearch.matches[0]!.ref });
+    expect(JSON.stringify(boundedRead)).not.toContain("Higashiyama");
 
     // 2. Now simulate anchor turn e1 failing live verification (digest tampered / stale after revocation or privacy edit)
     // while e2 & e3 remain valid in the durable transcript!
@@ -502,6 +506,63 @@ describe("Round 4 (R4.2) Raw-Over-Summary Hierarchy ('Memory Tax' Defense)", () 
 });
 
 describe("Round 4 (R4.3) Chronological Sort, Deeper Recall & Qwen3-Reranker Template", () => {
+  it("narrows evidence before paging by speaker and rechecks scope when opening a citation", async () => {
+    const { hub } = await createHubFixture();
+    const history = hub.memoryRuntime.builtinMemory.history;
+    const src = await hub.createTopic("Bicycle");
+    const caller = await hub.createTopic("Check");
+    const id = src.conversationId as ConversationId;
+    await hub.harness.commit(async tx => {
+      for (let i = 0; i < 2; i++) {
+        const text = "Bike note " + i;
+        const timestamp = Date.now() - 6000 + i * 2000;
+        await tx.appendEntry(KuloUserEntry, id, {
+          data: { kuloContentVersion: 1, text, attachments: [], createdAt: timestamp, projectScope: null },
+          model: [{ role: "user", content: text, timestamp }],
+        });
+        await tx.appendEntry(assistant, id, {
+          data: {}, model: [{ ...textTurn("Bike response " + i), timestamp: timestamp + 1000 }],
+        });
+      }
+    }, BG);
+    await history.drain();
+    const query = { query: "Bike", scope: "personal", mode: "phrase", role: "assistant", limit: 1 } as const;
+    const first = await history.search(caller.conversationId, query);
+    expect(first.matches).toMatchObject([{ role: "assistant", excerpt: "Bike response 1" }]);
+    expect(first.matches[0]?.prevContext).toBeUndefined();
+    expect(first.nextCursor).toBeTruthy();
+    const next = { ...query, cursor: first.nextCursor };
+    await expect(history.search(caller.conversationId, { ...next, role: "user" })).rejects.toThrow();
+    expect((await history.search(caller.conversationId, next)).matches).toMatchObject([{ role: "assistant", excerpt: "Bike response 0" }]);
+    const deps: MainBrainMemoryDeps = {
+      memoryRecall: async () => ({}), memoryRetain: async () => ({}), redact: t => t,
+      historySearch: (cid, q, opts) => history.search(cid, { query: q, ...opts }),
+      historyRead: (cid, args) => history.read(cid, args),
+    };
+    const invoke = (args: unknown, conversationId = caller.conversationId) =>
+      dispatchMainBrainMemory(deps, args, { conversationId }, argHelpers, () => { throw new Error("secret"); });
+    const filter = { action: "history_search", query: "Bike", role: "user", sort: "chronological" };
+    expect(validateMainBrainToolArguments("kulo_memory", filter)).toBe(true);
+    await expect(invoke(filter)).resolves.toMatchObject({ matches: [
+      { role: "user", excerpt: "Bike note 0" }, { role: "user", excerpt: "Bike note 1" },
+    ] });
+    const { ref, citation } = first.matches[0]!;
+    for (const value of [ref, "kulo-source-" + ref, "#kulo-source-" + ref, citation]) {
+      const args = { action: "history_read", ref: value };
+      expect(validateMainBrainToolArguments("kulo_memory", args)).toBe(true);
+      await expect(invoke(args)).resolves.toMatchObject({ text: "Bike response 1", ref });
+      await expect(invoke(args, src.conversationId)).rejects.toThrow();
+    }
+    for (const args of [
+      { ...filter, role: "system" }, { ...filter, action: "recall" },
+      ...[ref.slice(1), ref + "0", "https://example.org/#kulo-source-" + ref, citation + "suffix", "#"+ref]
+        .map(value => ({ action: "history_read", ref: value })),
+    ]) {
+      expect(validateMainBrainToolArguments("kulo_memory", args)).toBe(false);
+      await expect(invoke(args)).rejects.toThrow();
+    }
+  });
+
   it("supports sort='chronological' end-to-end across AuthorizedHistory, MainBrain bridge & MCP schema validation", async () => {
     const { hub } = await createHubFixture();
     const history = hub.memoryRuntime.builtinMemory.history;

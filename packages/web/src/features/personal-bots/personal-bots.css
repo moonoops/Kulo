@@ -4,7 +4,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border-radius: 28%;
+  border-radius: 50%;
   overflow: hidden;
   border: 1px solid color-mix(in oklab, var(--border) 82%, transparent);
   background: color-mix(in oklab, var(--surface-secondary) 88%, var(--foreground) 5%);
@@ -13,35 +13,6 @@
 
 .kulo-personal-bot-avatar[data-custom-image="true"] {
   background: var(--surface-secondary);
-}
-
-.kulo-personal-bot-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 12px;
-  padding: 12px 16px;
-}
-
-.kulo-personal-bot-identity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1 1 220px;
-}
-
-.kulo-personal-bot-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.kulo-personal-bot-row + .kulo-personal-bot-row {
-  border-top: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
 }
 
 .kulo-personal-bot-dot {
@@ -115,6 +86,11 @@
 
 .kulo-personal-bot-nav-status {
   display: inline-flex;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--muted);
+  border: 1px solid var(--separator);
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
@@ -138,12 +114,8 @@
   pointer-events: auto;
 }
 
-.kulo-personal-bot-nav-row[data-editable="true"]:is([data-selected="true"], :focus-within, [data-menu-open="true"]) .kulo-personal-bot-select {
+.kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-select {
   padding-inline-end: 36px;
-}
-
-.kulo-personal-bot-nav-row[data-editable="true"]:is([data-selected="true"], :focus-within, [data-menu-open="true"]) .kulo-personal-bot-nav-status {
-  display: none;
 }
 
 @media (hover: hover) {
@@ -155,52 +127,6 @@
     opacity: 1;
     pointer-events: auto;
   }
-  .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-select {
-    padding-inline-end: 36px;
-  }
-  .kulo-personal-bot-nav-row[data-editable="true"]:hover .kulo-personal-bot-nav-status {
-    display: none;
-  }
-}
-
-.kulo-personal-bot-identity-popover {
-  width: 300px;
-  max-width: calc(100vw - 2rem);
-}
-
-.kulo-personal-bot-identity-dialog {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  padding: var(--kulo-space-4);
-}
-
-.kulo-personal-bot-icon-picker {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-3);
-  min-width: 0;
-}
-
-.kulo-personal-bot-icon-upload-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--kulo-control-gap);
-}
-
-.kulo-personal-bot-icon-grid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: var(--kulo-space-1);
-}
-
-.kulo-personal-bot-icon-choice {
-  width: 100%;
-  min-width: 0;
-  height: var(--kulo-control-height);
-  min-height: var(--kulo-control-height);
-  padding: 0;
 }
 
 .kulo-personal-bot-codebox {
@@ -237,12 +163,6 @@
   }
   .kulo-personal-bot-nav-row[data-editable="true"] .kulo-personal-bot-select {
     padding-inline-end: 46px;
-  }
-  .kulo-personal-bot-icon-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-  .kulo-personal-bot-icon-choice {
-    min-height: 44px;
   }
 }
 

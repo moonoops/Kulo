@@ -5,6 +5,14 @@ import { asObj, asStr, errCode, errMsg, PROXY_KEYS, runBoundedProcess, withRpcPr
 import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { isGrokNotSignedInText, isGrokShellRouteUnavailableText, isGrokTeamManagedOutput, parseGrokBillingPayload, quotaStatus, sanitizeQuotaError } from "./external-agent-quota.js";
 
+export const ACP_ACTIVITY_KINDS = new Set(
+  "plan current_mode_update config_option_update compaction_update compaction_summary_chunk usage_update notice session_info_update".split(" "),
+);
+
+export function acpClientCapabilities(noLocalClient?: boolean) {
+  return { fs: { readTextFile: !noLocalClient, writeTextFile: !noLocalClient }, terminal: !noLocalClient, session: { tokenUsage: {} } };
+}
+
 export interface AcpFlavorSpec {
   readonly kind: ExternalAgentKind; readonly binary: string; readonly acpArgs: readonly string[];
   readonly readOnlyArgs?: readonly string[]; readonly probeArgs?: readonly string[]; readonly versionArgs?: readonly string[];
@@ -206,6 +214,9 @@ const fl = (
 
 export const ACP_FLAVORS: Partial<Record<ExternalAgentKind, AcpFlavorSpec>> = {
   antigravity: fl("antigravity", "agy", ["acp", "--process-per-session"], {
+    // Resuming a still-open agy session keeps the expired MCP mount and
+    // registers the next turn under a different name. Close before releasing.
+    closeSessionOnWarmRelease: true,
     approvedEnvKeys: ["GEMINI_API_KEY"], dirs: AGY_BINS,
     macAppPaths: (h) => [
       ...AGY_APPS.map((r) => `/Applications/${r}`),

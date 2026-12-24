@@ -7,6 +7,8 @@ import { KuloStateDoc } from "../state.js";
 import { resolveAndroidToolAssets, resolveValidatedAndroidInput } from "../android-delivery.js";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { createDiagramPublisher, inspectAssetContent } from "../asset-publication.js";
+import { prepareAttachmentPublication } from "../attachment-delivery.js";
+import { matchesReportUpload, submittedReportForReview } from "../assistant-ticket-access.js";
 import { arbitrateCapabilities } from "../capability-arbitrator.js";
 import {
   CapabilityKernelError, createCapabilityKernel, type CapabilityCallContext, type CapabilityKernel,
@@ -172,7 +174,7 @@ function parseCardActions(raw: unknown): P.UiActionDefinition[] {
 
 function capCtxFromMain(src: MainBrainCapabilitySource): CapabilityCallContext {
   return compact({
-    scope: "main" as const, conversationId: src.conversationId, topicId: src.topicId,
+    scope: "main" as const, conversationId: src.conversationId, topicId: src.topicId, inputEntryId: src.inputEntryIds.at(-1),
     envId: src.envId, ownerId: `main:${src.conversationId}`, callId: src.callId, audience: "chat" as const,
   });
 }
@@ -321,14 +323,17 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     return ctx.conversationId;
   };
 
-  const checkAuthorizedUpload = (ctx: CapabilityCallContext, assetId: string, scope: TicketReviewScope) => {
+  const checkAuthorizedUpload = (ctx: CapabilityCallContext, assetId: string, scope: TicketReviewScope, report?: P.TicketRecord) => {
     const cid = requireMainChat(ctx, "仅主对话可以审阅或发布资产。");
     assertMediaSourcePolicy(scope, ctx);
     const up = d.uploads.getUpload(assetId, (r) => {
       if (canUseUploadSource(scope, r) === false) forbid("无权使用这份附件。");
+      if (r.internalOnly && (!report || !matchesReportUpload(report, r)
+        || scope.state.conversationToTicket[String(report.workerConversationId)] !== report.id)) {
+        forbid("内部受限资产不可通过此接口读取或发布。");
+      }
     });
     if (!up) return undefined;
-    if (up.record.internalOnly) return forbid("内部受限资产不可通过此接口读取或发布。");
     const st = scope.state;
     const scopes = new Set([`conversation:${cid}`]);
     const tids = new Set<string>();
@@ -547,10 +552,13 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
           compact({ path: `asset:${assetId}`, assetId, name: optCapStr(a.name, "name", 240), mimeType: optCapStr(a.mime_type, "mime_type", 120), caption: optCapStr(a.caption, "caption", 500) }),
           { conversationId: cid, topicId: ctx.topicId ?? "root", callId, toolCallId: callId },
           async () => d.uploads.toChatAttachment(up.record),
-          async (tx) => {
+          async (tx, asset) => {
             const current = checkAuthorizedUpload(ctx, assetId, await ticketReviewScope(tx));
             if (!current) return forbid("无权使用这份附件。");
+            const delivery = await prepareAttachmentPublication(tx, d.uploads, cid, asset, undefined, ctx.inputEntryId);
+            if (delivery?.duplicate) return delivery;
             d.uploads.bindAttachments([assetId], `conversation:${cid}`, current.up.record.ownerId);
+            return delivery;
           },
         );
         return { ...published, status: "published" };
@@ -559,19 +567,36 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         const assetId = reqCapStr(a.asset_id, "asset_id", 200);
         const offset = a.offset === undefined ? undefined : reqCapInt(a.offset, "offset", 0, 10_000_000);
         const limit = a.limit === undefined ? undefined : reqCapInt(a.limit, "limit", 1, 24_000);
-        const found = checkAuthorizedUpload(ctx, assetId, await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
-        if (!found) return { ok: false, message: "未找到资产。" };
-        if (typeof d.uploads.readUploadBytes !== "function") return { asset: found.up.record };
-        try {
-          const res = inspectAssetContent({ assetId, offset, limit }, d.uploads);
-          return isRecord(res.details) ? res.details : { asset: d.uploads.toChatAttachment(found.up.record) };
-        } catch (err) {
-          if (err instanceof UploadError) {
-            if (err.status === 404) return { ok: false, message: err.message };
-            return err.status === 403 ? forbid(err.message) : badArg(err.message);
+        const inspect = (scope: TicketReviewScope, report?: P.TicketRecord) => {
+          const found = checkAuthorizedUpload(ctx, assetId, scope, report);
+          if (!found) return { ok: false, message: "未找到资产。" };
+          if (typeof d.uploads.readUploadBytes !== "function") {
+            if (found.up.record.internalOnly) return unavail("报告内容暂不可读取。");
+            return { asset: found.up.record };
           }
-          throw err;
-        }
+          try {
+            const res = inspectAssetContent({ assetId, offset, limit }, d.uploads);
+            if (found.up.record.internalOnly) {
+              if (!isRecord(res.details) || res.details.inspection !== "text") return unavail("报告内容暂不可读取。");
+              const { asset: _internal, ...page } = res.details;
+              return page;
+            }
+            return isRecord(res.details) ? res.details : { asset: d.uploads.toChatAttachment(found.up.record) };
+          } catch (err) {
+            if (err instanceof UploadError) {
+              if (err.status === 404) return { ok: false, message: err.message };
+              return err.status === 403 ? forbid(err.message) : badArg(err.message);
+            }
+            throw err;
+          }
+        };
+        const { reportReview, topicId } = ctx;
+        if (!reportReview || !topicId || ctx.scope !== "main") return inspect(await snapshotUploadScope(d.harness, BACKGROUND_CONTEXT));
+        const cid = requireMainChat(ctx, "仅主对话可以审阅资产。");
+        return d.harness.commit(async tx => {
+          const report = await submittedReportForReview(tx, cid, topicId, reportReview, assetId);
+          return inspect(await ticketReviewScope(tx), report);
+        }, BACKGROUND_CONTEXT);
       },
       synthesizeSpeech: async (ctx, a) => {
         const cid = requireMainChat(ctx, "仅主对话可以合成语音。");
@@ -628,7 +653,13 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     android: (src, args) => capKernel.android(capCtxFromMain(src), args),
     skill: (src, args) => capKernel.skill(capCtxFromMain(src), args),
     web: (src, args) => capKernel.web(capCtxFromMain(src), args),
-    present: (src, args) => capKernel.present(capCtxFromMain(src), args),
+    present: (src, args) => {
+      const ctx = capCtxFromMain(src);
+      if (args.action === "inspect_asset" && src.relayRequestId && src.assistant) {
+        ctx.reportReview = { requestId: src.relayRequestId, assistant: src.assistant };
+      }
+      return capKernel.present(ctx, args);
+    },
     connections: async (src, args) => {
       assertSafeJsonTree(args, "connections args");
       const act = args.action === undefined ? "list" : reqCapStr(args.action, "action", 32);
@@ -743,9 +774,8 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       : undefined;
     const hints = matchedClient?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[kind];
     const flags = getCapabilityFlags();
-    const role = d.settingsStore.getRoles()[ticket.role];
     const isAndroidDomain = ticket.executionDomain === "android";
-    return arbitrateCapabilities({
+    const enabled = arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
       scope: ticket.projectId ? "worker_project" : "worker_ephemeral",
       httpMcp: hints?.httpMcp, nativeWebSearch: hints?.nativeWebSearch,
@@ -754,11 +784,13 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       host: {
         browserEnabled: !isAndroidDomain && flags.browserPoolEnabled, desktopEnabled: !isAndroidDomain && flags.desktopEnabled,
         androidOnline: Boolean(ticket.androidDeviceIds?.length || flags.androidAvailable),
-        memoryEnabled: d.memoryRuntime.builtinMemory.isSharedEffectiveActive(),
+        memoryEnabled: !ticket.memberExecution && d.memoryRuntime.builtinMemory.isSharedEffectiveActive(),
         hasConnections: Boolean(ticket.connectionIds?.length),
-        allowCollab: Boolean(ticket.externalExecution?.allowSubagents && role?.allowSubagents), hasSkills: true,
+        allowCollab: !ticket.memberExecution && !!Object.keys(ticket.externalExecution?.children ?? {}).length, hasSkills: true,
       },
     }).enabledMcpTools;
+    if (ticket.memberExecution?.sourceEntryId && !ticket.parentTicketId && !ticket.schedule && hints?.httpMcp !== false) enabled.push("kulo_service");
+    return enabled;
   };
 
   const isExternalWorkerToolAllowed = (ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName) =>

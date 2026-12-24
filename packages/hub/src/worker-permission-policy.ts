@@ -44,7 +44,7 @@ function isSafeOperandToken(val: string, input: EvaluateExecuteWorkerPermissionI
   return !input.sensitiveReadRe.test(val);
 }
 
-function splitShellArgs(segment: string): string[] | undefined {
+export function splitShellArgs(segment: string): string[] | undefined {
   const args: string[] = [];
   let cur = "", q: "'" | '"' | undefined;
   for (let i = 0; i < segment.length; i++) {

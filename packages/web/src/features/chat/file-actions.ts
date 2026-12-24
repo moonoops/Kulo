@@ -17,6 +17,7 @@ export interface DesktopFileBridge {
   pickDirectory?(options?: { defaultPath?: string }): Promise<string | null>;
   openFile(assetId: string, target: "default" | "browser"): Promise<void>;
   saveFile(assetId: string): Promise<"saved" | "canceled">;
+  saveProtectedData?(kind: "key" | "backup", version: string, rotate: boolean): Promise<"saved" | "canceled">;
 }
 declare global {
   interface Window { kuloDesktop?: DesktopFileBridge }

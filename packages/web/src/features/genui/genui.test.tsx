@@ -43,6 +43,18 @@ function sampleCard(cardId = "render-test"): P.UiCardSnapshot {
 }
 
 describe("GeneratedCard SSR and catalog", () => {
+  it("allows only a Hub-issued standalone rollback in a disabled Agent's history", () => {
+    const card = sampleCard("uic_service_test");
+    const history = { historyOnly: true };
+    const frozen = gcHtml(card, history);
+    expect(frozen).toContain("只读");
+    expect(frozen).toMatch(/<button[^>]*disabled[^>]*>采用方案<\/button>/);
+    card.spec.elements.submit.props.label = "回退";
+    card.actions[0].label = "回退";
+    expect(gcHtml(card, history)).not.toMatch(/只读|<button[^>]*disabled[^>]*>回退<\/button>/);
+    expect(gcHtml({ ...card, cardId: "other" }, history)).toContain("只读");
+  });
+
   it("renders controlled fields, offline state, stacked fields, implicit buttons, collapse", () => {
     const html = gcHtml(sampleCard());
     has(html, ["温暖", "柔和照明", "采用方案", "warm</p>", 'role="radiogroup"', 'aria-label="收起卡片内容：选择照明方案"'], ["kulo-genui-section"]);

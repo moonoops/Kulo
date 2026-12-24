@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { defineExtension, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
-  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, type AmbientLocalEngine, type AssistantItemView, type AssistantPendingAction,
+  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS, type AssistantItemView, type AssistantPendingAction,
   type AssistantQuietHours, type AssistantWatchRule, type AssistantWorkspaceSnapshot,
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig, type HomeAssistantSnapshot,
   type LarkConnectorSnapshot, type MainCheckinScheduleSpec, type SparkConnectorSnapshot,
 } from "@kulo/protocol";
 import type { AssistantCoordinator } from "./assistant-engine.js";
+import { findAssistantHistory, readAssistantHistory } from "./assistant-history-view.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
 import { AssistantDoc } from "./assistant-state.js";
@@ -49,9 +50,6 @@ interface AssistantToolsHost extends WatchToolHost {
   }): Promise<HomeAssistantSnapshot>;
   configureLark(i: { enabled?: boolean; selectedProfiles?: string[] }): Promise<LarkConnectorSnapshot>;
   proposeDecisionCard(i: Parameters<AssistantCoordinator["proposeDecisionCard"]>[0]): Promise<AssistantItemView>;
-  configureBackgroundModel(i: {
-    mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean;
-  }): Promise<{ requiresConfirmation?: boolean; proposal?: Record<string, unknown>; snapshot: AssistantWorkspaceSnapshot }>;
 }
 
 const LIMITS = { maxBytes: 24_000, maxLines: 200 };
@@ -258,19 +256,12 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       defineJsonTool({
         name: "kulo_assistant_digests",
         description: "Search digests (untrusted). 关键词：近期通知 摘要 飞书 Lark 飞书消息 群聊 私聊 未回复 巡检 微信消息 QQ消息 新通知 动态 个人助理 收件箱",
-        parameters: toolObj({ query: s(), app: s(), hours: n("1-336"), limit: n("1-50") }),
+        parameters: toolObj({ query: s(), app: s(), hours: n(`1-${MAX_ASSISTANT_HISTORY_HOURS}, default 24`), limit: n("1-50") }),
         deferred: true, replay: "safe", outputLimits: LIMITS, guard: guardMain(),
         execute: async (a) => {
-          const hours = Number.isFinite(a.hours) ? Math.max(1, Math.min(336, a.hours!)) : 24;
+          const hours = Number.isFinite(a.hours) ? Math.max(1, Math.min(MAX_ASSISTANT_HISTORY_HOURS, a.hours!)) : 24;
           const limit = Number.isSafeInteger(a.limit) ? Math.max(1, Math.min(50, a.limit!)) : 20;
-          const items = await get().ledger.searchDigests({
-            query: a.query, appId: a.app, sinceMs: Date.now() - hours * 3_600_000, limit, foldShadowedNotifications: true,
-          });
-          return {
-            untrustedData: true, count: items.length,
-            digests: items.map(({ createdAt, appLabel: app, disposition: _d, situationKey: _k, ...rest }) =>
-              compact({ ...rest, at: new Date(createdAt).toISOString(), app })),
-          };
+          return findAssistantHistory(get().ledger, { query: a.query, appId: a.app, hours, limit });
         },
       }),
       defineJsonTool({
@@ -279,15 +270,8 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         parameters: toolObj({ event_ids: arr(str()) }),
         deferred: true, replay: "safe", outputLimits: { maxBytes: 16_000, maxLines: 150 }, guard: guardMain(),
         execute: async (a) => {
-          const host = get(), events = await host.ledger.readEventsByIds(a.event_ids.slice(0, 10), (t) => host.redact(t));
-          return {
-            untrustedData: true,
-            events: events.map((ev) => compact({
-              id: ev.id, at: new Date(ev.occurredAt).toISOString(), app: ev.appLabel, appId: ev.appId,
-              driverId: ev.driverId, title: ev.title, subtitle: ev.subtitle, threadHint: ev.threadHint,
-              direction: ev.direction, messageMeta: ev.messageMeta, sender: ev.sender ?? ev.title, excerpt: ev.body.slice(0, 600),
-            })),
-          };
+          const host = get();
+          return readAssistantHistory(host.ledger, a.event_ids, (t) => host.redact(t));
         },
       }),
       defineJsonTool({
@@ -298,11 +282,9 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
       }),
       defineJsonTool({
         name: "kulo_assistant_configure",
-        description: "Configure notifications/background model. 关键词：开启通知中心 关闭通知 静音应用 配置oMLX 部署本地小模型 本机加速 后台处理模型 切换后台模型 本机小模型 kulo-provider",
+        description: "Configure notifications. 关键词：开启通知中心 关闭通知 静音应用。后台推理由用户在 Orchestrator 的模型设置中确认。",
         parameters: toolObj({
           enabled: b(), mute_app: s(), unmute_app: s(),
-          background_mode: e(["auto", "local-managed", "kulo-provider"]), engine: e(["omlx", "ollama"]),
-          model_id: s(), provider_id: s(), confirmed: b(),
         }),
         deferred: true, replay: "safe", guard: guardMain(true),
         execute: async (a) => {
@@ -311,8 +293,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           if (a.enabled !== undefined || a.mute_app !== undefined || a.unmute_app !== undefined) {
             snapshot = await host.configureNotifications(compact({ enabled: a.enabled, muteApp: a.mute_app, unmuteApp: a.unmute_app }));
           }
-          if (!a.background_mode) return { snapshot };
-          return host.configureBackgroundModel(compact({ mode: a.background_mode, engine: a.engine, modelId: a.model_id, providerId: a.provider_id, confirmed: a.confirmed === true }));
+          return { snapshot };
         },
       }),
       defineJsonTool({

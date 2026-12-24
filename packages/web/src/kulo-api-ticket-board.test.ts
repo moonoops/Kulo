@@ -5,6 +5,7 @@ import { renderWithHooks as renderH, resetReactHarness as resetH } from "../test
 import { makeSettings, makeTicket, makeTopic, mockFetchRoutes } from "../test/helpers/fixtures";
 import { PUSH_CONFIG_UPDATED_EVENT } from "./features/settings/apns-api";
 import { useTicketReview } from "./features/tasks/use-ticket-review";
+import { useTopicActivity } from "./features/topics/use-topic-activity";
 import { kuloRest, useKuloHubConnection } from "./kulo-api";
 
 void isValidElement;
@@ -88,6 +89,76 @@ async function mount() {
   WS.list[0]!.open();
   return WS.list[0]!;
 }
+
+const reply = (id: number, createdAt = id * 10) => ({ ...msg(id), role: "assistant", createdAt });
+const activity = (id: number, busy = false) => ({ busy, queuedCount: 0, lastAssistantMessageId: id, lastAssistantMessageAt: id * 10 });
+const drawTopics = (viewing = true, selected?: string) => renderH(() => {
+  const hub = useKuloHubConnection();
+  return useTopicActivity(hub, hub.topics, selected ?? hub.activeTopicId, viewing);
+});
+
+it("merges read acknowledgements monotonically, scopes them to the Hub and leaves legacy Hubs local", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  ws.rx(vs(0, "root", { topicReadAt: { A: 10 } }), F("read_cursors", { topicReadAt: { A: 8, B: 20, bad: -1 } }));
+  ws.rx(vs(0, "root", { topicReadAt: { B: 14 } }));
+  eq(ren().topicReadAt, { A: 10, B: 20 });
+  ws.rx(vs(0, "root", { deliveryIdentity: { hubId: "other", principalId: "l" }, topicReadAt: { A: 1 } }));
+  eq(ren().topicReadAt, { A: 1 });
+  ws.rx(vs(0, "root", { messages: [reply(1)] }), F("read_cursors", { topicReadAt: { A: 25 } }));
+  drawTopics();
+  eq(ren().topicReadAt, undefined);
+  eq(ofT(ws, "topic.read"), []);
+});
+
+it("publishes only rendered, focused, selected replies and consumes remote reads without hiding the next one", async () => {
+  const ws = await mount();
+  let focused = false;
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => focused });
+  ws.rx(vs(0, "root", { topicReadAt: { root: 10 }, messages: [reply(2)], topicActivities: { root: activity(2) } }));
+  expect(drawTopics().root?.unread).toBe(true);
+  focused = true;
+  window.dispatchEvent(new Event("focus"));
+  expect(drawTopics(false).root?.unread).toBe(true);
+  drawTopics(true, "A");
+  eq(ofT(ws, "topic.read"), []);
+  expect(drawTopics().root?.unread).toBe(false);
+  ws.rx(F("read_cursors", { topicReadAt: { root: 20 } }), F("topic_activity", { topicId: "root", activity: activity(3) }));
+  expect(drawTopics().root?.unread).toBe(true);
+  ws.rx(F("messages", { topicId: "root", selectionVersion: 0, messages: [reply(3)] }));
+  expect(drawTopics().root?.unread).toBe(false);
+  drawTopics();
+  eq(ofT(ws, "topic.read"), [20, 30].map((readAt) => ({ type: "topic.read", topicId: "root", readAt })));
+  sel("B");
+  ws.rx(F("topic_activity", { topicId: "root", activity: activity(4) }));
+  expect(drawTopics().root?.unread).toBe(true);
+  ws.rx(F("read_cursors", { topicReadAt: { root: 30 } }));
+  expect(drawTopics().root?.unread).toBe(true);
+  ws.rx(F("read_cursors", { topicReadAt: { root: 40 } }));
+  expect(drawTopics().root?.unread).toBe(false);
+  eq(ofT(ws, "topic.read").length, 2);
+});
+
+it("retries unacknowledged reads after reconnect, including after switching topics", async () => {
+  const ws = await mount();
+  Object.assign(document, { visibilityState: "visible", hasFocus: () => true });
+  ws.rx(vs(0, "root", { topicReadAt: {}, messages: [reply(1)] }));
+  drawTopics();
+  sel("A");
+  drawTopics();
+  const next = await reconn(ws, 1, true, () => drawTopics());
+  drawTopics();
+  eq(ofT(next, "topic.read"), []);
+  next.rx(vs(1, "A", { topicReadAt: {}, messages: [] }));
+  drawTopics();
+  eq(ofT(next, "topic.read"), [{ type: "topic.read", topicId: "root", readAt: 10 }]);
+  next.rx(F("read_cursors", { topicReadAt: { root: 10 } }));
+  drawTopics();
+  const again = await reconn(next, 2, true, () => drawTopics());
+  again.rx(vs(1, "A", { topicReadAt: { root: 10 } }));
+  drawTopics();
+  eq(ofT(again, "topic.read"), []);
+});
 
 it("exposes a failed cold-start settings load until the Hub supplies a configured snapshot", async () => {
   const ws = await mount();

@@ -1,5 +1,7 @@
+import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { isDeepStrictEqual } from "node:util";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { oauthAccountBase } from "./subscription-accounts.js";
 import * as P from "@kulo/protocol";
 import { AgentRoutingError, assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-routing.js";
 import { DEFAULT_COMPACTION_CONFIG, parseThinking } from "./config.js";
@@ -108,7 +110,7 @@ export function parseMainBrainConfig(
     if (!t || t === "auto" || !PC.EFFORT_TOKEN_RE.test(t)) err("主对话模型的思考强度无效。");
     thinkingLevel = t as P.ThinkingEffort;
   }
-  let posture: P.MainBrainPosture = P.mainBrainPostureForKind(kind);
+  let posture: P.MainBrainPosture | undefined;
   let postureExplicit = false;
   if (r.postureExplicit !== undefined && typeof r.postureExplicit !== "boolean") {
     err("主对话模型的运行姿态无效。");
@@ -123,7 +125,7 @@ export function parseMainBrainConfig(
     err("主对话模型的运行姿态无效。");
   }
   return compact({
-    provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture,
+    provider: P.mainBrainProviderId(kind), modelId, thinkingLevel, posture: resolveEffectiveMainBrainPosture(kind, posture, postureExplicit),
     clientId, postureExplicit: postureExplicit ? true as const : undefined,
   });
 }
@@ -209,7 +211,7 @@ function assertValidEscalationModel(
     err(`默认网关已停用，角色 "${roleId}" 不能使用「${provider}/${modelId}」作为遇卡升级模型。`);
   }
   const conn = PC.findProviderConnection(cfg, provider);
-  const builtin = BUILTINS.get(provider);
+  const builtin = BUILTINS.get(oauthAccountBase(provider) ?? provider);
   if (!conn && !builtin) err(`角色 "${roleId}" 的遇卡升级模型指向了不存在的服务商「${provider}」。`);
   const inConn = Boolean(conn?.models.some((m) => m.id === modelId));
   const inBuiltin = Boolean(builtin?.getModels().some((m) => m.id === modelId));

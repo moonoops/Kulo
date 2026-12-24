@@ -29,7 +29,7 @@ import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";
 import { consumedOutboxReceipts } from "../packages/web/src/features/chat/reliable-outbox.js";
 import { createHubFixture, sendAndWait, textTurn, toolResults, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { stubCleanHubEnv } from "./helpers/push-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
 
@@ -179,13 +179,11 @@ describe("CoordinatorEventEntry isolation", () => {
 
   it("blocks autonomous kulo_stop, allows user instructions & prevents spoofing", async () => {
     let tryStop = true;
-    const ext = defaultMockRolesAndClients();
     const { hub } = await createHubFixture({
       enableLocalEnv: true,
       config: {
-        roles: { coder: { ...ext.roles.coder!, dispatchPolicy: undefined } },
+        roles: {},
         externalClients: {
-          ...ext.externalClients,
           claude: { id: "claude", kind: "claude-code", label: "Claude Code", enabled: true, envId: "local", command: "claude" },
         },
       },
@@ -195,7 +193,8 @@ describe("CoordinatorEventEntry isolation", () => {
     });
     const rootId = Number(hub.rootConversation.id);
     const future = new Date(Date.now() + 120_000).toISOString();
-    const tStop = await hub.dispatchTicket({ commandId: "s1", title: "Timed", goal: "g", scope: "d", role: "coder", executeAt: future });
+    const member = await saveFixtureMember(hub);
+    const tStop = await hub.dispatchTicket({ commandId: "s1", title: "Timed", goal: "g", scope: "d", memberId: member.id, executeAt: future });
     const statusOf = async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[tStop.id]?.status;
 
     await (await submitC(hub, `${HAR}\nreq`, { eventKind: "host_action_request", requestId: "c1", ticketId: tStop.id, createdAt: Date.now() })).wait(ctx);
@@ -211,7 +210,7 @@ describe("CoordinatorEventEntry isolation", () => {
 
     tryStop = false;
     const tk = await hub.dispatchTicket({
-      commandId: "a1", title: "Claude Code scripts", goal: "g", scope: "d", role: "coder", executeAt: future,
+      commandId: "a1", title: "Claude Code scripts", goal: "g", scope: "d", memberId: member.id, executeAt: future,
     });
     is((await hub.steerTicket({
       ticketId: tk.id, commandId: "ha:ok", internalResume: true,

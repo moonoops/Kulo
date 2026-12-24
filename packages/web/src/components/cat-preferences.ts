@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { isCatAppearance, type CatAppearance } from "./cat-catalog";
+import { isCatAppearance, resolveCanonicalAvatarId, type CatAppearance } from "./cat-catalog";
 
 export const CAT_PREFERENCES_STORAGE_KEY = "kulo:cat-companion";
 export interface CatPreferences { appearance: CatAppearance; animated: boolean }
@@ -20,7 +20,8 @@ export function parseCatPreferences(raw: unknown): CatPreferences {
     try { value = JSON.parse(raw) as unknown; } catch { return { ...DEFAULT_PREFS }; }
   }
   const o = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-  return { appearance: isCatAppearance(o.appearance) ? o.appearance : "auto", animated: typeof o.animated === "boolean" ? o.animated : true };
+  const rawAppearance = typeof o.appearance === "string" ? resolveCanonicalAvatarId(o.appearance) : o.appearance;
+  return { appearance: isCatAppearance(rawAppearance) ? rawAppearance : "auto", animated: typeof o.animated === "boolean" ? o.animated : true };
 }
 export function getCatPreferences(): CatPreferencesSnapshot {
   if (cached) return cached;
@@ -29,7 +30,8 @@ export function getCatPreferences(): CatPreferencesSnapshot {
 }
 export function saveCatPreferences(patch: Partial<CatPreferences>): boolean {
   const cur = getCatPreferences();
-  const next: CatPreferences = { appearance: patch.appearance ?? cur.appearance, animated: patch.animated ?? cur.animated };
+  const rawNext = patch.appearance !== undefined ? resolveCanonicalAvatarId(patch.appearance) : cur.appearance;
+  const next: CatPreferences = { appearance: rawNext as CatAppearance, animated: patch.animated ?? cur.animated };
   if (!isCatAppearance(next.appearance) || typeof next.animated !== "boolean") throw new TypeError("Invalid cat preference");
   try { localStorage.setItem(CAT_PREFERENCES_STORAGE_KEY, JSON.stringify(next)); }
   catch {

@@ -11,7 +11,7 @@ import type {
 } from "@kulo/protocol";
 import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { assistantFromModel } from "./topic-assistant.js";
+import { primaryAssistant } from "./topic-assistant.js";
 import { PendingChatAttachmentsDoc } from "./chat-attachment-deliveries.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubContextGuard } from "./context-compaction.js";
@@ -124,7 +124,7 @@ export class MainConversationArchiveService {
         await this.finalizeMainArchive(ctx);
         await d.topics.drainTopicActivity("root");
         gate(d.voiceCalls.hasActiveOrPendingCallForTopic("root"), "voice_call_active", "主对话正在通话。");
-        const now = this.#now(), rootChange = this.#agentChange(true), redact = (t: string) => d.connectionManager.redact(t);
+        const now = this.#now(), redact = (t: string) => d.connectionManager.redact(t);
 
         const res = await d.harness.commit(async (tx) => {
           const state = await tx.doc(KuloStateDoc), root = ensureDefaultRootTopic(state, d.hooks.getAgentName());
@@ -157,13 +157,14 @@ export class MainConversationArchiveService {
           if (!(await hasArchivableEntries(tx, oldId as ConversationId, redact))) return { archived: false as const, oldId };
           const tailEntryId = Number((await tx.latestEntryId(oldId as ConversationId)) ?? 0);
           const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-          await configure(tx, created.id, rootChange);
+          const assistant = primaryAssistant(state, await tx.doc(KuloSettingsDoc));
+          await configure(tx, created.id, this.#agentChange(true, assistant));
           const newConvId = Number(created.id), archivedTopicId = allocateTopicId(state, oldId, now);
           const titles = new Set(Object.values(state.topics ?? {}).filter((t) => t.deletedAt === undefined).map((t) => t.title));
           const archivedTopic: TopicSummary = compact({
             id: archivedTopicId, conversationId: oldId, title: archiveTitle(now, titles),
             createdAt: root.createdAt, updatedAt: now, archived: true, archivedFromRoot: true,
-            assistant: root.assistant, assistantRevision: root.assistantRevision,
+            assistant: root.assistant ?? assistant, assistantRevision: root.assistantRevision,
             lastMessagePreview: root.lastMessagePreview, lastMessageAt: root.lastMessageAt,
           });
 
@@ -182,9 +183,8 @@ export class MainConversationArchiveService {
           state.topics ??= {}; state.conversationToTopic ??= {};
           state.topics[archivedTopicId] = archivedTopic;
           root.conversationId = newConvId; root.updatedAt = now;
-          const cfg = await tx.doc(KuloSettingsDoc);
           delete root.assistantRevision;
-          if (cfg.model.mainBrain || cfg.model.defaultModel?.trim()) root.assistant = assistantFromModel(cfg.model, cfg.externalClients);
+          if (assistant) root.assistant = assistant;
           else delete root.assistant;
           delete root.lastMessagePreview; delete root.lastMessageAt;
           state.topics.root = root;

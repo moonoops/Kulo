@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type * as P from "@kulo/protocol";
+import { WorkspaceAvatar } from "../settings/workspace-avatar";
 import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
@@ -43,7 +44,24 @@ export function parsePersonalBotPresetIcon(avatarUrl?: string): PersonalBotIconP
   return PRESET_BY_ID.has(id) ? (id as PersonalBotIconPresetId) : undefined;
 }
 
-function BrandGlyph({ kind, size }: { kind: P.PersonalExternalAgentKind; size: number }) {
+const catalogPrefix = "icon:avatar-";
+const defaultAvatars: Record<P.PersonalExternalAgentKind, string> = {
+  dots: "coffee-bot", muse: "muse-beat", "grok-bot": "grok-bot", "gemini-agent": "spark-cloud",
+};
+
+// Preserve the transport contract for legacy icon presets, uploaded files and
+// existing remote images. Asset ids never leave the UI as remote image URLs.
+export function personalAvatarValue(url: string) {
+  return url.startsWith(catalogPrefix) ? url.slice(catalogPrefix.length) : url || undefined;
+}
+
+export function personalAvatarUrl(value?: string) {
+  if (!value) return "";
+  return value.startsWith("icon:") || value.startsWith("/api/uploads/") || /^https:\/\//i.test(value)
+    ? value : catalogPrefix + value;
+}
+
+export function BrandGlyph({ kind, size }: { kind: P.PersonalExternalAgentKind; size: number }) {
   const s = Math.round(size * 0.56);
   if (kind === "gemini-agent") {
     return (
@@ -109,7 +127,8 @@ export function PersonalBotAvatar({
   size?: number;
 }) {
   const preset = parsePersonalBotPresetIcon(avatarUrl);
-  const resolvedSrc = !preset && avatarUrl ? resolveAssetUrl(avatarUrl) : "";
+  const catalogAvatar = !avatarUrl ? defaultAvatars[kind] : avatarUrl.startsWith(catalogPrefix) ? personalAvatarValue(avatarUrl) : undefined;
+  const resolvedSrc = !preset && !catalogAvatar && avatarUrl ? resolveAssetUrl(avatarUrl) : "";
   const thumbSrc = resolvedSrc ? resolveImageThumbUrl(resolvedSrc) : "";
   const [imgState, setImgState] = useState<{ forUrl: string; useOriginal: boolean; failed: boolean }>({
     forUrl: resolvedSrc,
@@ -127,11 +146,13 @@ export function PersonalBotAvatar({
     <span
       className="kulo-personal-bot-avatar"
       data-kind={kind}
-      data-custom-image={showImage || undefined}
+      data-custom-image={Boolean(catalogAvatar) || showImage || undefined}
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      {showImage ? (
+      {catalogAvatar ? (
+        <WorkspaceAvatar name={label} avatar={catalogAvatar} size={size} />
+      ) : showImage ? (
         <img
           src={displaySrc}
           alt={label}

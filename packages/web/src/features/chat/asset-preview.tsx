@@ -355,8 +355,15 @@ export function FileMessage({
     obs.observe(refs.current.root);
     return () => obs.disconnect();
   }, [previewable, ui.near, ui.expanded]);
-  useEffect(() => {
-    const reveal = (e: Event) => void ((e as CustomEvent<{ assetId?: string }>).detail?.assetId === asset.id && touch({ expanded: true }));
+  // The parent may locate a file as soon as a new message window mounts.
+  useLayoutEffect(() => {
+    const reveal = (e: Event) => {
+      const target = (e as CustomEvent<{ assetId?: string; messageId?: number }>).detail;
+      if (target?.assetId !== asset.id) return;
+      const row = refs.current.root?.closest<HTMLElement>("[data-message-id]");
+      if (target.messageId !== undefined && row?.dataset.messageId !== String(target.messageId)) return;
+      touch({ expanded: true });
+    };
     window.addEventListener("kulo:reveal-file", reveal);
     return () => window.removeEventListener("kulo:reveal-file", reveal);
   }, [asset.id]);

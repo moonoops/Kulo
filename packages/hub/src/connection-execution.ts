@@ -12,10 +12,13 @@ import {
   classifySshScanFailure, computeSshKnownHostsFingerprint, formatSshHostFingerprints,
   prepareSshAuthSession, sshConnectionAlias, type SshCaptureResult,
 } from "./connection-ssh-auth.js";
+import { isKuloHttpError, KuloHttpError } from "./core/errors.js";
+import { readBoundedResponseBuffer } from "./core/http-client.js";
 import { writeFileAtomic } from "./core/json-store.js";
 import { MAX_SAFE_HTTP_REDIRECTS, SAFE_HTTP_REDIRECT_STATUSES, isPrivateOrLoopbackHost, prepareSafeHttpRedirect } from "./net-policy.js";
 
 const MAX_OUTPUT = MAX_SSH_CAPTURE_OUTPUT, MAX_KNOWN_HOSTS_BYTES = 64 * 1024;
+const HTTP_RESPONSE_TOO_LARGE = "connection_http_response_too_large";
 const FORBIDDEN_CUSTOM_HEADERS = new Set([
   "authorization", "proxy-authorization", "cookie", "set-cookie", "host", "connection",
   "content-length", "transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-connection",
@@ -95,7 +98,11 @@ export async function runSshOrHttpTest(args: {
     }
   } catch (error) {
     if (signal.aborted) throw error;
-    caught = error;
+    // The connectivity probe only needs the upstream status, never a partial body.
+    const upstreamStatus = view.kind === "api-key" && isKuloHttpError(error) && error.code === HTTP_RESPONSE_TOO_LARGE
+      ? error.details?.upstreamStatus : undefined;
+    if (typeof upstreamStatus === "number") status = upstreamStatus;
+    else caught = error;
   }
   if (!caught && (view.kind === "ssh" ? exitCode === 0 : Boolean(status && status >= 200 && status < 400))) return { kind: "probe-ok" };
   if (view.kind === "ssh") {
@@ -300,23 +307,18 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
       response = undefined;
     }
     check(response, "HTTP 重定向次数过多。", "connection_redirect_limit");
-    const reader = response.body?.getReader(), chunks: Uint8Array[] = [];
-    let size = 0;
-    if (reader) {
-      try {
-        while (size < MAX_OUTPUT) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value.subarray(0, MAX_OUTPUT - size));
-          if ((size += value.byteLength) >= MAX_OUTPUT) {
-            await reader.cancel();
-            break;
-          }
-        }
-      } finally {
-        reader.releaseLock();
-      }
+    try {
+      // A HEAD response may advertise the resource size without sending a body.
+      const output = response.body ? new TextDecoder().decode(await readBoundedResponseBuffer(response, MAX_OUTPUT)) : "";
+      return { kind: "http", status: response.status, output };
+    } catch (error) {
+      if (!isKuloHttpError(error) || error.code !== "upstream_response_too_large") throw error;
+      // A redirect to GET does not make it safe to repeat the original write.
+      const hint = method === "GET" || method === "HEAD"
+        ? "请缩小查询范围或分页读取。" : "请求可能已生效，请先核对结果，切勿重复提交。";
+      throw new KuloHttpError(413, HTTP_RESPONSE_TOO_LARGE,
+        `已收到 HTTP ${response.status}，响应超过 ${MAX_OUTPUT} 字节，未返回正文。${hint}`,
+        { details: { upstreamStatus: response.status } });
     }
-    return { kind: "http", status: response.status, output: new TextDecoder().decode(Buffer.concat(chunks)) };
   }
 }

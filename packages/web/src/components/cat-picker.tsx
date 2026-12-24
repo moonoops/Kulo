@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { Button, Popover, Tabs } from "@heroui/react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { Button, Popover } from "@heroui/react";
 import { type KuloSettingsView } from "@kulo/protocol";
 import { errMsg, kuloRest } from "../kulo-api";
 import { useI18n } from "../kulo-i18n";
@@ -7,8 +7,8 @@ import { KuloIcon } from "../kulo-icon";
 import { syncPresentationAvatar } from "./avatar-sync";
 import { CatAvatar } from "./cat-avatar";
 import {
-  ANIMAL_AVATARS_BY_STYLE, AVATAR_STYLE_TABS, avatarStyleTabFor, CAT_APPEARANCES,
-  isCustomAvatarUrl, type AvatarStyleTab, type CatAppearance,
+  isCustomAvatarUrl, resolveCanonicalAvatarId, syncAvatarCatalogFromHub,
+  useAvatarCatalog, type CatAppearance,
 } from "./cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "./cat-preferences";
 import { StatusAlert } from "./ui-primitives";
@@ -30,12 +30,18 @@ export function CatPicker({
 }) {
   const { t } = useI18n();
   const preferences = useCatPreferences();
+  const catalog = useAvatarCatalog();
   const fileRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
-  const [styleTab, setStyleTab] = useState<AvatarStyleTab>(() => avatarStyleTabFor(preferences.appearance));
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (connected) void syncAvatarCatalogFromHub();
+  }, [connected]);
+
+  const activeAppearance = resolveCanonicalAvatarId(preferences.appearance);
 
   const customAvatars = useMemo(() => {
     const saved = (settings?.blocks.presentation.value.customAvatars ?? []).filter(isCustomAvatarUrl);
@@ -48,8 +54,8 @@ export function CatPicker({
   const handleOpenChange = (next: boolean) => {
     if (!next && (uploading || busy)) return;
     if (next) {
-      setStyleTab(avatarStyleTabFor(preferences.appearance));
       setActionError(null);
+      if (connected) void syncAvatarCatalogFromHub();
     }
     setOpen(next);
   };
@@ -117,30 +123,19 @@ export function CatPicker({
     }
   };
 
-  const items = styleTab === "cat" ? CAT_APPEARANCES : ANIMAL_AVATARS_BY_STYLE[styleTab];
+  const allChoices = useMemo(
+    () => [
+      ...catalog.pickerCats.map((c) => ({ id: c.id as CatAppearance, labelZh: c.labelZh, labelEn: c.labelEn })),
+      ...catalog.avatars.map((a) => ({ id: a.id as CatAppearance, labelZh: a.labelZh, labelEn: a.labelEn })),
+    ],
+    [catalog.pickerCats, catalog.avatars],
+  );
 
   return (
     <Popover isOpen={open} onOpenChange={handleOpenChange}>
       <Button isIconOnly variant="ghost" className="kulo-cat-picker-trigger" aria-label={t("更换 Kulo 形象", "Change Kulo appearance")}>{children}</Button>
       <Popover.Content placement="bottom start" className="kulo-cat-picker-popover">
         <Popover.Dialog className="kulo-cat-picker-dialog" aria-label={t("Kulo 形象", "Kulo appearance")}>
-          <Tabs
-            selectedKey={styleTab}
-            onSelectionChange={(key) => setStyleTab(String(key) as AvatarStyleTab)}
-            className="w-full min-w-0"
-          >
-            <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-              <Tabs.List className="w-max" aria-label={t("头像风格", "Avatar style")}>
-                {AVATAR_STYLE_TABS.map((tab) => (
-                  <Tabs.Tab key={tab.id} id={tab.id} className="w-auto shrink-0 whitespace-nowrap">
-                    {t(tab.labelZh, tab.labelEn)}
-                    <Tabs.Indicator />
-                  </Tabs.Tab>
-                ))}
-              </Tabs.List>
-            </Tabs.ListContainer>
-          </Tabs>
-
           {preferences.error && (
             <StatusAlert status="danger">
               {preferences.error === "read"
@@ -151,8 +146,8 @@ export function CatPicker({
           {actionError && <StatusAlert status="danger">{actionError}</StatusAlert>}
 
           <div className="kulo-cat-picker-gallery scrollbar" role="group" aria-label={t("选择形象", "Choose appearance")}>
-            {items.map((a) => {
-              const selected = preferences.appearance === a.id;
+            {allChoices.map((a) => {
+              const selected = activeAppearance === a.id;
               const label = t(a.labelZh, a.labelEn);
               return (
                 <Button
@@ -162,7 +157,7 @@ export function CatPicker({
                   className="kulo-cat-picker-choice"
                   aria-label={label}
                   aria-pressed={selected}
-                  autoFocus={selected || (styleTab === "cat" && preferences.appearance === "auto" && a.id === "sunglasses")}
+                  autoFocus={selected || (preferences.appearance === "auto" && a.id === "sunglasses")}
                   isDisabled={uploading || busy}
                   onPress={() => choose(a.id)}
                 >

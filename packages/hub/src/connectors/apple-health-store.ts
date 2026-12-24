@@ -478,7 +478,7 @@ export class AppleHealthStore {
           w.source(batch);
           db.prepare("INSERT INTO health_sync_batches (clear_epoch,source_device_id,batch_id,content_hash,received_at) VALUES (?,?,?,?,?)")
             .run(state.clearEpoch, sourceDeviceId, batch.batchId, batch.contentHash, now);
-          pruneHealthData(db, config.retentionDays, P.APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
+          if (config.retentionDays > 0) pruneHealthData(db, config.retentionDays, P.APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
           summary = w.summary("ingest", state.clearEpoch, !!v2?.isBackfill);
         }
         const base = {
@@ -524,7 +524,7 @@ export class AppleHealthStore {
         signal?.throwIfAborted();
         w.source({ deviceName: "Apple Health export", enabledCategories: w.allowed });
         const now = Date.now();
-        pruneHealthData(db, current.retentionDays, P.APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
+        if (current.retentionDays > 0) pruneHealthData(db, current.retentionDays, P.APPLE_HEALTH_HOT_TIMESERIES_DAYS, now);
         db.exec("COMMIT");
         this.#finishWrite(w.summary("import", clearEpoch, true));
         return healthImportCounts(w.dates, w.nights, current.retentionDays > 0 ? cutoffDate(now, current.retentionDays) : "");
@@ -561,8 +561,12 @@ export class AppleHealthStore {
     }).then(() => undefined);
   }
 
-  pruneHotData(hotDays: number = P.APPLE_HEALTH_HOT_TIMESERIES_DAYS): Promise<number> { return this.prune(0, hotDays); }
+  pruneHotData(hotDays: number = P.APPLE_HEALTH_HOT_TIMESERIES_DAYS): Promise<number> { return this.#pruneWindows(0, hotDays); }
   prune(retentionDays: number, hotDays: number = P.APPLE_HEALTH_HOT_TIMESERIES_DAYS): Promise<number> {
+    // The v2 30-day sync window does not override an unlimited retention setting.
+    return this.#pruneWindows(retentionDays, retentionDays > 0 ? hotDays : 0);
+  }
+  #pruneWindows(retentionDays: number, hotDays: number): Promise<number> {
     return this.#tx(false, 0, undefined, (db, ctx) => pruneHealthData(db, retentionDays, hotDays, ctx.now), (db, changed) => {
       if (changed) this.#changed();
       if (this.#needsPhysicalCleanup) this.#runPhysicalCleanup(db);

@@ -208,8 +208,10 @@ export async function blindCollapseId(kind: ApnsCollapseKind, rawId: string, pus
 }
 export const randomBlindCollapseId = (kind: ApnsCollapseKind) => collapseIdFromBytes(kind, crypto.getRandomValues(new Uint8Array(24)));
 
+const workspaceReplyTarget = z.strictObject({ expectedConversationId: uint.positive(), expectedAssistantRevision: uint, expectedWorkspaceRevision: uint });
 export const PushE2eeInnerPayloadSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: ApnsPushCategorySchema, hubId: routeId, t: z.string(), st: z.string().optional(), b: z.string(), dst: ApnsPushDestinationSchema.optional(), th: z.string().optional() })
+  z.strictObject({ kind: ApnsPushCategorySchema, hubId: routeId, t: z.string(), st: z.string().optional(), b: z.string(), dst: ApnsPushDestinationSchema.optional(), th: z.string().optional(), replyTarget: workspaceReplyTarget.optional() })
+    .refine((d) => !d.replyTarget || d.dst?.kind === "topic", { path: ["replyTarget"], error: "A reply target requires a topic" })
     .refine((d) => !d.dst || d.dst.hubId === d.hubId, { path: ["dst", "hubId"], error: "Hub mismatch" }),
   z.strictObject({ kind: z.literal("sync_hint"), badge: uint.optional(), clearedTopicId: routeId.optional(), renewRelayToken: z.literal(true).optional() }),
 ]).refine((d) => apnsPayloadByteLength(d) <= MAX_RELAY_INNER_PLAINTEXT_BYTES, "Inner payload exceeds 2684 UTF-8 bytes");

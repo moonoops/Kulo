@@ -19,8 +19,11 @@ import { asksAboutHistory } from "./history-relevance.js";
 import { PersonalityDoc } from "./personality.js";
 import type { PersonalityState } from "./personality-doc.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
+import { isScopedWorkspace } from "./workspace-context.js";
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { nativeMemoryScope } from "./native-memory-scope.js";
+import { requestedQuoteSubject } from "./authorized-history-request.js";
 
 const RECALL_CFG = { maxRecalls: 16, recallLimit: 8, emptyCache: 32 };
 
@@ -58,7 +61,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         if (!host.isEffectiveActive() || request.messages.at(-1)?.role !== "user") return undefined;
         const h = host.getHarness();
         const [state, settingsDoc] = await Promise.all([api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx)]);
-        if (!isMainOrchestratorConversation(api.conversationId, state, settingsDoc) || isActiveSettingsConversation(api.conversationId, settingsDoc)) {
+        if (isScopedWorkspace(state, Number(api.conversationId)) || !isMainOrchestratorConversation(api.conversationId, state, settingsDoc) || isActiveSettingsConversation(api.conversationId, settingsDoc)) {
           return undefined;
         }
         const view = await (await h.conversation(api.conversationId, ctx))?.context(ctx);
@@ -77,7 +80,9 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         const rawRagOn = host.isRawRagEnabled();
         const totalBudget = rawRagOn ? RAW_RAG_AUTO_RECALL_MS : AUTO_RECALL_MS;
         const t0 = Date.now();
-        const evBudget = rawRagOn ? Math.min(1_000, totalBudget) : AUTO_RECALL_MS;
+        const initialScope = await nativeMemoryScope(h, ctx);
+        const requested = requestedQuoteSubject(query);
+        const evBudget = rawRagOn && !requested ? Math.min(1_000, totalBudget) : totalBudget;
 
         const evidence = await withinRecallBudget(
           (expired) => host.evidence(convNum, targetEntryId, query, expired, ctx),
@@ -97,7 +102,7 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         const revokedSids = collectRevokedIds(view!.entries);
         const builtinRecalls = view!.entries.filter(MemoryContextEntry.is).filter((e) => e.data?.engine === "builtin");
         const activeRecalls = builtinRecalls.filter((e) => !revokedSids.has(e.data.sourceId));
-        const canRunStoreRecall = !emptyList?.includes(sourceId)
+        const canRunStoreRecall = !requested && !emptyList?.includes(sourceId)
           && !builtinRecalls.some((e) => e.data.sourceId === sourceId)
           && activeRecalls.length < RECALL_CFG.maxRecalls;
 
@@ -172,6 +177,8 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
           }
         }
 
+        if ((quote || committedAppend) && (!host.isEffectiveActive() || initialScope !== await nativeMemoryScope(h, ctx)
+          || isScopedWorkspace(await h.snapshot(KuloStateDoc, ctx), convNum))) return;
         if (quote && committedAppend) {
           // Ephemeral history quote stays outside durable edits so source revocation erases it immediately.
           return { messages: [...request.messages.slice(0, tailStart), quote, ...committedAppend.messages!] };

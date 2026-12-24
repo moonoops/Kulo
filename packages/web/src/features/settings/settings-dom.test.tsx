@@ -590,7 +590,7 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
     const settings = makeSettings();
     try {
       await mount(<MemorySettingsPanel />);
-      hasBody("启用内置记忆");
+      hasBody("启用记忆");
       await unmount();
 
       await mount(<IdentityModule settings={settings} onSettingsUpdated={vi.fn()} />);
@@ -599,7 +599,7 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
 
       await click("长期记忆", '[role="tab"]');
       expect(named("长期记忆", '[role="tab"]').getAttribute("aria-selected")).toBe("true");
-      hasBody("启用内置记忆");
+      hasBody("启用记忆");
     } finally {
       fetchSpy.mockRestore();
     }
@@ -607,7 +607,7 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
 
   it("keeps unpaired AssistantAwarenessSection switch and FDA settings button interactive when idle", async () => {
     const cfgSpy = vi.spyOn(kuloRest, "configureAssistantNotifications").mockResolvedValue({
-      revision: 3, digestCount24h: 0, backgroundModel: { mode: "auto", running: false, revision: 1 },
+      revision: 3, digestCount24h: 0, backgroundModel: { mode: "off", running: false, revision: 1 },
       enabled: false, localHost: true, canManageHub: true, mutedApps: [], sources: [],
     });
     const permSpy = vi.spyOn(kuloRest, "openConnectionPermissionSettings").mockResolvedValue({ ok: true });
@@ -617,7 +617,7 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
           connected
           localEnvId="local"
           assistant={{
-            revision: 2, digestCount24h: 0, backgroundModel: { mode: "auto", running: false, revision: 1 },
+            revision: 2, digestCount24h: 0, backgroundModel: { mode: "off", running: false, revision: 1 },
             enabled: true, localHost: true, canManageHub: true, mutedApps: [],
             sources: [{ driverId: "macos-notifications", envId: "local", envName: "This Mac", platform: "darwin", enabled: true, mutedApps: [], permission: "full_disk_access_required" }],
           }}

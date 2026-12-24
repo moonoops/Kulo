@@ -8,7 +8,7 @@ import * as P from "@kulo/protocol";
 import { KULO_AVATAR_SCOPE } from "../packages/hub/src/presentation-avatar.js";
 import { uploadReadChecker } from "../packages/hub/src/upload-access.js";
 import { syncPresentationAvatar } from "../packages/web/src/components/avatar-sync.ts";
-import { ANIMAL_AVATARS, ANIMAL_AVATARS_BY_STYLE } from "../packages/web/src/components/cat-catalog.ts";
+import { ANIMAL_AVATARS, PICKER_CAT_APPEARANCES } from "../packages/web/src/components/cat-catalog.ts";
 import { KuloApiError } from "../packages/web/src/kulo-api-rest.ts";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
@@ -42,32 +42,44 @@ function webpSize(buf: Buffer): { width: number; height: number } {
   throw new Error(`Unsupported WebP chunk: ${chunk}`);
 }
 
-describe("Kulo cute animal avatar packs & Hub custom avatar persistence", () => {
-  it("ships 24 verified high-DPI WebP animal avatars across 3 styles with matching manifest", () => {
+describe("Kulo server-driven avatar catalog, manifest verification & Hub custom avatar persistence", () => {
+  it("ships 40 verified high-DPI WebP avatars (24 animals + 16 characters) with matching v2 manifest", () => {
     const dir = fileURLToPath(new URL("../packages/web/public/mascots/animals/", import.meta.url));
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")) as {
       formatVersion: number;
       displaySize: number;
       pixelRatio: number;
+      defaultUserAvatar: string;
+      pickerCatIds: string[];
+      legacyAliases: Record<string, string>;
       count: number;
       runtimeImageBytes: number;
-      avatars: Array<{ id: string; style: string; file: string; width: number; height: number; bytes: number; sha256: string }>;
+      avatars: Array<{
+        id: string; style: string; labelZh: string; labelEn: string;
+        file: string; width: number; height: number; bytes: number; sha256: string;
+      }>;
     };
 
-    expect(ANIMAL_AVATARS).toHaveLength(24);
-    expect(ANIMAL_AVATARS_BY_STYLE.paper).toHaveLength(8);
-    expect(ANIMAL_AVATARS_BY_STYLE.watercolor).toHaveLength(8);
-    expect(ANIMAL_AVATARS_BY_STYLE.clay).toHaveLength(8);
-    expect(new Set(ANIMAL_AVATARS.map((a) => a.id)).size).toBe(24);
-    expect(manifest.count).toBe(24);
+    expect(manifest.formatVersion).toBe(2);
+    expect(manifest.defaultUserAvatar).toBe("shiba");
+    expect(manifest.pickerCatIds).toEqual(PICKER_CAT_APPEARANCES.map((c) => c.id));
+    expect(PICKER_CAT_APPEARANCES).toHaveLength(8);
+    expect(ANIMAL_AVATARS).toHaveLength(40);
+    expect(ANIMAL_AVATARS.filter((a) => a.style === "animal")).toHaveLength(24);
+    expect(ANIMAL_AVATARS.filter((a) => a.style === "character")).toHaveLength(16);
+    expect(new Set(ANIMAL_AVATARS.map((a) => a.id)).size).toBe(40);
+    expect(manifest.count).toBe(40);
     expect(manifest.displaySize).toBe(64);
     expect(manifest.pixelRatio).toBeGreaterThanOrEqual(4);
+    expect(manifest.legacyAliases["paper-shiba"]).toBe("shiba");
 
     let totalBytes = 0;
     ANIMAL_AVATARS.forEach((spec, idx) => {
       const entry = manifest.avatars[idx]!;
       expect(entry.id).toBe(spec.id);
       expect(entry.style).toBe(spec.style);
+      expect(entry.labelZh).toBe(spec.labelZh);
+      expect(entry.labelEn).toBe(spec.labelEn);
       expect(spec.src).toBe(`/mascots/animals/${entry.file}`);
       const bytes = fs.readFileSync(path.join(dir, entry.file));
       expect(webpSize(bytes)).toEqual({ width: entry.width, height: entry.height });
@@ -78,6 +90,62 @@ describe("Kulo cute animal avatar packs & Hub custom avatar persistence", () => 
     });
     expect(totalBytes).toBe(manifest.runtimeImageBytes);
     expect(totalBytes).toBeLessThan(1 << 20);
+  });
+
+  it("serves GET /api/avatars/catalog (with ETag 304, asset streaming & live stateDir hot-add override)", async () => {
+    const fixture = await createHubFixture({ enableLocalEnv: false, http: true });
+    const { hub } = fixture;
+    const base = fixture.server!.localUrl;
+    const headers = {
+      authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}`,
+      origin: base,
+    };
+
+    // Unauthorized request to catalog is rejected
+    const unauth = await fetch(`${base}/api/avatars/catalog`);
+    expect(unauth.status).toBe(401);
+
+    // Authenticated catalog fetch returns 40 built-in avatars + ETag
+    const res1 = await fetch(`${base}/api/avatars/catalog`, { headers });
+    expect(res1.status).toBe(200);
+    const etag1 = res1.headers.get("etag");
+    expect(etag1).toBeTruthy();
+    const cat1 = (await res1.json()) as P.KuloAvatarCatalogResponse;
+    expect(cat1.defaultUserAvatar).toBe("shiba");
+    expect(cat1.pickerCatIds).toHaveLength(8);
+    expect(cat1.avatars).toHaveLength(40);
+    const marmot = cat1.avatars.find((a) => a.id === "marmot")!;
+    expect(marmot.url).toMatch(/^\/api\/avatars\/assets\/marmot\/[a-f0-9]{12}$/);
+
+    // Conditional ETag returns 304 Not Modified
+    const res304 = await fetch(`${base}/api/avatars/catalog`, { headers: { ...headers, "if-none-match": etag1! } });
+    expect(res304.status).toBe(304);
+
+    // Content-addressed avatar asset streams with immutable cache header and valid WebP bytes
+    const assetRes = await fetch(`${base}${marmot.url}`);
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toBe("image/webp");
+    expect(assetRes.headers.get("cache-control")).toContain("immutable");
+    const assetBytes = Buffer.from(await assetRes.arrayBuffer());
+    expect(assetBytes.length).toBe(marmot.bytes);
+    expect(createHash("sha256").update(assetBytes).digest("hex")).toBe(marmot.sha256);
+
+    // Dropping a new PNG directly into <stateDir>/avatars/ exposes it immediately without restart
+    const overrideDir = path.join(hub.config.stateDir, "avatars");
+    fs.mkdirSync(overrideDir, { recursive: true });
+    fs.writeFileSync(path.join(overrideDir, "server-dragon.png"), PNG_1X1);
+
+    const res2 = await fetch(`${base}/api/avatars/catalog`, { headers: { ...headers, "if-none-match": etag1! } });
+    expect(res2.status).toBe(200);
+    const cat2 = (await res2.json()) as P.KuloAvatarCatalogResponse;
+    expect(cat2.version).not.toBe(cat1.version);
+    expect(cat2.avatars).toHaveLength(41);
+    const dragon = cat2.avatars.find((a) => a.id === "server-dragon")!;
+    expect(dragon.labelEn).toBe("Server Dragon");
+    const dragonRes = await fetch(`${base}${dragon.url}`);
+    expect(dragonRes.status).toBe(200);
+    expect(dragonRes.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await dragonRes.arrayBuffer())).toEqual(PNG_1X1);
   });
 
   it("syncs presentation avatar updates with 409 conflict retry, dedupe, max cap, and active removal fallback", async () => {
@@ -151,12 +219,12 @@ describe("Kulo cute animal avatar packs & Hub custom avatar persistence", () => 
       headers,
       body: JSON.stringify({
         expectedRevision: cur0.revision,
-        value: { ...cur0.value, avatar: "paper-capybara" },
+        value: { ...cur0.value, avatar: "capybara" },
       }),
     });
     expect(presetRes.status).toBe(200);
     const presetBody = (await presetRes.json()) as { settings: P.KuloSettingsView; summary: string };
-    expect(presetBody.settings.blocks.presentation.value.avatar).toBe("paper-capybara");
+    expect(presetBody.settings.blocks.presentation.value.avatar).toBe("capybara");
     expect(presetBody.summary).toBe("更新 Kulo 形象");
 
     // 2. Upload a real PNG image via HTTP /api/uploads and save it as custom avatar

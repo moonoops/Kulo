@@ -1,3 +1,4 @@
+import { isPreviewRun } from "./orchestrator-preview.js";
 import { ToolTask, defineExtension, hook, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { redactSensitiveText } from "@kulo/protocol";
 import * as RO from "./report-overflow.js";
@@ -60,6 +61,10 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
         if (!RO.shouldSpillText(clean, thr)) return clean === raw ? undefined : { ...res, output: replaceText(res.output, clean) };
 
         const { head, tail } = RO.sliceHeadTail(clean, headN, tailN);
+        if (await isPreviewRun(api, ctx, st)) {
+          const note = `[KULO_TOOL_OVERFLOW_DEGRADED tool="${call.name}" reason="preview_only"] Partial output only. Read smaller ranges for the rest.`;
+          return { ...res, output: replaceText(res.output, [head, note, tail].filter(Boolean).join("\n\n")) };
+        }
         const tok = call.id.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 32) || "call";
         try {
           const saved = RO.persistOverflowSpill({

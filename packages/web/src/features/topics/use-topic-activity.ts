@@ -1,12 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type * as P from "@kulo/protocol";
+import { useConversationFocus } from "../chat/use-conversation-focus";
+import type { HubConnection } from "../shell/use-workbench-state";
 import { taskIsRecovering } from "../tasks/task-model";
+import { topicMessageTime, visibleTopicRead } from "./topic-read-cursors";
 
 export type TopicActivityState = { running: boolean; queued: boolean; unread: boolean };
-export type SeenTopicActivity = { assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean; proactiveSeq?: number };
+export type SeenTopicActivity = {
+  assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean;
+  proactiveSeq?: number; readAt?: number; unreadAt?: number;
+};
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 export type TopicNotificationCounts = { failureCount: number; attentionCount: number };
-type ActivityInput = { topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[]; topicActivities: Readonly<Record<string, P.TopicActivity>> };
+type ActivityInput = { topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[]; topicActivities: Readonly<Record<string, P.TopicActivity>>; topicReadAt?: Readonly<Record<string, number>> };
 const SEEN_KEY = "kulo:topics:seen-activity";
 const PROG = new Set(["ready", "failed", "blocked", "waiting", "stopped"]);
 const INFLIGHT = new Set(["queued", "running", "pausing"]);
@@ -16,7 +22,6 @@ export const focusEl = (el?: (Element & { focus?: (o?: FocusOptions) => void }) 
 };
 export const isRunningTask = (tk: P.TicketCardView) => tk.status === "running" || tk.status === "pausing" || taskIsRecovering(tk);
 const isInt = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
-const isVis = () => typeof document !== "undefined" && document.visibilityState === "visible" && document.hasFocus();
 const tkTok = (tk: P.TicketCardView) => JSON.stringify([tk.status, tk.latestReport?.at ?? null, tk.waiting?.reason ?? null, !!tk.cleanupPending]);
 export function raf(fn: () => void) {
   if (typeof requestAnimationFrame !== "function") return () => {};
@@ -61,11 +66,12 @@ export function parseSeenTopicActivities(value: string | null): SeenTopicActivit
     return Object.fromEntries(Object.entries(raw).filter((e): e is [string, SeenTopicActivity] =>
       isObj(e[1]) && (e[1].assistant === null || isInt(e[1].assistant)) && (e[1].settled === null || isInt(e[1].settled))
       && (e[1].unread === undefined || typeof e[1].unread === "boolean") && (e[1].proactiveSeq === undefined || isInt(e[1].proactiveSeq))
+      && (e[1].readAt === undefined || isInt(e[1].readAt)) && (e[1].unreadAt === undefined || isInt(e[1].unreadAt))
       && isObj(e[1].tasks) && Object.values(e[1].tasks).every((s) => typeof s === "string"),
     ));
   } catch { return {}; }
 }
-export function reconcileTopicActivity({ topics, tickets, topicActivities: acts, seen, readableTopicId: readId }: ActivityInput & { seen: SeenTopicActivities; readableTopicId?: string }) {
+export function reconcileTopicActivity({ topics, tickets, topicActivities: acts, topicReadAt, seen, readableTopicId: readId }: ActivityInput & { seen: SeenTopicActivities; readableTopicId?: string }) {
   if (!topics.length) return { seen, states: {} as Record<string, TopicActivityState> };
   const byTp = groupBy(tickets, (tk) => tk.originTopicId ?? "root");
   const next: SeenTopicActivities = {};
@@ -79,38 +85,75 @@ export function reconcileTopicActivity({ topics, tickets, topicActivities: acts,
     const asst = act ? (act.lastAssistantMessageId ?? 0) : (prev?.assistant ?? null);
     const setl = act && !act.busy ? asst : (prev?.settled ?? (act ? asst : null));
     const pro = tp.origin === "proactive" ? (tp.proactiveSeq ?? 1) : undefined;
-    const unread = readId === tp.id ? false : prev
+    const readAt = topicReadAt?.[tp.id];
+    // Do not use an old cursor to acknowledge a later ticket transition or a new reply.
+    // A reply may arrive after its acknowledgement on a different subscription.
+    const messageAt = topicMessageTime(tp, act, prev?.unreadAt);
+    const covered = !!readAt && readAt >= messageAt &&
+      (readAt > (prev?.readAt ?? 0) || (!!act?.lastAssistantMessageAt && asst !== null && asst > (prev?.assistant ?? 0)));
+    const read = readId === tp.id || covered;
+    // After a Hub restart, inactive conversations can have a summary but no cached activity.
+    const newerReply = !!readAt && prev?.assistant == null && (act?.lastAssistantMessageAt ?? tp.lastMessageAt ?? 0) > readAt;
+    const unread = read ? false : newerReply || (prev
       ? !!(prev.unread || (act && prev.assistant !== null && asst !== null && asst > prev.assistant)
         || (act && !act.busy && prev.settled !== null && setl !== null && setl > prev.settled)
         || list.some((tk) => (prev.tasks[tk.id] !== undefined ? prev.tasks[tk.id] !== tasks[tk.id] : !!(tk.latestReport || PROG.has(tk.status))))
         || (pro !== undefined && pro > (prev.proactiveSeq ?? 0)))
-      : pro !== undefined;
-    const b = readId === tp.id ? undefined : prev;
+      : pro !== undefined);
+    const b = read ? undefined : prev;
     const tracked = b ? { ...b.tasks } : tasks;
     if (b) for (const tk of list) if (!(tk.id in tracked) && !tk.latestReport && INFLIGHT.has(tk.status)) tracked[tk.id] = tasks[tk.id]!;
     const pSeq = b?.proactiveSeq ?? (pro !== undefined ? (b || unread ? 0 : pro) : undefined);
-    next[tp.id] = { assistant: b?.assistant ?? asst, settled: b?.settled ?? setl, tasks: tracked, unread, ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}) };
+    const acknowledged = covered ? readAt : prev?.readAt;
+    next[tp.id] = {
+      assistant: b?.assistant ?? asst, settled: covered ? asst : b?.settled ?? setl, tasks: tracked, unread,
+      ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}), ...(acknowledged ? { readAt: acknowledged } : {}),
+      ...(unread && topicReadAt && (tp.lastMessageAt || act?.lastAssistantMessageAt || prev?.unreadAt) ? { unreadAt: messageAt } : {}),
+    };
     states[tp.id] = { running: !!(act?.busy || list.some(isRunningTask)), queued: !!(act?.queuedCount || list.some((tk) => tk.status === "queued")), unread };
   }
   return { seen: next, states };
 }
-export function useTopicActivity({ topics, tickets, topicActivities, activeTopicId, viewingConversation }: ActivityInput & { activeTopicId: string; viewingConversation: boolean }) {
-  const [seen, setSeen] = useState(() => { try { return parseSeenTopicActivities(localStorage.getItem(SEEN_KEY)); } catch { return {}; } });
-  const [vis, setVis] = useState(isVis);
-  useEffect(() => {
-    const upd = () => setVis(isVis());
-    const evs: Array<[EventTarget, string]> = [[document, "visibilitychange"], [window, "focus"], [window, "blur"]];
-    for (const [el, ev] of evs) el.addEventListener(ev, upd);
-    return () => { for (const [el, ev] of evs) el.removeEventListener(ev, upd); };
-  }, []);
+export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSummary[], activeTopicId: string, viewingConversation: boolean) {
+  const { tickets, topicActivities, topicReadAt, topicReadHubId, messages, sendWs } = hub;
+  const key = topicReadHubId ? `${SEEN_KEY}:${topicReadHubId}` : SEEN_KEY;
+  const initial = useMemo(() => { try { return parseSeenTopicActivities(localStorage.getItem(key)); } catch { return {}; } }, [key]);
+  const [saved, setSaved] = useState({ key, seen: initial });
+  const seen = saved.key === key ? saved.seen : initial;
+  const focused = useConversationFocus();
+  const ready = hub.connected && hub.subscriptionsReady;
+  const visible = ready && focused && viewingConversation && hub.conversationLoaded && hub.activeTopicId === activeTopicId;
+  const activity = topicActivities[activeTopicId];
+  const displayed = useMemo(() => visible ? visibleTopicRead(topics.find((t) => t.id === activeTopicId), activity, messages) : undefined,
+    [visible, topics, activeTopicId, activity, messages]);
+  const latest = displayed && displayed.readAt >= (seen[activeTopicId]?.unreadAt ?? 0) ? displayed : undefined;
+  const readableTopicId = topicReadAt ? latest?.topicId : visible ? activeTopicId : undefined;
   const res = useMemo(
-    () => reconcileTopicActivity({ topics, tickets, topicActivities, seen, readableTopicId: vis && viewingConversation ? activeTopicId : undefined }),
-    [topics, tickets, topicActivities, seen, vis, viewingConversation, activeTopicId],
+    () => reconcileTopicActivity({ topics, tickets, topicActivities, topicReadAt, seen, readableTopicId }),
+    [topics, tickets, topicActivities, topicReadAt, seen, readableTopicId],
   );
   useEffect(() => {
     if (res.seen === seen || JSON.stringify(res.seen) === JSON.stringify(seen)) return;
-    setSeen(res.seen);
-    writeStorage(SEEN_KEY, res.seen);
-  }, [res.seen, seen]);
+    setSaved({ key, seen: res.seen });
+    writeStorage(key, res.seen);
+  }, [res.seen, seen, key]);
+  // Keep unacknowledged reads through a reconnect even if the user has switched topics.
+  const pending = useRef({ key, reads: new Map<string, number>(), connected: false });
+  useEffect(() => {
+    if (pending.current.key !== key || !topicReadAt) pending.current = { key, reads: new Map(), connected: false };
+    const state = pending.current;
+    if (!ready || !topicReadAt) {
+      state.connected = false;
+      return;
+    }
+    for (const [id, at] of state.reads) {
+      if ((topicReadAt[id] ?? 0) >= at) state.reads.delete(id);
+      else if (!state.connected) sendWs({ type: "topic.read", topicId: id, readAt: at });
+    }
+    state.connected = true;
+    if (!latest || activity?.busy || latest.readAt <= Math.max(topicReadAt[activeTopicId] ?? 0, state.reads.get(activeTopicId) ?? 0)) return;
+    state.reads.set(activeTopicId, latest.readAt);
+    sendWs({ type: "topic.read", ...latest });
+  }, [ready, key, topicReadAt, activeTopicId, latest, activity, sendWs]);
   return res.states;
 }

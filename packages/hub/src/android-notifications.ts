@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import type { Models } from "@earendil-works/pi-ai";
 import {
   isAndroidNotificationDecision, isProtectedAndroidNotification,
   type AndroidNotificationClassification, type AndroidNotificationClassificationResult, type AndroidNotificationDecision,
@@ -9,16 +8,12 @@ import {
 import { writeFileAtomic } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
 import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
-import {
-  ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries,
-} from "./zero-tool-thinking.js";
 
 const TTL = 7 * 86_400_000, MAX_BYTES = 4 * 1024 * 1024;
 const KNOWN = new Set(["notification_model_required", "notification_model_invalid_output", "notification_model_timeout", "notification_cancelled"]);
 interface ClassifierHost {
-  stateDir: string; models: Models; agent(): { model: { provider: string; modelId: string } };
-  hubId(): string; redact(text: string): string;
-  completeBackgroundJson?: (input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal }) => Promise<string | undefined>;
+  stateDir: string; hubId(): string; redact(text: string): string;
+  completeBackgroundJson: (input: { systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal }) => Promise<string | undefined>;
 }
 
 const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
@@ -110,35 +105,15 @@ export class KuloAndroidNotifications {
     let started = false;
     try {
       const userContent = this.#host.redact(JSON.stringify({ userRules: req.ruleText, defaultRule: req.defaultRule, untrustedNotification: req.notification }));
-      if (this.#host.completeBackgroundJson) {
-        try {
-          const raw = await this.#host.completeBackgroundJson({ systemPrompt: NOTIFICATION_CLASSIFIER_INSTRUCTIONS, userContent, maxTokens: 600, signal: ctl.signal });
-          if (ctl.signal.aborted) throw abortErr();
-          if (raw) return parseAndroidNotificationDecision(this.#host.redact(raw), req.defaultRule);
-        } catch (e) {
-          if (ctl.signal.aborted) throw abortErr();
-          if (e instanceof Error && (e.message === "notification_cancelled" || e.message === "notification_model_timeout")) throw e;
-        }
-      }
-      const sel = this.#host.agent().model, model = this.#host.models.getModel(sel.provider, sel.modelId);
-      if (!model) throw new Error("notification_model_required");
-      const think = resolveZeroToolThinkingLevel(model, this.#host.models);
-      const target = 1500 + (think !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages") ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
-      const comp = this.#host.models.completeSimple(model, { messages: [
-        { role: "system", content: NOTIFICATION_CLASSIFIER_INSTRUCTIONS, timestamp: Date.now() },
-        { role: "user", content: userContent, timestamp: Date.now() },
-      ] }, {
-        signal: ctl.signal, maxTokens: model.maxTokens > 0 ? Math.min(target, model.maxTokens) : target, cacheRetention: "none", disableNativeTools: true,
-        ...(think !== "off" ? { reasoning: think } : {}),
-        ...(isGoogleThinkingApi(model.api) ? { onPayload: (p: unknown) => suppressGoogleThoughtSummaries(model.api, p) } : {}),
-      } as Parameters<Models["completeSimple"]>[2]);
+      if (ctl.signal.aborted) throw abortErr();
+      const comp = this.#host.completeBackgroundJson({ systemPrompt: NOTIFICATION_CLASSIFIER_INSTRUCTIONS, userContent, maxTokens: 600, signal: ctl.signal });
       started = true;
       void comp.finally(() => this.#ctls.delete(ctl)).catch(() => {});
       const aborted = new Promise<never>((_, rej) => { if (ctl.signal.aborted) rej(abortErr()); else ctl.signal.addEventListener("abort", () => rej(abortErr()), { once: true }); });
-      const msg = await Promise.race([comp, aborted]);
+      const raw = await Promise.race([comp, aborted]);
       if (ctl.signal.aborted) throw abortErr();
-      if (msg.stopReason !== "stop" || msg.content.some((p) => p.type === "toolCall")) throw new Error("notification_model_unavailable");
-      return parseAndroidNotificationDecision(this.#host.redact(msg.content.filter((p) => p.type === "text").map((p) => p.text).join("\n")), req.defaultRule);
+      if (raw === undefined) throw new Error("notification_model_required");
+      return parseAndroidNotificationDecision(this.#host.redact(raw), req.defaultRule);
     } finally { clearTimeout(timer); signal.removeEventListener("abort", abort); if (!started) this.#ctls.delete(ctl); }
   }
 

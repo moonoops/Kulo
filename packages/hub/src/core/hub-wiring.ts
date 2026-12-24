@@ -5,6 +5,9 @@ import { canPiModelHandleNativeMedia } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
 import { AmbientModelService } from "../ambient-model-service.js";
+import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
+import { SpecialistServices } from "../specialist-services.js";
+import { assertWorkspaceVoiceEnabled } from "../workspace-system-agents.js";
 import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-engine.js";
 import { AssistantCoordinator, AssistantSorter } from "../assistant-engine.js";
@@ -12,7 +15,7 @@ import { AssistantLedger } from "../assistant-ledger.js";
 import { AssistantProactiveWakeService } from "../assistant-proactive.js";
 import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
 import {
-  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState,
+  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState, isAssistantAppActive,
   listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
 } from "../assistant-state.js";
 import { KuloCapabilities } from "../capabilities.js";
@@ -59,7 +62,7 @@ import { KuloSearch } from "../search.js";
 import { SettingsAssistant } from "../settings-assistant.js";
 import { OngoingTasks } from "../ongoing-tasks.js";
 import { planError, planProblem, reasonText, watchSources, type PlanAuthority } from "../ongoing-plan.js";
-import { isAssistantAvailable } from "../topic-assistant.js";
+import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import { ticketReviewScope } from "../ticket-review.js";
 import { canUseUploadSource } from "../upload-access.js";
 import * as S from "../settings.js";
@@ -97,6 +100,7 @@ import {
 } from "./hub-extensions.js";
 import type { ClusterDirtyKind, HubServiceRegistry } from "./hub-kernel.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
+import { recordBackgroundUsage } from "./hub-usage.js";
 import { compact } from "./validation.js";
 
 export interface HubInternals {
@@ -128,6 +132,7 @@ export interface HubInternals {
   ticketDispatch: TicketDispatchService; mediaDelivery: HubMediaDelivery; mainArchive: MainConversationArchiveService;
   ticketReconciler: TicketReconciler; ticketControl: TicketControlService; ticketQuotaResume: TicketQuotaResumeService;
   externalClientAdmin: ExternalClientAdminService; externalRuntime: TicketExternalRuntime;
+  specialists: SpecialistServices;
   mainBrain: ReturnType<typeof createMainBrainWiring>; ticketInspection: TicketInspectionService;
 }
 
@@ -183,8 +188,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
 
   const personality = new KuloPersonality({ harness, identityFiles });
   const androidNotifications = new KuloAndroidNotifications({
-    stateDir: config.stateDir, models, agent: orchAgent, hubId: () => _rt.androidHubId, redact,
-    completeBackgroundJson: (inp) => rt.ambientModel?.completeDedicatedBackgroundJson(inp),
+    stateDir: config.stateDir, hubId: () => _rt.androidHubId, redact,
+    completeBackgroundJson: (inp) => rt.ambientModel.completeDedicatedBackgroundJson(inp),
   });
   androidNotifications.setOnWrite(() => dirty("files"));
   uploads.setOnWrite(() => dirty("uploads"));
@@ -220,6 +225,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const assistantLedger = new AssistantLedger({ stateDir: config.stateDir });
   assistantLedger.setOnWrite(() => dirty("assistant"));
   const snapAsst = () => harness.snapshot(AssistantDoc, BG);
+  assistantLedger.setHistoryAccess(async () => {
+    const s = await snapAsst();
+    return appId => isAssistantAppActive(s, appId);
+  });
   const commitAsst = <T>(fn: (doc: AssistantDurableState) => T): Promise<T> =>
     harness.commit(async (tx) => {
       const doc = await tx.doc(AssistantDoc);
@@ -232,9 +241,25 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       doc.revision += 1;
     });
   const ambientModel = new AmbientModelService({
-    stateDir: config.stateDir, models, defaultModel: () => orchAgent().model, modelConfig: () => live().model, redact: redactAsst,
-    persistedConfig: async () => (await snapAsst())?.backgroundModel ?? { mode: "auto", revision: 1 },
-    saveConfig: (next) => patchAsst((doc) => { doc.backgroundModel = { ...next, revision: doc.backgroundModel.revision + 1 }; }),
+    stateDir: config.stateDir, models, modelConfig: () => live().model, redact: redactAsst,
+    defaultModel: async () => {
+      // Use the same saved account as a new message in Kulo's current conversation.
+      // An ACP selection cannot authorize a provider-based extraction.
+      const main = await harness.commit(tx => resolveConversationAssistant(tx, Number(_rt.activeRootConversation.id)), BG);
+      if (main.mainBrain || !main.defaultModel) return undefined;
+      return { provider: main.defaultProvider?.trim() || providerId, modelId: main.defaultModel };
+    },
+    persistedConfig: async () => safeBackground(live(), (await snapAsst())?.backgroundModel),
+    orchestrator: async () => {
+      const state = await harness.snapshot(KuloStateDoc, BG);
+      return state && agentSelection(state, live(), "orchestrator");
+    },
+    onNeedsConsent: () => _rt.specialists?.offerBackground(),
+    onUsage: (usage) => recordBackgroundUsage(harness, usage, models.getProvider(usage.provider)?.name).catch(logErr("[KuloUsage]")),
+    saveConfig: async (next) => {
+      await harness.commit(tx => storeBackground(tx, next), BG);
+      await _rt.specialists?.bindingChanged();
+    },
   });
   const sparkMail = new SparkMailService({
     listOnlineEnvs: envs, callConnector: (envId, req, timeoutMs) => em.callConnector(envId, req, timeoutMs),
@@ -272,7 +297,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
       }) as typeof doc.homeAssistant;
     }),
-    onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(() => {}),
+    onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(logErr("[Kulo HA ingest]")),
     onSituationResolved: (key) => void assistantCoordinator.resolveSituationByKey(key).catch(() => {}),
     synthesizeTts: (text) => voice.synthesize(text).then((o) => ({ bytes: o.bytes, mimeType: o.mimeType }), () => undefined),
     lanHttpEndpoint: () => _rt.lanHttpEndpointProvider?.(),
@@ -334,10 +359,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     executePendingAction: (action) => executeAssistantPendingAction(rt, action),
   });
   const assistantSorter = new AssistantSorter({
+    getSorterPolicy: appId => _rt.specialists.evolver.getSorterPolicy(appId),
     ledger: assistantLedger, ambientModel, echoSuppressor: assistantEchoSuppressor, redact: redactAsst,
     getWatchConfig: async () => {
       const s = await snapAsst();
-      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours });
+      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours,
+        isAppActive: (appId: string) => isAssistantAppActive(s, appId) });
     },
     onNotifyBrain: (payload) => assistantCoordinator.enqueueEscalation(payload),
     onAnalyzed: (events) => assistantCoordinator.clearUnanalyzed(events),
@@ -372,6 +399,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
 
   const projects = new KuloProjects({
     harness, envManager: em, stopTicket: (id, r) => rt.stopTicket(id, r),
+    searchAuthorizedHistory: (tid, pid, query, ctx) => bm.history.projectSearch(tid, pid, query, ctx),
     onChanged: async () => {
       await voiceCalls.recheckTargets();
       void rt._broadcastProjects().catch((e) => console.error("[KuloProjects]", e));
@@ -395,7 +423,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     harness, capabilities, providers, discover: (req) => rt.discoverProviderModels(req), onChanged: bcastCaps,
   });
   const externalClientQuotas = new ExternalAgentQuotaService({
-    getClients: () => P.deriveConnectedExternalClients(live().roles, live().externalClients),
+    getClients: () => Object.values(live().externalClients ?? {}),
     getEnvDescriptor: (id) => em.getEnvDescriptor(id), getEnvConnectionState: (id) => em.getConnectionState(id),
     requestQuota: (id, binding, sig) => em.requestExternalAgent(id, { operation: "quota", binding }, sig), redact,
   });
@@ -414,10 +442,11 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const checkVoiceTarget = (topicId: string, conversationId: number | undefined, expected?: string | null) =>
     harness.commit(async tx => {
-      const topic = (await tx.doc(KuloStateDoc)).topics?.[topicId];
+      const st = await tx.doc(KuloStateDoc), topic = st.topics?.[topicId];
       if (!topic || topic.conversationId !== conversationId || topic.archived || topic.deletedAt) {
         throw new VoiceError(409, "voice_topic_changed", "通话所属会话已变更。");
       }
+      assertWorkspaceVoiceEnabled(st, topic);
       return chatProjectScope(tx, topic, undefined, expected);
     }, BG);
   const voiceCalls = new KuloVoiceCalls({
@@ -429,6 +458,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       const topic = st?.topics && Object.hasOwn(st.topics, topicId) ? st.topics[topicId] : undefined;
       if (!topic || topic.deletedAt) throw new VoiceError(404, "voice_topic_not_found", "通话所属会话不存在或已删除。");
       if (topic.archived) throw new VoiceError(409, "topic_archived", "会话已归档，请还原后再发起语音通话。");
+      assertWorkspaceVoiceEnabled(st, topic);
     },
     redact,
     checkTarget: async t => { await checkVoiceTarget(t.topicId, t.conversationId, t.projectScope); },
@@ -463,7 +493,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         agentName: settings.presentation.agentName, userName: settings.presentation.userName,
         projectScope, resumeCallId, callGroupId,
         envs: envs(), localEnvId: em.localEnvId,
-        roles: settings.roles, externalClients: settings.externalClients,
         executionTrustMode: ss.getExecutionTrustMode(),
         webSearchAvailable: _rt.webSearchAvailable, connectedApps,
         builtinMemoryRecall: bm.isEffectiveActive() ? (inp, ctx) => bm.recallForVoice(inp, ctx) : undefined, redact,
@@ -520,6 +549,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getMainBrainLiveOverlay: (cid) => mainBrain?.runner.getLiveOverlay(cid), getSettingsSurfaceState: saSurface,
   });
   const settingsAssistant: SettingsAssistant = new SettingsAssistant({
+    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson(input),
     harness, cwd: mainWorkspaceDir, ...ext.settingsParts, connections: cm, settings: settingsView, providers, envs, agent: orchAgent,
     registerLocalModel: (inp, sig) => modelConfiguration.registerLocalProvider(inp, sig),
     processText: async (text, reqId) => cm.processText(ext.deviceJoinStaging.sealText(text, (v) => cm.rememberSecrets(v)).text, { requestId: reqId }),
@@ -537,7 +567,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     bindAttachments: (atts, cid, pid) => uploads.bindAttachments(atts, `conversation:${cid}`, pid),
     workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid),
-    scheduledTasks: async () => (await rt.getBoardSnapshot(BG)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined),
+    scheduledTasks: async () => (await ongoingTasks.list()).tasks,
     applyWorkspaceOperation: async (op) => {
       if (op.kind === "capability-remove") return capabilities.remove(op.id, op.expectedRevision, op.commandId);
       if (op.kind === "capability-restore") return capabilities.restorePreferences(op);
@@ -567,6 +597,14 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const core = {
     harness, envManager: em, projects, uploads, connectionManager: cm, actionConfirmations, uiCards,
     settingsStore: ss, liveSettings: ss, delivery, runtimeGates, turnContext, inlineWaiters,
+    checkAssistantModel: pm ? async (providerId: string, modelId: string) => {
+      const provider = models.getProvider(providerId);
+      if (!provider) return false;
+      if (!provider.auth.oauth) return undefined;
+      // Live subscription models need not be saved as custom models. Check
+      // only this account, including after logout or a catalog refresh.
+      return Boolean(models.getModel(providerId, modelId) && (await models.checkAuth(providerId))?.type === "oauth");
+    } : undefined,
   };
   const rootId = () => Number(_rt.activeRootConversation.id);
   const contextGuard: HubContextGuard = new HubContextGuard({
@@ -581,6 +619,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     onTopicIdle: (tid, cid, lv, val) => {
       bm.history.schedule(Number(cid));
+      if (lv.author && !lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
       void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
       mediaDelivery?.onConversationIdle(cid);
     },
@@ -593,9 +632,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     orchestrator: {
       resolveAgent: (assistant) => rt._resolveOrchestratorAgent(assistant), extensions: (r) => rt._orchestratorExtensions(r),
-      tools: (r) => rt._orchestratorTools(r), redactionExt: ext.redactionExt, mainWorkspaceDir,
+      tools: (r) => rt._orchestratorTools(r), mainWorkspaceDir,
     },
-    completeBackgroundTitle: (inp) => ambientModel.completeDedicatedBackgroundJson({ ...inp, maxTokens: 160 }),
+    completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson(input),
     projection: {
       hydrateMessages: (es, cid, ctx) => projection.hydrateMessages(es, cid, undefined, ctx),
       projectTopicMessages: (val, cid) => projection.projectTopicMessages(val, cid),
@@ -610,7 +649,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       },
     },
   });
-  const chat = new HubChatPipeline({
+  const chat: HubChatPipeline = new HubChatPipeline({
+    steerWorkspaceReply: (p, ctx) => ticketControl.steerTicket(p, ctx),
+    resolveWorkspaceAgent: assistant => rt._resolveOrchestratorAgent(assistant),
+    completeBackgroundJson: input => ambientModel.completeDedicatedBackgroundJson(input),
     ...core, topics, getMainBrainRunner: () => mainBrain?.runner,
     transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
     canHandleNativeAudio: (assistant, record) => {
@@ -659,6 +701,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const sharedTicketPorts = { watchdog, computer, hostActions, stagedApply, remoteAgents, mediaJobs: () => mediaJobs, workerTicketTask: ext.workerTicketTask };
   const ticketDispatch = new TicketDispatchService({
+    materialSelector: p.materialSelector,
     ...core, getRootConversation: () => _rt.activeRootConversation, inlineDispatchWaitMs: config.inlineDispatchWaitMs ?? 0,
     computerTransfer: computer,
     workerOps: {
@@ -712,6 +755,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ...core,
     ports: {
       ...sharedTicketPorts, turnContext, reconciler: ticketReconciler, ticketDispatch,
+      onWorkspaceTaskEnded: (tid, cid) => { void chat.resumeWorkspaceReplies(tid, cid); },
       transcribeVoiceAsset: (aid, opts, ctx) => rt.transcribeVoiceAsset(aid, opts, ctx),
       onAcpMainBrainRelay: acpRelay,
     },
@@ -734,18 +778,23 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     getSettingsView: settingsView, emitSettings: (v) => rt._emitSettings(v),
   });
   const externalRuntime = new TicketExternalRuntime({
+    service: (t, args) => _rt.specialists.requests.call({
+      conversationId: t.workerConversationId, ticket: { id: t.id, runEpoch: t.runEpoch },
+    }, args),
     ...core, stateDir: config.stateDir, defaultIdentityDir, getBuiltinMemory: () => bm,
     capabilities: capAssembly.externalWorkerCapabilities,
     isCapabilityToolAllowed: (tk, toolName) => capAssembly.isExternalWorkerToolAllowed(tk, toolName),
     resolveEnabledMcpTools: (tk) => capAssembly.resolveExternalWorkerMcpTools(tk),
     ports: {
       connectionsBridge, stageWorkerArtifact: (a, m, cid) => mediaDelivery.stageWorkerArtifact(a, m, cid),
-      dispatchTicket: (r, ctx) => rt.dispatchTicket(r, ctx), inspectWorker: (tid, ctx) => rt.inspectWorker(tid, ctx),
+      inspectWorker: (tid, ctx) => rt.inspectWorker(tid, ctx),
     },
   });
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
+    service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
     ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
+    onConversationIdle: (tid, cid) => { void chat.resumeWorkspaceReplies(tid, cid); },
     memory: { builtinMemory: bm, getForgottenTerms: (pid, source) => personality.getForgottenTerms(pid, source) },
     history,
     capabilities: capAssembly.mainBrainCapabilities,
@@ -824,7 +873,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     runtimeGates, closeHealthBridge, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
-    externalRuntime, mainBrain, ticketInspection,
+    externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst),
   });
   return {
     config, envManager: em, harness, identityFiles, personality, uploads, settingsAssistant, sideQuestions,

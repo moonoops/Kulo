@@ -1,0 +1,257 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { describe, expect, it, vi } from "vitest";
+import { checkedNativeAnswer } from "../packages/hub/src/attachment-delivery.js";
+import { requestsChatAttachment } from "../packages/hub/src/attachment-request.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { waitFor } from "./helpers/temp-env.js";
+import {
+  allToolResults, allUserText, createHubFixture, sendAndWait, toolResultText, toolTurn, waitForTopicSettled,
+  type HubFixture,
+} from "./helpers/hub-harness.js";
+
+const files = async (hub: HubFixture["hub"], topicId = "root") =>
+  (await hub.getTopicView(topicId)).messages.flatMap(m => m.parts ?? []).flatMap(p => "assetId" in p && p.asset ? [p.asset] : []);
+const request = "请把 result.csv 作为附件发送到这条对话里。";
+const pub = () => toolTurn("kulo_publish_asset", { path: "result.csv" });
+const csv = "item,count\nbook,2\n";
+
+describe("requested chat attachments", () => {
+  it.each([
+    "请把发票作为可下载的附件交给我。", "发附件", "请附上 PDF", "请重发这个文件。", "请把结果发到这里，做成 CSV。",
+    "Send me the CSV file in this chat.", "Please attach the result.", "Please deliver the PDF as an attachment.",
+    "Please leave the original files untouched and send an HTML attachment.", "Send me `report.csv`.",
+  ])("requires a receipt for %s", text => {
+    expect(requestsChatAttachment(text)).toBe(true);
+  });
+
+  it.each([
+    "把报告写成 HTML，只保存在本地。", "先预览，等我确认后再发送附件。", "这个页面如何发送附件？",
+    "我发给你的附件里有什么？", "给我概括一下附件里的内容", "这次只要文字，不要附件。", "请把附件发送给客户的邮箱。",
+    "请解释一下“把报告作为附件发给我”这句话。", "Write a summary to a file called report.md.", "Do not send the file.",
+    "Summarize the attached document.", "How can I send a file?", "What does it mean to send a file as an attachment?",
+  ])("does not interpret as a delivery request: %s", text => {
+    expect(requestsChatAttachment(text)).toBe(false);
+  });
+
+  it("leaves local saves, previews and ordinary answers alone", async () => {
+    const { hub, scripted } = await createHubFixture({ orchestrator: ["本地已保存。", "预览如下。", "你好！"] });
+    for (const text of ["请把文档只在本地保存。", "请只在聊天中给出预览，不要附件。", "你好"]) await sendAndWait(hub, text);
+    const { messages } = await waitForTopicSettled(hub);
+    expect(messages.filter(m => m.role === "assistant").map(m => m.text)).toEqual(["本地已保存。", "预览如下。", "你好！"]);
+    expect(scripted!.calls.filter(c => c.role === "orchestrator")).toHaveLength(3);
+  });
+
+  it("never starts a new dispatch or write during a delivery correction", async () => {
+    const { hub, dir, scripted } = await createHubFixture({
+      enableLocalEnv: true, orchestrator: ["已发送。", toolTurn("write", { path: "out.txt", content: "redo" }), "已重发。"],
+    });
+    await sendAndWait(hub, request);
+    const { messages } = await waitForTopicSettled(hub);
+    expect(messages.at(-1)?.text).toContain("未送达");
+    expect(scripted!.calls.at(-1)?.ctx.messages.some(m => m.role === "toolResult" && m.toolName === "write" && !m.isError)).toBe(false);
+    expect(existsSync(join(dir, "workspace/out.txt"))).toBe(false);
+  });
+
+  it.each([request, "请根据 private.csv 汇总销售额，把汇总结果作为附件发给我。"])("rejects private input files during correction for %s", async text => {
+    const { hub, dir } = await createHubFixture({
+      enableLocalEnv: true, orchestrator: ["已发。", toolTurn("kulo_publish_asset", { path: "private.csv" }), "已重发。"],
+    });
+    writeFileSync(join(dir, "workspace/private.csv"), "unrelated");
+    const save = vi.spyOn(hub.uploads, "saveUploadStream");
+    await sendAndWait(hub, text);
+    expect(save).not.toHaveBeenCalled();
+    expect(await files(hub)).toHaveLength(0);
+    expect((await waitForTopicSettled(hub)).messages.at(-1)?.text).toContain("未送达");
+  });
+
+  it.each(["只需文字预览，不要生成文件或发送附件。", "把 result.csv 只保存在本地。", "文件先留着，不要发附件。"])(
+    "rejects path imports before saving any bytes for %s", async text => {
+    const { hub, dir } = await createHubFixture({
+      enableLocalEnv: true, orchestrator: [
+        toolTurn("tool_search", { query: "kulo_publish_asset", limit: 3 }), pub(), "已预览。",
+      ],
+    });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    const save = vi.spyOn(hub.uploads, "saveUploadStream");
+    await sendAndWait(hub, text);
+    expect(save).not.toHaveBeenCalled();
+    expect(await files(hub)).toHaveLength(0);
+    expect((await waitForTopicSettled(hub)).messages.map(m => m.text).filter(Boolean)).toEqual([text, "已预览。"]);
+  });
+
+  it("can recover a newly written output without writing it twice", async () => {
+    const { hub, api } = await createHubFixture({
+      enableLocalEnv: true, http: true, orchestrator: [
+        toolTurn("write", { path: "result.csv", content: csv }), "已保存在本地。", pub(), "已附上。",
+      ],
+    });
+    await sendAndWait(hub, "请生成一份统计表并作为附件发给我。");
+    const sent = await files(hub);
+    expect(sent).toHaveLength(1);
+    expect((await api!.get(sent[0]!.url)).text).toBe(csv);
+  });
+
+  it("offers one chance to publish an existing result and hides failed claims and internal messages", async () => {
+    const { hub, dir, api } = await createHubFixture({
+      enableLocalEnv: true, http: true, orchestrator: ["已经发给你了。", pub(), "已核对并发出。"],
+    });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    await sendAndWait(hub, request);
+    const { messages } = await waitForTopicSettled(hub);
+    expect(messages.filter(m => m.role === "user").map(m => m.text)).toEqual([request]);
+    expect(messages.map(m => m.text)).not.toContain("已经发给你了。");
+    expect(messages.at(-1)?.text).toBe("已核对并发出。");
+    const sent = await files(hub);
+    expect(sent).toHaveLength(1);
+    expect((await api!.get(sent[0]!.url)).text).toBe(csv);
+  });
+
+  it("does not count another call to publish the same file twice, and permits a new requested resend", async () => {
+    const { hub, dir } = await createHubFixture({ enableLocalEnv: true, orchestrator: [pub(), pub(), "已发送。", pub(), "已重发。"] });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    await sendAndWait(hub, request);
+    expect(await files(hub)).toHaveLength(1);
+    await sendAndWait(hub, "请再次把这份文件作为附件发送给我。");
+    expect(await files(hub)).toHaveLength(2);
+  });
+
+  it("shares a verified delivery between the original request and its asynchronous member return", async () => {
+    const models = [{ id: "test-model" }, { id: "member-api" }];
+    let memberId = "", assetId = "", sawRelay = false;
+    const { hub } = await createHubFixture({
+      enableLocalEnv: true,
+      config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
+      worker: [
+        toolTurn("write", { path: "result.csv", content: csv }),
+        toolTurn("kulo_report", { state: "ready", summary: "已汇总", files: [{ path: "result.csv" }] }),
+      ],
+      orchestrator: [
+        () => toolTurn("kulo_dispatch", {
+          command_id: "table", member_id: memberId, title: "汇总", goal: "汇总书籍", scope: "生成表格", inline_wait_ms: 0,
+        }),
+        async () => {
+          assetId = await waitFor(async () => {
+            const state = await hub.harness.snapshot(KuloStateDoc, BG);
+            const ticket = Object.values(state!.tickets)[0];
+            return ticket?.status === "ready" && ticket.latestReport?.attachments?.[0]?.id;
+          });
+          return toolTurn("kulo_publish_asset", { asset_id: assetId });
+        },
+        "汇总表已发送。",
+        ctx => {
+          sawRelay = allUserText(ctx).includes("KULO_WORKER_RELAY");
+          return toolTurn("kulo_publish_asset", { asset_id: assetId });
+        },
+        "已核对。",
+      ],
+    });
+    memberId = (await hub.collaboration.saveAgent({
+      instructions: "统计", name: "Coder", memory: "", assistant: { defaultProvider: "openai", defaultModel: "member-api", thinkingLevel: "off" },
+    })).id;
+    await sendAndWait(hub, "委托 Coder 汇总书籍，把他生成的原件作为附件发给我。");
+    const { messages } = await waitForTopicSettled(hub, "root", () => sawRelay);
+    expect(messages.map(m => m.text)).toContain("汇总表已发送。");
+    expect(messages.map(m => m.text)).toContain("已核对。");
+    expect(await files(hub)).toMatchObject([{ id: assetId }]);
+  });
+
+  it("does not credit a previous delivery or an unverified local path and bounds recovery", async () => {
+    const { hub, dir, scripted } = await createHubFixture({
+      enableLocalEnv: true, orchestrator: [pub(), "已发送。", "已发附件。", "文件在本地，已经发给你了。"],
+    });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    await sendAndWait(hub, request);
+    await sendAndWait(hub, request);
+    const { messages } = await waitForTopicSettled(hub);
+    expect(messages.at(-1)?.text).toContain("未送达");
+    expect(messages.map(m => m.text)).not.toContain("已发附件。");
+    expect(await files(hub)).toHaveLength(1);
+    expect(scripted!.calls.filter(c => c.role === "orchestrator")).toHaveLength(4);
+  });
+
+  it("rechecks the published bytes and refuses a corrupted file even if it kept its size", async () => {
+    const { hub, dir } = await createHubFixture({ enableLocalEnv: true, orchestrator: [pub(), ctx => {
+      const result = JSON.parse(toolResultText(allToolResults(ctx, "kulo_publish_asset").at(-1)));
+      const file = hub.uploads.getUpload(result.id)!;
+      writeFileSync(file.filePath, csv.replace("2", "9"));
+      return "已发送，无误。";
+    }, "已确认送达。"] });
+    writeFileSync(join(dir, "workspace/result.csv"), csv);
+    await sendAndWait(hub, request);
+    const { messages } = await waitForTopicSettled(hub);
+    expect(messages.at(-1)?.text).toContain("未送达");
+    expect(messages.map(m => m.text)).not.toContain("已发送，无误。");
+  });
+
+  it("uses the native turn ID to verify and deduplicate managed attachments", async () => {
+    const { hub } = await createHubFixture({ orchestrator: "暂时无法发送。" });
+    await sendAndWait(hub, request);
+    const { conversationId, messages } = await waitForTopicSettled(hub);
+    const turn = { conversationId, inputEntryIds: [messages.find(m => m.role === "user")!.id] };
+    const deps = { harness: hub.harness, uploads: hub.uploads };
+    expect(await checkedNativeAnswer(deps, turn, "已送达。")).toContain("未送达");
+    const asset = hub.uploads.saveUpload({ name: "result.csv", mimeType: "text/csv", bytes: Buffer.from(csv), ownerId: `agent:${conversationId}` });
+    for (const callId of ["first", "second"]) await hub._rt.capAssembly!.mainBrainCapabilities.present!({
+      ...turn, callId, topicId: "root", envId: "local", markPrivateHealth: () => {},
+    }, { action: "publish_asset", asset_id: asset.id });
+    expect(await files(hub)).toMatchObject([{ id: asset.id }]);
+    expect(await checkedNativeAnswer(deps, turn, "已送达。")).toBe("已送达。");
+    await sendAndWait(hub, request);
+    const next = (await waitForTopicSettled(hub)).messages.findLast(m => m.role === "user")!;
+    expect(await checkedNativeAnswer(deps, { conversationId, inputEntryIds: [next.id] }, "已送达。")).toContain("未送达");
+  });
+
+  it.each(["附件已经送达。", "回传查询失败，暂时无法发送附件。"])("reviews and sends only the current member's staged original after %s", async reply => {
+    const models = [{ id: "test-model" }, { id: "member-api" }];
+    let memberId = "", assetId = "", inspection = "", wrongId = "", denied = false;
+    const { hub, api, scripted } = await createHubFixture({
+      http: true, enableLocalEnv: true,
+      config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } }, scripted: { models },
+      worker: [
+        toolTurn("write", { path: "result.csv", content: csv }),
+        toolTurn("kulo_report", { state: "ready", summary: "已汇总", files: [{ path: "result.csv" }] }),
+      ],
+      orchestrator: [
+        () => toolTurn("kulo_dispatch", {
+          command_id: "compile", member_id: memberId, title: "汇总", goal: "统计书籍", scope: "生成 CSV 文件", inline_wait_ms: 0,
+        }),
+        "已交给 Coder。",
+        ctx => {
+          const manifest = allUserText(ctx).split("\n").find(l => l.trim().startsWith('[{"asset_id"'));
+          assetId = manifest ? JSON.parse(manifest)[0].asset_id : "";
+          return reply;
+        },
+        () => toolTurn("kulo_publish_asset", { asset_id: wrongId }),
+        ctx => {
+          denied = allToolResults(ctx, "kulo_publish_asset").at(-1)?.isError === true;
+          return toolTurn("kulo_inspect_asset", { asset_id: assetId });
+        },
+        ctx => {
+          inspection = toolResultText(allToolResults(ctx, "kulo_inspect_asset").at(-1));
+          return toolTurn("kulo_publish_asset", { asset_id: assetId });
+        },
+        () => toolTurn("kulo_publish_asset", { asset_id: assetId }),
+        "已发出原件。",
+      ],
+    });
+    const coder = await hub.collaboration.saveAgent({
+      instructions: "统计", name: "Coder", memory: "", assistant: { defaultProvider: "openai", defaultModel: "member-api", thinkingLevel: "off" },
+    });
+    memberId = coder.id;
+    wrongId = hub.uploads.saveUpload({ name: "result.csv", mimeType: "text/csv", ownerId: "agent:1", bytes: Buffer.from("wrong") }).id;
+    await sendAndWait(hub, "请委托 Coder 汇总商品，把他生成的原件作为附件发给我。");
+    const { messages } = await waitForTopicSettled(hub, "root", () => !!assetId);
+    expect(messages.map(m => m.text)).toContain("已交给 Coder。");
+    expect(messages.map(m => m.text)).not.toContain(reply);
+    expect(denied).toBe(true);
+    expect(JSON.parse(inspection)).toMatchObject({ text: csv, inspection: "text" });
+    const sent = await files(hub);
+    expect(sent).toMatchObject([{ id: assetId }]);
+    expect((await api!.get(sent[0]!.url)).text).toBe(csv);
+    expect(await files(hub, coder.topicId)).toHaveLength(0);
+    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toHaveLength(1);
+    expect(scripted!.calls.filter(c => c.role === "worker")).toHaveLength(2);
+  });
+});

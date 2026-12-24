@@ -10,6 +10,7 @@ import { extractAgentDispatchIntent, resolveAgentDispatch } from "../packages/hu
 import { MCP_PRESET_CATALOG } from "../packages/hub/src/mcp-presets.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { resumePrecutoverRemote } from "./helpers/precutover.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { waitFor } from "./helpers/temp-env.js";
@@ -290,11 +291,11 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     expect(a2aProbe.ok).toBe(true);
     expect(a2aProbe.version).toBe("1.2.0");
 
-    // End-to-end Hub Ticket dispatch for Gemini Deep Research + A2A (zero local Env nodes online!)
+    // Resume persisted pre-upgrade Hub tickets for Gemini Deep Research + A2A (zero local Env nodes online!)
     await addRemoteRole(hub, "gemini-dr", "Gemini Deep Research", geminiBinding);
     await addRemoteRole(hub, "a2a-analyst", "Custom A2A Analyst", a2aBinding);
 
-    const drCard = await hub.dispatchTicket({
+    const drCard = await resumePrecutoverRemote(hub, {
       commandId: "cmd-dr-1",
       title: "Research WebGPU",
       goal: "Summarize WebGPU inference benchmarks",
@@ -303,7 +304,7 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     });
     expect(drCard.envId).toBe(P.HUB_REMOTE_ENV_ID);
 
-    const a2aCard = await hub.dispatchTicket({
+    const a2aCard = await resumePrecutoverRemote(hub, {
       commandId: "cmd-a2a-1",
       title: "A2A Financial Review",
       goal: "Run A2A analyst",
@@ -526,7 +527,7 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     });
     hub.uploads.bindAttachments([inputUpload], `conversation:${Number(hub.rootConversation.id)}`, "user:test");
 
-    const dotsTicket = await hub.dispatchTicket({
+    const dotsTicket = await resumePrecutoverRemote(hub, {
       commandId: "cmd-dots-1",
       title: "Book Tokyo Flight Options",
       goal: "Find 3 direct flight options and hold the best one",
@@ -606,7 +607,7 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
       privacyTier: "public_safe",
     };
     await addRemoteRole(hub, "grok-remote", "Grok Bot", grokBinding);
-    const grokTicket = await hub.dispatchTicket({
+    const grokTicket = await resumePrecutoverRemote(hub, {
       commandId: "cmd-grok-1",
       title: "Track X Sentiment",
       goal: "Summarize X posts on Kulo",
@@ -644,7 +645,7 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
       privacyTier: "public_safe",
     };
     await addRemoteRole(hub, "muse-remote", "Meta Muse", museBinding);
-    const museTicket = await hub.dispatchTicket({
+    const museTicket = await resumePrecutoverRemote(hub, {
       commandId: "cmd-muse-1",
       title: "Draft Weekend Plan",
       goal: "Suggest weekend cycling route",
@@ -879,7 +880,7 @@ describe("Kulo Agent Relay — Phase 1 + Phase 2 + Phase 3", () => {
     };
     await addRemoteRole(hub, "muse-relay", "Meta Muse Relay", museRelayBinding);
 
-    const relayTicket = await hub.dispatchTicket({
+    const relayTicket = await resumePrecutoverRemote(hub, {
       commandId: "cmd-relay-1",
       title: "Relay E2E Check",
       goal: "Summarize news via zero-public-IP relay",

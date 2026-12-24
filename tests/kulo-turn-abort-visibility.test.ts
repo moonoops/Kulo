@@ -98,10 +98,14 @@ describe("turn abort visibility & boundary", () => {
       chatMessageSource: (id: string) => (id === "dev-watch" ? WATCH : id === "dev-phone" ? pSrc : undefined),
     };
     const sess = { principalId: "dev-phone", sourceDeviceKnown: true, selectedTopic: "root", selectTopic: vi.fn(), syncState: vi.fn(), onPresence: vi.fn() };
-    for (const [requestId, originDeviceId, src] of [["ab-w", "dev-watch", WATCH], ["ab-s", "dev-other-w", pSrc]] as const) {
-      await dispatchClientCommand(hub, devs, sess, { type: "chat.abort", topicId: "root", requestId, originDeviceId });
-      expect(deliver).toHaveBeenLastCalledWith(expect.objectContaining({ type: "chat.abort", originDeviceId }), "dev-phone", ctx, src);
+    const abort = { type: "chat.abort" as const, topicId: "root", requestId: "ab-w", originDeviceId: "dev-watch" };
+    await dispatchClientCommand(hub, devs, sess, abort);
+    expect(deliver).toHaveBeenLastCalledWith(abort, "dev-phone", ctx, WATCH);
+    for (const originDeviceId of ["dev-other-w", "dev-phone", " dev-watch", ""]) {
+      await expect(dispatchClientCommand(hub, devs, sess, { ...abort, originDeviceId }))
+        .rejects.toMatchObject({ status: 403, code: "mobile_companion_mismatch" });
     }
+    expect(deliver).toHaveBeenCalledTimes(1);
     const ab = { id: 2, conversationId: 1, ...buildTurnAbortedEntryDraft({ abortedAt: 1796365516903, abortedTaskId: 10312, source: WATCH }) };
     ok(TurnAbortedEntry.is(ab as never));
     const d = buildMainBrainDeltaContext({

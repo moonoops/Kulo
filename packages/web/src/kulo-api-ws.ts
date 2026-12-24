@@ -3,6 +3,7 @@ import { applyTicketBoardDelta } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
+import { mergeReadCursors } from "./features/topics/topic-read-cursors";
 import { findRootConversationId } from "./features/shell/root-rotation";
 import { ensureMediaSession, KuloApiError, resetMediaSession } from "./kulo-api-rest";
 import { writeStored, type HubOps, type HubRuntime, type HubState, type KuloWsAckResult, type PatchHubState } from "./kulo-api";
@@ -71,6 +72,10 @@ const WS_HANDLERS: WsHandlers = {
     historyPage: { ...s.historyPage, messages: patchUiCard(s.historyPage.messages, m.card) },
   })),
   "hub.topic_activity": (m, { ops }) => ops.patch((s) => ({ ...s, topicActivities: { ...s.topicActivities, [m.topicId]: m.activity } })),
+  "hub.read_cursors": (m, { ops, ws, r }) => {
+    if (r.ready !== ws) return;
+    ops.patch((s) => s.topicReadAt ? { ...s, topicReadAt: mergeReadCursors(s.topicReadAt, m.topicReadAt) } : s);
+  },
   "hub.settings": (m, { ops, markSettings }) => {
     markSettings();
     ops.patch({ settings: m.settings });
@@ -123,8 +128,10 @@ const WS_HANDLERS: WsHandlers = {
       const topics = keep && !m.topics.some((x) => x.id === selTopic) ? [...m.topics, keep] : m.topics;
       const lastAst = m.messages.filter((x) => x.role === "assistant").at(-1)?.id;
       const topicActivities = m.topicActivities ?? { [m.activeTopicId]: { busy: m.live.busy, queuedCount: m.live.queuedCount, lastAssistantMessageId: lastAst } };
+      const topicReadHubId = m.deliveryIdentity?.hubId ?? cluster?.hubId;
+      const topicReadAt = m.topicReadAt && mergeReadCursors(s.topicReadHubId === topicReadHubId ? s.topicReadAt : undefined, m.topicReadAt);
       const base: HubState = {
-        ...s, subscriptionsReady: true, snapshotError: null, topics, topicsLoaded: true, topicActivities,
+        ...s, subscriptionsReady: true, snapshotError: null, topics, topicsLoaded: true, topicActivities, topicReadAt, topicReadHubId,
         projects: m.projects ?? [], cluster, tickets: m.tickets, ticketsLoaded: true, schedulesLoaded: true,
         ticketSnapshotVersion: s.ticketSnapshotVersion + 1, slots: m.slots, envs: m.envs,
         ...(m.assistantItems !== undefined ? { assistantItems: m.assistantItems } : {}),

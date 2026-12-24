@@ -26,7 +26,7 @@ import * as S from "./state.js";
 import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./ticket-subagent-compat.js";
 import { cloneDurable, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
-import { projectHandoff } from "./ticket-handoff.js";
+import { isStagedDraft, projectHandoff } from "./ticket-handoff.js";
 import {
   canReadTicketFiles, pendingTicketResult, safeTicketCard, safeTicketDetail, ticketResultReview, ticketReviewScope,
   type TicketDetail,
@@ -139,7 +139,7 @@ export async function writeReviewPackToScratchEnv(options: {
 
 const sameVoiceFields = (a: P.TicketCardView, b: P.TicketCardView) =>
   a.status === b.status && a.resultDelivery === b.resultDelivery
-  && a.stoppedReason === b.stoppedReason && a.pendingWorkspaceApply === b.pendingWorkspaceApply
+  && a.stoppedReason === b.stoppedReason && a.pendingWorkspaceApply === b.pendingWorkspaceApply && a.stagedDraft === b.stagedDraft
   && isDeepStrictEqual(a.latestReport, b.latestReport) && isDeepStrictEqual(a.waiting, b.waiting)
   && isDeepStrictEqual(a.closure, b.closure) && isDeepStrictEqual(a.recovery, b.recovery);
 
@@ -534,7 +534,8 @@ export class TicketInspectionService {
   async #inspectWorker(t: Readonly<P.TicketRecord>, ctx: Context): Promise<P.WorkerInspectResult> {
     const ticketId = t.id;
     const secSince = (ts: number) => Math.max(0, Math.round((Date.now() - ts) / 1000));
-    const base = { ticketId: t.id, title: t.title, role: t.role, status: t.status, runEpoch: t.runEpoch, startedRunningAt: t.startedRunningAt };
+    const base = { ticketId: t.id, title: t.title, role: t.role, status: t.status, runEpoch: t.runEpoch, startedRunningAt: t.startedRunningAt,
+      stagedDraft: isStagedDraft(t) || undefined };
     if (t.externalExecution) {
       const ext = t.externalExecution;
       const { run, error } = await this.#externalRunView(t, { compact: true });

@@ -7,7 +7,7 @@ import { cleanSupervisedExecution, processFingerprint, supervisedCommand } from 
 import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath } from "./isolation.js";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 import {
-  asObj, asStr, cleanupPipe, CTRL_RE, errCode, errMsg, ExternalAgentRpc, resolveCancelOutcome,
+  acpFileText, asObj, asStr, cleanupPipe, CTRL_RE, errCode, errMsg, ExternalAgentRpc, nativeAgentPipe, resolveCancelOutcome,
   sha256, waitUntil, type ExternalAgentPipe, type ExternalAgentPipeFactory, type RpcValue,
 } from "./external-agent-rpc.js";
 import {
@@ -16,12 +16,13 @@ import {
   type AgentCapabilityHints, type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentCapabilities,
   type ExternalAgentContextUsage, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentModelInfo,
   type ExternalAgentQuotaProbeResult, type ExternalModelRequirement, type ExternalWorkspaceMode, type MainBrainPosture,
-  type ExternalAgentAnswer, type ExternalAgentClarification,
+  type ExternalAgentAnswer, type ExternalAgentClarification, type ExternalAgentTokenUsage,
 } from "@kulo/protocol";
 import {
-  ACP_FLAVORS, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
+  ACP_ACTIVITY_KINDS, ACP_FLAVORS, acpClientCapabilities, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
   getAcpFlavor, isSensitiveCredentialFilename, sortEffortTokens,
 } from "./external-agent-acp.js";
+import { acpTokenUsage } from "./external-agent-usage.js";
 import { filterNativeAgentEnvironment, type NativeAgentEnvOptions } from "./external-agent-env.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
 import { buildAcpCapabilityHints, type DriverEvidence } from "./external-agent-evidence.js";
@@ -55,6 +56,7 @@ export interface ExternalDriverContext {
   event(type: "message" | "thought" | "tool" | "permission" | "state" | "error", text: string): void;
   activity?(label?: string): void; quota?(snapshot: ExternalAgentQuotaProbeResult): void;
   contextUsage?(u: ExternalAgentContextUsage, s: { envId: string; sessionId: string; runEpoch: number }): void;
+  tokenUsage?(u: ExternalAgentTokenUsage, sessionId: string): void;
   sessionMode?(mode: string, s: { envId: string; sessionId: string; runEpoch: number }): void;
   observe?(evidence: DriverEvidence): void;
   session(id: string): void; submitted(confirmedModelId?: string): void;
@@ -98,9 +100,6 @@ const USERNOTED_RE = /\/Library\/Group Containers\/group\.com\.apple\.usernoted(
 const NOTIF_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/0\/com\.apple\.notificationcenter(?:\/|$)/;
 const GIT_CTL_RE = /(?:^|\/)\.git\/(?:hooks(?:\/|$)|config$)/;
 const CORE_SENSITIVE = new Set<string>(KULO_CORE_STATE_SENSITIVE_NAMES);
-const ACTIVITY_KINDS = new Set(
-  "plan current_mode_update config_option_update compaction_update compaction_summary_chunk usage_update notice session_info_update".split(" "),
-);
 const CODEX_APP_RELS = [
   "ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
   "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -252,7 +251,7 @@ export function managedNativeProcess(o: { executable: string; args: string[]; cw
     if (!pending) { fs.rmSync(control, { recursive: true, force: true }); fs.rmSync(tmpDir, { recursive: true, force: true }); }
     else cleaning = undefined;
     return !pending;
-  })());
+  })().catch(error => { cleaning = undefined; throw error; }));
   return { child, close, cleanup };
 }
 
@@ -265,8 +264,7 @@ export function createExternalPipeFactory(o: {
       env: { ...nativeAgentEnvironment(o.kind, { trustMode: o.trustMode, blockedEnvNames: o.blockedEnvNames }), ...spec.env },
     });
     m.child.stdout.on("data", spec.onStdout); m.child.stderr.on("data", spec.onStderr);
-    const exited = new Promise<number>((ok, rej) => { m.child.once("error", rej); m.child.once("exit", (c) => ok(c ?? -1)); });
-    return { write: (d) => { m.child.stdin.write(d); }, close: m.close, exited, cleanup: m.cleanup };
+    return nativeAgentPipe(m);
   };
 }
 
@@ -348,7 +346,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
   return {
     async request(method: string, p: RpcValue): Promise<unknown> {
       if (method === "fs/read_text_file") {
-        const content = await fs.promises.readFile(checkedPath(p.path, false), "utf8");
+        const content = acpFileText(await fs.promises.readFile(checkedPath(p.path, false)));
         if (p.line === undefined && p.limit === undefined) return { content };
         chk(p.line === undefined || (Number.isSafeInteger(p.line) && Number(p.line) >= 1), "Invalid ACP line");
         chk(p.limit === undefined || (Number.isSafeInteger(p.limit) && Number(p.limit) >= 0), "Invalid ACP limit");
@@ -360,9 +358,10 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
         const target = checkedPath(p.path, true), inNotes = Boolean(ctx.scratchNotesDir && inDir(target, ctx.scratchNotesDir));
         if (ctx.readOnly || ctx.workspaceMode === "read_only") chk(inNotes, "Read-only task cannot write outside scratch notes");
         else if (ctx.workspaceMode === "staged") chk(inDir(target, ctx.cwd) || inNotes, "Staged task cannot write outside staged workspace");
+        const content = acpFileText(p.content as string);
         await fs.promises.mkdir(path.dirname(target), { recursive: true });
         ctx.assertWorkspace?.(target);
-        await fs.promises.writeFile(target, p.content as string, "utf8");
+        await fs.promises.writeFile(target, content, "utf8");
         return {};
       }
       if (method === "terminal/create") {
@@ -415,7 +414,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
       }
       throw new Error(`Unsupported ACP method: ${method}`);
     },
-    async close() { const r = await Promise.all([...terms.values()].map((t) => t.cleanup())); terms.clear(); return r.every(Boolean); },
+    async close() { await Promise.all([...terms].map(async ([id, t]) => { if (await t.cleanup()) terms.delete(id); })); return terms.size === 0; },
   };
 }
 
@@ -608,7 +607,10 @@ export async function connectAcp(
         if (isMsg && i.type === "text") { if (c) sawOut = true; ctx.event("message", c); }
         else if (!isMsg && c) ctx.event("thought", c);
       }
-    } else if (ACTIVITY_KINDS.has(kind)) ctx.activity?.("Working...");
+    } else if (kind === "token_usage") {
+      const reported = acpTokenUsage(u, ctx.modelId);
+      if (reported && !settled) ctx.tokenUsage?.(reported, nSid);
+    } else if (ACP_ACTIVITY_KINDS.has(kind)) ctx.activity?.("Working...");
     else if (kind === "tool_call" || kind === "tool_call_update") {
       sawOut = true;
       const id = asStr(u.toolCallId);
@@ -723,7 +725,7 @@ export async function connectAcp(
       ? lease.initResult
       : await rpc.call("initialize", {
         protocolVersion: 1, clientInfo: { name: "kulo", version: KULO_VERSION },
-        clientCapabilities: ctx.noLocalClient ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false } : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+        clientCapabilities: acpClientCapabilities(ctx.noLocalClient),
         ...(flavor?.initializeMeta ? { _meta: flavor.initializeMeta } : {}),
       }, flavor?.initializeTimeoutMs ?? 30_000);
     const initModels = lease ? lease.initModels : extractModelsFromAcpInitialize(init);

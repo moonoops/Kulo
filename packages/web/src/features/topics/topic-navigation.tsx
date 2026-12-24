@@ -1,0 +1,80 @@
+import { memo } from "react";
+import { Button, Checkbox } from "@heroui/react";
+import type { WorkspaceAgent } from "@kulo/protocol";
+import { collaborationApi } from "../../collaboration-api";
+import { useI18n } from "../../kulo-i18n";
+import { useAsyncAction } from "../../lib/async-hooks";
+import { useCollaboration } from "../collaboration/context";
+import type { SidebarSharedProps } from "../projects/project-model";
+import { WorkspaceAvatar } from "../settings/workspace-avatar";
+import { TopicAvatar } from "./topic-avatar";
+import { ErrAlert, icon, TopicRow, type TopicRowProps } from "./topic-row";
+import { mergeSavedTopic } from "./topic-tree";
+import "./topic-navigation.css";
+
+export function AgentNavigation({ agents, activeId, activity }: {
+  agents: WorkspaceAgent[]; activeId: string; activity: SidebarSharedProps["topicActivity"];
+}) {
+  const { t } = useI18n();
+  const { editAgent, openTopic } = useCollaboration();
+  return <nav className="kulo-personal-bot-sidebar" aria-label={t("内置 Agent", "Agents")}>
+    {agents.map((agent) => {
+      const selected = activeId === agent.topicId;
+      const unread = activity?.[agent.topicId]?.unread;
+      return <div className="kulo-navigation-row kulo-personal-bot-nav-row" data-editable="true"
+        key={agent.id} data-selected={selected || undefined}>
+        <Button variant="ghost" className="kulo-personal-bot-select" onPress={() => openTopic(agent.topicId)}
+          aria-current={selected ? "page" : undefined}
+          aria-label={unread ? t(`${agent.name}，有新进度`, `${agent.name}, new progress`) : agent.name}>
+          <WorkspaceAvatar agentId={agent.id} avatar={agent.avatar} size={22} name={agent.name} />
+          <span className="min-w-0 flex-1 truncate text-left" title={agent.name}>{agent.name}</span>
+          {unread && <span className="kulo-topic-unread" />}
+        </Button>
+        <div className="kulo-personal-bot-nav-actions">
+          <Button size="sm" isIconOnly variant="ghost" onPress={() => editAgent(agent.id)}
+            aria-label={t(`${agent.name} 设置`, `${agent.name} settings`)}>{icon("settings", 16)}</Button>
+        </div>
+      </div>;
+    })}
+  </nav>;
+}
+
+type TreeRowProps = TopicRowProps & {
+  connected: boolean; expanded: boolean; expandable: boolean;
+  onToggle: (id: string) => void;
+  onTopicsChange: SidebarSharedProps["onTopicsChange"];
+};
+
+export const TopicTreeRow = memo(function TopicTreeRow({
+  connected, expandable, expanded, onToggle, onTopicsChange, ...row
+}: TreeRowProps) {
+  const { agents, editTopic } = useCollaboration();
+  const { t } = useI18n();
+  const { topic } = row;
+  const c = topic.collaboration;
+  const item = c?.kind === "item";
+  const changeDone = useAsyncAction(async (done: boolean) => {
+    if (!item || !connected) return;
+    const saved = await collaborationApi.saveTopic({ id: topic.id, revision: c.revision, done });
+    onTopicsChange((topics) => mergeSavedTopic(topics, saved));
+  }, { fallbackError: t("无法更新事项", "Could not update this item") });
+  const control = item ? (
+    <Checkbox variant="primary" isSelected={!!c.done} onChange={(done) => void changeDone.run(done)}
+      isDisabled={!connected || changeDone.busy} aria-label={t(`完成事项 ${topic.title}`, `Complete ${topic.title}`)}>
+      <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
+    </Checkbox>
+  ) : expandable ? (
+    <Button variant="ghost" isIconOnly size="sm" className="kulo-topic-disclosure" aria-expanded={expanded}
+      onPress={() => onToggle(topic.id)} aria-label={expanded
+        ? t(`收起 ${topic.title}`, `Collapse ${topic.title}`) : t(`展开 ${topic.title}`, `Expand ${topic.title}`)}>
+      {icon(expanded ? "chevron-down" : "chevron-right", 14)}
+    </Button>
+  ) : <span className="kulo-topic-disclosure" aria-hidden="true" />;
+  const portrait = !item && <TopicAvatar title={topic.title} avatar={c?.avatar} members={c?.members ?? ["kulo"]} agents={agents} size={26} />;
+  return <>
+    <TopicRow {...row} control={control} portrait={portrait} onEdit={() => editTopic(topic.id)}
+      onAddItem={item || topic.draft ? undefined : () => editTopic(undefined, topic.id)} />
+    {changeDone.error && <ErrAlert msg={changeDone.error} />}
+  </>;
+});
+

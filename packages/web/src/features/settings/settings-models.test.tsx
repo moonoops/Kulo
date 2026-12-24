@@ -4,7 +4,7 @@ import { eq, makeProvider, makeProviderModel, makeSettings, mo, noop } from "../
 import { deferred } from "../../../test/helpers/react-harness";
 import { has, ssr } from "../../../test/helpers/ssr-harness";
 import * as aml from "./api-model-list";
-import { BackgroundModelSection } from "./background-model-section";
+import { ManagedModelControls } from "./orchestrator-model";
 import {
   MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, MAIN_BRAIN_SUPPORTED_KINDS,
   buildAntigravityMainBrainGroup, buildMainBrainProviderGroups, buildMainModelChangePatch,
@@ -153,6 +153,8 @@ describe("provider connection table and credential scope", () => {
 
     has(renderTbl([], true), ["加载模型连接"], ["暂无 API 接入"]);
     has(renderTbl([]), ["暂无 API 接入"]);
+    has(renderTbl([{ ...conn, modelCount: 0, catalogUnavailable: true }]), ["获取失败"], ["0 个模型"]);
+    has(renderTbl([{ ...conn, modelCount: 0, catalogUnavailable: false }]), ["0 个模型"], ["获取失败"]);
     for (const l of [true, false]) has(renderTbl([{ ...conn, authenticated: null }], l), ["认证状态尚未读取"], ["未认证", "已认证"]);
     has(renderTbl([{ ...conn, name: "订阅账号", action: "刷新", pending: true, disabled: true }]),
       ['aria-label="刷新订阅账号"', 'aria-label="删除订阅账号"', 'data-pending="true"'], ['aria-label="编辑订阅账号"']);
@@ -173,7 +175,7 @@ describe("provider connection table and credential scope", () => {
   });
 });
 
-describe("configured model selection, catalog cache, modalities, background model", () => {
+describe("configured model selection, catalog cache, modalities, legacy model controls", () => {
   const baseModel: P.KuloSettingsView["blocks"]["model"]["value"] = {
     ...makeSettings().blocks.model.value,
     baseUrl: "http://127.0.0.1:9/v1", apiMode: "openai-responses", defaultModel: "stale-model", thinkingLevel: "high",
@@ -205,6 +207,8 @@ describe("configured model selection, catalog cache, modalities, background mode
     eq(legacy.groups.map(g => g.models.map(m => m.id)), [["shared", "one"], ["shared", "two"]]);
     expect(new Set(legacy.groups.map(g => g.label)).size).toBe(2);
     expect(legacy.groups.every(g => g.label.startsWith("Hermes Agent · Mac"))).toBe(true);
+    const aliased = chatModelPicker(noApis, [], { a: { ...clients.a, label: "工作账号" } }, envs);
+    eq(aliased.groups.map(g => [g.providerId, g.label]), [["client:a", "工作账号 · Mac"]]);
     const pinned = picker({ clientId: "b" });
     eq(pinned.providerId, "client:b");
     eq(pinned.changeModel("one"), null);
@@ -245,6 +249,15 @@ describe("configured model selection, catalog cache, modalities, background mode
       { defaultProvider: "api-demo", defaultModel: "stale-model" });
     mo(reconcileDefault({ ...direct, mainBrain: undefined }, "api-new", models),
       { defaultProvider: "api-new", defaultModel: "new" });
+    eq(reconcileDefault(baseModel, "api-demo", models), { defaultProvider: "api-demo", defaultModel: "stale-model" });
+  });
+
+  it("keeps equal model IDs on different subscriptions separate and uses their connection names", () => {
+    const a = oauthSub({ name: "个人" });
+    const b = oauthSub({ id: "oauth-openai-codex-000000000000000000000001", oauthProviderId: a.id, name: "工作" });
+    eq(sh.buildProviderModelGroups(noApis, [a, b]).map((g) => [g.providerId, g.label, g.models[0]?.id]),
+      [[a.id, "个人", "catalog-only"], [b.id, "工作", "catalog-only"]]);
+    eq(sh.suggestConnectionName("OpenAI Codex", ["openai codex", "OpenAI Codex 2"]), "OpenAI Codex 3");
   });
 
   it("filters image outputs, deduplicates models, honors saved overrides", () => {
@@ -287,6 +300,11 @@ describe("configured model selection, catalog cache, modalities, background mode
     const manual = { ...noApis, subscriptionModels: { "openai-codex": [{ id: "manually-added" }] } };
     for (const [mv, over, want] of [
       [noApis, {}, subIds], [noApis, { authenticated: false }, undefined],
+      [noApis, { modelCatalogSource: "preset", supportsModelDiscovery: false }, subIds],
+      [noApis, { modelCatalogSource: "preset", supportsModelDiscovery: true }, undefined],
+      [noApis, { modelCatalogSource: "preset", supportsModelDiscovery: false, authenticated: false }, undefined],
+      [manual, { modelCatalogSource: "preset", supportsModelDiscovery: false }, ["manually-added", ...subIds]],
+      [manual, { modelCatalogSource: "preset", supportsModelDiscovery: false, models: [], configuredModels: [] }, undefined],
       [noApis, { modelCatalogSource: "preset" }, undefined], [noApis, { modelCatalogSource: "remote" }, subIds],
       [noApis, { modelCatalogSource: "configured" }, subIds], [manual, { modelCatalogSource: "preset" }, ["manually-added"]],
       [manual, { modelCatalogSource: "remote" }, ["manually-added", ...subIds]],
@@ -453,38 +471,29 @@ describe("configured model selection, catalog cache, modalities, background mode
       { thinkingLevels: [{ id: "careful", label: "仔细思考", value: "high" }], supportedThinkingLevels: ["careful"] });
   });
 
-  const bgGroups: sh.ProviderModelGroup[] = [{
-    providerId: "api-deepseek", label: "DeepSeek",
-    models: [
-      sh.toProviderModelItem({ id: "deepseek-chat", name: "DeepSeek Chat", reasoning: false }),
-      sh.toProviderModelItem({ id: "deepseek-reasoner", name: "DeepSeek Reasoner", reasoning: true }),
-    ],
-  }];
   const renderBg = (backgroundModel: P.AssistantBackgroundModelStatus, localHost = true) => ssr(
-    <BackgroundModelSection
-      groups={bgGroups} connected modelRevision={backgroundModel.revision}
-      providersSignature="api-deepseek:1:api_key:2" initialView={{ backgroundModel, localHost }} />,
+    <ManagedModelControls view={{ backgroundModel, localHost }} disabled={false} onChange={noop} />,
   );
 
+  it("does not expose legacy management on unconfigured or provider-backed installs", () => {
+    expect(renderBg({ mode: "off", running: false, revision: 1 })).toBe("");
+    expect(renderBg({ mode: "kulo-provider", providerId: "api-removed", modelId: "old-mini", running: false, revision: 3 })).toBe("");
+  });
+
   it.each<readonly [string, P.AssistantBackgroundModelStatus, boolean, string[], string[]]>([
-    ["auto", { mode: "auto", running: true, revision: 1 }, true, ["后台模型", "跟随默认模型", "唤醒主模型", "本地模型"], ['data-slot="combo-box"', "思考强度", "云端授权"]],
-    ["kulo-provider", { mode: "kulo-provider", providerId: "api-deepseek", modelId: "deepseek-chat", running: true, revision: 2 }, true, ["DeepSeek", 'data-slot="combo-box"'], ["思考强度", "云端授权", "未授权后台外发"]],
-    ["kulo-provider fallback",
-      { mode: "kulo-provider", providerId: "api-removed", modelId: "old-mini", running: false, error: "已选后台模型不可用，当前临时回退至默认模型", revision: 3 }, true,
-      ["api-removed（不可用）", "old-mini（未添加）", "已选后台模型不可用，当前临时回退至默认模型", "切回默认"], []],
     ["local managed running", { mode: "local-managed", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: true, revision: 4 }, true,
-      ["本机托管（oMLX）", "mlx-community/Qwen3-4B-Instruct-2507-4bit", "运行中", "切回默认"], ["重新启动"]],
+      ["本机托管（oMLX）", "mlx-community/Qwen3-4B-Instruct-2507-4bit", "运行中", "停止"], ["重新启动", "切回默认"]],
     ["host managed stopped", { mode: "local-managed", engine: "ollama", modelId: "qwen3:4b", running: false, error: "ollama 进程已退出", revision: 5 }, false,
       ["主机托管（Ollama）", "未运行", "重新启动", "ollama 进程已退出"], []],
-  ])("renders background model %s", (_n, status, localHost, want, absent) => has(renderBg(status, localHost), want, absent));
+  ])("renders managed model %s", (_n, status, localHost, want, absent) => has(renderBg(status, localHost), want, absent));
 
-  it("keeps cancel-and-reset clickable while deploy job is running", () => {
+  it("keeps cancel-and-disable clickable while deploy job is running", () => {
     const html = renderBg({
-      mode: "auto", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: false, revision: 6,
+      mode: "off", engine: "omlx", modelId: "mlx-community/Qwen3-4B-Instruct-2507-4bit", running: false, revision: 6,
       job: { id: "amb-1", operation: "deploy", status: "running", progress: "正在拉起 omlx 并加载 mlx-community/Qwen3-4B-Instruct-2507-4bit…", updatedAt: Date.now() },
     });
-    has(html, ["正在拉起 omlx", "取消并切回默认"]);
-    expect(html.match(/<button\b[^>]*>取消并切回默认<\/button>/)?.[0] ?? "").not.toContain("disabled");
+    has(html, ["正在拉起 omlx", "取消并停止"]);
+    expect(html.match(/<button\b[^>]*>取消并停止<\/button>/)?.[0] ?? "").not.toContain("disabled");
   });
 
   it("supports all Main Brain kinds and zero-API-key onboarding", () => {
@@ -551,7 +560,7 @@ describe("configured model selection, catalog cache, modalities, background mode
       blocks: { model: { value: hermesActive, hasApiKey: false } },
     });
     has(ssr(<ModelsModule settings={keylessSettings} onSettingsUpdated={noop} />), [
-      "Hermes Agent · local", 'value="Hermes 4"', "加载模型连接", "加载订阅连接…",
-    ], ["Antigravity"]);
+      "Hermes Agent", "加载模型连接", "加载订阅连接…",
+    ], ["Antigravity", "默认模型", 'value="Hermes 4"']);
   });
 });

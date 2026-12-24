@@ -113,6 +113,7 @@ export function matchesRuleToken(haystack: string, raw: string): boolean {
 export function matchesWatchRuleApp(ruleApp: string, appId: string, appLabel?: string): boolean {
   const r = ruleApp.trim().toLowerCase(), id = appId.trim().toLowerCase(), lb = (appLabel ?? "").trim().toLowerCase();
   if (!r || !id) return false;
+  if (r.startsWith("lark:")) return r === id;
   if (r === id || isSameAssistantAppFamily(r, id)) return true;
   for (const [canon, aliases, extra] of APP_ALIASES) {
     const bs = extra ?? [canon], has = (v: string) => bs.some((b) => b.toLowerCase() === v);
@@ -136,13 +137,11 @@ export function evaluateWatchRulesForEvents(
   const matchEvent = (r: AssistantWatchRule, e: StoredAssistantEvent) => {
     if (r.apps?.length && !r.apps.some((a) => matchesWatchRuleApp(a, e.appId, e.appLabel))) return false;
     if (r.chatIds?.length) {
-      const chat = (e.messageMeta?.chatId ?? "").trim().toLowerCase(), th = (e.threadHint ?? "").trim().toLowerCase();
-      if (!r.chatIds.some((id) => {
-        const t = id.trim().toLowerCase();
-        return Boolean(t && (chat === t || th === t));
-      })) return false;
+      const chat = (e.messageMeta?.chatId || e.threadHint || "").trim().toLowerCase();
+      if (!chat || !r.chatIds.some((id) => id.trim().toLowerCase() === chat)) return false;
     }
-    if (r.senders?.length && !r.senders.some((s) => matchesRuleToken([e.sender, e.title, e.subtitle, e.threadHint].filter(Boolean).join(" "), s))) return false;
+    const sender = e.sender || [e.title, e.subtitle, e.threadHint].filter(Boolean).join(" ");
+    if (r.senders?.length && !r.senders.some((s) => matchesRuleToken(sender, s))) return false;
     return !r.keywords?.length || r.keywords.some((kw) => matchesRuleToken([e.title, e.subtitle, e.body].filter(Boolean).join(" "), kw));
   };
   for (const r of rules!) {
@@ -304,7 +303,7 @@ export interface ExecuteProactiveWakeInput {
   priorStatus?: "open" | "resolved" | "dismissed"; priorUpdatedAt: number;
   wakeEnvelopeOverride?: string; dedupeExactKey?: string; skipAssistantCard?: boolean;
   privateContext?: boolean; isHealthEpochCurrent?: () => boolean; rulesOnly?: boolean;
-  receiptKeys?: string[];
+  receiptKeys?: string[]; targetTopicId?: string; eventsAvailable?: () => Promise<boolean>;
 }
 export type ExecuteProactiveWakeOutcome =
   | { status: "woken"; topicId: string; wakeId: string; deliveredRuleIds?: readonly string[] }
@@ -365,7 +364,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
   upsertAssistantCardInDoc(doc, {
     situationId: i.situationId, situationKey: i.situationKey, kind: "alert",
     sourceApp: i.digest.appId, sourceLabel: i.digest.appLabel, envName: i.envName,
-    title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly,
+    title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly, eventIds: i.digest.eventIds,
     linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: wokenAt, now,
   });
   return { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, now) };
@@ -477,7 +476,7 @@ export class AssistantProactiveWakeService {
     const priorSit = asstSnap!.situations?.[sitId];
     const candTopic = isPriv
       ? (input.matchedRules[0]?.targetTopicId ?? "root")
-      : priorSit?.linkedTopicId ?? input.matchedRules.find((r) => r.targetTopicId)?.targetTopicId ?? "root";
+      : input.targetTopicId ?? input.matchedRules.find((r) => r.targetTopicId)?.targetTopicId ?? priorSit?.linkedTopicId ?? "root";
     const bound = stateSnap?.topics?.[candTopic];
     if (candTopic !== "root" && !topicLive(bound)) return { status: "skipped" };
     const healthOk = (st: Readonly<KuloDurableState> | undefined, topicId: string, convId?: number) => {
@@ -495,7 +494,8 @@ export class AssistantProactiveWakeService {
       const live = (await tx.doc(KuloStateDoc)).topics?.[candTopic];
       if (!live || live.conversationId !== bound?.conversationId || this.#gate() || !isAssistantAppActive(doc, d.appId) ||
           !await admitRules(tx, doc, input.matchedRules, candTopic, at, h.available, after)) return "skipped";
-      if (!after && !await claimEvents(tx, input.receiptKeys, at)) return "skipped";
+      if (await input.eventsAvailable?.() === false) return "skipped";
+      if (!after && !await claimEvents(tx, input.receiptKeys, at, ruleIds)) return "skipped";
     } : undefined;
 
     const stableWakeId = isPriv && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;

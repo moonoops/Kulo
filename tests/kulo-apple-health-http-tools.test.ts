@@ -90,7 +90,7 @@ import {
   makeHealthBatch, makeHealthBatchV2, makePairedPeer, writeDevicesJson,
 } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
-import { createHubFixture, toolTurn } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture, toolTurn } from "./helpers/hub-harness.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
 import {
   createClusterSyncFixture, createNativePushFixture, makeApnsE2eeKey, makeApnsGrant, openPushPayload,
@@ -830,6 +830,7 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     const prm: string[] = [];
     const exM = (r: TranscriptContext) => (prm.push(S(r.messages)), fauxAssistantMessage(S({ items: [{ category: "fact",
       summary: PUB, anchorEntryId: anc, scope: "local", status: "active" }] })));
+    await configureFauxBackground(hub, "health-test", "health-model");
     provider.setResponses([(r) => (prm.push(S(r.messages)), fauxAssistantMessage(PUB)), exM, exM, exM]);
     const comp = await hub.compactTopic(topic.id);
     if (!comp.compacted) throw new Error("Expected compaction");

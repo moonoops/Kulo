@@ -11,6 +11,7 @@ import type { CustomModelConfig, CustomProviderApi } from "@kulo/protocol";
 import { KuloHub } from "@kulo/hub";
 import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
+import { validateSettingsModelChange } from "../packages/hub/src/settings-assistant-actions.js";
 import { KuloSettingsDoc, type KuloDurableSettings } from "../packages/hub/src/settings.js";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
@@ -280,7 +281,11 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     expect(mgr.models.getProvider("anthropic")!.auth).toBe(nAnt.auth);
     const model = mgr.models.getModel("anthropic", id)!;
     match(model, { id, api: ANT, contextWindow: 240_000, maxTokens: 1024, input: ["text"] });
-    await expectCat("anthropic", { modelCatalogSource: "configured", models: [{ id }] });
+    const anthropic = await cat("anthropic");
+    match(anthropic, { modelCatalogSource: "preset", configuredModels: [{ id }] });
+    eq(anthropic.models.map(m => m.id), nAnt.getModels().map(m => m.id));
+    const defaults = toPublicSettingsView(mkDoc(), "/tmp/id").blocks.model.value;
+    expect(() => validateSettingsModelChange({ defaultProvider: "anthropic", defaultModel: id }, defaults, [anthropic])).not.toThrow();
 
     const sse = [
       { type: "message_start", message: { id: "m1", type: "message", role: "assistant", model: id, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } },
@@ -306,7 +311,7 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     match(mgr.models.getModel(CODEX, origC.id), { api: origC.api, baseUrl: origC.baseUrl, name: "Explicit", maxTokens: 999 });
     mgr.syncProviders(baseCfg(), {});
     expect(mgr.models.getProvider(CODEX)).toBe(nCodex);
-    await expectCat(CODEX, { models: [], modelCatalogSource: "preset", supportsModelDiscovery: false });
+    await expectCat(CODEX, { models: [], modelCatalogSource: "preset", supportsModelDiscovery: true });
 
     const nCop = mgr.models.getProvider(COP);
     expect(() => mgr.syncProviders(baseCfg(sub(COP, [{ id: "unknown-fam" }])), {})).toThrow("无法确定");
@@ -317,11 +322,13 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
       { worker: makeRolePreset({ id: "worker", label: "W", whenToUse: "t", prompt: "w", provider: COP, modelId: noM!.id }) },
     );
     await mgr.credentials.modify(COP, async () => oa({ availableModelIds: [okM!.id] }));
-    await expectCat(COP, { models: [{ id: okM!.id }], modelCatalogSource: "configured", supportsModelDiscovery: false });
+    await expectCat(COP, { models: [{ id: okM!.id }], modelCatalogSource: "preset", supportsModelDiscovery: false });
     await rejT(mgr.refreshProvider(COP), "不支持");
     mgr.syncProviders(baseCfg(sub(COP, [{ id: okM!.id }, { id: noM!.id }])), {});
     eq((await cat(COP)).configuredModels?.map((m) => m.id), [okM!.id]);
     mgr.syncProviders(baseCfg(sub(COP, [{ id: noM!.id }])), {});
+    await expectCat(COP, { configuredModels: [], models: [{ id: okM!.id }] });
+    await mgr.credentials.modify(COP, async () => oa({ availableModelIds: [] }));
     await expectCat(COP, { configuredModels: [], models: [] });
 
     mgr.syncProviders(baseCfg(), {});

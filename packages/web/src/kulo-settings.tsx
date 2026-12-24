@@ -28,8 +28,9 @@ const SystemPermissionsModule = lazy(() => import("./features/settings/system-pe
 const ModelsModule = lazy(() => import("./features/settings/models-module").then((m) => ({ default: m.ModelsModule })));
 const CapabilitiesModule = lazy(() => import("./features/settings/capabilities-module").then((m) => ({ default: m.CapabilitiesModule })));
 const ConnectionsModule = lazy(() => import("./features/settings/connections-module").then((m) => ({ default: m.ConnectionsModule })));
-const PersonalBotsModule = lazy(() => import("./features/personal-bots/personal-bots-settings").then((m) => ({ default: m.PersonalBotsModule })));
-const MemorySettingsPanel = lazy(() => import("./features/settings/builtin-memory-section").then((m) => ({ default: m.MemorySettingsPanel })));
+const UserPreferencesModule = lazy(() => import("./features/settings/user-preferences-module").then((m) => ({ default: m.UserPreferencesModule })));
+const BuiltinMemorySection = lazy(() => import("./features/settings/builtin-memory-section").then((m) => ({ default: m.BuiltinMemorySection })));
+const DataProtectionSection = lazy(() => import("./features/settings/data-protection-section").then((m) => ({ default: m.DataProtectionSection })));
 
 export interface KuloSettingsBoardProps {
   page?: SettingsPage; onSelectSettingsPage?: (page: SettingsPage) => void;
@@ -47,7 +48,7 @@ export interface KuloSettingsBoardProps {
   connectionsLoading?: boolean; connectionsError?: string | null; connectionPreparing?: boolean;
   onConnectionPrepare?: ConnectionPrepare; onConnectionsRefresh?: () => void;
   assistantWorkspace?: AssistantWorkspaceView | null; onAssistantWorkspaceUpdated?: (next: AssistantWorkspaceView) => void;
-  assistantBusy?: boolean; onRequestAssistantPrompt?: (prompt: string) => void;
+  onRequestAssistantPrompt?: (prompt: string) => void;
   permissionEntry?: SystemPermissionEntry | null; onPermissionEntryHandled?: (id: string) => void;
   onOpenModels?: () => void; onNavigateSettings?: (entry: SettingsAssistantEntryIntent) => Promise<void>;
   clusterStatus?: ClusterLocalStatusView | null; suppressHubOfflineAlert?: boolean;
@@ -102,20 +103,21 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
         onRequest={p.onCapabilityRequest ?? NOOP} onRefresh={p.onCapabilitiesRefresh ?? NOOP} onDirtyChange={p.onDirtyChange} onOpenModels={openModels} />
     ),
     models: () => settings && (
-      <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} assistantBusy={Boolean(p.assistantBusy)} />
+      <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} />
     ),
-    workers: () => {
-      if (page === "personalBots" && p.personalBots) {
-        return <PersonalBotsModule connected={connected} controller={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot} />;
-      }
-      return settings && (
-        <AgentsModule {...hubCommon} settings={settings} slots={p.slots} envs={envs} projects={projects} />
-      );
-    },
+    workers: () => settings && (
+      <AgentsModule {...hubCommon} settings={settings} slots={p.slots} envs={envs} projects={projects}
+        personalBots={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot}
+        onShowIdentity={p.onSelectSettingsPage && (() => p.onSelectSettingsPage!("assistantProfile"))} />
+    ),
     identity: () => {
       if (!settings) return null;
-      if (page === "memory") return <MemorySettingsPanel connected={connected} settings={settings} onOpenModels={openModels} />;
-      return <IdentityModule {...hubCommon} {...intent} profileOnly={page === "profile"} settings={settings} topicId={p.topicId} recentWorkSource={p.recentWorkSource} />;
+      if (page === "profile") return <UserPreferencesModule {...hubCommon} settings={settings} />;
+      if (page === "memory") return <>
+        <DataProtectionSection connected={connected} />
+        <BuiltinMemorySection connected={connected} settings={settings} onOpenModels={openModels} />
+      </>;
+      return <IdentityModule {...hubCommon} {...intent} profileOnly={page === "assistantProfile"} settings={settings} topicId={p.topicId} recentWorkSource={p.recentWorkSource} />;
     },
     machines: () => (
       <MachinesModule {...intent} envs={envs} onRoleChanged={p.onSnapshotRefresh} clusterStatus={p.clusterStatus} suppressHubOfflineAlert={suppressHubOfflineAlert}
@@ -131,7 +133,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
   return (
     <div className="kulo-settings-board" data-settings-module={module} data-kulo-navigation-key={`settings:${page ?? module}`} data-kulo-navigation="content">
       <div key={page ?? module} className="kulo-settings-page">
-        {HUB_MODULES.has(module) && page !== "personalBots" && !settings && !(suppressHubOfflineAlert && !connected) && (
+        {HUB_MODULES.has(module) && !settings && !(suppressHubOfflineAlert && !connected) && (
           <div className="kulo-settings-form">
             <StatusAlert
               status={connected ? "default" : "warning"}

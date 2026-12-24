@@ -1,5 +1,3 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import {
   safeJsonForXmlTag, type HomeAssistantEntityView, type HomeAssistantSentinelConfig, type RawConnectorEvent,
@@ -7,16 +5,15 @@ import {
 import type { AssistantLedger, HaSentinelStateRow } from "../assistant-ledger.js";
 import { asRecord, compact, readNonEmptyString } from "../core/validation.js";
 import { isSomeoneHome } from "./ha-automation.js";
+import type { HaImageMime } from "./ha-snapshot-archive.js";
+
+export type { HaImageMime } from "./ha-snapshot-archive.js";
 
 const OFFLINE_EXCLUDED = new Set(["event", "scene", "script", "automation", "zone", "person", "button", "update", "sun", "light"]);
 const CRITICAL_INFRA = new Set(["lock", "alarm_control_panel", "camera"]);
 const SAFETY_CLASSES = new Set(["smoke", "gas", "moisture", "safety", "problem"]);
 const DOOR_CLASSES = new Set(["door", "window", "garage_door", "opening"]);
-const SNAPSHOT_REF_RE = /^hasnap_[a-f0-9]{24}\.(?:jpg|png|webp)$/;
-const MIME_BY_EXT: Record<string, HaImageMime> = { png: "image/png", webp: "image/webp", jpg: "image/jpeg" };
-const EXT_BY_MIME: Record<HaImageMime, string> = { "image/png": "png", "image/webp": "webp", "image/jpeg": "jpg" };
 
-export type HaImageMime = "image/jpeg" | "image/png" | "image/webp";
 export interface HaCameraTriageResult {
   verdict: "ignore" | "archive" | "alert"; label: string; summary: string; confidence: "low" | "medium" | "high";
 }
@@ -90,9 +87,9 @@ const CAMERA_TRIAGE_PROMPT = [
 
 export function parseCameraTriageOutput(raw: string): HaCameraTriageResult {
   const parsed = asRecord(JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")));
-  if (!parsed) throw new Error("invalid_camera_triage_json");
+  if (!parsed || (parsed.verdict !== "alert" && parsed.verdict !== "archive" && parsed.verdict !== "ignore")) throw new Error("invalid_camera_triage_json");
   return {
-    verdict: parsed.verdict === "alert" || parsed.verdict === "archive" || parsed.verdict === "ignore" ? parsed.verdict : "archive",
+    verdict: parsed.verdict,
     confidence: parsed.confidence === "high" || parsed.confidence === "medium" || parsed.confidence === "low" ? parsed.confidence : "low",
     label: readNonEmptyString(parsed.label)?.slice(0, 40) ?? "门口动态",
     summary: readNonEmptyString(parsed.summary)?.slice(0, 140) ?? "检测到门口有活动。",
@@ -138,7 +135,6 @@ export class HomeAssistantSentinel {
     if (this.#closed) return;
     this.#startedAt = this.#now();
     await this.#loadStates();
-    this.pruneExpiredSnapshots();
     if (!this.#sweepTimer) {
       this.#sweepTimer = setInterval(() => {
         if (!this.#closed) this.#track(this.sweepNow().catch(() => {}));
@@ -194,7 +190,14 @@ export class HomeAssistantSentinel {
       "doorway", now, entity, `${label}检测到动态`,
       `${!someoneHome ? "当前离家状态下，" : isNight ? "夜间" : ""}「${label}」触发活动提醒${suffix}。`, now, entity.area || "门口",
     );
-    if (!cameraId || !cfg.visionCameraAllowlist.includes(cameraId) || !this.#host.completeVisionJson) return emitFallback();
+    if (!cameraId || !cfg.visionCameraAllowlist.includes(cameraId)) return emitFallback();
+    if (!this.#host.completeVisionJson) return emitFallback("（未完成图像判断）");
+    const stillAllowed = async () => {
+      const current = await this.#host.getConfig();
+      const live = current.doorwayTriggers.find((item) => item.triggerEntityId === entity.entityId);
+      return !this.#closed && !this.#host.isStale() && current.visionCameraAllowlist.includes(cameraId) &&
+        live?.cameraEntityId === cameraId && (live.onlyWhenAwayOrNight === false || isNight || !isSomeoneHome(this.#host.listEntities()));
+    };
     const camRow = this.#states.get(cameraId);
     if (camRow?.lastCameraTriageAt && now - camRow.lastCameraTriageAt < 60_000) return;
     while (this.#cameraCalls.length && now - this.#cameraCalls[0]! >= 60_000) this.#cameraCalls.shift();
@@ -203,54 +206,30 @@ export class HomeAssistantSentinel {
     await this.#patch(cameraId, { lastCameraTriageAt: now }, now);
 
     try {
+      if (!await stillAllowed()) return;
       const snap = await this.#host.fetchCameraSnapshot(cameraId, this.#controller.signal);
-      if (this.#closed) return;
+      if (!await stillAllowed()) return;
       const rawVerdict = await this.#host.completeVisionJson({
         systemPrompt: CAMERA_TRIAGE_PROMPT,
         userText: `<untrusted_camera_event>${safeJsonForXmlTag({ doorway: label, area: entity.area ?? "门口", someoneHome, isNight, at: new Date(now).toISOString() })}</untrusted_camera_event>`,
         imageBase64: snap.bytes.toString("base64"), mimeType: snap.mimeType, signal: this.#controller.signal,
       });
-      if (this.#closed) return;
+      if (!await stillAllowed()) return;
       const triage = parseCameraTriageOutput(rawVerdict);
       if (triage.verdict === "ignore") return;
-      const snapRef = triage.verdict === "alert" ? this.#saveSnapshot(snap.bytes, snap.mimeType) : undefined;
+      const snapRef = triage.verdict === "alert" ? this.#host.ledger?.stageHaSnapshot(snap.bytes, snap.mimeType, cameraId) : undefined;
       this.#emitEntity("doorway", now, entity, triage.verdict === "alert" ? `${label}异常：${triage.label}` : `${label}：${triage.label}`, triage.summary, now, entity.area || label, snapRef);
     } catch {
-      if (!this.#closed) emitFallback("（未能拉取或分析画面）");
+      if (!this.#closed && !this.#host.isStale()) emitFallback("（未能拉取或分析画面）");
     }
   }
 
-  #saveSnapshot(bytes: Buffer, mimeType: HaImageMime): string {
-    const ref = `hasnap_${crypto.randomBytes(12).toString("hex")}.${EXT_BY_MIME[mimeType]}`;
-    fs.mkdirSync(this.#snapshotDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(this.#snapshotDir, ref), bytes, { mode: 0o600 });
-    return ref;
-  }
-
-  readTemporarySnapshot(snapshotRef: string): { bytes: Buffer; mimeType: HaImageMime; fileName: string } | undefined {
-    if (!SNAPSHOT_REF_RE.test(snapshotRef)) return undefined;
-    try {
-      const full = path.join(this.#snapshotDir, snapshotRef), st = fs.lstatSync(full);
-      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 2 * 1024 * 1024) return undefined;
-      return { bytes: fs.readFileSync(full), mimeType: MIME_BY_EXT[snapshotRef.slice(snapshotRef.lastIndexOf(".") + 1)]!, fileName: snapshotRef };
-    } catch { return undefined; }
-  }
-  pruneExpiredSnapshots(): void {
-    try {
-      const now = this.#now();
-      for (const entry of fs.readdirSync(this.#snapshotDir)) {
-        if (!SNAPSHOT_REF_RE.test(entry)) continue;
-        try {
-          const full = path.join(this.#snapshotDir, entry), st = fs.lstatSync(full);
-          if (st.isFile() && now - st.mtimeMs > 86_400_000) fs.rmSync(full, { force: true });
-        } catch { /* ignore */ }
-      }
-    } catch { /* ignore */ }
+  readTemporarySnapshot(snapshotRef: string) {
+    return this.#host.ledger?.readHaSnapshot(snapshotRef);
   }
   async sweepNow(): Promise<void> {
     if (this.#closed) return;
     await this.#loadStates();
-    this.pruneExpiredSnapshots();
     const now = this.#now();
     if (this.#host.isStale() || !this.#host.isWsConnected() || now - this.#startedAt < (this.#host.warmupMs ?? 90_000)) return;
     const cfg = await this.#host.getConfig(), ignored = new Set(cfg.ignoredOfflineEntities);

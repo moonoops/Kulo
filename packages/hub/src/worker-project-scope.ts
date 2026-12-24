@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { ProjectRecord, TicketRecord } from "@kulo/protocol";
+import { KuloStateDoc } from "./state.js";
+import { memberTicketInScope } from "./workspace-binding.js";
 import { hasValidProjectGrant } from "./main-brain-scope.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 
@@ -24,6 +26,7 @@ export function matchesWorkerProjectGrant(projects: Readonly<KuloProjectsState> 
 }
 
 export async function isWorkerProjectGrantCurrent(tx: Pick<Tx, "doc">, t: Ticket): Promise<boolean> {
+  if ((t.executionVersion !== undefined || t.memberExecution) && !memberTicketInScope(await tx.doc(KuloStateDoc), t)) return false;
   return t.projectId === undefined || matchesWorkerProjectGrant(await tx.doc(KuloProjectsDoc), t);
 }
 

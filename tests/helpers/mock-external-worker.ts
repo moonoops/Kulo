@@ -2,7 +2,7 @@ import type { KuloHub } from "@kulo/hub";
 import { EnvManager } from "../../packages/env/src/bridge.js";
 import type {
   AgentTaskKind, ExternalAgentBinding, ExternalAgentKind, ExternalAgentRequest, ExternalAgentResponse,
-  ExternalAgentRun, ExternalClientConnection, RolePreset, StagedWorkspaceDiffSummary,
+  ExternalAgentRun, ExternalClientConnection, MAIN_BRAIN_SUPPORTED_KINDS, RolePreset, StagedWorkspaceDiffSummary,
 } from "@kulo/protocol";
 import { vi } from "vitest";
 import { registerCleanup } from "./temp-env.js";
@@ -20,6 +20,8 @@ export interface MockExternalRunHelpers {
 
 export interface InstallMockExternalWorkerOptions {
   kind?: ExternalAgentKind;
+  /** Opt in only when the mock represents a client that confirmed the requested model. */
+  confirmSelectedModel?: boolean;
   envId?: string;
   onRun?: (h: MockExternalRunHelpers) => void | Promise<void>;
   onCancel?: (run: ExternalAgentRun) => void;
@@ -38,6 +40,15 @@ export function defaultMockExternalClient(opts: {
     verifiedAt: opts.verifiedAt ?? 1_700_000_000_000, updatedAt: 1_700_000_000_000,
     models: [{ id: "mock-model-default", name: "Mock Default", isDefault: true, efforts: ["low", "medium", "high"], effortCapability: "supported" }],
     capabilities: { resume: true, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" },
+  };
+}
+
+/** Synthetic verified chat connection, separate from legacy worker-only fixtures. */
+export function mockChatClient(kind: typeof MAIN_BRAIN_SUPPORTED_KINDS[number] = "codex", envId = "local"): ExternalClientConnection {
+  const client = defaultMockExternalClient({ kind, envId });
+  return {
+    ...client, version: "1.2.3", ...(kind === "codex" ? { accountRef: "c".repeat(64) } : {}),
+    capabilities: { ...client.capabilities!, mainBrain: true },
   };
 }
 
@@ -148,6 +159,7 @@ export function installMockExternalWorker(hubOrOpts?: KuloHub | InstallMockExter
 
     const run: ExternalAgentRun = {
       id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+      ...(opts.confirmSelectedModel && req.modelId ? { confirmedModelId: req.modelId } : {}),
       sessionId: req.sessionId ?? `mock-sess-${req.taskId}-${req.runEpoch}`, state: "running",
       phase: "investigating", text: "", events: [{ sequence: 1, at: Date.now(), type: "state", text: "Task accepted" }],
       permissions: [], nextSequence: 2, quiescent: false,

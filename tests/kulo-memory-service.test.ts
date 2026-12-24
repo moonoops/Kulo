@@ -76,10 +76,11 @@ import {
 } from "../packages/hub/src/working-memory.js";
 import { makeTopicSummary } from "./helpers/domain-fixtures.js";
 import {
-  collectContextTools, contentText, createHubFixture, createProjectAndDispatch, createScriptedModels,
+  collectContextTools, configureFauxBackground, contentText, createHubFixture, createScriptedModels,
   extractSystemText, sendAndWait, textTurn, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { registerCleanup, useTempDir, waitFor, withSqliteDb, writeFile } from "./helpers/temp-env.js";
 
 const BG = BACKGROUND_CONTEXT;
@@ -668,7 +669,7 @@ describe("Stage 3 & 4: Working Memory Ledger, Flush & Revocation", () => {
 
     const uid = await hub.rootConversation.commit(async (tx) => Number((await tx.appendEntry(UserEntry,
       hub.rootConversation.id, { model: [{ role: "user", content: "use zh with paths", timestamp: Date.now() }] })).id), BG);
-    vi.spyOn(hub.ambientModel, "willUseCloudModel").mockResolvedValue(false);
+    await configureFauxBackground(hub);
     vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockResolvedValueOnce(S({ items: [{ category: "decision",
       summary: "全局规则：附路径", anchorEntryId: uid, scope: "global" }, { category: "fact", summary: "port 8181", anchorEntryId: uid,
       scope: "local" }] }));
@@ -693,7 +694,7 @@ describe("Stage 3 & 4: Working Memory Ledger, Flush & Revocation", () => {
     const ambient = new AmbientModelService({
       stateDir: useTempDir("kulo-s3-cap-"), models: cloud.models, defaultModel: () => ({ provider: "cloud-t",
         modelId: "m1" }),
-      persistedConfig: async () => ({ mode: "default-model", revision: 1 }), saveConfig: async () => {}, redact: (t) => t,
+      persistedConfig: async () => ({ mode: "kulo-provider", providerId: "cloud-t", modelId: "m1", revision: 1 }), saveConfig: async () => {}, redact: (t) => t,
     });
     registerCleanup(() => ambient.close());
     await rej(ambient.completeZeroToolJson({ systemPrompt: "json", userContent: "x", allowCloudFallback: false }),
@@ -730,14 +731,15 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
       buildExternalAgentRunRequest({ ticket, runEpoch: 1, runId: "r:1", isResumingNativeSession: false, materialized: [],
         hasConnections: false, memoryEnabled: true, envCapabilities: ["external-agents", CAP_DISP], ...over });
     const req1 = mkRun();
-    mo(req1, { taskTools: false, readOnly: true,
-      developerInstructions: "Read-only mode: delegated task from Kulo. Reply directly without modifying files." });
+    mo(req1, { taskTools: false, readOnly: true });
+    has(req1.developerInstructions!, "Do not delegate or start new work.");
+    has(req1.developerInstructions!, "Read-only mode: reply directly without modifying files.");
     is(req1.memoryEnabled, undefined);
     has(req1.prompt, 'Goal: Respond to: "叮咚鸡 叮咚鸡"');
 
     const legReq = mkRun({ envCapabilities: ["external-agents"] });
     is(legReq.developerInstructions, undefined);
-    expect(legReq.prompt).toMatch(/^Read-only mode:/);
+    expect(legReq.prompt.startsWith(req1.developerInstructions!)).toBe(true);
 
     const req2 = mkRun({
       ticket: mkTkt({ runEpoch: 2, externalExecution: { ...ticket.externalExecution!, sessionId: "native-1" } }),
@@ -764,8 +766,9 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
         experimental: true }, workspaceMode: "staged", instructions: defExtPrompt("zh-CN"), allowSubagents: true },
     });
     const gReq = mkRun({ ticket: grokT, projectName: "Moco", hasConnections: true });
-    mo(gReq, { taskTools: false, allowSubagents: false,
-      developerInstructions: "Delegated task from Kulo. Reply directly with your findings or answer." });
+    mo(gReq, { taskTools: false, allowSubagents: false });
+    has(gReq.developerInstructions!, "Do not delegate or start new work.");
+    has(gReq.developerInstructions!, "Reply with your findings or answer.");
     eq([gReq.memoryEnabled, gReq.hasConnections], [undefined, undefined]);
     has(formatWorkerInitialPrompt(grokT), "directly in your final response");
     noSec(formatExternalAgentFollowUpPrompt({ ticket: grokT, followUp: "go", taskTools: false }), "kulo_task_report");
@@ -785,17 +788,16 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
     expect(fs.existsSync(j(gReg.scratchRoot, "T-0023/staged"))).toBe(false);
 
     const seenReqs: ExternalAgentRequest[] = [];
-    const ext = defaultMockRolesAndClients({ includeReadOnly: true });
-    const roles = Object.fromEntries(
-      Object.entries(ext.roles).map(([id, role]) => [id, { ...role, dispatchPolicy: undefined }]),
-    );
-    const fx = await createHubFixture({
-      enableLocalEnv: true,
-      config: { roles, externalClients: ext.externalClients },
-    });
+    const fx = await createHubFixture({ enableLocalEnv: true });
+    const scout = await saveFixtureMember(fx.hub, "Scout");
+    const scopeErrors: string[] = [];
     installMockExternalWorker(fx.hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun: async (run) => {
         seenReqs.push(run.req);
+        await run.callHubTool(fx.hub, "kulo_memory_recall", { query: "t" }).then(
+          () => scopeErrors.push("allowed"), err => scopeErrors.push(err.code ?? "unknown"),
+        );
         if (run.req.taskTools !== false) {
           await run.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "ok" });
         } else {
@@ -805,18 +807,23 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
       },
     });
     await waitForTicketStatus(fx.hub, (await fx.hub.dispatchTicket({ commandId: "sk-ug", title: "U", goal: "g", scope: "s",
-      role: "scout" })).id, "ready");
-    await waitForTicketStatus(fx.hub, (await createProjectAndDispatch(fx.hub, j(fx.dir, "repo"), { tag: "sk-gr",
-      role: "scout" })).card.id, "ready");
+      memberId: scout.id, workspaceMode: "read_only" })).id, "ready");
+    const workspaceDir = j(fx.dir, "repo");
+    fs.mkdirSync(workspaceDir);
+    const project = await fx.hub.projects.create({ commandId: "p-sk-gr", name: "Scout project", deviceId: "local", workspaceDir });
+    await waitForTicketStatus(fx.hub, (await fx.hub.dispatchTicket({ commandId: "sk-gr", title: "G", goal: "g", scope: "s",
+      projectId: project.id, memberId: scout.id, workspaceMode: "read_only" })).id, "ready");
     is(seenReqs.length, 2);
     const ugReq = seenReqs[0] as Extract<ExternalAgentRequest, { operation: "run" }>;
     const grReq = seenReqs[1] as Extract<ExternalAgentRequest, { operation: "run" }>;
+    expect([ugReq.readOnly, grReq.readOnly]).toEqual([true, true]);
     noSec(`${ugReq.developerInstructions ?? ""}\n${ugReq.prompt}`, "Shared Project Memory");
-    has(grReq.developerInstructions ?? "", "Shared Project Memory");
+    noSec(`${grReq.developerInstructions ?? ""}\n${grReq.prompt}`, "Shared Project Memory");
+    expect(scopeErrors).toEqual(["external_memory_unavailable", "external_memory_unavailable"]);
     eq([
       ugReq.enabledMcpTools?.includes("kulo_memory_recall") ?? false,
       grReq.enabledMcpTools?.includes("kulo_memory_recall") ?? false,
-    ], [false, true]);
+    ], [false, false]);
   });
 });
 
@@ -989,14 +996,14 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
     for (const temporal of ["2023", "2026", "2023-05-30", "2023/05/30", "2026-12-10t14:54:40-07:00", "05/30/2023", "14:54:40", "08:00"]) {
       is(isTemporalMemoryToken(temporal), true);
     }
-    for (const nonTemporal of ["8080", "18742", "1883", "0.2.15", "1.2.10", "10.0.1.50", "t-0042", "src/hub.ts", "c++"]) {
+    for (const nonTemporal of ["8080", "18742", "1883", "0.2.15", "1.2.10", "192.168.1.50", "t-0042", "src/hub.ts", "c++"]) {
       is(isTemporalMemoryToken(nonTemporal), false);
     }
     const idents = extractMemoryIdentifiers(
-      "[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac (mac-1)]\nCurrent date: 2023/05/30 (Tue) 12:34\nCheck 2023-05-30 and 2023 logs on port 8080, v0.2.15, T-0042, packages/hub/src/hub.ts, 10.0.1.50, c++",
+      "[2026-12-10 14:54:40 (Thu, UTC+08:00) | 发消息设备: Mac (mac-1)]\nCurrent date: 2023/05/30 (Tue) 12:34\nCheck 2023-05-30 and 2023 logs on port 8080, v0.2.15, T-0042, packages/hub/src/hub.ts, 192.168.1.50, c++",
     );
     for (const bad of ["2026", "2023", "2023-05-30", "2023/05/30", "14:54:40", "08:00", "mac-1"]) expect(idents).not.toContain(bad);
-    for (const keep of ["8080", "v0.2.15", "t-0042", "packages/hub/src/hub.ts", "10.0.1.50", "c++"]) expect(idents).toContain(keep);
+    for (const keep of ["8080", "v0.2.15", "t-0042", "packages/hub/src/hub.ts", "192.168.1.50", "c++"]) expect(idents).toContain(keep);
 
     const kuloEntry = {
       id: 9 as never, kind: KuloUserEntry.kind,
@@ -1071,6 +1078,9 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
       dispatch({ scopeKind: "main", allowSubagents: false, envId: "local", conversationId: cid, turnToken: "tok", name: "kulo_memory", args });
 
     // 1. Scoped retain writes real topicId + numeric conversationId + projectId directly to built-in memory.
+    mo(await call({ action: "recall", query: "no existing record" }), {
+      count: 0, results: [], hint: expect.stringContaining("unknown"),
+    });
     const retTopic = await call({ action: "retain", content: "Alpha prefers oat milk latte", scope: "topic" });
     const retProj = await call({ action: "retain", content: "Alpha uses pnpm 11 in repo" });
     mo([retTopic, retProj], [

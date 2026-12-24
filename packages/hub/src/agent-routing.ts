@@ -1,4 +1,5 @@
 import * as P from "@kulo/protocol";
+import { memberBindingBlock } from "./workspace-binding.js";
 import { KuloHttpError } from "./core/errors.js";
 import { cloneJson } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -290,7 +291,7 @@ function aliases(roles: Roles, clients?: Clients): Alias[] {
   return [...names.values()].sort((a, b) => b.text.length - a.text.length);
 }
 
-function unquotedText(text: string, names: readonly { text: string }[]) {
+export function unquotedText(text: string, names: readonly { text: string }[]) {
   const exact = new Set(names.map((n) => canonical(n.text)));
   const stripped = text
     .replace(/```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\n]*`/g, " ")
@@ -480,7 +481,7 @@ export function extractAgentDispatchIntent(
 }
 
 function isValidIntent(value: unknown, strict: boolean): value is P.AgentDispatchIntent {
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.targets) || value.targets.length > 16 || (strict && !value.targets.length)) return false;
+  if (!isRecord(value) || value.version !== 1 || (value.sequential !== undefined && typeof value.sequential !== "boolean") || !Array.isArray(value.targets) || value.targets.length > 16 || (strict && !value.targets.length)) return false;
   const okStr = (v: unknown, max: number) => (strict ? validName(v, max) : typeof v === "string" && Boolean(v.trim()) && v.length <= max);
   return !value.targets.some((t) =>
     !isRecord(t) || !okStr(t.name, 200) || (t.agentId !== undefined && !okStr(t.agentId, 200)) ||
@@ -801,8 +802,9 @@ export function capturedAgentIntent(value: unknown): P.AgentDispatchIntent | und
 }
 
 export function evaluateTicketAgentBlock(
-  t: Readonly<P.TicketRecord>, roles: Roles, clients?: Clients, lang?: P.KuloLanguage,
+  t: Readonly<P.TicketRecord>, roles: Roles, clients?: Clients, lang?: P.KuloLanguage, model?: P.PublicModelGatewayConfig,
 ): string | undefined {
+  if (t.executionVersion !== undefined || t.memberExecution) return memberBindingBlock(t, clients, model);
   if (!t.externalExecution) return undefined;
   const role = resolveRoleOrDirectClient(t.role, roles, clients, lang);
   if (!role) return "原任务绑定的 Agent 已被移除，请明确选择其他 Agent 后新建任务。";
@@ -829,10 +831,19 @@ export function evaluateTicketAgentBlock(
 }
 
 export function assertExactWorkerAccess(
-  t: Readonly<P.TicketRecord>, settings: { roles: Roles; externalClients?: Clients } | undefined,
+  t: Readonly<P.TicketRecord>, settings: { roles: Roles; externalClients?: Clients; model?: P.PublicModelGatewayConfig } | undefined,
   env: P.EnvNodeDescriptor | undefined, requireConfirmation = false,
 ) {
   const e = t.externalExecution;
+  if (t.executionVersion !== undefined || t.memberExecution) {
+    const block = memberBindingBlock(t, settings?.externalClients, settings?.model);
+    if (block) throw new WorkerModelError(409, "member_binding_changed", block);
+    if (e?.modelRequirement) {
+      requireWorkerModelDevice(env, t.envId);
+      if (requireConfirmation && e.confirmedModelId !== e.modelRequirement.modelId) throw new WorkerModelError(409, "external_model_changed", "执行型号未确认。");
+    }
+    return;
+  }
   if (e?.modelRequirement === undefined) {
     if (t.delegation && (!settings?.roles || evaluateTicketAgentBlock(t, settings.roles, settings.externalClients))) {
       throw new WorkerModelError(409, "worker_binding_changed", "执行客户端或原任务授权已变化，请核对后再继续。");

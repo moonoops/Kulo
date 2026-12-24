@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { chmod, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +13,7 @@ import {
   type AppleHealthTimeseriesSample, type AppleHealthWorkoutHrSeries, type AppleHealthWorkoutInputV2,
 } from "@kulo/protocol";
 import { SqliteDb } from "../core/sqlite-db.js";
+import { isProtectedDatabase, registerDataKey } from "../core/protected-sqlite.js";
 import { HealthCodeError, parseJsonVal, untilAborted } from "./apple-health-schema.js";
 
 export interface AppleHealthImportLimits {
@@ -75,6 +76,7 @@ interface ImportOptions {
   limits?: Partial<AppleHealthImportLimits>;
 }
 export interface HealthImportWorkerInput {
+  stagingKey?: Uint8Array;
   input: string; stagedPath: string; clearedAt: number; limits: AppleHealthImportLimits;
   metrics: typeof APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2; bodyMetrics: typeof APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2;
 }
@@ -230,12 +232,19 @@ export class AppleHealthImportManager {
       Object.assign(job, { status: "running", updatedAt: Date.now() });
       accept({ ...job });
       const stagedPath = path.join(dir, "staged.sqlite");
-      await parseInWorker({
-        input, stagedPath, clearedAt: clearState.clearedAt, limits: this.#limits,
-        metrics: APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2, bodyMetrics: APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2,
-      }, signal, (count) => Object.assign(job, { progressRecords: count, updatedAt: Date.now() }));
-      signal.throwIfAborted();
-      Object.assign(job, await this.#options.publish(stagedPath, clearState.clearEpoch, signal));
+      // Never give the parser the Hub data key. Its temporary database is
+      // readable only for the lifetime of this import.
+      const stagingKey = isProtectedDatabase(path.join(this.#options.stateDir, "health.sqlite")) ? randomBytes(32) : undefined;
+      const release = stagingKey && registerDataKey(dir, stagingKey);
+      try {
+        await parseInWorker({
+          input, stagedPath, stagingKey, clearedAt: clearState.clearedAt, limits: this.#limits,
+          metrics: APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2, bodyMetrics: APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2,
+        }, signal, (count) => Object.assign(job, { progressRecords: count, updatedAt: Date.now() }));
+        await rm(input);
+        signal.throwIfAborted();
+        Object.assign(job, await this.#options.publish(stagedPath, clearState.clearEpoch, signal));
+      } finally { release?.(); stagingKey?.fill(0); }
       outcome = "succeeded";
     } catch (err) {
       const cause = signal.aborted ? signal.reason : err;

@@ -10,6 +10,7 @@ import { invalidateClientVerification, sameClientBinding, withoutAccountRef } fr
 import { supportsKeylessLocalModel } from "./local-model-endpoint.js";
 import * as PC from "./provider-connections.js";
 import * as SR from "./settings-roles.js";
+import { oauthAccountBase } from "./subscription-accounts.js";
 
 export { allowedThinkingWireValuesForApi, clampInt, settingsErr, SettingsUpdateError } from "./provider-connections.js";
 export { bindingFromExternalClient, parseMainBrainConfig, syncExternalClientsInSettings, validateMainBrainConfig } from "./settings-roles.js";
@@ -228,7 +229,7 @@ function sanitizeSubscriptionModels(raw: unknown): Record<string, P.CustomModelC
   if (!isRecord(raw) || (Object.getPrototypeOf(raw) !== Object.prototype && Object.getPrototypeOf(raw) !== null)) err("订阅模型配置必须按供应商分组。");
   const groups: Record<string, P.CustomModelConfig[]> = {};
   for (const [pid, entries] of Object.entries(raw)) {
-    const provider = SUB_PROVIDERS.get(pid);
+    const provider = SUB_PROVIDERS.get(oauthAccountBase(pid) ?? pid);
     if (!provider) err(`不支持的订阅供应商「${pid}」。`);
     if (!Array.isArray(entries) || entries.length > 1000) err("订阅模型列表无效或超过数量上限。");
     const seen = new Set<string>();
@@ -279,6 +280,7 @@ function sanitizeCustomProviders(raw: unknown): P.CustomProviderConfig[] {
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) || id === PC.KULO_GATEWAY_PROVIDER_ID) {
       err(`自定义提供商 ID "${id}" 格式非法（仅限小写字母、数字、-、_，且不可为 kulo-gateway）。`);
     }
+    if (oauthAccountBase(id)) err("自定义提供商不能使用订阅连接的 ID。");
     if (seen.has(id)) err(`自定义提供商 ID "${id}" 重复。`);
     seen.add(id);
     const api = String(o.api ?? "openai-completions").trim() as P.CustomProviderApi;
@@ -502,6 +504,38 @@ function updateModelBlock(doc: KuloDurableSettings, val: Record<string, unknown>
   const mainBrainKind = mainBrain ? P.parseMainBrainProviderId(mainBrain.provider) : undefined;
   const mainBrainLabel = (mainBrainKind && P.EXTERNAL_CLIENT_KIND_LABELS[mainBrainKind]) || mainBrain?.provider || "MainBrain";
   return mainBrain ? `更新主对话模型（${mainBrainLabel}/${mainBrain.modelId}）` : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
+}
+
+// Connections still share the roles revision with older clients. Saving a
+// connection never requires a preset, validates an unrelated preset or wakes it.
+export function applyExternalClientUpdate(
+  doc: KuloDurableSettings, expectedRev: number, id: string, client: P.ExternalClientConnection | undefined, summary: string,
+) {
+  if (doc.revisions.roles !== expectedRev) err("连接配置已变动，请刷新后重试。", 409);
+  if (client && (client.id !== id || !id || (client.accountRef !== undefined &&
+      (client.kind !== "codex" || !P.isExternalAccountRef(client.accountRef) || !client.version?.trim())))) err("客户端验证信息无效。");
+  const previousState = captureState(doc);
+  const clients = { ...doc.externalClients };
+  if (client) clients[id] = PC.clonePlain(client);
+  else delete clients[id];
+  if (Object.keys(clients).length) doc.externalClients = clients;
+  else delete doc.externalClients;
+  // Old unfinished tickets retain their pinned executor. Mirror revocation
+  // and detachment so a later migration cannot restore an obsolete binding.
+  for (const r of Object.values(doc.roles)) {
+    if (!r.external || (r.externalClientId?.trim() || P.externalClientConnectionId(r.external)) !== id) continue;
+    if (!client) {
+      for (const k of ["external", "externalClientId", "dispatchPolicy", "modelId", "provider", "serviceTier"] as const) delete r[k];
+      r.thinkingLevel = "auto";
+      r.enabled = false;
+    } else {
+      r.externalClientId = id;
+      r.external = SR.bindingFromExternalClient(client);
+      if (!client.verifiedAt || !P.isStableExternalAgentBinding(client)) r.enabled = false;
+    }
+  }
+  doc.revisions.roles += 1;
+  rememberSnapshot(doc, { revision: ++doc.globalRevision, block: "roles", summary, savedAt: Date.now(), previousState });
 }
 
 export function applySettingsBlockUpdate(

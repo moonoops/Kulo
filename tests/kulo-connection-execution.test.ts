@@ -43,7 +43,8 @@ import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
 import { collectContextTools, createHubFixture, reportTurn, textTurn,
   toolResults, toolResultText, toolTurn, waitForTicketStatus, } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createDeferred, createGate, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -165,8 +166,7 @@ describe("trusted HTTP & SSH execution", () => {
     eq([3, 4, 5].map((i) => hdr(i, "Content-Type")),
       ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"],);
     fm.mockResolvedValueOnce(new Response("x".repeat(200_000), { status: 401 }));
-    const bnd = await runH({});
-    eq([bnd.output.length, bnd.status], [128_000, 401]);
+    await rej(runH({}), { code: "connection_http_response_too_large", status: 413, details: { upstreamStatus: 401 } });
     fm.mockRejectedValueOnce(new Error("echoed s-key"));
     await rThr(runH({}), "连接请求未完成");
     const ac = new AbortController();
@@ -493,9 +493,6 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       scan: vi.fn(async () => ({ fingerprint: "SHA256:wf", lines: [] })), trust: vi.fn(async () => {}), execute,
     };
     const mgr = new KuloConnections({ stateDir, vault, executor, applications: apps, platform: "darwin" });
-    const { roles: extRoles, externalClients: extClients } = defaultMockRolesAndClients({ includeReadOnly: true });
-    extRoles.coder = { ...extRoles.coder!, dispatchPolicy: undefined };
-    extRoles.scout = { ...extRoles.scout!, dispatchPolicy: undefined };
     const transcripts: string[] = [];
     let onMain: (c: TranscriptContext) => ReturnType<typeof textTurn> | Promise<ReturnType<typeof textTurn>> = () => textTurn("ok");
     let onWorker: (run: MockExternalRunHelpers) => void | Promise<void> = async (run) => {
@@ -504,7 +501,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     };
     const f = await createHubFixture({
       prefix: "kwf-", modelId: "wf-m", enableLocalEnv: true,
-      config: { stateDir, maxConcurrentWorkers: 2, roles: extRoles, externalClients: extClients },
+      config: { stateDir, maxConcurrentWorkers: 2, roles: {}, externalClients: {} },
       hubInit: { connectionManager: mgr },
       respond: async (ctx) => {
         transcripts.push(js(ctx));
@@ -513,8 +510,9 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     });
     installMockExternalWorker(f.hub, { onRun: async (run) => { await onWorker(run); } });
     const conn = await mgr.save({ name: "API", kind: "api-key", url: "https://conn.example.test", secrets: { apiKey: CRED } });
+    const member = await saveFixtureMember(f.hub);
     const disp = (commandId: string, extra: Rec = {}) =>
-      f.hub.dispatchTicket({ role: "coder", commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
+      f.hub.dispatchTicket({ memberId: member.id, commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
     const waitSt = (id: string, st = "ready") => waitForTicketStatus(f.hub, id, st, 12_000);
     const reqOf = async (id: string) => (await mgr.snapshot()).requests.find((r) => r.ticketId === id || r.id === id);
     const safeCall = async (run: MockExternalRunHelpers, name: string, args: Rec) => {
@@ -551,7 +549,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       await f.safeCall(run, T.use, { connection_id: app.id, operation: "app", action: readId, params_json: "{}" });
       await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       run.finish("completed");
-    }, { role: "scout", connectionIds: [app.id] });
+    }, { workspaceMode: "read_only", connectionIds: [app.id] });
     hasEq(errs, oc({ ok: false }));
     is(vi.mocked(f.apps.execute).mock.calls.length, 1);
     const trAll = f.transcripts.join("\n");
@@ -563,7 +561,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       await f.safeCall(run, T.use, { connection_id: info.id, operation: "information", action: "read" });
       await run.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       run.finish("completed");
-    }, { role: "scout", connectionIds: [info.id] });
+    }, { workspaceMode: "read_only", connectionIds: [info.id] });
     has(f.transcripts.join("\n"), "不吃芹菜");
     const prot = await f.mgr.save({ kind: "custom", category: "credential", name: "凭据", secrets: { o: CRED } });
     const moved = await f.mgr.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" });

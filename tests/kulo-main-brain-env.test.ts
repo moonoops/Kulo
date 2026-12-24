@@ -1,3 +1,5 @@
+import { EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY } from "@kulo/protocol";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -70,6 +72,8 @@ import { buildProviderModelGroups, selectedDefaultProvider
 import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness,
   type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY } from "@kulo/protocol";
 import { createHubFixture, createScriptedModels, textTurn,
   toolTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
@@ -160,6 +164,27 @@ const mcpTxt = (res?: Record<string, unknown>) => (
       "";
 
 describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
+  it("counts per-call ACP reports only for the selected session and model, never context occupancy", async () => {
+    const acp = createFakeAcpPipe({
+      onTurn: turn => {
+        turn.emitUpdate({ sessionUpdate: "usage_update", used: 5000, size: 10000, cumulativeUsage: { totalTokens: 120000 } });
+        acp.emitUpdate({ sessionUpdate: "token_usage", usage: { totalTokens: 99999 } }, "another-session");
+        turn.emitUpdate({ sessionUpdate: "token_usage", model: CARB, usage: { totalTokens: 1000 } });
+        turn.emitUpdate({ sessionUpdate: "token_usage", usage: { inputTokens: -5, outputTokens: 10, totalTokens: 5 } });
+        turn.emitUpdate({ sessionUpdate: "token_usage", model: NEON, usage: {
+          totalTokens: 110, inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 15, thoughtTokens: 5,
+        } });
+        turn.emitUpdate({ sessionUpdate: "token_usage", usage: { totalTokens: 80 } });
+        done(turn, "OK");
+      },
+    });
+    const svc = mkSvc(td("kulo-usage-"), acp);
+    await svc.request({ ...runReq("mb-1", "usage-run", 1, "turn-1", "hello", "/"), modelId: NEON });
+    const { run } = await waitRun(svc, "usage-run");
+    expect(run.contextUsage?.usedTokens).toBe(5000);
+    expect(run.tokenUsage).toEqual({ input: 65, output: 10, cacheRead: 20, cacheWrite: 15, totalTokens: 190 });
+  });
+
   it("enforces noLocalClient, systemPrompt.append & permissions", async () => {
     const cwd = td("kulo-mb-drv-");
     for (const sessionId of [undefined, "sess-existing-1"]) {
@@ -194,7 +219,7 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
           acp.sent.find((m) => m.id === "term-1")?.error?.code, evs,], [
         expect.arrayContaining(["--agent", "kulo-main",
           "--include-default-customizations=false", "--gemini-dir"]),
-        { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        { fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { tokenUsage: {} } },
           { antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } }, -32601,
             -32601,
           expect.arrayContaining([{ type: "thought", text: "pondering..." },
@@ -334,16 +359,56 @@ describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
     eq([unauth.status, (((await rpc(2,
         "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ??
           []).map((t) => t.name),
-      ((await rpc(3, "tools/call", { name: "kulo_tasks",
-        arguments: { action: "stop" } })).body.error as { code?: number })?.code,
+      mcpTxt((await rpc(3, "tools/call", { name: "kulo_tasks",
+        arguments: { action: "stop" } })).body).includes("No action taken"),
           (await rpc(4, "tools/call",
         { name: "kulo_dispatch",
           arguments: { goal: "check repo", target_device: "macbook" } })).status,
-        mcpCalls,], [401, [...MAIN_BRAIN_MCP_TOOL_NAMES], -32602, 200,
+        mcpCalls,], [401, [...MAIN_BRAIN_MCP_TOOL_NAMES], true, 200,
       [{ scopeKind: "main", callId: expect.stringMatching(/^[0-9a-f]{64}$/), runId: "run-1", taskId: "mc-42", runEpoch: 3,
         cwd: "/tmp/mb", allowSubagents: false, conversationId: 42, turnToken: "tok-42",
           name: "kulo_dispatch",
         args: { goal: "check repo", target_device: "macbook" } }],]);
+
+    await rpc(5, "tools/call", {
+      name: "kulo_memory", arguments: { action: "history_search", query: "notes", limit: 30, role: "user" },
+    });
+    expect(mcpCalls.at(-1)?.args).toEqual({ action: "history_search", query: "notes", limit: 20, role: "user" });
+    for (const args of [{ action: "history_search", query: " " }, { action: "history_search", query: "trip", since: "2024-05-01" },
+      { query: "trip" }, { query: "trip", sort: "chronological" },
+      { query: "trip", after: "2025-01-01", before: "2025-06-01" },
+      { action: "history_search", query: "trip", sort: "newest" },
+      { action: "history_search", query: "trip", offset: 5 },
+      { action: "history_search", query: "trip", query_text: "other", after: "2025-01-01", limit: 20 },
+      { action: "history_search", query: "trip", sort: "chronological", sort_by: "date" },
+      { action: "recall", query: "trip", date: "2024-05-01" }]) {
+      const error = await rpc(6, "tools/call", { name: "kulo_memory", arguments: args });
+      expect(error.body.result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("No search was run") }] });
+    }
+    for (const field of ["limit", "length", "maxChars"]) {
+      const invalidRead = await rpc(7, "tools/call", {
+        name: "kulo_memory", arguments: { action: "history_read", ref: "a".repeat(40), offset: 0, [field]: 272 },
+      });
+      expect(invalidRead.body.result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("max_chars") }] });
+    }
+    for (const field of ["id", "source_ref"]) {
+      const reply = await rpc(8, "tools/call", { name: "kulo_memory", arguments: { action: "history_read", [field]: "b".repeat(40) } });
+      expect(reply.body.result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("as ref") }] });
+    }
+    expect(mcpCalls).toHaveLength(2);
+    const read = { action: "history_read", ref: "c".repeat(40), offset: 12 };
+    const typo = { ...read, maxChars: 150 };
+    expect(validateMainBrainToolArguments("kulo_memory", typo)).toBe(false);
+    for (const extra of [{ maxChars: -1 }, { maxChars: 6001 }, { maxChars: null }, { offset: 1.5 }, { ref: "bad" },
+      { limit: 10 }, { length: 10 }, { max_chars: 10 }, { query: "unknown" }, { extra: true }]) {
+      const res = await rpc(9, "tools/call", { name: "kulo_memory", arguments: { ...typo, ...extra } });
+      expect(res.body.error).toMatchObject({ code: -32602 });
+    }
+    expect(mcpCalls).toHaveLength(2);
+    const corrected = { ...read, max_chars: 150 };
+    await rpc(10, "tools/call", { name: "kulo_memory", arguments: corrected });
+    expect(mcpCalls).toHaveLength(3);
+    expect(mcpCalls.at(-1)).toMatchObject({ name: "kulo_memory", args: corrected });
 
     const req = runReq("mb-7", "r-e7", 7, "t-e7", "帮我记住暗号", "/",
       { systemPromptAppend: "ONLINE_DEVICES: macmini" });
@@ -471,7 +536,7 @@ describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
 
     const dRes = await call("kulo_dispatch",
       {goal: "Run tests\nNo regressions", target_device: "macbook",
-        project_id: "proj-1", agent: "codex-main", read_only: true, scope: "packages/hub/src",
+        project_id: "proj-1", member_id: "codex-main", read_only: true, scope: "packages/hub/src",
         acceptance: "passes", attachments: ["att_1", "att_2"],});
     const passed: DispSvc.DispatchTicketInput = dSpy.mock.calls[0]![0];
     eq([passed.originToolTaskId, passed.originConversationId,
@@ -479,9 +544,10 @@ describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
         [undefined, 5, false, true]);
     mo(passed,
       {originTurn: { conversationId: 5, inputEntryIds: [41, 42] }, title: "Run tests",
-        envId: "macbook", projectId: "proj-1", role: "codex-main", workspaceMode: "read_only",
+        envId: "macbook", projectId: "proj-1", memberId: "codex-main", workspaceMode: "read_only",
         scope: "packages/hub/src", acceptance: "passes", attachmentIds: ["att_1", "att_2"],});
     mo(dRes, { ticket: { id: "T-0042" } });
+    await rejC(call("kulo_dispatch", { goal: "Sneak", agent: "codex-main" }), "invalid_main_brain_tool_arguments");
     await rejC(call("kulo_dispatch", { goal: "Sneak", workspaceMode: "direct" }),
       "invalid_main_brain_tool_arguments");
 
@@ -602,7 +668,7 @@ describe("mainBrain settings backend & Web provider options", () => {
       modelId: " gemini-4-neon ", thinkingLevel: " xhigh " }), mbIso(NEON, "xhigh"));
     eq(parseMainBrainConfig({ provider: AG, modelId: NEON }), mbIso());
     eq(parseMainBrainConfig({ provider: "acp:hermes", modelId: "hermes-1" }),
-      { provider: "acp:hermes", modelId: "hermes-1", thinkingLevel: "medium", posture: "federated_os" });
+      { provider: "acp:hermes", modelId: "hermes-1", thinkingLevel: "medium", posture: "isolated_brain" });
     for (const bad of [AG, [], mb("gpt-5", "medium", "openai"), mb("gpt-5", "medium", "acp:codex"),
       mb(""), mb("   "), mb("bad\nmodel"), mb(NEON, ""), mb(NEON, "auto"), mb(NEON, "bad level!"),
       { provider: AG, modelId: NEON, thinkingLevel: null },
@@ -744,7 +810,7 @@ const cardSpec = (actionId: string) => ({root: "root",
 const compEnv = (id: string, name: string, rootDir: string, kind: "local" | "reverse-ws" = "local",
     online = true): EnvNodeDescriptor => makeEnvDescriptor({
     id, name, kind, rootDir, online, platform: process.platform === "win32" ? "win32" : "darwin",
-    capabilities: ["shell", "files", "worker-isolation", "trusted-host-v1"],});
+    capabilities: ["shell", "files", "worker-isolation", "trusted-host-v1", EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY],});
 const mkCli = (kind: "codex" | "antigravity", envId = "local") =>
   ({ id: `${kind}:${envId}`, kind, envId, label: kind, verifiedAt: Date.now(),
     command: kind }) as unknown as ExternalClientConnection;
@@ -923,49 +989,44 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
     const localEnv = compEnv("local", "MacMini", td("kulo-b4-l-"), "local");
     const envs = [localEnv, compEnv("macbook", "MacBookPro", td("kulo-b4-m-"), "reverse-ws")];
     const codexC = mkCli("codex");
-    const directId = directExternalClientRoleId(codexC.id);
+    const directId = "member-codex-1";
     const activeRoles: Record<string, RolePreset> = {
       coder: { id: "coder", label: "Coder", prompt: "code", enabled: true,
         dispatchPolicy: { defaultFor: ["coding"] } } as RolePreset,
       researcher: { id: "researcher", label: "Researcher", prompt: "research",
         enabled: true } as RolePreset,};
     const baseP = { commandId: "cmd-plan", title: "Inspect", goal: "Inspect",
-      scope: "Read", role: directId, taskKind: "coding" as const, envId: "local" };
+      scope: "Read", memberId: directId, taskKind: "coding" as const, envId: "local" };
     const sender = { source: undefined, targetDeviceId: undefined, requestId: undefined,
       text: "帮我看一下代码" };
     const getEnv = (id: string) => envs.find((e) => e.id === id);
     const domain = resolveDispatchDomain({ params: baseP, sender, dispatchSource: {},
       inputAttachmentIds: [], priorUserTurns: [], envs, activeRoles, getEnvDescriptor: getEnv });
     const planArgs = {domain, inputs: [], dispatchSource: {}, envs, localEnvId: "local",
-      localEnv, activeRoles,
-      activeExternalClients: { [codexC.id]: codexC }, getEnvDescriptor: getEnv,
+      localEnv, getEnvDescriptor: getEnv,
       isLocalEnv: (id: string) => id === "local", pickDefaultWorkerEnvId: () => "local",};
 
     const directPlan = resolveDispatchAgentAndEnv({ ...planArgs,
+      member: { routing: { role: directId, source: "orchestrator" }, externalBinding: codexC },
       params: { ...baseP, originTurn: { conversationId: 1, inputEntryIds: [10] } },
       modelDispatch: true, sender });
     eq([directPlan.routing, directPlan.routingEnv],
       [expect.objectContaining({ role: directId, source: "orchestrator" }), "local"]);
     const manual = resolveDispatchAgentAndEnv({ ...planArgs, params: baseP,
+      member: { routing: { role: directId, source: "manual" }, externalBinding: codexC },
       modelDispatch: false, sender: { ...sender, text: undefined } });
     eq([manual.routing, manual.routingEnv],
       [expect.objectContaining({ role: directId, source: "manual" }), "local"]);});
 
   it("enforces upload scope, agent intent, sender routing & guards", async () => {
-    const codexC = mkCli("codex");
-    const macClaudeC = { id: "claude-code:macbook", kind: "claude-code", envId: "macbook", label: "claude-code", verifiedAt: Date.now(), updatedAt: Date.now() } as unknown as ExternalClientConnection;
-    const directId = directExternalClientRoleId(codexC.id);
-    const codexRole = { id: "codex-worker", label: "Codex", prompt: "Use codex",
-      enabled: true, externalClientId: codexC.id, dispatchPolicy: { defaultFor: ["coding"] },
-        external: { kind: "codex", envId: "local", command: "codex",
-      verifiedAt: Date.now() } } as unknown as RolePreset;
-    const macRole = { id: "mac-worker", label: "MacClaude", prompt: "Use claude on macbook",
-      enabled: true, externalClientId: macClaudeC.id, dispatchPolicy: { defaultFor: ["coding"] },
-        external: { kind: "claude-code", envId: "macbook", command: "claude",
-      verifiedAt: Date.now() } } as unknown as RolePreset;
-    const fx = await createHubCtx({ roles: { "codex-worker": codexRole, "mac-worker": macRole },
-      externalClients: { [codexC.id]: codexC, [macClaudeC.id]: macClaudeC } });
+    const fx = await createHubCtx({ roles: {}, externalClients: {} });
     const { hub, ticketDispatch: tdSvc } = fx;
+    hub.envManager.getEnvDescriptor("local")!.capabilities.push(
+      "external-agents", EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY);
+    hub.envManager.getEnvDescriptor("macbook")!.capabilities.push("external-agents");
+    const codex = await saveFixtureMember(hub, "Codex", "codex");
+    const mac = await saveFixtureMember(hub, "MacClaude", "claude-code", "macbook");
+    fx.liveSettings.hydrate(structuredClone((await hub.harness.snapshot(KuloSettingsDoc, ctx))!));
     const ctrl = fx.makeControl();
     const dMod = (cmd: string, cid: number, ids: number[],
       ex: Record<string, unknown> = {}) =>
@@ -984,10 +1045,6 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       });
       return conv;
     };
-    const orphan = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
-    await rejC(dMan("missing-origin", 999999, { role: "codex-worker" }), "topic_deleted", 404);
-    await rejC(dMan("orphan-origin", Number(orphan.id), { role: "codex-worker" }), "topic_deleted", 404);
-
     const [convA, convB] = [await newC(), await newC()];
     const [cidA, cidB] = [Number(convA.id), Number(convB.id)];
     const entryB = await appendU(convB, "请分析附件里的日志", "rb-1");
@@ -1000,15 +1057,15 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
     await rejC(dMod("up-f", cidB, [entryB], { attachmentIds: [forUp.id] }),
       "attachment_forbidden", 403);
     expect((await dMod("up-o", cidB, [entryB],
-      { attachmentIds: [ownUp.id], role: "codex-worker" })).ticket.id).toMatch(/^T-/);
-    expect((await dMan("up-m", cidB, { attachmentIds: [forUp.id], role: "codex-worker" })).id).toMatch(/^T-/);
+      { attachmentIds: [ownUp.id], memberId: codex.id })).ticket.id).toMatch(/^T-/);
+    expect((await dMan("up-m", cidB, { attachmentIds: [forUp.id], memberId: codex.id })).id).toMatch(/^T-/);
 
     const conv = hub.rootConversation;
     const cid = Number(conv.id);
     const e1 = await appendU(conv, "check build log", "ri-1");
-    const modDir = await dMod("uninv", cid, [e1], { role: directId });
+    const modDir = await dMod("uninv", cid, [e1], { memberId: codex.id });
     eq([modDir.ticket.role, (await snapSt(hub))?.tickets[modDir.ticket.id]?.agentAssignment?.source],
-      [directId, "orchestrator"]);
+      [codex.id, "orchestrator"]);
     await wf(async () => (await snapSt(hub))?.tickets[modDir.ticket.id]?.activeTaskId === undefined ? true : undefined);
     await editDoc(hub, KuloStateDoc, (st) => {
       const t = (st as KuloDurableState).tickets[modDir.ticket.id]!;
@@ -1019,19 +1076,20 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       t.latestReport = { state: "ready", summary: t.inlineResult.summary, at: Date.now() };
       t.finalRelay = { runEpoch: t.runEpoch, taskId: 9, key: workerRelayKey(t), state: "inline" };
     });
-    is((await dMod("uninv", cid, [e1], { role: directId })).inlineDelivery?.summary, "inline-only");
+    is((await dMod("uninv", cid, [e1], { memberId: codex.id })).inlineDelivery?.summary, "inline-only");
     await editDoc(hub, KuloStateDoc, (st) => { st.tickets[modDir.ticket.id].runEpoch++; });
-    await rejC(dMod("uninv", cid, [e1], { role: directId }), "ticket_relay_expired", 409);
-    const manDir = await dMan("man-dir", cid, { role: directId });
+    await rejC(dMod("uninv", cid, [e1], { memberId: codex.id }), "ticket_relay_expired", 409);
+    const manDir = await dMan("man-dir", cid, { memberId: codex.id });
     eq([manDir.role, (await snapSt(hub))?.tickets[manDir.id]?.agentAssignment?.source],
-      [directId, "manual"]);
+      [codex.id, "manual"]);
 
     const e2 = await appendU(conv, "请用 Codex 重构登录", "ri-2");
     await appendU(conv, "chat only", "ri-3");
-    const routed = await dMod("exp-cdx", cid, [e2], { role: "coder" });
-    is(routed.ticket.role, "codex-worker");
+    await rejC(dMod("wrong", cid, [e2], { memberId: mac.id }), "assignment_conflict", 409);
+    const routed = await dMod("exp-cdx", cid, [e2]);
+    is(routed.ticket.role, codex.id);
     mo((await snapSt(hub))?.tickets[routed.ticket.id]?.agentAssignment,
-      { agentId: "codex-worker", source: "explicit", sourceEntryId: e2 });
+      { agentId: codex.id, source: "explicit", sourceEntryId: e2 });
 
     const convS = await newC();
     const cidS = Number(convS.id);
@@ -1048,31 +1106,31 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       await rejC(DispSvc.resolveOriginTurnControlInputs(hub.harness,
         { conversationId: cidS, inputEntryIds: [...ids] }, ctx), code, 409);}
 
-    await rejC(dMod("cfl", cidS, [eMac], { envId: "local" }), "agent_device_conflict",
+    await rejC(dMod("cfl", cidS, [eMac], { memberId: mac.id, envId: "local" }), "agent_device_conflict",
       400);
-    const toSender = await dMod("snd-ok", cidS, [eMac]);
+    const toSender = await dMod("snd-ok", cidS, [eMac], { memberId: mac.id });
     eq([toSender.ticket.envId, (await snapSt(hub))?.tickets[toSender.ticket.id]?.envBinding],
       ["macbook", "agent_bound"]);
     const eLocal = await appendU(convS, "看这里的文件", "r-loc", localSrc);
     await rejC(dMod("amb", cidS, [eMac, eLocal]), "source_device_ambiguous", 409);
     is((await dMod("disamb", cidS, [eMac, eLocal],
-      { sourceRequestId: "r-mac" })).ticket.envId, "macbook");
+      { sourceRequestId: "r-mac", memberId: mac.id })).ticket.envId, "macbook");
 
     const convCtx = await newC();
     const cidCtx = Number(convCtx.id);
     const [tA, tB, tC] = [await appendU(convCtx, "run tests", "rc-1", localSrc),
       await appendU(convCtx, "在 MacBookPro 上查配置", "rc-2", localSrc),
       await appendU(convCtx, "check build", "rc-3", localSrc),];
-    await rejC(dMod("ctx-a", cidCtx, [tA], { envId: "macbook" }),
+    await rejC(dMod("ctx-a", cidCtx, [tA], { memberId: codex.id, envId: "macbook" }),
       "agent_device_conflict", 400);
     expect(tB).toBeGreaterThan(tA);
-    is((await dMod("ctx-c", cidCtx, [tC], { envId: "macbook" })).ticket.envId, "macbook");
+    is((await dMod("ctx-c", cidCtx, [tC], { memberId: mac.id, envId: "macbook" })).ticket.envId, "macbook");
 
     const convRec = await newC();
     const cidRec = Number(convRec.id);
     const [first, second] = [
-      await dMan("s-1", cidRec, { role: "codex-worker" }),
-      await dMan("s-2", cidRec, { role: "codex-worker" }),
+      await dMan("s-1", cidRec, { memberId: codex.id }),
+      await dMan("s-2", cidRec, { memberId: codex.id }),
     ];
     // The stubbed worker parks asynchronously. Seed the recovery after it has released the ticket.
     await wf(async () => (await snapSt(hub))?.tickets[first.id]?.activeTaskId === undefined ? true : undefined);
@@ -1099,6 +1157,10 @@ describe("B4: Model Dispatch Provenance (originTurn)", () => {
       kind: "abandoned", reason: "give up", originTurn: recTurn }, ctx), /未解决的失败不能在自动恢复中忽略/);
     await rej(ctrl.steerTicket({ commandId: "rec-sr", ticketId: second.id,
       text: "Continue", originTurn: recTurn }), /自动恢复只能推进当前失败任务/);
+
+    const orphan = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+    await rejC(dMan("missing-origin", 999999, { memberId: codex.id }), "topic_deleted", 404);
+    await rejC(dMan("orphan-origin", Number(orphan.id), { memberId: codex.id }), "topic_deleted", 404);
 
     const autoId = await appendWritten(convRec, "r-auto",
       {kind: CoordinatorEventEntry.kind,
@@ -1397,6 +1459,7 @@ async function createMbFx(opts: {
     await hub.updateSettingsBlock("model", v.revision, { ...v.value }, ctx);}
   stubLocalEnvs(hub, [compEnv("local", "Local Mac", envRoot, "local", opts.antigravityOnline !== false)]);
 
+  const member = await saveFixtureMember(hub, "Codex", "codex");
   const acp = createFakeAcpPipe({ onTurn: opts.onAcpTurn });
   const extSvc = mkSvc(envRoot, acp, async (inv) => {
     if (!mbHandler) {
@@ -1418,7 +1481,7 @@ async function createMbFx(opts: {
           { taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind });
         return { type: "run",
           run: { id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch,
-          kind: r.binding.kind, state: "running", text: "", events: [],
+          kind: r.binding.kind, confirmedModelId: r.modelId, state: "running", text: "", events: [],
           permissions: [], nextSequence: 1, quiescent: false } };}
       if ((r.operation === "inspect" || r.operation === "cancel" ||
         r.operation === "close") &&
@@ -1426,7 +1489,7 @@ async function createMbFx(opts: {
           { taskId: "ext-worker", runEpoch: 1, kind: "codex" as const };
         return { type: "run",
           run: { id: r.runId, taskId: m.taskId, runEpoch: m.runEpoch, kind: m.kind,
-          state: "completed", text: "log-ok", events: [], permissions: [],
+          state: "completed", confirmedModelId: "mock-model-default", text: "log-ok", events: [], permissions: [],
             nextSequence: 1, quiescent: true } };
       }
       if (opts.rejectSteer && r.operation === "steer") {
@@ -1458,7 +1521,7 @@ async function createMbFx(opts: {
       { text: tr, status: "ready" }) : a;};
   const mbSession = async (cid: number) => (await hub.harness.snapshot(
     MainBrainStateDoc, ctx))?.sessions?.[String(cid)];
-  return {hub, acp, api: () => apiCalls, mbSession, waitV, waitR, waitF, send: snd, ask,
+  return {hub, acp, member, api: () => apiCalls, mbSession, waitV, waitR, waitF, send: snd, ask,
     asset, p: (i: number) => acp.seenPrompts[i]!, st: () => snapSt(hub),
       vw: (tid = "root") => viewOf(hub, tid),};}
 
@@ -1487,10 +1550,10 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           await waitDisp.promise;
           turn.emitTool("Run mcp_kulo-brain_kulo_dispatch");
           badAttR = (await turnMcp(turn, 3, "kulo_dispatch",
-            { goal: "peek", agent: "codex", read_only: true,
+            { goal: "peek", member_id: f.member.id, read_only: true,
             attachments: ["att-unowned-999"] })).body;
           dispR = (await turnMcp(turn, 4, "kulo_dispatch",
-            { goal: "check-local-log", agent: "codex", read_only: true })).body;
+            { goal: "check-local-log", member_id: f.member.id, read_only: true })).body;
           await waitTxt.promise;
           turn.emitText("saved-and-dispatched body-reply");
           await sleep(40);} else
@@ -1609,7 +1672,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
 
     await f.ask("hey bro", "followup-ok");
     noSub(f.p(2), ["[KULO_TURN_ABORTED]"]);
-    expect(f.acp.seenSystemPromptAppends[0]).toContain("server restart");
+    expect(f.acp.seenSystemPromptAppends[0]).toContain("isolated_brain");
 
     const beforeEmpty = (await f.mbSession(afterAb.conversationId))?.syncedThroughEntryId;
     await f.send("empty");
@@ -1829,7 +1892,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           return;}
         if (turn.isSteer && turn.promptText.includes("steer-1+1")) {
           steerBody = (await turnMcp(turn, 77, "kulo_dispatch",
-            { goal: "check-log", target_device: "local", agent: "codex",
+            { goal: "check-log", target_device: "local", member_id: f.member.id,
               read_only: true })).body;
           turn.emitText("\n\nans=2 dispatched.");} else if (turn.promptText.includes("[KULO_WORKER_RELAY]")) {
             turn.emitText("[COORDINATOR_OK]");} else {
@@ -1868,6 +1931,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const steerFrames: Array<{ busy: boolean }> = [];
     const fxR = await createMbFx({rejectSteer: true, onAcpTurn: async (turn) => {
       raceTurns += 1;
+      turn.emitUpdate({ sessionUpdate: "token_usage", usage: { totalTokens: 70 * raceTurns } });
         if (raceTurns === 1) {
           race1Started.resolve();
           await race1.promise;
@@ -1886,6 +1950,11 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const raceView = await fxR.waitR("ans-2.");
     eq(raceView.messages.map((m) => m.role), ["user", "user", "assistant"]);
     hasAll(raceView.messages[2]!.text, ["ans-1.", "ans-2."]);
+    const raceConv = (await fxR.hub.harness.conversation(raceView.conversationId as ConversationId, ctx))!;
+    const reply = (await asc(raceConv)).find(e => AssistantEntry.is(e));
+    expect(reply?.model?.[0]).toMatchObject({ usage: { totalTokens: 210 } });
+    expect(reply?.data).toMatchObject({ usageClientId: "antigravity:local", usageClientLabel: "Antigravity @ Local · Local Mac" });
+    expect(reply?.data).not.toHaveProperty("usageAccountRef");
     is(fxR.api(), 0);
     const tail = steerFrames.slice(steerFrames.findIndex((x) => x.busy)).map((x) => x.busy);
     const firstIdle = tail.indexOf(false);
@@ -1946,11 +2015,8 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
       externalClients: clients });
     eq([appA === appB, appA.includes("- 当前本地时间："), appA.includes("- 当前发消息设备："),
       appA.includes("undefined")], [true, false, false, false]);
-    hasAll(appA, ["- 其他客户端（agent=<id>）：Codex(id=codex:device-mbp, codex@device-mbp)",
-      "Antigravity(id=antigravity:device-mbp, antigravity@device-mbp)",
-      "My Custom ACP(id=acp:device-mbp:custom, acp@device-mbp)",
-      "my-acp-ref(id=acp:device-mbp:ref, acp@device-mbp)",
-      'kulo_tasks(action="environment")']);
+    noSub(appA, ["agent=<id>", "codex:device-mbp", "antigravity:device-mbp", "My Custom ACP", "my-acp-ref"]);
+    expect(appA).toContain('kulo_tasks(action="environment")');
     expect(formatMainBrainUserPrompt("check-desk",
       { receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-mbp",
         envs })).toMatch(
@@ -1976,15 +2042,16 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           identityDocuments: [{ file: "SOUL.md",
         text: "Always stay calm; never leak sk-identitysecret1234567890." }],
       redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),});
-    hasAll(enPrompt, ["# Dynamic Runtime Context (Kulo Main Brain)", "Default to English", "server restart",
-      "Kulo Monorepo(proj-moco@device-mbp)", ", read-only)", "Scout (id=scout,", 'kulo_tasks(action="environment")']);
+    hasAll(enPrompt, ["# Dynamic Runtime Context (Kulo)", "Default to English", "isolated_brain",
+      "Kulo Monorepo(proj-moco@device-mbp)", 'kulo_tasks(action="environment")']);
+    noSub(enPrompt, ["Scout (id=scout,", longWhen]);
     eq([enPrompt.includes("侦察"), enPrompt.includes("sk-identitysecret1234567890"),
       enPrompt.length < 32_000], [false, false, true]);
 
     const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh",
       projects, roles });
-    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "Kulo Monorepo(proj-moco@device-mbp)",
-      ", 只读)", 'kulo_tasks(action="environment")']);
+    hasAll(zhPrompt, ["# 动态运行上下文（Kulo）", "默认使用中文回复", "Kulo Monorepo(proj-moco@device-mbp)",
+      "isolated_brain", 'kulo_tasks(action="environment")']);
     eq([zhPrompt.length < 32_000], [true]);});
 
   it("wakes ACP main brain on retried/completed worker relay with 0 paid API calls and respects pausedChats", async () => {
@@ -2010,7 +2077,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const topic = await f.hub.createTopic("飞书工作", ctx);
     const ticket = await f.hub.dispatchTicket({
       commandId: "cmd-acp-relay-1", title: "工作日巡检-周一09:30", goal: "检查巡检结果", scope: "read only",
-      role: "codex", envId: "local", originConversationId: topic.conversationId,
+      memberId: f.member.id, workspaceMode: "read_only", envId: "local", originConversationId: topic.conversationId,
     }, ctx);
     await wf(async () => ((await f.st())?.tickets[ticket.id]?.status === "ready" ? true : undefined), 8_000);
     const delivered = await f.waitR("后台巡检已完成：log-ok", topic.id);
@@ -2043,7 +2110,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const relaysBefore = relayPrompts.length;
     const pausedTicket = await f.hub.dispatchTicket({
       commandId: "cmd-acp-relay-paused", title: "暂停测试任务", goal: "检查", scope: "read only",
-      role: "codex", envId: "local", originConversationId: pausedTopic.conversationId,
+      memberId: f.member.id, workspaceMode: "read_only", envId: "local", originConversationId: pausedTopic.conversationId,
     }, ctx);
     await wf(async () => ((await f.st())?.tickets[pausedTicket.id]?.status === "ready" ? true : undefined), 8_000);
     await sleep(120);
@@ -2143,7 +2210,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
         if (turn.promptText.includes("补查飞书")) {
           const disp = await turnMcp(turn, 203, "kulo_dispatch", {
             goal: "在 MacMini 本机检查 lark-cli 环境", scope: "MacMini 本机只读",
-            target_device: "local", agent: "codex", read_only: true,
+            target_device: "local", member_id: f.member.id, read_only: true,
           });
           turn.emitText(`已派单：${mcpTxt(disp.body).includes('"id":"T-') ? "ok" : "err"}`);
           turn.finish("end_turn");
@@ -2161,7 +2228,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
         return {
           type: "run",
           run: {
-            id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind,
+            id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind, confirmedModelId: r.modelId,
             state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false,
           },
         };
@@ -2172,7 +2239,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           return {
             type: "run",
             run: {
-              id: r.runId, taskId: s.taskId, runEpoch: s.runEpoch, kind: "codex",
+              id: r.runId, taskId: s.taskId, runEpoch: s.runEpoch, kind: "codex", confirmedModelId: "mock-model-default",
               state: s.answered ? "completed" : "waiting",
               phase: s.answered ? "responding" : "waiting_permission",
               text: s.answered ? "lark-cli ok" : "",
@@ -2194,7 +2261,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
         return {
           type: "run",
           run: {
-            id: r.runId, taskId: s?.taskId ?? "T", runEpoch: s?.runEpoch ?? 1, kind: "codex",
+            id: r.runId, taskId: s?.taskId ?? "T", runEpoch: s?.runEpoch ?? 1, kind: "codex", confirmedModelId: "mock-model-default",
             state: "running", text: "", events: [], permissions: [], nextSequence: 3, quiescent: false,
           },
         };
@@ -2224,7 +2291,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     permMode = "ignore_for_fallback";
     const t2 = await f.hub.dispatchTicket({
       commandId: "cmd-perm-fallback", title: "需人工确认的外部任务", goal: "g", scope: "s",
-      role: "codex", envId: "local", originConversationId: topic.conversationId,
+      memberId: f.member.id, workspaceMode: "read_only", envId: "local", originConversationId: topic.conversationId,
     }, ctx);
     const card = await wf(async () => {
       const cards = await f.hub.uiCards.snapshot(topic.conversationId);

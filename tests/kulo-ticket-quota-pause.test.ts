@@ -32,7 +32,7 @@ import { DeliveryReceiptDoc as RcptDoc,
   clientDeliveryIntent as delIntent } from "../packages/hub/src/delivery-receipts.js";
 import { MAX_EVIDENCE_PATHS as MAX_EV, collectCoordinatorEvidencePaths as collectEv,
   extractAbsolutePaths as extPaths, formatEvidenceManifest as fmtEv, inferDispatchWorkspace as inferWs,
-  isDedicatedRemoteRoot as isDedRoot } from "../packages/hub/src/ticket-dispatch.js";
+  isDedicatedRemoteRoot as isDedRoot, scheduleNextRepeatInTx } from "../packages/hub/src/ticket-dispatch.js";
 import { extractDisplayMessages as extDisp,
   extractLiveState as extLive } from "../packages/hub/src/hub.js";
 import { prepareNativeReplay as prepReplay,
@@ -56,7 +56,8 @@ import { taskNeedsAttention as needsAttn, taskStatusLabel as statusLbl,
 import { allUserText, createHubFixture as mkHub, createScriptedModels, reportTurn as rt,
   sendAndWait as sendW, textTurn, toolResultText, toolResults, toolTurn as tt,
   waitForTicketStatus as waitSt, type ScriptedHandler } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
+import { saveClientMember, saveFixtureMember, fixtureStagedDir } from "./helpers/fixture-member.js";
+import { defaultMockRolesAndClients, installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
 import { createGate as gate, registerCleanup as cleanup, stubEnv, useTempDir as tmpDir, waitFor,
   writeFile as wf } from "./helpers/temp-env.js";
 
@@ -182,6 +183,7 @@ async function openFx(
   const { hub } = fx;
   if (mockExternal) {
     installMockExternalWorker(hub, {
+      confirmSelectedModel: true,
       onRun: (run) => onExternalRun ? onExternalRun(run, hub) : scriptedToExtRun(() => hub, opts.worker ?? "ok")(run),
     });
   }
@@ -194,9 +196,11 @@ async function openFx(
   const editT = (id: string, fn: (t: TicketRecord,
       s: KuloDurableState) => void) => edit((s) => fn(s.tickets[id]!, s));
   const seed = (ts: Record<string, TicketRecord>) => edit((s) => Object.assign(s.tickets, ts));
-  const disp = (commandId: string, ex: Record<string,
-    unknown> = {}) => hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "s",
-    role: "coder", ...ex } as never, ctx);
+  let defaultMember: ReturnType<typeof saveFixtureMember> | undefined;
+  const disp = async (commandId: string, ex: Record<string, unknown> = {}) => {
+    const memberId = ex.memberId ?? (await (defaultMember ??= saveFixtureMember(hub))).id;
+    return hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "s", memberId, ...ex } as never, ctx);
+  };
   const closeT = (ticketId: string, commandId: string,
     reason = "ign") => hub.closeTicket({ ticketId, commandId, kind: "obsolete", reason });
   const idle = () => hub.rootConversation.waitForIdle(ctx);
@@ -364,11 +368,41 @@ describe("Quota, Arbiter, Replay & Rollback", () => {
     expect(JSON.stringify(stored)).not.toMatch(secRe);});});
 
 describe("Hub Quota Pause, Override, Cap & Stuck", () => {
-  it("429 pause, reconciler guard, HTTP resume dedup & override", async () => {
+  it("resumes a real API quota pause under the pinned member without changing provider or model", async () => {
+    const models = [{ id: "kulo-chat" }, { id: "member-model" }];
+    const fx = await mkHub({
+      enableLocalEnv: true, scripted: { models }, config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
+      orchestrator: "收到", worker: [
+        fam([], { stopReason: "error", errorMessage: `429 ${SUB_ERR}` }),
+        rt("已按原任务完成"),
+      ],
+    });
+    const { hub } = fx;
+    const member = await hub.collaboration.saveAgent({ name: "Coder", memory: "", instructions: "", assistant: {
+      defaultProvider: "openai", defaultModel: "member-model", thinkingLevel: "off",
+    } });
+    const { id } = await hub.dispatchTicket({ commandId: "quota-member", title: "核对", goal: "核对范围", scope: "文档", memberId: member.id });
+    const get = async () => (await hub.harness.snapshot(StateDoc, ctx))!.tickets[id]!;
+    await waitFor(async () => (await get()).waiting?.reason === "quota", { timeoutMs: 9000, diagnose: async () => (await get()).latestReport });
+    const paused = await get();
+    mo(paused.quotaPause, { kind: "provider_quota", provider: "openai", modelId: "member-model" });
+    for (const override of [{ modelId: "kulo-chat" }, { provider: "client:other" }, { thinkingLevel: "high" as const }]) {
+      await rej(hub.resumeTicketWithOverride(id, override, ctx), { code: "member_binding_conflict" });
+    }
+    const resume = () => hub.resumeTicketWithOverride(id, { commandId: "quota-continue" }, ctx);
+    eq((await resume()).resumed, true);
+    eq((await resume()).resumed, false);
+    await waitSt(hub, id, "ready");
+    const done = await get();
+    mo(done, { runEpoch: 2, memberExecution: paused.memberExecution, workerConversationId: paused.workerConversationId });
+    eq([done.quotaPause, done.modelOverride, done.providerOverride], [undefined, undefined, undefined]);
+    eq(fx.scripted!.calls.filter(c => c.role === "worker").map(c => c.modelId), ["member-model", "member-model"]);
+  });
+
+  it("429 pause, reconciler guard and HTTP resume dedup preserve the selected member and model", async () => {
     let [attempt1, cIdx] = [0, 0];
     const [M1, M2, M3] = ["gpt-5-codex", "gpt-5-codex-mini", "gpt-5.1-codex"];
     const resumedModels: string[] = [];
-    const ext = defaultMockRolesAndClients({ includeReadOnly: true });
     const fx = await openMulti(
       { default: () => rt("ok") },
       {
@@ -377,7 +411,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
           cIdx += 1;
           if (run.run.runEpoch === 1) {
             attempt1 += 1;
-            run.setStagedDiff(mkDiff({ modified: ["app.ts"] }), j(fx.dir, "staged"));
+            run.setStagedDiff(mkDiff({ modified: ["app.ts"] }), await fixtureStagedDir(hub, run.run.taskId));
             run.finish("failed", `429 ${SUB_ERR}`);
             return;
           }
@@ -390,40 +424,20 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     const { hub } = fx;
     const { harness, envManager, projects, connectionManager } = hub;
     const cId = `codex:${envManager.localEnvId}`;
-    await hub.harness.commit(async (tx) => {
-      const dDoc = await tx.doc(SetDoc);
-      dDoc.externalClients = {
-        ...ext.externalClients,
-        [cId]: {
-          ...ext.externalClients[cId]!,
-          models: [
-            { id: M1, name: "M1", efforts: ["low", "high"], effortCapability: "supported" },
-            { id: M2, name: "M2", efforts: ["low", "high"], effortCapability: "supported" },
-            { id: M3, name: "M3", efforts: ["low", "high"], effortCapability: "supported" },
-          ],
-        },
-      };
-    }, ctx);
-    const rView = hub.getSettingsView().blocks.roles;
-    await hub.updateSettingsBlock("roles", rView.revision, {
-      ...rView.value,
-      codex_dev: {
-        id: "codex_dev", label: "Codex", whenToUse: "code", prompt: "code", enabled: true,
-        modelId: M1, thinkingLevel: "low", externalClientId: cId,
-        external: { kind: "codex", envId: envManager.localEnvId, verifiedAt: Date.now() },
-      },
-    }, ctx);
+    const member = await saveClientMember(hub, "Coder", {
+      ...mockChatClient("codex"), models: [M1, M2, M3].map(id => ({ id, name: id, efforts: ["low", "high"], effortCapability: "supported" })),
+    });
     const pDir = tmpDir();
     wf(j(pDir, "app.ts"), "export const v = 1;\n");
     const proj = await projects.create({ commandId: "p-q1", name: "Q",
       deviceId: envManager.localEnvId, workspaceDir: pDir }, ctx);
     const d = await fx.disp("cmd-q-1",
-      { role: "codex_dev", projectId: proj.id, workspaceMode: "staged" });
+      { memberId: member.id, projectId: proj.id, workspaceMode: "staged" });
     await fx.waitTkt(d.id, (t) => t.status === "waiting" && t.waiting?.reason === "quota");
     expect(attempt1).toBeGreaterThanOrEqual(1);
 
     const ps = await fx.snap();
-    mo(ps.tickets[d.id]!.quotaPause, { kind: "external_quota", modelId: M1 });
+    mo(ps.tickets[d.id]!.quotaPause, { kind: "external_quota", modelId: M1, externalClientId: cId });
     eq([ps.tickets[d.id]!.recovery, ps.slots.holders.includes(d.id),
       ps.slots.writeHolders?.includes(d.id)], [undefined, false, true]);
 
@@ -453,29 +467,24 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     const postDup = async (body: Record<string, unknown>) => {
       const [a, b] = await Promise.all([fx.api!.post<any>(rPath, body), fx.api!.post<any>(rPath, body)]);
       eq([a.status, b.status, Number(a.data.resumed) + Number(b.data.resumed)], [200, 200, 1]);};
-    await postDup({ commandId: "res-1", modelId: M2, thinkingLevel: "high" });
+    for (const body of [{ modelId: M2 }, { thinkingLevel: "low" }, { provider: "codex" }]) {
+      mo(await fx.api!.post<any>(rPath, body), { status: 409, data: { code: "member_binding_conflict" } });
+    }
+    eq(attempt1, 1);
+    await postDup({ commandId: "res-1", modelId: M1, provider: cId });
     const done = await fx.waitReady(d.id);
-    mo(done,
-      { runEpoch: 2, modelOverride: M2, thinkingOverride: "high" });
-    eq([done.quotaPause, done.externalExecution?.modelId, resumedModels.includes(M2)], [undefined, M2, true]);
-
-    const curRoles = hub.getSettingsView().blocks.roles;
-    await hub.updateSettingsBlock("roles", curRoles.revision, {
-      ...curRoles.value,
-      codex_dev: { ...curRoles.value.codex_dev!, modelId: M1 },
-    }, ctx);
-    eq((await fx.tkt(d.id))?.externalExecution?.modelId, M2);
-    await fx.setQuota(d.id, "provider_quota", "Monthly limit");
-    await postDup({ modelId: M3 });
+    mo(done, { runEpoch: 2, memberExecution: { memberId: member.id } });
+    eq([done.quotaPause, done.externalExecution?.modelId, resumedModels], [undefined, M1, [M1]]);
+    await fx.setQuota(d.id, "external_quota", "Monthly limit");
+    await postDup({ commandId: "res-2" });
     const done3 = await fx.waitReady(d.id);
-    eq([done3.runEpoch, resumedModels.at(-1)], [3, M3]);});
+    eq([done3.runEpoch, resumedModels], [3, [M1, M1]]);});
 
   it("external ACP quota, project rev & stuck escalation", async () => {
     let strong = 0;
     const [M1, M2] = ["gpt-5-codex", "gpt-5-codex-mini"];
     const extReqs: ExternalAgentRequest[] = [];
     let extAttempt = 0;
-    let stagedCwd = "";
     const stagedDiff = mkDiff({ added: ["new.ts"], digest: "sha256:e" });
     const fx = await openMulti(
       { [L]: () => rt("local ok"), [A]: () => rt("strong ok"), default: () => fam(ft("ok")) },
@@ -484,13 +493,13 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
           extReqs.push(run.req);
           if (run.run.taskId === "T-0001" && extAttempt === 0) {
             extAttempt += 1;
-            run.setStagedDiff(stagedDiff, stagedCwd);
+            run.setStagedDiff(stagedDiff, await fixtureStagedDir(hub, run.run.taskId));
             run.finish("failed", '429 {"error":{"code":"1308","message":"Weekly limit"}}');
             return;
           }
           if (run.run.taskId === "T-0001") {
             extAttempt += 1;
-            run.setStagedDiff(stagedDiff, stagedCwd);
+            run.setStagedDiff(stagedDiff, await fixtureStagedDir(hub, run.run.taskId));
             await run.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "Done" });
             run.finish("completed");
             return;
@@ -508,48 +517,32 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     );
     const { hub } = fx;
     const localId = hub.envManager.localEnvId;
-    stagedCwd = j(fx.dir, "ext-staged");
     const resOv = (id: string, body: any) => hub.resumeTicketWithOverride(id, body, ctx);
     const resumeOk = async (id: string,
       body: any) => (eq((await resOv(id, body)).resumed, true), fx.waitReady(id));
 
-    const ext = defaultMockRolesAndClients();
-    const cId = `codex:${localId}`;
-    const now = Date.now();
-    await hub.harness.commit(async (tx) => {
-      const d = await tx.doc(SetDoc);
-      d.externalClients = {
-        ...d.externalClients,
-        [cId]: {
-          ...ext.externalClients["codex:local"]!,
-          id: cId, envId: localId, verifiedAt: now, updatedAt: now,
-          models: [
-            { id: M1, name: "Codex", efforts: ["low", "high"], effortCapability: "supported" },
-            { id: M2, name: "Mini", efforts: [], effortCapability: "unsupported" },
-          ],
-        },
-      };
-    }, ctx);
-    const rv = hub.getSettingsView().blocks.roles;
-    await hub.updateSettingsBlock("roles", rv.revision, {...rv.value,
-      codex_dev: { id: "codex_dev", label: "Codex", whenToUse: "code", prompt: "code",
-        enabled: true, modelId: M1, externalClientId: cId,
-        external: { kind: "codex", envId: localId, verifiedAt: now } },}, ctx);
-
-    const extC = await fx.disp("cmd-ext-q", { role: "codex_dev" });
+    const member = await saveClientMember(hub, "Coder", {
+      ...mockChatClient("codex"), models: [
+        { id: M1, name: "Codex", efforts: ["low", "high"], effortCapability: "supported" },
+        { id: M2, name: "Mini", efforts: [], effortCapability: "unsupported" },
+      ],
+    });
+    const stagedProject = await hub.projects.create({ commandId: "proj-ext-q", name: "Quota",
+      deviceId: localId, workspaceDir: tmpDir() }, ctx);
+    const extC = await fx.disp("cmd-ext-q", { memberId: member.id, projectId: stagedProject.id, workspaceMode: "staged" });
     const extP = await fx.waitTkt(extC.id, (t) => t.waiting?.reason === "quota");
     eq([extP.quotaPause?.kind, extP.recovery,
       extP.externalExecution?.stagedDiff?.hasChanges], ["external_quota", undefined, true]);
 
     await rej(resOv(extC.id, { provider: O, modelId: G4 }),
-      { status: 409, code: "cross_engine_resume_denied" });
-    const extD = await resumeOk(extC.id, { commandId: "ext-res-1", modelId: M2 });
-    eq([extD.modelOverride, extD.externalExecution?.modelId,
-      extReqs[1]?.modelId], [M2, M2, M2]);
+      { status: 409, code: "member_binding_conflict" });
+    await rej(resOv(extC.id, { modelId: M2 }), { status: 409, code: "member_binding_conflict" });
+    const extD = await resumeOk(extC.id, { commandId: "ext-res-1" });
+    eq([extD.externalExecution?.modelId, extReqs[1]?.modelId], [M1, M1]);
 
     const proj = await hub.projects.create({ commandId: "proj-cap", name: "Cap",
       deviceId: localId, workspaceDir: tmpDir() }, ctx);
-    const capC = await fx.disp("cmd-cap", { role: "codex_dev", projectId: proj.id });
+    const capC = await fx.disp("cmd-cap", { memberId: member.id, projectId: proj.id });
     await fx.waitTkt(capC.id, (t) => t.status === "waiting");
     await fx.setQuota(capC.id, "external_quota", "quota");
 
@@ -578,14 +571,15 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
     await rej(resOv(capC.id, { modelId: M2 }),
       { status: 409, code: "project_revision_changed" });
     await bump(-1);
-    await resumeOk(capC.id, { commandId: "res-rel", modelId: M2 });
+    await resumeOk(capC.id, { commandId: "res-rel" });
 
-    const stuckC = await fx.disp("cmd-stuck", { role: "codex_dev" });
+    const stuckC = await fx.disp("cmd-stuck", { memberId: member.id });
     await fx.waitTkt(stuckC.id, (t) => t.status === "waiting");
     await fx.editT(stuckC.id, (t) => (t.runHealthStuck = { kind: "doom_loop", reason: "stuck",
       detectedAt: Date.now() }));
-    const stuckD = await resumeOk(stuckC.id, { commandId: "esc-1", modelId: M2 });
-    mo(stuckD, { modelOverride: M2 });
+    await rej(resOv(stuckC.id, { modelId: M2 }), { code: "member_binding_conflict" });
+    const stuckD = await resumeOk(stuckC.id, { commandId: "esc-1" });
+    mo(stuckD, { externalExecution: { modelId: M1 } });
     eq([stuckD.runHealthStuck, strong >= 1], [undefined, true]);});});
 
 describe("Ticket Control & Topic Delete", () => {
@@ -634,7 +628,7 @@ describe("Ticket Control & Topic Delete", () => {
     eq(sStop!.status, "stopped");
 
     const rec = await fx.disp("rec-1", { executeAt: FUTURE() });
-    const origReq = hub.envManager.requestExternalAgent.bind(hub.envManager);
+    const origReq = vi.mocked(hub.envManager.requestExternalAgent).getMockImplementation()!;
     const [entered, allow] = [gate(), gate()];
     vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (envId, req) => {
       if (req.operation === "close" && req.runId === "r-rec") {
@@ -714,12 +708,13 @@ describe("Ticket Control & Topic Delete", () => {
     eq([(await fx.tkt("T-0002"))?.status, visIds().includes("T-0001"),
       visIds().includes("T-0002")], ["ready", false, true]);
 
+    const actC = await fx.disp("del-stop", { envId: "local", originConversationId: tAct!.conversationId,
+      executeAt: new Date(Date.now() + 700).toISOString() });
     const oDesc = hub.envManager.getEnvDescriptor.bind(hub.envManager);
     const off = vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => {
       const v = oDesc(id);
       return v && id === "local" ? { ...v, online: false } : v;});
-    const actC = await fx.disp("del-stop",
-      { envId: "local", originConversationId: tAct!.conversationId });
+    await rej(fx.disp("offline", { envId: "local", originConversationId: tAct!.conversationId }), { code: "agent_device_offline" });
     await fx.waitTkt(actC.id, (t) => t.status === "waiting" && t.activeTaskId === undefined, 5_000);
     off.mockRestore();
 
@@ -1329,6 +1324,7 @@ async function openSchedHub(
     config: { maxConcurrentWorkers: 2, roles: extCfg.roles, externalClients: extCfg.externalClients },
     orchestrator,
   });
+  const coder = await saveFixtureMember(fx.hub);
   const attach = () => installMockExternalWorker(fx.hub, {
     onRun: async (run) => {
       requests.push(run.req);
@@ -1339,11 +1335,13 @@ async function openSchedHub(
   attach();
   const dispatch = (commandId: string, at: number, repeatEverySeconds?: number) =>
     fx.hub.dispatchTicket({ commandId, title: commandId, goal: `G_${commandId}`,
-      scope: "目录", role: "coder", executeAt: new Date(at).toISOString(),
+      scope: "目录", memberId: coder.id, executeAt: new Date(at).toISOString(),
       ...(repeatEverySeconds === undefined ? {} : { repeatEverySeconds }) });
   const snap = async () => (await fx.hub.harness.snapshot(StateDoc, ctx))!;
   const tasks = () => fx.hub.listScheduledTasks();
-  const waitTask = (fn: (list: Awaited<ReturnType<typeof tasks>>) => unknown) => waitFor(async () => fn(await tasks()));
+  const waitTask = (fn: (list: Awaited<ReturnType<typeof tasks>>) => unknown) => waitFor(async () => fn(await tasks()), {
+    diagnose: async () => Object.values((await snap()).tickets).map(t => [t.id, t.runEpoch, t.status, t.waiting, t.schedule, t.latestReport?.summary]),
+  });
   const up = (name: string,
     ownerId = "local") => fx.hub.uploads.saveUpload({ name, mimeType: "text/plain",
     bytes: Buffer.from("in"), ownerId });
@@ -1356,7 +1354,7 @@ async function openSchedHub(
     return fx.hub;};
   return { get hub() {
     return fx.hub; }, get api() {
-    return fx.api; }, requests, dispatch, snap, tasks, waitTask, up, restart };}
+    return fx.api; }, requests, dispatch, snap, tasks, waitTask, up, restart, coder };}
 
 describe("Project Scheduler State Invariants", () => {
   it("serializes writers, enforces FIFO, isolates offline/subagent/cleanupPending & paths",
@@ -1434,12 +1432,10 @@ describe("Project Scheduler State Invariants", () => {
     eq(isTicketUnfinished(w), false);});});
 
 describe("Durable Project Worker Scheduling", () => {
-  it("skips deleted-origin rearm, parks kulo_report blockers & preserves preexisting waits",
+  it("pauses unbound old schedules before starting work, parks kulo_report blockers & preserves preexisting waits",
     async () => {
-    let h1!: Harness;
-    let delP: Promise<void> | undefined;
-    const m1 = await runSched({onTicketSettled: () => void (delP ??= h1.commit(
-        async (tx) => void ((await tx.doc(StateDoc)).topics!.origin!.deletedAt = Date.now()), ctx)),
+    let legacyRuns = 0;
+    const m1 = await runSched({ onExtRun: () => { legacyRuns++; },
       seed: (s, rId, [wId]) => {
         s.topics = { origin: { id: "origin", title: "o", conversationId: rId, createdAt: 1,
           updatedAt: 1 } };
@@ -1447,12 +1443,12 @@ describe("Durable Project Worker Scheduling", () => {
           { workerConversationId: wId, originTopicId: "origin", originConversationId: rId,
           schedule: { executeAt: Date.now() - 1000, repeatEverySeconds: 60,
             nextRunAt: null } }) }];},});
-    h1 = m1.h;
     await m1.waitDone();
-    await delP;
     const s1 = await m1.snap();
-    mo(s1.tickets.T1, { status: "ready", schedule: { nextRunAt: null } });
-    eq(s1.tickets.T1?.waiting, undefined);
+    mo(s1.tickets.T1, { status: "waiting", waiting: { reason: "time" }, schedule: {
+      nextRunAt: null, plan: { pauseReason: expect.stringContaining("旧计划尚未绑定成员") },
+    } });
+    eq([legacyRuns, s1.tickets.T1?.activeTaskId, s1.tickets.T1?.wakePending], [0, undefined, undefined]);
 
     const q = "8080 还是 9090？";
     let wReqs = 0;
@@ -1611,6 +1607,24 @@ describe("Durable Project Worker Scheduling", () => {
     eq(after.slots.holders, []);});});
 
 describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
+  it("does not re-arm a completed member task when its originating topic was deleted", async () => {
+    const f = await openSchedHub();
+    const topic = await f.hub.createTopic("定时巡检来源");
+    const { id } = await f.hub.dispatchTicket({ commandId: "repeat-before-delete", title: "巡检",
+      goal: "执行巡检", scope: "目录", memberId: f.coder.id, originConversationId: topic.conversationId });
+    await waitSt(f.hub, id, "ready");
+    const next = await f.hub.harness.commit(async tx => {
+      const state = await tx.doc(StateDoc), t = state.tickets[id]!;
+      state.topics![topic.id]!.deletedAt = Date.now();
+      t.schedule = { executeAt: Date.now(), nextRunAt: null, repeatEverySeconds: 60 };
+      return scheduleNextRepeatInTx(tx, state, t, Date.now(), {});
+    }, ctx);
+    eq(next, { scheduled: false, waiting: false });
+    const ticket = (await f.snap()).tickets[id]!;
+    mo(ticket, { status: "ready", schedule: { nextRunAt: null } });
+    expect(ticket.schedule?.plan?.pauseReason).toBeUndefined();
+  });
+
   it("atomically assigns conversations, rejects bad admission & repairs attachment scopes",
     async () => {
     const f = await openSchedHub();
@@ -1621,25 +1635,26 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     await rej(f.hub.dispatchTicket({ commandId: "__proto__", title: "b", goal: "g",
       scope: "s" }),
       { code: "invalid_command_id" });
-    await rej(f.hub.dispatchTicket({ commandId: "bad-r", title: "r", goal: "g", scope: "s", role: "coder",
+    await rej(f.hub.dispatchTicket({ commandId: "bad-r", title: "r", goal: "g", scope: "s", memberId: f.coder.id,
       executeAt: fut, supersedes: [{ ticketId: "missing", reason: "r" }] }), /替代/);
     eq((await f.snap()).tickets, {});
 
     const submit = (commandId: string) => f.hub.dispatchTicket({ commandId, title: "t",
-      goal: "g", scope: "ws", role: "coder", executeAt: fut });
+      goal: "g", scope: "ws", memberId: f.coder.id, executeAt: fut });
     const [first, replay, indep] = await Promise.all([submit("first"), submit("first"), submit("indep")]);
     eq([replay.id === first.id, indep.id !== first.id], [true, true]);
     const recs = Object.values((await f.snap()).tickets);
     eq((await convIds()).filter((id) => !orig.has(id)).sort(),
       recs.map((t) => t.workerConversationId).sort());
     for (const rec of recs) {
-      eq([rec.externalExecution?.binding.kind, rec.scratchDir?.endsWith(`/scratch/${rec.id}`)], ["codex", true]);
+      eq([rec.externalExecution?.binding.kind, rec.scratchDir?.endsWith(`/scratch/${rec.id}`)], ["opencode", true]);
+      eq(rec.memberExecution?.memberId, f.coder.id);
       const mand = buildExternalAgentPrompt({ ticket: rec, instructions: "code", workspaceMode: "staged", materialized: [] }).developerInstructions;
       has(mand, rec.workspaceDir);
       has(mand, "scratch notes");}
 
     const [inp, oth] = [f.up("o.txt"), f.up("x.txt", "other")];
-    const attP = { commandId: "att-r", title: "a", goal: "g", scope: "s", role: "coder", executeAt: fut,
+    const attP = { commandId: "att-r", title: "a", goal: "g", scope: "s", memberId: f.coder.id, executeAt: fut,
       attachmentIds: [inp.id] };
     const origBind = f.hub.uploads.bindAttachments.bind(f.hub.uploads);
     vi.spyOn(f.hub.uploads, "bindAttachments").mockImplementation((refs, scope, ...rest) => {
@@ -1671,7 +1686,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     aId = f2.up("w.txt").id;
     vi.spyOn(f2.hub.uploads, "bindAttachments").mockImplementationOnce(() => {
       throw new Error("interrupted"); });
-    await rej(f2.hub.dispatchTicket({ commandId: "s-att", title: "s", goal: "g", scope: "s", role: "coder",
+    await rej(f2.hub.dispatchTicket({ commandId: "s-att", title: "s", goal: "g", scope: "s", memberId: f2.coder.id,
       executeAt: new Date(Date.now() + 900).toISOString(), attachmentIds: [aId] }), "interrupted");
     const [adm] = Object.values((await f2.snap()).tickets);
     await f2.restart();
@@ -1691,7 +1706,7 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
       const snap = JSON.parse(toolResultText(toolResults(req, "kulo_status")[0]) || "{}");
       eq(snap.time_zone, Intl.DateTimeFormat().resolvedOptions().timeZone);
       execAt = Date.parse(snap.current_time) + 900;
-      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录", role: "coder",
+      return tt("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录", member_id: fChat.coder.id,
         execute_at: new Date(execAt).toISOString() });});
     await sendW(fChat.hub, "整理资料", { requestId: "c-ch" });
     const created = (await fChat.tasks())[0]!;
@@ -1794,20 +1809,25 @@ describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
     async (mode) => {const q = "是否授权？";
     const f = await openSchedHub(
       () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }),
-      "收到",
+      [() => tt("kulo_status", {}), () => tt("kulo_dispatch", { command_id: `q-${mode}`, member_id: f.coder.id,
+        title: "定时检查", goal: "检查状态", scope: "指定文件", execute_at: new Date(Date.now() + 600).toISOString(), repeat_every_seconds: 1 }),
+      "收到"],
       false,
       mode === "report" ? undefined : async (run, hub) => {
         if (mode === "failed") { run.finish("failed", q); return; }
         await scriptedToExtRun(() => hub, () => tt("kulo_report", { state: "blocked", summary: "授权", question: q }))(run);
       },
     );
-    const card = await f.dispatch(`q-${mode}`, Date.now() + 50, 1);
+    await sendW(f.hub, "让 Coder 每秒执行一次定时巡检", { requestId: "scheduled-check" });
+    const [card] = await f.tasks();
+    expect(card).toBeDefined();
+    expect((await f.snap()).tickets[card!.id]?.agentAssignment?.source).toBe("explicit");
     const expR = mode === "report" ? "coordinator" : "user";
     await f.waitTask((l) => l[0]?.waiting?.reason === expR);
     await waitFor(async () => (await f.hub.rootConversation.context(ctx)).entries.filter(RelE.is).length === 1);
     await f.hub.rootConversation.waitForIdle(ctx);
     mo((await f.hub.rootConversation.context(ctx)).entries.filter(RelE.is)[0]?.data,
-      { ticketId: card.id, state: "blocked", question: mode === "report" ? q : expect.stringContaining(q) });
+      { ticketId: card!.id, state: "blocked", question: mode === "report" ? q : expect.stringContaining(q) });
     mo((await f.tasks())[0], { status: "waiting", waiting: { reason: expR, detail: mode === "report" ? q : expect.stringContaining(q) },
       schedule: { nextRunAt: null } });
     if (mode === "report") {

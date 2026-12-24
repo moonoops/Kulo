@@ -495,6 +495,15 @@ describe("RawRAG end-to-end integration in KuloHub", () => {
     expect(hitRes.matches.length).toBeGreaterThanOrEqual(1);
     expect(hitRes.matches[0]!.excerpt).toContain("去机场坐地铁");
 
+    // Explicit keyword search promises all terms in a single message, even
+    // with a live semantic provider that would match a partial paraphrase.
+    const callsBeforeLiteral = srv.calls.length;
+    const literal = (query: string) => bm.history.search(rootConvId, { query, mode: "keywords" });
+    expect((await literal("机场 拿铁")).matches).toEqual([]);
+    const both = (await literal("机场 地铁")).matches;
+    expect(both.map(m => m.excerpt)).toEqual(["明天早上去机场坐地铁最稳妥"]);
+    expect(srv.calls.length).toBe(callsBeforeLiteral);
+
     // Verify redaction before sending to embedding/rerank endpoint
     const secretVal = "sk-ant-api03-secretTokenValueForRedactionCheck1234567890";
     await bm.rawRag.embedQueryForRecall(`帮我查一下 ${secretVal} 的部署配置`, { timeoutMs: 3_000 });

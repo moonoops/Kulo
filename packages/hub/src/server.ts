@@ -15,6 +15,9 @@ import { startMcpAppSandboxProxyServer, type McpAppSandboxProxyServer } from "./
 import type { MobileConnectorOptions } from "./mobile-connector.js";
 import { createPushWiring } from "./push-wiring.js";
 import { handleAppRoutes } from "./http/app-routes.js";
+import { handleDataRoutes } from "./http/data-routes.js";
+import { handleCollaborationRoutes } from "./http/collaboration-routes.js";
+import { createAvatarCatalogRoutes } from "./http/avatar-catalog-routes.js";
 import { handlePersonalBridgeRoutes, handleRemoteAgentApiRoutes } from "./http/agent-bridge-routes.js";
 import { handleWatchClientRoutes } from "./http/client-commands.js";
 import { createClusterServerRuntime, type HubServerState } from "./http/cluster-server.js";
@@ -38,6 +41,7 @@ export interface KuloHubServer {
   probeConnection(): void; reloadPushFromDisk(): Promise<void>; reloadApnsFromDisk(): Promise<void>; close(): Promise<void>;
 }
 export interface KuloHubServerOptions {
+  dataRestart?: import("./data-protection.js").DataRestart;
   runtimeOwner?: LocalInstanceOwner; host?: string; port?: number; webDistDir?: string;
   mobileConnector?: MobileConnectorOptions; publicIngress?: PublicIngressManager;
   getSshConnectionHost?: (connectionId: string) => string | undefined;
@@ -145,7 +149,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     isPrincipalActive: (p) => devices.isLocalPrincipal(p) || devices.isActivePairedPrincipal(p),
     ...mediaUploadAccess(hub.harness, hub.uploads, BACKGROUND_CONTEXT),
   });
-  const wsHub = createHubWsHub(hub, cluster, state, () => pushWiring.apnsRuntime);
+  const wsHub = await createHubWsHub(hub, cluster, state, () => pushWiring.apnsRuntime);
   const pushWiring = createPushWiring({
     stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager, harness: hub.harness,
     subscribe: (l) => hub.subscribe(l), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
@@ -177,13 +181,15 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   state.sshRuntime = sshRuntime;
 
   const tryServeStaticAsset = createStaticAssetHandler({ webDistDir, getMcpAppSandboxOrigin: () => mcpAppSandboxProxy?.origin });
+  const avatarRoutes = createAvatarCatalogRoutes({ webDistDir, stateDir: hub.config.stateDir });
   const deviceRouteDeps = { ...cluster, sshDevices: sshRuntime.connector, sshJobs: sshRuntime.jobs, localSshHosts: sshRuntime.localHosts, cloudP2p: pushWiring.cloudP2p };
   const apiHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
     wsHub.handleAssistantStreamRoute, pushWiring.handlePushRoutes, handleVoiceAssistantConnectionsRoutes,
     (ctx) => handlePublicAccessRoutes(ctx, { ...cluster, getSandboxPort: () => mcpAppSandboxProxy?.port, disconnectRelay: (id) => cluster.relayBridge.disconnectDevice(id) }),
     (ctx) => handleDevicesAndClusterRoutes(ctx, deviceRouteDeps),
     handleRemoteAgentApiRoutes,
-    handleAppRoutes, handleSettingsProvidersRoutes,
+    avatarRoutes.handleCatalogRoute,
+    (ctx) => handleDataRoutes(ctx, options.dataRestart), (ctx) => handleCollaborationRoutes(ctx, devices), handleAppRoutes, handleSettingsProvidersRoutes,
   ];
 
   const handleHttp = async (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -204,6 +210,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
       if (await handleMobileEntryRoutes(preCtx, deviceRouteDeps)) return;
       if (await handlePreAuthClusterAndPairRoutes(preCtx, { ...cluster, hub, isClosing: () => state.closing })) return;
       if (await mediaHttp(req, res, parsedUrl)) return;
+      if (await avatarRoutes.handleAssetRoute(req, res, pathname)) return;
       const haTts = /^\/_ha-tts\/([a-f0-9]{64})$/.exec(pathname);
       if (haTts) return void hub.haLanAudio.handleRequest(req, res, haTts[1]!);
       if (await handlePersonalBridgeRoutes(req, res, parsedUrl, pathname, {
@@ -222,7 +229,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
           openNativePermissionSettings: (k) => (options.openNativePermissionSettings ?? openNativePermissionSettings)(k),
         };
         if (await handleWatchClientRoutes(routeCtx, {
-          devices, clientEvents: wsHub.clientEvents, apnsRuntime: pushWiring.apnsRuntime,
+          devices, clientEvents: wsHub.clientEvents, writeTopicReads: wsHub.writeTopicReads, apnsRuntime: pushWiring.apnsRuntime,
           publishClientSnapshot: wsHub.publishClientSnapshot, transportRoute: cluster.transportRoute,
         })) return;
         if (!authority.principalId) {

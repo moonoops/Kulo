@@ -49,7 +49,8 @@ import {
   reportTurn, sendAndWait, setExecutionTrustMode as setTrust, textTurn, toolResults, toolTurn,
   waitForTicketStatus as waitStatus, type HubFixture, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { createMockHttpServer as mockHttp } from "./helpers/net-ws-harness.js";
 import { createGate, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
@@ -71,10 +72,8 @@ const rej = (p: Promise<unknown>, m: string | RegExp | object) =>
   (typeof m === "string" || m instanceof RegExp ? expect(p).rejects.toThrow(m) : expect(p).rejects.toMatchObject(m));
 afterEach(() => vi.restoreAllMocks());
 
-const mockExtRoles = () =>
-  Object.fromEntries(Object.entries(defaultMockRolesAndClients().roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }]));
 const openTrustHub = (opts: HubFixtureOptions = {}) =>
-  openHub({ enableLocalEnv: true, ...opts, config: { roles: mockExtRoles(), ...opts.config } });
+  openHub({ enableLocalEnv: true, ...opts });
 const reopenHub = (f: HubFixture) => openTrustHub({ config: { stateDir: f.stateDir, identityDir: f.identityDir, localEnvRoot: f.localEnvRoot } });
 const modeOf = (hub: HubFixture["hub"]) => hub.getSettingsView().blocks.executor.value.executionTrustMode;
 const stateOf = (hub: HubFixture["hub"]) => hub.harness.snapshot(KuloStateDoc, ctx);
@@ -207,7 +206,9 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
     const { dir, hub } = await openTrustHub({
       orchestrator: () => textTurn("ack"),
     });
+    const coder = await saveFixtureMember(hub);
     installMockExternalWorker(hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun: async (x) => {
         if (x.req.prompt.includes("Run epoch 2")) {
           epoch2Calls += 1;
@@ -223,7 +224,7 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
         x.finish("completed");
       },
     });
-    const { card } = await projDispatch(hub, j(dir, "proj"), { tag: "hot", role: "coder" });
+    const { card } = await projDispatch(hub, j(dir, "proj"), { tag: "hot", memberId: coder.id });
     await waitFor(() => started1, 15_000);
     await setTrust(hub, SB);
     const mid1 = await stateOf(hub);
@@ -275,7 +276,9 @@ describe("C4: stdin EOF cleanup & symlink block", () => {
     const { dir, stateDir, hub } = await openTrustHub({
       orchestrator: () => textTurn("ok"),
     });
+    const coder = await saveFixtureMember(hub);
     installMockExternalWorker(hub, {
+      kind: "opencode", confirmSelectedModel: true,
       onRun: async (x) => {
         if (process.platform === "darwin") {
           await setTrust(hub, SB);
@@ -301,7 +304,7 @@ describe("C4: stdin EOF cleanup & symlink block", () => {
     writeJson(coreTarget, { synthetic: "CORE-VAULT-SECRET" });
     fs.mkdirSync(projDir, { recursive: true });
     fs.symlinkSync(coreTarget, linkPath);
-    const { card } = await projDispatch(hub, projDir, { tag: "sym", role: "coder" });
+    const { card } = await projDispatch(hub, projDir, { tag: "sym", memberId: coder.id });
     await waitStatus(hub, card.id, "ready", { timeoutMs: 20_000 });
     eq([
       envReadBlocked, workerStageErr.length > 0, workerStageErr.includes("CORE-VAULT-SECRET"),

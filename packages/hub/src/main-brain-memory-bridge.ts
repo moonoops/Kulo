@@ -5,16 +5,20 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
-import { redactSensitiveText, type BuiltinMemoryScopeKind, type MemoryHistoryScope, type MemoryHistoryRead } from "@kulo/protocol";
+import { parseHistoryCitationRef, redactSensitiveText, type BuiltinMemoryScopeKind, type MemoryHistoryScope, type MemoryHistoryRead } from "@kulo/protocol";
 import { formatMemoryDate, parseMemoryDateBound } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact } from "./core/validation.js";
+import { naturalHistorySearch } from "./history-relevance.js";
 import { isSafeMemoryText, type MemoryCallerContext } from "./memory-helpers.js";
 import type { MainBrainToolArgHelpers } from "./main-brain-tools.js";
 import { KuloStateDoc } from "./state.js";
+import { isScopedWorkspace } from "./workspace-context.js";
+import { workspaceMemoryReceipt } from "./workspace-memory-state.js";
+import { KuloHttpError } from "./core/errors.js";
 
-export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode", "sort"] as const;
+export const MAIN_BRAIN_MEMORY_FIELDS = ["action", "query", "content", "budget", "after", "before", "limit", "scope", "cursor", "ref", "offset", "max_chars", "mode", "sort", "role"] as const;
 /** Default recall sizes per budget (`limit` overrides; hard cap 20, matching the v0.1.15 orchestrator tool). */
 export const MAIN_BRAIN_RECALL_LIMITS = { low: 5, mid: 10, high: 20, default: 10, max: 20 } as const;
 export const MAIN_BRAIN_HISTORY_LIMITS = { default: 12, max: 20, maxQueryChars: 256, maxNaturalQueryChars: 1024 } as const;
@@ -26,11 +30,11 @@ export interface MainBrainMemoryRecallInput extends MainBrainMemoryCaller {
   after?: string; before?: string; afterMs?: number; beforeMs?: number;
 }
 export interface MainBrainMemoryRetainInput extends MainBrainMemoryCaller { content: string; scope?: BuiltinMemoryScopeKind }
-export interface MainBrainHistorySearchOptions { scope?: MemoryHistoryScope; mode?: "phrase" | "keywords"; sort?: "relevance" | "chronological"; afterMs?: number; beforeMs?: number; limit?: number; cursor?: string }
+export interface MainBrainHistorySearchOptions { scope?: MemoryHistoryScope; role?: "user" | "assistant"; mode?: "phrase" | "keywords"; sort?: "relevance" | "chronological"; afterMs?: number; beforeMs?: number; limit?: number; cursor?: string }
 export interface MainBrainMemoryDeps {
   memoryRecall(input: MainBrainMemoryRecallInput): Promise<unknown>;
   memoryRetain(input: MainBrainMemoryRetainInput): Promise<unknown>;
-  historySearch(convId: number, query: string, opts?: MainBrainHistorySearchOptions): Promise<unknown>;
+  historySearch(convId: number, query: string, opts?: MainBrainHistorySearchOptions, turnEntries?: readonly number[]): Promise<unknown>;
   historyRead?(convId: number, input: MemoryHistoryRead): Promise<unknown>;
   redact(t: string): string;
 }
@@ -54,19 +58,20 @@ const dateBounds = (a: Record<string, unknown>, h: MainBrainToolArgHelpers) => {
 
 /** Validates `kulo_memory` arguments and routes to the bound engine; the caller applies redaction/size caps to the result. */
 export async function dispatchMainBrainMemory(
-  deps: MainBrainMemoryDeps, rawArgs: unknown, turn: MainBrainMemoryCaller, h: MainBrainToolArgHelpers, onSecret: () => never,
+  deps: MainBrainMemoryDeps, rawArgs: unknown, turn: MainBrainMemoryCaller & { inputEntryIds?: readonly number[] },
+  h: MainBrainToolArgHelpers, onSecret: () => never,
 ): Promise<unknown> {
   const a = h.argsObj(rawArgs, MAIN_BRAIN_MEMORY_FIELDS);
   const caller: MainBrainMemoryCaller = { conversationId: turn.conversationId, topicId: turn.topicId };
   if (a.action === "history_read") {
     if (!deps.historyRead || Object.keys(a).some(k => !["action", "ref", "offset", "max_chars"].includes(k))) return h.badArg("请使用有效的原话引用。");
-    const ref = h.reqText(a.ref, "原话引用", 40);
-    if (!/^[0-9a-f]{40}$/.test(ref)) return h.badArg("原话引用无效。");
+    const ref = parseHistoryCitationRef(a.ref);
+    if (!ref) return h.badArg("原话引用无效。");
     return deps.historyRead(caller.conversationId, compact({
       ref, offset: h.optInt(a.offset, "offset", 0, Number.MAX_SAFE_INTEGER), limit: h.optInt(a.max_chars, "max_chars", 1, 6000),
     }));
   }
-  if (a.ref !== undefined || a.offset !== undefined || a.max_chars !== undefined || ((a.cursor !== undefined || a.mode !== undefined || a.sort !== undefined) && a.action !== "history_search")) {
+  if (a.ref !== undefined || a.offset !== undefined || a.max_chars !== undefined || ((a.cursor !== undefined || a.mode !== undefined || a.sort !== undefined || a.role !== undefined) && a.action !== "history_search")) {
     return h.badArg("引用或分页参数不适用于此操作。");
   }
   const scopeRaw = h.optText(a.scope, "scope", 32);
@@ -94,7 +99,12 @@ export async function dispatchMainBrainMemory(
     const scope: MemoryHistoryScope | undefined = scopeRaw === undefined ? undefined : scopeRaw === "conversation" || scopeRaw === "topic" ? "conversation" as const
       : scopeRaw === "project" || scopeRaw === "personal" ? scopeRaw : h.badArg("请选择 conversation、personal 或 project 范围。");
     const { afterMs, beforeMs } = dateBounds(a, h);
-    const opts: MainBrainHistorySearchOptions = compact({ scope, afterMs, beforeMs, mode, sort, cursor: h.optText(a.cursor, "cursor", 1024), limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
+    const role: MainBrainHistorySearchOptions["role"] = a.role === undefined || a.role === "user" || a.role === "assistant" ? a.role : h.badArg("请选择 user 或 assistant 发言。");
+    const opts: MainBrainHistorySearchOptions = compact({ scope, role, afterMs, beforeMs, mode, sort, cursor: h.optText(a.cursor, "cursor", 1024), limit: h.optInt(a.limit, "limit", 1, MAIN_BRAIN_HISTORY_LIMITS.max) });
+    // Only the authorized turn can supply this identity. It is not an MCP argument.
+    if (turn.inputEntryIds?.length && !mode && naturalHistorySearch(query)) {
+      return deps.historySearch(turn.conversationId, query, opts, turn.inputEntryIds);
+    }
     return Object.keys(opts).length ? deps.historySearch(turn.conversationId, query, opts) : deps.historySearch(turn.conversationId, query);
   }
   return h.badArg("仅支持 recall/retain/history_search/history_read。");
@@ -109,9 +119,12 @@ export interface MainBrainMemoryBridgeDeps {
 
 /** Resolves the live Main Brain caller (real conversation id + topic project) for memory scoping and boosts. */
 export async function resolveMainBrainMemoryCaller(
-  harness: Pick<Harness, "snapshot">, c: MainBrainMemoryCaller,
+  harness: Pick<Harness, "snapshot">, c: MainBrainMemoryCaller, write = false,
 ): Promise<MemoryCallerContext> {
-  const state = await harness.snapshot(KuloStateDoc, BG).catch(() => undefined);
+  const state = await harness.snapshot(KuloStateDoc, BG);
+  if (isScopedWorkspace(state, c.conversationId) || (write && workspaceMemoryReceipt(state, c.conversationId))) {
+    throw new KuloHttpError(403, "memory_forbidden", "当前对话不可使用全局记忆。");
+  }
   const tid = state?.conversationToTopic?.[String(c.conversationId)] ?? (c.topicId || undefined);
   const projectId = (tid ? state?.topics?.[tid]?.projectId : undefined) || undefined;
   return compact({ role: "router" as const, conversationId: String(c.conversationId), projectId });
@@ -140,7 +153,9 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
         engine: "builtin", count: hits.length,
         totalMatched: truncated ? recallMeta!.totalMatched : undefined,
         truncated: truncated ? true : undefined,
-        hint,
+        hint: !hits.length && !truncated && r.query
+          ? "No matching summaries. Check original messages with history_search if needed. If already checked, answer known parts and mark gaps unknown. Do not try unrelated tools."
+          : hint,
         window,
         results: hits.map((x) => compact({
           id: x.id, date: formatMemoryDate(x) || undefined, scope: x.scopeKind, category: x.category, text: x.content,
@@ -150,24 +165,24 @@ export function createMainBrainMemoryBridge(d: MainBrainMemoryBridgeDeps): Omit<
     },
     memoryRetain: async (r) => {
       if (!bm.isEffectiveActive()) return memOff;
-      const caller = await resolveMainBrainMemoryCaller(d.harness, r);
+      const caller = await resolveMainBrainMemoryCaller(d.harness, r, true);
       const res = await bm.retainFromTool(compact({
         caller, bank: "private" as const, content: r.content, scope: r.scope, callId: `main-brain-${randomUUID()}`,
       }), BG);
       return { engine: "builtin", ...res };
     },
     historyRead: async (convId, input) => d.authorizedHistory?.read(convId, input) ?? memOff,
-    historySearch: async (convId, query, o) => {
+    historySearch: async (convId, query, o, turnEntries) => {
       const limit = o?.limit ?? MAIN_BRAIN_HISTORY_LIMITS.default;
-      if (d.authorizedHistory && (bm.isEffectiveActive() || o?.scope === "personal" || o?.scope === "project")) {
+      if (d.authorizedHistory) {
         return d.authorizedHistory.search(convId, compact({
-          query, scope: o?.scope, limit, cursor: o?.cursor, mode: o?.mode, sort: o?.sort,
+          query, scope: o?.scope, limit, cursor: o?.cursor, mode: o?.mode, sort: o?.sort, role: o?.role,
           after: o?.afterMs, before: o?.beforeMs === undefined ? undefined : o.beforeMs + 1,
-        }));
+        }), BG, turnEntries);
       }
       if (o?.scope === "personal") return memOff;
       const res = await d.history.search(convId, compact({
-        query, scope: o?.scope ?? "conversation", limit, cursor: o?.cursor, mode: o?.mode,
+        query, scope: o?.scope ?? "conversation", limit, cursor: o?.cursor, mode: o?.mode, role: o?.role,
         after: o?.afterMs, before: o?.afterMs !== undefined && o?.beforeMs === o.afterMs ? o.beforeMs + 1 : o?.beforeMs,
       }), BG);
       const truncated = Boolean(res.nextCursor || (res as { truncated?: boolean }).truncated);

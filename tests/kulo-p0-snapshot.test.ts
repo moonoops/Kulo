@@ -134,9 +134,20 @@ async function inventory(hub: KuloHub, conversationId: number) {
   if (!state?.topics || !settings || !projects || !memory || !conversation) throw new Error("Incomplete P0 sample");
   const history = await conversation.context(BG);
   const service = hub.memoryRuntime.builtinMemory;
+  const topics = Object.values(state.topics);
   return {
-    topics: Object.values(state.topics).map(({ id, conversationId, projectId, targetDeviceId }) =>
+    // Check the two legacy topics separately from the new built-in direct
+    // conversations. Compare every ID again after promotion and each restart.
+    topics: topics.filter(t => t.collaboration?.kind !== "direct").map(({ id, conversationId, projectId, targetDeviceId }) =>
       ({ id, conversationId, projectId, targetDeviceId })),
+    direct: topics.filter(t => t.collaboration?.kind === "direct").map(t => {
+      const members = t.collaboration!.members;
+      const agent = state.workspaceAgents?.[members[0]!];
+      return {
+        topicId: t.id, conversationId: t.conversationId, members, role: agent?.systemRole, enabled: agent?.enabled,
+        linked: agent?.topicId === t.id && state.conversationToTopic?.[String(t.conversationId)] === t.id,
+      };
+    }),
     userEntries: history.entries.filter(KuloUserEntry.is).map((entry) => entry.id),
     tickets: Object.values(state.tickets).map((t) => ({
       id: t.id, status: t.status, role: t.role, readOnly: t.readOnly, worker: t.workerConversationId,
@@ -194,6 +205,12 @@ it("P0.1 restores a v0.2.0 Hub twice, preserving grants, paused plans and memory
   source.beginHandoverBarrier(null);
   const before = await inventory(source, conversationId);
   expect(before.topics).toHaveLength(2);
+  expect(before.topics).toMatchObject([{ id: "root" }, { conversationId, projectId: "p0-project" }]);
+  expect(before.direct).toMatchObject([
+    { role: "orchestrator", members: ["orchestrator"], enabled: true, linked: true },
+    { role: "evolver", members: ["evolver"], enabled: true, linked: true },
+  ]);
+  expect(new Set([...before.topics, ...before.direct].map(t => t.conversationId)).size).toBe(4);
   expect(before.userEntries).toHaveLength(1);
   expect(before.identity.sha256).toBeTruthy();
   expect(before.backup).toBeTruthy();

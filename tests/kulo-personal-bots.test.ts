@@ -769,8 +769,18 @@ describe("Personal Bots end-to-end (OAuth 2.1 + Profile Sync + Bidirectional Cha
     expect(bot.displayName).toBe("我的研发 Dots");
     expect(bot.avatarUrl).toBe("icon:code");
 
+    const catalogAvatar = "icon:avatar-" + "a".repeat(40);
+    const patchAvatar = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ avatarUrl: catalogAvatar }),
+    });
+    expect(patchAvatar.status).toBe(200);
+    expect(await patchAvatar.json()).toMatchObject({ avatarUrl: catalogAvatar });
+
     // Unsafe or unknown avatar URLs are rejected
-    for (const badAvatar of ["javascript:alert(1)", "http://example.com/a.png", "/api/uploads/att_nonexistent"]) {
+    for (const badAvatar of ["javascript:alert(1)", "http://example.com/a.png", "/api/uploads/att_nonexistent",
+      catalogAvatar + "a", "icon:avatar-../file", "icon:avatar-"]) {
       const badRes = await fetch(`${base}/api/remote-agents/bots/${bot.accountId}`, {
         method: "PATCH",
         headers: ownerHeaders,

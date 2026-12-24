@@ -94,6 +94,7 @@ export function detectMainSessionNotification(input: {
   };
   const make = (kind: P.MainSessionNotificationEvent["kind"], summary?: string): P.MainSessionNotificationEvent => compact({
     id: (input.createId ?? randomUUID)(), kind, topicId, topicTitle: sanitize(topicTitle, redact, 120), summary, createdAt: input.now ?? Date.now(),
+    messageAt: kind === "reply_completed" ? newVis.find(m => m.id === next.lastVisibleAssistantId)?.createdAt : undefined,
   });
   if (newCards.length) return { next, event: make("attention_required", sanitize(newCards.at(-1)!.title, redact)) };
   if (nextFail !== null && nextFail !== prev.lastFailureKey) {

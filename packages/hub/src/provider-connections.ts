@@ -5,6 +5,7 @@ import {
   type Provider, type ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { oauthAccountBase } from "./subscription-accounts.js";
 import * as P from "@kulo/protocol";
 import { DEFAULT_MAX_TOKENS, type KuloModelConfig } from "./config.js";
 import { compact, isRecord } from "./core/validation.js";
@@ -268,7 +269,7 @@ export function findProviderConnection(
   return {
     kind: "subscription", providerId, name: sub?.name ?? providerId,
     api: (sub?.models[0]?.api ?? "openai-responses") as P.CustomProviderApi,
-    preset: providerId, baseUrl: sub?.baseUrl ?? "", models: subModels ?? [], settingsKey: "subscriptionModels",
+    preset: oauthAccountBase(providerId) ?? providerId, baseUrl: sub?.baseUrl ?? "", models: subModels ?? [], settingsKey: "subscriptionModels",
   };
 }
 
@@ -308,6 +309,10 @@ export function subscriptionModelTemplate(providerId: string, id: string, models
   if (P.isImageGenerationModel({ id })) throw new Error(`模型「${id}」是图像生成模型，请在工具技能的图像能力中配置。`);
   const exact = models.find((m) => m.id === id);
   if (exact) return exact;
+  if ((oauthAccountBase(providerId) ?? providerId) === "openrouter") {
+    const compatible = models.find(m => m.api === "openai-completions");
+    if (compatible) return compatible;
+  }
   if (models.length && new Set(models.map((m) => m.api)).size === 1) return models[0]!;
   const family = id.split(/[/-]/, 1)[0];
   const matching = models.filter((m) => m.id.split(/[/-]/, 1)[0] === family);
@@ -321,7 +326,7 @@ export function validateSubscriptionModelTemplates(subscriptions: Record<string,
   if (!subscriptions) return;
   const providers = new Map(builtinProviders().filter((p) => p.auth.oauth).map((p) => [p.id, p]));
   for (const [pid, models] of Object.entries(subscriptions)) {
-    const p = providers.get(pid);
+    const p = providers.get(oauthAccountBase(pid) ?? pid);
     if (!p) throw new Error(`供应商 ${pid} 不支持订阅模型配置。`);
     for (const m of models.filter(P.isConversationModel)) subscriptionModelTemplate(pid, m.id, p.getModels());
   }
@@ -475,6 +480,7 @@ export function serializeProviderCatalogItem(
     supportsApiKey: Boolean(p.auth.apiKey), supportsOAuth: Boolean(p.auth.oauth),
     supportsModelDiscovery: opts.supportsModelDiscovery ?? Boolean(p.refreshModels),
     modelCatalogSource: opts.modelCatalogSource ?? (opts.builtin ? "preset" : "configured"),
+    oauthProviderId: p.auth.oauth ? oauthAccountBase(p.id) : undefined,
     oauthName: p.auth.oauth?.name, oauthLoginLabel: p.auth.oauth?.loginLabel,
     authenticated: opts.authenticated, authType: opts.authType, authSource: opts.authSource,
     models: allItems.filter((m) => !opts.modelIds || opts.modelIds.has(m.id)),

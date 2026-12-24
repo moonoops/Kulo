@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type * as P from "@kulo/protocol";
+import { KuloHttpError } from "./core/errors.js";
 import type { RawRagRerankHit } from "./rawrag-client.js";
 import {
   detectDefaultBackend,
@@ -51,6 +52,7 @@ const IDLE_TTL_MS = 5 * 60_000;
 const HARD_RPC_WATCHDOG_MS = 30_000;
 const HARD_LOAD_WATCHDOG_MS = 90_000;
 const MAX_CONSECUTIVE_INTERACTIVE = 5;
+const SOCKET_EXIT_GRACE_MS = 100;
 const LOW_RAM_BYTES = 24 * 1024 * 1024 * 1024;
 const LARGE_MODEL_BYTES = 1_500_000_000;
 
@@ -381,7 +383,7 @@ export class LocalRawRagRuntime {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
       slot.idleTimer = null;
       const child = slot.child;
-      if (!child.killed && child.exitCode === null) {
+      if (!child.killed && child.exitCode === null && child.signalCode === null) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2_000);
           timer.unref?.();
@@ -497,7 +499,7 @@ export class LocalRawRagRuntime {
       failLocal("rawrag_model_unprepared", "本机模型尚未下载，请先点击「下载模型」。");
     }
     const existing = this.#slots[spec.role];
-    if (existing && existing.presetId === spec.id && !existing.child.killed && existing.child.exitCode === null) {
+    if (existing && existing.presetId === spec.id && !existing.child.killed && existing.child.exitCode === null && existing.child.signalCode === null) {
       this.#bumpSlotIdle(existing);
       return existing;
     }
@@ -572,7 +574,9 @@ export class LocalRawRagRuntime {
         q.active = false;
         if (!entry.settled) {
           entry.settled = true;
-          entry.reject(err instanceof LocalRawRagError
+          // A withdrawn grant cancels this job. It does not mean the local
+          // engine is broken, and must not trip the shared retry backoff.
+          entry.reject(err instanceof LocalRawRagError || err instanceof KuloHttpError
             ? err
             : new LocalRawRagError("rawrag_worker_error", err instanceof Error ? err.message : "本机模型推理失败。"));
         }
@@ -617,6 +621,7 @@ export class LocalRawRagRuntime {
     this.#bumpSlotIdle(slot);
     const fetcher = this.#opts.localFetch ?? globalThis.fetch;
     let res: Response;
+    let text: string;
     try {
       res = await fetcher(`http://127.0.0.1:${slot.port}${endpoint}`, {
         method: "POST",
@@ -624,11 +629,22 @@ export class LocalRawRagRuntime {
         body: JSON.stringify(body),
         signal,
       });
+      text = await res.text();
     } catch (err) {
-      if (slot.child.killed || slot.child.exitCode !== null) failLocal("rawrag_worker_stopped", "本机推理进程已中断。");
+      // Closing the socket and reporting a child exit arrive on different event sources.
+      // Keep the queue parked until the exit handler can discard work for the dead slot.
+      const stopped = () => this.#slots[slot.role] !== slot || slot.child.killed
+        || slot.child.exitCode !== null || slot.child.signalCode !== null;
+      if (!stopped() && !signal.aborted) {
+        await new Promise<void>(resolve => {
+          const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+          const timer = setTimeout(done, SOCKET_EXIT_GRACE_MS);
+          signal.addEventListener("abort", done, { once: true });
+        });
+      }
+      if (stopped()) failLocal("rawrag_worker_stopped", "本机推理进程已中断。");
       throw new LocalRawRagError("rawrag_worker_io", err instanceof Error ? err.message : "本机推理服务连接失败。");
     }
-    const text = await res.text().catch(() => "");
     if (!res.ok) failLocal("rawrag_worker_error", `本机推理服务返回异常 (HTTP ${res.status})${text ? `: ${text.slice(0, 160)}` : ""}`);
     try { return JSON.parse(text) as Record<string, unknown>; }
     catch { failLocal("rawrag_worker_error", "本机推理服务返回了无效 JSON。"); }
@@ -638,7 +654,7 @@ export class LocalRawRagRuntime {
     presetId: string,
     texts: readonly string[],
     inputType: "query" | "document",
-    opts: { timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority; onLateVectors?: (vecs: Float32Array[]) => void } = {},
+    opts: { timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority; onLateVectors?: (vecs: Float32Array[]) => void; authorize?: () => Promise<void> } = {},
   ): Promise<Float32Array[]> {
     const spec = findLocalRawRagPreset("embedding", presetId);
     if (!spec) failLocal("rawrag_unknown_preset", "未知的本机 Embedding 模型。");
@@ -651,6 +667,7 @@ export class LocalRawRagRuntime {
       "embedding",
       async (signal) => {
         const slot = await this.#ensureSlot(spec);
+        await opts.authorize?.();
         const json = await this.#postLoopback(slot, "/v1/embeddings", { input: formatted }, signal);
         const rows = Array.isArray(json.data) ? json.data as Array<{ index?: number; embedding?: number[] }> : null;
         if (!rows || rows.length !== formatted.length) failLocal("rawrag_worker_error", "本机向量推理返回数量不匹配。");
@@ -679,7 +696,7 @@ export class LocalRawRagRuntime {
     presetId: string,
     query: string,
     documents: readonly string[],
-    opts: { topN?: number; timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority } = {},
+    opts: { topN?: number; timeoutMs?: number; softTimeoutMs?: number; priority?: RpcPriority; authorize?: () => Promise<void> } = {},
   ): Promise<RawRagRerankHit[]> {
     const spec = findLocalRawRagPreset("rerank", presetId);
     if (!spec) failLocal("rawrag_unknown_preset", "未知的本机 Rerank 模型。");
@@ -693,6 +710,7 @@ export class LocalRawRagRuntime {
       "rerank",
       async (signal) => {
         const slot = await this.#ensureSlot(spec);
+        await opts.authorize?.();
         const json = await this.#postLoopback(slot, "/v1/rerank", { query: trimmedQuery, documents: trimmedDocs, top_n: topN }, signal);
         const rows = Array.isArray(json.results) ? json.results : Array.isArray(json.data) ? json.data : null;
         if (!rows) failLocal("rawrag_worker_error", "本机重排推理返回结果格式无效。");

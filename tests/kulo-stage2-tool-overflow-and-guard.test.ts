@@ -254,6 +254,23 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
 });
 
 describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k Early Guard", () => {
+  it("keeps the referenced full tool output after restart and periodic maintenance unless explicitly expired", async () => {
+    const dir = path.join(useTempDir("kulo-overflow-retention-"), "uploads");
+    const uploads = new KuloUploadStore(dir);
+    const data = Buffer.from("full evidence");
+    const saved = uploads.saveUpload({ name: "results.txt", mimeType: "text/plain", bytes: data,
+      ownerId: "agent:1", internalOnly: true, internalKind: "tool-overflow" });
+    uploads.bindAttachments([saved.id], "conversation:1", "agent:1");
+    const next = new KuloUploadStore(dir);
+    const now = Date.now() + 91 * 86_400_000;
+    expect(await next.cleanupAllAsync({ now })).toBe(0);
+    expect(next.cleanupAll({ now, overflowMaxAgeMs: 0 })).toBe(0);
+    expect(next.cleanupToolOverflows({ now })).toBe(0);
+    expect(next.readUploadBytes(next.getUpload(saved.id)!)).toEqual(data);
+    expect(next.cleanupToolOverflows({ now, maxAgeMs: 30 * 86_400_000 })).toBe(1);
+    expect(next.getUpload(saved.id)).toBeNull();
+  });
+
   it("spills allowlisted chat tools, redacts before write, replays idempotently, degrades safely", async () => {
     const uploads = new KuloUploadStore(path.join(useTempDir("kulo-s2-"), "uploads"));
     const events: OrchestratorToolOverflowEvent[] = [];
@@ -386,7 +403,7 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     const enc = encodeURIComponent(aid);
     eq([(await fx.api!.get(`/api/uploads/${enc}`)).status, (await fx.api!.get(`/api/uploads/${enc}/meta`)).status], [403, 403]);
     await expect(
-      fx.hub.dispatchTicket({ commandId: "s2-d", title: "t", goal: "g", scope: "s", role: "coder", attachmentIds: [aid] }, ctx),
+      fx.hub.dispatchTicket({ commandId: "s2-d", title: "t", goal: "g", scope: "s", memberId: "kulo", attachmentIds: [aid] }, ctx),
     ).rejects.toMatchObject({ status: 403, code: "internal_overflow_asset_not_dispatchable" });
 
     const t2 = await fx.hub.createTopic("Iso", ctx);

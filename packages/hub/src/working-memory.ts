@@ -223,6 +223,9 @@ export function buildTicketOutcomeRecord(t: Readonly<P.TicketRecord>, outcomeKin
 export async function recordTicketOutcomeToWorkingMemory(
   harness: Harness, redact: (v: string) => string, t: Readonly<P.TicketRecord>, kind: TicketOutcomeKind, opts: { detail?: string; now?: number } = {}, ctx: Context = BG,
 ) {
+  // Member work remains on the ticket. A directory grant does not authorize
+  // copying the report, closure or stop reason into every project conversation.
+  if (t.memberExecution) return false;
   const rec = buildTicketOutcomeRecord(t, kind, opts);
   return (await tryCommitWorkingMemory(harness, redact, (doc) => { upsertWorkingMemoryRecord(doc, rec); }, ctx)).committed;
 }
@@ -241,6 +244,11 @@ function recordVisibility(
   const pTid = r.provenance.topicId;
   const pTopic = pTid ? st?.topics?.[pTid] : undefined;
   if (pTid && (!pTopic || pTopic.deletedAt !== undefined)) return hidden;
+  if (pTopic?.collaboration && pTid !== "root") return hidden;
+  if (r.provenance.ticketId) {
+    const ticket = st?.tickets?.[r.provenance.ticketId];
+    if (!ticket || ticket.memberExecution) return hidden;
+  }
   const livePid = pTopic ? (pTopic.projectId ?? undefined) : r.provenance.projectId;
   if (!liveProj(livePid)) return hidden;
 
@@ -264,7 +272,7 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
   const empty = { content: "", recordCount: 0, bytes: 0 }, { doc, state: st, projects: projs, settings: sets, conversationId: cid } = opts;
   if (!doc || !st || !S.isOrchestratorConversation(cid, st) || isActiveSettingsConversation(cid, sets)) return empty;
   const tid = st.conversationToTopic?.[String(cid)] ?? "root", topic = st.topics?.[tid];
-  if (!topic || topic.deletedAt !== undefined) return empty;
+  if (!topic || topic.deletedAt !== undefined || (tid !== "root" && topic.collaboration)) return empty;
   const pid = topic.projectId ?? undefined;
   if (pid && (!projs?.projects?.[pid] || projs.projects[pid]!.deletedAt !== undefined)) return empty;
   const maxBytes = opts.maxBytes ?? WORKING_MEMORY_DISPLAY_MAX_BYTES, forgotten = opts.forgottenTerms ?? [], hideActive = opts.recentWorkEnabled === false;

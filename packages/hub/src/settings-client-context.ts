@@ -18,12 +18,13 @@ import {
 import type { KuloDurableSettings } from "./settings.js";
 import { isLegacyInternalUserEntry, type TopicTitleJob } from "./state.js";
 import type { DeviceJoinStaging, HubDeviceController } from "./tools-devices.js";
-import { completedTopicTitle, createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure } from "./hub-topic-manager.js";
+import { createTopicTitleJob, generateBackgroundTitle, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure, type CompleteBackgroundTitle } from "./hub-topic-manager.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 type Ext = ReturnType<typeof defineExtension>;
 export type SettingsTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
 export interface SettingsAssistantHost {
+  completeBackgroundTitle: CompleteBackgroundTitle;
   harness: Harness; extension: Ext; globalExtension?: Ext; settingsTierExtension?: Ext; cwd?: string;
   agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
   tools?: (context?: P.SettingsAssistantContext, extensions?: readonly Ext[]) => readonly ToolRegistration[] | null;
@@ -41,7 +42,7 @@ export interface SettingsAssistantHost {
     Promise<{ content: UserMessage["content"]; attachments: P.ChatAttachment[] }>;
   bindAttachments: (attachments: P.ChatAttachment[], conversationId: number, principalId: string) => void;
   connections?: KuloConnections; workspaceRead?: (clientId: string) => Promise<unknown>;
-  scheduledTasks?: () => Promise<P.TicketCardView[]>;
+  scheduledTasks?: () => Promise<P.OngoingTask[]>;
   applyWorkspaceOperation?: (operation: WorkspaceOperation) => Promise<unknown>;
   deviceController?: () => HubDeviceController | undefined; joinStaging?: DeviceJoinStaging;
   hasRunningLocalTasks?: () => Promise<boolean>;
@@ -376,27 +377,10 @@ export class SettingsTitleRunner {
     }
     if (!job || job.status !== "pending") return void this.#finished.add(id);
     if (!titleEligible(await snapSettingsDoc(this.#h.harness, ctx), id)) return this.#finish(id, "cancelled");
-    let conv = job.conversationId === undefined ? undefined : await this.#h.harness.conversation(job.conversationId as ConversationId, ctx);
-    if (!conv) {
-      const sel = this.#h.agent();
-      if (!sel.model.modelId.trim()) return this.#finish(id, "failed");
-      conv = await this.#h.harness.createConversation({
-        ownership: { kind: "ownerless" },
-        agent: { ...sel, extensions: [...(this.#h.securityExtensions ?? [])], tools: [], modelTools: [], maxTurns: 1, instructions: SETTINGS_TITLE_INSTRUCTIONS },
-      }, ctx);
-      const tConvId = Number(conv.id);
-      if (!(await commitSettingsDoc(this.#h.harness, (cur) => {
-        const p = cur.titleJobs?.[String(id)];
-        if (p && p.conversationId === undefined) p.conversationId = tConvId;
-        return titleEligible(cur, id);
-      }, ctx))) return;
-    }
-    const sub = await conv.submit({
-      type: "input", whenBusy: "reject", requestId: `kulo:settings-title:${id}`,
-      content: JSON.stringify({ user: ct(job.userText), attachments: job.attachmentNames.map((n) => ct(n, 240)), assistant: ct(job.assistantText ?? "") }),
-    }, ctx);
-    const settled = await sub.wait(ctx), msg = (await conv.entries({}, 8, undefined, ctx)).items.find(AssistantEntry.is)?.model?.[0];
-    const parsed = completedTopicTitle(settled.status, msg?.role === "assistant" ? msg : undefined);
+    const content = JSON.stringify({ user: ct(job.userText), attachments: job.attachmentNames.map((n) => ct(n, 240)), assistant: ct(job.assistantText ?? "") });
+    const parsed = await generateBackgroundTitle(this.#h, job, SETTINGS_TITLE_INSTRUCTIONS, content, ctx);
+    if (ctx.abortSignal?.aborted) return;
+    if (parsed === undefined) return this.#finish(id, "skipped");
     await this.#finish(id, "done", parsed === null ? null : parseTopicTitle(JSON.stringify({ title: r(parsed) })));
   }
   async #finish(id: number, status: SettingsTitleJob["status"], title?: string | null, failure?: TopicTitleJob["failure"]) {

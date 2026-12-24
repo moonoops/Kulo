@@ -8,6 +8,8 @@ import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { createMiniEventBus, formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
+import { useCollaboration } from "../collaboration/context";
+import { useSettingsPending } from "./settings-save-activity";
 import { MemoryHistoryRow } from "./memory-history-row";
 import { MemoryRawRagRow } from "./memory-rawrag-row";
 import { SettingsList, SettingsSection } from "./settings-layout";
@@ -45,6 +47,7 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
   onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
 }) {
   useI18n();
+  const { reload: reloadAgents } = useCollaboration();
   const [state, setState] = useState<State>(() => initialState ?? DEF);
   const [ui, setUi] = useState<{ status: LoadStatus; cleared: boolean; confirmOp: string | null }>({
     status: initialState ? "ready" : "loading", cleared: false, confirmOp: null,
@@ -66,11 +69,13 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
   const clearing = clearAct.busy === "clear", busy = block.busy || clearing;
   const err = block.error ?? clearAct.error;
   useDirtyEffect(busy, onBusyChange);
+  useSettingsPending(busy);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
       const next = await builtinMemoryApi.getState(signal);
-      setState(next);
+      if (signal?.aborted) return;
+      setState((current) => next.revision >= current.revision ? next : current);
       setUi((u) => ({ ...u, status: "ready" }));
       block.setError(null);
     } catch (c) {
@@ -103,14 +108,12 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
   const { status, cleared, confirmOp } = ui;
   const ready = status === "ready";
   const active = ready && state.enabled && !state.blocked, locked = !connected || !ready || busy;
-  const badge = status === "loading" ? undefined
-    : !ready || state.blocked ? statusChip(t("暂不可用", "Unavailable"), "warning")
-      : statusChip(active ? t("已启用", "Enabled") : t("未启用", "Disabled"), active ? "success" : "default");
+  const badge = status !== "loading" && (!ready || state.blocked) ? statusChip(t("暂不可用", "Unavailable"), "warning") : undefined;
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
-  const clearLabel = t("清空内置记忆", "Clear built-in memory");
+  const clearLabel = t("清除记忆", "Clear memory");
   const clearDesc = t(
-    "将永久清空个人与项目的内置记忆，原话引用会失效。依赖这些记忆的任务会暂停，独立计划和聊天记录保留。已发给第三方的副本不受影响。",
-    "Permanently clears built-in personal and project memories. Chat references will expire and dependent tasks will pause. Independent schedules and chat records stay. Copies already shared with third parties are unaffected.",
+    "将永久清除个人、项目和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、身份约定、用户偏好和独立计划。已分享给第三方的副本不受影响。",
+    "Permanently clears personal, project and Agent memories. References will expire and dependent tasks will pause. Chats, instructions, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
   );
 
   const runClear = () => {
@@ -120,6 +123,7 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
       const updated = await builtinMemoryApi.clear({ confirm: true, expectedEpoch: state.clearTargetEpoch, operationId: confirmOp });
       setState(updated);
       publishBuiltinMemoryState(updated);
+      void reloadAgents();
       patchUi({ confirmOp: null, cleared: true });
     }, {
       onError: (msg, c) => {
@@ -134,10 +138,10 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
 
   return (
     <div className="kulo-settings-stack gap-4" aria-busy={busy || undefined}>
-      <SettingsSection title={t("内置记忆", "Built-in memory")} status={badge}>
-        <SettingsList label={t("内置记忆选项", "Built-in memory options")}>
+      <SettingsSection title={t("记忆", "Memory")} status={badge}>
+        <SettingsList label={t("记忆选项", "Memory options")}>
           <SwitchRow
-            label={t("启用内置记忆", "Enable built-in memory")} ariaLabel={t("启用内置记忆", "Enable built-in memory")}
+            label={t("启用记忆", "Enable memory")} ariaLabel={t("启用记忆", "Enable memory")}
             isSelected={ready && state.enabled} isDisabled={locked || state.replicaPaused} isPending={block.saving}
             onChange={(enabled) => {
               if (locked) return;
@@ -158,7 +162,7 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
             />
           )}
           <div className="kulo-settings-row kulo-settings-row--toggle">
-            <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地长期记忆", "Local long-term memory")}</span>
+            <span className="kulo-field-label text-sm font-normal text-foreground">{t("本地记忆", "Local memory")}</span>
             <div className="justify-self-end">
               {actionBtn(clearLabel, () => {
                 if (locked) return;
@@ -175,12 +179,15 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
         "备机接管后无法核对最新授权，记忆和原话检索已暂停。清空内置记忆可重新开始，聊天记录保留。",
         "The standby could not verify recent permissions. Memory and chat search are paused. Clear built-in memory to start over and keep chat records.",
       )}</StatusAlert>}
-      {!confirmOp && err && <StatusAlert status="danger">{err}</StatusAlert>}
+      {!confirmOp && err && <StatusAlert status="danger" action={status === "error" && connected && actionBtn(
+        t("重试", "Retry"), () => void refresh(), { variant: "secondary" },
+      )}>{err}</StatusAlert>}
       {!err && cleared && <StatusAlert status="success" role="status" title={t("内置记忆已清空", "Built-in memory cleared")} />}
       <ConfirmDialog
         open={confirmOp !== null} status="danger" isPending={clearing}
-        title={t("清空内置记忆？", "Clear built-in memory?")} confirmLabel={clearLabel}
+        title={t("清除记忆？", "Clear memory?")} confirmLabel={clearLabel}
         description={<div className="flex flex-col gap-3"><p className="m-0">{clearDesc}</p>{err && <StatusAlert status="danger">{err}</StatusAlert>}</div>}
+        isConfirmDisabled={locked}
         onCancel={() => {
           if (clearing) return;
           block.setError(null);

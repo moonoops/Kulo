@@ -22,12 +22,22 @@ export const MemoryContextRevocationEntry = defineEntry<MemoryContextRevocationD
 export const BUILTIN_MEMORY_TOOL_NAMES = ["kulo_memory_recall", "kulo_memory_retain"] as const;
 export const BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS: ReadonlySet<string> = new Set(BUILTIN_MEMORY_TOOL_NAMES);
 export const HEALTH_PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set(["kulo_apple_health", "kulo_health_write"]);
+export const MEMORY_CONTEXT_TOOLS: ReadonlySet<string> = new Set([
+  ...BUILTIN_MEMORY_TOOL_NAMES, "kulo_memory", "kulo_history_search", "kulo_history_read",
+]);
 export const MEMORY_TOOL_ECHO_SKIP_NAMES: ReadonlySet<string> = new Set([
-  ...HEALTH_PRIVATE_TOOL_NAMES, "kulo_memory_recall", "kulo_memory_retain",
+  ...HEALTH_PRIVATE_TOOL_NAMES, ...MEMORY_CONTEXT_TOOLS,
 ]);
 
+// Only the named member lookup is a private projection. Ordinary status
+// responses (time, slots, local tickets) remain available across rounds.
+export const isMemberWorkResult = (msg: Message) => msg.role === "toolResult"
+  && (msg.toolName === "kulo_status" || !!msg.nestedCalls?.calls.some(c => c.name === "kulo_status"))
+  && extractContentText(msg.content).some(s => s.includes('"member_work"'));
+
 export const messageUsesTool = (msg: Message, names: ReadonlySet<string>): boolean =>
-  (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((c) => names.has(c.name))))
+  (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isMemberWorkResult(msg))
+  || (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((c) => names.has(c.name))))
   || (Array.isArray(msg.content) && msg.content.some((p) => p.type === "toolCall" && names.has(p.name)));
 
 export const entryUsesHealthTool = (entry: EntryRecord, healthTools: ReadonlySet<string> = HEALTH_PRIVATE_TOOL_NAMES): boolean =>
@@ -88,15 +98,19 @@ export const wrapMemoryContextBlock = (sourceId: string, header: string, body: s
 export const isRealUserEntry = (e: EntryRecord): boolean =>
   KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
 
+// New messages append the assignment after the source. Restored attachment
+// turns can put the source last. A quoted member note alone is user text.
+export const stripChatPromptMetadata = (raw: string): string => raw
+  .replace(/(?:\r?\n\r?\n|^)\[KULO_MESSAGE_SOURCE\]\r?\n\{[^\n]*\}(?:\r?\n\r?\n\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\n[^\n]*)?(?:\r?\n(?:\r?\n)?\[KULO_MEMBER_ASSIGNMENT\]\r?\n\{[^\n]*\})?(?=\r?\n\r?\n|$)/, "")
+  .replace(/(?:\r?\n\r?\n|^)\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\n(?:Authoritative Agent assignment constraint|Use each verified agentId as member_id)[^\n]*$/, "")
+  .trim();
+
 export function stripVoiceDelegationScaffolding(raw: string): string {
   let out = raw.trim();
   if (!out) return "";
-  out = out
+  out = stripChatPromptMetadata(out
     .replace(/^<!--kulo-attachments:[\s\S]*?-->(?:\r?\n)?/, "")
-    .replace(/(?:\r?\n|^)<!--kulo-attachment-context-->[\s\S]*$/, "")
-    .replace(/(?:\r?\n\r?\n|^)\[KULO_AGENT_ASSIGNMENT\]\r?\n\{[^\n]*\}\r?\nAuthoritative Agent assignment constraint[^\n]*$/, "")
-    .replace(/(?:\r?\n\r?\n|^)\[KULO_MESSAGE_SOURCE\]\r?\n\{[^\n]*\}(?=\r?\n\r?\n|$)/, "")
-    .trim();
+    .replace(/(?:\r?\n|^)<!--kulo-attachment-context-->[\s\S]*$/, ""));
   if (/^\[Voice Call Request\](?:[ \t]*\r?\n|[ \t]+|$)/i.test(out)) {
     out = out
       .replace(/^\[Voice Call Request\](?:[ \t]*\r?\n+|[ \t]+|$)/i, "")
@@ -121,9 +135,7 @@ export const extractRawUserQuery = (entry: EntryRecord): string => {
   return stripStructuredQueryPrefixes(
     KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
       ? entry.data.text.trim()
-      : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
-          .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
-          .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
+      : stripChatPromptMetadata((entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n"))
           .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
           .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim(),
   );

@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { KULO_VERSION, type DevicePeerConfig } from "@kulo/protocol";
 import type { DevicePeerRuntime, DeviceRoleTransitions, HostAppChannel, LocalInstanceOwner } from "@kulo/env";
 import type { ClusterPaths, KuloHub, KuloHubServer } from "@kulo/hub";
+import { createCliDataUnlock } from "./data-unlock.js";
 
 export const loadDotEnv = (file = path.resolve(process.cwd(), ".env")): void => {
   if (fs.existsSync(file)) process.loadEnvFile(file);
@@ -33,6 +34,8 @@ export function resolveWebDistDir(relPaths: readonly string[] = ["../../web/dist
 
 export interface RunHeadlessHostOptions {
   dataDir?: string; channel?: HostAppChannel; host?: string; port?: number;
+  keyFile?: string;
+  keyStore?: { getOrCreateKey(namespace: string, create?: boolean): Promise<Buffer> };
   webDistDir?: string; noLocalEnv?: boolean; onLog?: (message: string) => void;
 }
 export interface HeadlessHostHandle {
@@ -49,6 +52,7 @@ export function createHostController(cfg: {
   envMod: typeof import("@kulo/env"); dataDir: string; stateDir: string; peerConfigPath: string;
   owner?: LocalInstanceOwner; token?: string; host?: string; port?: number; webDistDir?: string;
   noLocalEnv?: boolean; explicitStateDir?: string; allowRoleSwitch?: boolean;
+  keyFile?: string; keyStore?: RunHeadlessHostOptions["keyStore"];
   hosted?: { identityDir: string; workspaceDir: string; extraProtected: string[] };
   loadCluster: () => Promise<ClusterMod>; loadHub: () => Promise<typeof import("@kulo/hub")>;
   onPort?: (p: number) => void; onLog?: (m: string) => void; closeError?: string;
@@ -57,6 +61,7 @@ export function createHostController(cfg: {
   let hub: KuloHub | undefined, server: KuloHubServer | undefined, peer: DevicePeerRuntime | undefined;
   let owner = cfg.owner, token = cfg.token, port = cfg.port;
   let closing: Promise<void> | undefined, roles!: DeviceRoleTransitions, recovered = false;
+  let restarting: Promise<void> | undefined, unlock: ReturnType<typeof createCliDataUnlock> | undefined;
   let clusterP: Promise<{ mod: ClusterMod; paths: ClusterPaths; protectedPaths: string[] }> | undefined;
   const log = cfg.onLog ?? ((m: string) => console.log(m));
   const publicIngress = new cfg.envMod.PublicIngressManager({ stateDir: cfg.stateDir, onLog: cfg.onLog });
@@ -76,15 +81,19 @@ export function createHostController(cfg: {
     const errors: unknown[] = [];
     for (const t of targets) {
       if (!t) continue;
-      if (collect) { try { await t.close(); } catch (e) { errors.push(e); } } else await t.close();
+      try { await t.close(); } catch (e) { errors.push(e); }
     }
+    if (errors.length && !collect) throw errors[0];
     if (errors.length) throw new AggregateError(errors, cfg.closeError ?? "未能完整关闭 Kulo。");
   };
-  const startHub = async () => {
+  const startHub = async (restore = false): Promise<{ hub: KuloHub; server: KuloHubServer }> => {
+    if (closing || (restarting && !restore)) throw new Error("Kulo 正在关闭或恢复数据。");
     const { paths: clusterPaths, protectedPaths } = await ensureCluster();
     await closeActive(false);
-    const { KuloHub, startKuloHubServer } = await cfg.loadHub(), h = cfg.hosted;
+    const { KuloHub, startKuloHubServer, readDataKeyFile } = await cfg.loadHub(), h = cfg.hosted;
+    unlock ??= createCliDataUnlock(cfg.keyFile, readDataKeyFile);
     const nextHub = await KuloHub.open({
+      dataProtection: { keyStore: cfg.keyStore, unlock },
       config: {
         ...(cfg.host ? { host: cfg.host } : {}), ...(port !== undefined ? { port } : {}),
         ...(cfg.explicitStateDir ? { stateDir: cfg.explicitStateDir } : {}), ...(token ? { authToken: token } : {}),
@@ -93,18 +102,44 @@ export function createHostController(cfg: {
       },
     });
     token = nextHub.config.authToken ?? token;
-    if (h) nextHub.envManager.protectPaths(protectedPaths);
+    let nextServer: KuloHubServer | undefined;
     try {
-      const nextServer = await startKuloHubServer(nextHub, {
+      if (h) nextHub.envManager.protectPaths(protectedPaths);
+      let finish: (() => void) | undefined;
+      const release = () => { if (finish) { finish(); finish = undefined; restarting = undefined; } };
+      nextServer = await startKuloHubServer(nextHub, {
         runtimeOwner: owner, publicIngress, clusterPaths,
+        clusterKeyStore: cfg.keyStore,
+        dataRestart: {
+          close: async () => {
+            await roles?.settled();
+            if (closing || restarting || hub !== nextHub) throw new Error("Kulo 运行状态已更改。");
+            restarting = new Promise<void>(resolve => { finish = resolve; });
+            await closeActive(false);
+          },
+          start: async () => {
+            if (!finish || hub || peer) throw new Error("Kulo 服务已切换。");
+            const result = await startHub(true);
+            return result.server.url;
+          },
+          onFailure: () => {
+            if (finish && !closing) cfg.onRecoveryFailure(new Error("Kulo 恢复后未能重新启动。"), close);
+          },
+          onSettled: release,
+        },
         ...(port !== undefined ? { port } : {}), ...(cfg.allowRoleSwitch ? { roleTransitions: roles } : {}),
         ...(h ? { webDistDir: cfg.webDistDir, peerConfigPath: cfg.peerConfigPath, peerRootDir: h.workspaceDir } : {}),
       });
-      hub = nextHub; server = nextServer; port = nextServer.port; cfg.onPort?.(port);
+      cfg.onPort?.(nextServer.port);
+      hub = nextHub; server = nextServer; port = nextServer.port;
       return { hub: nextHub, server: nextServer };
-    } catch (err) { await nextHub.close(); throw err; }
+    } catch (err) {
+      try { await nextServer?.close(); } finally { await nextHub.close(); }
+      throw err;
+    }
   };
   const startPeer = async (peerCfg: DevicePeerConfig) => {
+    if (closing || restarting) throw new Error("Kulo 正在关闭或恢复数据。");
     if (!peerCfg.publicAccess?.enabled || peerCfg.publicAccess.allowRelay === false) await publicIngress.stop();
     const { mod, paths, protectedPaths } = await ensureCluster();
     await closeActive(false);
@@ -129,7 +164,7 @@ export function createHostController(cfg: {
       : { role: "hub" as const, ...(await startHub()) };
   };
   const close = () => (closing ??= (async () => {
-    try { await roles?.settled(); await closeActive(true); }
+    try { await roles?.settled(); await restarting; await closeActive(true); }
     finally { try { await publicIngress.stop(); } finally { owner?.close(); } }
   })());
   roles = new cfg.envMod.DeviceRoleTransitions({
@@ -156,7 +191,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
     dataDir: paths.dataDir, stateDir: paths.stateDir, explicitStateDir: paths.stateDir, peerConfigPath: paths.peerConfigPath,
     host: options.host ?? "127.0.0.1", port: options.port ?? envMod.readHostRuntimePort(paths),
     webDistDir: options.webDistDir ?? resolveWebDistDir(["../../web/dist", "../../../web/dist", "../web/dist"]),
-    noLocalEnv: options.noLocalEnv, allowRoleSwitch: true,
+    noLocalEnv: options.noLocalEnv, allowRoleSwitch: true, keyFile: options.keyFile, keyStore: options.keyStore,
     hosted: { identityDir: paths.identityDir, workspaceDir: paths.workspaceDir, extraProtected: [path.dirname(paths.peerConfigPath)] },
     loadCluster: async () => clusterMod, loadHub: () => import("@kulo/hub"),
     onPort: (p) => envMod.saveHostRuntimePort(paths, p), onLog: log, closeError: "未能完整关闭 Kulo 无头主机服务。",
@@ -171,10 +206,10 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 }
 
 export async function runHeadlessHostCli(args: readonly string[], fallbackWebDistDir?: string): Promise<HeadlessHostHandle> {
-  const f = parseCliArgs(args, ["data-dir", "port", "host", "channel", "web-dir"], ["no-local-env"]);
+  const f = parseCliArgs(args, ["data-dir", "port", "host", "channel", "web-dir", "key-file"], ["no-local-env"]);
   const port = f.str("port") !== undefined ? Number.parseInt(f.str("port")!, 10) : undefined;
   const handle = await startHeadlessHost({
-    dataDir: f.str("data-dir"), channel: f.str("channel") === "dev" ? "dev" : "release", host: f.str("host"),
+    dataDir: f.str("data-dir"), channel: f.str("channel") === "dev" ? "dev" : "release", host: f.str("host"), keyFile: f.str("key-file"),
     ...(port !== undefined && Number.isInteger(port) ? { port } : {}),
     webDistDir: f.str("web-dir") ?? fallbackWebDistDir, noLocalEnv: f.has("no-local-env"),
   });

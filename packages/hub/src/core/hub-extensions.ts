@@ -19,10 +19,13 @@ import { createCredentialRedactionExtension } from "../credential-redaction.js";
 import { createDiagramPublisher } from "../asset-publication.js";
 import * as ER from "../env-routing-policy.js";
 import { createHubHealthExtensions } from "../health-wiring.js";
+import { createEvolverExtension } from "../tools-evolver.js";
+import { createSpecialistExtension } from "../tools-specialist.js";
 import { HubComputerController } from "../hub-computer-controller.js";
 import type { LiveSettingsStore } from "../hub-kernel-ports.js";
 import { MediaNoticesDoc } from "../hub-media-delivery.js";
 import { HubMemoryRuntime } from "../hub-memory-runtime.js";
+import { createMemberExecutionExtension } from "../member-execution-tools.js";
 import { isLoopbackHost } from "../mcp-presets.js";
 import { executeMemoryForget } from "../personality.js";
 import { preferenceMarkdown } from "../memory-preferences.js";
@@ -60,6 +63,7 @@ import type { HostActionController } from "../tools-host-action.js";
 import { createMediaToolsExtension } from "../tools-media-export.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../tools-router.js";
 import { createVoiceToolsExtension } from "../tools-voice.js";
+import { memberWorkStatus } from "../workspace-work-status.js";
 import { closeRetiredWorkerInputs, syncWorkerInputs } from "../native-input-cards.js";
 import { ContentPublicationEntry, UiCardError, type ContentPublicationData } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
@@ -76,6 +80,9 @@ const EMPTY_MEDIA = {
 };
 
 export interface KuloHubInitOptions {
+  /** Only installed by the local evaluation host. Never accepted over HTTP. */
+  materialSelector?: import("../evaluation-materials.js").MaterialSelector;
+  dataProtection?: true | import("../data-protection.js").DataProtectionOptions;
   voiceAsr?: VoiceAsrEngine; voiceOpenLive?: KuloVoiceCallsOptions["openLive"];
   config?: KuloHubConfigOverrides; storage?: Storage; models?: Models; providerId?: string;
   watchdogCheckIntervalMs?: number; watchdogStallMsOverride?: number; orchestratorBrowserIdleMs?: number;
@@ -266,15 +273,13 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const codingToolsExt = createCodingTools({ images });
   const routerReadExt = defineExtension({ name: "kulo-router-read", tools: [createReadTool({ images })] });
   const orchestratorGuardExt = createOrchestratorCodingGuardExtension({
+    getHarness: () => h().harness,
     stateDir: config.stateDir, mainWorkspaceDir, defaultIdentityDir: config.identityDir,
     extraProtectedPaths: config.extraProtectedPaths,
     getLiveIdentityDir: liveIdDir,
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), envManager: em, redact,
     assertChatReadTarget: (cid, tid, envId, ctx, topic) => assertHubChatReadTarget(h(), cid, tid, envId, ctx, topic),
     getProject: (pid, ctx) => pr().get(pid, ctx),
-    hasExternalWorkers: () => P.hasAvailableExternalWorker(
-      ss.getRoles(), ss.getExternalClients(), new Set(em.listEnvs().filter((e) => e.online).map((e) => e.id)),
-    ),
   });
   const connections = lazyProxy<ConnectionToolController>(() => hr().connectionsBridge);
   const hostActions = lazyProxy<HostActionController>(() => hr().hostActions);
@@ -316,6 +321,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const publishDiagram = createDiagramPublisher({ cards: () => h().uiCards, uploads, redact });
   const contentExt = createContentToolsExtension({
+    delivery: [() => h().harness, uploads],
     get: () => h().uiCards, publishAsset, publishDiagram, inspectAsset: publishAsset.inspectAsset,
     scope: async (api) => {
       const st = await api.snapshot(KuloStateDoc, BG), cid = cidOf(api);
@@ -335,8 +341,20 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     review: (tid, at, ctx) => hr().failureRecovery.review(tid, at, ctx),
     onChanged: (ctx) => h()._broadcastTickets(ctx),
   });
+  const servicesExt = createSpecialistExtension(() => hr().specialists.requests);
+  const memberExecutionExt = createMemberExecutionExtension({
+    uploads, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
+    harness: () => h().harness, publishAsset: contentExt.publishAsset, redact, notifyTickets,
+  });
   const workerTicketTask = createWorkerTicketTask({
     services: { envManager: em, uploads, settings: ss, redact }, recoveryTask: failureRecoveryTask,
+    resolveMemberAgent: assistant => h()._resolveOrchestratorAgent(assistant),
+    memberExtensions: () => [redactionExt, memberExecutionExt, servicesExt, codingToolsExt, contentExt, runHealth.extension],
+    prepareBuiltInStagedWorkspace: (tk, ctx) => hr().stagedApply.prepareBuiltInStagedWorkspace(tk, ctx),
+    inspectBuiltInStagedDiff: tk => hr().stagedApply.inspectBuiltInStagedDiffSummary(tk),
+    discardBuiltInStagedWorkspace: async tk => {
+      if (await hr().stagedApply.discardTicketStagedWorkspace(tk)) throw new Error("暂存副本清理未完成。");
+    },
     remoteAgents: {
       isRemoteTicket: (tk) => Boolean(gh()?.remoteAgents.isRemoteTicket(tk)),
       request: (req, ctx) => h().remoteAgents.request(req, ctx),
@@ -370,8 +388,14 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onTicketsChanged: notifyTickets,
     onTicketRunning: (tid, cid, ep) => gh()?._onTicketRunning(tid, cid, ep),
     onTicketSettled: async (tid) => void (await gh()?._onTicketSettled(tid)),
-    onTicketRelayCommitted: (tid, key, ctx) => memoryRuntime.onTicketSettled(tid, key, ctx),
+    onTicketRelayCommitted: async (tid, key, ctx) => {
+      await hr().stagedApply.requestUserReviewIfNeeded(tid, key, ctx).catch(err => {
+        console.warn("[KuloStagedReview]", tid, redact(String(err)));
+      });
+      await memoryRuntime.onTicketSettled(tid, key, ctx);
+    },
     onInlineCandidateSettled: (tid) => gh()?._rt.inlineWaiters.notify(tid),
+    prepareMemberRelay: (tx, ticket) => gh()?._rt.chat.prepareMemberRelay(tx, ticket) ?? Promise.resolve("withheld" as const),
     onOriginConversationRelayed: async (cid, ctx) => void (await gh()?._rt.topics.ensureTopicWatchedByConversation(cid, ctx)),
     onAcpMainBrainRelay: async (relay, ctx) => {
       const host = gh();
@@ -394,6 +418,14 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onExternalAgentQuota: (b, q) => gh()?.externalClientQuotas.ingestPassiveQuota(b, q),
     onExternalTelemetry: (t) => gh()?._onExternalTelemetry(t),
     getWorkerModelContext: (tk) => {
+      const member = tk.memberExecution?.assistant;
+      if (member?.mainBrain) {
+        const { provider, modelId, thinkingLevel } = member.mainBrain;
+        return { defaultModel: { provider, modelId, thinkingLevel } };
+      }
+      if (member) {
+        return { defaultModel: { provider: member.defaultProvider, modelId: member.defaultModel, thinkingLevel: member.thinkingLevel } };
+      }
       const m = ss.getModel();
       return { rolePreset: ss.getRoles()[tk.role], defaultModel: { provider: m.defaultProvider, modelId: m.defaultModel, thinkingLevel: m.thinkingLevel } };
     },
@@ -406,6 +438,12 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     "readIdentityFiles", "proposeIdentity", "setAgentExpression",
   ]);
   const controllerProxy = lazyProxy<OrchestratorController>(() => h() as unknown as OrchestratorController, {
+    getMemberSettings: () => ss.get(),
+    getMemberWork: async (cid, tid, ctx) => {
+      if (cid !== Number(h().rootConversation.id)) return;
+      const inputs = await hr().turnContext.currentControlInputs(cid, ctx, tid);
+      return h().harness.commit(tx => memberWorkStatus(tx, cid, inputs.map(e => Number(e.id)), redact), ctx);
+    },
     connections, hostActions,
     webFetchContext: {
       getExecutionTrustMode: () => ss.getExecutionTrustMode(), getLocalEnvId: () => em.localEnvId, getEnvDescriptor: envDesc,
@@ -437,8 +475,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   }, orchMethods);
 
   const allSections = createOrchestratorSections({
-    getAgentName: () => ss.getAgentName(), getUserName: () => ss.getUserName(), getLanguage: () => ss.getLanguage(), getRoles: () => ss.getRoles(),
-    getExternalClients: () => ss.getExternalClients(), getEnvs: () => em.listEnvs(),
+    getAgentName: () => ss.getAgentName(), getUserName: () => ss.getUserName(), getLanguage: () => ss.getLanguage(),
+    getEnvs: () => em.listEnvs(),
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir,
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
     getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
@@ -460,7 +498,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     deleteProject: (id, inp, ctx) => pr().remove(id, inp, ctx), restoreProject: (id, ctx) => pr().restore(id, ctx),
     moveProjectTopic: (id, pid, ctx) => pr().moveTopic(id, pid, ctx), restoreProjectTopic: (id, ctx) => pr().restoreTopic(id, ctx),
     renameProjectTopic: (id, title, ctx) => SA.parseSettingsTopicConversationId(id) !== null ? sa().renameConversation(id, title) : h().patchTopic(id, { title }, ctx),
-    searchProjectHistory: (id, q, ctx) => pr().searchHistory(id, q, ctx),
+    searchProjectHistory: (id, q, ctx, tid) => pr().searchHistory(id, q, ctx, tid),
   });
   const globalSettingsExt = createGlobalSettingsToolsExtension(sa);
   const settingsAssistantExt = SA.createSettingsAssistantExtension(sa);
@@ -571,6 +609,12 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const historyExt = createHistoryToolsExtension(() => h().history, () => bm().history);
   const healthWiring = createHubHealthExtensions({
+    recurring: {
+      grant: (tx, plan, id) => hr().specialists.recurring.grant(tx, plan, id),
+      execute: input => hr().specialists.recurring.execute(input),
+      get lark() { return h().larkConnector; },
+      onPublished: tid => hr().topics.refreshTopic(tid),
+    },
     getAppleHealth: () => h().appleHealth, getHarness: () => h().harness, getRuntimeGates: () => gh()?._rt.runtimeGates,
     inspectLark: (since, until) => h().larkConnector.inspectCheckin(since, until),
     available: async (tx, topic) => !topic.assistant || isAssistantAvailable(topic.assistant, await tx.doc(KuloSettingsDoc), em.listEnvs()),
@@ -592,7 +636,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       configureNotifications: (i) => host.configureAssistantNotifications(i), configureSpark: (i) => host.configureAssistantSpark(i),
       configureHomeAssistant: (i) => host.configureAssistantHomeAssistant(i), configureLark: (i) => host.configureAssistantLark(i),
       proposeDecisionCard: (i) => host.assistantCoordinator.proposeDecisionCard(i),
-      configureBackgroundModel: (i) => host.configureAssistantBackgroundModel(i),
     };
   });
   const toolSearchExt = createToolSearchExtension();
@@ -624,7 +667,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
-    healthOrchestratorExts: healthWiring.orchestratorExtensions, runHealthExt: runHealth.extension,
+    healthOrchestratorExts: [...healthWiring.orchestratorExtensions, servicesExt, createEvolverExtension(() => hr().specialists.evolver)],
+    runHealthExt: runHealth.extension,
     mediaExt, voiceExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
   };
@@ -643,7 +687,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const remoteAgentsExt = createRemoteAgentsExtension();
   const allExtensions = [...new Set<Extension>([
     ...healthWiring.registryExtensions, remoteAgentsExt, memoryLifecycleExt, memoryRuntime.memoryFlushExt, memoryRuntime.builtinMemoryRecallExt,
-    schedulerExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
+    schedulerExt, memberExecutionExt, routerReadExt, settingsAssistantExt, settingsTierExt, capabilitySetupExt,
     appearanceCustomizationExt, modelConfigurationExt, agentConfigurationExt, deviceToolsExt,
     ...Object.values(orchestratorParts).flat(),
   ])];

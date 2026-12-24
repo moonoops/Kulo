@@ -18,6 +18,7 @@ import {
   type HubHttpRouteContext, type HubRouteCtx, type RouteRow,
 } from "./context.js";
 import { handleHealthRoutes } from "./health-routes.js";
+import { deleteAssistantEvents } from "./assistant-event-delete.js";
 
 export interface ComposioRouteContext {
   req: http.IncomingMessage; res: http.ServerResponse; pathname: string; connections: KuloConnections;
@@ -197,10 +198,14 @@ const router = createHubRouter<HubHttpRouteContext>([
   ["POST", "/api/assistant/background-model", async (c) => {
     assertAsst(c, false, "请在 Kulo 中修改后台处理模型。", "请通过受信任的 Kulo 客户端修改后台处理模型。", false);
     const b = c.body;
-    const mode = b.mode;
+    const mode = b.mode === "auto" ? "off" : b.mode;
+    const expectedRevision = b.expectedRevision;
+    if (expectedRevision !== undefined && (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+      throw httpErr(400, "", "推理设置版本无效。");
+    }
     const withWs = qStr(c, "includeWorkspace") === "1";
     const wrap = async (extra: Record<string, unknown>) => compact({ ...extra, snapshot: withWs ? await c.hub.getAssistantWorkspace() : undefined, ...hostFlags(c) });
-    if (mode !== "auto" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "后台模型模式无效。");
+    if (mode !== "off" && mode !== "local-managed" && mode !== "kulo-provider") throw httpErr(400, "", "后台模型模式无效。");
     if (mode === "local-managed") {
       const adv = c.hub.ambientModel.advise();
       const engine = b.engine === "omlx" || b.engine === "ollama" ? b.engine : (adv.recommendedEngine ?? "omlx");
@@ -212,15 +217,17 @@ const router = createHubRouter<HubHttpRouteContext>([
           backgroundModel: await c.hub.ambientModel.status(),
         });
       }
-      return wrap({ backgroundModel: await c.hub.ambientModel.deployLocalManaged({ engine, modelId }) });
+      return wrap({ backgroundModel: await c.hub.ambientModel.deployLocalManaged({ engine, modelId, expectedRevision }) });
     }
     if (mode === "kulo-provider" && (!readNonEmptyString(b.providerId) || !readNonEmptyString(b.modelId))) throw httpErr(400, "", "请选择有效的供应商与对话模型。");
+    const onlyIfProviderId = readNonEmptyString(b.onlyIfProviderId);
+    if (b.onlyIfProviderId !== undefined && (!onlyIfProviderId || mode !== "off")) throw httpErr(400, "", "后台模型连接无效。");
     return wrap({
-      backgroundModel: await c.hub.ambientModel.configureAutoOrProvider(compact({
-        mode: mode as "auto" | "kulo-provider",
+      backgroundModel: await c.hub.ambientModel.configure({
+        mode, onlyIfProviderId, expectedRevision,
         providerId: typeof b.providerId === "string" ? b.providerId : undefined,
         modelId: typeof b.modelId === "string" ? b.modelId : undefined,
-      })),
+      }),
     });
   }, { json: "obj", maxBytes: 64 * 1024 }],
   asstCfg("spark", "Spark Mail 配置", 32 * 1024, async (c) => {
@@ -252,6 +259,7 @@ const router = createHubRouter<HubHttpRouteContext>([
       selectedProfiles: Array.isArray(c.body.selectedProfiles) ? c.body.selectedProfiles.filter((x): x is string => typeof x === "string") : undefined,
     }));
   }),
+  deleteAssistantEvents,
   ["GET", "/api/assistant/items", (c) => c.hub.getAssistantItemsSnapshot()],
   ["POST", "/api/assistant/items/dismiss", (c) => {
     assertAsst(c, true, "请在 Kulo 中执行此提醒操作。", "请通过受信任的 Kulo 客户端管理提醒事项。");

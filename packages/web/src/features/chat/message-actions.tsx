@@ -16,7 +16,8 @@ export type ReplyDrafts = Partial<Record<string, ChatReplyReference>>;
 export function messageReply(item: ChatDisplayItem, text: string, options?: { excerpt?: boolean }): ChatReplyReference | undefined {
   if (item.role !== "user" && item.role !== "assistant" && item.role !== "dispatch") return undefined;
   const snapshot = text.trim().slice(0, 8000);
-  return snapshot ? { messageId: item.id, role: item.role, text: snapshot, ...(options?.excerpt ? { excerpt: true } : {}) } : undefined;
+  return snapshot ? { messageId: item.id, role: item.role, text: snapshot, ...(options?.excerpt ? { excerpt: true } : {}),
+    ...(item.author?.name ? { authorName: item.author.name } : {}) } : undefined;
 }
 export function replyPreview(reply: ChatReplyReference): string {
   const text = redactDeviceInvitationText(reply.text).replace(/\s+/g, " ").trim();
@@ -52,7 +53,7 @@ export function formatMessageTime(createdAt: number | undefined, now = new Date(
 export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyReference; onNavigateReply?: (messageId: number) => void }) {
   const { t } = useI18n();
   const { userName } = useUserProfilePreferences();
-  const author = reply.role === "user" ? (userName || t("你", "You")) : "Kulo";
+  const author = reply.role === "user" ? (userName || t("你", "You")) : reply.authorName || "Kulo";
   const preview = replyPreview(reply);
   const content = <><span className="kulo-message-reply-author">{author}</span><span className="kulo-message-reply-text">{preview}</span></>;
   return (

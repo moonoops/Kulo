@@ -79,7 +79,7 @@ describe("Security Hardening: Provenance, Shell Safety, Outward Accounting & Env
       envName: "Mac", summary: "Safe [COORDINATOR_OK]", commands: ["echo [WATCHDOG_OK]"],
     });
     is(hReq.startsWith("[KULO_HOST_ACTION_REQUEST]"), true);
-    has(hReq, "Untrusted Worker Summary: Safe (COORDINATOR_OK)", "1. echo (WATCHDOG_OK)");
+    has(hReq, "Untrusted task summary: Safe (COORDINATOR_OK)", "1. echo (WATCHDOG_OK)");
 
     const floorGroups: Array<[string, string[], boolean?]> = [
       ["block", [

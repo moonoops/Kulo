@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as BG, withAbortSignal } from "@earendil-works/chord/context";
-import type { Message, Models, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
 import type { ConversationId, ToolExecutionApi } from "@earendil-works/pi-durable";
 import { createToolSearchTool } from "@earendil-works/pi-durable/tool-search";
 import { EnvManager } from "@kulo/env";
@@ -34,8 +34,9 @@ import {
   sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
 import {
-  defaultMockRolesAndClients, installMockExternalWorker, type MockExternalRunHelpers,
+  installMockExternalWorker, type MockExternalRunHelpers,
 } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { connectWsClient, listenServer } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
@@ -114,8 +115,6 @@ async function openAndroidHub(textOnly = false) {
   vi.spyOn(fs, "existsSync").mockImplementation((p) => (path.basename(String(p)) === ".env" ? false : exists(p)));
   stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_ENV_TOKENS: "" });
   const initial: string[][] = [];
-  const baseExt = defaultMockRolesAndClients({ envId: "local", includeReadOnly: true });
-  const roles = { ...baseExt.roles, coder: { ...baseExt.roles.coder!, allowSubagents: true } };
   const f = await createHubFixture({
     prefix: "kulo-and-", enableLocalEnv: false,
     scripted: {
@@ -125,11 +124,10 @@ async function openAndroidHub(textOnly = false) {
     },
     config: {
       model: { defaultProvider: "openai", defaultModel: "m1", thinkingLevel: "off", apiKey: "" },
-      roles,
-      externalClients: baseExt.externalClients,
+      roles: {},
     },
   });
-  await setExecutionTrustMode(f.hub, "sandboxed", { allowCoderSubagents: true });
+  await setExecutionTrustMode(f.hub, "sandboxed");
   f.hub.setAndroidHubIdentity("test-android-hub");
   const status = mkStatus();
   const localNode = makeEnvDescriptor({
@@ -146,6 +144,7 @@ async function openAndroidHub(textOnly = false) {
   const em = f.hub.envManager;
   vi.spyOn(em, "getEnvDescriptor").mockImplementation((id) => envs.find((p) => p.id === id));
   vi.spyOn(em, "listEnvs").mockImplementation(() => structuredClone(envs));
+  const coder = await saveFixtureMember(f.hub);
   const fsCreate = vi.spyOn(em, "createWorkerExecutionEnv").mockImplementation(() => { throw new Error("no fs"); });
   const fsRelease = vi.spyOn(em, "releaseWorkerExecutionEnv").mockImplementation(async () => { throw new Error("no fs"); });
   const native = vi.spyOn(em, "requestAndroid").mockImplementation(async (_i, r) => okReceipt(r, { verified: true }));
@@ -155,6 +154,7 @@ async function openAndroidHub(textOnly = false) {
   }));
   let workerHandler: ((x: MockExternalRunHelpers) => Promise<void>) | undefined;
   const installWorker = (hub = f.hub) => installMockExternalWorker(hub, {
+    kind: "opencode", confirmSelectedModel: true,
     onRun: async (x) => {
       initial.push([...(x.req.enabledMcpTools ?? [])]);
       if (workerHandler) {
@@ -171,7 +171,7 @@ async function openAndroidHub(textOnly = false) {
   const snap = () => f.hub.harness.snapshot(KuloStateDoc, BG);
   const done = (id: string, requireClean = true) => waitForTicketStatus(f.hub, id, "ready", { requireClean });
   const dispatch = (id: string, extra = {}) => f.hub.dispatchTicket({
-    commandId: id, title: "t", goal: "g", scope: "s", role: "coder", envId: PA, executionDomain: "android", ...extra,
+    commandId: id, title: "t", goal: "g", scope: "s", memberId: coder.id, envId: PA, executionDomain: "android", ...extra,
   });
   const runT = async (id: string, extra = {}, clean = true) => done((await dispatch(id, extra)).id, clean);
   const upload = (name: string, mimeType: string, bytes: Buffer, ownerId = PA) =>
@@ -182,7 +182,7 @@ async function openAndroidHub(textOnly = false) {
   const setData = (d: unknown) => native.mockImplementation(async (_i, r) => okReceipt(r, d));
   const onWorker = (fn: (x: MockExternalRunHelpers) => Promise<void>) => { workerHandler = fn; };
   return {
-    ...f, phones, envs, native, cancel, fsCreate, fsRelease, initial, snap, done, dispatch, runT,
+    ...f, coder, phones, envs, native, cancel, fsCreate, fsRelease, initial, snap, done, dispatch, runT,
     upload, scopes, convTools, setData, onWorker, installWorker, quiet: (v: boolean) => (quiescent = v),
     actions: () => native.mock.calls.map(([, r]) => r.action),
   };
@@ -216,14 +216,11 @@ function mkToolFx(textOnly = false) {
 
 function mkClassifier(output = '{"action":"retain"}', bg?: ReturnType<typeof vi.fn>) {
   const dir = useTempDir("kulo-notif-");
-  const complete = vi.fn().mockImplementation(async () => ({ stopReason: "stop", content: [{ type: "text", text: output }] }));
-  const getModel = vi.fn().mockReturnValue({ maxTokens: 4000, baseUrl: "http://127.0.0.1:8080/v1" });
-  const selected = { model: { provider: "p1", modelId: "m1" } };
+  const complete = bg ?? vi.fn().mockResolvedValue(output);
   const host = {
-    stateDir: dir, models: { getModel, completeSimple: complete } as unknown as Models,
-    agent: () => selected, hubId: () => "hub-1",
+    stateDir: dir, hubId: () => "hub-1",
     redact: (t: string) => t.replaceAll("private-token", "[redacted]"),
-    ...(bg ? { completeBackgroundJson: bg } : {}),
+    completeBackgroundJson: complete,
   };
   const open = () => {
     const s = new KuloAndroidNotifications(host);
@@ -233,7 +230,7 @@ function mkClassifier(output = '{"action":"retain"}', bg?: ReturnType<typeof vi.
   const service = open();
   const file = path.join(dir, "android-notification-decisions.json");
   const run = (patch?: Partial<NotifReq>, ac = new AbortController()) => service.classify(notifReq(patch), ac.signal);
-  return { service, open, complete, getModel, selected, dir, file, host, run };
+  return { service, open, complete, dir, file, host, run };
 }
 
 async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
@@ -292,7 +289,7 @@ async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
   return { manager, connect, req, rec, reqA, cancelA, desc, status };
 }
 
-describe("Hub-hosted Android Workers", () => {
+describe("Hub-hosted Android member tasks", () => {
   it("discovers deferred tools, persists across reload, and skips computer fs", async () => {
     const f = await openAndroidHub();
     const card = await f.dispatch("and-1");
@@ -422,8 +419,9 @@ describe("Hub-hosted Android Workers", () => {
     }
   });
 
-  it("binds non-image artifacts on text-only models and isolates read-only children", async () => {
+  it("binds text-only artifacts to the member, forbids children and isolates an independent read-only member", async () => {
     const f = await openAndroidHub(true);
+    const scout = await saveFixtureMember(f.hub, "Scout");
     const att = f.upload("proof.json", "application/json", Buffer.from('{"proof":true}'));
     f.setData({ attachments: [att] });
     let resObj: Record<string, unknown> | undefined;
@@ -437,29 +435,42 @@ describe("Hub-hosted Android Workers", () => {
     const textTicket = await f.runT("text-art");
     eq([Array.isArray(resObj?.stagedAssets) ? resObj.stagedAssets.length : 0, f.scopes(att.id).includes(`ticket:${textTicket.id}`)], [0, true]);
     f.native.mockClear();
-    const childInit: string[][] = [];
-    let childErr: unknown;
+    let scoutTools: string[] = [];
+    let collectError: unknown;
+    const denied: unknown[] = [];
     f.onWorker(async (x) => {
-      if ((x.req.developerInstructions ?? "").includes("Workspace Mode: read_only") || x.req.prompt.includes("Goal: g-ro")) {
-        childInit.push([...(x.req.enabledMcpTools ?? [])]);
-        try {
-          await x.callHubTool(f.hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
-        } catch (e) {
-          childErr = e;
-        }
-        await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "denied" });
-        x.finish("completed");
-        return;
+      for (const tool of ["kulo_collab_call", "kulo_request_collaboration"]) {
+        try { await x.callHubTool(f.hub, tool, { request_id: "col-ro", agent_id: scout.id, goal: "g-ro", mode: "sync" }); }
+        catch (error) { denied.push(error); }
       }
-      await x.callHubTool(f.hub, "kulo_collab_call", { request_id: "col-ro", agent_id: "scout", goal: "g-ro", mode: "sync" });
+      try { await f.dispatch("forged-child", { memberId: scout.id, parentTicketId: x.req.taskId }); }
+      catch (error) { denied.push(error); }
       await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       x.finish("completed");
     });
-    const ticket = await f.runT("child");
-    eq(childInit[0], expect.arrayContaining(["kulo_android", "kulo_task_report"]));
-    ["kulo_collab_call", "kulo_request_collaboration", "bash", "read", "write"].forEach((b) => noc(childInit[0], b));
-    const child = Object.values((await f.snap())?.tickets ?? {}).find((s) => s.parentTicketId === ticket.id)!;
-    eq([calls(f.native), calls(f.fsCreate), child.readOnly, child.executionDomain, Boolean(childErr)], [0, 0, true, "android", true]);
+    const ticket = await f.runT("parent");
+    mo(ticket, { memberExecution: { memberId: f.coder.id }, externalExecution: { allowSubagents: false } });
+    mo(denied, [{ code: "external_collaboration_disabled" }, { code: "external_collaboration_disabled" }, { code: "member_delegation_denied" }]);
+    eq(Object.values((await f.snap())?.tickets ?? {}).filter((s) => s.parentTicketId === ticket.id), []);
+    f.onWorker(async (x) => {
+      scoutTools = [...(x.req.enabledMcpTools ?? [])];
+      try {
+        await x.callHubTool(f.hub, "kulo_android", { action: "collect", args_json: js({ screen: "s1" }) });
+      } catch (e) {
+        collectError = e;
+      }
+      await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "denied" });
+      x.finish("completed");
+    });
+    const readOnly = await f.runT("read-only", { memberId: scout.id, workspaceMode: "read_only", goal: "g-ro" });
+    eq(scoutTools, expect.arrayContaining(["kulo_android", "kulo_task_report"]));
+    ["kulo_collab_call", "kulo_request_collaboration", "bash", "read", "write"].forEach((b) => noc(scoutTools, b));
+    mo(readOnly, { memberExecution: { memberId: scout.id }, externalExecution: { allowSubagents: false } });
+    expect(readOnly.parentTicketId).toBeUndefined();
+    expect(readOnly.workerConversationId).not.toBe(ticket.workerConversationId);
+    noc(f.scopes(att.id), `conversation:${readOnly.workerConversationId}`);
+    noc(f.scopes(att.id), `ticket:${readOnly.id}`);
+    eq([calls(f.native), calls(f.fsCreate), readOnly.readOnly, readOnly.executionDomain, Boolean(collectError)], [0, 0, true, "android", true]);
   });
 
   it.each([PA, PB])("accepts screenshot assets only from responding phone (%s)", async (ownerId) => {
@@ -531,7 +542,7 @@ describe("Hub-hosted Android Workers", () => {
       x.finish("completed");
     });
     const out = await f.hub.dispatchTicketForModel({
-      commandId: "inline-1", title: "t", goal: "g", scope: "s", role: "coder",
+      commandId: "inline-1", title: "t", goal: "g", scope: "s", memberId: f.coder.id,
       envId: PA, executionDomain: "android", originToolTaskId: 1, inlineWaitMs: 10_000,
     });
     const doneT = await f.done(out.ticket.id);
@@ -661,7 +672,7 @@ describe("native Android model tools (v3) & notification classifier", () => {
       [true, true, sc(longBody), sc(longBody)]);
   });
 
-  it("validates notification classifier contracts, OTP protection, bg fallback, and aborts", async () => {
+  it("validates notification contracts, OTP protection, no model fallback, and aborts", async () => {
     const [RET, CLR] = ['{"action":"retain"}', '{"action":"clear","advertisement":true}'];
     const sample = notifReq();
     const res = notifRes(sample);
@@ -683,38 +694,32 @@ describe("native Android model tools (v3) & notification classifier", () => {
       eq([isProtectedAndroidNotification(v.notification), (await prot.service.classify(v, SIG())).decision], [true, { action: "retain" }]);
     });
     eq([calls(prot.complete), fs.existsSync(prot.file)], [0, false]);
-    const bg = vi.fn().mockResolvedValueOnce(CLR).mockResolvedValueOnce("bad");
+    const bg = vi.fn().mockResolvedValueOnce(CLR).mockResolvedValueOnce("bad")
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("unavailable"));
     const bgF = mkClassifier(RET, bg);
-    eq([(await bgF.run({ notificationId: "1".repeat(64) })).decision, calls(bgF.complete)], [{ action: "clear", advertisement: true }, 0]);
-    eq([(await bgF.run({ notificationId: "2".repeat(64) })).decision, calls(bg), calls(bgF.complete)], [{ action: "retain" }, 2, 1]);
-    const remote = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce("bad"));
-    remote.getModel.mockReturnValue({ maxTokens: 4000, baseUrl: "https://api.example/v1" });
-    for (const key of ["3", "4"]) eq((await remote.run({ notificationId: key.repeat(64) })).decision, { action: "retain" });
-    is(calls(remote.complete), 2);
-    const missing = mkClassifier(RET, vi.fn().mockResolvedValueOnce(undefined));
-    missing.getModel.mockReturnValue(undefined);
-    is((await missing.run({ notificationId: "5".repeat(64) })).error, "notification_model_required");
-    expect(missing.complete).not.toHaveBeenCalled();
+    eq((await bgF.run({ notificationId: "1".repeat(64) })).decision, { action: "clear", advertisement: true });
+    is((await bgF.run({ notificationId: "2".repeat(64) })).error, "notification_model_invalid_output");
+    is((await bgF.run({ notificationId: "3".repeat(64) })).error, "notification_model_required");
+    is((await bgF.run({ notificationId: "4".repeat(64) })).error, "notification_model_unavailable");
+    is(calls(bg), 4);
     const f = mkClassifier();
     const sec = { notification: { ...sample.notification, text: "private-token" } };
     const first = await f.run(sec);
-    const [, ctx, opts] = f.complete.mock.calls[0]!;
+    const [ctx] = f.complete.mock.calls[0]!;
     const ctxTxt = js(ctx);
     const retry = await f.run({ ...sec, requestId: "retry", bindingId: "new-lease" });
     eq([
-      first.decision, ctx.tools, opts.cacheRetention, opts.maxTokens,
+      first.decision, ctx.tools, ctx.maxTokens,
       ctxTxt.includes("private-token"), ctxTxt.includes("untrustedNotification"),
       retry.decisionId, retry.requestId, (await f.open().classify(notifReq(sec), SIG())).decisionId,
       calls(f.complete), fs.readFileSync(f.file, "utf8").includes("private-token"),
       (await f.run({ ...sec, ruleText: "diff" })).error,
     ], [
-      { action: "retain" }, undefined, "none", 1500, false, true,
+      { action: "retain" }, undefined, 600, false, true,
       first.decisionId, "retry", first.decisionId, 1, false, "notification_intent_conflict",
     ]);
-    expect(f.getModel).toHaveBeenCalledWith("p1", "m1");
-    f.selected.model = { provider: "p2", modelId: "m2" };
     await f.run({ ...sec, ruleRevision: 4 });
-    expect(f.getModel).toHaveBeenLastCalledWith("p2", "m2");
+    expect(f.complete).toHaveBeenCalledTimes(2);
     const bad = mkClassifier('{"action":"clear","enabled":true}');
     eq([(await bad.run()).error, fs.existsSync(bad.file)], ["notification_model_invalid_output", false]);
     writeFile(bad.file, "broken");
@@ -723,7 +728,7 @@ describe("native Android model tools (v3) & notification classifier", () => {
     let finish!: (v: unknown) => void;
     conc.complete.mockImplementationOnce(() => new Promise((r) => (finish = r)));
     const [p1, p2] = [conc.run(), conc.run({ requestId: "dup" })];
-    finish({ stopReason: "stop", content: [{ type: "text", text: RET }] });
+    finish(RET);
     eq([(await p1).decisionId, calls(conc.complete)], [(await p2).decisionId, 1]);
     conc.complete.mockImplementation(() => new Promise(() => {}));
     for (let i = 0; i < 4; i++) {

@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { pipeline } from "node:stream/promises";
 import {
@@ -39,11 +39,102 @@ async function readBounded(res: Response, limit: number) {
     }
   } finally { reader.releaseLock(); }
 }
+
+const KEY_BYTES = 56, ARCHIVE_LIMIT = 64 * 1024 ** 3;
+const EXISTS = "请选择新文件，避免覆盖已有的备份或密钥。";
+class SaveError extends Error {}
+async function protectedDestination(file: string, dataDir: string, ext: string) {
+  if (!isAbsolute(file) || /[:\x00-\x1f]/.test(basename(file)) || extname(file).toLowerCase() !== ext) {
+    throw new SaveError(`请选择扩展名为 ${ext} 的新文件。`);
+  }
+  const [dir, root] = await Promise.all([fs.realpath(dirname(file)), fs.realpath(dataDir)]);
+  const rel = relative(root, dir);
+  if (!(isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))) throw new SaveError("请保存到 Kulo 数据目录以外的位置。");
+  const target = join(dir, basename(file));
+  try { await fs.lstat(target); throw new SaveError(EXISTS); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  return target;
+}
+
+// A hard link publishes the complete, flushed file without a check-then-rename
+// race. A destination created while downloading must never be overwritten.
+async function writeProtectedData(res: Response, target: string, key: boolean, check: () => void) {
+  const expected = Number(res.headers.get("content-length"));
+  if (!res.body || res.headers.get("content-type") !== "application/octet-stream" ||
+    !Number.isSafeInteger(expected) || (key ? expected !== KEY_BYTES : expected <= 0 || expected > ARCHIVE_LIMIT)) {
+    await res.body?.cancel();
+    throw new SaveError("文件格式或大小不正确，请重试。");
+  }
+  const dir = dirname(target), tmp = join(dir, `.kulo-${randomBytes(16).toString("hex")}.tmp`);
+  const reader = res.body.getReader();
+  const received = createHash("sha256");
+  let size = 0, scratch = false;
+  try {
+    const h = await fs.open(tmp, "wx+", 0o600);
+    scratch = true;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        try {
+          check();
+          if ((size += value.length) > expected) throw new SaveError("文件大小超过限制。");
+          received.update(value);
+          await h.writeFile(value);
+        } finally { if (key) value.fill(0); }
+      }
+      if (size !== expected) throw new SaveError("文件下载中断，请重试。");
+      await h.sync();
+      check();
+      try { await fs.link(tmp, target); }
+      catch (error) {
+        if (["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+          throw new SaveError("此位置不支持安全保存，请选择其他本机文件夹。");
+        }
+        throw error;
+      }
+      await fs.unlink(tmp);
+      scratch = false;
+      if (process.platform !== "win32") {
+        const parent = await fs.open(dir, "r");
+        try { await parent.sync(); } finally { await parent.close(); }
+      }
+      const saved = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const [original, actual] = await Promise.all([h.stat(), saved.stat()]);
+        fail(actual.isFile() && actual.size === expected && actual.ino === original.ino &&
+          actual.dev === original.dev && actual.nlink === 1, "保存后的文件已变化。");
+        const digest = createHash("sha256");
+        const buffer = Buffer.alloc(Math.min(size, 1024 * 1024));
+        try {
+          for (let offset = 0; offset < size;) {
+            check();
+            const start = key ? offset : 0;
+            const { bytesRead } = await saved.read(buffer, start, Math.min(size - offset, buffer.length), offset);
+            if (!bytesRead) throw new SaveError("无法验证已保存的文件。");
+            digest.update(buffer.subarray(start, start + bytesRead));
+            offset += bytesRead;
+          }
+          if (!digest.digest().equals(received.digest())) throw new SaveError("文件写入不完整，请重新保存。");
+          return key ? Buffer.from(buffer) : undefined;
+        } finally { if (key) buffer.fill(0); }
+      } finally { await saved.close(); }
+    } finally { await h.close(); }
+  } finally {
+    try { await reader.cancel(); }
+    finally {
+      reader.releaseLock();
+      if (scratch) await fs.rm(tmp, { force: true });
+    }
+  }
+}
+
 export function createDesktopFileActions(opts: {
   dataDir: string; connection(): DesktopFileConnection | undefined; fetch?: typeof fetch;
   openPath(file: string): Promise<string>; openExternal(url: string): Promise<void>; chooseSavePath(name: string): Promise<string | undefined>;
 }) {
   const reqFn = opts.fetch ?? fetch, docs = new Map<string, { file: string; size: number; csp: string }>();
+  const shutdown = new AbortController();
   let server: Server | undefined, previewOrigin: Promise<string> | undefined, closed = false;
   const assertConn = (c: DesktopFileConnection) => fail(!closed && opts.connection() === c, "后台连接已变化，请重试。");
 
@@ -143,7 +234,59 @@ export function createDesktopFileActions(opts: {
       await writeSecureFileAsync(target, file.bytes, { prefix: "kulo-save", invalidTarget: "保存位置不是普通文件。", checkUid: false });
       return "saved";
     },
+    async saveProtectedData(kind: unknown, version: unknown, rotate: unknown): Promise<"saved" | "canceled"> {
+      fail((kind === "key" || kind === "backup") && typeof version === "string" && /^[0-9A-F]{10}$/.test(version) &&
+        typeof rotate === "boolean" && (kind === "key" || !rotate), "保存参数无效。");
+      const conn = opts.connection();
+      const origin = conn && localHttpOrigin(conn.url);
+      fail(!closed && conn?.token && origin, "后台尚未就绪，请稍后重试。");
+      const key = kind === "key", ext = key ? ".kulokey" : ".kulobackup";
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+      const check = () => assertConn(conn);
+      const post = async (route: string, data: object) => {
+        check();
+        const binary = Buffer.isBuffer(data);
+        const response = await reqFn(new URL("/api/data/" + route, origin), {
+          method: "POST", redirect: "error", body: binary ? data : JSON.stringify(data),
+          headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": binary ? "application/octet-stream" : "application/json" },
+          signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(route === "backup" ? 30 * 60_000 : 60_000)]),
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new SaveError(response.status === 409 ? "当前无法保存，请刷新后重试。" : "保存失败，请检查主机连接和权限。");
+        }
+        return response;
+      };
+      let pending = false, confirming = false;
+      try {
+        const selected = await opts.chooseSavePath("Kulo-" + stamp + ext);
+        if (!selected) return "canceled";
+        const target = await protectedDestination(selected, opts.dataDir, ext);
+        const response = await (key ? post("key/start", { rotate, version }) : post("backup", { version }));
+        pending = key;
+        const bytes = await writeProtectedData(response, target, key, check);
+        if (bytes) {
+          try {
+            confirming = true;
+            const confirmed = await post("key/confirm", bytes);
+            pending = false;
+            await confirmed.body?.cancel();
+          } finally { bytes.fill(0); }
+        }
+        return "saved";
+      } catch (error) {
+        if (pending && !closed && opts.connection() === conn) {
+          try { await (await post("key/cancel", {})).body?.cancel(); }
+          catch { /* A disconnected Hub expires unconfirmed keys automatically. */ }
+        }
+        if (confirming) throw new SaveError("密钥文件已写入，尚未确认是否生效。请保留文件并检查密钥状态。");
+        if (error instanceof SaveError) throw error;
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new SaveError(EXISTS);
+        throw new SaveError("保存失败，请检查主机连接和文件夹写入权限。");
+      }
+    },
     async close() {
+      shutdown.abort();
       closed = true; docs.clear();
       const cur = server; server = undefined;
       if (!cur) return;

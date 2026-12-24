@@ -231,8 +231,15 @@ export function buildTicketDecisionCard(i: { title: string; question: string; op
   });
 }
 export function buildStagedApplyConfirmCard(i: {
-  ticketId: string; sensitivePaths: readonly string[]; conflictFiles: readonly string[]; allowConflicts: boolean;
+  ticketId: string; title?: string; sensitivePaths: readonly string[]; conflictFiles: readonly string[]; allowConflicts: boolean;
 }) {
+  if (!i.sensitivePaths.length && !i.conflictFiles.length && !i.allowConflicts) {
+    const title = clip(i.title || i.ticketId, 180);
+    return buildConfirmCard({
+      title: "确认应用修改", fallbackText: `确认将「${title}」的修改应用到原项目`,
+      body: { task: textEl(title) }, buttons: BINARY_BUTTONS("应用", "不应用"),
+    });
+  }
   const lines = [
     ...i.sensitivePaths.slice(0, 15).map((f) => `[敏感] ${f}`),
     ...i.conflictFiles.slice(0, 15).map((f) => `[冲突] ${f}`),
@@ -355,7 +362,7 @@ const cloneOpt = <T>(v: T | undefined) => (v ? clone(v) : undefined);
 const scopeKey = (cid: number, kind: ActionConfirmationKind, fp: string) => `${cid}:${kind}:${fp}`;
 const isPending = (s: PendingActionConfirmation["status"]) => s === "pending_orchestrator" || s === "pending";
 const makeId = (cid: number, kind: ActionConfirmationKind, fp: string, prev?: PendingActionConfirmation) =>
-  `cfm_${hashConfirmationValue([cid, kind, fp, prev ? (prev.resolvedAt ?? Date.now()) : 0]).slice(0, 24)}`;
+  `cfm_${hashConfirmationValue([cid, kind, fp, prev ? kind === "staged_apply" ? prev.id : (prev.resolvedAt ?? Date.now()) : 0]).slice(0, 24)}`;
 export const effectiveConfirmationEffect = (r: Readonly<PendingActionConfirmation>): ActionEffectState =>
   r.effect ?? (r.executed ? "confirmed" : "none");
 
@@ -424,10 +431,13 @@ export class KuloActionConfirmations {
   async #showMappedCard(
     cardInput: UiCardInput, logicalIds: readonly string[],
     source: { conversationId: number; callId: string; toolCallId: string; topicId?: string; ticketId?: string },
+    register?: (tx: Tx, card: UiCardSnapshot, actionMap: Record<string, string>) => Promise<void>,
   ) {
-    const card = await this.#uiCards.show(cardInput, compact(source));
-    const actionMap = Object.fromEntries(card.actions.flatMap((a, i) => (logicalIds[i] !== undefined ? [[a.id, logicalIds[i]!]] : [])));
-    return { card, actionMap };
+    const map = (card: UiCardSnapshot) => Object.fromEntries(card.actions.flatMap((a, i) => (logicalIds[i] !== undefined ? [[a.id, logicalIds[i]!]] : [])));
+    const card = await this.#uiCards.show(cardInput, compact({
+      ...source, registerConfirmation: register && ((tx: Tx, c: UiCardSnapshot) => register(tx, c, map(c))),
+    }));
+    return { card, actionMap: map(card) };
   }
 
   async lookup(cid: number, kind: ActionConfirmationKind, fp: string, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
@@ -486,19 +496,34 @@ export class KuloActionConfirmations {
   async ensurePendingCard(params: {
     conversationId: number; topicId?: string; ticketId?: string; callId: string; kind: ActionConfirmationKind;
     fingerprint: string; cardInput: UiCardInput; logicalIds: readonly string[]; payload: ActionConfirmationPayload;
+    bindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
   }, ctx: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, ctx);
     if (existing?.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
     if (existing?.status === "pending_orchestrator") return this.attachCardToRequest(existing.id, params, ctx);
     const id = makeId(params.conversationId, params.kind, params.fingerprint, existing);
+    const make = (cardId: string, actionMap: Record<string, string>): PendingActionConfirmation => ({
+      id, cardId, conversationId: params.conversationId, kind: params.kind,
+      fingerprint: params.fingerprint, status: "pending", actionMap, createdAt: Date.now(), payload: clone(params.payload),
+    });
+    const bind = params.bindInTx;
     const { card, actionMap } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
       conversationId: params.conversationId, callId: `confirm:${id}`,
       toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId,
-    });
-    const record: PendingActionConfirmation = {
-      id, cardId: card.cardId, conversationId: params.conversationId, kind: params.kind,
-      fingerprint: params.fingerprint, status: "pending", actionMap, createdAt: Date.now(), payload: clone(params.payload),
-    };
+    }, bind && (async (tx, snapshot, map) => {
+      // Do not expose a clickable card before its version and action map are durable.
+      const record = make(snapshot.cardId, map);
+      await bind(tx, record);
+      const doc = await tx.doc(ActionConfirmationsDoc);
+      writeRecord(doc, record);
+      doc.byScopeFingerprint[scopeKey(record.conversationId, record.kind, record.fingerprint)] = record.id;
+    }));
+    if (bind) {
+      const confirmation = await this.getById(id, ctx);
+      if (!confirmation || confirmation.cardId !== card.cardId) throw new Error("无法核对卡片对应的确认请求。");
+      return { confirmation, card };
+    }
+    const record = make(card.cardId, actionMap);
     await this.#saveNew(record, ctx);
     return { confirmation: record, card };
   }

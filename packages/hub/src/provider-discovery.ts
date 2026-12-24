@@ -47,7 +47,7 @@ function formatDirectFetchError(err: unknown, signal: AbortSignal): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
-async function fetchModelListPage(
+export async function fetchModelListPage(
   url: URL, headers: Record<string, string>, signal: AbortSignal, opts?: { allowManualRedirect?: boolean },
 ): Promise<Response> {
   signal.throwIfAborted();
@@ -140,7 +140,7 @@ function discoveryRequest(baseUrl: string, api: P.CustomProviderApi, apiKey?: st
   return { url, headers };
 }
 
-function responsePage(json: unknown, api: P.CustomProviderApi): { models: RawDiscoveredModel[]; body: Record<string, unknown> } {
+export function parseModelListPage(json: unknown, api: P.CustomProviderApi): { models: RawDiscoveredModel[]; body: Record<string, unknown> } {
   const body = asRecord(json);
   if (!body) throw new Error("模型列表响应格式无效。");
   if (body.error) throw new Error("供应商返回了模型列表错误。");
@@ -245,7 +245,7 @@ export async function fetchLiveProviderModels(options: {
         const suffix = options.api === "google-vertex" ? "。当前凭据可能不支持 Vertex AI 模型列表接口，可手动添加模型。" : "";
         throw new Error(`${detail} (HTTP ${res.status})${suffix}`);
       }
-      const page = responsePage(await res.json(), options.api);
+      const page = parseModelListPage(await res.json(), options.api);
       for (const m of page.models) models.set(m.id, m);
       if (models.size > MAX_MODELS) throw new Error("模型列表超过获取上限，未返回不完整结果。");
       current = nextPageUrl(current, page.body, page.models, options.api);

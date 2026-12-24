@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { checkDeclinedDraft } from "./staged-review.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ConversationId, Harness } from "@earendil-works/pi-durable";
+import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import * as AR from "./agent-routing.js";
+import { chatRoutingData } from "./chat-submissions.js";
+import { memberFileBoundary } from "./member-preview.js";
+import { workspaceDispatchPolicy } from "./workspace-assignment.js";
+import { asRecord } from "./core/validation.js";
 import { formatComputerHandoffResumePrompt } from "./action-confirmations.js";
 import type { ChatVoiceTarget } from "./chat-attachment-deliveries.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
@@ -31,6 +36,7 @@ import * as S from "./state.js";
 import { pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
 import { assertRecoveryGuard, sameRecoveryScope } from "./task-recovery.js";
 import { cloneDurable, isTicketClosed, resolveTicketExecMode } from "./ticket-card-view.js";
+import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { resolveOriginTurnControlInputs, type TicketDispatchService } from "./ticket-dispatch-service.js";
 import * as TD from "./ticket-dispatch.js";
 import { validPreferenceIds } from "./memory-preferences.js";
@@ -47,11 +53,22 @@ import { classifyTicketOutcome, recordTicketOutcomeToWorkingMemory } from "./wor
 
 const BG = BACKGROUND_CONTEXT;
 function fail(status: number, code: string, message: string): never { TD.failProject(status, code, message); }
+
+function assertWorkerFollowUp(t: Readonly<P.TicketRecord>) {
+  const block = workerFollowUpBlock(t);
+  if (block === "active") {
+    fail(409, "worker_session_resume_unsupported", "该客户端无法在执行中接收补充要求，也不支持恢复原会话。补充要求未送达，请在任务结束后核对结果，再决定是否另行派单。");
+  }
+  if (block === "settled") {
+    fail(409, "worker_session_resume_unsupported", "该客户端不支持恢复原会话，任务未重新执行。请先核对已有结果和已执行的操作，再决定是否另行派单。");
+  }
+}
+
 const isPendingConf = (s: string) => s === "pending" || s === "pending_orchestrator";
 const hasLiveChild = (st: Readonly<S.KuloDurableState>, t: Readonly<P.TicketRecord>) =>
   Object.values(st.tickets).some((o) => o.id !== t.id && !isTicketClosed(o) && sameRecoveryScope(t, o) && o.supersedes?.includes(t.id));
 
-type SteerTicketInput = SteerTicketParams & { originTurn?: TD.ModelOriginTurn };
+type SteerTicketInput = SteerTicketParams & { originTurn?: TD.ModelOriginTurn; onWorkspaceResponse?(tx: Tx): Promise<void> };
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
 export type StopTicketOrigin = { conversationId: number; toolTaskId: number } | { conversationId?: number; originTurn: TD.ModelOriginTurn };
 
@@ -63,6 +80,7 @@ export interface TicketControlPorts {
   ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">; mediaJobs: () => KuloMediaJobs;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
   transcribeVoiceAsset: (assetId: string, opts: ChatVoiceTarget, ctx: Context) => Promise<unknown>;
+  onWorkspaceTaskEnded?: (topicId: string, cid: number) => void;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<unknown> | void;
 }
 interface TicketControlServiceDeps {
@@ -156,12 +174,38 @@ export class TicketControlService {
     const snap = await this.#snap(ctx);
     const t = snap?.tickets[p.ticketId];
     if (!t) throw new Error(`Ticket '${p.ticketId}' not found`);
+    if (p.onWorkspaceResponse && (t.status !== "waiting" || t.waiting?.requestId || t.waiting?.cardId || t.waiting?.waitToken)) {
+      fail(409, "workspace_question_expired", "问题已过期，或需要单独确认。");
+    }
     if (prior?.phase === "admitted" && (prior.continuation.mode === "stop" || t.status === "stopped")) {
       const reason = typeof prior.continuation.reason === "string" && prior.continuation.reason.trim() ? prior.continuation.reason : p.text;
       return this.#stopTicket(p.ticketId, reason, ctx, cleanCmdId, undefined, intent, prior);
     }
-    const authorize = async (tx: Parameters<typeof ticketReviewScope>[0]) => {
+    const memberSource = t.memberExecution && originConvId !== undefined
+      ? await d.ports.ticketDispatch.agentDispatchSource(originConvId, p.originToolTaskId, ctx, undefined, norm)
+      : undefined;
+    const authorize = async (tx: Tx) => {
       if (!isTicketClosed(t)) await assertTicketOperationInTx(tx, t, originConvId);
+      if (originConvId !== undefined) await checkDeclinedDraft(tx, t.id, memberSource?.input?.id);
+      const member = t.memberExecution;
+      if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
+        const limit = originConvId === undefined ? memberFileBoundary(p.text) : memberSource?.fileBoundary;
+        if (limit === "preview" || (limit === "read_only" && !t.readOnly)) {
+          fail(409, "member_preview_required", "原任务的写入权限超出本次限制，请根据当前要求单独派发。");
+        }
+      }
+      if (member && !p.internalResume && !p.onWorkspaceResponse && !p.decisionOptionId &&
+          (memberSource?.input || originConvId === undefined && member.scope === "private")) {
+        const state = await tx.doc(S.KuloStateDoc);
+        const policy = workspaceDispatchPolicy(state, t.originConversationId!, {
+          entryId: memberSource?.entryId, intent: memberSource?.intent, data: asRecord(memberSource?.input?.data),
+          text: memberSource?.input ? chatRoutingData(memberSource.input).text : p.text,
+        });
+        if (policy.blocked || (policy.selfOnly && member.mode !== "self") || policy.excludedMemberIds.includes(member.memberId) ||
+            (policy.requiredMemberIds.length && !policy.requiredMemberIds.includes(member.memberId))) {
+          fail(409, "agent_binding_conflict", policy.blocked || "本次指定的成员与原任务不同，请另外安排，原任务未更换执行者。");
+        }
+      }
       if (p.reviewRequestId && (t.waiting?.reason === "user" || t.waiting?.requestId || t.waiting?.cardId || t.waiting?.waitToken)) {
         fail(409, "review_expired", "任务正在等待用户决定，不能通过自动返工代答。");
       }
@@ -269,16 +313,16 @@ export class TicketControlService {
     }
 
     const freeText = originConvId === undefined && !p.internalResume && !p.decisionOptionId && text === p.text;
-    const src: TD.DispatchSourceContext = originConvId !== undefined
+    const src: TD.DispatchSourceContext = memberSource ?? (originConvId !== undefined
       ? await d.ports.ticketDispatch.agentDispatchSource(originConvId, p.originToolTaskId, ctx, undefined, norm)
-      : freeText ? { intent: AR.extractAgentDispatchIntent(text, cfg.roles, d.envManager.listEnvs(), cfg.externalClients) } : {};
+      : freeText && !t.memberExecution ? { intent: AR.extractAgentDispatchIntent(text, cfg.roles, d.envManager.listEnvs(), cfg.externalClients) } : {});
     const reviewing = src.relaySettledReady && !src.input;
     const reviewRequestId = p.reviewRequestId ?? (reviewing ? src.relayRequestId : undefined);
     if (reviewing && !reviewRequestId) fail(409, "review_expired", "无法核对原任务验收请求，请用户确认。");
     if (reviewRequestId && (eff.attachments?.length || eff.resetRecovery || eff.interrupt || eff.internalResume)) {
       fail(409, "rework_scope_denied", "验收中的返工不能添加附件、重置恢复状态或中断其他执行。");
     }
-    if (src.intent) {
+    if (src.intent && !t.memberExecution) {
       const onlineEnvIds = new Set(d.envManager.listEnvs().filter((e) => e.online).map((e) => e.id));
       const choice = AR.resolveAgentDispatch({
         roles: cfg.roles, externalClients: cfg.externalClients, language: cfg.presentation.language,
@@ -337,6 +381,10 @@ export class TicketControlService {
       }
       await authorize(tx);
       await checkWorkerModelInTx(tx, d.envManager, live);
+      const parking = d.ports.reconciler.isParking(live.id);
+      const alreadyActive = eff.internalResume === true && (live.status === "queued" || live.wakePending === true ||
+        (live.status === "running" && !live.waiting && !parking));
+      if (!alreadyActive) assertWorkerFollowUp(live);
       if (reviewRequestId) await claimAutomaticRework(tx, live, reviewRequestId, originConvId);
       if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
       assertRecoveryGuard(st, recoveryGuard);
@@ -352,27 +400,25 @@ export class TicketControlService {
       if (live.projectId && !TD.matchesTicketProjectBinding(assertProjectBinding(await tx.doc(KuloProjectsDoc), live.projectId), live, false)) {
         fail(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
       }
+      await p.onWorkspaceResponse?.(tx);
       S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
       await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
       const noop = (interruptTarget?: { envId: string; runId: string }, remoteSteerRunId?: string) =>
         compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId });
-      const parking = d.ports.reconciler.isParking(live.id);
       if (eff.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true)) {
         return noop();
       }
-      if (eff.internalResume === true && (live.status === "queued" || live.wakePending === true || (live.status === "running" && !live.waiting && !parking))) {
-        return noop();
-      }
+      if (alreadyActive) return noop();
       if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
       live.resumePrompt = [live.resumePrompt, `[Follow-Up / Resume Instructions]\n${modelPrompt}`].filter(Boolean).join("\n\n");
       live.resumeAttachmentIds = [...new Set([...(live.resumeAttachmentIds ?? []), ...attIds])];
       live.updatedAt = Date.now();
-      if (live.externalExecution && live.status === "running") {
+      if ((live.externalExecution || live.memberExecution) && live.status === "running") {
         live.wakePending = true;
-        const interruptTarget = eff.interrupt && live.externalExecution.runId
+        const interruptTarget = eff.interrupt && live.externalExecution?.runId
           ? (live.externalExecution.interruptPending = true, { envId: live.envId, runId: live.externalExecution.runId })
           : undefined;
-        const remoteSteerRunId = !eff.interrupt && live.externalExecution.runId && d.ports.remoteAgents?.isRemoteTicket(live)
+        const remoteSteerRunId = !eff.interrupt && live.externalExecution?.runId && d.ports.remoteAgents?.isRemoteTicket(live)
           ? live.externalExecution.runId : undefined;
         return noop(interruptTarget, remoteSteerRunId);
       }
@@ -518,10 +564,17 @@ export class TicketControlService {
     );
     const stopped = (await this.#snap(ctx))?.tickets[ticketId];
     if (stopped) {
+      this.#resumeWorkspace(stopped);
       void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, stopped, "ticket_stopped", { detail: reason?.trim() || stopped.stoppedReason }, ctx).catch(() => {});
       if (stopped.status === "stopped") return { ...this.#card(stopped), stoppedReason: reason?.trim() };
     }
     return card;
+  }
+
+  #resumeWorkspace(t: Readonly<P.TicketRecord>) {
+    if (t.memberExecution?.mode === "self" && t.memberExecution.scope !== "private" && t.originTopicId && t.originConversationId) {
+      this.#d.ports.onWorkspaceTaskEnded?.(t.originTopicId, t.originConversationId);
+    }
   }
 
   closeTicket(p: CloseTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
@@ -617,6 +670,7 @@ export class TicketControlService {
       await d.actionConfirmations.settlePendingForTicket(p.ticketId, "任务已关闭", undefined, ctx);
       await d.runtimeGates.broadcastTickets(ctx);
       const closed = (await this.#snap(ctx))?.tickets[p.ticketId];
+      if (closed) this.#resumeWorkspace(closed);
       const outcome = closed ? classifyTicketOutcome(closed, { closureKind: p.kind }) : undefined;
       if (closed && outcome) {
         void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, closed, outcome, { detail: p.reason }, ctx).catch(() => {});

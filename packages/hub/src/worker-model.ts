@@ -97,6 +97,7 @@ export function requireConfirmedWorkerModel(t: Ticket, run: Readonly<P.ExternalA
 export function executorGrantKey(t: Ticket) {
   const e = t.externalExecution;
   return canonicalFingerprint({
+    ...(t.memberExecution ? { member: t.memberExecution, modelId: e?.modelId, mode: t.workspaceStaging?.mode } : {}),
     role: t.role, client: e?.clientId, binding: e?.binding, requirement: e?.modelRequirement,
     workspace: t.workspaceDir, project: t.projectId, directory: t.directoryId, grant: t.grantRevision, env: t.envId,
     connections: t.connectionIds, revisions: t.connectionRevisions, android: t.androidDeviceIds,

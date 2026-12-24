@@ -10,12 +10,12 @@ import { SettingsNavigation } from "./settings-navigation";
 import { findSettingsPages, modulePage, pageTitle, SETTINGS_GROUPS, SETTINGS_PAGES, settingsLink, type SettingsPage } from "./settings-pages";
 
 describe("settings entry points", () => {
-  it("renders all 10 settings entries expanded under 3 non-collapsible groups", () => {
+  it("renders all 9 settings entries expanded under 3 non-collapsible groups", () => {
     const html = renderToStaticMarkup(<SettingsNavigation page="appearance" onSelect={() => {}} />);
     expect(SETTINGS_GROUPS.map((g) => g.zh)).toEqual(["常规", "AI 与能力", "连接与系统"]);
     for (const label of [
       "常规", "AI 与能力", "连接与系统",
-      "通用", "助理身份", "记忆", "模型 &amp; 订阅", "第三方 Personal Agent", "角色与运行", "工具技能", "服务与凭据", "设备互联", "系统权限",
+      "通用", "用户偏好", "数据与记忆", "模型 &amp; 订阅", "Agents 管理", "工具技能", "服务与凭据", "设备互联", "系统权限",
       "搜索设置",
     ]) expect(html).toContain(label);
     for (const label of ["定时任务", "已归档会话", "历史范围与清空", "项目范围", "已连接工具", "工具参数"]) {
@@ -23,11 +23,14 @@ describe("settings entry points", () => {
     }
     expect(html).not.toContain("aria-expanded");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
-    expect(findSettingsPages()).toHaveLength(10);
+    expect(findSettingsPages()).toHaveLength(9);
+    expect(html).not.toContain("第三方 Personal Agent");
+    expect(findSettingsPages("USER.md")).toEqual(["profile"]);
+    expect(findSettingsPages("助理身份")).toEqual(["assistantProfile"]);
+    expect(findSettingsPages("Personal Bots")).toEqual(["roles"]);
     expect(findSettingsPages()).not.toContain("schedules");
     expect(findSettingsPages()).not.toContain("archives");
     expect(SETTINGS_PAGES.models[0]).toBe("ai");
-    expect(SETTINGS_PAGES.personalBots[0]).toBe("ai");
     expect(SETTINGS_PAGES.roles[0]).toBe("ai");
     expect(SETTINGS_PAGES.memory[0]).toBe("general");
   });
@@ -48,7 +51,7 @@ describe("settings entry points", () => {
     }
     for (const [legacy, target] of [
       ["defaultAI", "models"], ["apps", "models"], ["api", "models"], ["background", "models"],
-      ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"], ["projects", "permissions"],
+      ["personalBots", "roles"], ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"], ["projects", "permissions"],
     ] as const) {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + legacy))).toBe(target);
     }
@@ -59,18 +62,22 @@ describe("settings entry points", () => {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + key))).toBeUndefined();
     }
     expect(modulePage("identity", "configure-memory")).toBe("memory");
-    expect(modulePage("identity", "edit-identity")).toBe("profile");
+    expect(modulePage("identity", "edit-identity")).toBe("assistantProfile");
     expect(modulePage("models", "add-api")).toBe("models");
     expect(modulePage("models", "add-oauth")).toBe("models");
     expect(pageTitle("models", "en")).toBe("Models & subscriptions");
-    expect(pageTitle("roles", "en")).toBe("Roles & runtime");
+    expect(pageTitle("roles", "en")).toBe("Manage Agents");
   });
 
   it("renders models sections top-to-bottom without tabs or background usage caps, and keeps tools unified", () => {
     const modelsHtml = renderToStaticMarkup(
       <ModelsModule settings={makeSettings()} onSettingsUpdated={noop} />,
     );
-    const orderedHeadings = ["API &amp; 订阅", "第三方 Agent", "默认模型", "后台模型"];
+    const orderedHeadings = ["API &amp; 订阅", "第三方 Agent"];
+    expect(modelsHtml).not.toContain("后台模型");
+    for (const query of ["后台模型", "云端分拣"]) expect(findSettingsPages(query)).toEqual([]);
+    for (const query of ["Orchestrator", "Evolver"]) expect(findSettingsPages(query)).toEqual(["roles"]);
+    expect(modelsHtml).not.toContain("默认模型");
     const positions = orderedHeadings.map((h) => modelsHtml.indexOf(h));
     expect(positions.every((pos) => pos >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
@@ -82,7 +89,7 @@ describe("settings entry points", () => {
     expect(modelsHtml).not.toContain("模型与订阅视图");
 
     const rolesHtml = renderToStaticMarkup(<AgentsModule settings={makeSettings()} onSettingsUpdated={noop} />);
-    expect(rolesHtml).toContain("角色预设");
+    expect(rolesHtml).not.toContain("角色预设");
     expect(rolesHtml).toContain("运行设置");
     expect(rolesHtml).not.toContain("第三方 Agent");
 

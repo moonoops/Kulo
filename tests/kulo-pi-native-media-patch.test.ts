@@ -661,25 +661,19 @@ describe("Hub Main Brain Pi native audio & video routing", () => {
     // Blocking ASR was skipped (no `<audio_transcript>` injected into prompt for Turn 1).
     expect(geminiRun.prompt).not.toContain("<audio_transcript");
 
-    // Switch Main Brain to Pi `anthropic/claude-sonnet-4` in a new topic — MUST NOT materialize raw audio or raw video!
-    await fixture.hub.harness.commit(async (tx) => {
-      const doc = await tx.doc(KuloSettingsDoc);
-      doc.model = {
-        ...doc.model,
-        mainBrain: {
-          provider: "acp:pi",
-          clientId: piClientId,
-          modelId: "anthropic/claude-sonnet-4",
-          thinkingLevel: "low",
-          posture: "isolated_brain",
-        },
-      };
-      doc.revisions.model += 1;
-    }, BG);
-    const snap2 = await fixture.hub.harness.snapshot(KuloSettingsDoc, BG);
-    await fixture.hub._applyLiveSettings(snap2!, BG);
+    // The new topic inherits Kulo's own selection. Pi Claude must use ASR instead of raw media.
+    await waitFor(async () => !(await fixture.hub.getTopicView("root")).live.busy, 5_000);
+    const [primary] = await fixture.hub.collaboration.listAgents();
+    expect(primary!.assistant?.mainBrain?.modelId).toBe("google-ai-ultra/gemini-4-neon");
+    await fixture.hub.collaboration.saveAgent({
+      ...primary, assistant: {
+        defaultModel: "", thinkingLevel: "low",
+        mainBrain: { provider: "acp:pi", clientId: piClientId, modelId: "anthropic/claude-sonnet-4", thinkingLevel: "low" },
+      },
+    });
 
     const claudeTopic = await fixture.hub.createTopic("Claude Pi Test");
+    expect(claudeTopic.assistant?.mainBrain?.modelId).toBe("anthropic/claude-sonnet-4");
     const voiceAtt2 = fixture.hub.uploads.saveUpload({
       name: "note2.wav",
       mimeType: "audio/wav",

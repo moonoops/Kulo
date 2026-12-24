@@ -128,6 +128,7 @@ export const KuloMarkdown = memo(function KuloMarkdown({ text, sources, highligh
       if (!href) return <span>{children}</span>;
       const source = /^#kulo-source-([0-9a-f]{40})$/.exec(href)?.[1];
       if (source) return <MemorySourceCitation key={source} source={source} />;
+      if (href.startsWith("#kulo-source-")) return <span>{children}</span>;
       const normalized = safeSourceUrl(href);
       const citation = normalized ? sourceMap.get(normalized) : undefined;
       if (citation) {

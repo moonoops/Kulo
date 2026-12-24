@@ -11,7 +11,9 @@ import { StatusAlert } from "../../components/ui-primitives";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useAsyncAction } from "../../lib/async-hooks";
-import { ConversationFilesButton, type ConversationDestination } from "../chat/conversation-files-button";
+import { useCollaboration } from "../collaboration/context";
+import { disabledDirect } from "../collaboration/workspace-agents";
+import type { ConversationDestination } from "../chat/conversation-files-button";
 import type { PendingSubmissionBackup } from "../chat/reliable-outbox";
 import { ChatTargetDeviceMenu } from "../chat/target-device-menu";
 import { pageTitle, type SettingsPage } from "../settings/settings-pages";
@@ -87,6 +89,7 @@ export interface WorkbenchTitlebarProps {
   selectedTargetDeviceId: string; targetDeviceSaving?: boolean; connected: boolean;
   liveBusy: boolean; liveContext?: LiveContextState; isMainBrain?: boolean;
   onTopicArchived?: (id: string) => void; hasMessages?: boolean; hasPendingOutbox?: boolean; longTermMemoryActive?: boolean;
+  topics?: TopicSummary[]; historyOpen?: boolean;
   onSelectTargetDevice: (deviceId: string) => void; onOpenConversationSearch: () => void;
   deliveryScope?: string; filesRevision: string; isLocalTopic: boolean;
   onNavigateConversation: (destination: ConversationDestination) => void;
@@ -102,6 +105,11 @@ export interface WorkbenchTitlebarProps {
 
 export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
   const { settingsMode, projectedTicketId, projectedCard, activeTopic, activeTopicTaskCount, previewSessions, personalBotTitle, activePersonalBot } = p;
+  const { agents, editAgent, editTopic } = useCollaboration();
+  const group = activeTopic?.collaboration;
+  const historyOnly = disabledDirect(activeTopic, agents);
+  const direct = agents.find(a => a.topicId === p.activeTopicId);
+  const parent = group?.kind === "item" && p.topics?.find(topic => topic.id === group.parentId);
   const [botEditOpen, setBotEditOpen] = useState(false);
   const inPersonalBot = !settingsMode && !projectedTicketId && Boolean(personalBotTitle);
   const inConv = !settingsMode && !projectedTicketId && !inPersonalBot;
@@ -121,7 +129,7 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
         <h1 className="kulo-page-title">
           {settingsMode ? (p.settingsPage ? pageTitle(p.settingsPage, p.language) : settingsModuleTitle(p.settingsModule, p.language))
             : projectedTicketId ? previewText(projectedCard?.title || p.projectedTitle || "") || t("任务详情", "Task details")
-              : inPersonalBot ? personalBotTitle : p.activeTopicTitle}
+              : inPersonalBot ? personalBotTitle : <>{parent && <span className="font-normal text-muted">{parent.title} › </span>}{p.activeTopicTitle}</>}
         </h1>
         {projectedTicketId && projectedCard && !settingsMode && <TaskStatus {...projectedCard} />}
       </div>
@@ -154,27 +162,35 @@ export function WorkbenchTitlebar(p: WorkbenchTitlebarProps) {
       {inConv && (
         <>
           {p.locatingMessage && <Spinner size="sm" aria-label={t("正在定位消息", "Locating message")} />}
-          {!activeTopic?.projectId && (
+          {!historyOnly && !activeTopic?.projectId && (
             <ChatTargetDeviceMenu envs={p.envs} selectedDeviceId={p.selectedTargetDeviceId} connected={p.connected} disabled={!p.connected || p.liveBusy || Boolean(p.targetDeviceSaving)} onSelect={p.onSelectTargetDevice} />
           )}
-          <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("搜索对话正文", "Search conversation messages")} onPress={p.onOpenConversationSearch}><KuloIcon name="search" size={18} /></Button>
-          <ConversationFilesButton topicId={p.activeTopicId} scopeKey={`${p.deliveryScope ?? ""}:${activeTopic?.conversationId ?? ""}`} revision={p.filesRevision} isLocal={p.isLocalTopic} onNavigate={p.onNavigateConversation} />
-          <TopicContextMenu
+          <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" data-chat-history aria-expanded={p.historyOpen} aria-label={t("搜索聊天记录", "Search chat history")} onPress={p.onOpenConversationSearch}><KuloIcon name="search" size={18} /></Button>
+          {!historyOnly && direct && <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("Agent 设置", "Agent settings")} onPress={() => editAgent(direct.id)}><KuloIcon name="settings" size={18} /></Button>}
+          {!historyOnly && <TopicContextMenu
             topicId={p.activeTopicId} conversationId={activeTopic?.conversationId} isMasterTopic={Boolean(activeTopic?.master || p.activeTopicId === "root")}
             isArchivedTopic={Boolean(activeTopic?.archived && !activeTopic?.master)} isLocalTopic={p.isLocalTopic} isMainBrain={Boolean(p.isMainBrain)}
             connected={p.connected} liveBusy={p.liveBusy} hasMessages={p.hasMessages ?? true} hasPendingOutbox={Boolean(p.hasPendingOutbox)}
             longTermMemoryActive={p.longTermMemoryActive} context={p.liveContext} onMainArchived={(res) => { if (res.archived) p.onTopicArchived?.("root"); }}
-          />
+          />}
         </>
       )}
-      {inConv && activeTopic && !activeTopic.master && (
+      {inConv && activeTopic && !activeTopic.master && !direct && group?.kind !== "direct" && (
         <Dropdown>
           <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={t("话题操作", "Topic actions")}><KuloIcon name="more-vert" size={20} /></Button>
           <Dropdown.Popover placement="bottom end">
             <Dropdown.Menu aria-label={t("话题操作", "Topic actions")} onAction={(key) => {
-              if (key === "pin") void p.onPatchTopic(activeTopic.id, { pinned: !activeTopic.pinned });
+              if (key === "edit") editTopic(activeTopic.id);
+              else if (key === "item") editTopic(undefined, activeTopic.id);
+              else if (key === "pin") void p.onPatchTopic(activeTopic.id, { pinned: !activeTopic.pinned });
               else if (key === "archive") void p.onPatchTopic(activeTopic.id, { archived: !activeTopic.archived });
             }}>
+              {!p.isLocalTopic && !activeTopic.archived && <Dropdown.Item id="edit" textValue={t("话题设置", "Topic settings")}>
+                <KuloIcon name="settings" size={16} /><Label>{group?.kind === "item" ? t("事项设置", "Item settings") : t("话题设置", "Topic settings")}</Label>
+              </Dropdown.Item>}
+              {group?.kind === "topic" && !activeTopic.archived && <Dropdown.Item id="item" textValue={t("新建事项", "New item")}>
+                <KuloIcon name="add" size={16} /><Label>{t("新建事项", "New item")}</Label>
+              </Dropdown.Item>}
               <Dropdown.Item id="pin" textValue={activeTopic.pinned ? t("取消置顶", "Unpin") : t("置顶话题", "Pin topic")}>
                 <KuloIcon name="pin" size={16} /><Label>{activeTopic.pinned ? t("取消置顶", "Unpin") : t("置顶话题", "Pin topic")}</Label>
               </Dropdown.Item>

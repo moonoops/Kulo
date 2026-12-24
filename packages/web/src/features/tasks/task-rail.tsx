@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { Button, Card, Chip, Spinner } from "@heroui/react";
+import { Button, Card, Chip, Spinner, Tabs } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { previewText } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
+import { StatusAlert } from "../../components/ui-primitives";
 import { getLanguage, translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { ContentPresence, useReducedContentMotion } from "../chat/message-motion";
 import * as Pv from "../computer-preview/computer-preview-card";
+import { ScheduledTasksModule, type ScheduledTaskActions } from "../settings/scheduled-tasks-module";
 import * as Asst from "./assistant-rail-section";
+import { OngoingTasksPanel } from "./ongoing-tasks-panel";
 import {
   TaskFailureActions, TaskQuotaActions, TipIconButton, useTaskClock,
   type ResumeModelScope, type TicketAction as Act, type TicketResumeOverrideAction,
@@ -26,7 +29,7 @@ type ClearProps = ClearHostProps & {
   onCleared?: () => void; onError?: (m: string | null) => void;
 };
 
-const TONE_ICONS = { fail: "error", ask: "help", done: "check", wait: "schedule" } as const;
+const TONE_ICONS = { fail: "error", ask: "help", done: "check", wait: "schedule", draft: "edit" } as const;
 const EMPTY: P.AssistantItemView[] = [];
 const norm = M.normalizeTaskTopicId;
 const tid = (n: HTMLElement) => n.dataset.ticketId!;
@@ -46,7 +49,7 @@ export async function archiveTicketsBatch(ids: readonly string[], archive: Act, 
 export function buildClearAllDescription(tks: readonly Tk[], t: (zh: string, en: string) => string, topicId?: string) {
   const g = topicId !== undefined ? M.groupVisibleTaskCards(tks, topicId) : undefined;
   const act = tks.filter(M.isTaskUnfinished).length;
-  const mrg = tks.filter(M.isPendingMerge).length;
+  const mrg = tks.filter(M.hasUnmergedChanges).length;
   const parts = [
     g && g.other.length > 0 && t(`含当前话题 ${g.current.length} 张、其他话题 ${g.other.length} 张`, `including ${g.current.length} in current topic and ${g.other.length} in other topics`),
     act > 0 && t(`${act} 项进行中任务将被停止`, `${act} active task${act === 1 ? "" : "s"} will be stopped`),
@@ -174,6 +177,8 @@ function Foot({ tk, src, dev, dur, ended, pv }: { tk: Tk; src?: string; dev?: st
 }
 
 type RailProps = ResumeModelScope & {
+  tab?: "alerts" | "ongoing"; onTabChange?: (tab: "alerts" | "ongoing") => void;
+  ongoing?: { refreshSignal?: object; actions?: ScheduledTaskActions; loadError?: string | null; onRefresh?: () => Promise<void> | void };
   tickets: Tk[]; activeTopicId?: string; topicTitles?: ReadonlyMap<string, string>;
   assistantItems?: P.AssistantItemView[]; onAssistantItemAction?: Asst.AssistantItemActionHandler;
   onAssistantDismissAll?: Asst.AssistantDismissAllHandler; projectedTicketId?: string;
@@ -188,11 +193,12 @@ export function KuloTaskRail(p: RailProps) {
   const { connected: conn = true, canQueueActions: canQ = conn, loaded = true, clearingAll: clr = false, completedTaskDisplayHours: hrs = 3, snapshotVersion: ver = 0, tickets, computerPreview: pv } = p;
   const { t } = useI18n();
   const railId = useId();
+  const [planBusy, setPlanBusy] = useState(false);
   const now = useTaskClock();
   const asst = Asst.useAssistantRailState(p.assistantItems ?? EMPTY, now);
   const [hov, setHov] = useState<string>(), [foc, setFoc] = useState<string>();
-  const [dlg, setDlg] = useState<{ kind: "discard" | "archiveActive"; ticket: Tk } | null>(null);
-  const [rmMap, setRm] = useState<Record<string, "archive" | "discard">>({});
+  const [dlg, setDlg] = useState<{ kind: "discard" | "archiveActive" | "stop"; ticket: Tk } | null>(null);
+  const [rmMap, setRm] = useState<Record<string, "archive" | "discard" | "stop">>({});
   const [err, setErr] = useState<string | null>(null), [tick, setTick] = useState(0);
   const topic = p.activeTopicId === undefined ? undefined : norm(p.activeTopicId);
   const vis = useMemo(() => M.visibleTaskCards(tickets, now, hrs, M.idSet([hov, foc, p.projectedTicketId])), [tickets, now, hrs, hov, foc, p.projectedTicketId]);
@@ -279,7 +285,13 @@ export function KuloTaskRail(p: RailProps) {
     mark(ns);
     if (view.every((r) => r.present) && idKey(view.map((r) => r.ticket)) === st.snap) st.snap = null;
   }, [lKey, topic, reduced, loaded, conn, ver]);
-  const cTk = dlg ? vis.find((tk) => tk.id === dlg.ticket.id) ?? null : null;
+  const cTk = dlg ? vis.find((tk) => {
+    if (tk.id !== dlg.ticket.id) return false;
+    if (dlg.kind !== "stop") return true;
+    const sameRun = tk.handoff ? tk.handoff.runEpoch === dlg.ticket.handoff?.runEpoch
+      : !dlg.ticket.handoff && tk.updatedAt === dlg.ticket.updatedAt;
+    return p.onStop && sameRun && !tk.resultReview && (M.isTicketQuotaPaused(tk) || M.isTicketRunHealthStuck(tk));
+  }) ?? null : null;
   const onErr = (m: string | null) => {
     setErr(m);
     if (m === null) p.onClearAllError?.();
@@ -303,15 +315,16 @@ export function KuloTaskRail(p: RailProps) {
   };
   const act = (fn?: Act, rem = false) => fn && ((id: string) => run(id, fn, rem));
   const discBusy = Object.values(rmMap).includes("discard");
-  const rm = (id: string, fn: Act, kind: "archive" | "discard") => {
-    if (!canQ || clr || (kind === "archive" ? Boolean(rmMap[id]) : discBusy)) return;
+  const rm = (id: string, fn: Act, kind: "archive" | "discard" | "stop") => {
+    if (!canQ || clr || rmMap[id] || (kind === "discard" && discBusy)) return;
     setRm((m) => ({ ...m, [id]: kind }));
-    const fb = kind === "archive" ? t("归档任务失败，请重试。", "Failed to archive task. Try again.") : t("关闭任务失败，请重试。", "Failed to close task. Try again.");
-    void M.runGuarded(() => run(id, fn, true), onErr, fb, () => setRm(({ [id]: _, ...rest }) => rest));
+    const fb = kind === "stop" ? t("停止任务失败，请重试。", "Failed to stop task. Try again.")
+      : kind === "archive" ? t("归档任务失败，请重试。", "Failed to archive task. Try again.") : t("关闭任务失败，请重试。", "Failed to close task. Try again.");
+    void M.runGuarded(() => run(id, fn, kind !== "stop"), onErr, fb, () => setRm(({ [id]: _, ...rest }) => rest));
   };
   const onArch = (tk: Tk) => {
     if (!p.onArchive || !canQ || clr || rmMap[tk.id]) return;
-    if (M.isPendingMerge(tk)) setDlg({ kind: "discard", ticket: tk });
+    if (M.hasUnmergedChanges(tk)) setDlg({ kind: "discard", ticket: tk });
     else if (M.isTaskUnfinished(tk)) setDlg({ kind: "archiveActive", ticket: tk });
     else rm(tk.id, p.onArchive, "archive");
   };
@@ -320,10 +333,13 @@ export function KuloTaskRail(p: RailProps) {
   for (const s of pv?.state.sessions ?? []) (pvMap.get(s.ticketId) ?? pvMap.set(s.ticketId, []).get(s.ticketId)!).push(s);
   const orph = [...pvMap.entries()].filter(([id]) => !view.some((r) => r.ticket.id === id));
   const disc = dlg?.kind === "discard";
-  const remKey = disc ? "discard" : "archive";
+  const stop = dlg?.kind === "stop";
+  const remKey = stop ? "stop" : disc ? "discard" : "archive";
   const cPend = Boolean(cTk && rmMap[cTk.id] === remKey);
   const discLbl = t("丢弃并关闭", "Discard & close");
-  const cCopy = cTk && (disc
+  const cCopy = cTk && (stop
+    ? [t("停止当前任务？", "Stop current task?"), t(`停止「${cTk.title}」，并取消后续执行。`, `Stop “${cTk.title}” and cancel subsequent execution.`), t("停止任务", "Stop task")]
+    : disc
     ? [t("丢弃未合入改动并关闭？", "Discard unmerged changes and close?"), t(`关闭「${cTk.title}」将丢弃隔离副本中尚未合入的改动并释放项目写锁。`, `Closing “${cTk.title}” will discard unmerged staged changes and release the project write lock.`), discLbl]
     : [t("停止并归档此任务？", "Stop and archive this task?"), t(`「${cTk.title}」仍在进行中，归档将先停止任务并删除该卡片。`, `“${cTk.title}” is still active. Archiving will stop it and delete this card.`), t("停止并归档", "Stop & archive")]);
   const pvCtx = pv ? { state: pv.state, client: pv.client, connected: conn, onStop: pv.onStop } : null;
@@ -387,9 +403,9 @@ export function KuloTaskRail(p: RailProps) {
                   <TaskFailureActions ticket={tk} canQueueActions={ok} onRetry={act(p.onRetry)!} onIgnore={act(p.onIgnore, true)!} className="px-4 pb-3" />
                 )}
                 {!resultReview && p.onResumeOverride && (
-                  <TaskQuotaActions {...p} onResumeOverride={p.onResumeOverride} ticket={tk} canQueueActions={ok} onStop={act(p.onStop)} className="px-4 pb-3" />
+                  <TaskQuotaActions {...p} onResumeOverride={p.onResumeOverride} ticket={tk} canQueueActions={ok} onStop={p.onStop && (() => setDlg({ kind: "stop", ticket: tk }))} className="px-4 pb-3" />
                 )}
-                {!resultReview && M.isPendingMerge(tk) && p.onIgnore && (
+                {!resultReview && M.hasUnmergedChanges(tk) && p.onIgnore && (
                   <div className="px-4 pb-3">
                     <Button size="sm" variant="tertiary" isDisabled={!ok} isPending={rem === "discard"} aria-label={M.labelFor("丢弃并关闭任务：", "Discard and close task: ", title)} onPress={() => setDlg({ kind: "discard", ticket: tk })}>
                       {discLbl}
@@ -409,7 +425,7 @@ export function KuloTaskRail(p: RailProps) {
   const grpHdr = (g: "current" | "other", zh: string, en: string) => (
     <div key={`group:${g}`} className="kulo-task-group-header" data-group={g} role="heading" aria-level={3}>{t(zh, en)}</div>
   );
-  return (
+  const alerts = (
     <div className="kulo-task-rail" data-reduced={reduced || undefined}>
       {errText && <p className="kulo-task-rail-error" role="alert">{errText}</p>}
       {pvCtx && orph.length > 0 && (
@@ -435,17 +451,39 @@ export function KuloTaskRail(p: RailProps) {
         open={Boolean(cCopy)} title={cCopy?.[0] ?? ""} description={cCopy?.[1]} confirmLabel={cCopy?.[2] ?? ""} status="danger"
         isPending={cPend} isConfirmDisabled={!canQ || clr || (disc ? discBusy : cPend)} onCancel={() => setDlg(null)}
         onConfirm={() => {
-          const fn = cTk && (disc ? (p.onArchive ?? p.onIgnore) : p.onArchive);
+          const fn = cTk && (stop ? p.onStop : disc ? (p.onArchive ?? p.onIgnore) : p.onArchive);
           setDlg(null);
           if (fn) rm(cTk.id, fn, remKey);
         }}
       />
     </div>
   );
+  if (!p.ongoing) return alerts;
+  return (
+    <Tabs className="flex h-full min-h-0 min-w-0 flex-col gap-2" selectedKey={p.tab} onSelectionChange={(key) => {
+      if (key === "alerts" || key === "ongoing") p.onTabChange?.(key);
+    }}>
+      <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0" inert={planBusy || undefined} aria-busy={planBusy || undefined}>
+        <Tabs.List aria-label={t("提醒与任务", "Reminders and tasks")} className="w-max">
+          <Tabs.Tab id="alerts" className="w-auto shrink-0 whitespace-nowrap">{t("提醒事项", "Reminders")}<Tabs.Indicator /></Tabs.Tab>
+          <Tabs.Tab id="ongoing" className="w-auto shrink-0 whitespace-nowrap">{t("持续任务", "Ongoing tasks")}<Tabs.Indicator /></Tabs.Tab>
+        </Tabs.List>
+      </Tabs.ListContainer>
+      <Tabs.Panel id="alerts" shouldForceMount className="min-h-0 min-w-0 flex-1 data-[inert=true]:hidden">
+        {alerts}
+      </Tabs.Panel>
+      <Tabs.Panel id="ongoing" className="scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto px-1">
+        {!conn ? <StatusAlert status="warning">{t("与中枢连接已断开。重新连接后再查看。", "Reconnect to the hub to view these items.")}</StatusAlert>
+          : <OngoingTasksPanel refreshSignal={p.ongoing.refreshSignal} onBusyChange={setPlanBusy}
+            legacy={<ScheduledTasksModule tickets={p.tickets} loaded={loaded} connected={conn} loadError={p.ongoing.loadError}
+              onRefresh={p.ongoing.onRefresh} actions={p.ongoing.actions} />} />}
+      </Tabs.Panel>
+    </Tabs>
+  );
 }
 
-const TONE_COLOR: Record<M.TaskTone, "accent" | "warning" | "danger" | "success" | "default"> = { run: "accent", ask: "warning", fail: "danger", done: "success", wait: "default" };
-const TONE_ICON = { ask: "help", fail: "error", done: "check-circle", wait: "schedule" } as const;
+const TONE_COLOR: Record<M.TaskTone, "accent" | "warning" | "danger" | "success" | "default"> = { run: "accent", ask: "warning", fail: "danger", done: "success", wait: "default", draft: "default" };
+const TONE_ICON = { ask: "help", fail: "error", done: "check-circle", wait: "schedule", draft: "edit" } as const;
 
 export function relativeTime(ts: number): string {
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -456,7 +494,7 @@ export function relativeTime(ts: number): string {
   return hrs < 24 ? translate(`${hrs} 小时前`, `${hrs} hr ago`) : new Date(ts).toLocaleDateString(getLanguage(), { month: "numeric", day: "numeric" });
 }
 
-type TaskStatusProps = Pick<Tk, "status" | "handoff" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply" | "pendingExternalPermission" | "resultDelivery" | "resultReview">;
+type TaskStatusProps = Pick<Tk, "status" | "handoff" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply" | "stagedDraft" | "pendingExternalPermission" | "resultDelivery" | "resultReview">;
 
 export function TaskStatus(props: TaskStatusProps) {
   const { t } = useI18n();
@@ -464,7 +502,7 @@ export function TaskStatus(props: TaskStatusProps) {
   const recovering = M.taskIsRecovering({ status, recovery });
   const waitingUser = (status === "waiting" && (waiting?.reason === "user" || waiting?.reason === "quota")) || M.isWaitingExternalPermissionUser(props);
   const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser || M.hasUndeliveredResult(props)
-    ? "ask" : recovering ? "run" : M.isWaitingExternalPermission(props) ? "wait" : M.ticketTone(status);
+    ? "ask" : recovering ? "run" : M.isRetainedDraft(props) ? "draft" : M.isWaitingExternalPermission(props) ? "wait" : M.ticketTone(status);
   const runLabel = recovering ? t("正在恢复", "Recovering") : status === "pausing" ? t("正在暂停", "Pausing") : t("运行中", "Running");
   return (
     <Chip size="sm" variant="soft" color={TONE_COLOR[tone]} className="inline-flex shrink-0 items-center gap-1.5 font-medium">

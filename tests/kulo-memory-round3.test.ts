@@ -13,7 +13,7 @@ import {
 import { buildMainBrainStaticPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { diversifyByGroup, fuseRerankAndRrf } from "../packages/hub/src/rawrag-ranking.js";
-import { createHubFixture, contentText, sendAndWait, textTurn } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture, contentText, sendAndWait, textTurn } from "./helpers/hub-harness.js";
 
 const assistant = defineEntry<JsonObject>(AssistantEntry.kind);
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -68,6 +68,7 @@ describe("Round 3 (R3.1) UTC Date + Weekday Flush Consistency & Anchored Relativ
         });
       },
     });
+    await configureFauxBackground(fx.hub);
     const topic = await fx.hub.createTopic("Garden");
     const entryId = await fx.hub.harness.commit(async (tx) => {
       const e = await tx.appendEntry(KuloUserEntry, topic.conversationId as ConversationId, {
@@ -229,5 +230,9 @@ describe("Round 3 (R3.3) Broad-Query Auto-Recall Headroom & Anti-Loop Mismatch S
     const caller = await hub.createTopic("HintCheck");
     const res = await history.search(caller.conversationId, { query: "nonexistent topic check", scope: "personal" });
     expect(res.hint).toContain("立即停止搜索");
+    expect(res.matches).toEqual([]);
+    expect(res.hint).toContain("未命中");
+    expect(res.hint).toContain("未知");
+    expect(res.hint).not.toContain("history_read");
   });
 });

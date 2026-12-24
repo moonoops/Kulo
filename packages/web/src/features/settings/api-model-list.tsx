@@ -211,14 +211,16 @@ function ModelListPanel({
 
 export function AvailableModelsPane(props: BasePaneProps & {
   models: ProviderModelItem[]; selectedKeys: Set<string>; loading: boolean; error?: string;
-  hasFetched: boolean; onDiscover: () => void; onSelectionChange: (sel: "all" | Set<Key>) => void; officialCatalog?: boolean;
+  hasFetched: boolean; onDiscover?: () => void; onSelectionChange: (sel: "all" | Set<Key>) => void; officialCatalog?: boolean;
 }) {
   const { models, total, selectedKeys, loading, error, hasFetched, disabled, onDiscover, onSelectionChange, officialCatalog = false } = props;
   const { t } = useI18n();
   const loadLbl = t("正在获取模型列表", "Loading models");
   const errAlert = error && <StatusAlert status="danger">{error}</StatusAlert>;
   const retain = hasFetched && total > 0;
-  const [title, searchLabel, listLabel, refreshLabel, zeroText] = officialCatalog
+  const [title, searchLabel, listLabel, refreshLabel, zeroText] = !onDiscover
+    ? [t("预置模型", "Preset models"), t("搜索预置模型", "Search preset models"), t("预置模型列表", "Preset models"), "", t("暂无预置模型", "No preset models")]
+    : officialCatalog
     ? [t("官方模型目录", "Official model catalog"), t("搜索官方模型目录", "Search official model catalog"), t("官方模型目录列表", "Official model catalog"), t("刷新目录", "Refresh catalog"), t("官方目录未返回模型", "The official catalog returned no models")]
     : [t("可用模型", "Available models"), t("搜索可用模型", "Search available models"), t("可用模型列表", "Available models"), t("获取列表", "Get models"), t("远端未返回可用模型", "The provider returned no available models")];
   const emptyText = !hasFetched && total === 0 ? t("尚未获取模型列表", "Model list not loaded") : total === 0 ? zeroText : t("没有匹配的模型", "No matching models");
@@ -229,11 +231,11 @@ export function AvailableModelsPane(props: BasePaneProps & {
       searchLabel={searchLabel} searchPlaceholder={t("搜索模型…", "Search models…")}
       filterLabel={t("按类型筛选可用模型", "Filter available models by type")} footer={retain ? errAlert : undefined}
       columnHead={<div className="kulo-table-header kulo-model-column-head grid grid-cols-[minmax(0,1fr)_40px]"><span>{t("模型", "Model")}</span><span className="text-right">{t("添加", "Add")}</span></div>}
-      action={
+      action={onDiscover && (
         <Button size="sm" variant="secondary" isPending={loading} isDisabled={disabled || loading} onPress={onDiscover}>
           <KuloIcon name="refresh" size={16} />{loading ? t("获取中", "Loading") : refreshLabel}
         </Button>
-      }
+      )}
     >
       {!retain && errAlert && <div className="m-3">{errAlert}</div>}
       {loading && !hasFetched ? <div className="kulo-model-empty"><Spinner size="sm" aria-label={loadLbl} /><span>{loadLbl}…</span></div>

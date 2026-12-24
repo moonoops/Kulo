@@ -49,6 +49,8 @@ export function resolveEffectiveExecutionMode(input: EffectiveExecutionModeInput
 // --- Projects & Wait Options ---
 
 export interface ProjectRecord {
+  /** A restored directory must be approved by the owner before it can be used again. */
+  requiresAuthorization?: true;
   /** A strict request must never be silently treated as an ordinary directory grant. */
   dataPolicy?: "device_only";
   id: string; name: string; deviceId: string; workspaceDir: string; directoryId: string;
@@ -138,6 +140,8 @@ export interface TicketRecoveryRecord {
 }
 export interface TicketSchedule {
   executeAt: number; repeatEverySeconds?: number; nextRunAt: number | null; deletedAt?: number;
+  /** Original occurrence of a single moved execution. */
+  onceFor?: number;
   plan?: import("./ongoing-tasks.js").OngoingPlanControl;
 }
 export interface TicketWorkspaceStaging {
@@ -161,6 +165,7 @@ export interface TicketResumeOverrideRequest { commandId?: string; provider?: st
 export interface TicketResumeOverrideResponse { ticket: TicketCardView; resumed: boolean; warning?: string }
 
 export interface TicketHandoffView {
+  stagedDraft?: boolean;
   stage: "queued" | "running" | "verifying" | "needs_input" | "needs_permission" | "reviewing"
     | "staged" | "applied" | "delivered" | "failed" | "stopping" | "stopped";
   runEpoch: number; executor?: string; confirmedModelId?: string; owner?: string; reworkCount: number;
@@ -175,12 +180,24 @@ export interface TicketDelegation {
     provider: string; modelId?: string; clientId?: string; envId?: string; version?: string;
     accountRef?: string; clientKey?: string; sessionKey?: string;
   };
-  executor: { clientId: string; envId: string; role: string; modelId?: string; accountRef?: string; bindingKey: string };
+  executor: { clientId?: string; envId: string; role: string; modelId?: string; accountRef?: string; bindingKey: string };
   admission?: { runEpoch: number; runId: string; sentAt: number; acceptedAt?: number };
   review?: { runEpoch: number; at: number };
 }
 
 export interface TicketRecord {
+  /** Independent of the payload so a damaged member ticket can never be interpreted as a legacy role. */
+  executionVersion?: "member-v1";
+  memberUpdates?: string[];
+  /** Hub-only. Member identity and authorized context frozen at admission, never a role lookup. */
+  memberExecution?: {
+    version: 1; memberId: string; name: string; authorId: string; assistant: import("./domain.js").TopicAssistant;
+    instructions: string; mode: "self" | "delegated"; scope: "private" | "topic" | "item";
+    previewOnly?: true;
+    sourceEntryId?: number; ruleVersions?: number[]; grantKey: string;
+    steps?: string[]; prerequisites?: { ticketId: string; runEpoch: number; key: string }[];
+    memoryGrant?: { records: string[]; shared: string[] };
+  };
   handoff?: TicketHandoffView; delegation?: TicketDelegation; relayAssistant?: import("./domain.js").TopicAssistant;
   id: string; commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; inputAttachmentIds?: string[];
@@ -190,6 +207,8 @@ export interface TicketRecord {
   inheritedBrowserSession?: InheritedBrowserSession; senderSource?: { deviceId: string; name: string };
   executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir: string; scratchDir?: string;
   readOnly?: boolean; workerConversationId: number; workspaceStaging?: TicketWorkspaceStaging;
+  /** Hub only. A declined application leaves the isolated copy intact. */
+  stagedReview?: { runEpoch: number; digest: string; requestId: string; declinedAt?: number };
   externalExecution?: import("./external-agents.js").ExternalTicketExecution;
   agentAssignment?: import("./external-agents.js").AgentAssignment;
   parentTicketId?: string; activeTaskId?: number; runEpoch: number;
@@ -197,7 +216,7 @@ export interface TicketRecord {
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];
   supersedes?: string[]; originTopicId?: string; originConversationId?: number; finalRelayPending?: boolean;
-  finalRelay?: { runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld"; readKey?: string; viewKey?: string };
+  finalRelay?: { runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld"; combined?: { ticketId: string; key: string }[]; readKey?: string; viewKey?: string };
   relayOwnerKey?: string; originProjectId?: string | null;
   projectId?: string; projectRevision?: number; directoryId?: string; grantRevision?: number;
   waiting?: TicketWait; queuedAt?: number; cleanupPending?: boolean; resumePrompt?: string;
@@ -223,7 +242,7 @@ export interface TicketCardView {
   externalClientId?: string; externalModelId?: string; requestedModelId?: string;
   providerOverride?: string; modelOverride?: string; thinkingOverride?: RoleThinkingEffort;
   modelEscalation?: TicketModelEscalation; quotaPause?: TicketQuotaPause; runHealthStuck?: TicketRunHealthStuck;
-  pendingWorkspaceApply?: boolean; subagentSummary?: TicketSubagentSummary;
+  pendingWorkspaceApply?: boolean; stagedDraft?: boolean; subagentSummary?: TicketSubagentSummary;
   boardId?: string; reviewTicketId?: string;
   id: string; title: string; userSummary?: string; role: string; roleLabel: string; status: TicketStatus;
   envId: string; executionDomain?: "computer" | "android"; androidDeviceIds?: string[]; workspaceDir: string;

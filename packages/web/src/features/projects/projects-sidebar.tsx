@@ -1,3 +1,4 @@
+import { ReauthorizeProject } from "./reauthorize-project";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Disclosure, Dropdown, Input, Label, Separator, Spinner, TextField } from "@heroui/react";
 import type * as P from "@kulo/protocol";
@@ -186,6 +187,7 @@ export function ProjectsSidebar(p: ProjectsSidebarProps) {
           </Dropdown>
         </div>
         <Disclosure.Content className="kulo-project-content"><Disclosure.Body className="kulo-project-topic-list flex min-w-0 flex-col gap-0 p-0">
+          {pr.requiresAuthorization && <ReauthorizeProject project={pr} disabled={!conn} onChange={setPrs} />}
           {topicRows(vis, notices, act, p.projectedTicketId ? "" : tid, rowCbs, "project")}
           {!vis.length && (
             <Button variant="ghost" size="sm" className="min-w-0 justify-start gap-2 px-2 font-normal" isDisabled={!conn} onPress={() => void addTp(pr.id)}>

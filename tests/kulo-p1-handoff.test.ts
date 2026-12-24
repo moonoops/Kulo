@@ -8,20 +8,49 @@ import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/e
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { registerCleanup, stubEnv, waitFor } from "./helpers/temp-env.js";
 
 const requested = "fixture-astra";
-const command = { goal: "Inspect synthetic module", agent: "codex", target_device: "local", model_id: requested, inline_wait_ms: 0 };
+const command = { goal: "Inspect synthetic module", member_id: "member-check", target_device: "local", inline_wait_ms: 0 };
 
 afterEach(() => vi.restoreAllMocks());
 
-it("accepts exact model IDs only with an explicit agent in the main conversation MCP schema", () => {
+it("rejects stale direct built-in dispatch calls without accidentally creating self work", async () => {
+  const dispatchTicket = vi.fn(async () => ({ id: "T-1" }));
+  const ext = createOrchestratorToolsExtension({ dispatchTicket } as unknown as OrchestratorController, []);
+  const tool = ext.tools!.find(t => t.name === "kulo_dispatch")!;
+  const invoke = (args: Record<string, unknown>) => tool.execute({
+    command_id: "handoff", title: "Verify", goal: "Check", scope: "sample", ...args,
+  } as never, { callId: "test", conversationId: 1, taskId: 1 } as never, BG);
+  for (const args of [
+    { role: "coder" }, { agent: "Test" }, { workspace_dir: "/tmp/path" }, { model_id: "alias" },
+    { provider_override: "stale" }, { member_id: "valid", model_override: "stale" }, { thinking_level: "high" },
+    { member_id: null }, { member_id: " " }, { assignment_versions: ["1"] }, { assignment_versions: [0] },
+  ]) {
+    expect((await invoke(args)).isError, JSON.stringify(args)).toBe(true);
+  }
+  expect(dispatchTicket).not.toHaveBeenCalled();
+  await invoke({ member_id: "member-1", assignment_versions: [2] });
+  expect(dispatchTicket).toHaveBeenCalledWith(expect.objectContaining({ memberId: "member-1", assignmentVersions: [2] }), BG);
+  await invoke({});
+  expect(dispatchTicket).toHaveBeenLastCalledWith(expect.objectContaining({ memberId: undefined }), BG);
+});
+
+it("accepts member IDs and rule versions but rejects legacy target and model overrides", () => {
   const valid = (args: Record<string, unknown>) => validateMainBrainToolArguments("kulo_dispatch", args);
   expect(valid(command)).toBe(true);
   expect(valid({ goal: command.goal })).toBe(true);
+  expect(valid({ ...command, assignment_versions: [1, 2] })).toBe(true);
+  for (const assignment_versions of [["1"], [0], [false], [1.1], [Number.MAX_SAFE_INTEGER + 1], [null], true]) {
+    expect(valid({ ...command, assignment_versions })).toBe(false);
+  }
   expect(valid({ goal: command.goal, model_id: requested })).toBe(false);
+  expect(valid({ ...command, model_id: requested })).toBe(false);
+  expect(valid({ ...command, member_id: "   " })).toBe(false);
+  expect(valid({ ...command, agent: "codex" })).toBe(false);
   for (const model_id of ["", "  ", "wrong id", "x\ny", " x", null, false, 12, "a".repeat(257)]) {
     expect(valid({ ...command, model_id })).toBe(false);
   }
@@ -36,7 +65,7 @@ it("takes a verified Codex client from quick-connect through the live main MCP a
   const main = capture.mock.calls.find(([h]) => h)?.[0] as MainBrainToolHandler;
   expect(typeof main).toBe("function");
   const { api } = await startHttpServer();
-  const models = [{ id: "default-A", model: "default-A", isDefault: true }, { id: requested, model: requested }];
+  const models = [{ id: "default-A", model: "default-A", isDefault: true }, { id: requested, model: requested, supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }];
   const turns: string[] = [];
   const pipe = createFakeAcpPipe({
     handlers: {
@@ -95,7 +124,13 @@ it("takes a verified Codex client from quick-connect through the live main MCP a
   await hub.updateSettingsBlock("model", hub.getSettingsView().blocks.model.revision, {
     mainBrain: { clientId: client.id, provider: "acp:antigravity", modelId: "fixture-neon", thinkingLevel: "medium" },
   });
-  const answering = hub.sendUserMessage("Please let Codex inspect the module.", {}, BG);
+  const reviewer = await hub.collaboration.saveAgent({
+    name: "Reviewer", instructions: "Inspect synthetic modules.", memory: "",
+    assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+      provider: "acp:codex", clientId: saved.id, modelId: requested, thinkingLevel: "medium",
+    } },
+  });
+  const answering = hub.sendUserMessage("Please let Reviewer inspect the module.", {}, BG);
   const active = await waitFor(() => pending, 5000);
   const { conversationId, turnToken } = active.mainBrain!;
   const mcp = await startMainBrainMcp({
@@ -113,12 +148,17 @@ it("takes a verified Codex client from quick-connect through the live main MCP a
   };
   try {
     const env = await call("kulo_tasks", { action: "environment" });
-    expect(env).toContain(requested);
+    const members = await call("kulo_tasks", { action: "members" });
+    expect(members).toContain(reviewer.id);
+    expect(members).not.toContain(saved.accountRef!);
+    expect(members).not.toContain(requested);
+    expect(env).not.toContain(requested);
     expect(env).not.toContain(saved.accountRef!);
     expect(active.prompt).not.toContain(saved.accountRef!);
-    const ticketId = JSON.parse(await call("kulo_dispatch", command)).ticket.id;
+    const ticketId = JSON.parse(await call("kulo_dispatch", { ...command, member_id: reviewer.id })).ticket.id;
     const read = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticketId]!;
-    await waitFor(async () => ["ready", "failed", "blocked"].includes((await read()).status), 6000);
+    await waitFor(async () => ["ready", "failed", "blocked", "waiting"].includes((await read()).status), 6000);
+    expect((await read()).memberExecution?.memberId).toBe(reviewer.id);
     expect((await read()).status).toBe("ready");
     expect((await read()).externalExecution?.confirmedModelId).toBe(requested);
     expect(turns).toEqual(["default-A", requested]);

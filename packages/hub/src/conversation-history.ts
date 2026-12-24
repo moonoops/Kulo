@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openDatabase } from "./core/protected-sqlite.js";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
@@ -22,7 +23,6 @@ const LEGACY_POLICY = "device-invitation-redaction-v1";
 const INDEX_POLICY = "invitation-and-private-health-turns-v2";
 const STOPS = kset("aborted error deferred");
 const HT = ME.HEALTH_PRIVATE_TOOL_NAMES;
-const TSKIP = new Set([...ME.MEMORY_TOOL_ECHO_SKIP_NAMES, "kulo_history_search", "kulo_history_read"]);
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS history_entries (
   rowid INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, entry_id INTEGER NOT NULL,
@@ -51,6 +51,7 @@ type Conv = D.Conversation;
 export type HistoryRole = "user" | "assistant" | "tool_result";
 export type HistoryScope = "conversation" | "project";
 export interface HistorySearchInput {
+  role?: "user" | "assistant";
   query: string; scope?: HistoryScope; mode?: "phrase" | "keywords"; after?: number; before?: number; limit?: number; cursor?: string; maxChars?: number;
 }
 export interface HistoryReadInput { conversationId?: number; entryId: number; offset?: number; limit?: number }
@@ -109,7 +110,7 @@ export function historyEntryText(e: Rec): SrcText | undefined {
   const t = modelText(e);
   if (D.UserEntry.is(e)) return P.isInternalCoordinatorPromptText(t) ? undefined : mk("user", t);
   if (D.AssistantEntry.is(e)) return e.model?.some((m) => m.role === "assistant" && STOPS.has(m.stopReason)) || P.isSilentCoordinatorReplyText(t) ? undefined : mk("assistant", t);
-  if (D.ToolResultEntry.is(e)) return e.model?.[0]?.role === "toolResult" && !TSKIP.has(e.model[0].toolName) ? mk("tool_result", t) : undefined;
+  if (D.ToolResultEntry.is(e)) return e.model?.[0]?.role === "toolResult" && !ME.messageUsesTool(e.model[0], ME.MEMORY_TOOL_ECHO_SKIP_NAMES) ? mk("tool_result", t) : undefined;
   if (e.kind !== "kulo.worker_relay") return;
   const d = asRecord(e.data);
   return mk("assistant", t || [d?.summary, d?.deliverable, d?.question].filter((v): v is string => isStr(v) && Boolean(v)).join("\n\n"));
@@ -161,7 +162,7 @@ function checkVersion(db: DatabaseSync) {
 export function invalidateDeviceInvitationSearchIndex(dir: string) {
   const f = indexFile(dir);
   if (!fs.existsSync(f)) return;
-  const db = new DatabaseSync(f);
+  const db = openDatabase(f);
   try {
     checkVersion(db);
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_maintenance'").get()) clearPolicies(db);
@@ -218,6 +219,9 @@ export class KuloConversationHistory {
       const summary: P.TopicSummary = { id: SD.settingsTopicId(cid), conversationId: cid, title: v?.title || "设置对话", createdAt: v?.createdAt ?? 0, updatedAt: v?.updatedAt ?? 0 };
       return { ts: new Map<number, P.TopicSummary>([[cid, summary]]), mask: undefined, sig: digest([cid, req, null, [cid]]) };
     }
+    // Includes cached hits and legacy entry IDs. The chat UI reads its
+    // transcript separately and stays available when memory is off.
+    if (mask?.memoryEnabled === false) forb("记忆已关闭，不能检索原话。");
     const tid = st?.conversationToTopic?.[k] ?? (ST.isActiveRootConversation(cid, st) ? "root" : undefined);
     const cur = tid ? own(st?.topics, tid) : undefined;
     if (!cur || cur.deletedAt != null || cur.conversationId !== cid) forb("当前会话不可用。");
@@ -227,6 +231,8 @@ export class KuloConversationHistory {
     if (req === "project") {
       if (!cur.projectId) err(403, "history_project_required", "当前会话没有关联项目。");
       for (const t of vals(st?.topics)) {
+        // A shared directory does not grant an agent membership in another conversation.
+        if (t.conversationId !== cid && (cur.collaboration || t.collaboration)) continue;
         if (t.projectId === cur.projectId && t.deletedAt == null && ST.isOrchestratorConversation(cId(t.conversationId), st)) ts.set(t.conversationId, t);
       }
     } else ts.set(cid, cur);
@@ -272,11 +278,25 @@ export class KuloConversationHistory {
   async #entry(c: Conv, id: number, x: Context) {
     return (await c.entries({ minEntryId: eId(id), maxEntryId: eId(id) }, 1, undefined, x)).items.find((e) => +e.id === id);
   }
+  async #hidden(c: Conv, e: Rec, s: SrcText, mask: RevocationMask | undefined, x: Context) {
+    if (!mask) return false;
+    if (mask.blocked(e, s.searchable)) return true;
+    if (s.role !== "assistant" || !mask.echo(e, s.text)) return false;
+    // A short reply can repeat just the revoked value. Check its question
+    // within this conversation before revealing either a search hit or a page.
+    const page = await c.entries({ maxEntryId: e.id, order: "descending" }, 32, undefined, x);
+    for (const previous of page.items) {
+      const input = historyEntryText(previous);
+      if (input?.role === "user") return mask.echo(e, s.text, input.text);
+    }
+    return true;
+  }
   #src = (cid: number, e: Rec, s: SrcText, t: P.TopicSummary): HistorySource =>
     ({ conversationId: cid, entryId: +e.id, topicId: t.id, topicTitle: t.title, kind: e.kind, role: s.role, createdAt: s.createdAt, historical: true });
   async search(me: number, i: HistorySearchInput, x: Context = BG) {
     if (!i || !isStr(i.query) || !i.query.trim() || i.query.length > 256 || i.query.includes("\0")
       || (i.scope != null && i.scope !== "conversation" && i.scope !== "project")
+      || (i.role !== undefined && i.role !== "user" && i.role !== "assistant")
       || (i.mode != null && i.mode !== "phrase" && i.mode !== "keywords")) bad("检索内容或范围无效。");
     const q = norm(i.query.trim());
     const terms = i.mode === "keywords" ? [...new Set(q.split(/\s+/).filter(Boolean))] : [q];
@@ -291,7 +311,7 @@ export class KuloConversationHistory {
     const sc: HistoryScope = i.scope ?? "conversation";
     const convs = new Map<number, Conv>();
     const vw = await this.#scope(me, sc, x);
-    const sig = digest([vw.sig, q, i.mode ?? "phrase", i.after, i.before]);
+    const sig = digest([vw.sig, q, i.mode ?? "phrase", i.after, i.before, i.role]);
     let pos = this.#parseCur(i.cursor, sig, vw.ts);
     this.#db.exec("DELETE FROM history_scope");
     const ins = this.#p("INSERT INTO history_scope(conversation_id) VALUES(?)");
@@ -323,11 +343,12 @@ export class KuloConversationHistory {
         pos = { e: eid, c: cid };
         const e = await this.#entry(convs.get(cid)!, eid, x);
         const s = e && historyEntryText(e);
-        if (!e || !s || vw.mask?.blocked(e, s.searchable)) {
+        if (!e || !s || await this.#hidden(convs.get(cid)!, e, s, vw.mask, x)) {
           this.#del(" AND entry_id=?").run(cid, eid);
           continue;
         }
         this.#put(cid, e);
+        if (i.role && s.role !== i.role) continue;
         const sr = s.searchable;
         const fl = norm(sr);
         if (!terms.every((t) => fl.includes(t))) continue;
@@ -370,7 +391,7 @@ export class KuloConversationHistory {
       const exists = this.#p("SELECT 1 FROM history_entries WHERE conversation_id=? AND entry_id=?").get(tid, eid);
       const e = exists ? await this.#entry(cv, eid, x) : undefined;
       const s = e && historyEntryText(e);
-      if (!e || !s || vw.mask?.blocked(e, s.searchable)) err(404, "history_not_found", "历史原文不存在或不可回填。");
+      if (!e || !s || await this.#hidden(cv, e, s, vw.mask, x)) err(404, "history_not_found", "历史原文不存在或不可回填。");
       const len = s.text.length;
       if (off > len) err(400, "invalid_history_offset", "原文偏移超出记录长度。");
       await this.#sameScope(me, sc, vw.sig, "读取", x);
@@ -411,12 +432,13 @@ export interface ConversationQuerySource {
   topics(context: Context): Promise<Topic[]>; conversation(id: number, context: Context): Promise<Conv | undefined>;
   project(entries: readonly Rec[], conversationId: number, context: Context): Promise<P.ChatDisplayItem[]>;
   attachment(assetId: string, conversationId: number): P.ChatAttachment | undefined; redactionRevision(): number;
+  attachmentText(asset: P.ChatAttachment, conversationId: number): string | undefined;
 }
 type Vis = P.ChatDisplayItem & { role: "user" | "assistant" };
 type SM = Pick<Match, "kind" | "messageId" | "topicId">;
 type QCur = { version: 1; signature: string; topicId: string; kind?: "topic" | "message"; messageId: number; assetId?: string };
-type IdxPg = { f: number; l: number; n: number; r0: boolean; r1: boolean; fl: boolean; b: Uint32Array };
-type PgQ = { fp?: number[]; within(f: number, l: number): boolean; collect(t: Topic, ms: Vis[]): void };
+type IdxPg = { f: number; l: number; n: number; r0: boolean; r1: boolean; fl: boolean; b: Uint32Array; senders: Map<string, string> };
+type PgQ = { fp?: number[]; recentFilesFirst?: boolean; within(f: number, l: number): boolean; collect(t: Topic, ms: Vis[]): void };
 
 function qErr(s: number, c: string, m: string): never {
   throw new ConversationQueryError(s, c, m);
@@ -432,6 +454,39 @@ const isVis = (i: P.ChatDisplayItem): i is Vis =>
 const mTxt = (i: Vis) => [...new Set([i.text, ...P.getMessageParts(i).map((p) =>
   p.type === "code" ? p.code : "assetId" in p ? [p.fallbackText, p.caption, p.asset?.name].filter(Boolean).join("\n") : P.messagePartFallback(p),
 )].filter(Boolean))].join("\n");
+const senderId = (m: Vis) => m.role === "user" ? "user" : m.author?.id ?? "kulo";
+function matchesHistoryFilters(m: Vis, i: P.ConversationSearchInput) {
+  if (i.sender && senderId(m) !== i.sender) return false;
+  if (i.after != null && (m.createdAt == null || m.createdAt < i.after)) return false;
+  if (i.before != null && (m.createdAt == null || m.createdAt >= i.before)) return false;
+  return true;
+}
+// Keep file reads bounded per interactive query. Only match decisions survive
+// for the duration of the query, never file contents or credential snippets.
+function fileTextSearch(source: ConversationQuerySource, query: string) {
+  let remaining = 4 * 1024 * 1024;
+  let partial = false;
+  const hits = new Map<string, boolean>();
+  return {
+    get partial() { return partial; },
+    matches(asset: P.ChatAttachment, cid: number) {
+      if (asset.kind !== "file" || !/^(text\/|application\/(?:json|[\w.+-]+\+json|xml|javascript|typescript|x-ndjson|(?:x-)?yaml|toml)$)/i.test(asset.mimeType)) return false;
+      const id = `${cid}:${asset.id}`;
+      const seen = hits.get(id);
+      if (seen !== undefined) return seen;
+      if (hits.size >= 128 || !safeInt(asset.size, 0, Math.min(remaining, 256 * 1024))) {
+        partial = true;
+        return false;
+      }
+      remaining -= asset.size;
+      const text = source.attachmentText(asset, cid);
+      if (text === undefined) partial = true;
+      const match = text !== undefined && norm(text).includes(query);
+      hits.set(id, match);
+      return match;
+    },
+  };
+}
 function grams(t: string, min: number, fn: (b: number) => void) {
   for (let s = 0; s < t.length; s++) {
     let h = 2166136261;
@@ -470,7 +525,8 @@ export function decodeConversationTopicId(value: string) {
   }
 }
 const pSz = (v: unknown, fb: number) => (v == null ? fb : rI(v, "结果数量", 100));
-const sSig = (ts: Topic[]) => digest(ts.map((t) => [t.id, t.conversationId, t.title, !!t.archived, t.projectId ?? null]).sort((a, b) => `${a[0]}`.localeCompare(`${b[0]}`)));
+const sSig = (ts: Topic[]) => digest(ts.map((t) => [t.id, t.conversationId, t.title, !!t.archived, t.projectId ?? null,
+  t.collaboration?.parentId, t.collaboration?.revision]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
 function dCur(v: string | undefined, sig: string): QCur | undefined {
   if (v == null) return;
   if (!isStr(v) || v.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(v)) bCur();
@@ -527,11 +583,17 @@ export class ConversationQueries {
           const { items: it } = await asc(c, la + 1, head, 200, x);
           if (!it.length) throw new Error("会话记录在检索期间发生了变化。");
           const pr = await this.#proj(t, it, rec, x);
-          const pg: IdxPg = { f: +it[0]!.id, l: +it.at(-1)!.id, n: it.length, r0: rec, r1: pr.rec, b: pFp(pr.ms), fl: it.some(hasF) };
+          const pg: IdxPg = {
+            f: +it[0]!.id, l: +it.at(-1)!.id, n: it.length, r0: rec, r1: pr.rec, b: pFp(pr.ms), fl: it.some(hasF),
+            senders: new Map(pr.ms.map((m) => [senderId(m), m.author?.name ?? ""])),
+          };
           ps.push(pg);
           la = pg.l;
           rec = pg.r1;
-          if (want(pg)) q.collect(t, pr.ms);
+          if (want(pg)) {
+            if (pg.fl && q.recentFilesFirst) cs.push({ c, t, pg });
+            else q.collect(t, pr.ms);
+          }
         }
       } finally {
         if (ps.length > ca.length && (idx.get(cid)?.at(-1)?.l ?? 0) <= la) idx.set(cid, ps);
@@ -542,15 +604,21 @@ export class ConversationQueries {
       if (q.within(pg.f, pg.l)) q.collect(t, (await this.#proj(t, (await asc(c, pg.f, pg.l, pg.n, x)).items, pg.r0, x)).ms);
     }
   }
-  async #topics(tid: string | undefined, x: Context) {
+  async #topics(tid: string | undefined, x: Context, scope?: P.ConversationSearchInput["scope"]) {
     const ts = await this.source.topics(x);
     const live = new Set(ts.map((t) => t.conversationId));
     for (const id of this.#p.keys()) if (!live.has(id)) this.#p.delete(id);
     if (tid == null) return ts;
     rTop(tid);
-    return [ts.find((i) => i.id === tid) ?? noFnd("会话不存在或已删除。")];
+    const current = ts.find((i) => i.id === tid) ?? noFnd("会话不存在或已删除。");
+    if (scope !== "family") return [current];
+    const parent = current.collaboration?.kind === "item" ? ts.find((t) => t.id === current.collaboration?.parentId) : current;
+    if (current.archived || parent?.archived || parent?.collaboration?.kind !== "topic") badQ("无法检索此话题的全部事项。");
+    return [parent, ...ts.filter((t) => !t.archived && t.collaboration?.kind === "item" && t.collaboration.parentId === parent.id)];
   }
-  async #same(ts: Topic[], tid: string | undefined, x: Context) { if (sSig(await this.#topics(tid, x)) !== sSig(ts)) chg("会话范围已变化，请重新查询。"); }
+  async #same(ts: Topic[], tid: string | undefined, x: Context, scope?: P.ConversationSearchInput["scope"]) {
+    if (sSig(await this.#topics(tid, x, scope)) !== sSig(ts)) chg("会话范围已变化，请重新查询。");
+  }
   async #withRev<T>(x: Context, fn: (rev: number) => Promise<T>) {
     for (;;) {
       ab(x);
@@ -560,14 +628,31 @@ export class ConversationQueries {
     }
   }
   search(i: P.ConversationSearchInput, x: Context = BG) {
-    if (!i || !isStr(i.query) || !i.query.trim() || i.query.length > 256 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(i.query)) badQ("请输入有效的搜索内容。");
+    if (!i || !isStr(i.query) || (!i.view && !i.query.trim()) || i.query.length > 256 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(i.query)) badQ("请输入有效的搜索内容。");
+    if (i.view != null && (!i.topicId || !["messages", "files", "media", "links"].includes(i.view))) badQ("聊天记录类型无效。");
+    if (i.scope != null && (i.scope !== "family" || !i.view)) badQ("搜索范围无效。");
+    if (i.sender != null && (!i.view || !isStr(i.sender) || !i.sender.trim() || i.sender.length > 200)) badQ("发送人无效。");
+    if ([i.after, i.before].some((v) => v != null && (!i.view || !safeInt(v, 0))) ||
+      (i.after != null && i.before != null && i.after >= i.before)) badQ("日期范围无效。");
     return this.#withRev(x, (rev) => this.#search(i, rev, x));
+  }
+  #assets(m: Vis, t: Topic) {
+    const assets = new Map<string, P.ChatAttachment>();
+    for (const part of P.getMessageParts(m)) {
+      if (!("assetId" in part) || assets.has(part.assetId)) continue;
+      const a = this.source.attachment(part.assetId, t.conversationId);
+      if (!a || a.presentation === "diagram" || a.presentation === "voice" || (a.kind === "audio" && /^watch-voice-/i.test(a.name))) continue;
+      assets.set(a.id, a);
+    }
+    return [...assets.values()];
   }
   async #search(i: P.ConversationSearchInput, rev: number, x: Context) {
     const q = norm(i.query.trim());
     const lim = pSz(i.limit, 30);
-    const ts = await this.#topics(i.topicId, x);
-    const sig = digest(["search", sSig(ts), q, i.topicId ?? null]);
+    const ts = await this.#topics(i.topicId, x, i.scope);
+    const filesOnly = i.view === "files" || i.view === "media";
+    const fileText = q && (i.view === "files" || i.view === "messages") ? fileTextSearch(this.source, q) : undefined;
+    const sig = digest(["search", sSig(ts), q, i.topicId, i.view, i.scope, i.sender, i.after, i.before]);
     const cur = dCur(i.cursor, sig);
     if (cur && (cur.kind == null || cur.assetId != null || !ts.some((t) => t.id === cur.topicId))) bCur();
     const ms: Match[] = [];
@@ -578,22 +663,41 @@ export class ConversationQueries {
       if (ms.length > lim + 1) ms.pop();
     };
     const meta = (t: Topic) => ({ topicId: t.id, topicTitle: t.title, ...(t.archived ? { archived: true } : {}), ...(t.projectId ? { projectId: t.projectId } : {}) });
-    for (const t of ts) if (norm(t.title).includes(q)) add({ ...meta(t), kind: "topic", excerpt: t.title });
+    if (!i.view) for (const t of ts) if (norm(t.title).includes(q)) add({ ...meta(t), kind: "topic", excerpt: t.title });
     if (ms.length <= lim) await this.#visit(ts, rev, {
-      fp: qFp(q),
+      fp: filesOnly ? undefined : qFp(q), recentFilesFirst: Boolean(fileText),
       within: (f, l) => !(cur?.kind === "message" && f > cur.messageId) && (!ms[lim] || (ms[lim]!.messageId != null && l >= ms[lim]!.messageId!)),
       collect: (t, list) => {
-        for (const m of list) {
+        for (let index = list.length - 1; index >= 0; index--) {
+          const m = list[index]!;
+          if (!matchesHistoryFilters(m, i)) continue;
           const text = mTxt(m);
-          if (norm(text).includes(q)) add({ ...meta(t), kind: "message", messageId: m.id, role: m.role, ...(m.createdAt != null ? { createdAt: m.createdAt } : {}), excerpt: exc(text, q) });
+          if (i.view === "links" && !/https?:\/\//i.test(text)) continue;
+          const textMatch = !filesOnly && norm(text).includes(q);
+          if (!textMatch && !filesOnly && !fileText) continue;
+          const files = i.view ? this.#assets(m, t).filter((a) =>
+            (i.view !== "media" || a.kind === "image" || a.kind === "video") &&
+            (textMatch || norm(a.name).includes(q) || fileText?.matches(a, t.conversationId)),
+          ).map(({ id, name, size, kind }) => ({ id, name, size, kind })) : [];
+          if (!textMatch && !files.length) continue;
+          const excerpt = files.length && (!q || norm(m.text).includes(q) || files.some((a) => norm(a.name).includes(q))) ? m.text : text;
+          add({ ...meta(t), kind: "message", messageId: m.id, role: m.role, excerpt: exc(excerpt, q),
+            ...(m.createdAt != null ? { createdAt: m.createdAt } : {}), ...(m.author ? { author: m.author } : {}),
+            ...(files.length ? { files } : {}) });
         }
       },
     }, x);
-    await this.#same(ts, i.topicId, x);
+    await this.#same(ts, i.topicId, x, i.scope);
+    const senders = new Map<string, string>();
+    if (i.view) for (const t of ts) for (const p of this.#p.get(t.conversationId) ?? []) {
+      for (const [id, name] of p.senders) senders.set(id, name);
+    }
     const more = ms.length > lim;
     if (more) ms.pop();
     const la = ms.at(-1);
-    return { items: ms, ...(more && la ? { nextCursor: eCur({ version: 1, signature: sig, topicId: la.topicId, kind: la.kind, messageId: la.messageId ?? 0 }) } : {}) };
+    return { items: ms, ...(i.view ? { senders: Array.from(senders, ([id, name]) => ({ id, name })) } : {}),
+      ...(fileText?.partial ? { partialFileText: true } : {}),
+      ...(more && la ? { nextCursor: eCur({ version: 1, signature: sig, topicId: la.topicId, kind: la.kind, messageId: la.messageId ?? 0 }) } : {}) };
   }
   async messageWindow(tid: string, mid: number, x: Context = BG): Promise<P.ConversationMessageWindow> {
     rI(mid, "消息位置");
@@ -628,10 +732,8 @@ export class ConversationQueries {
     await this.#visit(ts, rev, {
       within: () => true,
       collect: (_t, list) => {
-        for (const m of list) for (const p of P.getMessageParts(m)) {
-          if (!("assetId" in p)) continue;
-          const a = this.source.attachment(p.assetId, t.conversationId);
-          if (!a || a.presentation === "diagram" || a.presentation === "voice" || (a.kind === "audio" && /^watch-voice-/i.test(a.name)) || (as.get(a.id)?.messageId ?? -1) >= m.id) continue;
+        for (const m of list) for (const a of this.#assets(m, t)) {
+          if ((as.get(a.id)?.messageId ?? -1) >= m.id) continue;
           as.set(a.id, { asset: a, messageId: m.id, role: m.role, ...(m.createdAt != null ? { createdAt: m.createdAt } : {}) });
         }
       },

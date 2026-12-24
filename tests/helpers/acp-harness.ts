@@ -4,6 +4,7 @@ import { ExternalAgentService, type ExternalAgentServiceOptions } from "../../pa
 import { ProjectDirectoryRegistry } from "../../packages/env/src/project-directories.js";
 import type { KuloHub } from "@kulo/hub";
 import type { ExternalAgentRequest } from "@kulo/protocol";
+import { saveClientMember } from "./fixture-member.js";
 import { createHubFixture } from "./hub-harness.js";
 import { makeExecutable, registerCleanup, useTempDir, writeTree } from "./temp-env.js";
 
@@ -63,6 +64,7 @@ export interface FakeAcpHarnessOptions {
   sessionNewError?: { code: number; message: string };
   replayOnResume?: Array<Record<string, unknown>>;
   codexModels?: Array<Record<string, unknown>>;
+  codexThreadModel?: string;
   codexAccount?: Record<string, unknown>;
   codexRateLimits?: Record<string, unknown>;
   handlers?: Record<string, FakeRpcHandler>;
@@ -231,7 +233,7 @@ export function createFakeAcpPipe(options: FakeAcpHarnessOptions = {}) {
         }
       } else if ((method === "thread/start" || method === "thread/resume") && id !== undefined) {
         latestThreadId = typeof params.threadId === "string" ? params.threadId : `native-thread-${++threadSeq}`;
-        reply(id, { thread: { id: latestThreadId } });
+        reply(id, { thread: { id: latestThreadId }, model: options.codexThreadModel });
       } else if (method === "turn/start" && id !== undefined) {
         latestTurnId = `native-turn-${++turnSeq}`;
         reply(id, { turn: { id: latestTurnId } });
@@ -311,6 +313,19 @@ export function makeCodexRole(id: string, executable: string, modelId = "gpt-5-c
   };
 }
 
+/** Keep the probe and execution on the same synthetic native pipe and Env. */
+export async function createCodexMember(hub: KuloHub, service: ExternalAgentService, executable: string, name: string, modelId = "gpt-5-codex") {
+  const binding = { kind: "codex", envId: "local", executable } as const;
+  const response = await service.request({ operation: "probe", binding });
+  if (response.type !== "detection") throw new Error("Missing fixture Codex detection");
+  const { version, accountRef, models, capabilities } = response.detection;
+  if (!version || !accountRef || !capabilities.mainBrain || !models.some(m => m.id === modelId)) {
+    throw new Error("Fixture Codex probe did not verify its model, version and account");
+  }
+  const now = Date.now();
+  return saveClientMember(hub, name, { ...binding, id: "codex:local", verifiedAt: now, updatedAt: now, version, accountRef, models, capabilities }, modelId);
+}
+
 export async function createCodexHubFixture(opts: {
   roleId: string;
   projName: string;
@@ -342,8 +357,9 @@ export async function createCodexHubFixture(opts: {
     deviceId: "local",
     workspaceDir: projectDir,
   });
-  const regRoot = opts.useFxRoot ? fx.dir : root;
-  const scratchRoot = opts.useFxRoot ? path.join(fx.localEnvRoot, "scratch") : path.join(root, "workspace/scratch");
+  const useFxRoot = opts.useFxRoot ?? true;
+  const regRoot = useFxRoot ? fx.dir : root;
+  const scratchRoot = useFxRoot ? path.join(fx.localEnvRoot, "scratch") : path.join(root, "workspace/scratch");
   const registry = new ProjectDirectoryRegistry({
     deviceId: "local",
     filePath: path.join(regRoot, "native-control/grants.json"),
@@ -356,19 +372,20 @@ export async function createCodexHubFixture(opts: {
     operationId: `grant-${opts.roleId}`,
   });
   const codexModels = [{
-    id: "gpt-5-codex",
+    id: "gpt-5-codex", model: "gpt-5-codex",
     displayName: "GPT-5 Codex",
     isDefault: true,
     supportedReasoningEfforts: [{ reasoningEffort: "high" }],
   }];
   let acp!: FakeAcpHarness;
   acp = createFakeAcpPipe({
-    codexModels,
+    codexModels, codexThreadModel: "gpt-5-codex",
+    handlers: { "account/read": () => ({ account: { type: "chatgpt" }, userId: "local-fixture" }) },
     onCodexTurn: (params, pipe) => opts.onCodexTurn(params, pipe, { hub: fx.hub, acp, projectDir }),
   });
   const service = new ExternalAgentService({
     envId: "local",
-    rootDir: opts.useFxRoot ? fx.localEnvRoot : path.join(root, "workspace"),
+    rootDir: useFxRoot ? fx.localEnvRoot : path.join(root, "workspace"),
     projectRegistry: registry,
     pipeFactory: acp.pipeFactory,
     ...(opts.toolHandler ? { toolHandler: opts.toolHandler } : {}),
@@ -377,7 +394,8 @@ export async function createCodexHubFixture(opts: {
   vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation((_e, req) =>
     opts.onReq ? opts.onReq(req, () => service.request(req)) : service.request(req),
   );
-  return { root, projectDir, fx, project, acp, service };
+  const member = await createCodexMember(fx.hub, service, bin, opts.roleId);
+  return { root, projectDir, fx, project, acp, service, member };
 }
 
 export async function callMcpJsonRpc(url: string, authHeader: string, body: unknown) {

@@ -1,10 +1,11 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineTask, type TaskRuntime } from "@earendil-works/pi-durable";
+import { defineTask, type AgentChange, type Extension, type TaskRuntime } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
+import { runMemberExecution } from "./member-execution.js";
 import type { MaterializedExternalAttachment } from "./prompts/external-agent.js";
 import * as ES from "./scheduler-external-settle.js";
 import {
@@ -21,6 +22,7 @@ import { applyQuotaPauseInTx, cloneDurable, discardStagedMetadataInTx, isTicketC
 import * as TD from "./ticket-dispatch.js";
 import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { checkScheduledMemberInTx, ScheduledMemberChanged } from "./workspace-schedule.js";
 
 export type WorkerTicketTaskInput = { ticketId: string; runEpoch: number; promptOverride: string | null; attachmentIds?: string[] };
 export type WorkerTicketTaskState =
@@ -52,11 +54,13 @@ export interface WorkerTicketTaskDependencies {
   consumeExternalPendingReports?: (ticket: RO, reports: readonly P.ExternalAgentPendingReport[], context: Context) => Promise<string[]>;
   hasTicketConnections?: (ticket: RO) => boolean; isExternalMemoryEnabled?: () => boolean;
   getExternalMemoryMode?: () => "builtin" | "none";
-  syncWorkerConversation?: TAsync<void>;
+  resolveMemberAgent?: (assistant: P.TopicAssistant) => Pick<AgentChange, "model" | "thinkingLevel">;
+  memberExtensions?: () => readonly Extension[];
   prepareBuiltInStagedWorkspace?: TAsync<{ stagedCwd: string; reused: boolean; warnings?: string[] }>;
   prepareWorkerCollaborationContext?: TAsync<{ boardContext?: string; reviewContext?: string; reviewMaterialized?: MaterializedExternalAttachment[] }>;
   inspectBuiltInStagedDiff?: TAsync<P.StagedWorkspaceDiffSummary | undefined>;
   discardBuiltInStagedWorkspace?: TAsync<void>;
+  prepareMemberRelay?: (tx: Parameters<TxFn>[0], ticket: RO) => Promise<"busy" | "withheld" | (() => Promise<void>) | undefined>;
   onOriginConversationRelayed?: (originConversationId: number, context: Context) => Promise<void>;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
   syncWorkerInputs?: (t: RO, run: Readonly<P.ExternalAgentRun>) => Promise<void>;
@@ -77,7 +81,6 @@ export interface WorkerTicketTaskDependencies {
     request: (req: P.ExternalAgentRequest, ctx?: Context) => Promise<P.ExternalAgentResponse>;
     onStreamDelta?: (listener: (delta: P.ExternalAgentStreamDelta) => void) => () => void;
   };
-  workerTools?: unknown;
   getWorkerModelContext?: (ticket: RO) => {
     rolePreset?: Pick<P.RolePreset, "provider" | "modelId" | "thinkingLevel">; defaultModel?: WorkerModelSelection;
   };
@@ -123,6 +126,26 @@ function applyAgentBlock(t: P.TicketRecord, agentBlock: string, now: number) {
   return runPhase({ phase: "deliver_report" });
 }
 
+async function pauseChangedSchedule(tx: Parameters<TxFn>[0], st: S.KuloDurableState, t: P.TicketRecord, now: number) {
+  const schedule = t.schedule;
+  if (!schedule) return false;
+  try {
+    await checkScheduledMemberInTx(tx, st, t);
+    return false;
+  } catch (err) {
+    if (!(err instanceof ScheduledMemberChanged)) throw err;
+    schedule.plan = { ...schedule.plan, revision: (schedule.plan?.revision ?? 0) + 1, pauseReason: err.message };
+    schedule.nextRunAt = null;
+    S.transitionTicketStatus(t, "waiting", now);
+    t.waiting = { reason: "time", since: now, detail: err.message };
+    t.updatedAt = now;
+    delete t.activeTaskId;
+    delete t.wakePending;
+    S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
+    return true;
+  }
+}
+
 function attachBuiltInDiff(t: P.TicketRecord, diff: P.StagedWorkspaceDiffSummary | undefined) {
   const ws = t.workspaceStaging;
   if (diff && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt) ws.stagedDiff = cloneDurable(diff);
@@ -165,7 +188,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           let waitForSlot = false;
           let waitingReason: P.TicketWait["reason"] | undefined;
           let started: { ticketId: string; workerConvId: number; runEpoch: number } | undefined;
-          await commitT(rt, ctx, ticketId, async (t, st) => {
+          await commitT(rt, ctx, ticketId, async (t, st, tx) => {
             if (isStale(t, runEpoch)) {
               if (t?.runEpoch === runEpoch) S.releaseSlot(st, ticketId);
               return ABORTED;
@@ -189,6 +212,11 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             if (t!.waiting && t!.waiting.reason !== "project") {
               if (S.hasActiveSubagents(st, t!.id)) return pauseSubs();
               return park(t!.waiting.reason, t!.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t!));
+            }
+            if (t!.schedule && await pauseChangedSchedule(tx, st, t!, now)) {
+              waitingReason = "time";
+              notified = true;
+              return COMPLETED;
             }
             const agentBlock = deps.ticketAgentBlock?.(t!);
             if (agentBlock) return applyAgentBlock(t!, agentBlock, now);
@@ -251,12 +279,13 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         if (t!.externalExecution) return ES.startExternalWorkerRun(deps, t!, task.input, rt, ctx);
+        if (t!.memberExecution) return runMemberExecution(deps, t!, task.input, rt, ctx);
 
         await commitT(rt, ctx, ticketId, async (cur) => {
           if (!cur || isStale(cur, runEpoch)) return ABORTED;
           cur.latestReport = {
             state: "failed",
-            summary: "内置 Coding Worker 已在 Kulo 0.2.0 移除，请将任务重新派单给外部 Agent。",
+            summary: "旧任务没有可核对的执行者，已保留记录。请明确选择当前成员后重新发起。",
             at: rt.now(),
           };
           return runPhase({ phase: "deliver_report" });
@@ -292,7 +321,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } } : pending;
         const cleanup = prior ? undefined : await deps.prepareTicketRelease?.(relTarget, ctx);
         let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
+        let diffError: string | undefined;
         let builtInZeroDiscarded = false;
+        let discardPending = false;
         let extZeroDiscarded = false;
         let parked = false;
         let interruptedContinue = false;
@@ -305,10 +336,21 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
           && !(pending.waiting && pending.waiting.reason !== "quota" && !isBlockedWait(pending.waiting, pending.latestReport))
         ) {
-          builtInDiff = await deps.inspectBuiltInStagedDiff(pending, ctx).catch(() => undefined);
+          try {
+            builtInDiff = await deps.inspectBuiltInStagedDiff(pending, ctx);
+            if (!builtInDiff) diffError = "执行设备暂时无法核对暂存变更。";
+          } catch (err) {
+            ctx.abortSignal?.throwIfAborted();
+            diffError = redact(err instanceof Error ? err.message : String(err)).slice(0, 500);
+          }
           if (builtInDiff && !builtInDiff.hasChanges && willReady && !cleanup?.cleanupPending && deps.discardBuiltInStagedWorkspace) {
-            await deps.discardBuiltInStagedWorkspace(pending, ctx).catch(() => {});
-            builtInZeroDiscarded = true;
+            try {
+              await deps.discardBuiltInStagedWorkspace(pending, ctx);
+              builtInZeroDiscarded = true;
+            } catch {
+              ctx.abortSignal?.throwIfAborted();
+              discardPending = true;
+            }
           }
         }
         if (stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending) && !deps.remoteAgents?.isRemoteTicket(pending)) {
@@ -325,7 +367,19 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             finishingRelay = t.finalRelay.taskId === taskId && Boolean(t.finalRelayPending);
             return finishingRelay ? undefined : COMPLETED;
           }
-          if (cleanup) t.cleanupPending = cleanup.cleanupPending;
+          if (t.finalRelay?.runEpoch === runEpoch && t.finalRelay.state === "pending" && t.latestReport && t.originConversationId) {
+            // Re-enter delivery after an interrupted commit or a busy group.
+            // The run, evidence and any staged files have already settled.
+            finishingRelay = true;
+            relay = compact({
+              key: t.finalRelay.key, title: t.title, role: t.role, boardId: t.boardId, reviewTicketId: t.reviewTicketId,
+              originConvId: t.originConversationId, report: cloneDurable(t.latestReport),
+              stagedDiff: S.hasPendingWorkspaceApply(t) ? cloneDurable(t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined,
+              uncertainReason: t.externalExecution?.uncertainReason, hasNativeSession: t.externalExecution?.sessionId ? true : undefined,
+            });
+            return undefined;
+          }
+          if (cleanup || discardPending) t.cleanupPending = discardPending || cleanup?.cleanupPending;
           settledRun = true;
           if (t.activeTaskId === (task.id as number)) t.activeTaskId = undefined;
           const now = rt.now();
@@ -393,6 +447,12 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             finalReport = {
               ...finalReport, state: "failed", summary: "产物未能全部提交给主 Agent 审核。",
               deliverable: [finalReport.deliverable, ...Object.values(delivFail.errors)].filter(Boolean).join("\n"),
+            };
+          }
+          if (diffError && finalReport.state === "ready") {
+            finalReport = {
+              ...finalReport, state: "failed", summary: "工作已结束，无法确认暂存变更。请核对差异后再决定是否应用。",
+              deliverable: [finalReport.deliverable ?? finalReport.summary, diffError].join("\n"),
             };
           }
           t.latestReport = finalReport;
@@ -479,17 +539,20 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         if (!relay && settledRun) deps.onInlineCandidateSettled?.(ticketId);
-        if (relay) await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason);
+        if (relay && await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason) === "busy") {
+          await commitVal(rt, ctx, sleepPhase(rt.now() + 500, cp));
+          return;
+        }
 
-        let repeated = false, continueExternal = false;
+        let repeated = false, continueQueued = false;
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
           releasePendingRelay(t, runEpoch, taskId);
           if (!t || t.runEpoch !== runEpoch || t.finalRelay?.taskId !== taskId || t.finalRelay.runEpoch !== runEpoch) return COMPLETED;
           if (!await isWorkerRelayCommitted(tx, ticketId, t.finalRelay.key)) return COMPLETED;
-          if (t.status === "ready" && t.externalExecution && t.wakePending && t.resumePrompt && !t.cleanupPending) {
+          if (t.status === "ready" && (t.externalExecution || t.memberExecution) && t.wakePending && t.resumePrompt && !t.cleanupPending) {
             S.transitionTicketStatus(t, "waiting", rt.now());
             t.waiting = { reason: "time", since: rt.now(), until: rt.now(), detail: "继续已收到的补充要求" };
-            continueExternal = true;
+            continueQueued = true;
             return COMPLETED;
           }
           const rep = await TD.scheduleNextRepeatInTx(tx, st, t, rt.now(), { requireUnarchived: true, resetNextRun: true, taskId });
@@ -497,7 +560,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return rep.waiting ? sleepPhase(rep.nextRunAt!, { phase: "wait_until" }) : COMPLETED;
         });
         if (repeated) deps.onTicketsChanged?.();
-        if (continueExternal) await deps.resumeWaitingTicket?.(ticketId, ctx);
+        if (continueQueued) await deps.resumeWaitingTicket?.(ticketId, ctx);
       },
 
       wait_until: async (task, rt, ctx) => {
@@ -516,17 +579,28 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         if (!deps.resumeWaitingTicket) {
           throw new Error("Timed Worker waits require a host resumeWaitingTicket handler");
         }
-        let shouldResume = false;
-        await commitT(rt, ctx, t.id, async (live) => {
+        let shouldResume = false, paused = false;
+        await commitT(rt, ctx, t.id, async (live, st, tx) => {
           if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time" ||
             live.schedule?.plan?.pauseReason || live.schedule?.plan?.cancelledAt) {
             return ABORTED;
+          }
+          // A revoked grant can also prevent the wake-up command. Pause
+          // before sending it so reconciliation cannot repeatedly retry it.
+          if (live.schedule && await pauseChangedSchedule(tx, st, live, rt.now())) {
+            paused = true;
+            return COMPLETED;
           }
           live.wakePending = true;
           if (live.activeTaskId === Number(task.id)) live.activeTaskId = undefined;
           shouldResume = true;
           return COMPLETED;
         });
+        if (paused) {
+          S.notifySlotWaiters();
+          deps.onTicketWaiting?.(ticketId, "time");
+          deps.onTicketsChanged?.();
+        }
         if (shouldResume) {
           void deps.resumeWaitingTicket(t.id, BG).catch((err) => console.error("[KuloScheduleWake]", err));
         }

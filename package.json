@@ -13,6 +13,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
+    "eval:local": "node --import tsx scripts/eval/cli.ts",
     "dev": "pnpm build && node packages/cli/dist/bin.js dev",
     "web:dev": "pnpm --filter @kulo/web dev",
     "hub": "pnpm build && node packages/cli/dist/bin.js hub",

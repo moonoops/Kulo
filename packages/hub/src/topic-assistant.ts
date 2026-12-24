@@ -3,11 +3,14 @@ import type { Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
+import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
-import { KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
+import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
+import { findConfiguredModel, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
 import { configuredModel, isValidThinkingSelection, parseMainBrainConfig, validateMainBrainConfig } from "./settings-roles.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { KuloStateDoc } from "./state.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { isSystemSpecialist } from "./workspace-system-agents.js";
 
 type Settings = Pick<KuloDurableSettings, "model" | "externalClients">;
 type Env = Pick<P.EnvNodeDescriptor, "id" | "online" | "capabilities">;
@@ -20,9 +23,112 @@ export function assistantFromModel(model: P.TopicAssistant, clients?: Settings["
   return { defaultModel: "", thinkingLevel: mb.thinkingLevel, mainBrain: matches.length === 1 ? { ...mb, clientId: matches[0]!.id } : { ...mb } };
 }
 
+type AssistantConfig = { model: P.TopicAssistant; externalClients?: Settings["externalClients"] };
+export type CheckAssistantModel = (providerId: string, modelId: string) => Promise<boolean | undefined>;
+
+export function checkAssistantModel(assistant: P.TopicAssistant | undefined, check?: CheckAssistantModel) {
+  if (!check || assistant?.mainBrain || typeof assistant?.defaultModel !== "string" || typeof assistant.defaultProvider !== "string"
+      || !assistant.defaultModel || !assistant.defaultProvider) return;
+  return check(assistant.defaultProvider, assistant.defaultModel);
+}
+
+/** Only the primary Agent can use the old settings as its initial selection. */
+export function primaryAssistant(st: Readonly<KuloDurableState>, cfg: AssistantConfig): P.TopicAssistant | undefined {
+  const saved = st.workspaceAgents?.kulo?.assistant ?? st.topics?.root?.assistant;
+  const choice = saved ?? cfg.model;
+  return choice.mainBrain || choice.defaultModel.trim() ? assistantFromModel(choice, saved ? undefined : cfg.externalClients) : undefined;
+}
+
+export function initialAgentAssistant(assistant: P.TopicAssistant | undefined, cfg: Settings, available?: boolean) {
+  if (!assistant) return;
+  const mb = assistant.mainBrain;
+  if (mb) {
+    const client = mb.clientId && cfg.externalClients?.[mb.clientId];
+    if (!client || !P.verifiedChatModel(client, mb)) return;
+  } else if (!isAssistantAvailable(assistant, cfg, [], available)) return;
+  return cloneDurable(assistant);
+}
+
+// Save the first connection in the same transaction, including when a user
+// disconnects it before the first message. Never assign it to other Agents.
+export async function applySettingsWithPrimary(
+  tx: Pick<Tx, "doc">, doc: KuloDurableSettings, block: P.SettingsBlockName, revision: number, raw: unknown,
+) {
+  if (block !== "model") return applySettingsBlockUpdate(doc, block, revision, raw);
+  const previous = assistantFromModel(doc.model, doc.externalClients);
+  const summary = applySettingsBlockUpdate(doc, block, revision, raw);
+  const before = Boolean(previous.mainBrain || previous.defaultModel.trim());
+  const after = Boolean(doc.model.mainBrain || doc.model.defaultModel.trim());
+  if (before === after) return summary;
+  const state = await tx.doc(KuloStateDoc);
+  const root = state.topics?.root;
+  if (root && !root.assistant) root.assistant = assistantFromModel(before ? previous : doc.model, doc.externalClients);
+  return summary;
+}
+
+function supportsEffort(cfg: AssistantConfig, choice: P.TopicAssistant, effort: P.ThinkingEffort) {
+  const model = findConfiguredModel(cfg.model, choice.defaultProvider, choice.defaultModel);
+  if (model?.reasoning === false || model?.thinkingEnabled === false) return effort === "off";
+  return isValidThinkingSelection(model, effort)
+    && (!!model?.thinkingLevels?.length || model?.thinkingLevelMap?.[effort as P.BuiltinThinkingEffort] !== null);
+}
+
+export function followedAssistant(st: Readonly<KuloDurableState>, cfg: AssistantConfig) {
+  const choice = primaryAssistant(st, cfg);
+  if (!choice?.mainBrain) return choice;
+  // Specialists only run direct models, even when Kulo uses an external client.
+  const { defaultModel, defaultProvider, thinkingLevel } = cfg.model;
+  return defaultModel.trim() ? compact({ defaultModel, defaultProvider, thinkingLevel }) : undefined;
+}
+
+export function memberAssistant(
+  st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
+): P.TopicAssistant {
+  let choice = id === "kulo" ? primaryAssistant(st, cfg) : st.workspaceAgents?.[id]?.assistant;
+  if (isSystemSpecialist(id)) {
+    if (!choice) {
+      choice = followedAssistant(st, cfg);
+      const effort = st.workspaceAgents?.[id]?.thinkingLevelOverride;
+      if (choice && effort && supportsEffort(cfg, choice, effort)) choice = { ...choice, thinkingLevel: effort };
+    }
+    if (choice?.mainBrain) choice = undefined;
+  }
+  return choice ? assistantFromModel(choice) : { defaultModel: "", thinkingLevel: "off" };
+}
+
+// Before independent selections, a member without an override used the old
+// global choice, even if Kulo itself used another model. Snapshot it once.
+export function migrateWorkspaceModels(st: KuloDurableState, cfg: Settings, existing: boolean) {
+  if (st.workspaceModelsMigrated) return;
+  st.workspaceModelsMigrated = true;
+  if (!existing) return;
+  const fallback = cfg.model.mainBrain || cfg.model.defaultModel.trim() ? assistantFromModel(cfg.model, cfg.externalClients) : undefined;
+  for (const agent of Object.values(st.workspaceAgents ?? {})) {
+    if (isSystemSpecialist(agent.id)) continue;
+    const direct = st.topics?.[agent.topicId];
+    const choice = agent.assistant ?? direct?.assistant ?? fallback;
+    if (!choice) continue;
+    agent.assistant = assistantFromModel(choice, cfg.externalClients);
+    const mb = agent.assistant.mainBrain, known = direct?.assistant?.mainBrain;
+    if (mb && !choice.mainBrain?.clientId && known?.clientId && known.provider === mb.provider && known.modelId === mb.modelId) {
+      mb.clientId = known.clientId;
+    }
+    if (direct && !direct.assistant) direct.assistant = cloneDurable(agent.assistant);
+  }
+  for (const topic of Object.values(st.topics ?? {})) {
+    if (topic.collaboration?.kind === "direct" && isSystemSpecialist(topic.collaboration.members[0])) continue;
+    if (topic.deletedAt || (topic.collaboration && topic.collaboration.kind !== "direct")) continue;
+    const choice = topic.assistant ?? fallback;
+    if (choice) topic.assistant = assistantFromModel(choice, cfg.externalClients);
+  }
+}
+
 export function legacyAssistant(binding: P.MainBrainSessionBinding | undefined, cfg: Settings): P.TopicAssistant | undefined {
   if (!binding) return;
-  if (binding.assistant?.mainBrain) return binding.assistant;
+  if (binding.assistant?.mainBrain) {
+    const mb = binding.assistant.mainBrain;
+    return mb.clientId ? binding.assistant : { ...binding.assistant, mainBrain: { ...mb, clientId: binding.clientId } };
+  }
   const c = cfg.externalClients?.[binding.clientId];
   if (!c || c.envId !== binding.envId || !P.canUseExternalChat(c)) return;
   const mb = cfg.model.mainBrain;
@@ -38,33 +144,44 @@ export async function resolveConversationAssistant(tx: Pick<Tx, "doc">, conversa
   const state = await tx.doc(KuloStateDoc);
   const id = state.conversationToTopic?.[String(conversationId)];
   const topic = id ? state.topics?.[id] : undefined;
-  if (topic?.assistant) return cloneDurable(topic.assistant);
   const cfg = await tx.doc(KuloSettingsDoc);
-  const legacy = topic && legacyAssistant((await tx.doc(MainBrainStateDoc)).sessions?.[String(conversationId)], cfg);
-  return legacy ? cloneDurable(legacy) : assistantFromModel(cfg.model, cfg.externalClients);
+  const scope = topic?.collaboration;
+  if (scope) {
+    const member = topic.id === "root" ? "kulo" : scope.kind === "direct" ? scope.members[0]
+      : state.workspaceReplies?.[String(conversationId)]?.author.id ?? scope.adminId ?? (scope.members.length === 1 ? scope.members[0] : undefined);
+    if (member && scope.members.includes(member)) return memberAssistant(state, scope, member, cfg);
+    return { defaultModel: "", thinkingLevel: "off" };
+  }
+  if (topic?.assistant) return cloneDurable(topic.assistant);
+  const binding = topic && (await tx.doc(MainBrainStateDoc)).sessions?.[String(conversationId)];
+  if (binding) return cloneDurable(legacyAssistant(binding, cfg) ?? { defaultModel: "", thinkingLevel: "off" });
+  return assistantFromModel(cfg.model, cfg.externalClients);
 }
 
-export function isAssistantAvailable(assistant: P.TopicAssistant, cfg: Settings, envs: readonly Env[]): boolean {
+export function isAssistantAvailable(assistant: P.TopicAssistant, cfg: Settings, envs: readonly Env[], available?: boolean): boolean {
   const mb = assistant.mainBrain;
   if (!mb) {
-    const model = configuredModel(cfg.model, assistant.defaultProvider, assistant.defaultModel);
-    return Boolean(assistant.defaultModel && P.isConversationModel(model ?? { id: assistant.defaultModel }) && (model ||
-      (assistant.defaultModel === cfg.model.defaultModel && assistant.defaultProvider === cfg.model.defaultProvider)));
+    if (available === false) return false;
+    const provider = assistant.defaultProvider || KULO_GATEWAY_PROVIDER_ID;
+    const model = configuredModel(cfg.model, provider, assistant.defaultModel);
+    return Boolean(assistant.defaultModel && P.isConversationModel(model ?? { id: assistant.defaultModel }) && (model || available ||
+      (assistant.defaultModel === cfg.model.defaultModel && provider === (cfg.model.defaultProvider || KULO_GATEWAY_PROVIDER_ID))));
   }
-  return Object.values(cfg.externalClients ?? {}).some(c => {
-    const env = envs.find(e => c.envId === e.id && e.online);
-    return env && P.verifiedChatModel(c, { ...mb, clientId: mb.clientId ?? c.id })
-      && (c.kind !== "codex" || Boolean(mb.clientId && P.isExternalAccountRef(c.accountRef) && env.capabilities?.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY)));
-  });
+  const bound = mb.clientId ? mb : assistantFromModel(assistant, cfg.externalClients).mainBrain;
+  const client = bound?.clientId && cfg.externalClients?.[bound.clientId];
+  if (!client || !P.verifiedChatModel(client, bound)) return false;
+  const env = envs.find(e => client.envId === e.id && e.online);
+  return Boolean(env && (client.kind !== "codex" || (mb.clientId && P.isExternalAccountRef(client.accountRef)
+    && env.capabilities?.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY))));
 }
 
-export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings): P.TopicAssistant {
+export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings, available?: boolean): P.TopicAssistant {
   if (raw?.mainBrain) {
     const mb = parseMainBrainConfig(raw.mainBrain, { preserveStoredPosture: true });
     if (!mb?.clientId) throw new KuloHttpError(400, "invalid_topic_assistant", "请选择要使用的 AI 和设备。");
     validateMainBrainConfig(mb, cfg.externalClients);
     const global = cfg.model.mainBrain;
-    const defaultPosture = P.mainBrainPostureForKind(P.parseMainBrainProviderId(mb.provider)!);
+    const defaultPosture = resolveEffectiveMainBrainPosture(P.parseMainBrainProviderId(mb.provider)!);
     const configured = global?.provider === mb.provider && (!global.clientId || global.clientId === mb.clientId) ? global : undefined;
     if ((mb.postureExplicit || mb.posture !== defaultPosture) && !(configured?.postureExplicit && configured.posture === mb.posture)) {
       throw new KuloHttpError(400, "invalid_topic_assistant", "请通过设置调整 AI 权限。");
@@ -77,8 +194,8 @@ export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings): P.
   }
   if (typeof raw?.defaultModel !== "string" || !raw.defaultModel.trim() || typeof raw.thinkingLevel !== "string"
     || (raw.defaultProvider != null && typeof raw.defaultProvider !== "string")
-    || !isAssistantAvailable(raw, cfg, [])
-    || !isValidThinkingSelection(configuredModel(cfg.model, raw.defaultProvider, raw.defaultModel), raw.thinkingLevel)) {
+    || !isAssistantAvailable(raw, cfg, [], available)
+    || !supportsEffort(cfg, raw, raw.thinkingLevel)) {
     throw new KuloHttpError(400, "invalid_topic_assistant", "请在已连接的 AI 中选择可对话的型号。");
   }
   return assistantFromModel(raw);

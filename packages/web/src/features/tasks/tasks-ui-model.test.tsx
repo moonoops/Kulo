@@ -47,9 +47,39 @@ describe("delegation progress and plain-text previews", () => {
     expect(review).toContain("执行者已报告，待复核");
     handoff.stage = "staged";
     handoff.actions = ["diff", "apply"];
+    expect(tm.taskComposerState(ticket).isSendDisabled).toBe(true);
+    handoff.actions.push("steer");
+    expect(tm.taskComposerState(ticket).isSendDisabled).toBeFalsy();
+    expect(tm.taskComposerState(ticket).placeholder).toContain("追加要求");
     const changes = ssr(<StagedReview ticket={ticket} device="本机" project="甲" blocked={false} />);
     expect(changes).toContain("查看差异");
     expect(changes).not.toContain("应用到项目");
+    handoff.stagedDraft = true;
+    expect(ssr(<HandoffStage ticket={ticket} />)).toContain("已拒绝，草稿已保留");
+    expect(ssr(<StagedReview ticket={ticket} device="本机" project="甲" blocked={false} />)).toContain("查看差异");
+  });
+  it("only offers follow-ups that a worker can receive", () => {
+    const handoff: P.TicketHandoffView = { stage: "running", actions: ["inspect", "stop"], runEpoch: 1,
+      reworkCount: 0, evidence: "unverified" };
+    const ticket = { ...recOf("t", "t", "worker", 1, { handoff, status: "running" }), roleLabel: "执行" };
+    expect(tm.taskComposerState(ticket).isSendDisabled).toBe(true);
+    handoff.stage = "needs_input";
+    expect(tm.handoffLabel(handoff)).toBe("待核查");
+    const paused = recOf("t", "t", "worker", 1, { handoff, status: "waiting", waiting: { reason: "user", since: 1, detail: "先核查已有结果" } });
+    const summary = projOf(paused, "执行");
+    expect(summary).toContain("先核查已有结果");
+    expect(summary).not.toContain("回答待确认问题");
+    handoff.actions.push("answer");
+    expect(projOf(paused, "执行")).toContain("回答待确认问题");
+    expect(tm.handoffLabel(handoff)).toBe("需要补充信息");
+    expect(tm.taskComposerState(ticket).isSendDisabled).toBeFalsy();
+    handoff.stage = "failed";
+    handoff.actions = ["inspect"];
+    const failure = ssr(<TaskFailureActions ticket={ticket} onRetry={asyncNoop} onIgnore={asyncNoop} />);
+    expect(failure).toContain("忽略");
+    expect(failure).not.toContain("重试任务");
+    handoff.stage = "stopped";
+    expect(tm.taskComposerState(ticket).isSendDisabled).toBeFalsy();
   });
 });
 
@@ -160,6 +190,22 @@ describe("quota pause & run-health stuck UI", () => {
     expect(buildSameEngineResumeOptions({ ticket: { ...unconfirmed, externalModelId: "gpt-5-codex" }, externalClients })[0]?.current).toBe(true);
   });
 
+  it.each(["quota", "stuck"] as const)("avoids restarting an unreachable worker from the rail and detail (%s)", mode => {
+    const handoff: P.TicketHandoffView = { stage: mode === "quota" ? "needs_input" : "running",
+      actions: ["inspect", "stop"], runEpoch: 1, reworkCount: 0, evidence: "unverified" };
+    const card: P.TicketCardView = { ...baseCard, handoff, ...(mode === "stuck" ? {
+      status: "running", waiting: undefined, quotaPause: undefined,
+      runHealthStuck: { kind: "doom_loop", reason: "重复执行", at: 2 },
+    } as const : {}) };
+    const rail = () => ssr(<KuloTaskRail tickets={[card]} providers={providers} onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />);
+    const detail = () => projOf(recOf(card.id, card.title, card.role, 5, card), "开发智能体", { providers });
+    const recovery = mode === "quota" ? "换模型继续" : "换更强模型继续";
+    for (const result of [rail(), detail()]) has(result, ["停止"], [recovery, "重试"]);
+    has(detail(), ["无法恢复原会话"]);
+    handoff.actions.push(mode === "quota" ? "answer" : "steer");
+    for (const result of [rail(), detail()]) has(result, [recovery], ["无法恢复原会话"]);
+  });
+
   it("renders quota and run-health stuck controls on rail, detail, standalone", () => {
     has(ssr(<KuloTaskRail tickets={[baseCard]} providers={providers} externalClients={externalClients}
       defaultProvider="openai" defaultModel="gpt-4o" onProject={noop} onResumeOverride={asyncNoop} onStop={asyncNoop} />),
@@ -195,6 +241,18 @@ describe("task model & lifecycle", () => {
     eq([tm.taskStatusLabel(held), tm.taskRailTone(held), tm.taskStatusLabel({ ...held, status: "stopped" }),
       tm.taskStatusLabel({ ...held, resultDelivery: "submitted" }), tm.taskStatusLabel({ ...held, pendingWorkspaceApply: true })],
     ["结果未回传", "ask", "已停止", "已完成", "待合入"]);
+  });
+
+  it("shows a returned worker report without claiming an artifact was delivered", () => {
+    const card = tk("report", {
+      status: "ready",
+      handoff: { stage: "delivered", evidence: "reviewed", runEpoch: 1, reworkCount: 0, actions: ["inspect"] },
+      latestReport: { state: "ready", summary: "缺少核验依据", at: Date.now() },
+    });
+    const rail = ssr(<KuloTaskRail tickets={[card]} onProject={noop} />);
+    const detail = projOf(recOf(card.id, card.title, card.role, 5, card), "开发智能体");
+    has(rail, ["已回报"], ["已交付"]);
+    has(detail, ["已回报", "执行结果", "缺少核验依据"], ["交付结果", "已交付"]);
   });
 
   it("keeps unread results visible without disclosing titles, old actions, report text or source topics", () => {
@@ -359,6 +417,17 @@ describe("background task rail", () => {
   const rail = (props: Partial<Parameters<typeof KuloTaskRail>[0]> = {}) =>
     ssr(<KuloTaskRail tickets={[]} onProject={noop} {...props} />);
 
+  it("keeps a declined draft accessible without asking again and warns before discarding it", () => {
+    const draft = cp("draft", { status: "ready", stagedDraft: true, completedAt: 1 });
+    expect(tm.taskNeedsAttention(draft)).toBe(false);
+    expect(tm.taskStatusLabel({ ...draft, resultDelivery: "withheld" })).toBe("结果未回传");
+    expect(tm.taskNeedsAttention({ ...draft, cleanupPending: true })).toBe(true);
+    expect(tm.taskHasExpired(draft, 40 * 3_600_000, 1)).toBe(false);
+    has(rail({ completedTaskDisplayHours: 1, tickets: [draft], onIgnore: asyncNoop }),
+      ["已拒绝，草稿已保留", 'data-tone="draft"', "暂存 ", `aria-label="丢弃并关闭任务：${card.title}"`],
+      ["待合入", 'data-attention="true"', 'data-tone="ask"']);
+    expect(buildClearAllDescription([draft], (zh) => zh)).toContain("1 项未合入改动将被丢弃");
+  });
   it("renders compact cards, tones, and gates actions", () => {
     has(rail({ tickets: [card] }), [card.title, "运行中", "耗时 不到 1 分钟", 'data-tone="run"'],
       [card.roleLabel, card.userSummary!, card.latestReport!.summary, "后台任务", "private-device-id", "other-chat", "kulo-task-enter", "kulo-task-ended-at"]);

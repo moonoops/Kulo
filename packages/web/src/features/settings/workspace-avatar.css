@@ -1,0 +1,23 @@
+@reference "../../kulo.css";
+.kulo-workspace-avatar {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface-secondary);
+  color: var(--foreground);
+}
+.kulo-workspace-avatar > .kulo-cat-avatar { width: 100%; height: 100%; }
+.kulo-workspace-avatar-grid {
+  @apply scrollbar;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(68px, 1fr));
+  gap: var(--kulo-control-gap);
+  place-items: center;
+  padding: var(--kulo-space-1);
+  scroll-padding-block: var(--kulo-space-1);
+  max-height: min(48dvh, 388px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}

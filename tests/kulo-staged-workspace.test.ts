@@ -43,10 +43,11 @@ import { MAX_TASK_DELIVERABLE_BYTES as MAX_DELIV, TaskDeliverableError as DelivE
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { callMcpJsonRpc, createCodexHubFixture, createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { allToolResults, collectContextTools, contentText, createHubFixture,
-  isOrchestratorContext, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolTurn,
+  isOrchestratorContext, lastUserText, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolTurn,
   waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker,
   type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember, fixtureStagedDir } from "./helpers/fixture-member.js";
 import { listenServer, startEnvAgent } from "./helpers/net-ws-harness.js";
 import { stubCleanHubEnv } from "./helpers/push-harness.js";
 import { TINY_PNG, createGate, makeExecutable, registerCleanup, useTempDir, waitFor, writeFile,
@@ -266,20 +267,49 @@ describe("Staged Workspace Primitives & Sandbox", () => {
 });
 
 describe("Worker Staged Writes & Lifecycle", () => {
-  it("blocks direct override, runs staged worker+subagent, review, locks, apply", async () => {
+  it.each(["codex", "opencode"] as const)("blocks %s reporting the live project as its staged directory", async kind => {
+    const fx = await createHubFixture({ enableLocalEnv: true, orchestrator: "收到" });
+    const { hub } = fx;
+    const member = await saveFixtureMember(hub, "Coder", kind);
+    const dir = useTempDir("kulo-member-staged-root-");
+    writeFile(j(dir, "summary.html"), "live-original");
+    const p = await hub.projects.create({ commandId: "directory", name: "项目", deviceId: "local", workspaceDir: dir }, ctx);
+    let rejected = false;
+    installMockExternalWorker(hub, {
+      confirmSelectedModel: true,
+      onRun: async x => {
+        x.run.stagedCwd = p.workspaceDir;
+        try {
+          await x.callHubTool(hub, "kulo_task_report", { state: "ready", summary: "done", files: [{ path: "summary.html" }] });
+        } catch { rejected = true; }
+        x.finish("completed");
+      },
+    });
+    const card = await hub.dispatchTicket({ commandId: "report", title: "报告", goal: "制作报告", scope: "本目录",
+      projectId: p.id, memberId: member.id, workspaceMode: "staged" });
+    await waitFor(async () => rejected && (await snapState(hub)).tickets[card.id]?.latestReport?.state === "blocked");
+    const t = (await snapState(hub)).tickets[card.id]!;
+    expect(t.externalExecution?.stagedCwd).toBeUndefined();
+    expect(t.latestReport?.summary).toContain("暂存目录");
+    expect(t.latestReport?.attachments?.length ?? 0).toBe(0);
+    expect(rd(dir, "summary.html")).toBe("live-original");
+  });
+
+  it("blocks direct override and nested delegation, runs staged member, review, locks, apply", async () => {
     const pDir = useTempDir("k-b3-");
     writeFile(j(pDir, "index.ts"), "v=1;\n");
     const liveReal = fs.realpathSync(pDir);
     let seenSchema: unknown;
     let [directErr, liveErr, firstId, secondId, projectId] = ["", "", "", "", ""];
-    let [wMand, sMand, hasStTools, blkPend] = [false, false, false, false];
+    let [wMand, nestedDenied, hasStTools, blkPend] = [false, false, false, false];
     let oTurn = 0;
     const disp = (command_id: string, title: string, scope: string, x = {}) =>
-      toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, role: "coder", project_id: projectId, ...x });
+      toolTurn("kulo_dispatch", { command_id, title, goal: title, scope, member_id: coder.id, project_id: projectId, ...x });
 
     const fx = await createHubFixture({
-      http: true, enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: mkExtRoles() },
+      http: true, enableLocalEnv: true, config: { inlineDispatchWaitMs: 12_000, maxConcurrentWorkers: 4, roles: {}, externalClients: {} },
       orchestrator: (req: TranscriptContext) => {
+        if (lastUserText(req).includes("[KULO_WORKER_RELAY]")) return "Ready for review.";
         oTurn += 1;
         const names = collectContextTools(req);
         const last = JSON.stringify(allToolResults(req).at(-1)?.content ?? "");
@@ -308,19 +338,12 @@ describe("Worker Staged Writes & Lifecycle", () => {
       },
     });
     const stagedMap = new Map<string, { dir: string; files: Record<string, string>; added: string[]; modified: string[] }>();
-    const scoutDone = createGate();
+    const coder = await saveFixtureMember(fx.hub);
     installMockExternalWorker(fx.hub, {
       onRun: async (x) => {
         const sys = x.req.developerInstructions ?? "";
-        if (x.req.prompt.includes("Goal: helper.ts")) {
-          sMand = sys.includes("Workspace Mode: read_only") && sys.includes("Project: StagedRepo");
-          await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "helper ok" });
-          x.finish("completed");
-          scoutDone.resolve();
-          return;
-        }
         if (x.req.prompt.includes("Second write")) {
-          const sDir2 = useTempDir("k-st-2-");
+          const sDir2 = await fixtureStagedDir(fx.hub, x.req.taskId);
           writeTree(sDir2, { "second.ts": "s=2;\n" });
           stagedMap.set(x.req.taskId, { dir: sDir2, files: { "second.ts": "s=2;\n" }, added: ["second.ts"], modified: [] });
           x.setStagedDiff({
@@ -332,7 +355,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
           return;
         }
         wMand = sys.includes("isolated staged working copy") && sys.includes("Project: StagedRepo") && !sys.includes(liveReal);
-        const sDir1 = useTempDir("k-st-1-");
+        const sDir1 = await fixtureStagedDir(fx.hub, x.req.taskId);
         writeTree(sDir1, { "index.ts": "v=2;\n", "helper.ts": "h=1;\n" });
         const wEnv = await fx.hub.envManager.createWorkerExecutionEnv("local", pDir, {
           scratchDir: j(fx.localEnvRoot, "scratch", x.req.taskId), projectId, readOnly: true,
@@ -344,8 +367,11 @@ describe("Worker Staged Writes & Lifecycle", () => {
           { cwd: liveReal, onOutput: (c) => void (liveOut += c) }, ctx,
         ).catch((e) => ({ ok: false as const, error: e }));
         liveErr = "ok" in wRes && wRes.ok ? (wRes.value.exitCode !== 0 ? (liveOut || `exit:${wRes.value.exitCode}`) : "") : String(wRes);
-        await x.callHubTool(fx.hub, "kulo_collab_call", { request_id: "h-sub", agent_id: "scout", goal: "helper.ts", mode: "sync" });
-        await scoutDone.promise;
+        try {
+          await x.callHubTool(fx.hub, "kulo_collab_call", { request_id: "h-sub", agent_id: "scout", goal: "helper.ts", mode: "sync" });
+        } catch (err) {
+          nestedDenied = String(err).includes("不能再转派") && !x.req.enabledMcpTools?.includes("kulo_collab_call");
+        }
         stagedMap.set(x.req.taskId, {
           dir: sDir1, files: { "index.ts": "v=2;\n", "helper.ts": "h=1;\n" }, added: ["helper.ts"], modified: ["index.ts"],
         });
@@ -363,20 +389,24 @@ describe("Worker Staged Writes & Lifecycle", () => {
         return { appliedAdded: rec.added, appliedModified: rec.modified, appliedDeleted: [], cleanedUp: true };
       },
     });
-    await setExecutionTrustMode(fx.hub, "sandboxed", { allowCoderSubagents: true });
+    await setExecutionTrustMode(fx.hub, "sandboxed");
     const project = await fx.hub.projects.create({ commandId: "p-e2e", name: "StagedRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     projectId = project.id;
     await sendAndWait(fx.hub, "update", { topicId: "root" });
     await waitReady(fx.hub, firstId);
+    await waitForTopicSettled(fx.hub, "root");
     await sendAndWait(fx.hub, "second", { topicId: "root" });
 
     const sStr = JSON.stringify(seenSchema);
     ["direct", "staged", "read_only"].forEach((k) => expect(sStr).toContain(k));
     expect(directErr).toContain("direct");
     expect(liveErr.length).toBeGreaterThan(0);
-    expect({ wMand, sMand, hasStTools, blkPend }).toEqual({
-      wMand: true, sMand: true, hasStTools: true, blkPend: true,
+    expect({ wMand, nestedDenied, hasStTools, blkPend }).toEqual({
+      wMand: true, nestedDenied: true, hasStTools: true, blkPend: true,
     });
+    const tasks = Object.values((await snapState(fx.hub)).tickets);
+    expect(tasks).toHaveLength(2);
+    expect(tasks.every(t => t.memberExecution?.memberId === coder.id && !t.parentTicketId)).toBe(true);
     eq(rd(pDir, "index.ts"), "v=1;\n");
     no(has(pDir, "helper.ts"), has(pDir, "escape.txt"));
 
@@ -433,14 +463,14 @@ describe("Worker Staged Writes & Lifecycle", () => {
       onRun: async (x) => {
         const pr = x.req.prompt;
         if (pr.includes("Zero diff")) {
-          const zDir = useTempDir("k-lc-z-");
+          const zDir = await fixtureStagedDir(fx.hub, x.req.taskId);
           x.setStagedDiff({ hasChanges: false, added: [], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "", truncated: false }, zDir);
           await x.callHubTool(fx.hub, "kulo_task_report", { state: "ready", summary: "No edits" });
           x.finish("completed");
           return;
         }
         if (pr.includes("Sensitive wf")) {
-          const sDir = useTempDir("k-lc-s-");
+          const sDir = await fixtureStagedDir(fx.hub, x.req.taskId);
           writeTree(sDir, { ".github/workflows/ci.yml": "wf\n" });
           x.setStagedDiff({
             hasChanges: true, added: [".github/workflows/ci.yml"], modified: [], deleted: [], conflictFiles: [],
@@ -451,7 +481,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
           return;
         }
         if (pr.includes("Repl edit")) {
-          const rDir = useTempDir("k-lc-r-");
+          const rDir = await fixtureStagedDir(fx.hub, x.req.taskId);
           writeTree(rDir, { "replacement.txt": "repl\n" });
           x.setStagedDiff({
             hasChanges: true, added: ["replacement.txt"], modified: [], deleted: [], conflictFiles: [],
@@ -464,9 +494,9 @@ describe("Worker Staged Writes & Lifecycle", () => {
         if (pr.includes("Steerable")) {
           steerRuns += 1;
           const prev = stagedMap.get(x.req.taskId);
-          const sDir = prev && fs.existsSync(prev.dir) ? prev.dir : useTempDir("k-lc-st-");
           const files = prev && fs.existsSync(prev.dir) ? { ...prev.files } : {};
           const added = prev && fs.existsSync(prev.dir) ? [...prev.added] : [];
+          const sDir = prev && fs.existsSync(prev.dir) ? prev.dir : await fixtureStagedDir(fx.hub, x.req.taskId);
           const step = pr.includes("Round 3") ? ["round3.txt", "Round 3"] : pr.includes("Round 2") ? ["round2.txt", "Round 2"] : ["round1.txt", "R1"];
           files[step[0]] = `${step[1]}\n`;
           if (!added.includes(step[0])) added.push(step[0]);
@@ -501,8 +531,9 @@ describe("Worker Staged Writes & Lifecycle", () => {
     await setExecutionTrustMode(hub, "sandboxed");
     const project = await hub.projects.create({ commandId: "p-lc", name: "LcRepo", deviceId: "local", workspaceDir: pDir }, ctx);
     const topic = await hub.createTopic("PT", ctx, project.id);
+    const coder = await saveFixtureMember(hub);
     const disp = (x: Record<string, unknown>) =>
-      hub.dispatchTicket({ role: "coder", projectId: project.id, originConversationId: topic.conversationId, goal: "g", scope: "s", ...x } as any, ctx);
+      hub.dispatchTicket({ memberId: coder.id, projectId: project.id, originConversationId: topic.conversationId, goal: "g", scope: "s", ...x } as any, ctx);
     const go = async (x: Record<string, unknown>) => waitReady(hub, (await disp(x)).id);
 
     const zeroT = await go({ commandId: "c-z", title: "Zero diff" });
@@ -545,7 +576,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
 describe("External Agent Staged Workspace, Audit & Bounds", () => {
   it("runs staged tickets with redaction, attachments, diff/apply, disconnect", async () => {
     let [obsCwd, obsPrompt] = ["", ""];
-    const { projectDir, fx, project } = await createCodexHubFixture({
+    const { projectDir, fx, project, member } = await createCodexHubFixture({
       roleId: "codex-arch", projName: "Demo", files: { "src/index.ts": "g='hi'\n" },
       onCodexTurn: (params, pipe, { acp }) => {
         obsCwd = pipe.options.cwd;
@@ -560,7 +591,7 @@ describe("External Agent Staged Workspace, Audit & Bounds", () => {
     await hub.connectionManager.processText(`API_SECRET_TOKEN=${sec}`, { requestId: "seed" });
     const saveMd = (body: string) => hub.uploads.saveUpload({ name: "spec.md", mimeType: "text/markdown", bytes: Buffer.from(body) });
     const card = await hub.dispatchTicket({
-      commandId: "d-st1", title: "R", goal: "U", scope: "src/**", role: "codex-arch", projectId: project.id,
+      commandId: "d-st1", title: "R", goal: "U", scope: "src/**", memberId: member.id, projectId: project.id,
       workspaceMode: "staged", contextSummary: `red ${sec}.`, attachmentIds: [saveMd("# Spec\n").id],
     });
     await waitReady(hub, card.id);
@@ -709,7 +740,7 @@ describe("External Agent Staged Workspace, Audit & Bounds", () => {
       report: { state: "blocked", summary: "timed out", question: "continue?", at: 2000 },
       uncertainReason: "timeout", hasNativeSession: true,
     });
-    ok(toRel.includes("kulo_steer"), toRel.includes("native session checkpoint"));
+    ok(toRel.includes("ask the user"), toRel.includes("does not prove a checkpoint exists"), !toRel.includes("kulo_steer"));
 
     const huge: WorkerInspectResult = {
       ticketId: "T-99", title: "Large", role: "coder", status: "running", runEpoch: 3, phase: "verifying",
@@ -741,7 +772,7 @@ describe("External Agent Staged Workspace, Audit & Bounds", () => {
     });
     let latest: { runId: string; taskId: string; runEpoch: number } | undefined;
     let hiccup = false;
-    const { fx, project } = await createCodexHubFixture({
+    const { fx, project, member } = await createCodexHubFixture({
       roleId: "codex-r11", projName: "R11", files: { "src/index.ts": "v=1\n" },
       useFxRoot: true, toolHandler: (inv) => mcpH!(inv),
       onReq: async (req, next) => {
@@ -773,7 +804,7 @@ describe("External Agent Staged Workspace, Audit & Bounds", () => {
       },
     });
     const card = await fx.hub.dispatchTicket({
-      commandId: "d-r11", title: "Ready", goal: "R", scope: "src/**", role: "codex-r11", projectId: project.id, workspaceMode: "staged",
+      commandId: "d-r11", title: "Ready", goal: "R", scope: "src/**", memberId: member.id, projectId: project.id, workspaceMode: "staged",
     });
     const ticket = await waitReady(fx.hub, card.id);
     mo(ticket.latestReport, { state: "ready", summary: "EXPLICIT_READY_SUMMARY_PRESERVED" });
@@ -854,7 +885,7 @@ describe("Stream Resume & Offline External Report Outbox", () => {
 
   it("buffers offline kulo_task_report until ACKed", async () => {
     const log: Array<{ state: ExternalAgentRun["state"]; pending: number; acked: number }> = [];
-    const { fx, project } = await createCodexHubFixture({
+    const { fx, project, member } = await createCodexHubFixture({
       roleId: "codex-ob", projName: "Outbox", files: { "src.ts": "a=1\n" },
       toolHandler: async () => { throw new Error("Hub is offline"); },
       onReq: async (req, next) => {
@@ -885,7 +916,7 @@ describe("Stream Resume & Offline External Report Outbox", () => {
       },
     });
     const card = await fx.hub.dispatchTicket({ commandId: "d-ob", title: "Outbox", goal: "R",
-      scope: "src.ts", role: "codex-ob", projectId: project.id });
+      scope: "src.ts", memberId: member.id, projectId: project.id });
     const ticket = await waitReady(fx.hub, card.id);
     mo(ticket.latestReport, { state: "ready", summary: "OFFLINE_OUTBOX_READY_SUMMARY" });
     const saved = fx.hub.uploads.getUpload(ticket.latestReport!.attachments![0]!.id);
@@ -971,6 +1002,7 @@ async function openArtHub() {
     },
   });
   let fx = await createHubFixture({ http: true, enableLocalEnv: true, scripted: scripted(), config: { roles: extRoles } });
+  const coder = await saveFixtureMember(fx.hub);
   installExt(fx.hub);
   const reopen = async () => {
     const { stateDir, identityDir, localEnvRoot } = fx;
@@ -998,7 +1030,7 @@ async function openArtHub() {
     const topic = await fx.hub.createTopic(title);
     extWorker = fn;
     const tk = await fx.hub.dispatchTicket({
-      commandId, title: "HTML", goal: "g", scope: "dir", role: "coder", originConversationId: topic.conversationId,
+      commandId, title: "HTML", goal: "g", scope: "dir", memberId: coder.id, originConversationId: topic.conversationId,
       ...(opts.projId ? { projectId: opts.projId, workspaceMode: "staged" as const } : {}),
     });
     if (opts.mode === "fail") {
@@ -1039,15 +1071,11 @@ async function openArtHub() {
   const writeAndStage = async (x: MockExternalRunHelpers, hub: KuloHub, files: Record<string, string | Buffer>) => {
     const tk = (await hub.inspectTicketDetail(x.req.taskId)).ticket;
     const isStaged = tk.externalExecution?.workspaceMode === "staged";
-    const sDir = isStaged ? useTempDir("k-art-stg-") : tk.workspaceDir;
+    const sDir = isStaged ? await fixtureStagedDir(hub, x.req.taskId) : tk.workspaceDir;
     writeTree(sDir, files);
     if (isStaged) {
       const added = Object.keys(files);
       stagedDirs.set(tk.id, { dir: sDir, root: tk.workspaceDir, added });
-      await hub.harness.commit(async (tx) => {
-        const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-        if (live?.externalExecution) live.externalExecution.stagedCwd = sDir;
-      }, ctx);
       x.setStagedDiff({ hasChanges: true, added, modified: [], deleted: [], conflictFiles: [], unifiedPreview: `+${added.join(",")}\n`, truncated: false }, sDir);
     }
     return { tk, dir: sDir };

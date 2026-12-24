@@ -72,11 +72,11 @@ describe("TopicContextMenu & WorkbenchTitlebar", () => {
       liveContext: { ...ctx, tokens: 12_000 },
       previewSessions: [{ id: "p1", ticketId: "T-1", envId: "local", deviceName: "Macmini.local", title: "浏览", tool: "browser" }],
     };
-    for (const [o, n] of [[shared, 7], [{ ...shared, projectedTicketId: "T-1", projectedTitle: "详情" }, 2]] as const) {
+    for (const [o, n] of [[shared, 6], [{ ...shared, projectedTicketId: "T-1", projectedTitle: "详情" }, 2]] as const) {
       const h = bar(o);
       const bs = h.match(/<button\b[^>]*>/g) ?? [];
       expect(bs).toHaveLength(n);
-      if (n === 7) expect(h).toContain(al("执行设备"));
+      if (n === 6) has(h, [al("执行设备"), al("搜索聊天记录")], [al("对话文件"), al("搜索对话正文")]);
       for (const b of bs) expect(b).toMatch(/\bkulo-window-control\b/);
     }
   });

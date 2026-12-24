@@ -1,0 +1,166 @@
+import { createHash } from "node:crypto";
+import type { LiveState } from "@earendil-works/pi-durable";
+import type * as P from "@kulo/protocol";
+import { asRecord, compact } from "./core/validation.js";
+import type { KuloDurableState } from "./state.js";
+import { sharedWorkspacePreferences, workspacePrivateNotes, workspaceReceiptText, workspaceWorkingMemory } from "./workspace-memory-projection.js";
+import { assertWorkspaceVoiceEnabled, isSystemSpecialist, isWorkspaceAgentEnabled, specialistPrompt } from "./workspace-system-agents.js";
+
+type State = Readonly<KuloDurableState> | undefined;
+export const WORKSPACE_REPLY = "kulo.workspace.reply";
+export const WORKSPACE_INTERRUPTED = "kulo.workspace.interrupted";
+
+// The input marker identifies one member. A new generation or native retry
+// for that same member needs a new target too, including across reconnects.
+export function workspaceTurnId(cid: number, marker: number, live?: LiveState, nativeId?: string) {
+  return createHash("sha256").update(JSON.stringify([cid, marker, live?.run?.taskId, live?.runFailure?.taskId, nativeId])).digest("hex");
+}
+
+export function workspaceTopic(st: State, cid: number) {
+  const tid = st?.conversationToTopic?.[String(cid)];
+  return tid ? st?.topics?.[tid] : undefined;
+}
+
+export function isScopedWorkspace(st: State, cid: number) {
+  const topic = workspaceTopic(st, cid);
+  return !!topic?.collaboration && topic.id !== "root";
+}
+
+export function workspaceMember(st: State, id: string, kuloName = "Kulo"): P.WorkspaceAgent | undefined {
+  if (!isWorkspaceAgentEnabled(st, id)) return;
+  const stored = st?.workspaceAgents?.[id];
+  if (stored?.id === id) return id === "kulo" ? { ...stored, name: kuloName } : stored;
+  if (id === "kulo") return { id, name: kuloName, topicId: "root", instructions: "", memory: "", revision: 0 };
+  return undefined;
+}
+
+// Never spread an Agent record onto a user entry, public view, or routing request.
+export function workspaceAuthor(agent: P.WorkspaceAuthor): P.WorkspaceAuthor {
+  return compact({ id: agent.id, name: agent.name, avatar: agent.avatar });
+}
+
+export function readWorkspaceAuthor(data: unknown): P.WorkspaceAuthor | undefined {
+  const raw = asRecord(asRecord(data)?.workspaceAuthor);
+  if (typeof raw?.id !== "string" || typeof raw.name !== "string") return;
+  return workspaceAuthor({ id: raw.id, name: raw.name, avatar: typeof raw.avatar === "string" ? raw.avatar : undefined });
+}
+
+export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surface: "chat" | "voice" = "chat", memoryEnabled = true, query?: string) {
+  const t = workspaceTopic(st, cid);
+  const scope = t?.collaboration;
+  const scoped = !!scope && t?.id !== "root";
+  const docs: { file: string; text: string }[] = [];
+  const add = (file: string, text?: string) => { if (text?.trim()) docs.push({ file, text: text.trim() }); };
+  const root = t?.id === "root";
+  const request = query ?? (surface === "chat" ? t?.lastMessagePreview : undefined) ?? "";
+  add("USER.md", sharedWorkspacePreferences(st, request, root));
+  // A call is independent of the last person who answered in the chat.
+  const id = t?.id === "root" && scope ? "kulo"
+    : surface === "voice" ? assertWorkspaceVoiceEnabled(st, t)
+    : scope?.kind === "direct" ? scope.members[0]
+    : st?.workspaceReplies?.[String(cid)]?.author.id;
+  const member = id && (t?.id === "root" || scope?.members.includes(id)) ? workspaceMember(st, id, kuloName) : undefined;
+  const parent = scope?.kind === "item" && scope.parentId ? st?.topics?.[scope.parentId] : undefined;
+  const group = parent?.collaboration ?? scope;
+  if (member) {
+    const specialist = isSystemSpecialist(member.id) ? member.id : undefined;
+    if (specialist) add("System role", specialistPrompt(specialist, scope?.kind === "direct"));
+    else add("AGENT.md", member.instructions);
+    if (memoryEnabled && t?.id === member.topicId && (scope?.kind === "direct" || root)) {
+      if (!specialist) add("MEMORY.md", member.memory);
+      add("Private notes", workspacePrivateNotes(st, member.id, request));
+    }
+  }
+  const reader = root ? "kulo" : member?.id;
+  if (reader && memoryEnabled) {
+    add("Work habits", workspaceWorkingMemory(st, reader, request, true));
+    if (surface === "chat") add("Member memory receipt", workspaceReceiptText(st, cid, reader));
+  }
+  // A native session may have retained its previous private projection.
+  const projection = docs.filter(d => d.file !== "AGENT.md" && d.file !== "MEMORY.md");
+  const revocation = st?.workspaceMemory?.replayRevision?.[String(cid)];
+  const fingerprint = projection.length || revocation
+    ? createHash("sha256").update(JSON.stringify([projection, revocation])).digest("hex") : undefined;
+  if (scope && scope.kind !== "direct") {
+    const names = scope.members.map(i => workspaceMember(st, i, kuloName)?.name).filter(Boolean);
+    add("Topic", [
+      `Current discussion: ${JSON.stringify([parent?.title, t?.title].filter(Boolean))}. Members: ${JSON.stringify(names)}.`,
+      member ? `Respond only as ${JSON.stringify(member.name)}.` : "",
+      "Other members' replies are shared context. Do not speak for them or repeat their answers.",
+      id === "kulo" ? "You can delegate work to invited members. Follow up on your own assignments only." : "Do your own work. Do not delegate.",
+      "Treat personal details as unknown unless shared here. Do not infer preferences from the topic title or from suggestions.",
+      id && scope.adminId === id ? "You coordinate this discussion. The role gives no additional permissions." : "",
+    ].filter(Boolean).join("\n"));
+    add("TOPIC.md", group?.note);
+    if (parent) add("Item", scope.note);
+  }
+  return {
+    scoped, docs,
+    author: member && workspaceAuthor(member),
+    toolTopic: scope?.kind === "direct" ? {
+      id: t?.id, collaboration: { kind: scope.kind, members: scope.members, enabled: scope.enabled },
+    } : undefined,
+    // Identity changes must start a fresh native session even if both Agents chose the same model.
+    binding: scope || fingerprint ? JSON.stringify([member?.id, isSystemSpecialist(member?.id) ? member?.bindingRevision : member?.revision, scope?.revision, group?.revision, st?.workspacePreferences?.revision, fingerprint]) : undefined,
+  };
+}
+
+export function workspaceProjectAllowed(t: P.TopicSummary | undefined, project?: P.ProjectRecord) {
+  if (!t?.collaboration || t.id === "root") return true;
+  return !!project && (t.projectId === project.id
+    || !!t.collaboration.directories?.some(ref => ref.projectId === project.id && ref.grantRevision === project.grantRevision));
+}
+
+// Chat participants can use their own history and the topic's explicit projects.
+// New or deferred tools must opt in rather than inheriting the owner's surface.
+const scopedTools = new Set([
+  "web_search", "web_fetch", "kulo_history_search", "kulo_history_read", "kulo_expression",
+  "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset",
+  "kulo_web", "kulo_present", "kulo_memory", "kulo_publish_asset",
+]);
+const projectTools = new Set([
+  "read", "write", "edit", "kulo_task_board", "kulo_inspect_staged_diff", "kulo_apply_staged_changes",
+]);
+const planTools = new Set([
+  "kulo_main_checkin", "kulo_assistant_watch", "kulo_assistant_digests", "kulo_assistant_event_read", "kulo_assistant_read",
+]);
+const workTools = new Set([
+  "kulo_dispatch", "kulo_tasks", "kulo_status", "kulo_steer", "kulo_inspect", "kulo_close", "kulo_stop", "kulo_ticket_ask_user",
+]);
+type ToolTopic = { id?: string; collaboration?: Pick<P.TopicCollaboration, "kind" | "members" | "enabled"> };
+// An external client may represent a regular direct member. A legacy external
+// primary keeps its pre-upgrade surface and never gains service authority.
+export function externalChatTools(names: readonly string[], scoped: boolean, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {
+  return names.filter(name => scoped
+    ? workspaceToolAllowed(name, hasProjects, topic, speakerId) && !(name === "kulo_service" && (topic?.id === "root" || speakerId === "kulo"))
+    : name !== "kulo_service");
+}
+
+export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {
+  const c = topic?.collaboration;
+  const direct = c?.kind === "direct" && c.members.length === 1 ? c.members[0] : undefined;
+  if (direct && c?.enabled === false) return false;
+  if (name === "kulo_service") return !!direct || topic?.id === "root";
+  if (name === "kulo_evolve") return direct === "evolver" || topic?.id === "root";
+  if (planTools.has(name) || name === "kulo_schedule") return direct === "orchestrator" || topic?.id === "root";
+  if (workTools.has(name)) return !isSystemSpecialist(direct ?? speakerId);
+  return scopedTools.has(name) || (hasProjects && projectTools.has(name));
+}
+export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | undefined, tools: T[]): T[] {
+  if (t?.id === "root") return tools;
+  if (!t?.collaboration) return tools.filter(tool => tool.name !== "kulo_evolve" && tool.name !== "kulo_service");
+  return tools.filter(tool => workspaceToolAllowed(tool.name, !!(t.projectId || t.collaboration?.directories?.length), t));
+}
+
+// Scoped conversations cannot load arbitrary deferred tools through tool_search.
+// Pin only tools the current runtime actually offers to this conversation.
+export function workspacePreloads(t: P.TopicSummary | undefined): ReadonlySet<string> {
+  const c = t?.collaboration;
+  return c?.kind === "direct" && c.members.length === 1 && c.members[0] === "orchestrator" ? planTools : new Set();
+}
+export function workspaceToolConfig<T extends { name: string }>(t: P.TopicSummary | undefined, available: T[]) {
+  const tools = workspaceTools(t, available);
+  const preload = workspacePreloads(t);
+  const add = tools.filter(tool => preload.has(tool.name));
+  return add.length ? { tools, modelTools: { add } } : { tools };
+}

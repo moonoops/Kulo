@@ -1,0 +1,25 @@
+import type { Tx } from "@earendil-works/pi-durable";
+import type { TicketRecord } from "@kulo/protocol";
+import type { KuloDurableState } from "./state.js";
+import { memberInputsCurrent } from "./scheduler-relay.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
+import { memberBindingBlock, memberGrantKey } from "./workspace-binding.js";
+import { workspaceSelection } from "./workspace-executor.js";
+import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
+
+export class ScheduledMemberChanged extends Error {}
+
+/** Completing an old run does not authorize another occurrence. Never guess
+ * a member by role name, or reuse a changed account, project or preference. */
+export async function checkScheduledMemberInTx(tx: Pick<Tx, "doc">, st: Readonly<KuloDurableState>, t: Readonly<TicketRecord>) {
+  const m = t.memberExecution;
+  if (!m) throw new ScheduledMemberChanged("旧计划尚未绑定成员，请重新选择执行者。");
+  const cfg = await tx.doc(KuloSettingsDoc);
+  const selected = workspaceSelection(st, cfg, m.memberId);
+  if (!selected || memberGrantKey(selected, cfg.externalClients, cfg.model) !== m.grantKey || memberBindingBlock(t, cfg.externalClients, cfg.model) ||
+      !await isWorkerProjectGrantCurrent(tx, t) || !await memberInputsCurrent(tx, t) || (m.memoryGrant && !workspaceMemoryGrantCurrent(st, m, await tx.doc(BuiltinMemoryDoc)))) {
+    throw new ScheduledMemberChanged("计划的成员、连接、目录或工作要求已经改变，请核对后重新安排。");
+  }
+}

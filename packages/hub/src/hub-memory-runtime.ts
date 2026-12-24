@@ -12,12 +12,16 @@ import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMemoryFlushExtension, type MemoryFlushHost } from "./memory-flush.js";
 import { capturePreferences } from "./memory-preferences.js";
+import { PersonalityDoc } from "./personality-doc.js";
+import { oldPreferenceValues, stripStaleMemory, withoutForgottenPreferences } from "./preference-replay.js";
+import { withoutRevokedMessages } from "./workspace-memory-replay.js";
+import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import type { ResolvedRawRagProviderModel } from "./rawrag-client.js";
 import type { LocalRawRagRuntime } from "./rawrag-local-runtime.js";
 import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import { KuloStateDoc } from "./state.js";
-import type { BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, type BuiltinMemoryPendingPurge } from "./summary-source-doc.js";
 import { createBuiltinMemoryTools } from "./tools-memory.js";
 import {
   buildTicketOutcomeRecord, classifyTicketOutcome, commitWorkingMemory, purgeDeletedScopeWorkingMemory,
@@ -125,7 +129,22 @@ export class HubMemoryRuntime {
 
   #createOrchestratorRecallExtension(): Extension {
     const builtinExt = this.builtinMemory.createRecallExtension();
-    const afterRunHook = hook(GenerationTask, {
+    const preferenceHook = hook(GenerationTask, {
+      beforeRequest: async ({ messages }, api, ctx) => {
+        if (messages.length < 2) return;
+        const [personal, memory] = await Promise.all([api.snapshot(PersonalityDoc, ctx), api.snapshot(BuiltinMemoryDoc, ctx)]);
+        const needsScope = personal?.forgottenPreferences?.length || memory?.preferences?.entries.some(e => e.previous.length);
+        const state = needsScope ? await api.snapshot(KuloStateDoc, ctx) : undefined, cid = Number(api.conversationId);
+        const topic = isScopedWorkspace(state, cid) ? undefined : workspaceTopic(state, cid);
+        const terms = topic ? (personal?.forgottenPreferences ?? []).filter(t => t.projectId === (topic.projectId ?? null)) : [];
+        const active = memory?.enabled !== false && this.builtinMemory.isEffectiveActive();
+        const masked = withoutRevokedMessages(messages, memory?.preferences, cid);
+        const cleaned = stripStaleMemory(masked ?? messages, active, memory?.clearedAt, [...(personal?.forgottenTerms ?? []), ...terms]) ?? masked;
+        if (!topic) return cleaned && { messages: cleaned };
+        const filtered = withoutForgottenPreferences(cleaned ?? messages, terms,
+          oldPreferenceValues(memory?.preferences, state, cid)) ?? cleaned;
+        if (filtered) return { messages: filtered };
+      },
       afterRun: async (_result, api, ctx) => {
         if (!this.builtinMemory.isEffectiveActive() || this.#closing || ctx.abortSignal?.aborted) return undefined;
         this.builtinMemory.history.schedule(Number(api.conversationId));
@@ -141,7 +160,7 @@ export class HubMemoryRuntime {
     });
     return defineExtension({
       name: builtinExt.name,
-      hooks: [...(builtinExt.hooks ?? []), afterRunHook],
+      hooks: [...(builtinExt.hooks ?? []), preferenceHook],
     });
   }
   isScrubClean = (): boolean => this.#scrubClean;
@@ -215,8 +234,8 @@ export class HubMemoryRuntime {
       await commitWorkingMemory(this.#deps.getHarness(), this.#deps.redact, (doc) => {
         upsertWorkingMemoryRecord(doc, record);
       }, context, undefined, async (tx) => {
-        if (!await isWorkerRelayCommitted(tx, ticketId, key)) return false;
-        const ticket = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
+        const ticket = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+        if (!ticket || ticket.memberExecution || !await isWorkerRelayCommitted(tx, ticketId, key)) return false;
         const outcome = classifyTicketOutcome(ticket, { failed: ticket.latestReport?.state === "failed" });
         if (!outcome) return false;
         record = buildTicketOutcomeRecord(ticket, outcome);

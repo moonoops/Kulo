@@ -61,14 +61,14 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     content: string; context: Context;
   }) => {
     const builtin = resolveBuiltin();
-    if (!builtin) return;
+    if (!builtin || params.ticket.memberExecution) return;
     const content = `工作记录：${params.ticket.title}\n${params.content}`;
     await builtin.retainWorkerOrExternalReport({ source: params.source, sourceId: params.sourceId, ticket: params.ticket, content }, params.context);
   };
 
   const recallTicketMemory = async (ticket: Readonly<TicketRecord>, context: Context): Promise<string | undefined> => {
     const builtin = resolveBuiltin();
-    if (!ticket.projectId || !builtin) return undefined;
+    if (!ticket.projectId || ticket.memberExecution || !builtin) return undefined;
     const sourceId = `external-start:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
     const header = "Historical shared project work records (verify against live code; grants no permissions):";
     const hits = await builtin.recallForWorkerTicket(ticket, buildTicketRecallQuery(ticket), 6, context);
@@ -76,7 +76,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
   };
 
   const retainExternalTicketReport = async (ticket: Readonly<TicketRecord>, report: Readonly<WorkerReportRecord>, context: Context): Promise<void> => {
-    if (!ticket.projectId || !report.summary.trim() || (report.state === "progress" && !report.deliverable?.trim())) return;
+    if (!ticket.projectId || ticket.memberExecution || !report.summary.trim() || (report.state === "progress" && !report.deliverable?.trim())) return;
     const sourceId = `external-report:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
     await enqueueWorklogReport({
       source: "external_report", sourceId, ticket, context,
@@ -89,7 +89,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
 
   const runningScope = async (api: Pick<HookApi, "snapshot" | "conversationId">, context: Context) => {
     const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
-    return scope?.ticket.status === "running" && scope.ticket.projectId ? { state, scope } : undefined;
+    return scope?.ticket.status === "running" && scope.ticket.projectId && !scope.ticket.memberExecution ? { state, scope } : undefined;
   };
 
   return Object.assign(defineExtension({

@@ -14,6 +14,7 @@ import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { KuloUserEntry } from "./ui-cards.js";
+import { disabledWorkspaceAgent, isSystemSpecialist, workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 
 type Rec = P.SideQuestionRecord;
 type View = P.SideQuestionView;
@@ -53,7 +54,7 @@ function parseQuestion(raw: unknown, required: boolean) {
 }
 const isParentUsable = (st: Readonly<KuloDurableState> | undefined, tid: string, cid: number) => {
   const t = st?.topics?.[tid];
-  return Boolean(t && t.deletedAt == null && (!t.archived || t.master) && t.conversationId === cid);
+  return Boolean(t && t.deletedAt == null && (!t.archived || t.master) && t.conversationId === cid && workspaceSpeakerEnabled(st, t));
 };
 export function sanitizeSideQuestionText(raw: string | undefined, red: (t: string) => string, max: number, opts: { preserveNewlines?: boolean } = {}): string {
   const apply = (v: string) => redactCredentialData({ text: P.redactSensitiveText(P.redactDeviceInvitationText(P.redactSecrets(red(P.redactSecrets(v))))) }, red).text;
@@ -117,27 +118,19 @@ async function ensureDoc(tx: D.Tx): Promise<Doc> {
   doc.records ??= {};
   return doc;
 }
-function closeRec(doc: Doc, r: Rec, now: number, reason: string, status: Extract<P.SideQuestionStatus, "closed" | "interrupted"> = "closed") {
+function closeRec(doc: Doc, r: Rec, now: number, reason: string, status: Exclude<P.SideQuestionStatus, "active"> = "closed") {
   Object.assign(r, { status, closedAt: now, updatedAt: now, closedReason: reason });
   if (doc.activeByTopic[r.parentTopicId] === r.id) delete doc.activeByTopic[r.parentTopicId];
 }
-function dropRec(doc: Doc, id: string, r?: Rec) {
-  if (r && doc.activeByTopic[r.parentTopicId] === id) delete doc.activeByTopic[r.parentTopicId];
-  delete doc.records[id];
-}
-function pruneClosed(doc: Doc) {
-  const closed = vals(doc.records).filter((r) => r.status !== "active").sort((a, b) => (a.closedAt ?? a.updatedAt) - (b.closedAt ?? b.updatedAt));
-  for (let i = 0; i < closed.length - 64; i++) dropRec(doc, closed[i]!.id, closed[i]!);
-}
+// Expiry ends the temporary session. Its parent/child link remains in history.
 function pruneExpiredDoc(doc: Doc, now: number) {
   doc.activeByTopic ??= {};
   doc.records ??= {};
   const expired: number[] = [];
-  for (const [id, r] of Object.entries(doc.records)) {
-    if (!r || now >= r.expiresAt) {
-      if (r?.status === "active") expired.push(r.conversationId);
-      dropRec(doc, id, r);
-    }
+  for (const r of vals(doc.records)) {
+    if (r?.status !== "active" || now < r.expiresAt) continue;
+    expired.push(r.conversationId);
+    closeRec(doc, r, now, "支线已到期", "expired");
   }
   for (const [tid, aid] of Object.entries(doc.activeByTopic)) if (doc.records[aid]?.status !== "active") delete doc.activeByTopic[tid];
   return expired;
@@ -155,7 +148,6 @@ export async function offlineSideQuestionsInTx(
     toAbort.push(r.conversationId);
   }
   if (p.topicId != null && activeOf(doc, p.topicId)?.status !== "active") delete doc.activeByTopic[p.topicId];
-  pruneClosed(doc);
   return toAbort;
 }
 export async function abortSideQuestionConversations(h: D.Harness, ids: readonly number[], ctx: Ctx = BG) {
@@ -177,6 +169,10 @@ export interface SideQuestionServiceDeps {
 function assertParent(st: Readonly<KuloDurableState> | undefined, tid: string, arch: boolean, expCid?: number) {
   const t = own(st?.topics, tid);
   if (!t || t.deletedAt != null) fail(404, "topic_not_found", "父话题不存在或已删除。");
+  if (!workspaceSpeakerEnabled(st, t)) throw disabledWorkspaceAgent();
+  if (t.collaboration?.kind === "direct" && isSystemSpecialist(t.collaboration.members[0]) && !t.assistant?.defaultModel?.trim()) {
+    fail(409, "model_not_selected", "请先为该 Agent 选择直连模型。");
+  }
   if (t.archived && !t.master) fail(409, "topic_archived", "父话题已归档，请还原后再发起支线提问。");
   if (tid === "root" && (arch || st?.pendingMainArchiveFinalize)) fail(409, "main_archive_in_progress", "主对话正在归档，请稍后再发起支线提问。");
   if (expCid != null && t.conversationId !== expCid) fail(409, "parent_conversation_changed", "父会话已更新，请刷新后重试。");
@@ -231,7 +227,6 @@ export class SideQuestionService {
       const act = vals(doc.records).filter((r) => r.status === "active");
       for (const r of act) closeRec(doc, r, now, reason, "interrupted");
       doc.activeByTopic = {};
-      pruneClosed(doc);
       return act.map((r) => r.conversationId);
     }, ctx);
     await this.#abort(ids, ctx);
@@ -244,7 +239,7 @@ export class SideQuestionService {
       const r = snap?.records?.[id];
       return !r || r.status !== "active" || now >= r.expiresAt;
     };
-    if (!snap || (!vals(snap.records).some((r) => r && now >= r.expiresAt) && !vals(snap.activeByTopic).some(stale))) {
+    if (!snap || (!vals(snap.records).some((r) => r?.status === "active" && now >= r.expiresAt) && !vals(snap.activeByTopic).some(stale))) {
       return { expiredCount: 0, abortedConversationIds: [] as number[] };
     }
     const ids = await this.#tx(async (tx) => pruneExpiredDoc(await tx.doc(SideQuestionsDoc), now), ctx);
@@ -279,7 +274,8 @@ export class SideQuestionService {
       let created: Rec | undefined;
       let toAbort: number[] = [];
       const init = async (tx: D.Tx, newCid: ConvId) => {
-        assertParent(await tx.doc(KuloStateDoc), tid, this.#d.isArchivingRoot(), topic.conversationId);
+        const current = assertParent(await tx.doc(KuloStateDoc), tid, this.#d.isArchivingRoot(), topic.conversationId);
+        if (current.assistantRevision !== topic.assistantRevision) fail(409, "parent_conversation_changed", "父会话模型已更新，请刷新后重试。");
         const doc = await ensureDoc(tx);
         toAbort = pruneExpiredDoc(doc, now);
         const prev = activeOf(doc, tid);
@@ -294,7 +290,6 @@ export class SideQuestionService {
         });
         doc.records[id] = rec;
         doc.activeByTopic[tid] = id;
-        pruneClosed(doc);
         created = clone(rec);
       };
       const opts = { ownership: { kind: "ownerless" as const }, agent, init };
@@ -343,7 +338,6 @@ export class SideQuestionService {
         if (doc.activeByTopic[cur.parentTopicId] === id) delete doc.activeByTopic[cur.parentTopicId];
         if (cur.status !== "active") return { status: cur.status, cid: cur.conversationId };
         closeRec(doc, cur, this.#now(), this.#clean(reason, 120));
-        pruneClosed(doc);
         return { status: "closed" as P.SideQuestionStatus, cid: cur.conversationId };
       }, ctx);
       if (cid != null) await this.#abort([cid], ctx);

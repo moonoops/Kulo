@@ -446,7 +446,7 @@ describe("Live context and hidden speech history", () => {
     const proj = await ctxFx({ enabled: true, project: true }).run();
     expect(memory.execute).toHaveBeenCalledOnce();
     expect(memory.execute).toHaveBeenCalledWith(oc({ conversationId: 77, projectId: "p1" }));
-    hasAll(proj.instructions, ["warm", "proj-note", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks"]);
+    hasAll(proj.instructions, ["warm", "proj-note", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated tasks"]);
 
     memory.execute.mockRejectedValue(new Error("store unavailable"));
     const fail = await ctxFx({ enabled: true }).run();

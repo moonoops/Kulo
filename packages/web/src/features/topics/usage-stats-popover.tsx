@@ -52,10 +52,10 @@ function creditsTxt(c: QI["credits"], t: TFn) {
   return b ? t(`超额已用 ${b}${u != null ? `（${u}%）` : ""}`, `Extra used ${b}${u != null ? ` (${u}%)` : ""}`)
     : u != null ? t(`超额已用 ${u}%`, `Extra used ${u}%`) : t("已启用超额用量", "Extra usage enabled");
 }
-const BarRow = ({ l, r, label, v, color }: { l: ReactNode; r: ReactNode; label: string; v: number; color?: "accent" | "warning" | "danger" }) => (
+const BarRow = ({ l, r, label, v, color }: { l: ReactNode; r: ReactNode; label: string; v?: number; color?: "accent" | "warning" | "danger" }) => (
   <div className="flex flex-col gap-1">
     <div className="flex items-center justify-between gap-2 text-xs">{l}{r}</div>
-    <ProgressBar aria-label={label} value={v} size="sm" color={color} className="w-full"><ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track></ProgressBar>
+    {v != null && <ProgressBar aria-label={label} value={v} size="sm" color={color} className="w-full"><ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track></ProgressBar>}
   </div>
 );
 const AsyncBody = (p: { ld: boolean; err: string | null; ok: boolean; msg: string; retry: () => void; children: ReactNode }) => (
@@ -129,8 +129,54 @@ export function ExternalQuotasPanel(p: QuotaBase & { error: string | null; showD
   );
 }
 
-export function UsageStatsPopover({ settings, envs, messagesCount }: { settings: P.KuloSettingsView | null; envs: P.EnvNodeDescriptor[]; messagesCount: number }) {
+export function UsageBreakdown({ data }: { data: P.UsageStatsView }) {
   const { t, language } = useI18n();
+  const fmtTok = (n: number) => n.toLocaleString(language, { notation: "compact", maximumFractionDigits: 1 });
+  const background = data.backgroundTurns ?? 0, chats = data.turns - background;
+  const unknown = t("未上报", "Not reported");
+  return (
+    <>
+      <div className="flex items-baseline gap-1.5">
+        {data.totalTokens || !data.turns
+          ? <><strong className="text-2xl font-semibold tabular-nums text-foreground">{fmtTok(data.totalTokens)}</strong>
+            <span className="text-xs text-muted">{data.unreportedTurns ? t("已上报 tokens", "reported tokens") : "tokens"}</span></>
+          : <strong className="text-lg font-semibold text-foreground">{unknown}</strong>}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-muted">
+        <span>{t(`${chats} 轮`, `${chats} turns`)}</span>
+        {background > 0 && <span>{t(`后台 ${background} 次`, `${background} background`)}</span>}
+        {data.cacheHitRate != null && <span>{t(`缓存命中 ${(data.cacheHitRate * 100).toFixed(1)}%`, `Cache hit ${(data.cacheHitRate * 100).toFixed(1)}%`)}</span>}
+      </div>
+      {!!data.models.length && <>
+        <Separator />
+        <div className="scrollbar flex max-h-44 flex-col gap-2.5 overflow-y-auto">
+          {data.models.map((m, i) => {
+            const name = m.provider === "local-managed" ? t("本机托管", "Local runtime")
+              : m.connectionName || m.provider || t("未知连接", "Unknown connection");
+            const source = m.source === "background" ? t("后台", "Background") : t("对话", "Chat");
+            const model = m.model || t("未知模型", "Unknown model");
+            const label = `${name} · ${source} · ${model}`;
+            const share = m.totalTokens > 0 && data.totalTokens > 0 ? m.totalTokens / data.totalTokens * 100 : undefined;
+            return <BarRow key={`${m.connectionId ?? m.provider}/${model}/${m.source}/${i}`} label={t(`${label} 用量占比`, `${label} usage share`)}
+              v={share}
+              l={<span className="min-w-0 wrap-anywhere">
+                <span className="font-medium text-foreground">{name}</span>
+                <span className="text-muted"> · {source}</span>
+                <span className="block font-mono text-muted">{model}</span>
+              </span>}
+              r={<span className="shrink-0 text-right tabular-nums text-muted">
+                {share == null ? unknown : fmtTok(m.totalTokens)}
+                {share != null && !!m.unreportedTurns && <span className="block">{t(`${m.unreportedTurns} 次未上报`, `${m.unreportedTurns} unreported`)}</span>}
+              </span>} />;
+          })}
+        </div>
+      </>}
+    </>
+  );
+}
+
+export function UsageStatsPopover({ settings, envs, messagesCount }: { settings: P.KuloSettingsView | null; envs: P.EnvNodeDescriptor[]; messagesCount: number }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"usage" | "quota">("usage");
   const [range, setRange] = useState<"today" | "7" | "30">("today");
@@ -198,32 +244,12 @@ export function UsageStatsPopover({ settings, envs, messagesCount }: { settings:
 
   const qList = q.quotaView?.items ?? clients;
   const showDev = envs.filter((e) => e.executionKind !== "native-device").length > 1 || new Set(qList.map((i) => i.kind)).size < qList.length;
-  const fmtTok = (n: number) => n.toLocaleString(language, { notation: "compact", maximumFractionDigits: 1 });
   const uLbl = t("使用统计", "Usage");
-  const d = usage.data;
+  const d = usage.data?.range === range ? usage.data : null;
   const usageBody = d && (
     <>
       {usage.error && <span role="alert" className="text-xs text-danger">{usage.error}</span>}
-      <div className="flex items-baseline gap-1.5">
-        <strong className="text-2xl font-semibold tabular-nums text-foreground">{fmtTok(d.totalTokens)}</strong><span className="text-xs text-muted">tokens</span>
-      </div>
-      <div className="flex items-center gap-4 text-xs tabular-nums text-muted">
-        <span>{t(`${d.turns} 轮`, `${d.turns} turns`)}</span>
-        {d.cacheHitRate != null && <span>{t(`缓存命中 ${(d.cacheHitRate * 100).toFixed(1)}%`, `Cache hit ${(d.cacheHitRate * 100).toFixed(1)}%`)}</span>}
-      </div>
-      {!!d.models.length && (
-        <>
-          <Separator />
-          <div className="scrollbar flex max-h-44 flex-col gap-2.5 overflow-y-auto">
-            {d.models.map((m) => (
-              <BarRow key={`${m.provider ?? ""}/${m.model}`} label={t(`${m.model} 用量占比`, `${m.model} usage share`)}
-                v={Math.max(4, d.totalTokens ? Math.round((m.totalTokens / d.totalTokens) * 100) : 0)}
-                l={<span className="truncate font-mono text-foreground" title={[m.provider, m.model].filter(Boolean).join(" / ")}>{m.model}</span>}
-                r={<span className="shrink-0 tabular-nums text-muted">{fmtTok(m.totalTokens)}</span>} />
-            ))}
-          </div>
-        </>
-      )}
+      <UsageBreakdown data={d} />
     </>
   );
   const usageSec = (

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, backup } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { backupDatabase, isPlainDatabase, migrateLegacyDatabases, openDatabase } from "./core/protected-sqlite.js";
+import { KEY_RECORD } from "./data-key.js";
 import { errCode, kset, safeInt } from "./capability-helpers.js";
 import { isRecord } from "./core/validation.js";
 import { KULO_STATE_VERSION as VER } from "./state.js";
@@ -10,7 +12,7 @@ type VerDoc = { version: number; preparedAt: number; backupFile?: string };
 const BAK = `backups/kulo-before-state-v${VER}.sqlite`;
 const OK_BAK = new Set(["backups/kulo-before-state-v2.sqlite", BAK]);
 const WIN_RETRY = kset("EPERM EBUSY EACCES");
-const mkDb = (f: string) => new DatabaseSync(f, { readOnly: true });
+const mkDb = (f: string) => openDatabase(f, { readOnly: true });
 function badMarker(): never { throw new Error("Invalid Kulo state storage version marker"); }
 function renW(tmp: string, dst: string) {
   const max = process.platform === "win32" ? 5 : 1;
@@ -53,10 +55,15 @@ function chkBak(f: string) {
   } finally { db.close(); }
 }
 
-export async function prepareStateStorage(dir: string) {
+export async function prepareStateStorage(dir: string, options: { preflight?: boolean } = {}) {
   const mp = path.join(dir, "state-version.json");
   const dp = path.join(dir, "kulo.sqlite");
   const marker = rdV(mp);
+  // The desktop updater runs before unlock. Validate the version marker but
+  // defer protected pages to the Hub's single-owner, authenticated startup.
+  if (options.preflight && (fs.existsSync(path.join(dir, KEY_RECORD)) ||
+    (fs.existsSync(dp) && fs.statSync(dp).size > 0 && !isPlainDatabase(dp)))) return;
+  await migrateLegacyDatabases(dir);
   const src = fs.existsSync(dp) && fs.statSync(dp).size > 0 ? mkDb(dp) : undefined;
   try {
     const dbVer = src ? chkDb(src) : 0;
@@ -67,7 +74,7 @@ export async function prepareStateStorage(dir: string) {
       if (fs.existsSync(bp)) chkBak(bp);
       else await wrW(bp, async (tmp) => {
         fs.writeFileSync(tmp, "", { flag: "wx", mode: 0o600 });
-        await backup(src, tmp);
+        await backupDatabase(dp, tmp);
         chkBak(tmp);
       });
     }

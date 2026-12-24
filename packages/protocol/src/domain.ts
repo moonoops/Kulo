@@ -49,16 +49,19 @@ export interface LiveContextState {
 }
 export type TopicCompactResult = { compacted: true; taskId: number } | { compacted: false; reason: "nothing_to_compact" };
 
-export interface TopicActivity { busy: boolean; queuedCount: number; lastAssistantMessageId?: number }
+export interface TopicActivity { busy: boolean; queuedCount: number; lastAssistantMessageId?: number; lastAssistantMessageAt?: number }
 
 export type MainSessionNotificationKind = "reply_completed" | "attention_required" | "run_failed" | "assistant_alert";
 export interface MainSessionNotificationEvent {
   id: string; kind: MainSessionNotificationKind; topicId: string; topicTitle?: string; summary?: string;
   urgency?: "normal" | "high" | "critical"; soundOverride?: boolean; breakthroughForeground?: boolean;
   privateContext?: boolean; dedupeKey?: string; createdAt: number;
+  /** Creation time of the reply, which can precede notification delivery. */
+  messageAt?: number;
 }
 
 export interface TopicSummary {
+  collaboration?: import("./collaboration.js").TopicCollaboration;
   id: string; conversationId: number; title: string;
   assistant?: TopicAssistant; assistantRevision?: number;
   master?: boolean; pinned?: boolean; archived?: boolean; archivedFromRoot?: boolean; draft?: boolean;
@@ -72,9 +75,13 @@ export interface DispatchCardMeta { actionLabel: string; ticketId: string; title
 
 export interface UsageModelItem {
   model: string; totalTokens: number; turns: number; provider?: string;
+  connectionId?: string; connectionName?: string; source?: "conversation" | "background"; unreportedTurns?: number;
   inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; cacheHitRate?: number;
 }
-export interface UsageStatsView { range: "today" | "7" | "30"; totalTokens: number; turns: number; cacheHitRate?: number; models: UsageModelItem[] }
+export interface UsageStatsView {
+  range: "today" | "7" | "30"; totalTokens: number; turns: number; cacheHitRate?: number; models: UsageModelItem[];
+  backgroundTurns?: number; unreportedTurns?: number;
+}
 export interface SlotSummary { used: number; max: number; queuedCount: number }
 
 export interface EnvNodeDescriptor {
@@ -97,12 +104,17 @@ export interface ChatAttachment {
   captions?: import("./protocol.js").MediaCaptionTrack[];
 }
 
-export interface ChatReplyReference { messageId: number; role: "user" | "assistant" | "dispatch"; text: string; excerpt?: boolean }
+export interface ChatReplyReference {
+  messageId: number; role: "user" | "assistant" | "dispatch"; text: string; excerpt?: boolean;
+  /** Display only. The Hub resolves attribution from the referenced message. */
+  authorName?: string;
+}
 export type ToolActionCategory = "read" | "write" | "confirm" | "other";
 export type ToolActionStatus = "running" | "ok" | "error" | "awaiting_confirm";
 export interface ToolActionMeta { category: ToolActionCategory; labelKey: string; targetLabel?: string; status: ToolActionStatus; errorBrief?: string }
 
 export interface ChatDisplayItem {
+  author?: import("./collaboration.js").WorkspaceAuthor;
   id: number; responseId?: number; requestId?: string; submissionId?: number;
   delivery?: "queued" | "paused"; voiceCallId?: string;
   voiceSummary?: import("./protocol.js").VoiceCallSummaryView;
@@ -119,6 +131,8 @@ export interface ChatDisplayItem {
 }
 
 export interface LiveStreamState {
+  author?: import("./collaboration.js").WorkspaceAuthor;
+  workspaceTurnId?: string;
   busy: boolean; responseId?: number; streamingText?: string; streamingThinking?: string;
   activeTools: Array<{ callId: string; name: string; outputTail?: string; actionMeta?: ToolActionMeta }>;
   queuedCount: number; retrying?: { attempt: number; at: number };
@@ -159,6 +173,26 @@ export const isKuloUploadedAvatarUrl = (value: unknown): value is string =>
   typeof value === "string" && KULO_AVATAR_UPLOAD_RE.test(value);
 export const extractKuloAvatarUploadId = (value: unknown): string | undefined =>
   typeof value === "string" ? KULO_AVATAR_UPLOAD_RE.exec(value)?.[1] : undefined;
+
+export interface KuloAvatarCatalogItem {
+  id: string;
+  style: string;
+  labelZh: string;
+  labelEn: string;
+  url: string;
+  sha256: string;
+  bytes: number;
+  width?: number;
+  height?: number;
+}
+
+export interface KuloAvatarCatalogResponse {
+  version: string;
+  defaultUserAvatar: string;
+  pickerCatIds: string[];
+  legacyAliases: Record<string, string>;
+  avatars: KuloAvatarCatalogItem[];
+}
 
 export interface PresentationConfig {
   agentName: string;
@@ -326,12 +360,13 @@ export interface DiscoverModelsResponse {
 export interface ProviderCatalogItem {
   id: string; name: string; builtin: boolean; preset?: string; isGateway?: boolean; baseUrl?: string;
   api?: CustomProviderApi; vertexProject?: string; vertexLocation?: string;
-  supportsApiKey: boolean; supportsOAuth: boolean; oauthName?: string; oauthLoginLabel?: string;
+  supportsApiKey: boolean; supportsOAuth: boolean; oauthProviderId?: string; oauthName?: string; oauthLoginLabel?: string;
   authenticated: boolean; authType?: "api_key" | "oauth"; authSource?: string; supportsModelDiscovery?: boolean;
   modelCatalogSource?: "remote" | "configured" | "preset" | "official-documentation";
   configuredModels?: ProviderModelItem[]; models: ProviderModelItem[];
 }
 
+export interface ProviderOAuthOptions { create?: boolean; name?: string }
 export interface OAuthPromptOptionView { id: string; label: string; description?: string }
 export interface OAuthPromptView { id: string; type: "text" | "secret" | "select" | "manual_code"; message: string; placeholder?: string; options?: OAuthPromptOptionView[] }
 export interface OAuthSessionView {

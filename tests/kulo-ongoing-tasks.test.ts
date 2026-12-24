@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
 import { assertOngoingWakeCurrent, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { createHubFixture, seedKuloTicket, textTurn, type ScriptedFn } from "./helpers/hub-harness.js";
+import { allToolResults, allToolResultsText, createHubFixture, seedKuloTicket, sendAndWait, textTurn, toolResultText, toolTurn, type ScriptedFn } from "./helpers/hub-harness.js";
 
 const endpoint = "/api/ongoing-tasks";
 const at = (day: number, hour = 10, minute = 0) => Date.UTC(2026, 1, day, hour, minute);
@@ -60,6 +60,148 @@ async function setup(held?: Promise<void>) {
 afterEach(() => vi.useRealTimers());
 
 describe("ongoing tasks", () => {
+  it("lets Orchestrator create both kinds of reminder in direct chat, then asks the owner before pausing the selected set", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(at(2, 8));
+    const until = at(2, 13);
+    const discover = (query: string) => toolTurn("tool_search", { query, limit: 1 }, "find-" + query);
+    const replies = [
+      discover("kulo_main_checkin"),
+      toolTurn("kulo_main_checkin", { action: "create", domain: "general", title: "工作日报", instruction: "整理日报",
+        delivery: "always", schedule_kind: "daily", hour: 9, minute: 0, timezone: "UTC" }, "daily"),
+      discover("kulo_assistant_watch"),
+      toolTurn("kulo_assistant_watch", { action: "create", label: "工作发布", mode: "continuous",
+        apps: ["com.example.work"], keywords: ["发布"], bind_current_topic: true }, "watch"),
+      textTurn("已登记。"),
+      toolTurn("kulo_service", { service: "orchestrator", action: "list" }, "list"),
+    ];
+    const { hub, scripted } = await createHubFixture({
+      enableLocalEnv: false,
+      respond: (ctx, call) => {
+        if (call.role === "ambient") return "工作提醒";
+        if (replies.length) return replies.shift()!;
+        const results = allToolResults(ctx, "kulo_service");
+        if (results.length !== 1 || results[0]!.isError) return "等待用户确认。";
+        const { tasks } = JSON.parse(toolResultText(results[0])) as OngoingTaskListResponse;
+        const changes = tasks.filter(t => t.title.startsWith("工作")).map(({ id, version }) => ({ id, version }));
+        return toolTurn("kulo_service", {
+          service: "orchestrator", action: "pause_until", plan_json: JSON.stringify({ changes, until }),
+        }, "pause-until");
+      },
+    });
+    const lark = vi.spyOn(hub.larkConnector, "status").mockResolvedValue({
+      enabled: false, cliAvailable: false, selectedProfiles: [], profiles: [],
+    });
+    await hub.harness.commit(async tx => { (await tx.doc(AssistantDoc)).enabled = true; }, BG);
+    const planner = (await hub.collaboration.listAgents()).find(a => a.id === "orchestrator")!;
+    const topicId = planner.topicId;
+    const conversationId = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![topicId]!.conversationId;
+    await hub.mainCheckins.create({
+      topicId: "root", boundConversationId: Number(hub.rootConversation.id), domain: "general", enabled: true,
+      title: "家庭提醒", instruction: "提醒家务", schedule: { kind: "daily", hour: 20, minute: 0, timezone: "UTC" },
+    });
+    const rows = async () => (await hub.ongoingTasks.list()).tasks;
+    const work = async () => (await rows()).filter(t => t.title.startsWith("工作"));
+    const trace = () => scripted!.calls.map(c => allToolResultsText(c.ctx).slice(-600)).join("\n");
+    await sendAndWait(hub, "每天九点整理工作日报，再关注工作应用的发布消息，提醒发到这里。", { topicId, requestId: "direct-create" });
+    lark.mockRestore();
+    expect((await work()).map(t => t.source).sort(), trace()).toEqual(["checkin", "watch"]);
+    expect((await work()).every(t => t.topicId === topicId && t.enabled)).toBe(true);
+    await sendAndWait(hub, "出差到下午一点，工作提醒都暂停到那时，家庭提醒保留。", { topicId, requestId: "direct-pause" });
+    expect((await work()).every(t => t.enabled), trace()).toBe(true);
+    const cards = (await hub.uiCards.snapshot(conversationId)).filter(c => c.actions.some(a => a.label === "确认"));
+    expect(cards, trace()).toHaveLength(1);
+    const card = cards[0]!;
+    expect(JSON.stringify(card)).toContain("工作日报");
+    expect(JSON.stringify(card)).toContain("工作发布");
+    expect(JSON.stringify(card)).not.toContain("家庭提醒");
+    const decision = await hub.submitUiAction({ cardId: card.cardId, revision: card.revision, values: {},
+      actionId: card.actions.find(a => a.label === "确认")!.id, commandId: "confirm-pause" });
+    expect((await work()).every(t => t.pausedUntil === until && !t.enabled), JSON.stringify(decision)).toBe(true);
+    expect((await rows()).find(t => t.title === "家庭提醒")?.enabled).toBe(true);
+    vi.setSystemTime(until);
+    hub.harness.resume();
+    await vi.waitFor(async () => expect((await work()).every(t => t.enabled)).toBe(true));
+    expect((await work()).find(t => t.source === "checkin")?.nextRunAt).toBe(at(3, 9));
+  }, 15_000);
+
+  it("pauses just the selected work items atomically, then restores their normal schedule without backfilling", async () => {
+    const { hub, daily, watch, row, respond, topic } = await setup();
+    const work = await daily(), feed = await watch();
+    const home = await hub.mainCheckins.create({
+      topicId: topic.id, boundConversationId: topic.conversationId, domain: "general", enabled: true,
+      title: "家中用电", instruction: "查看用量", schedule: { kind: "daily", hour: 21, minute: 0, timezone: "UTC" },
+    });
+    await seedKuloTicket(hub, "offline", "scheduled", {
+      status: "waiting", waiting: { reason: "time", until: at(2), since: Date.now() },
+      schedule: { executeAt: at(2), repeatEverySeconds: 86400, nextRunAt: at(2) },
+    });
+    const until = at(2, 14);
+    const changes = (await Promise.all([row(work.id), row(feed.id), row("scheduled")])).map(({ id, version }) => ({ id, version }));
+    await expect(hub.ongoingTasks.pauseUntil(changes.concat(changes[0]!), until)).rejects.toThrow();
+    await expect(hub.ongoingTasks.pauseUntil(changes, Date.now())).rejects.toThrow();
+    await expect(hub.ongoingTasks.pauseUntil([...changes.slice(0, 2), { ...changes[2]!, version: "stale" }], until)).rejects.toThrow();
+    expect((await row(work.id)).status).toBe("active");
+    expect((await row(feed.id)).status).toBe("active");
+    await hub.ongoingTasks.pauseUntil(changes, until);
+    for (const id of [work.id, feed.id, "scheduled"]) expect(await row(id)).toMatchObject({ status: "paused", pausedUntil: until });
+    expect(await row(home.id)).toMatchObject({ status: "active", nextRunAt: at(2, 21) });
+    vi.setSystemTime(at(2, 11));
+    hub.harness.resume();
+    expect((await row(work.id)).status).toBe("paused");
+    vi.setSystemTime(until);
+    hub.harness.resume();
+    await vi.waitFor(async () => {
+      expect(await row(work.id)).toMatchObject({ status: "active", nextRunAt: at(3, 9) });
+      expect((await row(feed.id)).status).toBe("active");
+      expect(await row("scheduled")).toMatchObject({ status: "active", nextRunAt: at(3) });
+    });
+    expect((await row(home.id)).nextRunAt).toBe(at(2, 21));
+    expect(respond).not.toHaveBeenCalled();
+  });
+
+  it("retains single-occurrence changes across a shorter pause, including an early slot missed during the pause", async () => {
+    const { hub, daily, row, act } = await setup();
+    const d = await daily();
+    await seedKuloTicket(hub, "offline", "early", {
+      status: "waiting", waiting: { reason: "time", until: at(2), since: Date.now() },
+      schedule: { executeAt: at(2), repeatEverySeconds: 86400, nextRunAt: at(2) },
+    });
+    const moved = await act(await row(d.id), "reschedule", { at: at(2, 13) });
+    const early = await act(await row("early"), "reschedule", { at: at(2, 8, 30) });
+    const until = at(2, 8, 45);
+    await hub.ongoingTasks.pauseUntil([moved, early].map(({ id, version }) => ({ id, version })), until);
+    vi.setSystemTime(until);
+    hub.harness.resume();
+    await vi.waitFor(async () => {
+      expect((await row("early")).status).toBe("active");
+      expect((await row(d.id)).status).toBe("active");
+    });
+    expect((await row(d.id)).nextRunAt).toBe(at(2, 13));
+    expect((await row("early")).nextRunAt).toBe(at(3));
+  });
+
+  it("never re-enables a plan changed, cancelled or revoked during a temporary pause", async () => {
+    const { hub, daily, watch, row, act } = await setup();
+    const edited = await daily(), cancelled = await daily(), revoked = await watch();
+    const until = at(2, 12);
+    const changes = (await Promise.all([row(edited.id), row(cancelled.id), row(revoked.id)])).map(({ id, version }) => ({ id, version }));
+    await hub.ongoingTasks.pauseUntil(changes, until);
+    await hub.mainCheckins.update(edited.id, { title: "已修改" });
+    await act(await row(cancelled.id), "cancel");
+    await hub.ongoingTasks.revoke({ source: "lark" });
+    const valid = await daily();
+    const current = await row(valid.id);
+    await hub.ongoingTasks.pauseUntil([{ id: current.id, version: current.version }], until);
+    vi.setSystemTime(until);
+    hub.harness.resume();
+    await vi.waitFor(async () => expect((await row(valid.id)).status).toBe("active"));
+    expect((await row(edited.id)).status).toBe("paused");
+    expect((await row(cancelled.id)).status).toBe("cancelled");
+    expect((await row(revoked.id)).status).toBe("paused");
+    expect((await row(revoked.id)).pausedUntil).toBeUndefined();
+  });
+
   it("edits the original plan, grants exactly one exception, delivers after archiving without reopening, pauses only the selected plan and then revokes by source", async () => {
     const { hub, topic, daily, watch, row, act, list, respond } = await setup();
     const d = await daily(), w = await watch();

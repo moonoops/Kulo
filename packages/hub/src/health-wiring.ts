@@ -145,6 +145,7 @@ export function createHubAppleHealthService(harness: Harness, options: HubAppleH
 }
 
 interface HubHealthExtensionDeps {
+  recurring?: import("./recurring-plan.js").RecurringHost;
   available?: import("./ongoing-plan.js").PlanAuthority;
   getAppleHealth(): AppleHealthService; getHarness(): Harness;
   getRuntimeGates(): Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering"> | undefined;
@@ -157,6 +158,7 @@ interface HubHealthExtensionDeps {
 
 export function createHubHealthExtensions(deps: HubHealthExtensionDeps) {
   const mainCheckins = createMainCheckinScheduler({
+    recurring: deps.recurring,
     get harness() { return deps.getHarness(); },
     isClosed: () => deps.getRuntimeGates()?.isClosed() ?? true,
     isRecovering: () => deps.getRuntimeGates()?.isRecovering() ?? true,
@@ -192,7 +194,7 @@ export function createHubHealthExtensions(deps: HubHealthExtensionDeps) {
   return {
     mainCheckins,
     orchestratorExtensions,
-    registryExtensions: [...orchestratorExtensions, defineExtension({ ...mainCheckins.extension, tasks: [guardedTask] })],
+    registryExtensions: [...orchestratorExtensions, defineExtension({ ...mainCheckins.extension, tasks: [guardedTask, mainCheckins.pauses.task] })],
   };
 }
 

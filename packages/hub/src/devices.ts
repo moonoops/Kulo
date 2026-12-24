@@ -29,7 +29,11 @@ export class DeviceInterconnectionManager {
   readonly #syncs = new Map<string, P.ClusterSyncStatus>();
   #onWrite?: () => void;
   #s: CS.DeviceState;
-  readonly mobilePresence = new MobilePresenceRegistry((id) => this.mobileIdentity(id), () => this.#s.devices.map((d) => d.id));
+  readonly mobilePresence = new MobilePresenceRegistry(
+    (id) => this.mobileIdentity(id), () => this.#s.devices.map((d) => d.id), () => Date.now(),
+    (id) => this.isPersonalClient(id) ? this.hubId : undefined,
+  );
+  isPersonalClient(id: string) { return this.isLocalPrincipal(id) || (this.isActivePairedPrincipal(id) && !this.isSshPrincipal(id)); }
 
   constructor(stateDir: string, env: EnvManager, legacyEnabled = false) {
     this.#file = path.join(stateDir, "devices.json");

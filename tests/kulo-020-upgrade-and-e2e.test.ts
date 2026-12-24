@@ -165,15 +165,13 @@ async function handlePrompt(id, params) {
     const collabRes = await callMcp(ctx.mcp, "kulo_collab_call", {
       request_id: "collab-peer-1", agent_id: peerId, goal: "E2E_PEER_AUDIT verify WAL architecture", mode: "sync_wait",
     });
-    const collabBody = JSON.parse(collabRes?.result?.content?.[0]?.text ?? "{}");
-    const childId = collabBody?.id;
-    if (!childId) throw new Error("Missing collab child ticket: " + JSON.stringify(collabRes).slice(0, 300));
+    if (collabRes?.error?.code !== -32602) throw new Error("A task exposed child delegation");
     await callMcp(ctx.mcp, "kulo_task_report", {
       state: "ready",
-      summary: "Primary delegated " + childId,
-      proposed_facts: [{ title: "WAL Architecture", content: "Event-sourced SQLite WAL verified by E2E peer", category: "architecture" }],
+      summary: "Primary finished independently",
+      proposed_facts: [{ title: "WAL Architecture", content: "Event-sourced SQLite WAL verified by primary", category: "architecture" }],
     });
-    textReply(sid, "Worker A completed with peer delegation.");
+    textReply(sid, "Worker A completed independently.");
     emit({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
     return;
   }
@@ -431,7 +429,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       decisionOptionId: P.RESTART_GATE_CONTINUE_OPTION_ID, commandId: "resume-legacy-1",
     }, "local");
     const failedLegacy = await waitForTicketStatus(hub, "T-0001", "failed");
-    expect(failedLegacy.latestReport?.summary).toContain("0.2.0");
+    expect(failedLegacy.latestReport?.summary).toContain("旧任务没有可核对的执行者");
 
     // Verify user can immediately update mainBrain (Hermes label fix check) and save an API key + send new chat message.
     const rev1 = settingsRes.data.blocks.model.revision;
@@ -474,7 +472,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     expect(settled.messages.some((m) => m.text.includes("Post-upgrade reply ok"))).toBe(true);
   }, 60_000);
 
-  it("2. Loopback HTTP/WS/SSE + KuloEnvAgent external MainBrain & worker MCP collab + proposed_facts + LivingSummary E2E", async () => {
+  it("2. Loopback HTTP/WS/SSE + KuloEnvAgent external MainBrain & member MCP child denial + shared memory isolation + LivingSummary E2E", async () => {
     const dir = useTempDir("kulo-020-e2e-");
     const stateDir = j(dir, "state");
     const envRoot = j(dir, "env-root");
@@ -538,7 +536,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     const sseSnap = JSON.parse(clientSse.data) as Extract<P.HubToClientMessage, { type: "hub.snapshot" }>;
     expect(sseSnap.envs.some((e) => e.id === "env-e2e" && e.online)).toBe(true);
 
-    // Set maxConcurrentWorkers: 1 so collab child runs cleanly right after parent finishes & releases workspace access, and create project.
+    // Set a single slot and create the project.
     let sView = (await api.get<P.KuloSettingsView>("/api/settings")).data;
     await api.post("/api/settings/executor", {
       expectedRevision: sView.blocks.executor.revision,
@@ -586,8 +584,16 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
         },
       },
     });
-    expect(rolesRes.status, JSON.stringify(rolesRes.data)).toBe(200);
-    sView = rolesRes.data.settings;
+    expect(rolesRes.status).toBe(409);
+    expect(rolesRes.data).toMatchObject({ code: "legacy_roles_retired" });
+    const saveMember = (name: string, clientId: string) => hub.collaboration.saveAgent({
+      name, instructions: "Follow E2E workflow", memory: "",
+      assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+        clientId, provider: "acp:acp", modelId: "e2e-model", thinkingLevel: "medium",
+      } },
+    });
+    const primary = await saveMember("Primary", workerConnect.data.clientId);
+    const peer = await saveMember("Peer", peerConnect.data.clientId);
     const mbRes = await api.post("/api/settings/model", {
       expectedRevision: sView.blocks.model.revision,
       value: {
@@ -597,33 +603,22 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     });
     expect(mbRes.status).toBe(200);
 
-    // Exercise external worker MCP roundtrip over real /ws/env: kulo_collab_call -> peer-reviewer -> proposed_facts -> SQLite memory.
+    // Real /ws/env. The selected member can report, but cannot delegate or publish to shared memory.
     const card = await hub.dispatchTicket({
       commandId: "e2e-worker-collab-1",
       title: "E2E Collab & Memory",
-      goal: "E2E_PRIMARY_WORKER [PEER=peer-reviewer] run peer audit and commit fact",
+      goal: `E2E_PRIMARY_WORKER [PEER=${peer.id}] verify access and report findings`,
       scope: "**",
-      role: "worker-a",
+      memberId: primary.id,
       projectId,
     });
     const doneCard = await waitForTicketStatus(hub, card.id, "ready", { timeoutMs: 25_000 });
-    const childId = /Primary delegated (T-\d+)/.exec(doneCard.latestReport?.summary ?? "")?.[1];
-    expect(childId).toBeTruthy();
-    const childCard = await waitForTicketStatus(hub, childId!, "ready", { timeoutMs: 25_000 });
-    expect(childCard.role).toBe("peer-reviewer");
-    expect(childCard.latestReport?.summary).toContain("Peer audit passed cleanly");
-
-    const recalled = await waitFor(async () => {
-      const hits = await hub.memoryRuntime.builtinMemory.store.recall("Event-sourced SQLite WAL", {
-        callerRole: "orchestrator",
-        bank: "shared",
-        projectId,
-        scopeFilter: "project",
-        limit: 5,
-      });
-      return hits.length ? hits : false;
-    }, 10_000);
-    expect(recalled.some((h) => h.content.includes("Event-sourced SQLite WAL verified by E2E peer"))).toBe(true);
+    expect(doneCard.latestReport?.summary).toContain("Primary finished independently");
+    const board = await hub.getBoardSnapshot();
+    expect(board.tickets.map(t => t.id)).toEqual([card.id]);
+    const executed = (await hub.harness.snapshot(KuloStateDoc))!.tickets[card.id]!;
+    expect(executed.memberExecution).toMatchObject({ memberId: primary.id, mode: "delegated" });
+    expect(executed.externalExecution?.children ?? {}).toEqual({});
 
     // Wait for any worker-relay turn on root to settle before Turn 1, then run Turn 1 -> LivingSummary -> Turn 2.
     await waitForTopicSettled(hub, "root", () => true, 15_000).catch(() => {});
@@ -684,6 +679,10 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     );
     const ack3 = turn3.messages.find((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|"));
     expect(ack3?.text).toContain("TURN3_ACK|seedHasAlpha=true");
+    const recalled = await hub.memoryRuntime.builtinMemory.store.recall("Event-sourced SQLite WAL", {
+      callerRole: "orchestrator", bank: "shared", projectId, scopeFilter: "project", limit: 5,
+    });
+    expect(recalled.some(h => h.content.includes("Event-sourced SQLite WAL verified by primary"))).toBe(false);
   }, 60_000);
 
   it("3. Built CLI --help/--version + live installed agent detect/posture/warm-pool/probe smoke", async () => {
@@ -796,8 +795,8 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
           type: "detection",
           detection: {
             kind: "codex", installed: true, authenticated: true, executable: "/usr/local/bin/codex",
-            version: "0.175.0", models: codexModels,
-            capabilities: { resume: true, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" },
+            version: "0.175.0", models: codexModels, accountRef: "b".repeat(64),
+            capabilities: { mainBrain: true, resume: true, cancel: true, models: true, permissions: true, collaboration: true, terminalEvidence: "native" },
           },
         };
       }
@@ -809,7 +808,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
         return {
           type: "run",
           run: {
-            runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "codex",
+            id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: "codex", confirmedModelId: req.modelId,
             state: failed ? "failed" : "completed", text: failed ? "" : (nonceMatch?.[0] ?? ""),
             error: failed ? "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." : undefined,
             permissions: [],
@@ -841,21 +840,16 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     expect(throwRes.data.code).toBe("agent_roundtrip_failed");
     expect(throwRes.data.error).toContain("codex pipe crashed");
 
-    const rolesRev = okRes.data.settings.blocks.roles.revision;
-    const roleUpd = await api.post<{ settings: P.KuloSettingsView }>("/api/settings/roles", {
-      expectedRevision: rolesRev,
-      value: {
-        ...okRes.data.settings.blocks.roles.value,
-        "codex-worker": {
-          id: "codex-worker", label: "Codex Worker", whenToUse: "Run codex tasks", prompt: "Follow rules",
-          enabled: true, readOnly: false, allowSubagents: false, externalClientId: okRes.data.clientId,
-        },
-      },
+    runBehavior = "echo";
+    const selected = okRes.data.settings.externalClients![okRes.data.clientId]!.models.find(m => m.isDefault)!;
+    const coder = await hub.collaboration.saveAgent({
+      name: "Coder", instructions: "Follow rules.", memory: "",
+      assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+        clientId: okRes.data.clientId, provider: "acp:codex", modelId: selected.id, thinkingLevel: "medium",
+      } },
     });
-    expect(roleUpd.status, JSON.stringify(roleUpd.data)).toBe(200);
-
     const card = await hub.dispatchTicket({
-      commandId: "codex-dispatch-1", role: "codex-worker", title: "Codex Default Model",
+      commandId: "codex-dispatch-1", memberId: coder.id, title: "Codex Default Model",
       goal: "Verify default model propagated on dispatch", scope: "Regression test",
       envId: localEnvId, executionDomain: "computer",
     });

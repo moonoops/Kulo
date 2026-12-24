@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@kulo/protocol": ["../../packages/protocol/src/index.ts"],
+      "@kulo/env": ["../../packages/env/src/index.ts"],
+      "@kulo/env/local-instance": ["../../packages/env/src/local-instance.ts"],
+      "@kulo/recovery": ["../../packages/recovery/src/index.ts"]
+    }
+  },
+  "include": ["*.ts", "../../packages/hub/src/*.d.ts"]
+}

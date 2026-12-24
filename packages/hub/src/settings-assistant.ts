@@ -540,15 +540,13 @@ export class SettingsAssistant implements DeviceAssistantHost {
   async update(block: P.SettingsBlockName, rawChanges: string, title: string, cmdId: string, callerConvId?: number) {
     const fromMain = await this.#isMainChat(callerConvId);
     return this.#once(cmdId, async () => {
-      const changes = ACT.parseSettingsUpdateChanges(block, rawChanges, this.#h.settings().blocks.roles.value);
+      const changes = ACT.parseSettingsUpdateChanges(block, rawChanges);
       const ctx = fromMain ? undefined : await this.#turn();
       this.#assertWritable(block, ctx?.clientId);
       return this.#q.run(async () => {
         const ms = this.#h.settings().blocks.model;
-        if (block === "model" || block === "roles")
-          ACT.validateSettingsModelChange(block, changes, ms.value, this.#h.settings().blocks.roles.value, await this.#h.providers());
+        if (block === "model") ACT.validateSettingsModelChange(changes, ms.value, await this.#h.providers());
         return this.#commitBlock(block, cmdId, fromMain, callerConvId, ctx?.clientId, (s, doc) => {
-          if (block === "roles" && doc.revisions.model !== ms.revision) throw new Error("模型配置已发生变化，请重新读取设置后重试。");
           const expectedRev = fromMain ? s.mainObservedRevisions?.[String(callerConvId)]?.[block] : s.observedRevisions[block];
           if (expectedRev === undefined) throw new Error("请先读取相关设置再修改。");
           const next = cp(doc[block]) as unknown as Record<string, unknown>;

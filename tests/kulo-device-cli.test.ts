@@ -113,6 +113,7 @@ it("starts the headless host through a symlinked CLI package and serves health",
   const cli = j(dir, "cli"), data = j(dir, "data");
   fs.symlinkSync(path.resolve("packages/cli"), cli, "junction");
   const child = spawn(process.execPath, [
+    "--import", new URL("./helpers/cli-runtime-keystore.mjs", import.meta.url).href,
     j(cli, "dist/headless-host.js"), "--data-dir", data, "--port", "0", "--no-local-env",
   ], { cwd: dir, stdio: "ignore" });
   const exited = once(child, "exit");

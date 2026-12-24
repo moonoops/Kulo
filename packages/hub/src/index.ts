@@ -20,3 +20,4 @@ export { arbitrateCapabilities, type CapabilityArbitrationResult } from "./capab
 export { createCapabilityKernel, type CapabilityKernel, type CapabilityKernelDeps } from "./capability-kernel.js";
 export { LivingSummaryService } from "./living-summary.js";
 export { prepareStateStorage } from "./state-storage.js";
+export { readDataKeyFile } from "./data-key.js";

@@ -35,7 +35,7 @@ const clearEntries = (c: Channel) => {
 };
 
 export function createClientSnapshotPublisher(
-  hub: Pick<KuloHub, "getFullClientSnapshot" | "publishCurrentTopicView" | "getCurrentTicketBoard">,
+  hub: Pick<KuloHub, "getFullClientSnapshot" | "publishCurrentTopicView" | "getCurrentTicketBoard" | "dataProtection">,
   getHubId: () => string, getCluster: () => ClusterClientSummary | undefined,
   getReadCursors: (principalId: string) => Record<string, number> | undefined,
 ): PublishClientSnapshot {
@@ -51,7 +51,7 @@ export function createClientSnapshotPublisher(
           messages: view.messages, live: view.live, historyBefore: view.historyBefore,
           topicActivities: { ...snapshot.topicActivities, [view.topicId]: topicActivity(view.messages, view.live) },
           selectionVersion, supportsPing: true, supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES],
-          deliveryIdentity: { hubId: getHubId(), principalId }, cluster: getCluster(), topicReadAt: getReadCursors(principalId),
+          deliveryIdentity: compact({ hubId: getHubId(), principalId, generation: hub.dataProtection?.generation }), cluster: getCluster(), topicReadAt: getReadCursors(principalId),
         }));
       });
     };

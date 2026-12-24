@@ -1,7 +1,10 @@
+import { DataProtection } from "../data-protection.js";
+import { pauseRestoredAutomation, restorationScope } from "../data-restore-policy.js";
+import { retireUnverifiedContexts } from "../topic-api-handover.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
 import { quarantineReplicaMemory } from "../native-memory-scope.js";
 import { MainBrainStateDoc } from "../main-brain-state.js";
-import { legacyAssistant } from "../topic-assistant.js";
+import { applySettingsWithPrimary, legacyAssistant, migrateWorkspaceModels } from "../topic-assistant.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,11 +14,12 @@ import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-
 import type { Credential, CredentialStore, Models } from "@earendil-works/pi-ai";
 import { Harness, ROOT_CONVERSATION_ID, createRegistry, type Conversation, type ConversationId, type HarnessOptions } from "@earendil-works/pi-durable";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { openDurableStorage } from "./durable-sqlite.js";
 import { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { AgentConfigurationDoc, KuloAgentConfiguration } from "../agent-configuration.js";
 import { AssistantDoc } from "../assistant-state.js";
+import { migrateBackground } from "../specialist-models.js";
 import type { SyncedProviderImageSource } from "../capabilities.js";
 import { observeChatAttachmentGrants } from "../chat-attachment-deliveries.js";
 import { withKuloCompactionModels } from "../compaction-redaction.js";
@@ -57,8 +61,6 @@ import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
 import { compact } from "./validation.js";
 
 const BG = BACKGROUND_CONTEXT;
-const extClientIdOf = (role?: P.RolePreset) => role?.external ? role.externalClientId?.trim() || P.externalClientConnectionId(role.external) : undefined;
-const hasRoleWithClient = (roles: Record<string, P.RolePreset>, cid: string) => Object.values(roles).some((r) => extClientIdOf(r) === cid);
 
 function buildHarnessEnvResolver(params: {
   envManager: EnvManager; mainWorkspaceDir: string; settingsStore: LiveSettingsStore; getProjects: () => KuloProjects;
@@ -118,7 +120,7 @@ export function createConfigServices(d: {
   const { rt, harness, envManager: em, providerManager: pm, redact } = d;
   const settings = () => rt.getSettingsView(), providers = () => rt.listProviders(), bcastCaps = () => rt._broadcastCapabilities();
   const commitAgentOp = async <T extends object>(
-    bucket: "commits" | "clientCommits" | "removals", opKey: string, fp: string, commit: T, conflictMsg: string,
+    bucket: "clientCommits", opKey: string, fp: string, commit: T, conflictMsg: string,
     apply: (doc: Settings.KuloDurableSettings, tx: Parameters<Parameters<typeof harness.commit>[0]>[0]) => Promise<void> | void,
   ) => rt._applyAndEmitSettings(await harness.commit(async (tx) => {
     const doc = await tx.doc(Settings.KuloSettingsDoc), ops = await tx.doc(AgentConfigurationDoc);
@@ -152,7 +154,7 @@ export function createConfigServices(d: {
           ...cloneDurable(doc.model), customProviders: [...(doc.model.customProviders ?? []).filter((i) => i.id !== provider.id), provider],
           ...(defaultModelId ? { defaultProvider: provider.id, defaultModel: defaultModelId, mainBrain: undefined } : {}),
         };
-        Settings.applySettingsBlockUpdate(doc, "model", expectedSettingsRevision, model);
+        await applySettingsWithPrimary(tx, doc, "model", expectedSettingsRevision, model);
         if (apiKey) {
           await d.credentialStore.modify(provider.id, async (cur) => {
             prevCred = cur;
@@ -180,47 +182,9 @@ export function createConfigServices(d: {
     projects: async () => (await d.projects.list(BG)).map((pr) => ({ id: pr.id, name: pr.name, envId: pr.deviceId })),
     request: (id, req) => id === P.HUB_REMOTE_ENV_ID ? rt.remoteAgents.request(req) : em.requestExternalAgent(id, req),
     verifyRoundtrip: (draft, nonce, guard) => d.getExternalClientAdmin().verifyRoundtrip(draft, nonce, guard),
-    saveRole: ({ role, models: roleModels, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("commits", operationKey, fingerprint, commit, "此保存标识已用于其他智能体配置。", (doc) => {
-        const cid = role.externalClientId, oldCid = extClientIdOf(doc.roles[role.id]);
-        const nextRoles = { ...cloneDurable(doc.roles), [role.id]: role };
-        const removeIds = oldCid && oldCid !== cid && !hasRoleWithClient(nextRoles, oldCid) ? [oldCid] : undefined;
-        const client = cid && role.external?.kind === "codex" ? compact({
-          ...role.external, id: cid, accountRef: commit.accountRef, models: roleModels ?? [], updatedAt: Date.now(),
-        }) : undefined;
-        Settings.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, compact({
-          externalAgents: true, clientModels: cid && roleModels ? { [cid]: roleModels } : undefined, removeClientIds: removeIds,
-          upsertClients: client ? { [client.id]: client } : undefined,
-        }));
-      }),
     saveClient: ({ client, expectedRevision, operationKey, fingerprint, commit }) =>
       commitAgentOp("clientCommits", operationKey, fingerprint, commit, "此保存标识已用于另一份客户端连接配置。", (doc) => {
-        Settings.syncExternalClientsInSettings(doc);
-        const wasVerified = Boolean(doc.externalClients?.[client.id]?.verifiedAt);
-        const nextRoles = cloneDurable(doc.roles), binding = Settings.bindingFromExternalClient(client);
-        for (const r of Object.values(nextRoles)) {
-          if (extClientIdOf(r) !== client.id) continue;
-          r.externalClientId = client.id;
-          r.external = cloneDurable(binding);
-          if (!wasVerified && client.verifiedAt && P.isStableExternalAgentBinding(client) && r.enabled === false) r.enabled = true;
-          else if (!client.verifiedAt || !P.isStableExternalAgentBinding(client)) r.enabled = false;
-        }
-        Settings.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, {
-          externalAgents: true, upsertClients: { [client.id]: cloneDurable(client) }, summaryOverride: `连接外部客户端（${client.kind}）`,
-        });
-      }),
-    removeRole: ({ agentId, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("removals", operationKey, fingerprint, commit, "此移除标识已用于另一项操作。", async (doc, tx) => {
-        const oldCid = extClientIdOf(doc.roles[agentId]);
-        if (!oldCid) throw new Settings.SettingsUpdateError(400, "外部智能体不存在。");
-        if (Object.values((await tx.doc(S.KuloStateDoc)).tickets).some((tk) => tk.role === agentId && S.isTicketUnfinished(tk))) {
-          throw new Settings.SettingsUpdateError(409, "请先停止或完成该智能体的未结束任务。");
-        }
-        const roles = { ...cloneDurable(doc.roles) };
-        delete roles[agentId];
-        Settings.applySettingsBlockUpdate(doc, "roles", expectedRevision, roles, compact({
-          externalAgents: true, removeClientIds: !hasRoleWithClient(roles, oldCid) ? [oldCid] : undefined,
-        }));
+        Settings.applyExternalClientUpdate(doc, expectedRevision, client.id, client, "连接外部客户端（" + client.kind + "）");
       }),
   });
   return { modelConfiguration, agentConfiguration };
@@ -349,6 +313,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     }),
   ]);
   rt.assistantActive = Boolean(asst?.enabled || asst?.spark?.enabled || asst?.homeAssistant?.enabled || asst?.lark?.enabled || hasLedger);
+  await rt.specialists.start();
   [hub.ambientModel.start(), hub.homeAssistant.start(), hub.larkConnector.start(), hub.remoteAgents.start(), hub.assistantSorter.recoverUndigested(), hub.assistantLedger.pruneExpiredBodies()]
     .forEach((bg) => void bg.catch(() => {}));
   if (asst?.enabled) hub.envManager.setConnectorConfig({ driverId: "macos-notifications", enabled: true, mutedApps: asst.mutedApps ?? [] });
@@ -448,7 +413,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   if (rt.uploadCleanupTimer) clearInterval(rt.uploadCleanupTimer);
   rt.uploadCleanupTimer = null;
   const closeables: Array<{ close: () => unknown } | undefined> = [
-    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, hub.mainCheckins, hub.appleHealth,
+    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
     rt.androidNotifications, hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
@@ -467,6 +432,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   }
   await rt.topics.stopAllWatches(finish);
   await finish(() => rt.delivery.close());
+  await finish(() => hub.dataProtection?.captureLatestScope(() => hub.harness.commit(restorationScope, withoutAbortSignal(ctx))));
   await finish(() => hub.harness.close(withoutAbortSignal(ctx)));
   for (const tail of [() => hub.history.close(), () => hub.envManager.close(), () => hub.search.close(), () => rt.releaseProxy()]) {
     await finish(tail);
@@ -485,21 +451,26 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
     const nodeId = hc?.localNodeId && hc.localNodeId !== "local" ? hc.localNodeId : RG.resolveBootGateLocalNodeId(hub.config.stateDir, hub.config.localEnvId);
     await finish(() => RG.recordGracefulShutdown(hub.config.stateDir, nodeId, rt.bootGate.bootId));
   }
+  await finish(() => hub.dataProtection?.close());
   await finish(() => rt.stateOwner.close());
   if (errors.length) throw new AggregateError(errors, "关闭 Kulo 时部分资源未能正常退出。");
 }
 
 export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOptions, ctx: Context, createRuntime: (p: HubRuntimeInit) => T): Promise<T> {
   const releaseProxy = retainEnvironmentProxy();
+  let dataProtection: DataProtection | undefined;
   let stateOwner: HubStateOwner | undefined, hostRef: T | null = null;
   let partialEnv: EnvManager | undefined, partialCm: KuloConnections | undefined, closePartialStorage: (() => Promise<void>) | undefined;
   try {
     const config = resolveHubConfig(init.config);
     stateOwner = HubStateOwner.acquire(config.stateDir);
+    if (!init.storage) dataProtection = await DataProtection.open(config.stateDir, init.dataProtection);
     const bootGate = RG.recordBootStart(config.stateDir, RG.resolveBootGateLocalNodeId(config.stateDir, config.localEnvId));
     if (!init.storage) await prepareStateStorage(config.stateDir);
 
-    const vault = init.connectionVault ?? init.connectionManager?.localVault ?? new LocalConnectionVault({ stateDir: config.stateDir });
+    const vault = init.connectionVault ?? init.connectionManager?.localVault ?? new LocalConnectionVault({
+      stateDir: config.stateDir, keyStore: init.dataProtection !== true ? init.dataProtection?.keyStore : undefined,
+    });
     const cm = init.connectionManager ?? new KuloConnections({ stateDir: config.stateDir, vault });
     partialCm = cm;
     await cm.initialize();
@@ -610,9 +581,12 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     );
     pm?.syncProviders(config.model, config.roles);
 
-    const rawStorage = init.storage ?? (await openNodeSqliteStorage(path.join(config.stateDir, "kulo.sqlite")));
+    const rawStorage = init.storage ?? (await openDurableStorage(path.join(config.stateDir, "kulo.sqlite")));
     closePartialStorage = () => rawStorage.close(BG);
-    const storage = wrapRedactedStorage(rawStorage, redact, { ...sealing, onCommit: () => hostRef?._notifyClusterDirty("sqlite") });
+    const storage = wrapRedactedStorage(rawStorage, redact, { ...sealing, onCommit: () => {
+      dataProtection?.invalidateLatestScope();
+      hostRef?._notifyClusterDirty("sqlite");
+    } });
     const images = await createNodePiImages();
     const identityFiles = new KuloIdentityFiles(
       () => ({ directory: ss.getIdentityDir(), directoryRevision: ss.getIdentityDirectoryRevision() }),
@@ -647,10 +621,15 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     for (const p of Object.values(projects?.projects ?? {})) assertProjectDataPolicy(p.dataPolicy);
 
     const hasGwCred = Boolean(await credStore.read(KULO_GATEWAY_PROVIDER_ID)), failover = hasFailoverTrustGuard(config.stateDir);
+    let unverifiedRestore = false;
+    let legacySorter: P.TopicAssistant | undefined;
     const hydrated = await harness.commit(async (tx) => {
       const stateDoc = await tx.doc(S.KuloStateDoc), doc = await tx.doc(Settings.KuloSettingsDoc);
+      const existing = Boolean(doc.initialized);
+      if (dataProtection?.restored) unverifiedRestore = !dataProtection.latestScope || dataProtection.latestScope !== await restorationScope(tx);
       Settings.hydrateSettingsFromConfig(doc, config, { hasGatewayCredential: hasGwCred });
-      if (failover && doc.executor.executionTrustMode === "trusted") {
+      if (dataProtection?.restored) await pauseRestoredAutomation(tx, unverifiedRestore);
+      if ((failover || dataProtection?.restored) && doc.executor.executionTrustMode === "trusted") {
         doc.executor.executionTrustMode = "sandboxed";
         doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
       }
@@ -658,12 +637,22 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       const bindings = await tx.doc(MainBrainStateDoc);
       for (const [cid, binding] of Object.entries(bindings.sessions ?? {})) {
         const topic = stateDoc.topics?.[stateDoc.conversationToTopic?.[cid] ?? ""];
-        if (!topic || topic.assistant || topic.deletedAt || topic.conversationId !== Number(cid)) continue;
+        if (!topic || topic.deletedAt || topic.conversationId !== Number(cid)) continue;
+        const current = topic.assistant?.mainBrain;
+        if (topic.assistant && (!current || current.clientId)) continue;
         const prior = legacyAssistant(binding, doc);
-        if (prior) topic.assistant = cloneDurable(prior);
+        if (current) {
+          if (prior?.mainBrain?.provider === current.provider) current.clientId = binding.clientId;
+        } else {
+          // An unresolved native session cannot safely inherit a different provider.
+          topic.assistant = prior ? cloneDurable(prior) : { defaultModel: "", thinkingLevel: "off" };
+        }
       }
-      const paused = await quarantineReplicaMemory(tx, fs.existsSync(path.join(config.stateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)));
+      migrateWorkspaceModels(stateDoc, doc, existing);
+      legacySorter = await migrateBackground(tx, doc, unverifiedRestore || failover);
+      const paused = await quarantineReplicaMemory(tx, unverifiedRestore || fs.existsSync(path.join(config.stateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)));
       ext.memoryRuntime.builtinMemory.setFailoverPaused(paused);
+      if (unverifiedRestore) await retireUnverifiedContexts(tx);
       return cloneDurable(doc) as Settings.KuloDurableSettings;
     }, ctx);
     if (failover) clearFailoverTrustGuard(config.stateDir);
@@ -691,28 +680,37 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     await rootConversation.configure(rootAgent, ctx);
 
     const runtime = createRuntime({
-      releaseProxy, stateOwner, config, envManager: em, harness, rootConversation, identityFiles, uploads,
+      releaseProxy, stateOwner, dataProtection, config, envManager: em, harness, rootConversation, identityFiles, uploads,
       providerId, models, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss,
       connectionManager: cm, credentialStore: credStore, ext,
       voiceAsr: init.voiceAsr, voiceOpenLive: init.voiceOpenLive, watchdogCheckIntervalMs: init.watchdogCheckIntervalMs ?? 30_000,
       ...compact({
         watchdogStallMsOverride: init.watchdogStallMsOverride,
+        materialSelector: init.materialSelector,
         remoteAgentFetch: init.remoteAgentFetch,
         remoteAgentAllowPrivateNetwork: init.remoteAgentAllowPrivateNetwork,
       }), bootGate, bootWasFailover: failover,
       kuloScrubDigest: scrubDigest, hasCustomStorage: Boolean(init.storage),
     });
     hostRef = runtime;
+    await runtime._rt.topics.collaboration.ensureSystemAgents(ctx, legacySorter);
+    runtime._rt.specialists.bind();
+    if (failover || dataProtection?.restored) {
+      await runtime._rt.specialists.evolver.invalidateGrants();
+      await runtime._rt.specialists.cards.invalidateGrants();
+    }
+    await runtime._rt.topics.collaboration.refreshFollowingAgents(ctx);
     await completeStartup(runtime, ctx, {
-      rootConversation, bootGate, bootWasFailover: failover, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
+      rootConversation, bootGate, bootWasFailover: failover || unverifiedRestore, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
       computeMemScrubDigest: async () => !init.storage ? computeScrubSecretsDigest(cm.knownSecrets, vault) : undefined,
     });
     if (runtime._rt.mainBrain?.runner.isActiveForSettings()) {
       void runtime._rt.mainBrain.runner.prewarm().catch(() => {});
     }
+    dataProtection?.ready();
     return runtime;
   } catch (error) {
-    const cleanup = hostRef ? [() => hostRef!.close(BG)] : [closePartialStorage, () => partialEnv?.close(), () => partialCm?.close(), releaseProxy, () => stateOwner?.close()];
+    const cleanup = hostRef ? [() => hostRef!.close(BG)] : [closePartialStorage, () => partialEnv?.close(), () => partialCm?.close(), releaseProxy, () => dataProtection?.close(), () => stateOwner?.close()];
     const failures = [error];
     for (const action of cleanup) {
       try {

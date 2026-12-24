@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import * as P from "@kulo/protocol";
 import { compact, readNonEmptyString as nonEmpty } from "./core/validation.js";
-import { ticketHandoff } from "./ticket-handoff.js";
+import { isStagedDraft, ticketHandoff } from "./ticket-handoff.js";
 import { clampTicketCardReport } from "./report-overflow.js";
 
 export const cloneDurable = <T>(val: T): T => JSON.parse(JSON.stringify(val)) as T;
@@ -60,7 +60,7 @@ export const resolveTicketExecMode = (
   t: Readonly<P.TicketRecord>,
 ): P.ExecutionTrustMode => P.resolveEffectiveExecutionMode({
   hubTrustMode: env.getExecutionTrustMode(), descriptor: env.getEnvDescriptor(t.envId),
-  isLocal: env.isLocalEnv(t.envId), requireOsIsolation: Boolean(t.readOnly || t.workspaceStaging?.mode === "staged"),
+  isLocal: env.isLocalEnv(t.envId), requireOsIsolation: Boolean((t.memberExecution && !t.externalExecution) || t.readOnly || t.workspaceStaging?.mode === "staged"),
 });
 
 export interface WorkerModelSelection { provider?: string; modelId: string; thinkingLevel: P.ThinkingEffort; }
@@ -111,11 +111,11 @@ export function toTicketCardView(
   clients?: Record<string, P.ExternalClientConnection>, subagentSummary?: P.TicketSubagentSummary,
 ): P.TicketCardView {
   const ext = t.externalExecution;
-  const directId = P.parseDirectExternalClientRoleId(t.role);
+  const directId = t.memberExecution ? undefined : P.parseDirectExternalClientRoleId(t.role);
   const dc = directId ? clients?.[directId] : undefined;
   const directLabel = dc ? P.externalClientDisplayName(dc)
     : directId && ext ? P.externalClientDisplayName({ kind: ext.binding.kind, agentRef: ext.binding.agentRef }) : undefined;
-  const roleLabel = roles[t.role]?.label ?? directLabel ?? P.resolveRolePresetFromPool(roles, t.role).preset?.label ?? t.role;
+  const roleLabel = t.memberExecution?.name ?? roles[t.role]?.label ?? directLabel ?? P.resolveRolePresetFromPool(roles, t.role).preset?.label ?? t.role;
   const externalClientId = ext
     ? (ext.clientId ?? t.quotaPause?.externalClientId ?? directId ?? nonEmpty(roles[t.role]?.externalClientId) ?? P.externalClientConnectionId(ext.binding))
     : undefined;
@@ -136,7 +136,8 @@ export function toTicketCardView(
       : ext?.confirmedModelId || (t.delegation ? undefined : ext?.modelId || undefined),
     resultDelivery: ticketResultDelivery(t),
     modelEscalation: t.modelEscalation ? { ...t.modelEscalation, escalatedModel: { ...t.modelEscalation.escalatedModel } } : undefined,
-    pendingWorkspaceApply: hasPendingWorkspaceApply(t) ? true : undefined,
+    pendingWorkspaceApply: hasPendingWorkspaceApply(t) && !isStagedDraft(t) ? true : undefined,
+    stagedDraft: isStagedDraft(t) || undefined,
     pendingExternalPermission,
     subagentSummary: subagentSummary && subagentSummary.total > 0 ? subagentSummary : undefined,
     androidDeviceIds: t.androidDeviceIds?.length ? [...t.androidDeviceIds] : undefined,

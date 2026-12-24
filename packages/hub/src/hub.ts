@@ -20,6 +20,7 @@ import { bindPresentationAvatarUploads } from "./presentation-avatar.js";
 import { buildRecentWorkSnapshot } from "./task-boards.js";
 import * as S from "./settings.js";
 import { KuloStateDoc } from "./state.js";
+import { applySettingsWithPrimary } from "./topic-assistant.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import type { HubDeviceController } from "./tools-devices.js";
 import type { OrchestratorController } from "./tools-router.js";
@@ -48,6 +49,11 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   async refreshLiveSettings(c = BG) {
     const next = await this.harness.snapshot(S.KuloSettingsDoc, c);
     if (next) await this._applyLiveSettings(cloneDurable(next) as S.KuloDurableSettings, c);
+  }
+  get collaboration() { return this._rt.topics.collaboration; }
+  async refreshWorkspaceSettings() {
+    await this.refreshLiveSettings();
+    this._emitSettings(this.getSettingsView());
   }
   async migrateLegacyLocalNode(legacyId: string, c = BG) {
     await migrateLegacyLocalReferences(this.harness, legacyId);
@@ -142,7 +148,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
           }
         }
       }
-      const summary = S.applySettingsBlockUpdate(doc, block, expectedRev, value);
+      const summary = await applySettingsWithPrimary(tx, doc, block, expectedRev, value);
       if (block === "presentation") bindPresentationAvatarUploads(this.uploads, doc.presentation, opts?.ownerId);
       return summary;
     });
@@ -180,7 +186,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     if (!this._rt.acceptingNewWork || this._rt.closed) throw new ProjectError(503, "hub_closing", "中枢正在退出，请稍后重试。");
     if (this._rt.handoverBarrierActive && m.type !== "chat.abort") throw new ProjectError(503, "cluster_handover_in_progress", "主机正在切换，请稍候。");
     DR.validateReliableClientMessage(m);
-    const intent = DR.clientDeliveryIntent(m, pid);
+    const intent = DR.clientDeliveryIntent(m, pid, source);
     if (m.type === "assistant.item_action") {
       const res = await this.assistantCoordinator.performItemAction({ itemId: m.itemId, expectedRevision: m.expectedRevision, action: m.action, intent, context: c });
       return { ...res.ack, ...(res.deduplicated ? { deduplicated: true } : {}) };
@@ -190,7 +196,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
       const tid = m.topicId || "root";
       const sub = await this.sendUserMessage(m.content, compact({
         topicId: tid, requestId: m.requestId, attachments: m.attachments, replyTo: m.replyTo, whenBusy: m.whenBusy,
-        targetDeviceId: m.targetDeviceId, expectedConversationId: m.expectedConversationId, expectedAssistantRevision: m.expectedAssistantRevision, principalId: pid, source, deliveryIntent: intent,
+        targetDeviceId: m.targetDeviceId, expectedConversationId: m.expectedConversationId, expectedAssistantRevision: m.expectedAssistantRevision, workspaceMentions: m.workspaceMentions, expectedWorkspaceRevision: m.expectedWorkspaceRevision, principalId: pid, source, deliveryIntent: intent,
       }), c);
       const st = await sub.status(c);
       fb = { topicId: tid, conversationId: Number(st.conversationId), submissionId: Number(st.id), delivery: st.status === "queued" ? "queued" : "accepted" };
@@ -280,7 +286,8 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   setProviderApiKey(pid: string, key: string) { return this.#mutateProviderCred((pm) => pm.setApiKey(pid, key)); }
   logoutProvider(pid: string) { return this.#mutateProviderCred((pm) => pm.logout(pid)); }
   refreshProviderModels(pid: string) { return this._requireProviderManager("Current Models instance does not manage provider credentials").refreshProvider(pid); }
-  startProviderOAuth(pid: string) { return this._requireProviderManager("Current Models instance does not support OAuth login").startOAuthLogin(pid); }
+  renameSubscription(pid: string, name: string) { return this.#mutateProviderCred((pm) => pm.renameSubscription(pid, name)); }
+  startProviderOAuth(pid: string, options?: P.ProviderOAuthOptions) { return this._requireProviderManager("Current Models instance does not support OAuth login").startOAuthLogin(pid, "Kulo", options); }
   getProviderOAuth(sid: string) { return this._rt.providerManager?.getOAuthSession(sid) ?? null; }
   respondProviderOAuth(sid: string, pid: string | undefined, val: string) {
     return this._requireProviderManager("Current Models instance does not support OAuth login").respondOAuthPrompt(sid, pid, val);

@@ -14,11 +14,11 @@ export type HomeCollection = "schedules" | "archives";
 // The Hub and settings assistant keep their original module IDs.
 export const SETTINGS_PAGES = {
   appearance: ["general", "appearance", "通用", "General", "外观 主题 语言 字体 对话样式 气泡 气泡底色 我的资料 头像 约定称呼 用户名 通知 打扰方式 后台运行", "sliders"],
-  profile: ["general", "identity", "助理身份", "Assistant", "称呼 显示名称 身份约定 协作关系 近期工作", "psychology"],
-  memory: ["general", "identity", "记忆", "Memory", "长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排", "memory"],
-  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 默认模型 新话题默认 AI 思考强度 后台模型 云端分拣", "token"],
-  personalBots: ["ai", "workers", "第三方 Personal Agent", "Personal Agents", "个人助理 第三方 Personal Agent Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体", "message"],
-  roles: ["ai", "workers", "角色与运行", "Roles & runtime", "智能体 角色预设 并发 沙箱 运行设置 自动归档", "team"],
+  profile: ["general", "identity", "用户偏好", "User preferences", "个人偏好 USER.md", "psychology"],
+  assistantProfile: ["ai", "identity", "助理身份", "Assistant identity", "称呼 显示名称 身份约定 协作关系 近期工作", "psychology"],
+  memory: ["general", "identity", "数据与记忆", "Data & memory", "备份 恢复 加密 密钥 backup restore key 长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排", "memory"],
+  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 OAuth 账号", "token"],
+  roles: ["ai", "workers", "Agents 管理", "Manage Agents", "智能体 Orchestrator Evolver 角色与运行 角色预设 并发 沙箱 运行设置 自动归档 AGENT.md MEMORY.md 个人助理 第三方 Agent 第三方 Personal Agent Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体", "team"],
   capabilities: ["ai", "capabilities", "工具技能", "Tools & skills", "已连接工具 工具参数 自定义技能 Skills 图像 语音 通话 视频通话 Live 搜索 电脑操控", "tools"],
   connections: ["system", "connections", "服务与凭据", "Services & credentials", "授权凭据 应用 飞书 Apple Health SSH MCP Composio", "key"],
   machines: ["system", "machines", "设备互联", "Devices", "服务与设备 配对 电脑 手机 主备", "devices"],
@@ -32,6 +32,7 @@ export type SettingsPage = keyof typeof SETTINGS_PAGES;
 const LEGACY_PAGE_ALIASES: Readonly<Record<string, SettingsPage>> = {
   defaultAI: "models",
   apps: "models",
+  personalBots: "roles",
   api: "models",
   background: "models",
   history: "memory",
@@ -47,7 +48,7 @@ export const isCollection = (page: SettingsPage): page is HomeCollection => page
 
 export function modulePage(module: SettingsModuleId, intent?: SettingsAssistantEntryIntent["intent"]): SettingsPage {
   if (module === "workers") return "roles";
-  if (module === "identity") return intent === "edit-identity" ? "profile" : "memory";
+  if (module === "identity") return intent === "edit-identity" ? "assistantProfile" : "memory";
   return module;
 }
 
@@ -61,7 +62,7 @@ export function findSettingsPages(query = "") {
   }
   return pages.filter((page) => {
     const [group, , zh, en, aliases] = SETTINGS_PAGES[page];
-    if (!key) return group !== "home";
+    if (!key) return group !== "home" && page !== "assistantProfile";
     const owner = SETTINGS_GROUPS.find((g) => g.id === group);
     const old = SETTINGS_MODULES.find((m) => modulePage(m.id) === page && [m.id, m.title, m.en].some((s) => s.toLowerCase().includes(key)));
     return !!old || [zh, en, aliases, owner?.zh, owner?.en].some((s) => s?.toLowerCase().includes(key));

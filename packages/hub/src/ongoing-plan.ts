@@ -29,6 +29,7 @@ export function watchSources(rule: Pick<AssistantWatchRule, "apps">) {
 export function revisePlan(record: { plan?: OngoingPlanControl }) {
   record.plan ??= { revision: 0 };
   record.plan.revision++;
+  delete record.plan.pausedUntil;
   return record.plan;
 }
 export const reasonText: Record<MainCheckinPausedReason, string> = {

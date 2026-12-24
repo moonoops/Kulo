@@ -7,13 +7,16 @@ import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
+import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { compact } from "./core/validation.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
-import { confirmPendingMainTool, mainSkillBundles, pickRunnerFallbackPermissionChoice, verifyCodexRun, prewarmMainClient, resolveEffectiveMainBrainPosture, routeMainTurn, selectMainClient } from "./main-brain-routing.js";
-export { hasVerifiedExternalWorkers, pickRunnerFallbackPermissionChoice, resolveEffectiveMainBrainPosture } from "./main-brain-routing.js";
+import { confirmPendingMainTool, mainSkillBundles, pickRunnerFallbackPermissionChoice, verifyCodexRun, prewarmMainClient, routeMainTurn, selectMainClient } from "./main-brain-routing.js";
+import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
+export { pickRunnerFallbackPermissionChoice } from "./main-brain-routing.js";
+import { externalChatTools } from "./workspace-context.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
 import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer } from "./main-brain-state.js";
@@ -41,20 +44,22 @@ export interface MainBrainEnqueueInput {
 }
 export type MainBrainToolScope = Pick<Parameters<MainBrainToolHandler>[0], "envId" | "conversationId" | "turnToken" | "runId" | "taskId" | "runEpoch">;
 export interface MainBrainAuthorizedTurn {
+  scopedTools?: string[];
+  markBackgroundDispatch?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
   conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; sourceDeviceId?: string; markPrivateHealth: () => void; assertScope?: () => Promise<void>;
 }
 export interface MainBrainSettingsSlice {
   model: Pick<P.ModelGatewayConfig, "mainBrain" | "defaultProvider" | "defaultModel">;
   executor?: Pick<P.ExecutorSlotsConfig, "executionTrustMode">; executionTrustModeRevision?: number;
-  roles?: Readonly<Record<string, P.RolePreset>>; externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
+  externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
   presentation?: { agentName?: string; userName?: string; language?: string };
   getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
   getSkillBundlePaths?: (kind: P.ExternalAgentKind) => Promise<string[]>;
   resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
 }
 type IdentityDocuments = Array<{ file: string; text: string }>;
-export interface MainBrainRunnerDeps {
+export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
   uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: D.Harness;
   envManager: Pick<EnvManager, "requestExternalAgent" | "getEnvDescriptor" | "listEnvs" | "localEnvId">
@@ -62,12 +67,10 @@ export interface MainBrainRunnerDeps {
   getSettings: () => MainBrainSettingsSlice; ambientModel?: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
   listProjects?: () => Promise<P.ProjectView[]>; getIdentityDocuments?: (projectId?: string) => IdentityDocuments | Promise<IdentityDocuments>;
   getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
-  getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
   getPreferences?: (projectId?: string, query?: string) => Promise<string | undefined>;
   updateLivingSummary?: (input: LivingSummaryTurnInput) => Promise<void>;
-  getSkillBundlePaths?: (kind: P.ExternalAgentKind) => Promise<string[]>;
-  resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
   uploads?: DS.MainBrainUploadReader; onLiveChange: (topicId: string, convId: number) => void;
+  onConversationIdle?: (topicId: string, convId: number) => void;
   materializeImageAttachments?: (envId: string, convId: number, ids: readonly string[], epoch: number, assertActive?: () => Promise<void>, caps?: MainBrainEffectiveCapabilityHints) => Promise<P.ExternalAgentInputAttachment[]>;
   /** Optional hub-side handler for any main-brain permission that parked in `waiting` (e.g. older remote env). */
   resolvePermission?: (input: {
@@ -82,9 +85,12 @@ type RunnerDeps = MainBrainRunnerDeps;
 interface QueuedTurn extends MainBrainEnqueueInput {
   turnId: string; resolveDone: () => void; carriedText?: string; carriedInputEntryIds?: number[];
   carriedPrivateHealth?: boolean; carriedDoneResolvers?: Array<() => void>; coalescedItems?: QueuedTurn[];
+  carriedUsage?: DS.MainBrainReplyUsage;
   carriedScope?: { memory?: string; project?: string; relayIds: string[] }; forceNewSession?: boolean;
 }
 interface ActiveTurn {
+  workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[];
+  dispatchedInput?: number;
   turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;
   inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
   assertScope?: (finishing?: boolean) => Promise<void>; projectScope?: string; memoryScope?: string; relayIds: Set<string>; isWake: boolean; relayRequestId?: string;
@@ -139,8 +145,10 @@ export class MainBrainAcpRunner {
     if (a.verifying && !await confirmPendingMainTool(this.#d.envManager, a)) return undefined;
     const expired = () => a.cancelled || a.committing || this.#closed || this.#active.get(scope.conversationId) !== a;
     if (expired()) return undefined;
+    const inputId = a.inputEntryIds.at(-1);
     return {
-      relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
+      markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
+      scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
       envId: a.envId, sourceDeviceId: a.sourceDeviceId, markPrivateHealth: () => void (a.privateHealth = true),
       assertScope: async () => {
         await a.assertScope?.();
@@ -305,11 +313,13 @@ export class MainBrainAcpRunner {
     }
   }
   async #drain(cid: number) {
+    const topicId = this.#queues.get(cid)?.[0]?.topicId;
     try {
       for (let next; !this.#closed && (next = this.#queues.get(cid)?.shift()); ) await this.#executeTurn(next);
     } finally {
       if (!this.#queues.get(cid)?.length) this.#queues.delete(cid);
       this.#draining.delete(cid);
+      if (!this.#closed && topicId) this.#d.onConversationIdle?.(topicId, cid);
     }
   }
   async #prep(
@@ -371,7 +381,7 @@ export class MainBrainAcpRunner {
       busy: false, responseId: item.turnId, runFailure: compact({ reason: fb.reason, message: fb.message, provider, at: Date.now() }),
     }, true);
   }
-  async #commitAssistant(a: ActiveTurn, text: string, modelId: string, suffix: string, provider?: string) {
+  async #commitAssistant(a: ActiveTurn, text: string, suffix: string, usage: DS.MainBrainReplyUsage) {
     const trimmed = text.trim(), cid = a.conversationId;
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
@@ -385,13 +395,15 @@ export class MainBrainAcpRunner {
         await recordAssistantReview(tx, cid, a.relayRequestId, trimmed);
       }
       const requestId = `acp:${cid}:${suffix}`;
-      const entry = { kind: D.AssistantEntry.kind, data, model: [DS.buildMainBrainAssistantMessage(trimmed, modelId, Date.now(), provider)] };
+      const entry = { kind: D.AssistantEntry.kind,
+        data: compact({ ...data, workspaceAuthor: a.workspaceAuthor, ...usage.data }) as unknown as D.JsonObject,
+        model: [DS.buildMainBrainAssistantMessage(trimmed, usage.modelId, Date.now(), usage.provider, usage.tokenUsage)] };
       if (a.detached) await writeDetachedAnswer(tx, cid, requestId, entry);
       else await conv.admit(tx, { type: "write", requestId, entry });
     }, BG);
   }
-  #commitCarried(item: QueuedTurn, mb: P.MainBrainConfig | undefined, a: ActiveTurn) {
-    return item.carriedText && mb ? this.#commitAssistant(a, item.carriedText, mb.modelId, `${item.turnId}:carried`, mb.provider).catch(() => {}) : undefined;
+  #commitCarried(item: QueuedTurn, a: ActiveTurn) {
+    return item.carriedText && item.carriedUsage ? this.#commitAssistant(a, item.carriedText, `${item.turnId}:carried`, item.carriedUsage).catch(() => {}) : undefined;
   }
   async #executeTurn(item: QueuedTurn) {
     const { topicId: tid, conversationId: cid } = item, { envManager: envMgr, harness } = this.#d;
@@ -417,6 +429,8 @@ export class MainBrainAcpRunner {
       if (items.some(s => s.expectedAssistantRevision !== undefined && s.expectedAssistantRevision !== route.revision)) {
         throw new MainBrainScopeError("话题的 AI 已变更，本次内容未发送。");
       }
+      const profile = route.workspace;
+      a.workspaceAuthor = profile.author;
       mb = route.mb;
       a.detached = route.detached;
       a.assistantRevision = route.revision;
@@ -438,14 +452,14 @@ export class MainBrainAcpRunner {
       if (isTicketWake(wakeId)) a.relayIds.add(wakeId!);
       if (!await relayIsCurrent(harness, cid, wakeId)) return;
       const { prev } = route;
-      const posture = resolveEffectiveMainBrainPosture(requestedKind, mb.posture, settings.roles, mb.postureExplicit === true);
+      const posture = profile.scoped ? "isolated_brain" : resolveEffectiveMainBrainPosture(requestedKind, mb.posture, mb.postureExplicit === true);
       const isFederated = posture === "federated_os";
       const client = selectMainClient(this.#d, { ...settings, model: { ...settings.model, mainBrain: mb } }, requestedKind, prev?.clientId, isFederated ? project?.deviceId : undefined);
       if (isTicketWake(wakeId) && prev && (prev.clientId !== client?.id || prev.envId !== client?.envId)) return;
       if (mb.clientId && !client && (settings.model.mainBrain?.clientId || route.revision || route.detached)) throw new MainBrainScopeError("所选 AI 不可用，请检查设备连接或重新选择 AI。");
       if (project && !client) throw new MainBrainScopeError("项目设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
       if (!client) {
-        await this.#commitCarried(item, mb, a);
+        await this.#commitCarried(item, a);
         const msg = requestedKind === "antigravity"
           ? "no_online_antigravity: 没有在线的 Antigravity 客户端"
           : `offline: 没有在线的 ${P.EXTERNAL_CLIENT_KIND_LABELS[requestedKind] ?? requestedKind} 客户端`;
@@ -470,12 +484,14 @@ export class MainBrainAcpRunner {
       };
       if (stopped()) return;
       const resolveMcpFn = this.#d.resolveEnabledMcpTools ?? settings.resolveEnabledMcpTools;
-      const enabledMcpTools = resolveMcpFn
+      const surface = resolveMcpFn
         ? resolveMcpFn({ kind: client.kind, posture, capabilityHints: client.capabilityHints }).filter((t) => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t))
         : undefined;
-      const safeSkillBundles = await mainSkillBundles(this.#d, settings, client.kind);
+      const enabledMcpTools = externalChatTools(surface ?? P.MAIN_BRAIN_MCP_TOOL_NAMES, profile.scoped, !!projects.length, profile.toolTopic, profile.author?.id);
+      if (profile.scoped) a.scopedTools = enabledMcpTools;
+      const safeSkillBundles = profile.scoped ? [] : await mainSkillBundles(this.#d, settings, client.kind);
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
-      a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, trust);
+      a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
       const samePosture = (prev?.posture ?? P.mainBrainPostureForKind(client.kind)) === posture;
       const sameClient = !item.forceNewSession && Boolean(
         prev && prev.clientId === client.id && prev.envId === client.envId
@@ -508,9 +524,9 @@ export class MainBrainAcpRunner {
         const page = await conv.entries(tail ? { order: "descending" } : { minEntryId: (prev!.syncedThroughEntryId! + 1) as D.EntryId, order: "descending" }, tail ? 16 : 40, undefined, BG);
         const visible = prev && prev.projectScope !== projectScope
           ? page.items.filter((e) => a.inputEntryIds.includes(Number(e.id))) : [...page.items].reverse();
-        const pageEntries = tail ? memoryScopedHistory(visible, a.inputEntryIds, a.memoryScope) : visible;
+        const pageEntries = tail ? memoryScopedHistory(visible, a.inputEntryIds, a.memoryScope, projectScope ?? null) : visible;
         const delta = DS.buildMainBrainDeltaContext({
-          handover: route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
+          handover: profile.scoped || route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
           orderedEntries: await visibleTurnEntries(harness, cid, pageEntries, projectScope), excludeEntryIds: new Set(a.inputEntryIds),
           onReplay: (e) => { for (const id of ticketDependencies(e)) a.relayIds.add(id); },
           queuedInputEntryIds: queuedIds, resetSession: !sameClient, envs, uploads: this.#d.uploads, redact: this.#redact, projectScope: projectScope ?? null,
@@ -523,13 +539,13 @@ export class MainBrainAcpRunner {
       const query = items.map((s) => DS.stripVoiceDelegationScaffolding(s.promptText)).filter(Boolean).join("\n");
       const [convCtx, prefs, turnContext, ...prepped] = await Promise.all([
         loadDelta(),
-        !a.detached ? this.#d.getPreferences?.(topicMeta?.projectId, query) : undefined,
-        !a.detached ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
+        !a.detached && !profile.scoped ? this.#d.getPreferences?.(topicMeta?.projectId, query) : undefined,
+        !a.detached && !profile.scoped ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
-      const livingSummary = !a.detached && reanchor && getLivingSummaryFn
+      const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
         ? await getLivingSummaryFn(topicMeta?.projectId, query).catch(() => undefined)
         : undefined;
       if (stopped()) return;
@@ -552,15 +568,18 @@ export class MainBrainAcpRunner {
       const preferences = prefs?.trim() ? this.#redact(prefs.trim()) : undefined;
       const preferencesHash = preferences ? DS.shortPromptHash(preferences) : undefined;
       const cleanLivingSummary = [preferences, livingSummary?.trim() && this.#redact(livingSummary.trim())].filter(Boolean).join("\n") || undefined;
-      const identityDocuments = await this.#d.getIdentityDocuments?.(topicMeta?.projectId);
+      const globalDocs = profile.scoped ? [] : await this.#d.getIdentityDocuments?.(topicMeta?.projectId);
+      const identityDocuments = [...(globalDocs ?? []), ...profile.docs];
       if (stopped()) return;
       const promptCtx = {
-        agentName: settings.presentation?.agentName, userName: settings.presentation?.userName, language: settings.presentation?.language,
-        kind: client.kind, posture, enabledMcpTools, identityDocuments, envs, localEnvId: envMgr.localEnvId,
-        projects, roles: settings.roles, externalClients: settings.externalClients,
+        agentName: profile.author?.name ?? settings.presentation?.agentName, userName: settings.presentation?.userName, language: settings.presentation?.language,
+        kind: client.kind, posture, enabledMcpTools, identityDocuments, envs: profile.scoped ? [] : envs, localEnvId: envMgr.localEnvId,
+        executionTrustMode: P.resolveEffectiveExecutionMode({ hubTrustMode: settings.executor?.executionTrustMode ?? "sandboxed",
+          descriptor: envMgr.getEnvDescriptor(client.envId), isLocal: client.envId === envMgr.localEnvId }),
+        projects, workspaceMemberId: profile.author?.id, scoped: profile.scoped,
         topicProjectId: topicMeta?.projectId, topicTargetDeviceId: topicMeta?.targetDeviceId, redact: this.#redact,
       };
-      const { staticPrompt, staticHash, bindingHash, identityHash, rolesHash, sessionSeed, contextDelta } = DS.planMainBrainTurnInstructions({
+      const { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta } = DS.planMainBrainTurnInstructions({
         promptCtx, reanchor, prev: prev?.instructionState, preferences, preferencesHash, livingSummary: cleanLivingSummary,
       });
       await a.assertScope();
@@ -639,6 +658,7 @@ export class MainBrainAcpRunner {
         if (delta.state && run.state !== delta.state) { run.state = delta.state; changed = true; }
         if (delta.error !== undefined && run.error !== delta.error) { run.error = delta.error; changed = true; }
         if (delta.contextUsage) { run.contextUsage = delta.contextUsage; changed = true; }
+        if (delta.tokenUsage && delta.taskId === run.taskId && delta.runEpoch === run.runEpoch) run.tokenUsage = delta.tokenUsage;
         if (delta.activeSessionMode !== undefined) { run.activeSessionMode = delta.activeSessionMode; changed = true; }
         if (delta.compacted && !run.compacted) { run.compacted = true; changed = true; }
         if (delta.event) {
@@ -787,7 +807,7 @@ export class MainBrainAcpRunner {
         .filter((id): id is number => Boolean(id && id > 0));
       const syncedId = syncedIds.length ? Math.max(...syncedIds) : undefined;
       const nextInstrState = (crSnap?: P.ExternalAgentRun) => DS.advanceMainBrainInstructionState({
-        prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, rolesHash, preferencesHash,
+        prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, preferencesHash,
         compacted: Boolean(crSnap?.compacted || run.compacted),
         usedTokens: (crSnap?.contextUsage ?? run.contextUsage)?.usedTokens,
       });
@@ -808,14 +828,16 @@ export class MainBrainAcpRunner {
       await a.assertScope(true);
       hadRunText = Boolean(run.text.trim());
       if (run.state !== "completed") throw new Error(run.error || `Main brain turn ended with state: ${run.state}`);
-      const combined = joinCarried(this.#redact(run.text).trim()).trim();
-      if (!combined && !a.deferredSteers.length) throw new Error("Main brain turn completed without a text response");
+      let combined = joinCarried(this.#redact(run.text).trim()).trim() || (a.deferredSteers.length ? ""
+        : DS.backgroundDispatchReceipt(run.events, settings.presentation?.language, a.dispatchedInput, a.inputEntryIds.at(-1)));
       const sessionId = run.sessionId || prevSessionId;
+      const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId,
+        run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}` ? run.tokenUsage : undefined, item.carriedUsage);
       if (a.deferredSteers.length) {
         await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope);
         const [first, ...rest] = a.deferredSteers.splice(0);
         const q = this.#queue(cid, [compact({
-          ...first!, carriedText: combined, carriedInputEntryIds: [...a.inputEntryIds],
+          ...first!, carriedText: combined, carriedUsage: usage, carriedInputEntryIds: [...a.inputEntryIds],
           carriedScope: { memory: a.memoryScope, project: a.projectScope, relayIds: [...a.relayIds] },
           carriedPrivateHealth: a.privateHealth, carriedDoneResolvers: [...a.doneResolvers], coalescedItems: rest.length ? rest : undefined,
         })], true);
@@ -823,9 +845,10 @@ export class MainBrainAcpRunner {
         return this.#overlay(tid, cid, { busy: true, responseId: item.turnId, streamingText: combined, queuedCount: Math.max(0, q.length - 1) }, true);
       }
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
-      await this.#commitAssistant(a, combined, mb.modelId, item.turnId, P.mainBrainProviderId(client.kind));
+      combined = await checkedNativeAnswer(this.#d, a, combined);
+      await this.#commitAssistant(a, combined, item.turnId, usage);
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope);
-      if (this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
+      if (!profile.scoped && this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].map(DS.stripVoiceDelegationScaffolding).filter(Boolean).join("\n");
         void this.#d.updateLivingSummary({
           conversationId: cid, inputEntryIds: [...a.inputEntryIds],
@@ -856,7 +879,7 @@ export class MainBrainAcpRunner {
           handedOff = true;
           return;
         }
-        await this.#commitCarried(item, mb, a);
+        await this.#commitCarried(item, a);
         if (a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
         await this.#handleFailure(item, error, settings, selectedId, selectedKind);
       }

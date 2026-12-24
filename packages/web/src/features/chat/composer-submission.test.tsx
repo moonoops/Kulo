@@ -40,6 +40,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
   async function mountWorkbench(opts: {
     initialOutbox?: ReliableOutboxRecord[];
     loadingSettings?: boolean;
+    member?: string;
     project?: ProjectView;
     targetDeviceId?: string;
     onSideQuestionSubmit?: (q: string) => Promise<boolean> | boolean;
@@ -47,11 +48,14 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     const enqueued: Array<{ envelope: ClientToHubMessage; metadata?: unknown }> = [];
     const discarded: string[] = [];
     const rootTopic: TopicSummary = makeTopic({ id: "root", master: true, title: "主会话", conversationId: 1 });
-    const activeTopic = opts.project ? makeTopic({ id: "a", conversationId: 2, projectId: opts.project.id, targetDeviceId: opts.targetDeviceId }) : rootTopic;
+    const team = (id: string, revision: number) => makeTopic({ id: "team", conversationId: 3,
+      collaboration: { kind: "topic", members: ["kulo", id], revision } });
+    const activeTopic = opts.member ? team(opts.member, 1) : opts.project ? makeTopic({ id: "a", conversationId: 2, projectId: opts.project.id, targetDeviceId: opts.targetDeviceId }) : rootTopic;
     let shellRenders = 0;
     let actionError: string | null = null;
     let convApi!: ReturnType<typeof useConversationState>;
     let subApi!: ReturnType<typeof useChatSubmission>;
+    let setMembership!: (id: string) => void;
     let setOutboxExternal!: (next: ReliableOutboxRecord[]) => void;
     let setProjectExternal!: (next: ProjectView) => void;
 
@@ -77,7 +81,8 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
 
     function Harness() {
       shellRenders++;
-      const [topics, setTopics] = useState<TopicSummary[]>(opts.project ? [rootTopic, activeTopic] : [rootTopic]);
+      const [topics, setTopics] = useState<TopicSummary[]>(opts.project || opts.member ? [rootTopic, activeTopic] : [rootTopic]);
+      setMembership = id => setTopics([rootTopic, team(id, 2)]);
       const [activeProject, setProject] = useState(opts.project);
       setProjectExternal = setProject;
       const [outboxRecords, setOutboxRecords] = useState<ReliableOutboxRecord[]>(opts.initialOutbox ?? []);
@@ -143,9 +148,10 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
         { module: "appearance", bumpEpoch: vi.fn(), runGuarded: (fn) => fn() },
       );
 
-      // Mirror App.tsx line 122 exactly: spread conv.submissionSlice into useChatSubmission.
+      const member = topics.find(t => t.id === "team")?.collaboration?.members[1];
       const sub = useChatSubmission({
-        ...conv.submissionSlice,
+        ...conv.submissionSlice, onEdit: conv.composerProps.onDraftTextChange,
+        workspaceAgents: member ? [{ id: member, name: "Coder" }, { id: "kulo", name: "Kulo" }] : [],
         ...(opts.onSideQuestionSubmit ? { onSideQuestionSubmit: opts.onSideQuestionSubmit } : {}),
         projectedTicketId: undefined,
         projectedTicketRef,
@@ -161,6 +167,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       return (
         <KuloComposer
           {...conv.composerProps}
+          onDraftTextChange={sub.onDraftTextChange}
           connected
           canQueueMessages
           allowVoice={false}
@@ -230,6 +237,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
       getConv: () => convApi,
       getSub: () => subApi,
       setProject: (next: ProjectView) => act(() => setProjectExternal(next)),
+      replaceMember: (id: string) => act(() => setMembership(id)),
       setOutbox: async (next: ReliableOutboxRecord[]) => {
         await act(async () => {
           setOutboxExternal(next);
@@ -243,6 +251,33 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     id: "p", name: "Alpha", deviceId: "mac", deviceName: "Mac", directoryId: "d", workspaceDir: "/projects/a",
     revision: 1, grantRevision: 1, notes: "", availability: "ready", createdAt: 1, updatedAt: 1,
   };
+
+  it("pins group mentions to UTF-16 positions and the membership at composition", async () => {
+    const h = await mountWorkbench({ member: "original" });
+    await h.typeText("  👋 @Kulo 让 ＠Coder 再看看 ");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({
+      type: "chat.send", topicId: "team", content: "👋 @Kulo 让 ＠Coder 再看看", expectedWorkspaceRevision: 1,
+      workspaceMentions: [{ id: "kulo", name: "Kulo", start: 3, end: 8 }, { id: "original", name: "Coder", start: 11, end: 17 }],
+    });
+  });
+
+  it("keeps a draft local if a member is deleted and replaced under the same name", async () => {
+    const h = await mountWorkbench({ member: "original" });
+    await h.typeText("@Coder 检查");
+    await h.replaceMember("replacement");
+    await h.typeText("@Coder 检查设置");
+    await h.pressEnter();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.textarea().value).toBe("@Coder 检查设置");
+    expect(h.getActionError()).toContain("重新点名");
+    await h.typeText("检查设置");
+    await h.typeText("@Coder 检查设置");
+    await h.pressEnter();
+    expect(h.enqueued[0]?.envelope).toMatchObject({
+      expectedWorkspaceRevision: 2, workspaceMentions: [{ id: "replacement", name: "Coder", start: 0, end: 6 }],
+    });
+  });
 
   it("keeps a cold-start draft local while the Hub's chat configuration is unknown", async () => {
     const h = await mountWorkbench({ loadingSettings: true });

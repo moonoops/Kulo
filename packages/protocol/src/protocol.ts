@@ -131,10 +131,11 @@ export type ClientToHubMessage =
   | { type: "settings.assistant.delete"; topicId: string; expectedTopicId: string | null; requestId?: string }
   | { type: "settings.assistant.action"; actionId: string; decision: SettingsAssistantDecision; clientId: string; error?: string; expectedTopicId?: string | null; requestId?: string }
   | { type: "topic.select"; topicId: string; selectionVersion?: number; requestId?: string }
-  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
-  | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; requestId?: string; originDeviceId?: string }
-  | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; requestId?: string }
-  | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string }
+  | { type: "topic.read"; topicId: string; readAt: number; requestId?: string }
+  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; expectedAssistantRevision?: number; workspaceMentions?: { id: string; name: string; start: number; end: number }[]; expectedWorkspaceRevision?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
+  | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string; originDeviceId?: string }
+  | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; expectedWorkspaceTurnId?: string; requestId?: string }
+  | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string; originDeviceId?: string }
   | { type: "ticket.retry"; ticketId: string; commandId?: string }
   | { type: "ticket.stop"; ticketId: string; reason?: string; commandId?: string }
   | { type: "ticket.close"; ticketId: string; kind: TicketClosureKind; reason: string; replacementTicketId?: string; commandId?: string }
@@ -159,7 +160,7 @@ export type HubToClientMessage =
   | { type: "hub.ui_card"; card: UiCardSnapshot }
   | { type: "hub.settings_assistant"; snapshot: SettingsAssistantSnapshot; requestId?: string }
   | {
-      type: "hub.snapshot"; deliveryIdentity?: { hubId: string; principalId: string };
+      type: "hub.snapshot"; deliveryIdentity?: { hubId: string; principalId: string; generation?: string };
       supportsPing?: boolean; supportsPresence?: boolean; capabilities?: string[]; selectionVersion?: number;
       activeTopicId: string; activeConversationId?: number; topics: TopicSummary[]; messages: ChatDisplayItem[];
       topicReadAt?: Record<string, number>; topicActivities?: Record<string, TopicActivity>; historyBefore?: number;

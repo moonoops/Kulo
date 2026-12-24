@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, TaskRuntime } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
+import { isEffectiveExternalReadOnly } from "@kulo/protocol";
 import { evaluateInlineClaim } from "./android-delivery.js";
 import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
@@ -11,6 +12,11 @@ import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, workerRelayKey } fr
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
+import { workspaceAuthor, workspaceMember } from "./workspace-context.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { collectAssignmentResults } from "./workspace-workflow.js";
+import { publishMemberUpdate } from "./workspace-delivery.js";
+import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 
 export interface WorkerReportDelivery {
@@ -31,6 +37,7 @@ export async function deliverWorkerRelay(
   const searchSuggestions = sources.length
     ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
   const requestId = `kulo:relay:${ticketId}:${runEpoch}`;
+  let busy = false;
   let notifyInline = false, submittedToChat = false;
   let committed: P.TicketRecord | undefined;
   let acpRelay: AcpMainBrainRelayDispatch | undefined;
@@ -47,6 +54,12 @@ export async function deliverWorkerRelay(
       delete cur.finalRelayPending;
       if (sameRun && cur.deliveryClaim === "inline_waiting") { cur.deliveryClaim = "escalated"; notifyInline = true; }
       return undefined;
+    }
+    if (report.state === "blocked" && await publishMemberUpdate(tx, cur)) {
+      submittedToChat = true;
+      receipt.state = "submitted";
+      committed = cloneDurable(cur);
+      return;
     }
     const paused = st.pausedChats?.[String(originConvId)];
     if (paused?.some((draft) => draft.requestId === requestId) || await tx.submissionByRequest(targetConv.id, requestId)) {
@@ -68,36 +81,80 @@ export async function deliverWorkerRelay(
       }
       cur.deliveryClaim = "escalated";
     }
-    const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
+    const batch = await collectAssignmentResults(tx, st, cur);
+    if (batch.busy) { busy = true; return; }
+    const handover = cur.memberExecution && cur.memberExecution.scope !== "private"
+      ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
+    if (handover === "busy") { busy = true; return; }
+    if (handover === "withheld") { receipt.state = "withheld"; return; }
+    const eventTools = [...new Set([
+      ...ES.resolveRelayEventTools(stagedDiff, boardId, report),
+      ...batch.others.flatMap(t => ES.resolveRelayEventTools(t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff, t.boardId, t.latestReport!)),
+    ])];
     if (!isAcpOrigin && eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
     const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff, { acpMainBrain: isAcpOrigin, ticketId }) : [];
+    const cannotResume = workerFollowUpBlock(cur) === "settled";
     const reviewInstruction = cur.delegation && report.state === "ready"
-      ? cur.delegation.reworkCount > 0
-        ? "One revision has already run. Tell the user about any remaining gap and ask how to proceed."
-        : "Check the evidence against the acceptance criteria. For a gap, request at most one in-scope revision on this same task via steer."
+      ? cannotResume
+        ? "Check the evidence against the acceptance criteria. This worker cannot resume. Use its verified results to finish the requested deliverable directly within your permissions. Report any remaining gap without repeating prior actions."
+        : cur.delegation.reworkCount > 0
+          ? "One revision has already run. Tell the user about any remaining gap and ask how to proceed."
+          : "Check the evidence against the acceptance criteria. For a gap, request at most one in-scope revision on this same task via steer."
       : "";
+    // Only a captured delegation binds the acceptance criteria to the
+    // execution grant rechecked above. Do not replay the entire assignment.
+    const acceptance = cur.delegation && report.state === "ready" && cur.acceptance
+      ? deps.redact?.(cur.acceptance) ?? cur.acceptance : undefined;
+    const ext = cur.externalExecution;
+    const noStagedFiles = !stagedDiff && (isEffectiveExternalReadOnly(cur)
+      || (ext?.workspaceMode === "staged" && ext.stagedDiff?.hasChanges === false));
     const relayText = formatWorkerRelayMessage(compact({
-      ticketId, title, role, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
-      acpMainBrain: isAcpOrigin,
+      ticketId, title, role: cur.memberExecution?.name ?? role, previewOnly: cur.memberExecution?.previewOnly, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
+      acpMainBrain: isAcpOrigin, cannotResume, acceptance, noStagedFiles,
     }));
+    const peers = batch.others.map(t => {
+      const diff = S.hasPendingWorkspaceApply(t) && (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff);
+      return formatWorkerRelayMessage(compact({
+        ticketId: t.id, title: t.title, role: t.memberExecution!.name, previewOnly: t.memberExecution?.previewOnly, report: t.latestReport!,
+        boardId: t.boardId, reviewTicketId: t.reviewTicketId, acceptance: t.acceptance,
+        stagedLines: diff ? formatStagedDiffRelayLines(diff, { acpMainBrain: isAcpOrigin, ticketId: t.id }) : [],
+        acpMainBrain: isAcpOrigin, hasNativeSession: !!t.externalExecution?.sessionId,
+        cannotResume: workerFollowUpBlock(t) === "settled", uncertainReason: t.externalExecution?.uncertainReason,
+      }));
+    });
+    const pendingAssets = [...new Set([cur, ...batch.others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
+    const next = batch.outstanding?.length && report.state === "ready"
+      ? "Continue the same user request. Remaining member IDs in order: " + JSON.stringify(batch.outstanding) +
+        ". Check the preceding result and dispatch the next requested step if supported. Give one final answer after the work, or explain the blocker."
+      : peers.length ? "Review these results together. Reply once, distinguishing completed, pending approval and blocked work." : "";
+    const reporter = cur.memberExecution && workspaceMember(st, cur.memberExecution.authorId, (await tx.doc(KuloSettingsDoc)).presentation.agentName);
     const submitted = await submitAutomaticChatInputWithMeta(tx, targetConv, {
-      type: "input", content: [relayText, reviewInstruction].filter(Boolean).join("\n"), whenBusy: "followUp", requestId,
+      type: "input", content: [relayText, ...peers, reviewInstruction, next].filter(Boolean).join("\n"), whenBusy: "followUp", requestId,
       entry: {
         kind: S.WorkerRelayEntry.kind,
         data: compact({
+          ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter) } }),
           requestId, ticketId, title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
-          pendingAssets: report.attachments?.length ? report.attachments.map((a) => a.id) : undefined,
+          pendingAssets: pendingAssets.length ? pendingAssets : undefined,
           question: report.question ?? null, sources: sources.length ? sources : undefined,
           searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
         }),
       },
     }, rt.now());
+    if (submitted.submissionId !== undefined) await handover?.();
     acpRelay = submitted.acpRelay;
     submittedToChat = submitted.submissionId !== undefined || Boolean(paused?.some((draft) => draft.requestId === requestId));
     receipt.state = submittedToChat ? "submitted" : "withheld";
-    if (submittedToChat) committed = cloneDurable(cur);
+    if (submittedToChat) {
+      if (batch.others.length) {
+        receipt.combined = batch.others.map(t => ({ ticketId: t.id, key: t.finalRelay!.key }));
+        for (const t of batch.others) t.finalRelay!.state = "submitted";
+      }
+      committed = cloneDurable(cur);
+    }
     return undefined;
   }, ctx);
+  if (busy) return "busy" as const;
   // Publish the claim and its receipt together. The push consumer must never see an unclaimed result.
   deps.onTicketsChanged?.();
   if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
@@ -118,7 +175,7 @@ export async function deliverWorkerRelay(
       await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(warn("wake"));
     }
     if (deps.onTicketRelayCommitted && await current()) await deps.onTicketRelayCommitted(ticketId, key, ctx);
-    if (committed.externalExecution) {
+    if (committed.externalExecution && !committed.memberExecution) {
       if (report.state === "ready" && report.proposedFacts?.length && deps.commitProposedFacts && await current()) {
         await deps.commitProposedFacts(committed, report.proposedFacts, ctx).catch(warn("facts"));
       }

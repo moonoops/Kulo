@@ -32,6 +32,9 @@ import { ShortcutSaveProvider, useShortcutSaveTrigger } from "./features/shortcu
 import { taskComposerState, type TaskChatReturn } from "./features/tasks/task-model";
 import { KuloTaskRail, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 import { conversationViewKey } from "./features/topics/topic-drafts";
+import { CollaborationContext } from "./features/collaboration/context";
+import { useWorkspaceCollaboration, useHistoryRail, workspaceComposerSetup } from "./features/collaboration/workspace";
+import { ConversationHistoryPanel } from "./features/chat/conversation-history-panel";
 import { TopicsSidebar } from "./features/topics/topics-sidebar";
 import { useTopicActivity } from "./features/topics/use-topic-activity";
 import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
@@ -121,7 +124,7 @@ function AppShell() {
     { activeTopicId: s.activeTopicId, mainChatTitle: conv.mainTitle, draftKey: s.currentConversationDraftKey, topics: s.topics, pendingSubs: ml.pendingSubmissions, selectTopic: s.selectTopic },
     ws.runGuarded,
   );
-  const topicActivity = useTopicActivity({ topics: s.topics, tickets, topicActivities: hub.topicActivities, activeTopicId: s.activeTopicId, viewingConversation: !settingsMode && !pid });
+  const topicActivity = useTopicActivity(hub, s.topics, s.activeTopicId, !settingsMode && !pid && !activePersonalBotId && !sheet && !s.viewingHistory && !conv.showToBottom && !conv.locating);
   useKuloNotifications({ subscribeNotification: hub.subscribeNotification, readChatRoutes: hub.readChatRoutes, agentName, onOpenTopic: conv.openFromNotify });
 
   const leftExpanded = sizeClass === "compact" ? sheet === "left" : !collapsed.left;
@@ -136,7 +139,6 @@ function AppShell() {
     writeStoredPref("kulo:right-collapsed", collapsed.right);
   }, [collapsed]);
 
-  const sub = useChatSubmission({ ...s, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
   const togglePanel = (side: "left" | "right") => {
     if (side === "right" && settingsMode && sizeClass === "expanded") ws.setRightCollapsed((c) => !c);
     else if (side === "left" ? sizeClass !== "compact" : sizeClass === "expanded") setCollapsed((c) => ({ ...c, [side]: !c[side] }));
@@ -147,9 +149,16 @@ function AppShell() {
     else setCollapsed((c) => ({ ...c, left: false }));
   };
 
+  const workspace = useWorkspaceCollaboration({ connected, settingsMode, scope: deliveryScope, topics: s.topics, activeTopicId: s.activeTopicId, envs, projects,
+    settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic });
+  const sub = useChatSubmission({ ...s, workspaceAgents: workspace.value.agents, onEdit: conv.composerProps.onDraftTextChange, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
+  const rail = useHistoryRail(deliveryScope, !settingsMode && !pid && !activePersonalBotId, rightExpanded, () => togglePanel("right"));
+  const [historyWidth, setHistoryWidth] = useState(410);
+  const [taskTab, setTaskTab] = useState<"alerts" | "ongoing">("alerts");
+  useEffect(() => { if (pid || ov.preview.state.selectedId) setTaskTab("alerts"); }, [pid, ov.preview.state.selectedId]);
   useWorkbenchShortcuts({
     ov, settingsMode, projectedTicketId: pid, topics: s.topics, live: ml.live, responseMessages: ml.responseMessages,
-    runGuarded: ws.runGuarded, onCreateTopic: conv.createTopic, onEnterSettings: ws.enter, onExitSettings: ws.exit,
+    runGuarded: ws.runGuarded, onCreateTopic: () => workspace.value.editTopic(), onEnterSettings: ws.enter, onExitSettings: ws.exit,
     onTogglePanel: togglePanel, onOpenChatTopic: conv.openTopic, onCloseProjection: proj.close, onAbortGeneration: conv.abort, onSaveActive: saveActive,
   });
 
@@ -168,8 +177,8 @@ function AppShell() {
   }), []);
 
   const sharedComposer = {
-    ...conv.composerProps, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
-    firstChat: s.activeTopic?.assistant ? undefined : ws.firstChat, onConfigureVoice: ws.openVoice,
+    ...conv.composerProps, onDraftTextChange: sub.onDraftTextChange, onTranscribeVoice: sub.transcribeVoice, onOpenCall: openCallPanel,
+    ...workspaceComposerSetup(s.activeTopic, workspace.value, ws.firstChat, settings, ws.openModels), onConfigureVoice: ws.openVoice,
     onPreviewImage: ov.setLightbox, onSubmit: () => sub.submitMessage(), connected, canQueueMessages: hub.outboxReady, placeholder: composerPlaceholder(),
   };
   const clearAll = useTaskRailClearAllHost({
@@ -242,9 +251,9 @@ function AppShell() {
         <Suspense fallback={<CenterSpinner label={t("加载对话", "Loading conversation")} />}>
           <PersonalBotChatView
             bot={activePersonalBot}
-            connected={connected}
+            connected={connected} viewingConversation={!sheet}
             onMarkRead={personalBots.markRead}
-            onOpenSettings={() => ws.selectPage("personalBots")}
+            onOpenSettings={() => ws.selectPage("roles")}
             onPreviewImage={ov.setLightbox}
             onHandOffToKulo={(prompt) => {
               setActivePersonalBotId(null);
@@ -255,10 +264,10 @@ function AppShell() {
           />
         </Suspense>
       ) : (
-        <PreviewCommandProvider value={activePreviewCmd}>
+        <PreviewCommandProvider value={workspace.historyOnly ? null : activePreviewCmd}>
           <ConversationScene
             conversationKey={composerKey}
-            empty={!conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
+            empty={!workspace.historyOnly && !conv.messages.length && !ml.live.busy && !conv.runFailure && !conv.canLoadHistory && !hub.historyLoading}
             ready={Boolean(conv.localTopics.selected) || Boolean(s.viewingHistory) || hub.conversationLoaded || conv.messages.length > 0}
             onChooseRecommendation={(task) => { conv.setCurrentDraft(task.prompt); focusRef(composerRef); }}
             transcript={(
@@ -280,9 +289,9 @@ function AppShell() {
                       </Button>
                     )}
                     <HistoryCitationContext.Provider value={{ topicId: s.activeTopicId, navigate: conv.navigate, input: composerRef }}>
-                      <ConversationMessageList {...ml} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
+                      <ConversationMessageList {...ml} readOnly={!!workspace.historyOnly} topic={s.activeTopic} {...rowHandlers} resumingQueuedTopic={sub.resumingQueuedTopic} onPreviewImage={ov.setLightbox} />
                     </HistoryCitationContext.Provider>
-                    {conv.runFailure && (
+                    {conv.runFailure && !workspace.historyOnly && (
                       <KuloTurnErrorCard descriptor={conv.runFailure.desc} modelId={modelId} retrying={conv.retryingTurn}
                         onRetry={() => void conv.retryTurn()} onOpenModelSettings={ws.openModels} onDismiss={() => conv.dismissFailure(conv.runFailure!.key)} />
                     )}
@@ -299,7 +308,7 @@ function AppShell() {
                 {conv.showToBottom && !s.viewingHistory && (
                   <Button isIconOnly variant="secondary" size="sm" className="kulo-jump-to-latest absolute -top-9 right-6" aria-label={t("回到最新消息", "Jump to latest")} onPress={conv.toLatest}><KuloIcon name="chevron-down" size={18} /></Button>
                 )}
-                {s.activeTopic?.archived && !s.activeTopic.master ? (
+                {workspace.historyOnly ?? (s.activeTopic?.archived && !s.activeTopic.master ? (
                   <ArchivedTopicBar topicTitle={conv.activeTitle} connected={connected} onRestore={() => conv.patchTopic(s.activeTopic!.id, { archived: false })} />
                 ) : (
                   <KuloComposer
@@ -307,7 +316,7 @@ function AppShell() {
                     voiceCallTarget={{ topicId: s.activeTopicId, title: conv.activeTitle, ...(s.activeTopic?.projectId ? { projectId: s.activeTopic.projectId } : {}) }}
                     onResolveVoiceCallTarget={conv.voiceTarget} onAbort={conv.abort} busy={ml.live.busy}
                   />
-                )}
+                ))}
               </>
             )}
           />
@@ -319,12 +328,12 @@ function AppShell() {
   return (
     <VoiceProvider connected={connected} clientId={ws.clientId} incoming={hub.voiceSnapshot} agentName={agentName}
       ui={{ topicId: s.activeTopicId, projectId: s.activeTopic?.projectId, settings: settingsMode ? ws.page : undefined, model: modelId, client: providerId, task: pid ? { topicId: proj.card?.originTopicId, status: proj.card?.status } : undefined }}>
-      <div className="mc-app">
+      <CollaborationContext.Provider value={workspace.value}><div className="mc-app">
         <WorkbenchShell
           settingsMode={settingsMode} sizeClass={sizeClass} leftCollapsed={collapsed.left}
           rightCollapsed={settingsMode ? ws.rightCollapsed : collapsed.right} sheet={sheet} onCloseSheet={() => setSheet(undefined)}
           leftLabel={settingsMode ? t("设置导航", "Settings navigation") : t("工作台导航", "Workspace navigation")}
-          rightLabel={settingsMode ? t("设置对话", "Settings chat") : t("后台任务", "Background tasks")}
+          rightLabel={settingsMode ? t("设置对话", "Settings chat") : rail.history ? t("聊天记录", "Chat history") : t("提醒与任务", "Reminders and tasks")}
           leftControl={<NavToggle expanded={leftExpanded} onToggle={() => togglePanel("left")} />}
           titlebarContent={(
             <WorkbenchTitlebar
@@ -336,20 +345,20 @@ function AppShell() {
               isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
               hasMessages={conv.messages.length > 0 || conv.canLoadHistory} onTopicArchived={ws.onTopicArchived}
               hasPendingOutbox={hub.outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === s.activeTopicId && (r.state === "queued" || r.state === "sending"))}
-              onSelectTargetDevice={conv.targetDevice.selectTargetDevice} onOpenConversationSearch={openAllSearch}
+              onSelectTargetDevice={conv.targetDevice.selectTargetDevice} onOpenConversationSearch={rail.openHistory} historyOpen={rail.history} topics={s.topics}
               deliveryScope={deliveryScope} filesRevision={`${hub.messages.at(-1)?.id ?? 0}:${hub.messages.length}`}
               isLocalTopic={Boolean(conv.localTopics.selected)} onNavigateConversation={conv.navigate}
-              onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} pendingResultCount={proj.pendingResultCount} rightExpanded={rightExpanded}
-              onToggleRightPanel={() => togglePanel("right")} previewSessions={ov.preview.state.sessions}
+              onPatchTopic={conv.patchTopic} activeTopicTaskCount={proj.topicTaskCount} pendingResultCount={proj.pendingResultCount} rightExpanded={rightExpanded && !rail.history && taskTab === "alerts"}
+              onToggleRightPanel={() => { if (taskTab !== "alerts" && rightExpanded && !rail.history) setTaskTab("alerts"); else { setTaskTab("alerts"); rail.toggleTasks(); } }} previewSessions={ov.preview.state.sessions}
               selectedPreviewId={ov.preview.state.selectedId} onOpenPreviewModal={ov.openPreview}
               personalBotTitle={activePersonalBot ? personalBotDisplayName(activePersonalBot) : undefined}
               activePersonalBot={activePersonalBot}
               onUpdatePersonalBot={personalBots.updateBot}
-              onOpenPersonalBotSettings={() => ws.selectPage("personalBots")}
+              onOpenPersonalBotSettings={() => ws.selectPage("roles")}
             />
           )}
-          rightHeaderActions={settingsMode ? undefined : clearAll.headerAction}
-          rightControl={<Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={rightLbl} aria-expanded={rightExpanded} onPress={() => togglePanel("right")}><KuloIcon name="panel-right" size={20} /></Button>}
+          rightHeaderActions={settingsMode || rail.history || taskTab === "ongoing" ? undefined : clearAll.headerAction}
+          rightControl={<Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={settingsMode ? rightLbl : t("提醒与任务", "Reminders and tasks")} aria-expanded={rightExpanded && !rail.history} onPress={rail.toggleTasks}><KuloIcon name={settingsMode ? "panel-right" : "bell"} size={20} /></Button>}
           leftContent={(
             <TopicsSidebar
               agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
@@ -373,15 +382,18 @@ function AppShell() {
             <Suspense fallback={<CenterSpinner size="sm" label={t("加载设置助手", "Loading settings assistant")} />}>
               <KuloSettingsRail {...ws.railProps} agentName={agentName} onProjectTicket={proj.project} />
             </Suspense>
-          ) : <KuloTaskRail {...proj.railProps} computerPreview={ov.previewBinding} {...clearAll.railProps} />}
-          rightResize={settingsMode ? { width: ws.railWidth, onWidthChange: ws.setRailWidth, label: t("调整设置对话宽度", "Resize settings chat width") } : undefined}
+          ) : rail.history ? <ConversationHistoryPanel topicId={s.activeTopicId} topics={s.topics} scopeKey={deliveryScope} onNavigate={conv.navigate}
+            onClose={rail.closeHistory} isLocal={Boolean(conv.localTopics.selected)} revision={`${hub.messages.at(-1)?.id ?? 0}:${hub.messages.length}`} />
+            : <KuloTaskRail {...proj.railProps} tab={taskTab} onTabChange={setTaskTab}
+              ongoing={{ refreshSignal: ws.taskRefresh, actions: ws.boardProps.scheduledTaskActions, loadError: ws.boardProps.snapshotError, onRefresh: ws.boardProps.onSnapshotRefresh }} computerPreview={ov.previewBinding} {...clearAll.railProps} />}
+          rightResize={settingsMode ? { width: ws.railWidth, onWidthChange: ws.setRailWidth, label: t("调整设置对话宽度", "Resize settings chat width") } : rail.history ? { width: historyWidth, onWidthChange: v => setHistoryWidth(v ?? 410), label: t("调整聊天记录宽度", "Resize chat history") } : undefined}
         />
 
         <Suspense fallback={null}>
           {ws.collectionProps && <HomeCollections key={deliveryScope} {...ws.boardProps} {...ws.collectionProps} refreshSignal={ws.taskRefresh} topics={s.topics} onOpenTopic={conv.openTopic} onDeleteTopic={conv.deleteTopic} />}
           {mounted.search && <ConversationSearchDialog isOpen={ov.searchOpen} onOpenChange={ov.setSearchOpen} topicId={s.activeTopicId}
-            scopeKey={deliveryScope} initialScope={ov.searchScope} scopeVersion={ov.searchVer} onNavigate={conv.navigate} />}
-          {mounted.sq && (
+            topics={s.topics} onUnarchive={id => conv.patchTopic(id, { archived: false })} scopeKey={deliveryScope} initialScope={ov.searchScope} scopeVersion={ov.searchVer} onNavigate={conv.navigate} />}
+          {mounted.sq && !workspace.historyOnly && (
             <SideQuestionDrawer
               open={conv.sideQuestion.open} sideQuestion={conv.sideQuestion.sideQuestion} loading={conv.sideQuestion.loading}
               submitting={conv.sideQuestion.submitting} error={conv.sideQuestion.error} connected={connected}
@@ -407,7 +419,8 @@ function AppShell() {
             ws.navGuard.discard();
           }}
         />
-      </div>
+        {workspace.dialogs}
+      </div></CollaborationContext.Provider>
     </VoiceProvider>
   );
 }

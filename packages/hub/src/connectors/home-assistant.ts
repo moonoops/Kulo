@@ -22,6 +22,7 @@ import {
 import {
   buildHaEvent, HomeAssistantSentinel, isCriticalSafetyTransition, normalizeHaSentinelConfig, type HaImageMime,
 } from "./ha-sentinel.js";
+import { sniffImageMime } from "./ha-snapshot-archive.js";
 
 export {
   assertSafeHaServiceCall, assertSafeHaServiceCallDeep, curateHomeAssistantEntities, isBlockedPhysicalEntity,
@@ -72,12 +73,6 @@ export interface HomeAssistantServiceHost {
   sentinelOptions?: { warmupMs?: number; sweepIntervalMs?: number; offlineAggregateWindowMs?: number };
 }
 
-function sniffImageMime(b: Buffer): HaImageMime | undefined {
-  if (b.length < 12) return undefined;
-  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
-  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
-  return b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
-}
 const sanitizeAnnounceText = (raw: string, redact: (s: string) => string) =>
   redact(raw).replace(/```[\s\S]*?```/g, " ").replace(/`([^`]+)`/g, "$1").replace(/https?:\/\/\S+/gi, "")
     .replace(/[*_~#>|[\]()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
@@ -120,7 +115,10 @@ export class HomeAssistantService {
     this.#sentinel = host.stateDir
       ? new HomeAssistantSentinel({
           stateDir: host.stateDir, ledger: host.ledger,
-          getConfig: async () => normalizeHaSentinelConfig((await this.#host.persistedConfig()).sentinel),
+          getConfig: async () => {
+            const config = await this.#host.persistedConfig();
+            return normalizeHaSentinelConfig(config.enabled ? config.sentinel : undefined);
+          },
           listEntities: () => [...this.#entities.values()], isStale: () => this.isStale(), isWsConnected: () => this.#wsConnected,
           fetchCameraSnapshot: (id, sig) => this.fetchCameraSnapshot(id, sig), completeVisionJson: host.completeVisionJson,
           onEvent: (ev) => host.onAlertEvent?.(ev), onSituationResolved: (k) => host.onSituationResolved?.(k),

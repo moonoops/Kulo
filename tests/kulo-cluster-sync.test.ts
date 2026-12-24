@@ -24,6 +24,8 @@ import { ClusterSyncHttpError, ClusterSyncService, StandbyReplicator, ensureLoca
 import { resolveHubConfig, type KuloHubConfigOverrides } from "../packages/hub/src/config.js";
 import { LocalConnectionVault, createStandbyVaultNamespace as sbNs } from "../packages/hub/src/connection-vault.js";
 import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
+import { openDatabase, registerDataKey, verifyDatabase } from "../packages/hub/src/core/protected-sqlite.js";
+import { discardKeys, KEY_RECORD, openDataKeys } from "../packages/hub/src/data-key.js";
 import type { KuloHubServerOptions } from "../packages/hub/src/server.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../packages/hub/src/cluster-sync-extras.js";
@@ -335,6 +337,55 @@ const waitSynced = (c: HubApiClient, id: string, extra?: () => boolean) => poll(
 });
 
 describe("warm-standby tiered sync engine and crash-idempotent promotion", () => {
+  it("binds an encrypted replica to its approved standby, rejects envelope swaps and rewraps on promotion", async () => {
+    const c = await setupPair();
+    const initial = await openDataKeys(c.p.dir, c.p.keyStore);
+    registerCleanup(() => discardKeys(initial));
+    registerCleanup(registerDataKey(c.p.dir, initial.data));
+    const db = openDatabase(j(c.p.dir, KDB));
+    registerCleanup(() => db.close());
+    db.exec(WAL_T);
+    db.prepare("INSERT INTO t VALUES(?)").run("synthetic protected row");
+    const store = new AppleHealthStore(c.p.dir);
+    registerCleanup(() => store.close());
+    await store.clearAll(0);
+    const { peer, readManifest } = await c.startMock({ getHealthMeta: () => store.getClusterMeta() });
+    const manifest = readManifest(APNS_RES);
+    has(manifest.requiredCapabilities, "encrypted-sqlite-v1");
+    expect(manifest.dataKeyEnvelope).toBeDefined();
+    expect(isSafeRel("identity/.secure/data-key.json")).toBe(false);
+    const state = await peer.syncForHandover(manifest.generation);
+    expect(state.dataKeyEnvelope).toBeDefined();
+    const rep = peer.replicaDir, meta = j(rep, "replica-state.json");
+    expect(rd(meta).includes(initial.data.toString("base64"))).toBe(false);
+    expect(ex(j(rep, ".secure"))).toBe(false);
+    verifyDatabase(j(rep, KDB), initial.data);
+    expect(rd(j(rep, KDB)).includes("synthetic protected row")).toBe(false);
+    writeJson(meta, { ...state, generation: state.generation + 1 });
+    await rej(c.promote("handover"), /密钥与同步快照不匹配/);
+    expect(ex(j(c.s.dir, KDB))).toBe(false);
+    writeJson(meta, state);
+    const standalone = await openDataKeys(c.s.dir, c.s.keyStore);
+    registerCleanup(() => discardKeys(standalone));
+    const release = registerDataKey(c.s.dir, standalone.data);
+    const foreign = openDatabase(j(c.s.dir, KDB));
+    try { foreign.exec(WAL_T); } finally { foreign.close(); release(); }
+    const oldRecord = rd(j(c.s.dir, KEY_RECORD));
+    const { archivedStandalonePath: archive } = await c.promote("handover");
+    expect(ex(j(archive!, ".secure"))).toBe(false);
+    expect(rd(j(c.s.dir, ".secure", `data-key-${path.basename(archive!)}.json`)) === oldRecord).toBe(true);
+    verifyDatabase(j(archive!, KDB), standalone.data);
+    const promoted = await openDataKeys(c.s.dir, c.s.keyStore);
+    registerCleanup(() => discardKeys(promoted));
+    expect(promoted.data.equals(initial.data)).toBe(true);
+    expect(promoted.recovery.equals(initial.recovery)).toBe(false);
+    registerCleanup(registerDataKey(c.s.dir, promoted.data));
+    const reader = openDatabase(j(c.s.dir, KDB), { readOnly: true });
+    try { expect(reader.prepare("SELECT k FROM t").get()?.k).toBe("synthetic protected row"); }
+    finally { reader.close(); }
+    verifyDatabase(j(c.s.dir, HDB), promoted.data);
+  });
+
   it.each(["handover", "failover"] as const)("protects historical consent and native sessions on %s", async reason => {
     const c = await setupPair();
     const primary = await c.p.openHub();

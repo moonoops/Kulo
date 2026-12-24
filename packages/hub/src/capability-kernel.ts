@@ -20,6 +20,9 @@ const PRESENT_METHOD_MAP = {
 export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
 
 export interface CapabilityCallContext {
+  inputEntryId?: number;
+  /** From the authenticated main turn only, never from presentation tool arguments. */
+  reportReview?: { requestId: string; assistant: P.TopicAssistant };
   scope?: "main" | "worker"; conversationId?: number; workerConversationId?: number; topicId?: string; ticketId?: string;
   taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
   readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];

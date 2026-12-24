@@ -4,14 +4,16 @@ import {
   type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 import { isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
+import { AssistantDoc } from "./assistant-state.js";
 import {
   HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
-  MemoryContextRevocationEntry, extractContentText, isCursorAhead, marksPrivateHealthTurn, privateEntryIds,
+  MemoryContextRevocationEntry, extractContentText, isCursorAhead, marksPrivateHealthTurn, messageUsesTool, privateEntryIds,
 } from "./builtin-memory-entries.js";
 export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
+import { isMemberMemoryRequest } from "./workspace-memory-language.js";
 import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 import { DONE } from "./memory-lifecycle.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
@@ -74,6 +76,7 @@ export function extractEntryTextAndRole(
     } else if (typeof data.fallbackText === "string" && data.fallbackText.trim()) parts.push(data.fallbackText);
     if (typeof data.createdAt === "number") timestamp = data.createdAt;
   } else if (entry.kind === KuloUserEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
+    if (isMemberMemoryRequest(data.text)) return;
     role = "user";
     parts.push(data.text);
     if (typeof data.createdAt === "number" && data.createdAt > 0) timestamp = data.createdAt;
@@ -89,7 +92,7 @@ export function extractEntryTextAndRole(
       if (msg.role === "user" || msg.role === "assistant") {
         role ??= msg.role;
         parts.push(...extractContentText(msg.content));
-      } else if (msg.role === "toolResult" && !MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) {
+      } else if (msg.role === "toolResult" && !messageUsesTool(msg, MEMORY_TOOL_ECHO_SKIP_NAMES)) {
         role ??= "tool_result";
         parts.push(...extractContentText(msg.content, `[tool:${msg.toolName}] `));
       }
@@ -298,6 +301,7 @@ function resolveLiveTopic(
   if (settingsDoc && (!isOrchestratorConversation(convId, state) || isActiveSettingsConversation(convId, settingsDoc))) return undefined;
   const topicId = state?.conversationToTopic?.[String(convId)], topic = topicId ? state?.topics?.[topicId] : undefined;
   if (!topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== convId) return undefined;
+  if (topic.collaboration && topicId !== "root") return undefined;
   if (topic.projectId && projects && (!projects.projects?.[topic.projectId] || projects.projects[topic.projectId]?.deletedAt !== undefined)) return undefined;
   return { topicId, topic };
 }
@@ -425,6 +429,9 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           } else await finish(target);
           return;
         }
+        // Preserve the checkpoint while paused. Do not send even a retrieval query for disabled extraction.
+        const mode = (await h.snapshot(AssistantDoc, context))?.backgroundModel?.mode;
+        if (mode !== "local-managed" && mode !== "kulo-provider") return sleep(runtime.now() + BACKOFF_BASE_MS);
         const wmExisting = [
           ...(wmDoc?.buckets?.global ?? []),
           ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
@@ -474,6 +481,11 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           });
         } catch (err) {
           if (runtime.signal.aborted) throw err;
+          if (isRecord(err) && (err.code === "assistant_model_disabled" || err.code === "assistant_model_unavailable"
+            || err.code === "assistant_model_request_failed" || err.code === "assistant_model_thinking_configuration"
+            || err.code === "ambient_model_closed")) {
+            return sleep(runtime.now() + BACKOFF_BASE_MS);
+          }
           await recordFailure();
           return;
         }
@@ -499,7 +511,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           }
           const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
           if (!isIdle) advanceCursor(cur, batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, task.input.observedCompactionHeadId, now());
-          else Object.assign(cur, { consecutiveFlushFailures: 0, nextFlushEligibleAt: undefined });
+          else {
+            cur.consecutiveFlushFailures = 0;
+            delete cur.nextFlushEligibleAt;
+          }
           doc.cursors[convKey] = cur;
         }, context, async (tx) => {
           await host.onFlushCommitInTx?.(tx, compact({

@@ -487,7 +487,8 @@ export function withNativeToolsModels(models: Models, config: NativeToolsModelsO
           if (bypass) return forward();
           const compatible = supportsNativeWebSearch(model.api, model)
             && (!GOOGLE_APIS.has(model.api) || !context.tools?.some((t) => t.name !== "web_search"));
-          const webSearch = compatible && Boolean(config.getNativeTools(model.provider, model.id)?.webSearch);
+          const webSearch = compatible && Boolean(config.getNativeTools(model.provider, model.id)?.webSearch)
+            && !context.messages.some(m => m.role === "system" && (m.sections?.kulo_private_note || m.sections?.kulo_staged_decision));
           const hasNativeHistory = model.api === "anthropic-messages" && context.messages.some((m) =>
             m.role === "assistant" && m.provider === model.provider && m.api === model.api && m.model === model.id && (m as NativeSearchMessage).kuloNativeContent !== undefined);
           if (!webSearch && !hasNativeHistory) return forward();

@@ -94,7 +94,7 @@ export function isDefiniteActionRejection(error: unknown) {
 }
 export interface GeneratedCardProps {
   card: Snap; onAction: (input: P.UiActionInput) => Promise<P.UiActionReceipt>;
-  isConnected?: boolean; animateEntry?: boolean; fallbackText?: string;
+  isConnected?: boolean; historyOnly?: boolean; animateEntry?: boolean; fallbackText?: string;
   onAdjust?: (card: Snap, values: P.UiValues) => void;
   renderMedia?: (props: CardMediaProps) => ReactNode; renderCode?: (props: CardCodeProps) => ReactNode;
 }
@@ -114,9 +114,13 @@ const StatusRow = (p: { text: string; act: string; onPress: () => void; disabled
 );
 
 type SessionSt = { d: CardDraft; b: boolean; e?: string; fe: Record<string, string>; se?: string; r?: P.UiActionReceipt; sub?: P.UiValues };
-function CardSession({ card, onAction, isConnected: online = true, animateEntry, fallbackText: fb, onAdjust, renderMedia, renderCode }: GeneratedCardProps) {
+function CardSession({ card, onAction, historyOnly, isConnected: online = true, animateEntry, fallbackText: fb, onAdjust, renderMedia, renderCode }: GeneratedCardProps) {
   const { t } = useI18n();
   const { cardId, revision: rev, title, spec, actions, status } = card;
+  // Keep the Hub-issued rollback decision available after disabling Evolver.
+  // The Hub verifies the action, revision and authority independently.
+  const rollback = cardId.startsWith("uic_service_") && actions.length === 1 && actions[0]?.label === "回退";
+  const readOnly = !!historyOnly && !rollback;
   const [st, setSt] = useState<SessionSt>(() => {
     const { draft: d, storageError: se } = readCardDraft(card, getStorage());
     return { d, b: false, fe: {}, se };
@@ -134,7 +138,7 @@ function CardSession({ card, onAction, isConnected: online = true, animateEntry,
   const done = isTerm(cur.status);
   const conf = !done && hasDraftConflict(d, cur);
   const unc = !!d.pending && !busy && !done;
-  const locked = done || conf || !!d.pending;
+  const locked = readOnly || done || conf || !!d.pending;
   const patch = (u: Partial<SessionSt>) => setSt((s) => ({ ...s, ...u }));
   const apply = (next: CardDraft, u?: Partial<SessionSt>) => {
     m.d = next;
@@ -166,7 +170,7 @@ function CardSession({ card, onAction, isConnected: online = true, animateEntry,
     if (se) patch({ se });
   }, [cardId, d]);
   const send = async (input: P.UiActionInput) => {
-    if (!online || m.b) return;
+    if (readOnly || !online || m.b) return;
     m.f = typeof document < "u" && !!ref.current?.contains(document.activeElement);
     m.b = true;
     const pd = { ...m.d, pending: input };
@@ -218,7 +222,7 @@ function CardSession({ card, onAction, isConnected: online = true, animateEntry,
   const fActs = actions.filter((a) => !els.some((e) => e.type === "Button" && String(e.props.actionId) === a.id));
   const submitId = actions.find((a) => a.kind === "submit")?.id;
   const hasPick = els.some((e) => e.type === "Choice" || (e.type === "Table" && typeof e.props.field === "string"));
-  const badge = unc ? t("待核实", "Unconfirmed") : busy ? t("提交中", "Submitting") : ({
+  const badge = readOnly && !done ? t("只读", "Read-only") : unc ? t("待核实", "Unconfirmed") : busy ? t("提交中", "Submitting") : ({
     ready: !cur.actions.length ? t("预览", "Preview") : hasPick ? t("待选择", "Choose an option") : t("待提交", "Ready to submit"),
     submitted: t("已提交", "Submitted"), cancelled: t("已取消", "Cancelled"), failed: t("提交失败", "Submission failed"), expired: t("已失效", "Expired"),
   })[cur.status];
@@ -263,13 +267,13 @@ function CardSession({ card, onAction, isConnected: online = true, animateEntry,
         {(alert || conf || unc || notes.length > 0) && (
           <div className={`${COL} text-sm`}>
             {alert && <p role="alert" className="text-sm text-danger">{alert}</p>}
-            {conf && <StatusRow text={t("卡片已更新，输入已保留", "Card updated. Your input has been kept.")} act={t("采用新版", "Use latest version")} onPress={adopt} disabled={!!d.pending} />}
-            {unc && <StatusRow text={unconf} act={t("核实状态", "Verify status")} disabled={!online || busy} onPress={() => void (m.d.pending && send(m.d.pending))} />}
+            {!readOnly && conf && <StatusRow text={t("卡片已更新，输入已保留", "Card updated. Your input has been kept.")} act={t("采用新版", "Use latest version")} onPress={adopt} disabled={!!d.pending} />}
+            {!readOnly && unc && <StatusRow text={unconf} act={t("核实状态", "Verify status")} disabled={!online || busy} onPress={() => void (m.d.pending && send(m.d.pending))} />}
             {notes.map((n, i) => <p key={i} role="status" className="text-xs text-muted">{n}</p>)}
           </div>
         )}
       </Card.Content>
-      {((!done && fActs.length > 0) || (done && onAdjust)) && (
+      {!readOnly && ((!done && fActs.length > 0) || (done && onAdjust)) && (
         <Card.Footer className="flex flex-wrap items-center gap-2">
           {!done && fActs.map((a) => <Button key={a.id} variant={a.id === submitId ? "primary" : "secondary"} isDisabled={rt.actionDisabled} isPending={busy && d.pending?.actionId === a.id} onPress={() => act(a.id)}>{a.label}</Button>)}
           {done && onAdjust && <Button variant="secondary" size="sm" onPress={() => onAdjust(cur, values)}>{t("以此调整", "Adjust from this")}</Button>}

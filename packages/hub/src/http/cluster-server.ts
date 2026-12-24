@@ -298,7 +298,9 @@ export function createClusterServerRuntime(
     });
   };
   const controllerView = (clientId?: string) => {
-    const id = state.resolvePrincipalForClient(clientId);
+    // Root tool configuration reads the local view before the WebSocket
+    // registry finishes opening. Only client-specific lookups need it.
+    const id = clientId ? state.resolvePrincipalForClient(clientId) : devices.localNodeId;
     const hasControl = devices.isLocalPrincipal(id) || devices.isActivePairedPrincipal(id);
     const desktop = hasControl && !devices.isSshPrincipal(id) && !devices.isMobilePrincipal(id);
     return buildView(id, { manage: desktop, known: true, canManageHub: hasControl, canManageStandby: desktop });

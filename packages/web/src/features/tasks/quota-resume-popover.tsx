@@ -9,7 +9,7 @@ import type { KuloIconName } from "../../kulo-icons";
 import { useAsyncAction, usePolling } from "../../lib/async-hooks";
 import { newDeliveryId } from "../chat/reliable-outbox";
 import { distinctLabels } from "../settings/option-labels";
-import { isTicketQuotaPaused, isTicketRunHealthStuck, labelFor } from "./task-model";
+import { canResumeTask, isTicketQuotaPaused, isTicketRunHealthStuck, labelFor } from "./task-model";
 
 type Fn = () => Promise<void> | void;
 export type TicketAction = (ticketId: string) => Promise<void> | void;
@@ -94,12 +94,12 @@ function ActionButtons<K extends string>({
 }
 
 export function TaskFailureActions({ ticket: tk, connected, canQueueActions, onRetry, onIgnore, className }: {
-  ticket: Pick<P.TicketCardView, "id" | "title" | "cleanupPending">;
+  ticket: Pick<P.TicketCardView, "id" | "title" | "cleanupPending" | "handoff">;
   connected?: boolean; canQueueActions?: boolean; onRetry: TicketAction; onIgnore: TicketAction; className?: string;
 }) {
   const { t: tr } = useI18n();
   const items: ActionBtn<"retry" | "ignore">[] = [
-    retryBtn(tk, () => onRetry(tk.id)),
+    ...(!tk.handoff || tk.handoff.actions.includes("steer") ? [retryBtn(tk, () => onRetry(tk.id))] : []),
     ["ignore", "ghost", "close", labelFor("忽略任务：", "Dismiss task: ", tk.title), tr("忽略", "Dismiss"), () => onIgnore(tk.id), tr("忽略失败，请再试一次。", "Failed to dismiss. Try again.")],
   ];
   return <ActionButtons items={items} canQueue={canQueueActions ?? connected ?? true} cls={`flex min-w-0 flex-col gap-2${className ? ` ${className}` : ""}`} />;
@@ -165,7 +165,7 @@ export function QuotaResumePopover(p: ScopeProps & { mode: "quota" | "stuck"; is
   useEffect(() => void (open && !p.providers && !ext && providerCatalog.ensure()), [open, p.providers, ext]);
   const provs = p.providers ?? snap.providers;
   const opts = useMemo(() => buildSameEngineResumeOptions({ ...p, providers: provs }), [tk, provs, p.externalClients, p.envs, p.defaultProvider, p.defaultModel]);
-  if (tk.requestedModelId) return null;
+  if (tk.requestedModelId || !canResumeTask(tk)) return null;
   const stuck = p.mode === "stuck";
   const lbl = stuck ? tr("换更强模型继续", "Switch to stronger model") : tr("换模型继续", "Switch model");
   const hdr = stuck ? tr("选择更强模型继续", "Choose a stronger model") : tr("选择同引擎模型继续", "Choose a same-engine model");
@@ -231,15 +231,17 @@ export function TaskQuotaActions(p: ScopeProps & { onStop?: TicketAction; classN
   const { ticket: tk, canQueueActions: canQ = true } = p;
   const quota = isTicketQuotaPaused(tk);
   if (!quota && !isTicketRunHealthStuck(tk)) return null;
-  const items: ActionBtn<"retry" | "stop">[] = quota || tk.requestedModelId ? [
-    retryBtn(tk, () => p.onResumeOverride(tk.id, { commandId: newDeliveryId(`quota-retry:${tk.id}`) })),
+  const canResume = canResumeTask(tk);
+  const items: ActionBtn<"retry" | "stop">[] = quota || tk.requestedModelId || !canResume ? [
+    ...(canResume ? [retryBtn(tk, () => p.onResumeOverride(tk.id, { commandId: newDeliveryId(`quota-retry:${tk.id}`) }))] : []),
     ...(p.onStop ? [["stop", "ghost", "stop", labelFor("停止任务：", "Stop task: ", tk.title), tr("停止", "Stop"), () => p.onStop!(tk.id), tr("停止任务失败，请重试。", "Failed to stop task. Try again.")] as const] : []),
   ] : [];
+  if (!canResume && !items.length) return null;
   return (
     <ActionButtons
       items={items} canQueue={canQ} iconSize={14}
       cls={`flex flex-col gap-1.5${p.className ? ` ${p.className}` : ""}`} rowCls="flex flex-wrap items-center gap-1.5"
-      prefix={tk.requestedModelId ? undefined : (busy) => <QuotaResumePopover {...p} mode={quota ? "quota" : "stuck"} canQueueActions={canQ} isDisabled={busy} />}
+      prefix={!canResume || tk.requestedModelId ? undefined : (busy) => <QuotaResumePopover {...p} mode={quota ? "quota" : "stuck"} canQueueActions={canQ} isDisabled={busy} />}
     />
   );
 }

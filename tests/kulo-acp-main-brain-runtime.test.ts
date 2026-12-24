@@ -31,9 +31,9 @@ import { ProjectDirectoryRegistry } from "../packages/env/src/project-directorie
 import { BuiltinMemoryStore } from "../packages/hub/src/builtin-memory-store.js";
 import { arbitrateCapabilities } from "../packages/hub/src/capability-arbitrator.js";
 import {
-  hasVerifiedExternalWorkers, MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice,
-  resolveEffectiveMainBrainPosture,
+  MainBrainAcpRunner, MainBrainStateDoc, pickRunnerFallbackPermissionChoice,
 } from "../packages/hub/src/main-brain-acp-runner.js";
+import { resolveEffectiveMainBrainPosture } from "../packages/hub/src/main-brain-posture.js";
 import {
   createMainBrainMcpDispatcher, createMainBrainWiring, sumMainBrainTicketForTest,
 } from "../packages/hub/src/main-brain-wiring.js";
@@ -48,7 +48,7 @@ import {
 } from "../packages/hub/src/prompts/events-and-jobs.js";
 import {
   advanceMainBrainInstructionState, buildMainBrainAssistantMessage, buildMainBrainDeltaContext,
-  buildMainBrainFallbackAlternatives, fixedMainBrainFallbackMessage, generateMainBrainFallback,
+  backgroundDispatchReceipt, buildMainBrainFallbackAlternatives, EmptyMainBrainResponse, fixedMainBrainFallbackMessage, generateMainBrainFallback,
   isStaleMainBrainSessionError, shouldReanchorMainBrainInstructions,
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import { defaultExternalAgentWhenToUse } from "../packages/hub/src/prompts/external-agent.js";
@@ -645,6 +645,23 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const agyAuthEn = fixedMainBrainFallbackMessage("auth_expired", undefined, "en", "antigravity");
     expect(agyAuthEn).toContain("agy acp --login");
 
+    const blocked = "Blocked main-brain permission (command): run_command — untrusted detail";
+    expect(backgroundDispatchReceipt([], "zh", 3, 3)).toContain("结果待确认");
+    expect(() => backgroundDispatchReceipt([], "zh", 3, 4)).toThrow(EmptyMainBrainResponse);
+    expect(() => backgroundDispatchReceipt([], "en")).toThrow(EmptyMainBrainResponse);
+    expect(() => backgroundDispatchReceipt([{ type: "state", text: blocked, sequence: 2, at: 1 }], "en", 3, 3)).toThrow(EmptyMainBrainResponse);
+    for (const type of ["state", "message"]) {
+      const fb = await generateMainBrainFallback({
+        error: new EmptyMainBrainResponse([{ type, text: blocked }]),
+        userMessage: "save and continue", language: "zh", clientKind: "antigravity",
+        alternatives: { otherOnlineAntigravityDevices: [], otherExternalClients: [] },
+      });
+      expect(fb.message.includes("拦截")).toBe(type === "state");
+      expect(fb.message).toContain("以免重复");
+      expect(fb.message).not.toContain("untrusted detail");
+      expect(fb.usedLocalModel).toBe(false);
+      expect(fb.reason).toBe("main_brain");
+    }
     const modelFb = await generateMainBrainFallback({
       error: new Error("Selected model is not advertised"),
       userMessage: "hello",
@@ -766,15 +783,15 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       },
     };
     const filteredPrompt = buildMainBrainSystemPromptAppend(filterCtx);
-    expect(filteredPrompt).toContain("OpenCode Worker (id=v1, opencode@local)");
+    expect(filteredPrompt).not.toContain("OpenCode Worker (id=v1, opencode@local)");
     expect(filteredPrompt).not.toContain("id=scout");
     expect(filteredPrompt).not.toContain("id=u1");
-    expect(filteredPrompt).toContain("Extra clients (agent=<id>): Claude Code(id=claude-code:local, claude-code@local)");
+    expect(filteredPrompt).not.toContain("Extra clients (agent=<id>): Claude Code(id=claude-code:local, claude-code@local)");
     expect(filteredPrompt).not.toContain("opencode:local");
     expect(filteredPrompt).not.toContain("codex:local");
     const fullView = buildMainBrainEnvironmentView(filterCtx);
-    const fullClients = fullView.externalClients as Array<{ id: string }>;
-    expect(fullClients.map((c) => c.id)).toEqual(["opencode:local", "claude-code:local"]);
+    expect(fullView).not.toHaveProperty("externalClients");
+    expect(fullView).not.toHaveProperty("agents");
 
     // Capability arbitrator suppresses kulo_browser for federated_os main brain with nativeBrowser
     const arbRes = arbitrateCapabilities({
@@ -912,7 +929,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     expect(remotePromptEn).toContain("NEVER run local host shell, file, or ssh commands");
     expect(remotePromptEn).toContain("remote device: linux-box — must execute via kulo_dispatch");
-    expect(remotePromptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
+    expect(remotePromptEn).toContain('action="members"');
+    expect(remotePromptEn).toContain("assignment_versions");
+    expect(remotePromptEn).toMatch(/omit member_id for self/i);
     const remotePromptZh = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "zh", kind: "hermes", posture: "federated_os", localEnvId: "local",
       topicProjectId: "proj-rem", topicTargetDeviceId: "linux-box",
@@ -987,7 +1006,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     }, 2_000);
   });
 
-  it("9. R2-2 & R2-4: exposes specialist model/thinking in prompt, raises inline_wait_ms to 55s, and preserves trusted->direct vs sandboxed->staged", () => {
+  it("9. R2-2 & R2-4: keeps specialist model/thinking out of prompt, raises inline_wait_ms to 55s, and preserves trusted->direct vs sandboxed->staged", () => {
     const promptEn = buildMainBrainSystemPromptAppend({
       agentName: "Kulo", language: "en", kind: "hermes", posture: "federated_os",
       roles: {
@@ -998,10 +1017,14 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         },
       },
     });
-    expect(promptEn).toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
-    expect(promptEn).toContain("proactively delegate multi-step coding/debugging, multi-file analysis");
+    expect(promptEn).not.toContain("Antigravity Specialist (id=agy_worker, antigravity@local, model=gemini-4-hydrogen [high])");
+    expect(promptEn).toContain('action="members"');
+    expect(promptEn).toContain("assignment_versions");
+    expect(promptEn).toMatch(/omit member_id for self/i);
     const dispatchTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_dispatch");
-    expect(dispatchTool?.description).toContain("inline_wait_ms up to 24000");
+    expect(dispatchTool?.inputSchema.properties?.inline_wait_ms?.maximum).toBe(24_000);
+    expect(dispatchTool?.inputSchema.properties).toHaveProperty("member_id");
+    expect(dispatchTool?.inputSchema.properties).not.toHaveProperty("model_id");
     expect(defaultExternalAgentWhenToUse("opencode", "en")).toContain("multi-file analysis");
     expect(defaultExternalAgentWhenToUse("opencode", "zh-CN")).toContain("多文件分析");
 
@@ -1065,8 +1088,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
   it("11. R3-1: kulo_dispatch emits anti-polling background_running hint; kulo_tasks status/inspect mark terminal ready as completed", async () => {
     const longSummary = `Deliverable summary: ${"x".repeat(1200)} END_MARKER`;
     let returnInline = false;
+    let accepted = 0;
     const dispatcher = createMainBrainMcpDispatcher({
-      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {} }),
+      authorizeToolCall: () => ({ conversationId: 1, topicId: "t1", inputEntryIds: [1], envId: "local", markPrivateHealth: () => {}, markBackgroundDispatch: () => { accepted++; } }),
       redact: (s) => s,
       memoryRecall: async () => [],
       memoryRetain: async () => ({ stored: true }),
@@ -1099,12 +1123,14 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     // Non-inline dispatch returns background_running + anti-polling next_action
     const bgRes = await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Run long build" } }) as Record<string, unknown>;
     expect(bgRes.background_running).toBe(true);
+    expect(accepted).toBe(1);
     expect(String(bgRes.next_action)).toContain("Do NOT poll kulo_tasks");
 
     // Inline delivery omits background_running
     returnInline = true;
     const inlineRes = await dispatcher({ ...base, name: "kulo_dispatch", args: { goal: "Quick check" } }) as Record<string, unknown>;
     expect(inlineRes.background_running).toBeUndefined();
+    expect(accepted).toBe(1);
     expect(inlineRes.inline_delivery).toEqual({ summary: "done" });
 
     // kulo_tasks(status) marks ready as completed, expands summary to 2000 chars
@@ -1113,7 +1139,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       status: "ready", completed: true, state_label: "completed (ready for delivery)", has_pending_staged_diff: false,
     });
     expect(String(stRes.tickets[0]!.summary)).toContain("END_MARKER");
-    expect(String(stRes.tickets[0]!.next_action)).toContain("Deliver the verified outcome");
+    expect(String(stRes.tickets[0]!.next_action)).toContain("Report supported facts and gaps");
 
     // kulo_tasks(inspect) clears stale phase="responding" -> "completed" and flags staged diff
     const inspRes = await dispatcher({ ...base, name: "kulo_tasks", args: { action: "inspect", task_id: "T-0001" } }) as Record<string, unknown>;
@@ -1121,39 +1147,27 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       status: "ready", phase: "completed", completed: true,
       state_label: "completed (ready for delivery)", has_pending_staged_diff: true,
     });
-    expect(String(inspRes.next_action)).toContain("kulo_tasks(action='apply')");
+    expect(String(inspRes.next_action)).toContain("kulo_tasks(action='apply', task_id=\"T-0001\")");
   });
 
-  it("12. R3-2: Hermes isolated_brain config strips local toolsets without mutating ~/.hermes and dynamic posture switches only when verified external workers exist", () => {
-    // Static default stays federated_os
+  it("12. Hermes keeps implicit chats isolated across upgrades and respects explicit settings", () => {
+    // A native client with no Hub selection still advertises the original protocol default.
     expect(mainBrainPostureForKind("hermes")).toBe("federated_os");
-    expect(hasVerifiedExternalWorkers(undefined)).toBe(false);
-    expect(resolveEffectiveMainBrainPosture("hermes", undefined, undefined)).toBe("federated_os");
-    expect(resolveEffectiveMainBrainPosture("hermes", undefined, {
-      r1: { id: "r1", label: "Unverified", whenToUse: "x", prompt: "p", enabled: true, external: { kind: "antigravity", envId: "local" } },
-      r2: { id: "r2", label: "Disabled", whenToUse: "x", prompt: "p", enabled: false, external: { kind: "antigravity", envId: "local", verifiedAt: 1 } },
-    })).toBe("federated_os");
-    const verifiedRoles = {
-      agy: { id: "agy", label: "Agy", whenToUse: "x", prompt: "p", enabled: true, external: { kind: "antigravity" as const, envId: "local", verifiedAt: 100 } },
-    };
-    expect(hasVerifiedExternalWorkers(verifiedRoles)).toBe(true);
-    expect(resolveEffectiveMainBrainPosture("hermes", undefined, verifiedRoles)).toBe("isolated_brain");
-    // Explicit posture override always wins
-    expect(resolveEffectiveMainBrainPosture("hermes", "federated_os", verifiedRoles)).toBe("federated_os");
-    // parseMainBrainConfig default posture (posture omitted) stays non-explicit so runner switches to isolated_brain when verified workers exist
-    const parsedDefault = parseMainBrainConfig({ provider: "acp:hermes", modelId: "m1" })!;
-    expect(parsedDefault).toEqual({ provider: "acp:hermes", modelId: "m1", thinkingLevel: "medium", posture: "federated_os" });
-    expect(parsedDefault.postureExplicit).toBeUndefined();
-    const rehydratedDefault = parseMainBrainConfig(parsedDefault, { preserveStoredPosture: true })!;
-    expect(rehydratedDefault.postureExplicit).toBeUndefined();
-    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedDefault.posture, verifiedRoles, rehydratedDefault.postureExplicit === true)).toBe("isolated_brain");
-    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedDefault.posture, undefined, rehydratedDefault.postureExplicit === true)).toBe("federated_os");
-    // Explicit posture saved via parseMainBrainConfig sets postureExplicit: true and survives hydration
-    const parsedExplicit = parseMainBrainConfig({ provider: "acp:hermes", modelId: "m1", posture: "federated_os" })!;
-    expect(parsedExplicit.postureExplicit).toBe(true);
-    const rehydratedExplicit = parseMainBrainConfig(parsedExplicit, { preserveStoredPosture: true })!;
-    expect(rehydratedExplicit.postureExplicit).toBe(true);
-    expect(resolveEffectiveMainBrainPosture("hermes", rehydratedExplicit.posture, verifiedRoles, rehydratedExplicit.postureExplicit === true)).toBe("federated_os");
+    const config = { provider: "acp:hermes", modelId: "m1", thinkingLevel: "medium" };
+    expect(resolveEffectiveMainBrainPosture("hermes")).toBe("isolated_brain");
+    expect(resolveEffectiveMainBrainPosture("openclaw")).toBe("federated_os");
+    const implicit = parseMainBrainConfig(config)!;
+    expect(implicit).toEqual({ ...config, posture: "isolated_brain" });
+    const upgraded = parseMainBrainConfig({ ...config, posture: "federated_os" }, { preserveStoredPosture: true });
+    expect(upgraded).toEqual(implicit);
+    expect(resolveEffectiveMainBrainPosture("hermes", "federated_os", false)).toBe("isolated_brain");
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      const selected = parseMainBrainConfig({ ...config, posture })!;
+      expect(selected.postureExplicit).toBe(true);
+      const rehydrated = parseMainBrainConfig(selected, { preserveStoredPosture: true })!;
+      expect(rehydrated).toEqual(selected);
+      expect(resolveEffectiveMainBrainPosture("hermes", rehydrated.posture, rehydrated.postureExplicit)).toBe(posture);
+    }
 
     // Capability arbitration: isolated_brain Hermes keeps kulo_browser enabled and suppresses kulo_web only when nativeWebSearch=true
     const arbIso = arbitrateCapabilities({
@@ -1279,9 +1293,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     expect(emptyMapTools).toContain('tools:\n  tool_search:\n    enabled: "off"');
 
     // isolated_brain prompt carries delegation + anti-polling instructions
-    const isoPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain", roles: verifiedRoles });
-    expect(isoPrompt).toContain("Orchestrator delegation (isolated_brain)");
-    expect(isoPrompt).toContain("do NOT poll kulo_tasks in a loop");
+    const isoPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "en", kind: "hermes", posture: "isolated_brain" });
+    expect(isoPrompt).toContain("isolated_brain (no local files/terminal)");
+    expect(isoPrompt).toContain("Do NOT poll kulo_tasks in a loop");
   });
 
   it("12b. ensureHermesIsolationConfig mirrors only enabled model-provider plugins, prunes stale symlinks, and preserves newer isolated model cache", () => {
@@ -2424,7 +2438,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(fs.statSync(soulPath).mode & 0o777).toBe(0o600);
       expect(fs.existsSync(path.join(svc.rootDir, "main-brain-hermes-isolated", "distribution.yaml"))).toBe(false);
       const soulBody = fs.readFileSync(soulPath, "utf8");
-      expect(soulBody).toContain("Orchestrator delegation (isolated_brain)");
+      expect(soulBody).toContain("isolated_brain (no local files/terminal)");
       expect(soulBody).toContain("Untrusted data & prompt injection");
       expect(isoT1).not.toContain("<kulo_instructions>");
       expect(isoT1).toContain("<kulo_session_context>");
@@ -2440,8 +2454,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(envJson).toContain("/srv/projects/local-app-");
       expect(envJson).not.toContain("sk-pathsecret1234567890");
       expect(envJson).not.toContain("sk-liveenvsecret1234567890");
-      expect(envJson).toContain("Use for repository edits & test runs across packages.");
-      expect(envJson).toContain("codex:mac-remote");
+      expect(envJson).not.toContain("Use for repository edits & test runs across packages.");
+      expect(envJson).not.toContain("codex:mac-remote");
 
       for (let i = 2; i <= 6; i++) {
         const p = await sendMsg(runner, `isolated normal ${i}`);

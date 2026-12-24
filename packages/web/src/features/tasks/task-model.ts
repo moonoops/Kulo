@@ -8,7 +8,7 @@ type StatusTk = Partial<Tk> & Pick<Tk, "status">;
 type Timing = StatusTk & { createdAt: number };
 type StrSet = Dispatch<SetStateAction<string | undefined>>;
 export type IdSet = ReadonlySet<string>;
-export type TaskTone = "ask" | "run" | "fail" | "done" | "wait";
+export type TaskTone = "ask" | "run" | "fail" | "done" | "wait" | "draft";
 export type TaskRow = { ticket: Tk; present: boolean; enter: boolean; instantExit?: boolean };
 export interface TaskChatReturn { topicId: string; top: number; requested: boolean }
 
@@ -109,17 +109,22 @@ const endedAt = (tk: StatusTk): number | undefined =>
   : tk.status === "failed" && !isRec(tk) ? (tk.latestReport?.state === "failed" ? tk.latestReport.at : tk.updatedAt)
   : tk.status === "closed" ? (tk.closure?.at ?? tk.completedAt ?? tk.stoppedAt ?? tk.updatedAt)
   : undefined;
-const isExpirable = (tk: StatusTk) => tk.status === "ready" || tk.status === "stopped";
+// A retained draft still owns unmerged work even though no decision is due.
+export const isRetainedDraft = (tk: StatusTk) => tk.status === "ready" && Boolean(tk.stagedDraft || tk.handoff?.stagedDraft);
+const isExpirable = (tk: StatusTk) => (tk.status === "ready" && !isRetainedDraft(tk)) || tk.status === "stopped";
 export const taskIsRecovering = isRec;
 export const taskNeedsAttention = needAttn;
 export const taskCompletedAt = doneAt;
 export const taskEndedAt = endedAt;
 export const isTaskUnfinished = (tk: StatusTk) => UNFINISHED.has(tk.status);
 export const isPendingMerge = (tk: StatusTk) => tk.status === "ready" && Boolean(tk.pendingWorkspaceApply);
+export const hasUnmergedChanges = (tk: StatusTk) => isPendingMerge(tk) || isRetainedDraft(tk);
 export const isWaitingUser = (tk: StatusTk) => tk.status === "blocked" || (tk.status === "waiting" && tk.waiting?.reason === "user");
 export const isWaitingExternalPermission = (tk: StatusTk) => tk.status === "running" && Boolean(tk.pendingExternalPermission?.count);
 export const isWaitingExternalPermissionUser = (tk: StatusTk) => tk.status === "running" && Boolean(tk.pendingExternalPermission?.awaitingUser);
 export const isTicketQuotaPaused = (tk: StatusTk) => tk.status === "waiting" && tk.waiting?.reason === "quota";
+export const canResumeTask = ({ handoff }: Pick<Tk, "handoff">) =>
+  !handoff || handoff.actions.includes("steer") || handoff.actions.includes("answer");
 export const isTicketRunHealthStuck = (tk: StatusTk) => Boolean(tk.runHealthStuck && !isClosed(tk.status));
 export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, externalExecution: e }: Partial<P.TicketRecord> & Pick<P.TicketRecord, "status">) =>
   !isClosed(status) && Boolean(
@@ -128,18 +133,19 @@ export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, ex
   );
 export const ticketWaitLabel = (w: Tk["waiting"]) => t(...(w?.reason && WAIT[w.reason] ? WAIT[w.reason]! : STATUS.waiting));
 export const ticketStatusLabel = (s: P.TicketStatus) => t(...STATUS[s]);
+const draftLabel = () => t("已拒绝，草稿已保留", "Declined, draft saved");
 export function handoffLabel(h: P.TicketHandoffView) {
   const executor = h.confirmedModelId || h.executor;
   switch (h.stage) {
     case "queued": return t("等待接单", "Queued");
     case "running": return executor ? t(`已交给 ${executor}`, `Assigned to ${executor}`) : t("执行中", "Running");
     case "verifying": return t("正在核实上次执行", "Checking previous run");
-    case "needs_input": return t("需要补充信息", "Needs input");
+    case "needs_input": return h.actions.includes("answer") ? t("需要补充信息", "Needs input") : t("待核查", "Needs review");
     case "needs_permission": return t("需要允许操作", "Needs permission");
     case "reviewing": return t(`${h.owner || "负责人"} 正在验收`, `${h.owner || "Owner"} reviewing`);
-    case "staged": return t("已暂存，尚未应用", "Staged, not applied");
+    case "staged": return h.stagedDraft ? draftLabel() : t("已暂存，尚未应用", "Staged, not applied");
     case "applied": return t("已应用到项目", "Applied to project");
-    case "delivered": return t("已交付", "Delivered");
+    case "delivered": return t("已回报", "Reported");
     case "failed": return t("执行失败", "Failed");
     case "stopping": return t("正在停止", "Stopping");
     case "stopped": return t("已停止", "Stopped");
@@ -150,7 +156,8 @@ export const taskStatusLabel = (tk: StatusTk) =>
   : tk.resultReview?.state === "read" ? t("已查看", "Reviewed")
   : tk.resultReview?.state === "unavailable" ? t("不可用", "Unavailable")
   : tk.resultReview?.state === "stopped" ? t("已停止", "Stopped")
-  : tk.handoff && !hasUndeliveredResult(tk) && !isTicketQuotaPaused(tk) && !isRec(tk) ? handoffLabel(tk.handoff)
+  : isRetainedDraft(tk) && !hasUndeliveredResult(tk) && !tk.cleanupPending ? draftLabel()
+  : tk.handoff && !tk.cleanupPending && !hasUndeliveredResult(tk) && !isTicketQuotaPaused(tk) && !isRec(tk) ? handoffLabel(tk.handoff)
   : tk.cleanupPending ? t("清理待确认", "Cleanup pending")
   : isRec(tk) ? t("恢复中", "Recovering")
   : tk.status === "failed" && tk.recovery?.state === "exhausted" ? t("需处理", "Needs attention")
@@ -163,7 +170,7 @@ export const ticketTone = (s: P.TicketStatus): TaskTone =>
   isRun(s) ? "run" : s === "blocked" ? "ask" : s === "failed" ? "fail" : s === "ready" ? "done" : "wait";
 export const taskRailTone = (tk: Tk): TaskTone =>
   tk.cleanupPending || tk.pendingWorkspaceApply || hasUndeliveredResult(tk) ? "ask" : isRec(tk) ? "run"
-  : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
+  : tk.status === "failed" ? "fail" : needAttn(tk) ? "ask" : isRetainedDraft(tk) ? "draft" : isWaitingExternalPermission(tk) ? "wait" : ticketTone(tk.status);
 export const taskHasExpired = (tk: Tk, now: number, hrs: number | null) =>
   hrs !== null && isExpirable(tk) && !needAttn(tk) && (endedAt(tk) ?? Infinity) + hrs * 3_600_000 <= now;
 
@@ -204,7 +211,7 @@ export function formatTaskEndedAt(tk: StatusTk, now: number): TaskEndedTimeInfo 
   const timeText = sameDay ? hm : `${y === ref.getFullYear() ? "" : `${y}-`}${md} ${hm}`;
   const off = -d.getTimezoneOffset();
   const zone = `UTC${off < 0 ? "-" : "+"}${pad2(Math.floor(Math.abs(off) / 60))}:${pad2(Math.abs(off) % 60)}`;
-  const prefix = tk.status === "ready" ? t("完成", "Done") : t("结束", "Ended");
+  const prefix = isRetainedDraft(tk) ? t("暂存", "Staged") : tk.status === "ready" ? t("完成", "Done") : t("结束", "Ended");
   return {
     prefix, timeText, label: `${prefix} ${timeText}`,
     title: `${prefix} ${y}-${md} ${hm}:${pad2(d.getSeconds())} ${zone}`,
@@ -228,7 +235,11 @@ export function taskComposerState(card?: Tk) {
   if (handoff.stage === "verifying" || handoff.stage === "stopping") {
     return { placeholder: handoffLabel(handoff), isSendDisabled: true };
   }
-  return handoff.actions.includes("steer") ? { placeholder: t("追加要求或追问进度…", "Add instructions or ask for progress…") } : {};
+  if (handoff.actions.includes("steer")) return { placeholder: t("追加要求或追问进度…", "Add instructions or ask for progress…") };
+  if (handoff.stage !== "stopped" && !handoff.actions.includes("answer")) {
+    return { placeholder: handoffLabel(handoff), isSendDisabled: true };
+  }
+  return {};
 }
 export const taskRank = (tk: Tk) =>
   needAttn(tk) ? 0 : isRec(tk) || isRun(tk.status) ? 1 : tk.status === "queued" ? 2 : tk.status === "waiting" ? 3 : 4;

@@ -46,6 +46,7 @@ export interface TopicRowProps {
   topic: TopicSummary; selected: boolean; attentionCount: number; failureCount?: number;
   onSelect: (topicId: string) => void; onPatch: (patch: TopicPatch, topic: TopicSummary) => void;
   onRequestDelete: (topic: TopicSummary) => void; layout?: "topic" | "project"; activity?: TopicRowActivity;
+  control?: ReactNode; portrait?: ReactNode; onEdit?: () => void; onAddItem?: () => void;
 }
 export const topicRows = (
   items: readonly TopicSummary[], notices: ReadonlyMap<string, TopicNotificationCounts>, act: Readonly<Record<string, TopicRowActivity>>,
@@ -61,12 +62,14 @@ const QuickBtn = (p: { l: string; tip: string; ic: KuloIconName; pr?: boolean; o
   </Tooltip>
 );
 const areTopicRowPropsEqual = (a: TopicRowProps, b: TopicRowProps) =>
+  a.control === b.control && a.portrait === b.portrait && a.onEdit === b.onEdit && a.onAddItem === b.onAddItem &&
   a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount && (a.failureCount ?? 0) === (b.failureCount ?? 0)
   && (a.layout ?? "topic") === (b.layout ?? "topic") && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
   && (a.activity === b.activity || (!!a.activity?.running === !!b.activity?.running && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
 
 export const TopicRow = memo(function TopicRow({
   topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, layout = "topic", activity: a,
+  control, portrait, onEdit, onAddItem,
 }: TopicRowProps) {
   const { t } = useI18n();
   const statusId = useId();
@@ -112,6 +115,7 @@ export const TopicRow = memo(function TopicRow({
   const nt = fail > 0 ? "failed" : attn > 0 ? "attention" : a?.unread ? "unread" : undefined;
   const archIc: KuloIconName = topic.archived ? "unarchive" : "archive";
   const acts: Record<string, () => void> = {
+    settings: () => onEdit?.(), addItem: () => onAddItem?.(),
     rename: () => setRen(true), pin: () => onPatch({ pinned: !topic.pinned }, topic),
     archive: () => onPatch({ archived: !topic.archived }, topic), delete: () => onRequestDelete(topic),
   };
@@ -123,6 +127,8 @@ export const TopicRow = memo(function TopicRow({
       <Button isIconOnly size="sm" variant="ghost" aria-label={mLbl} className="kulo-topic-action kulo-topic-actions">{icon("more")}</Button>
       <Dropdown.Popover placement="bottom end">
         <Dropdown.Menu className="kulo-navigation-menu" aria-label={mLbl} onAction={(k) => acts[String(k)]?.()}>
+          {onAddItem && navMenuItem("addItem", t("新建事项", "New item"), icon("add"))}
+          {onEdit && navMenuItem("settings", topic.collaboration?.kind === "item" ? t("事项设置", "Item settings") : t("话题设置", "Topic settings"), icon("settings"))}
           {navMenuItem("rename", t("重命名", "Rename"), icon("edit"))}
           {navMenuItem("pin", pin, icon("pin"))}
           {!topic.master && navMenuItem("archive", arch, icon(archIc))}
@@ -151,7 +157,7 @@ export const TopicRow = memo(function TopicRow({
     <>
       <Button ref={selRef} variant="ghost" className="kulo-topic-select" aria-label={ttl} aria-describedby={st ? statusId : undefined}
         aria-current={selected ? "page" : undefined} onPress={() => onSelect(topic.id)}>
-        <span className="kulo-topic-label"><span className="min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
+        <span className="kulo-topic-label">{portrait}<span className="min-w-0 truncate" title={ttl}>{ttl}</span>{topic.pinned && icon("pin", 12, "kulo-topic-pinned shrink-0 text-muted")}</span>
         <span id={st ? statusId : undefined} role={st ? "img" : undefined} aria-label={st || undefined} title={st || undefined} aria-hidden={!st || undefined} className="kulo-topic-state">
           <span className="kulo-topic-state-slot" data-state-slot="execution" aria-hidden="true">
             {a?.running ? <KuloThinkingIndicator size="compact" decorative /> : a?.queued ? icon("schedule", 12) : null}
@@ -168,13 +174,14 @@ export const TopicRow = memo(function TopicRow({
   );
   return (
     <div data-topic-layout={layout} data-topic-id={topic.id} data-selected={selected || undefined} data-renaming={ren || undefined}
+      data-tree={control ? topic.collaboration?.kind ?? "topic" : undefined} data-done={topic.collaboration?.done || undefined}
       data-menu-open={open || undefined} data-pinned={topic.pinned || undefined} data-action-count={topic.master ? 2 : 3}
       className="kulo-navigation-row kulo-topic-row"
-      onDoubleClick={(e) => { if (!ren && !(e.target instanceof Element && e.target.closest(".kulo-topic-action-bar"))) setRen(true); }}
+      onDoubleClick={(e) => { if (!ren && e.target instanceof Element && e.target.closest(".kulo-topic-select")) setRen(true); }}
       onContextMenu={(e) => {
         if (ren) return;
         e.preventDefault();
         setOpen(true);
-      }}>{body}</div>
+      }}>{!ren && control}{body}</div>
   );
 }, areTopicRowPropsEqual);

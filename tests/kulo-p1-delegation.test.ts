@@ -7,7 +7,8 @@ import { checkRunAdmission } from "../packages/env/src/external-agent-admission.
 import { loadStoredReceipts, RunReceiptPersister, type StoredRun } from "../packages/env/src/external-agent-persist.js";
 import { sha256 } from "../packages/env/src/external-agent-rpc.js";
 import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "../packages/env/src/staged-workspace.js";
-import { visibleAssistantTickets } from "../packages/hub/src/assistant-ticket-access.js";
+import { matchesReportUpload, visibleAssistantTickets } from "../packages/hub/src/assistant-ticket-access.js";
+import { spillOversizedReport } from "../packages/hub/src/report-overflow.js";
 import { createMainBrainMcpDispatcher } from "../packages/hub/src/main-brain-wiring.js";
 import { MainBrainStateDoc, bindingKey } from "../packages/hub/src/main-brain-state.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
@@ -18,6 +19,7 @@ import {
 import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { ticketHandoff, projectHandoff } from "../packages/hub/src/ticket-handoff.js";
 import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
+import { formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { defaultMockExternalClient, defaultMockExternalRole, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { useTempDir, waitFor } from "./helpers/temp-env.js";
@@ -25,7 +27,7 @@ import { useTempDir, waitFor } from "./helpers/temp-env.js";
 afterEach(() => vi.restoreAllMocks());
 
 const args = {
-  commandId: "same-command", role: "coder", title: "Inspect", goal: "Inspect code", scope: "Read README only", acceptance: "Report evidence",
+  commandId: "same-command", title: "Inspect", goal: "Inspect code", scope: "Read README only", acceptance: "Report evidence",
 };
 const account = "c".repeat(64);
 const assistant: P.TopicAssistant = {
@@ -34,9 +36,9 @@ const assistant: P.TopicAssistant = {
 };
 
 async function fixture(advanced = false, hold = false) {
-  const role = defaultMockExternalRole({ id: args.role, allowSubagents: advanced });
+  const role = defaultMockExternalRole({ id: "coder", allowSubagents: advanced });
   const { hub } = await createHubFixture({ enableLocalEnv: true, config: { roles: { [role.id]: role } }, fallback: "ok" });
-  const c = defaultMockExternalClient();
+  const c = defaultMockExternalClient({ kind: "opencode" });
   c.accountRef = account;
   const owner = defaultMockExternalClient({ kind: "antigravity" });
   owner.models = [{ id: "neon", name: "Neon" }];
@@ -47,24 +49,30 @@ async function fixture(advanced = false, hold = false) {
     cfg.externalClients = { [c.id]: c, [owner.id]: owner };
   }, ctx);
   await hub.refreshLiveSettings(ctx);
+  const member = await hub.collaboration.saveAgent({
+    name: "Coder", instructions: "Inspect only the requested files.", memory: "",
+    assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+      provider: "acp:opencode", clientId: c.id, modelId: c.models[0]!.id, thinkingLevel: "medium",
+    } },
+  });
   const worker = installMockExternalWorker(hub, hold ? { onRun: () => {} } : {});
   const ticket = async (id: string) => (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[id]!;
   const finished = async (id: string, epoch = 1) => waitFor(async () => {
     const t = await ticket(id);
     return t.runEpoch === epoch && t.finalRelay?.state === "submitted" ? t : undefined;
   });
-  return { hub, worker, ticket, finished, cid: Number(hub.rootConversation.id), owner, c };
+  return { hub, worker, args: { ...args, memberId: member.id }, ticket, finished, cid: Number(hub.rootConversation.id), owner, c };
 }
 
 it("deduplicates one Hub admission, pins the grant, redacts internal evidence and keeps the real model unverified", async () => {
   const f = await fixture();
-  const [a, b] = await Promise.all([f.hub.dispatchTicket(args), f.hub.dispatchTicket({ ...args })]);
+  const [a, b] = await Promise.all([f.hub.dispatchTicket(f.args), f.hub.dispatchTicket({ ...f.args })]);
   expect(a.id).toBe(b.id);
   const t = await f.finished(a.id);
   expect(f.worker.runs.size).toBe(1);
   expect(t.delegation).toMatchObject({
     rootTicketId: t.id, mode: "standard", reworkCount: 0,
-    executor: { clientId: f.c.id, envId: "local", accountRef: account, role: "coder" },
+    executor: { clientId: f.c.id, envId: "local", accountRef: account, role: f.args.memberId },
     admission: { runId: t.externalExecution!.runId, runEpoch: 1, sentAt: expect.any(Number), acceptedAt: expect.any(Number) },
   });
   expect(t.delegation!.id).toMatch(/^[a-f0-9]{64}$/);
@@ -77,7 +85,7 @@ it("deduplicates one Hub admission, pins the grant, redacts internal evidence an
   expect(detail.ticket).not.toHaveProperty("delegation");
   expect(detail.ticket).not.toHaveProperty("relayAssistant");
   for (const change of [{ scope: "*" }, { acceptance: "write files" }, { goal: "Change code" }]) {
-    await expect(f.hub.dispatchTicket({ ...args, ...change })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
+    await expect(f.hub.dispatchTicket({ ...f.args, ...change })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
   }
   expect(f.worker.runs.size).toBe(1);
 });
@@ -93,7 +101,10 @@ it("does not self-dispatch through a native global default when this topic has c
     topics!.root!.assistant = { defaultModel: cfg.model.defaultModel, defaultProvider: cfg.model.defaultProvider, thinkingLevel: "medium" };
   }, ctx);
   await f.hub.refreshLiveSettings(ctx);
-  await expect(f.hub.dispatchTicket({ ...args, role: undefined })).rejects.toMatchObject({ code: "no_external_worker_available" });
+  const own = await f.hub.dispatchTicket(args);
+  const record = await f.ticket(own.id);
+  expect(record.memberExecution).toMatchObject({ memberId: "kulo", mode: "self" });
+  expect(record.externalExecution).toBeUndefined();
   expect(f.worker.runs.size).toBe(0);
 });
 
@@ -105,12 +116,75 @@ it("reconciles a lost acknowledgment without resending the run", async () => {
     if (req.operation === "run") throw new Error("transport interrupted");
     return res;
   });
-  const { id } = await f.hub.dispatchTicket(args);
+  const { id } = await f.hub.dispatchTicket(f.args);
   const t = await f.finished(id);
   expect(t.delegation?.admission?.acceptedAt).toBeDefined();
   expect(t.latestReport?.state).toBe("ready");
   expect(f.worker.spy.mock.calls.filter(([, req]) => req.operation === "run")).toHaveLength(1);
   expect(f.worker.spy.mock.calls.some(([, req]) => req.operation === "inspect")).toBe(true);
+});
+
+it.each(["disconnect", "timeout"] as const)("exposes a settled %s question without automatically repeating the worker's actions", async reason => {
+  const f = await fixture(false, true);
+  const { id } = await f.hub.dispatchTicket(f.args);
+  const run = await waitFor(() => [...f.worker.runs.values()][0]);
+  run.state = "uncertain";
+  run.uncertainReason = reason;
+  run.error = "Session closed after submission";
+  run.quiescent = true;
+  const t = await f.finished(id);
+  expect(t).toMatchObject({
+    status: "waiting", waiting: { reason: "user" }, latestReport: { state: "blocked" }, runEpoch: 1,
+    externalExecution: { uncertainReason: reason },
+  });
+  expect(t.activeTaskId).toBeUndefined();
+  expect(t.cleanupPending).toBeFalsy();
+  expect(t.delegation?.admission?.acceptedAt).toBeDefined();
+  expect(t.finalRelay?.runEpoch).toBe(1);
+  if (reason === "timeout") {
+    expect(t.latestReport?.summary).toContain("进度尚未核实");
+    expect(t.waiting?.detail).not.toMatch(/已保留|继续加时/);
+  }
+  expect(ticketHandoff(t)?.stage).toBe("needs_input");
+  const handoff = (await f.hub.inspectTicketDetail(id)).ticket.handoff;
+  expect(handoff).toMatchObject({ stage: "needs_input", evidence: "unverified" });
+  expect(handoff?.actions).toEqual(expect.arrayContaining(["inspect", "answer", "stop"]));
+  expect(handoff?.actions).not.toContain("steer");
+  await expect(f.hub.steerTicket({
+    ticketId: id, commandId: "automatic-steer", text: "retry", originConversationId: f.cid, reviewRequestId: `kulo:relay:${id}:1`,
+  })).rejects.toMatchObject({ code: "review_expired" });
+  expect(f.worker.spy.mock.calls.filter(([, req]) => req.operation === "run")).toHaveLength(1);
+  const parked = { ...t, runEpoch: t.runEpoch + 1, finalRelay: undefined };
+  expect(ticketHandoff(parked)?.stage).toBe("needs_input");
+  expect(ticketHandoff({ ...parked, cleanupPending: true })?.stage).toBe("verifying");
+  for (const patch of [
+    { activeTaskId: 8 }, { cleanupPending: true }, { finalRelay: undefined },
+    { finalRelay: { ...t.finalRelay!, state: "pending" as const } },
+    { finalRelay: { ...t.finalRelay!, runEpoch: t.runEpoch - 1 } },
+    { waiting: { reason: "coordinator" as const, since: 1 } },
+  ]) {
+    const checking = ticketHandoff({ ...t, ...patch });
+    expect(checking?.stage).toBe("verifying");
+    expect(checking?.actions).not.toContain("answer");
+  }
+});
+
+it("requires the user's decision on uncertain worker results for both relay paths", () => {
+  for (const acpMainBrain of [false, true]) {
+    const text = formatWorkerRelayMessage({
+      ticketId: "T-1", role: "coder", title: "Update", acpMainBrain, uncertainReason: "disconnect",
+      report: { state: "blocked", at: 1, summary: "Lost connection" },
+    });
+    expect(text).toContain("ask the user");
+    expect(text).toContain("without calling tools");
+    expect(text).not.toContain("steer");
+    const timeout = formatWorkerRelayMessage({
+      ticketId: "T-1", role: "coder", title: "Update", acpMainBrain, uncertainReason: "timeout", hasNativeSession: true,
+      report: { state: "blocked", at: 1, summary: "Timed out" },
+    });
+    expect(timeout).toContain("ask the user");
+    expect(timeout).not.toMatch(/steer|is preserved|reusing the same session/);
+  }
 });
 
 it("keeps the write lock through a stale close receipt, then releases only on matching remote quiescence", async () => {
@@ -122,7 +196,7 @@ it("keeps the write lock through a stale close receipt, then releases only on ma
     if (stale && req.operation === "close" && res.type === "run") res.run.runEpoch++;
     return res;
   });
-  const { id } = await f.hub.dispatchTicket(args);
+  const { id } = await f.hub.dispatchTicket(f.args);
   await waitFor(async () => (await f.ticket(id)).delegation?.admission?.acceptedAt);
   await f.hub.stopTicket(id, "stop");
   const paused = await f.ticket(id);
@@ -190,7 +264,7 @@ it("derives the same delegation key across tool retries, isolates another call a
 
 it("reworks the original task once, keeps that limit after reassignment and allows a later explicit user follow-up", async () => {
   const f = await fixture();
-  const { id } = await f.hub.dispatchTicket(args);
+  const { id } = await f.hub.dispatchTicket(f.args);
   const initial = await f.finished(id);
   const request = {
     commandId: "rework", ticketId: id, text: "check the missing edge case", reviewRequestId: `kulo:relay:${id}:1`, originConversationId: f.cid,
@@ -203,7 +277,7 @@ it("reworks the original task once, keeps that limit after reassignment and allo
   await expect(f.hub.steerTicket({ ...request, commandId: "rework-again", reviewRequestId: `kulo:relay:${id}:2` })).rejects.toMatchObject({ code: "rework_limit" });
   await f.hub.steerTicket({ commandId: "user", ticketId: id, text: "also check the introduction" });
   await f.finished(id, 3);
-  const next = await f.hub.dispatchTicket({ ...args, commandId: "replacement", supersedes: [{ ticketId: id, reason: "new attempt" }] });
+  const next = await f.hub.dispatchTicket({ ...f.args, commandId: "replacement", supersedes: [{ ticketId: id, reason: "new attempt" }] });
   const replacement = await f.finished(next.id);
   expect(replacement.delegation).toMatchObject({ id: initial.delegation!.id, rootTicketId: id, reworkCount: 1 });
   await expect(f.hub.steerTicket({
@@ -214,7 +288,7 @@ it("reworks the original task once, keeps that limit after reassignment and allo
 
 it("allows a clarification on a blocked task without granting the assistant a user decision or replaying a paused plan", async () => {
   const f = await fixture();
-  const { id } = await f.hub.dispatchTicket(args);
+  const { id } = await f.hub.dispatchTicket(f.args);
   await f.finished(id);
   const rid = `kulo:relay:${id}:1`;
   await f.hub.harness.commit(async tx => {
@@ -232,15 +306,85 @@ it("allows a clarification on a blocked task without granting the assistant a us
   }, ctx);
 });
 
+it("pages only the current submitted worker report for its verified ACP owner, without permitting publication", async () => {
+  const f = await fixture();
+  const { id } = await f.hub.dispatchTicket(f.args);
+  await f.finished(id);
+  const setup = await f.hub.harness.commit(async tx => {
+    const state = await tx.doc(KuloStateDoc);
+    const t = state.tickets[id]!;
+    const topicId = t.originTopicId!;
+    state.topics![topicId]!.assistant = assistant;
+    await captureDelegation(tx, t, "fp", assistant);
+    t.latestReport = spillOversizedReport({
+      uploads: f.hub.uploads, ticketId: id, runEpoch: t.runEpoch, version: 1, originConversationId: f.cid,
+      ownerConversationId: t.workerConversationId, report: { state: "ready", summary: "counts", at: 3, deliverable: "a".repeat(9000) + "evidence" },
+    });
+    const message = formatWorkerRelayMessage({ ticketId: id, title: t.title, role: t.role, report: t.latestReport, acpMainBrain: true });
+    expect(message).not.toContain("kulo_inspect_asset");
+    expect(message).toContain('kulo_present(action="inspect_asset"');
+    expect(message).toMatch(/offset=0, limit=\d+/);
+    expect(message).toContain("nextOffset");
+    t.finalRelay!.key = workerRelayKey(t);
+    return { topicId, asset: t.latestReport.overflowAsset!.id, worker: t.workerConversationId };
+  }, ctx);
+  const { mainBrainCapabilities: caps, capabilityKernel: kernel } = f.hub._rt.capAssembly!;
+  const source = {
+    conversationId: f.cid, topicId: setup.topicId, envId: "local", inputEntryIds: [1], callId: "inspect", markPrivateHealth: () => {},
+    relayRequestId: `kulo:relay:${id}:1`, assistant,
+  };
+  const page = { action: "inspect_asset", asset_id: setup.asset, offset: 9000, limit: 8 };
+  const denial = { code: "capability_forbidden" };
+  const read = () => caps.present!(source, page);
+  const first = await read();
+  expect(first).toMatchObject({ text: "evidence" });
+  expect(first).not.toHaveProperty("asset");
+  await expect(read()).resolves.toMatchObject({ text: "evidence" });
+  await expect(caps.present!(source, { ...page, offset: 8997, limit: 3 })).resolves.toMatchObject({ text: "aaa" });
+  const bytes = vi.spyOn(f.hub.uploads, "readUploadBytes");
+  const bind = vi.spyOn(f.hub.uploads, "bindAttachments");
+  const wrongOwner = { ...assistant, mainBrain: { ...assistant.mainBrain!, modelId: "changed" } };
+  for (const changed of [{ conversationId: f.cid + 1 }, { topicId: "other" }, { assistant: wrongOwner },
+    { assistant: undefined }, { relayRequestId: undefined }, { relayRequestId: `kulo:relay:${id}:2` },
+    { relayRequestId: "kulo:relay:other:1" }]) {
+    await expect(caps.present!({ ...source, ...changed }, page)).rejects.toMatchObject(denial);
+  }
+  await expect(kernel.present({ scope: "main", conversationId: f.cid }, { ...page, ...source })).rejects.toMatchObject(denial);
+  await expect(kernel.present({ scope: "worker", ticketId: id, conversationId: setup.worker }, page)).rejects.toMatchObject(denial);
+  await expect(caps.present!(source, { action: "publish_asset", asset_id: setup.asset })).rejects.toMatchObject(denial);
+  const record = f.hub.uploads.getUpload(setup.asset)!.record;
+  const t = await f.ticket(id);
+  expect(matchesReportUpload(t, record)).toBe(true);
+  expect(matchesReportUpload(t, { ...record, internalKind: "tool-overflow" })).toBe(false);
+  expect(matchesReportUpload(t, { ...record, ownerId: "agent:other" })).toBe(false);
+  for (const missing of [`ticket:${id}`, `conversation:${f.cid}`, `conversation:${setup.worker}`]) {
+    expect(matchesReportUpload(t, { ...record, referenceScopes: record.referenceScopes!.filter(ref => ref !== missing) })).toBe(false);
+  }
+  await f.hub.harness.commit(async tx => { (await tx.doc(KuloStateDoc)).tickets[id]!.finalRelay!.state = "withheld"; }, ctx);
+  await expect(read()).rejects.toMatchObject(denial);
+  await f.hub.harness.commit(async tx => { (await tx.doc(KuloStateDoc)).tickets[id]!.finalRelay!.state = "submitted"; }, ctx);
+  await f.hub.harness.commit(async tx => { delete (await tx.doc(KuloStateDoc)).conversationToTicket[String(setup.worker)]; }, ctx);
+  await expect(read()).rejects.toMatchObject(denial);
+  await f.hub.harness.commit(async tx => { (await tx.doc(KuloStateDoc)).conversationToTicket[String(setup.worker)] = id; }, ctx);
+  await expect(read()).resolves.toMatchObject({ text: "evidence" });
+  expect(bytes).toHaveBeenCalledTimes(1);
+  bytes.mockClear();
+  await f.hub.harness.commit(async tx => { (await tx.doc(KuloSettingsDoc)).externalClients![f.owner.id]!.accountRef = "e".repeat(64); }, ctx);
+  await expect(read()).rejects.toMatchObject(denial);
+  expect(bytes).not.toHaveBeenCalled();
+  expect(bind).not.toHaveBeenCalled();
+});
+
 it("keeps the original verified owner after an assistant change, rejects rotation and prevents nested delegation", async () => {
   const f = await fixture(true);
-  const { id } = await f.hub.dispatchTicket(args);
+  const { id } = await f.hub.dispatchTicket(f.args);
   await f.finished(id);
   const rid = `kulo:relay:${id}:1`;
   await f.hub.harness.commit(async tx => {
     const state = await tx.doc(KuloStateDoc);
     const t = state.tickets[id]!;
-    expect(t.delegation!.mode).toBe("advanced");
+    expect(t.delegation!.mode).toBe("standard");
+    expect(t.memberExecution?.memberId).toBe(f.args.memberId);
     const topic = state.topics![t.originTopicId!]!;
     topic.assistant = assistant;
     const main = await tx.doc(MainBrainStateDoc);
@@ -268,10 +412,13 @@ it("keeps the original verified owner after an assistant change, rejects rotatio
     const request = buildExternalAgentRunRequest({
       ticket: { ...t, externalExecution: { ...t.externalExecution!, allowSubagents: true } },
       runId: "r", runEpoch: 2, isResumingNativeSession: false, materialized: [], localEnvId: "local",
-      hasConnections: false, memoryEnabled: false, enabledMcpTools: ["kulo_task_report", "kulo_agents", "kulo_request_collaboration"],
+      hasConnections: false, memoryEnabled: true, livingSummary: "private-summary", recalledMemory: "private-memory",
+      enabledMcpTools: ["kulo_task_report", "kulo_agents", "kulo_request_collaboration", "kulo_memory_recall", "kulo_living_summary"],
     });
     expect(request.allowSubagents).toBe(false);
     expect(request.enabledMcpTools).toEqual(["kulo_task_report"]);
+    expect(request.memoryEnabled).toBeUndefined();
+    expect(request.prompt).not.toMatch(/private-summary|private-memory/);
     t.status = "waiting";
     t.waiting = { reason: "coordinator", since: 1, waitToken: "host-action-req:H", requestId: "H" };
     expect(await relayAssistantForRequest(tx, f.cid, "kulo:host-action-request:H")).toEqual(assistant);
@@ -299,7 +446,7 @@ it("keeps the original verified owner after an assistant change, rejects rotatio
 
 it("rejects staged fallback and binds approval to all changed bytes, including beyond the truncated preview", async () => {
   const f = await fixture();
-  await expect(f.hub.dispatchTicket({ ...args, workspaceMode: "staged" })).rejects.toMatchObject({ code: "staging_unavailable" });
+  await expect(f.hub.dispatchTicket({ ...f.args, workspaceMode: "staged" })).rejects.toMatchObject({ code: "staging_unavailable" });
   expect(f.worker.runs.size).toBe(0);
   const sourceDir = useTempDir(), stagedDir = path.join(useTempDir(), "staged");
   fs.writeFileSync(path.join(sourceDir, "a"), "old");

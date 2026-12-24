@@ -1,7 +1,7 @@
 import {
   KULO_VERSION, type ExternalAgentKind, type ExternalAgentModelInfo, type MainBrainPosture,
 } from "@kulo/protocol";
-import { extractModelsFromAcpInitialize } from "./external-agent-acp.js";
+import { acpClientCapabilities, extractModelsFromAcpInitialize } from "./external-agent-acp.js";
 import {
   asObj, asStr, cleanupPipe, errMsg, ExternalAgentRpc,
   type ExternalAgentPipe, type ExternalAgentPipeFactory, type RpcValue,
@@ -498,9 +498,7 @@ export class WarmSessionPool {
         const initResult = await rpcInst.call("initialize", {
           protocolVersion: 1,
           clientInfo: { name: "kulo", version: KULO_VERSION },
-          clientCapabilities: req.noLocalClient
-            ? { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
-            : { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+          clientCapabilities: acpClientCapabilities(req.noLocalClient),
           ...(req.initializeMeta ? { _meta: req.initializeMeta } : {}),
         }, req.initializeTimeoutMs ?? 30_000);
         if (this.#closed || !entry.alive) throw new Error("Warm ACP process exited during initialize");

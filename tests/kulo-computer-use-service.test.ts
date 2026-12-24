@@ -38,7 +38,8 @@ import {
   allToolResults, collectContextTools, createHubFixture, reportTurn, sendAndWait,
   setExecutionTrustMode, textTurn, toolResults, toolTurn, type ScriptedFn,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import {
   connectWsClient, createEnvWsHost, listenServer, startEnvAgent, waitWsClosed, wsUpgradeStatus, type WsTestClient,
 } from "./helpers/net-ws-harness.js";
@@ -207,14 +208,9 @@ async function openCuHub(
     KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "",
     KULO_ENV_TOKENS: "", KULO_COMPUTER_USE: opts.computerUse ?? "browser",
   });
-  const { roles } = defaultMockRolesAndClients({ includeReadOnly: true });
-  const extRoles = {
-    coder: { ...roles.coder!, dispatchPolicy: undefined },
-    checker: { ...roles.scout!, id: "checker", label: "Checker", readOnly: true, dispatchPolicy: undefined },
-  };
   const fx = await createHubFixture({
     prefix: "kch-", enableLocalEnv: true, modelId: "cu-m",
-    config: { roles: extRoles },
+    config: { roles: {} },
     hubInit: opts.idleMs ? { orchestratorBrowserIdleMs: opts.idleMs } : undefined, respond,
   });
   const openSessions = new Set<string>();
@@ -230,8 +226,6 @@ async function openCuHub(
   });
   return {
     hub: fx.hub, native, openSessions,
-    disp: (commandId: string, extra: Rec = {}) =>
-      fx.hub.dispatchTicket({ commandId, title: "web", goal: "use", scope: "browser", role: "coder", envId: "local", ...extra }),
     completed: async (id: string) => {
       await vi.waitFor(async () => {
         const s = await fx.hub.harness.snapshot(KuloStateDoc, BG);
@@ -262,7 +256,9 @@ async function workerHub(onReq?: (r: CuReq) => Promise<void>) {
     }
     return textTurn("ack");
   }, { onReq, computerUse: "browser,desktop" });
+  const coder = await saveFixtureMember(h.hub);
   installMockExternalWorker(h.hub, {
+    kind: "opencode", confirmSelectedModel: true,
     onRun: async (x) => {
       workerTools.push([...(x.req.enabledMcpTools ?? [])]);
       const cid = (await h.hub.inspectTicketDetail(x.req.taskId)).ticket.workerConversationId!;
@@ -292,6 +288,8 @@ async function workerHub(onReq?: (r: CuReq) => Promise<void>) {
   });
   return {
     ...h,
+    disp: (commandId: string, extra: Rec = {}) =>
+      h.hub.dispatchTicket({ commandId, title: "web", goal: "use", scope: "browser", memberId: coder.id, envId: "local", ...extra }),
     workerTools,
     setOps: (next: typeof ops) => { ops = next; },
     convRes: async (cid: number) => toolLogsByConv.get(cid) ?? [],
@@ -888,7 +886,8 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     eq([f.native.mock.calls.length, op![0], cl![0], f.openSessions.size], [2, t2.envId, t2.envId, 0]);
     mo(cl![1], { tool: "browser", action: "close", sessionId: opSid });
     is((await f.convRes(t2.workerConversationId!)).length, 1);
-    const t3 = await runT("bc-3", [{ action: "click", ref: e1 }], { role: "checker" });
+    const checker = await saveFixtureMember(f.hub, "Checker");
+    const t3 = await runT("bc-3", [{ action: "click", ref: e1 }], { memberId: checker.id, workspaceMode: "read_only" });
     const res3 = await f.convRes(t3.workerConversationId!);
     eq([t3.readOnly, f.native.mock.calls.length, res3.length, res3[0]?.isError], [true, 0, 1, true]);
     has(js(res3[0]), "只读");

@@ -7,6 +7,7 @@ import { getOrCreateClusterKek, runWithClusterKeyLock, type ConnectionSecretFiel
 import { KuloHttpError } from "./core/errors.js";
 import { readJsonFile, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
+import { isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isAllowedLegacyHubUrl } from "./device-helpers.js";
 
@@ -34,11 +35,12 @@ export const CLUSTER_APNS_HEALTH_CAPABILITY = "apns-health-v1";
 export const CLUSTER_HEALTH_PROFILE_V2_CAPABILITY = "health-profile-v2";
 export const CLUSTER_PUSH_V2_CAPABILITY = "push-v2";
 export const CLUSTER_KULO_CLOUD_P2P_CAPABILITY = "kulo-cloud-p2p-v1";
+export const CLUSTER_ENCRYPTED_SQLITE_CAPABILITY = "encrypted-sqlite-v1";
 export const BUILTIN_MEMORY_FAILOVER_PAUSE_FILE = "memory.sqlite.failover-paused";
 export const APNS_HEALTH_MANIFEST_RESOURCE = `manifest:${CLUSTER_APNS_HEALTH_CAPABILITY}`;
 export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
   CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
-  CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_KULO_CLOUD_P2P_CAPABILITY,
+  CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_KULO_CLOUD_P2P_CAPABILITY, CLUSTER_ENCRYPTED_SQLITE_CAPABILITY,
 ]);
 export const TIER3_FIXED_FILES = [
   "devices.json", "connections.json", ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE, "state-version.json",
@@ -67,6 +69,7 @@ export interface ClusterSyncSqliteEntry { name: ClusterSyncSqliteDbName; size: n
 export interface ClusterSyncFileEntry { path: string; size: number; sha256: string; mtimeMs: number }
 interface SyncIdentity extends ClusterSyncMeta {
   hubId: string; primaryNodeId: string; builtinMemoryMeta?: P.BuiltinMemoryClusterMeta; healthMeta?: AppleHealthClusterMeta;
+  dataKeyEnvelope?: E.ClusterEncryptedEnvelope;
 }
 export interface ClusterSyncManifest extends SyncIdentity {
   clusterEpoch: number; createdAt: number; vaultCount: number; sqlite: ClusterSyncSqliteEntry[]; files: ClusterSyncFileEntry[];
@@ -97,7 +100,7 @@ export const mkdir700 = (d: string) => fs.mkdirSync(d, { recursive: true, mode: 
 export const rmrf = (p: string) => fs.rmSync(p, { recursive: true, force: true });
 export const rmf = (p: string) => fs.rmSync(p, { force: true });
 export const isTrustedSshKnownHostsPath = (rel: string) => KNOWN_HOSTS_REL.test(rel);
-export const shouldSkipTempFile = (n: string) => n.endsWith(".tmp") || n.endsWith(".part") || n.endsWith(".lock") || n === ".DS_Store";
+export const shouldSkipTempFile = (n: string) => n === ".secure" || n.endsWith(".encrypting") || n.endsWith(".tmp") || n.endsWith(".part") || n.endsWith(".lock") || n === ".DS_Store";
 export const shouldSkipUploadEntry = (n: string) => shouldSkipTempFile(n) || n === "drafts" || n === ".incomplete";
 export const readNoFollow = <T>(file: string) => readJsonFile<T>(file, { noFollow: true });
 export const readSafeJson = <T>(file: string) => readJsonFile<T | undefined>(file, { noFollow: true, onCorrupt: () => undefined });
@@ -168,7 +171,7 @@ export function verifyStagedManifestBuiltinMemory(
 export function isSafeSyncRelativePath(rel: string): boolean {
   if (!rel || rel.length > 512 || /[\0\\]/.test(rel) || rel.startsWith("/") || rel.endsWith("/")) return false;
   const parts = rel.split("/");
-  if (parts.some((p) => !p || p === "." || p === "..")) return false;
+  if (parts.some((p) => !p || p === "." || p === ".." || p === ".secure")) return false;
   return (TIER3_FIXED_FILES as readonly string[]).includes(rel) || KNOWN_HOSTS_REL.test(rel) ||
     ((rel.startsWith("identity/") || rel.startsWith("skills/") || rel.startsWith("uploads/")) && parts.length >= 2);
 }
@@ -273,6 +276,7 @@ export function readReplicaState(replicaDir: string): StandbyReplicaState | null
       version: 1 as const, hubId: p.hubId, primaryNodeId: p.primaryNodeId, epoch: p.epoch, generation: p.generation,
       vaultRevision: p.vaultRevision, syncedAt: p.syncedAt, pendingVaultEnvelope: Boolean(p.pendingVaultEnvelope), uploadsComplete: Boolean(p.uploadsComplete),
       builtinMemoryMeta, healthMeta: p.healthMeta !== undefined ? parseHealthClusterMeta(p.healthMeta) : undefined,
+      dataKeyEnvelope: p.dataKeyEnvelope,
     });
   } catch { return null; }
 }
@@ -318,6 +322,24 @@ export async function fetchAndDecryptEnvelope(
   });
   return { envelope, plaintext };
 }
+/** Persist only a recipient-specific signed envelope. Unwrap it independently
+ * for staging and promotion, bound to this primary, target and generation. */
+export function registerReplicaKey(
+  dir: string, snapshot: StandbyReplicaState | ClusterSyncManifest, nodeId: string,
+  keys: E.ClusterNodeKeyMaterial, senderIdentityPub?: string,
+) {
+  const envelope = snapshot.dataKeyEnvelope;
+  if (!envelope) return;
+  const epoch = "epoch" in snapshot ? snapshot.epoch : snapshot.clusterEpoch;
+  if (!senderIdentityPub || envelope.header?.epoch !== epoch || envelope.header.generation !== snapshot.generation ||
+    envelope.header.senderNodeId !== snapshot.primaryNodeId) fail("备用数据库密钥与同步快照不匹配。");
+  const key = E.verifyAndDecryptClusterEnvelope({
+    envelope, expectedHubId: snapshot.hubId, expectedMinEpoch: epoch, expectedTargetNodeId: nodeId,
+    expectedResourceId: "sqlite-key", expectedSenderIdentityPublicKey: senderIdentityPub,
+    recipientX25519PrivateDerB64: keys.x25519PrivateDerB64,
+  });
+  try { return registerDataKey(dir, key); } finally { key.fill(0); }
+}
 export function verifySqliteQuickCheck(filePath: string, errorPrefix?: string) {
   withReadOnlySqlite(filePath, (db) => {
     const res = db.quickCheck();
@@ -327,7 +349,7 @@ export function verifySqliteQuickCheck(filePath: string, errorPrefix?: string) {
 export function collectSnapshotIdentityFiles(identityDir: string, stateDir: string, snapshotsDir: string) {
   const root = fs.realpathSync(stateDir);
   const excludedPaths = new Set([
-    join(root, "cache"), fs.realpathSync(snapshotsDir),
+    join(root, "cache"), join(root, ".secure"), join(root, "backups"), join(root, "connection-vault.json"), fs.realpathSync(snapshotsDir),
     ...[HEALTH_DB, ...walShm([HEALTH_DB]), `${HEALTH_DB}-journal`, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE].map((n) => join(root, n)),
   ]);
   return walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile, excludedPaths });
@@ -499,18 +521,21 @@ export function buildSnapshotExtras(
   if (!healthMeta) assertHealthClearFloor(live, undefined);
   else if (live) assertSameHealthGen(healthMeta, live);
   const requiredCapabilities = requiredSnapshotCapabilities({ sqlite, files, healthMeta, filesDir: join(snapshotDir, "files") });
+  if (isProtectedDatabase(join(snapshotDir, "kulo.sqlite"))) requiredCapabilities.push(CLUSTER_ENCRYPTED_SQLITE_CAPABILITY);
   return requiredCapabilities.length ? compact({ requiredCapabilities, requiredDbs: sqlite.map((d) => d.name), healthMeta }) : {};
 }
 export function validateSnapshotForStaging(
-  m: SnapInv & { requiredCapabilities?: readonly string[]; requiredDbs?: readonly string[]; healthMeta?: HealthMeta },
+  m: SnapInv & { requiredCapabilities?: readonly string[]; requiredDbs?: readonly string[]; healthMeta?: HealthMeta; dataKeyEnvelope?: E.ClusterEncryptedEnvelope },
   supported = SUPPORTED_STANDBY_SYNC_CAPABILITIES,
 ) {
   assertCaps(new Set([...requiredSnapshotCapabilities(m), ...(m.requiredCapabilities ?? [])]), supported);
+  if (!!m.dataKeyEnvelope !== !!m.requiredCapabilities?.includes(CLUSTER_ENCRYPTED_SQLITE_CAPABILITY)) fail("同步快照的数据库密钥信息无效。");
   const dbs = new Set<string>();
   for (const d of m.sqlite) {
     if (!CLUSTER_SYNC_SQLITE_SET.has(d.name) || dbs.has(d.name)) fail("同步清单包含未知或重复的数据库。");
     dbs.add(d.name);
   }
+  if (m.dataKeyEnvelope && !dbs.has("kulo.sqlite")) fail("加密同步快照缺少核心数据库。");
   for (const n of m.requiredDbs ?? []) if (!dbs.has(n)) fail(`同步快照缺少必需数据库：${n}`);
   const health = findHealth(m.sqlite);
   if (health && parseHealthClusterMeta(m.healthMeta).sha256 !== health.sha256) fail("健康数据库和同步清单的摘要不匹配。");

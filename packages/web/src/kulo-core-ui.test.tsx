@@ -145,7 +145,9 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
   it("App a11y, tasks & identity diff", () => {
     const html = render(<App />);
     const bar = html.match(/<header\b[^>]*aria-label="窗口工具栏"[\s\S]*?<\/header>/)?.[0] ?? "";
-    ok(bar, ['aria-label="收起导航"', 'aria-label="收起任务栏"']);
+    ok(bar, ['aria-label="收起导航"', 'aria-label="提醒与任务"']);
+    // A collapsed settings chat must not change the main conversation's task rail.
+    expect(bar.match(/<button\b[^>]*aria-label="提醒与任务"[^>]*>/)?.[0]).toContain('aria-expanded="true"');
     eq([/<h1\b/.test(bar), html.indexOf(bar) < html.indexOf("<main"), html.match(/<h1\b/g)?.length],
       [true, true, 1]);
     const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
@@ -154,12 +156,13 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     expect(html).not.toMatch(/<div\b[^>]*role="button"[^>]*>\s*<button\b/);
     const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), (m) => m[1]);
     eq(new Set(ids).size, ids.length);
-    ["添加附件", "本话题使用", "使用统计"].forEach((l) => {
+    expect(btns.some(b => b.includes('aria-label="本话题使用"'))).toBe(false);
+    ["添加附件", "使用统计"].forEach((l) => {
       const hits = btns.filter((b) => b.includes(`aria-label="${l}"`));
       eq([hits.length, hits[0]?.includes('aria-expanded="false"')], [1, true]);
     });
-    const inert = html.match(/<div\b[^>]*data-inert="true"[^>]*>/g) ?? [];
-    eq(inert.some((p) => p.includes("tabs__panel") && p.includes("data-[inert=true]:hidden")), true);
+    ok(html, ['role="tablist"', "提醒事项", "持续任务"]);
+    expect(html.match(/role="tabpanel"/g)).toHaveLength(1);
     const DONE = "已完成";
     const ts = (p: Parameters<typeof TaskStatus>[0]) => render(<TaskStatus {...p} />);
     const td = (d: DispatchCardMeta, x: Parameters<typeof makeTicket>[0]) => {

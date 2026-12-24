@@ -5,6 +5,8 @@ import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { Conversation, ConversationId, Extension, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { workspaceToolConfig } from "../workspace-context.js";
+import { workspaceSpeakerEnabled } from "../workspace-system-agents.js";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
 import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
@@ -48,6 +50,8 @@ const BG = BACKGROUND_CONTEXT;
 const CLOSED_CUSTOM_MSG = "Kulo 正在退出，暂时无法修改程序。";
 
 export interface HubRuntimeInit {
+  materialSelector?: import("../evaluation-materials.js").MaterialSelector;
+  dataProtection?: import("../data-protection.js").DataProtection;
   releaseProxy: () => Promise<void>; stateOwner: HubStateOwner; config: KuloHubConfig;
   envManager: EnvManager; harness: Harness; rootConversation: Conversation;
   identityFiles: KuloIdentityFiles; uploads: KuloUploadStore; providerId: string; models: Models;
@@ -67,7 +71,9 @@ export class HubRuntime {
   readonly _rt!: HubInternals;
   #services?: HubServices;
 
+  readonly dataProtection?: HubRuntimeInit["dataProtection"];
   protected constructor(p: HubRuntimeInit) {
+    this.dataProtection = p.dataProtection;
     Object.assign(this, wireHubServices(this, p));
   }
 
@@ -221,6 +227,7 @@ export class HubRuntime {
     for (const mutedApp of fresh?.mutedApps ?? []) {
       if (!prior?.mutedApps?.includes(mutedApp)) await this.ongoingTasks.revoke({ mutedApp });
     }
+    await this._rt.specialists.bindingChanged();
     await this._refreshAssistantActiveFlag(c);
     return res;
   }
@@ -260,7 +267,7 @@ export class HubRuntime {
     });
   }
   async configureAssistantBackgroundModel(
-    inp: { mode: "auto" | "local-managed" | "kulo-provider"; engine?: P.AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean },
+    inp: { mode: P.AssistantBackgroundModelStatus["mode"]; engine?: P.AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean },
     c = BG,
   ): Promise<{ requiresConfirmation?: boolean; proposal?: Record<string, unknown>; snapshot: P.AssistantWorkspaceSnapshot }> {
     if (inp.mode === "local-managed") {
@@ -274,7 +281,7 @@ export class HubRuntime {
         };
       }
       await this.ambientModel.deployLocalManaged({ engine, modelId });
-    } else await this.ambientModel.configureAutoOrProvider({ mode: inp.mode, providerId: inp.providerId, modelId: inp.modelId });
+    } else await this.ambientModel.configure({ mode: inp.mode, providerId: inp.providerId, modelId: inp.modelId });
     return { snapshot: await this.getAssistantWorkspace(c) };
   }
 
@@ -291,7 +298,7 @@ export class HubRuntime {
     return !this._rt.recovering && !this._rt.closed && areTicketDevicesOnline(tk, (id) => this.envManager.getEnvDescriptor(id));
   }
   _ticketAgentBlock(tk: Readonly<P.TicketRecord>) {
-    return evaluateTicketAgentBlock(tk, this._liveSettings.roles, this._liveSettings.externalClients, this._liveSettings.presentation.language);
+    return evaluateTicketAgentBlock(tk, this._liveSettings.roles, this._liveSettings.externalClients, this._liveSettings.presentation.language, this._liveSettings.model);
   }
   _onTicketWaiting(id: string, reason: string) {
     const r = this._rt;
@@ -380,11 +387,12 @@ export class HubRuntime {
     const r = this._rt;
     const configureOne = async (cache: WatchedTopicCache) => {
       const st = await this.harness.snapshot(S.KuloStateDoc, c), topic = st?.topics?.[cache.topicId];
-      if (!topic || topic.deletedAt || topic.conversationId !== Number(cache.conversation.id)) return;
+      if (!topic || topic.deletedAt || topic.conversationId !== Number(cache.conversation.id) || !workspaceSpeakerEnabled(st, topic)) return;
       const isRoot = S.isActiveRootConversation(Number(cache.conversation.id), st);
       const cwd = topic.projectId ? (await this.projects.get(topic.projectId, c)).workspaceDir : r.mainWorkspaceDir;
       await cache.conversation.configure({
-        ...this._resolveOrchestratorAgent(topic.assistant), extensions: this._orchestratorExtensions(isRoot), tools: this._orchestratorTools(isRoot), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
+        ...this._resolveOrchestratorAgent(topic.assistant), extensions: this._orchestratorExtensions(isRoot),
+        ...workspaceToolConfig(topic, this._orchestratorTools(isRoot)), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS,
       }, c);
     };
     for (const cache of r.topics.listWatchedCaches()) {
@@ -419,6 +427,8 @@ export class HubRuntime {
       await this._syncProviderVoiceModels();
       void this._broadcastVoice().catch(() => {});
     }
+    await r.specialists.checkBackgroundDestination();
+    await r.topics.collaboration.refreshFollowingAgents(c);
     await this._reconfigureOrchestratorConversations(c);
     r.contextGuard.invalidateAll();
     r.topics.refreshAll();
@@ -497,13 +507,31 @@ export class HubRuntime {
       await this._reconfigureOrchestratorConversations(c);
     }
   }
+  #storageWarningAt = -Infinity;
+  async #recordEvents(envId: string, batch: P.ConnectorEventBatch) {
+    try {
+      return await this.assistantLedger.ingestBatch(envId, batch, (t) => this.#redact(P.redactSensitiveText(t)));
+    } catch (e) {
+      const now = Date.now();
+      const code = e instanceof Error && "code" in e ? String(e.code) : "";
+      if (/SQLITE_FULL|ENOSPC|database or disk is full|no space left on device/i.test(code + " " + String(e)) &&
+          now - this.#storageWarningAt >= 60_000) {
+        this.#storageWarningAt = now;
+        this.#emit(l => l.onNotification?.({
+          id: "assistant-storage-" + now, kind: "attention_required", topicId: "root", urgency: "high",
+          dedupeKey: "assistant-storage", summary: "存储空间不足，未能保存新事件。请释放空间后重新同步。", createdAt: now,
+        }));
+      }
+      throw e;
+    }
+  }
   async _ingestInternalAssistantEvents(driverId: "home-assistant" | "lark-cli", events: P.RawConnectorEvent[], suffix: string = driverId) {
     if (!events.length) return { inserted: 0, deduplicated: 0 };
     const batch: P.ConnectorEventBatch = {
       batchId: `${driverId}-${Date.now()}`, driverId, streamId: `${this._rt.androidHubId ?? "kulo-hub"}:local:${suffix}`,
       sourceEpoch: "v1", cursorAfter: String(Date.now()), events,
     };
-    const { inserted, deduplicatedCount } = await this.assistantLedger.ingestBatch(this.envManager.localEnvId, batch, (t) => this.#redact(P.redactSensitiveText(t)));
+    const { inserted, deduplicatedCount } = await this.#recordEvents(this.envManager.localEnvId, batch);
     if (inserted.length) {
       this.assistantSorter.enqueue(inserted);
       if (inserted.some((ev) => ev.direction === "outgoing")) void this.assistantCoordinator.resolvePassiveCardsForOutgoingReply(inserted).catch(() => {});
@@ -514,14 +542,14 @@ export class HubRuntime {
   async _ingestConnectorBatch(envId: string, batch: P.ConnectorEventBatch): Promise<P.ConnectorBatchAck> {
     const base = { batchId: batch.batchId, driverId: batch.driverId, streamId: batch.streamId, sourceEpoch: batch.sourceEpoch, cursorAfter: batch.cursorAfter };
     // Lark and Home Assistant batches originate on the Hub, never from an Env.
-    if (batch.driverId !== "macos-notifications") return { ...base, status: "rejected", code: "invalid_source" };
+    if (batch.driverId !== "macos-notifications" || batch.events.some(ev =>
+      ev.appId === "home-assistant" || ev.appId === "apple-health" || ev.appId.startsWith("lark:"))) {
+      return { ...base, status: "rejected", code: "invalid_source" };
+    }
     const snap = await this.harness.snapshot(AssistantDoc, BG);
     if (!snap?.enabled) return { ...base, status: "rejected", code: "source_disabled" };
     const muted = new Set(snap.mutedApps ?? []);
-    const { inserted } = await this.assistantLedger.ingestBatch(
-      envId, { ...batch, events: batch.events.filter((ev) => !muted.has(ev.appId)) },
-      (t) => this.#redact(P.redactSensitiveText(t)),
-    );
+    const { inserted } = await this.#recordEvents(envId, { ...batch, events: batch.events.filter((ev) => !muted.has(ev.appId)) });
     if (inserted.length) {
       if (!this._rt.assistantActive) {
         this._rt.assistantActive = true;

@@ -10,13 +10,14 @@ import { LARK_BUNDLES } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import { ticketReviewScope } from "../ticket-review.js";
 import { canUseUploadSource } from "../upload-access.js";
+import { MAX_INLINE_TEXT_BYTES } from "../uploads.js";
 import { chatProjectScope } from "../chat-project-scope.js";
 import { submitAutomaticChatInputWithMeta } from "../chat-control.js";
 import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
 import type { CustomizationCaller, KuloCustomizationService } from "../customization.js";
-import { entryTimestamp } from "../hub-display-projection.js";
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
 import { canAnswerWorkerPermission } from "../scheduler-relay.js";
+import { submitStagedDecisionInTx } from "../staged-review.js";
 import { validateRelationshipReviewDecision } from "../personality.js";
 import { KuloProjectsDoc, ProjectError } from "../projects.js";
 import { RELATIONSHIP_REVIEW_INSTRUCTIONS } from "../prompts/events-and-jobs.js";
@@ -276,10 +277,12 @@ export async function askUserForTicket(
 export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Promise<P.UiActionReceipt> {
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
+  if (card.cardId.startsWith("uic_service_")) return rt._rt.specialists.cards.submit(input, card);
   const modelCfg = rt._rt.settingsStore.get().model;
   if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
-  const directStop = resolveDirectStopCardTarget(await rt.actionConfirmations.getByCardId(input.cardId), input.actionId);
+  const request = await rt.actionConfirmations.getByCardId(input.cardId);
+  const directStop = resolveDirectStopCardTarget(request, input.actionId);
   if (!isOrchestratorConversation(cid, st)) {
     if (!isActiveSettingsConversation(cid, await rt.harness.snapshot(SettingsAssistantDoc, BG))) {
       throw new UiCardError("content_scope_denied", "请在主对话中提交卡片。", 403);
@@ -295,7 +298,13 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   if (isNativeInputCard(input.cardId)) return submitNativeInput(rt.uiCards, card, input);
   if (!directStop) {
     return rt.uiCards.submit(input, { conversationId: cid }, {
+      beforeConversationSubmit: request?.payload.kind === "staged_apply"
+        ? (tx) => submitStagedDecisionInTx(tx, request, input.cardId, input.actionId) : undefined,
       afterSubmitBeforeAcpTurn: async (receipt) => {
+        if (request?.payload.kind === "staged_apply" && receipt.status === "cancelled") {
+          if (!receipt.deduplicated) await rt._broadcastTickets(BG);
+          return;
+        }
         await applyResolvedConfirmation(rt, receipt, cid, input.actionId, input.values);
       },
     });
@@ -460,6 +469,15 @@ export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Read
   if (!tk.reviewTicketId) return compact({ boardContext });
   const target = await rt.harness.commit(async (tx) => cloneDurable(await currentReviewSource(tx, tk)), ctx);
   const col = await collectReviewPackAssets({ target, inspectStagedDiff: (tid, fp) => rt.inspectStagedDiff(tid, fp, ctx), redact });
+  if (tk.memberExecution?.previewOnly) {
+    if (col.assets.reduce((size, a) => size + a.bytes.length, 0) > MAX_INLINE_TEXT_BYTES) {
+      throw new ProjectError(409, "preview_review_too_large", "评审材料超过文本预览限制，请缩小评审范围。");
+    }
+    await rt.harness.commit(async tx => { await currentReviewSource(tx, tk); }, ctx);
+    return compact({ boardContext, reviewContext: JSON.stringify({
+      ticketId: target.id, snapshot: col.snapshotNote, materials: col.assets.map(a => ({ name: a.name, text: a.bytes.toString("utf8") })),
+    }) });
+  }
   const pack = await writeReviewPackToScratchEnv({
     reviewTicket: tk, target, assets: col.assets, snapshotNote: col.snapshotNote, envManager: rt.envManager, context: ctx,
     assertActive: () => rt.harness.commit(async (tx) => { await currentReviewSource(tx, tk); }, ctx),
@@ -535,58 +553,7 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
   }
 }
 
-export async function computeHubUsageStats(rt: HubRuntime, range: "today" | "7" | "30" = "today", ctx: Context = BG): Promise<P.UsageStatsView> {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  if (range !== "today") start.setDate(start.getDate() - (Number(range) - 1));
-  const fromMs = start.getTime();
-  const [st, settingsIds, reviews] = await Promise.all([
-    rt.harness.snapshot(KuloStateDoc, ctx), rt.settingsAssistant.conversationIds(), rt.harness.snapshot(RelationshipReviewsDoc, ctx),
-  ]);
-  const cids = new Set<number>([Number(ROOT_CONVERSATION_ID), ...settingsIds, ...(reviews?.conversationIds ?? [])]);
-  Object.values(st?.topics ?? {}).forEach((t) => cids.add(t.conversationId));
-  Object.values(st?.tickets ?? {}).filter((tk) => tk.updatedAt >= fromMs || isTicketUnfinished(tk)).forEach((tk) => cids.add(tk.workerConversationId));
-  Object.values(st?.subagents ?? {}).filter((s) => s.updatedAt >= fromMs || s.state === "running" || s.state === "queued").forEach((s) => cids.add(s.conversationId));
-  Object.values(st?.topicTitles ?? {}).filter((j) => j.conversationId !== undefined).forEach((j) => cids.add(j.conversationId!));
-  let totalTokens = 0, totalInput = 0, totalCacheRead = 0, turns = 0;
-  const byModel = new Map<string, P.UsageModelItem>();
-  for (const cid of cids) {
-    try {
-      const conv = await rt.harness.conversation(cid as ConversationId, ctx);
-      if (!conv) continue;
-      const watch = await conv.watch(ctx, { min: 100, max: 200 });
-      const entries = watch.value.entries;
-      await watch.stop();
-      for (const e of entries) {
-        if (!AssistantEntry.is(e)) continue;
-        const ts = entryTimestamp(e);
-        if (ts !== undefined && ts < fromMs) continue;
-        const msg = e.model?.[0] as { model?: string; provider?: string; usage?: Record<string, unknown> } | undefined;
-        if (!msg) continue;
-        turns += 1;
-        const u = msg.usage, inp = Number(u?.input ?? 0) || 0, out = Number(u?.output ?? 0) || 0;
-        const cr = Number(u?.cacheRead ?? 0) || 0, cw = Number(u?.cacheWrite ?? 0) || 0;
-        const tok = typeof u?.totalTokens === "number" && u.totalTokens > 0 ? u.totalTokens : inp + out + cr + cw;
-        totalTokens += tok;
-        totalInput += inp + cr + cw;
-        totalCacheRead += cr;
-        const model = msg.model || rt._rt.settingsStore.getModel().defaultModel, provider = msg.provider || rt._rt.providerId;
-        const key = `${provider}/${model}`, cur = byModel.get(key) ?? { model, provider, totalTokens: 0, turns: 0 };
-        cur.totalTokens += tok;
-        cur.turns += 1;
-        cur.inputTokens = (cur.inputTokens ?? 0) + inp + cr + cw;
-        cur.cacheReadTokens = (cur.cacheReadTokens ?? 0) + cr;
-        cur.cacheWriteTokens = (cur.cacheWriteTokens ?? 0) + cw;
-        if (cur.inputTokens > 0) cur.cacheHitRate = cur.cacheReadTokens / cur.inputTokens;
-        byModel.set(key, cur);
-      }
-    } catch { /* ignore missing conversation */ }
-  }
-  return {
-    range, totalTokens, turns, ...(totalInput > 0 ? { cacheHitRate: totalCacheRead / totalInput } : {}),
-    models: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens),
-  };
-}
+export { computeHubUsageStats } from "./hub-usage.js";
 
 export async function transcribeHubVoiceAsset(
   rt: HubRuntime, assetId: string, opts: ChatVoiceTarget, c: Context = BG,

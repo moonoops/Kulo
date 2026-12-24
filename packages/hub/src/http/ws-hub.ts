@@ -9,6 +9,7 @@ import { compact } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
 import { topicActivity } from "../topic-activity.js";
+import { createTopicReadWriter, parseTopicRead } from "../topic-reads.js";
 import { bearerToken, hasPersonalAccess, hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest } from "./authority.js";
 import {
   assertClientCommandAvailable, clientCommandAck, clientCommandError,
@@ -20,6 +21,7 @@ import { SSE_HEADERS, sseEventFrame, writeSseChunk, type HubHttpRouteContext } f
 
 type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessage, { type: T }>;
 interface ClientMeta {
+  personal: boolean;
   principal: string; manage?: boolean; deltas?: boolean; topic?: string; saId?: string; ticketId?: string; dispose?: () => void;
 }
 const DELIVER_ACTIONS = new Set(["ticket.retry", "ticket.stop", "schedule.stop", "schedule.delete", "assistant.item_action"]);
@@ -32,9 +34,9 @@ function rejectUpgrade(socket: Duplex, statusLine: string): void {
 const upgradeTo = (wss: WebSocketServer, req: http.IncomingMessage, socket: Duplex, head: Buffer) =>
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
 
-export function createHubWsHub(
+export async function createHubWsHub(
   hub: KuloHub, cluster: ReturnType<typeof createClusterServerRuntime>, state: HubServerState,
-  getApns: () => Pick<ApnsPushRuntime, "onClientPresence" | "onSocketOpen" | "onSocketActivity" | "onSocketClose">,
+  getApns: () => Pick<ApnsPushRuntime, "onClientPresence" | "onSocketOpen" | "onSocketActivity" | "onSocketClose" | "onTopicsRead">,
 ) {
   const { devices, relayBridge, isMobileConnector, requestOrigin, transportRoute, requestAuthority } = cluster;
   const clients = new Map<WebSocket, ClientMeta>();
@@ -54,13 +56,19 @@ export function createHubWsHub(
 
   const publishClientSnapshot = createClientSnapshotPublisher(
     hub, () => devices.hubId, cluster.buildClusterClientSummary,
-    (id) => (devices.isMobilePrincipal(id) ? devices.mobilePresence.readCursors(id) : undefined),
+    (id) => (devices.isPersonalClient(id) ? devices.mobilePresence.readCursors(id) : undefined),
   );
   const clientEvents = new ClientEventStream(publishClientSnapshot, hub, () => hub.connectionManager.redactionRevision);
 
   const sendMatching = (encoded: string, pred: (m: ClientMeta) => boolean) => {
     for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && pred(m)) ws.send(encoded);
   };
+  const writeTopicReads = await createTopicReadWriter(hub.harness, devices, (source, topicReadAt, topics, mobileIds) => {
+    const frame = { type: "hub.read_cursors", topicReadAt } satisfies P.HubToClientMessage;
+    sendMatching(JSON.stringify(frame), m => m.personal && !!m.topic && devices.isPersonalClient(m.principal));
+    for (const id of mobileIds) if (devices.isMobilePrincipal(id)) clientEvents.publishReadCursors(id, topicReadAt);
+    void getApns().onTopicsRead(source, topics).catch(() => console.warn("Could not deliver topic read hints."));
+  });
   const hasTopicWs = () => [...clients.values()].some((m) => Boolean(m.topic));
   const dropSse = (res: http.ServerResponse) => {
     clearInterval(assistantSse.get(res));
@@ -165,7 +173,8 @@ export function createHubWsHub(
     if (!principal) return ws.close(1008, "Unauthorized");
     const initTopic = parsedUrl.searchParams.get("topic")?.trim() || "root";
     const initVer = Number(parsedUrl.searchParams.get("selectionVersion"));
-    const meta: ClientMeta = { principal, manage: wsAuth.canManageDevices, deltas: parsedUrl.searchParams.get("ticketDeltas") === "1" };
+    const personal = hasPersonalAccess(wsAuth) || (wsAuth.isMobilePrincipal && wsAuth.isDirectLoopback);
+    const meta: ClientMeta = { principal, personal, manage: wsAuth.canManageDevices, deltas: parsedUrl.searchParams.get("ticketDeltas") === "1" };
     clients.set(ws, meta);
     let selection = { topicId: initTopic, version: Number.isSafeInteger(initVer) && initVer >= 0 ? initVer : 0 };
     let initialized = false;
@@ -198,7 +207,7 @@ export function createHubWsHub(
           published = frame.activeTopicId;
           if (reqSel.topicId !== published) selection = { ...reqSel, topicId: published };
           meta.topic = published;
-          send(frame);
+          send(personal ? frame : { ...frame, topicReadAt: undefined });
         }, { fallbackToRoot: true, isCurrent: () => isCurrent(reqSel) });
         if (published) return published;
       }
@@ -272,7 +281,10 @@ export function createHubWsHub(
         }
         assertClientCommandAvailable(hub, msg.type);
         let receipt: ClientCommandReceipt | undefined;
-        if (msg.type === "settings.assistant.subscribe" || msg.type === "settings.assistant.context") {
+        if (msg.type === "topic.read") {
+          if (!personal || !devices.isPersonalClient(principal)) throw new ProjectError(403, "topic_access_denied", "设备没有会话访问权限。");
+          await writeTopicReads(principal, parseTopicRead(msg.topicId, msg.readAt));
+        } else if (msg.type === "settings.assistant.subscribe" || msg.type === "settings.assistant.context") {
           bindSa(msg.context.clientId);
           sa.updateContext(msg.context, { isLocalDisplay, principalId: principal });
           if (msg.type === "settings.assistant.subscribe") send(compact({ type: "hub.settings_assistant" as const, snapshot: await sa.getSnapshot(), requestId: reqId }));
@@ -337,7 +349,7 @@ export function createHubWsHub(
   };
 
   return {
-    clientEvents, publishClientSnapshot, broadcastToAllClients: bc,
+    clientEvents, publishClientSnapshot, writeTopicReads, broadcastToAllClients: bc,
     broadcastSshJobUpdate: (job: P.DeviceSshOnboardingJob) => sendMatching(JSON.stringify({ type: "hub.device_ssh_job", job }), (m) => Boolean(m.manage)),
     resolvePrincipalForClient: (clientId?: string) => (clientId && [...clients.values()].find((m) => m.saId === clientId)?.principal) || devices.localNodeId,
     async handleAssistantStreamRoute({ pathname, req, res }: HubHttpRouteContext) {
@@ -393,7 +405,7 @@ export function createHubWsHub(
         const dispose = attachComputerPreviewSocket(ws, hub, topicId, {
           isPrincipalActive: () => devices.isLocalPrincipal(principal) || (devices.enabled && devices.view(port, `http://localhost:${port}`).devices.some((d) => d.id === principal)),
         });
-        clients.set(ws, { principal, dispose });
+        clients.set(ws, { principal, dispose, personal: false });
         ws.once("close", () => {
           dispose();
           clients.delete(ws);

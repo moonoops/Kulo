@@ -19,7 +19,8 @@ import { composerEnterAction as enterAct, insertComposerNewline as insNl,
   resolveComposerAction as act,
   resolveComposerActions as acts } from "../../kulo-composer";
 import { ConnectedMessageContent } from "./connected-message-content";
-import { ConversationFilesButton, SearchExcerpt } from "./conversation-library";
+import { SearchExcerpt } from "./conversation-library";
+import { ConversationHistoryPanel } from "./conversation-history-panel";
 import { ConversationMessageRow, localizeSystemNoteText as locNote } from "./conversation-message-row";
 import { mergeLocatedMessages, searchExcerptParts as parts, visibleMessageId } from "./conversation-files-button";
 import { ConversationOutline } from "./conversation-scene";
@@ -489,8 +490,8 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     sc(1350, 2000, 600, { scrollingToLatest: true })],
     [ss(80, true, false), ss(300, false, true), ss(1000, true, false, true), ss(50, true, false)]);
   expect(sc(950, 1500, 500, { navigating: true })).toMatchObject({ nearBottom: false, showToBottom: false });
-  ok(render(<ConversationFilesButton topicId="t1" revision="0:0" onNavigate={noop} />),
-    [al("本次文件"), "button--ghost", "button--icon-only", "kulo-window-control"], [">本次文件<"]);
+  ok(render(<ConversationHistoryPanel topicId="t1" topics={[]} onClose={noop} onNavigate={noop} />),
+    [al("搜索聊天记录"), ">文件<", ">图片与视频<", ">链接<", al("成员"), al("日期")], [al("本次文件")]);
   const src: ChatDisplayItem[] = [
     u(1, "问"), { id: 2, role: "dispatch", text: "任务", responseId: 7, dispatch: { actionLabel: "派发", ticketId: "T-7", title: "任务" } },
     as(3, "结", { responseId: 7 }), as(4, "文", { responseId: 7 }),

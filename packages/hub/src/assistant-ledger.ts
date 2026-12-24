@@ -2,8 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { AssistantMessageDirection, AssistantMessageMeta, ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
+import {
+  isOneTimeCodeText, type AssistantMessageDirection, type AssistantMessageMeta, type AssistantWatchRule,
+  type ConnectorEventBatch, type RawConnectorEvent,
+} from "@kulo/protocol";
 import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-connector.js";
+import { HaSnapshotArchive, isHaSnapshotRef, type HaImageMime } from "./connectors/ha-snapshot-archive.js";
 import { LARK_BUNDLES, isLarkAppId } from "./assistant-state.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
@@ -13,8 +17,9 @@ export interface StoredAssistantEvent {
   id: string; envId: string; driverId: string; streamId: string; sourceEpoch: string;
   nativeEventId: string; eventVersion: string; appId: string; appLabel: string;
   threadHint?: string; sender?: string; title: string; subtitle?: string; body: string;
-  occurredAt: number; receivedAt: number; snapshotRef?: string;
+  occurredAt: number; receivedAt: number; snapshotRef?: string; snapshotVersion?: string; snapshotMissing?: boolean;
   direction?: AssistantMessageDirection; messageMeta?: AssistantMessageMeta;
+  batchId?: string; bodyPrunedAt?: number; pendingRuleVersions?: Record<string, string>;
 }
 export interface HaSentinelStateRow {
   entityId: string; unavailableSince?: number; offlineAlertedAt?: number;
@@ -26,24 +31,41 @@ export interface HaAutomationBackupRow {
 }
 export interface StoredAssistantDigest {
   id: string; createdAt: number; appId: string; appLabel: string; threadHint?: string;
-  category: string; disposition: "noise" | "archive" | "notify_brain"; urgency: "low" | "normal" | "high";
+  category: string; disposition: "noise" | "archive" | "notify_brain" | "unresolved"; urgency: "low" | "normal" | "high";
   digest: string; eventIds: string[]; situationKey: string; driverId?: string; direction?: AssistantMessageDirection;
 }
 export type AssistantDispatch = {
+  policyVersion?: string; modelVersion?: string; reason?: string; evidence?: string; ruleEvidence?: Record<string, string>;
+  candidateRules?: AssistantWatchRule[]; pendingRuleVersions?: Record<string, string>;
   matchedRuleIds?: string[]; deterministicRuleIds?: string[]; rulesOnly?: boolean;
   ruleVersions?: Record<string, string>; suggested: "remind" | "verify"; title: string; startedAt: number;
 };
 
+export type SorterOutcome = "pending" | "delivered" | "suppressed" | "invalid" | "unresolved" | "failed";
+export type SorterRecipient = {
+  topicId: string; ruleIds: string[]; outcome: "delivered" | "suppressed" | "invalid" | "failed" | "deduplicated";
+  reason?: string; situationId?: string; wakeId?: string;
+};
+export type SorterHistoryEntry = {
+  digest: StoredAssistantDigest; events: StoredAssistantEvent[]; decision: AssistantDispatch;
+  outcome: SorterOutcome; recipients: SorterRecipient[]; recognizedAt: number; settledAt?: number;
+  attempts?: { at: number; outcome: SorterOutcome; recipients: SorterRecipient[] }[];
+};
+export type SorterHistoryQuery = {
+  sinceMs?: number; limit?: number; appIds?: readonly string[]; eventIds?: readonly string[]; digestIds?: readonly string[];
+};
+
 type Foldable = Pick<StoredAssistantDigest, "createdAt" | "appId" | "appLabel" | "threadHint" | "driverId" | "digest" | "situationKey">;
 type Row = Record<string, unknown>;
+type DeletionHook = (eventIds: readonly string[], orphanSnapshotRefs?: readonly string[]) => Promise<void>;
 
 const LARK_ALIASES = new Set<string>(["飞书", "lark", "feishu", ...LARK_BUNDLES]);
 const GENERIC_TOKS = new Set(["飞书", "飞书私聊", "飞书群聊", "飞书日历", "lark", "feishu", "私聊", "群聊", "消息", "通知"]);
-const FOLD_MS = 180_000, SCHEMA_VER = 4, MAX_BACKUPS = 50;
-const RAW_TTL = 14 * 24 * 3_600_000, DEDUPE_MS = 30_000, SHORT_DEDUPE_MS = 5_000, SHORT_MAX = 6;
+const FOLD_MS = 180_000, SCHEMA_VER = 5, MAX_BACKUPS = 50;
+const DEDUPE_MS = 30_000, SHORT_DEDUPE_MS = 5_000, SHORT_MAX = 6;
 const INS_FTS = "INSERT INTO digests_fts VALUES (?,?,?,?,?)";
 const INS_DIGEST = "INSERT INTO digests (id,created_at,app_id,app_label,thread_hint,category,disposition,urgency,digest,event_ids_json,situation_key,driver_id,direction) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
-const INS_EVENT = "INSERT OR IGNORE INTO events (id,env_id,driver_id,stream_id,source_epoch,native_event_id,event_version,app_id,app_label,thread_hint,sender,title,subtitle,body,occurred_at,received_at,snapshot_ref,direction,message_meta_json,dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+const INS_EVENT = "INSERT OR IGNORE INTO events (id,env_id,driver_id,stream_id,source_epoch,native_event_id,event_version,app_id,app_label,thread_hint,sender,title,subtitle,body,occurred_at,received_at,snapshot_ref,direction,message_meta_json,dedupe_key,batch_id,sorter_pending) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 const EVENT_ORDER_SQL =
   "occurred_at ASC, CASE WHEN json_valid(message_meta_json) AND length(CAST(json_extract(message_meta_json, '$.messagePosition') AS TEXT)) > 0 AND CAST(json_extract(message_meta_json, '$.messagePosition') AS TEXT) NOT GLOB '*[^0-9]*' THEN CAST(json_extract(message_meta_json, '$.messagePosition') AS INTEGER) ELSE NULL END ASC NULLS LAST, rowid ASC";
 
@@ -162,7 +184,10 @@ const mapEvent = (r: Row, rd: (v: string) => string): StoredAssistantEvent => {
     appId: String(r.app_id), appLabel: String(r.app_label), threadHint: rs(r.thread_hint), sender: rs(r.sender),
     title: rd(String(r.title ?? "")), subtitle: rs(r.subtitle), body: rd(String(r.body ?? "")),
     occurredAt: Number(r.occurred_at), receivedAt: Number(r.received_at), snapshotRef: readNonEmptyString(r.snapshot_ref),
+    snapshotVersion: optStr(r.snapshot_version), snapshotMissing: r.snapshot_ref && !r.snapshot_version ? true : undefined,
     direction: parseDir(r.direction), messageMeta: parseMeta(r.message_meta_json),
+    batchId: optStr(r.batch_id), bodyPrunedAt: optNum(r.body_pruned_at),
+    pendingRuleVersions: r.pending_rules_json ? JSON.parse(String(r.pending_rules_json)) as Record<string, string> : undefined,
   });
 };
 const mapDigest = (r: Row): StoredAssistantDigest => {
@@ -170,7 +195,7 @@ const mapDigest = (r: Row): StoredAssistantDigest => {
   return compact({
     id: String(r.id), createdAt: Number(r.created_at), appId: String(r.app_id), appLabel: String(r.app_label),
     threadHint: optStr(r.thread_hint), category: String(r.category ?? "general"),
-    disposition: (d === "noise" || d === "notify_brain" ? d : "archive") as StoredAssistantDigest["disposition"],
+    disposition: (d === "noise" || d === "notify_brain" || d === "unresolved" ? d : "archive") as StoredAssistantDigest["disposition"],
     urgency: (u === "high" || u === "normal" ? u : "low") as StoredAssistantDigest["urgency"],
     digest: String(r.digest ?? ""), eventIds: parseIds(r.event_ids_json), situationKey: String(r.situation_key ?? ""),
     driverId: readNonEmptyString(r.driver_id), direction: parseDir(r.direction),
@@ -223,28 +248,70 @@ CREATE TABLE IF NOT EXISTS assistant_dispatch (digest_id TEXT PRIMARY KEY REFERE
   decision_json TEXT NOT NULL, recognized_at INTEGER NOT NULL, settled_at INTEGER, outcome TEXT);
 CREATE INDEX IF NOT EXISTS idx_assistant_dispatch_pending ON assistant_dispatch(recognized_at) WHERE settled_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_assistant_native_version ON events(driver_id,app_id,native_event_id,event_version);
+PRAGMA user_version=4;COMMIT;`);
+  }
+  if (cur < 5) {
+    db.exec(`BEGIN;
+ALTER TABLE events ADD COLUMN batch_id TEXT;
+ALTER TABLE events ADD COLUMN sorter_pending INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE events ADD COLUMN pending_rules_json TEXT;
+ALTER TABLE events ADD COLUMN deleted_at INTEGER;
+ALTER TABLE events ADD COLUMN snapshot_version TEXT;
+ALTER TABLE assistant_dispatch ADD COLUMN recipients_json TEXT;
+ALTER TABLE assistant_dispatch ADD COLUMN attempts_json TEXT;
+CREATE TABLE ha_snapshots (snapshot_ref TEXT PRIMARY KEY, version TEXT NOT NULL, bytes BLOB NOT NULL, camera_id TEXT);
+CREATE TABLE assistant_cleanup (event_id TEXT PRIMARY KEY, orphan_ref TEXT);
+CREATE INDEX idx_events_snapshot ON events(snapshot_ref) WHERE snapshot_ref IS NOT NULL;
+CREATE INDEX idx_digests_app_created ON digests(app_id,created_at DESC);
+UPDATE events SET snapshot_ref=NULL WHERE app_id!='home-assistant' OR driver_id!='home-assistant' OR body_pruned_at IS NOT NULL;
+UPDATE events SET sorter_pending=0 WHERE body_pruned_at IS NOT NULL OR json_extract(message_meta_json,'$.deleted')=1 OR
+  id IN (SELECT j.value FROM digests d, json_each(d.event_ids_json) j);
+CREATE INDEX idx_events_sorter_pending ON events(received_at) WHERE sorter_pending=1;
+CREATE INDEX idx_assistant_history ON assistant_dispatch(recognized_at DESC);
+INSERT OR IGNORE INTO assistant_dispatch(digest_id,decision_json,recognized_at,settled_at,outcome)
+  SELECT id,'{}',created_at,created_at,CASE WHEN disposition='notify_brain' THEN 'invalid' ELSE 'suppressed' END FROM digests;
 PRAGMA user_version=${SCHEMA_VER};COMMIT;`);
   }
 }
 
 export class AssistantLedger {
   readonly #sqlite: SqliteDb;
-  readonly #rawTtlMs: number;
+  readonly #rawTtlMs?: number;
   readonly #queue = new SerialQueue();
+  readonly #deletions = new SerialQueue();
+  readonly #snapshots: HaSnapshotArchive;
   #closed = false;
   #onWrite?: () => void;
+  #onEventsDeleted?: DeletionHook;
+  #historyAccess?: () => Promise<(appId: string) => boolean>;
 
   constructor(opts: { stateDir: string; fileName?: string; rawBodyTtlMs?: number }) {
     const dbPath = path.join(path.resolve(opts.stateDir), opts.fileName ?? "assistant.sqlite");
-    this.#rawTtlMs = opts.rawBodyTtlMs ?? RAW_TTL;
+    this.#snapshots = new HaSnapshotArchive(opts.stateDir);
+    if (opts.rawBodyTtlMs !== undefined && Number.isFinite(opts.rawBodyTtlMs) && opts.rawBodyTtlMs > 0) this.#rawTtlMs = opts.rawBodyTtlMs;
     this.#sqlite = new SqliteDb({
       filePath: dbPath, busyTimeoutMs: 5000, wal: true, foreignKeys: true, secureDelete: true,
-      mode: 0o600, dirMode: 0o700, onOpen: (db) => migrateLedger(db, dbPath),
+      mode: 0o600, dirMode: 0o700, onOpen: (db) => {
+        migrateLedger(db, dbPath);
+        this.#snapshots.migrate(db);
+      },
     });
   }
 
   get dbPath(): string { return this.#sqlite.filePath; }
   setOnWrite(hook: (() => void) | undefined) { this.#onWrite = hook; }
+  setOnEventsDeleted(hook: DeletionHook | undefined) { this.#onEventsDeleted = hook; }
+  stageHaSnapshot(bytes: Buffer, mime: HaImageMime, cameraId?: string) {
+    if (this.#closed) throw new Error("Assistant ledger is closed");
+    return this.#snapshots.stage(bytes, mime, cameraId);
+  }
+  haSnapshotCamera(ref: string) {
+    if (!this.#closed && isHaSnapshotRef(ref)) return optStr(this.#get("SELECT camera_id FROM ha_snapshots WHERE snapshot_ref=?", ref)?.camera_id);
+  }
+  readHaSnapshot(ref: string) {
+    if (!this.#closed && isHaSnapshotRef(ref)) return this.#snapshots.read(this.#sqlite.db, ref);
+  }
+  setHistoryAccess(check: (() => Promise<(appId: string) => boolean>) | undefined) { this.#historyAccess = check; }
   #exists() { return this.#sqlite.isOpen || fs.existsSync(this.#sqlite.filePath); }
   #all(sql: string, ...p: SQLInputValue[]) { return this.#sqlite.prepare(sql).all(...p) as Row[]; }
   #get(sql: string, ...p: SQLInputValue[]) { return this.#sqlite.prepare(sql).get(...p) as Row | undefined; }
@@ -263,9 +330,33 @@ export class AssistantLedger {
     return this.#run(async () => (this.#exists() ? (await this.#sqlite.backupTo(destPath, { rate: 256 }), true) : false));
   }
 
-  ingestBatch(envId: string, batch: ConnectorEventBatch, redact: (v: string) => string, now = Date.now()) {
-    return this.#run(() => {
-      const { streamId, sourceEpoch, driverId } = batch, inserted: StoredAssistantEvent[] = [];
+  #queueDeletion(id: string, ref: unknown) {
+    const orphan = isHaSnapshotRef(ref) && this.#exec(`DELETE FROM ha_snapshots WHERE snapshot_ref=?
+      AND NOT EXISTS (SELECT 1 FROM events WHERE snapshot_ref=?)`, ref, ref);
+    this.#exec("INSERT OR IGNORE INTO assistant_cleanup(event_id,orphan_ref) VALUES(?,?)", id, orphan ? ref : null);
+  }
+  // Derived data lives in other stores. Run its erasure outside the ledger
+  // lock and retain the request until all consumers have acknowledged it.
+  flushDeletedEvents() {
+    return this.#deletions.run(async () => {
+      const hook = this.#onEventsDeleted;
+      if (!hook || !this.#exists()) return;
+      while (!this.#closed) {
+        const pending = await this.#run(() => this.#all("SELECT event_id,orphan_ref FROM assistant_cleanup ORDER BY rowid LIMIT 256"));
+        if (!pending.length) return;
+        const ids = pending.map((row) => String(row.event_id));
+        const refs = pending.map((row) => row.orphan_ref).filter(isHaSnapshotRef);
+        if (refs.length) await hook(ids, refs);
+        else await hook(ids);
+        await this.#write(() => this.#exec("DELETE FROM assistant_cleanup WHERE event_id IN (SELECT value FROM json_each(?))", JSON.stringify(ids)));
+      }
+    });
+  }
+
+  async ingestBatch(envId: string, batch: ConnectorEventBatch, redact: (v: string) => string, now = Date.now()) {
+    const withdrawn = new Set<string>(), imported = new Map<string, string>();
+    const outcome = await this.#run(() => {
+      const { streamId, sourceEpoch, driverId, batchId } = batch, inserted: StoredAssistantEvent[] = [];
       const clip = (v: string | undefined, n: number) => (v !== undefined ? redact(v).slice(0, n) : undefined);
       let deduplicatedCount = 0;
       this.#sqlite.transaction((db) => {
@@ -273,10 +364,11 @@ export class AssistantLedger {
         const exact = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND event_version=? LIMIT 1");
         const chkCr = db.prepare("SELECT id,env_id FROM events WHERE dedupe_key=? AND occurred_at BETWEEN ? AND ? LIMIT 1");
         const insEv = db.prepare(INS_EVENT);
-        const findPrior = db.prepare("SELECT id,message_meta_json FROM events WHERE stream_id=? AND native_event_id=? AND id!=?");
-        const findSourcePrior = db.prepare("SELECT id,message_meta_json FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND id!=?");
-        const withdraw = db.prepare("UPDATE assistant_dispatch SET decision_json='{}',settled_at=?,outcome='invalid' WHERE digest_id=? AND settled_at IS NULL");
-        const markRec = db.prepare("UPDATE events SET body=?,message_meta_json=? WHERE id=?");
+        const recalled = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND json_extract(message_meta_json,'$.deleted')=1 LIMIT 1");
+        const findPrior = db.prepare("SELECT id,message_meta_json,snapshot_ref FROM events WHERE stream_id=? AND native_event_id=? AND id!=? AND deleted_at IS NULL");
+        const findSourcePrior = db.prepare("SELECT id,message_meta_json,snapshot_ref FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND id!=? AND deleted_at IS NULL");
+        const withdraw = db.prepare("UPDATE assistant_dispatch SET decision_json='{}',recipients_json=NULL,attempts_json=NULL,settled_at=?,outcome='invalid' WHERE digest_id=?");
+        const markRec = db.prepare("UPDATE events SET body=?,title='',subtitle=NULL,snapshot_ref=NULL,snapshot_version=NULL,message_meta_json=?,sorter_pending=0,pending_rules_json=NULL WHERE id=?");
         const findDig = db.prepare("SELECT id,app_label,thread_hint,category,event_ids_json FROM digests WHERE event_ids_json LIKE ?");
         const updDig = db.prepare("UPDATE digests SET digest=? WHERE id=?");
         const delFts = db.prepare("DELETE FROM digests_fts WHERE digest_id=?"), insFts = db.prepare(INS_FTS);
@@ -284,14 +376,21 @@ export class AssistantLedger {
         for (const raw of batch.events) {
           const canonical = driverId === "lark-cli" || driverId === "home-assistant";
           if (chkEx.get(streamId, sourceEpoch, raw.nativeEventId, raw.eventVersion) ||
-            (canonical && exact.get(driverId, raw.appId, raw.nativeEventId, raw.eventVersion))) {
+            (canonical && (exact.get(driverId, raw.appId, raw.nativeEventId, raw.eventVersion) ||
+              !raw.messageMeta?.deleted && recalled.get(driverId, raw.appId, raw.nativeEventId)))) {
             deduplicatedCount++;
             continue;
           }
-          const title = redact(raw.title).slice(0, 1_000), body = redact(raw.body).slice(0, 4_000);
-          const subtitle = clip(raw.subtitle, 1_000), sender = clip(raw.sender, 256), threadHint = clip(raw.threadHint, 256);
-          const appLabel = (raw.appLabel || raw.appId).slice(0, 200), snapshotRef = readNonEmptyString(raw.snapshotRef, 160);
           const direction = parseDir(raw.direction), messageMeta = raw.messageMeta ? sanitizeMeta(raw.messageMeta) : undefined;
+          const sensitive = isOneTimeCodeText([raw.title, raw.subtitle, raw.body, raw.sender, raw.threadHint].join("\n"));
+          const hidden = messageMeta?.deleted || sensitive;
+          const title = hidden ? "" : redact(raw.title);
+          const body = messageMeta?.deleted ? "[消息已撤回]" : hidden ? "[敏感内容已隐藏]" : redact(raw.body);
+          const subtitle = hidden ? undefined : clip(raw.subtitle, 1_000);
+          const sender = sensitive ? undefined : clip(raw.sender, 256), threadHint = sensitive ? undefined : clip(raw.threadHint, 256);
+          const appLabel = redact(raw.appLabel || raw.appId).slice(0, 200);
+          const snapshotRef = !hidden && driverId === "home-assistant" && raw.appId === driverId && isHaSnapshotRef(raw.snapshotRef)
+            ? raw.snapshotRef : undefined;
           const dedupeKey = computeDedupeKey({ ...raw, title, subtitle, body, sender, threadHint });
           const win = normDedupe(body).length <= SHORT_MAX ? SHORT_DEDUPE_MS : DEDUPE_MS;
           const cross = chkCr.get(dedupeKey, raw.occurredAt - win, raw.occurredAt + win) as Row | undefined;
@@ -304,18 +403,22 @@ export class AssistantLedger {
           const changed = Number(insEv.run(
             id, envId, driverId, streamId, sourceEpoch, raw.nativeEventId, raw.eventVersion, raw.appId, appLabel,
             threadHint ?? null, sender ?? null, title, subtitle ?? null, body, raw.occurredAt, now,
-            snapshotRef ?? null, direction ?? null, messageMeta ? JSON.stringify(messageMeta) : null, dedupeKey,
+            snapshotRef ?? null, direction ?? null, messageMeta ? JSON.stringify(messageMeta) : null, dedupeKey, batchId, messageMeta?.deleted ? 0 : 1,
           ).changes);
           if (!changed) {
             deduplicatedCount++;
             continue;
           }
+          const snapshotVersion = snapshotRef && this.#snapshots.archive(db, snapshotRef, imported);
+          if (snapshotVersion) db.prepare("UPDATE events SET snapshot_version=? WHERE id=?").run(snapshotVersion, id);
           if (messageMeta?.deleted) {
             const previous = canonical ? findSourcePrior.all(driverId, raw.appId, raw.nativeEventId, id) : findPrior.all(streamId, raw.nativeEventId, id);
             for (const prior of previous as Row[]) {
               const pid = optStr(prior.id);
               if (!pid) continue;
+              withdrawn.add(pid);
               markRec.run("[消息已撤回]", JSON.stringify({ ...(parseMeta(prior.message_meta_json) ?? {}), ...messageMeta, deleted: true }), pid);
+              this.#queueDeletion(pid, prior.snapshot_ref);
               for (const d of findDig.all(`%"${pid}"%`) as Row[]) {
                 if (!parseIds(d.event_ids_json).includes(pid)) continue;
                 const did = String(d.id ?? ""), scrubbed = `[${appLabel}] ${title || sender || "消息"}：已撤回一条消息`.slice(0, 200);
@@ -327,15 +430,37 @@ export class AssistantLedger {
             }
           }
           inserted.push(compact({
-            id, envId, driverId, streamId, sourceEpoch, nativeEventId: raw.nativeEventId, eventVersion: raw.eventVersion,
+            id, envId, driverId, streamId, sourceEpoch, batchId, nativeEventId: raw.nativeEventId, eventVersion: raw.eventVersion,
             appId: raw.appId, appLabel, threadHint, sender, title, subtitle, body, occurredAt: raw.occurredAt,
-            receivedAt: now, snapshotRef, direction, messageMeta,
+            receivedAt: now, snapshotRef, snapshotVersion, snapshotMissing: snapshotRef && !snapshotVersion ? true : undefined, direction, messageMeta,
           }));
         }
       });
       if (inserted.length) this.#onWrite?.();
+      this.#snapshots.finishImport(imported);
+      // Preserve connector cursor accounting without re-enqueueing a revision
+      // recalled later in the same source batch.
+      for (const e of inserted) if (withdrawn.has(e.id)) {
+        e.title = ""; e.body = "[消息已撤回]"; e.messageMeta = { ...e.messageMeta, deleted: true };
+        delete e.subtitle; delete e.snapshotRef; delete e.snapshotVersion; delete e.snapshotMissing;
+      }
       return { inserted, deduplicatedCount };
+    }).finally(() => {
+      if (batch.driverId === "home-assistant") for (const ev of batch.events) if (ev.snapshotRef) this.#snapshots.discard(ev.snapshotRef);
     });
+    if (withdrawn.size) await this.flushDeletedEvents();
+    return outcome;
+  }
+
+  #unavailable(ids: readonly string[]) {
+    return new Set(this.#all(`SELECT id FROM events WHERE id IN (SELECT value FROM json_each(?))
+      AND (body_pruned_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(message_meta_json,'$.deleted')=1)`, JSON.stringify(ids)).map((row) => String(row.id)));
+  }
+  unavailableEventIds(ids: readonly string[]) {
+    return this.#run(() => this.#exists() ? this.#unavailable(ids) : new Set<string>());
+  }
+  eventsAvailable(ids: readonly string[]) {
+    return this.#run(() => !this.#exists() || !this.#unavailable(ids).size);
   }
 
   recordDigest(i: Omit<StoredAssistantDigest, "id">, redact: (v: string) => string, decision?: AssistantDispatch): Promise<StoredAssistantDigest> {
@@ -344,15 +469,22 @@ export class AssistantLedger {
       const threadHint = i.threadHint ? redact(i.threadHint).slice(0, 256) : undefined;
       const category = i.category.slice(0, 64), situationKey = redact(i.situationKey).slice(0, 160);
       this.#sqlite.transaction((db) => {
+        if (this.#unavailable(i.eventIds).size) throw new Error("assistant_event_withdrawn");
         db.prepare(INS_DIGEST).run(
           id, i.createdAt, i.appId, i.appLabel, threadHint ?? null, category,
           i.disposition, i.urgency, digest, JSON.stringify(i.eventIds), situationKey, i.driverId ?? null, i.direction ?? null,
         );
         db.prepare(INS_FTS).run(id, digest, i.appLabel, threadHint ?? "", category);
-        if (decision && i.disposition === "notify_brain") {
-          db.prepare("INSERT INTO assistant_dispatch (digest_id,decision_json,recognized_at) VALUES (?,?,?)")
-            .run(id, JSON.stringify({ ...decision, title: redact(decision.title).slice(0, 120) }), Date.now());
-        }
+        const now = Date.now(), pending = decision?.pendingRuleVersions;
+        const audit = decision ? compact({ ...decision, title: redact(decision.title).slice(0, 120),
+          ruleEvidence: decision.ruleEvidence && Object.fromEntries(Object.entries(decision.ruleEvidence).map(([k,v]) => [k, redact(v).slice(0, 160)])),
+          evidence: decision.evidence ? redact(decision.evidence).slice(0, 160) : undefined }) : {};
+        const dispatch = decision && i.disposition === "notify_brain";
+        const result = dispatch ? null : pending ? "unresolved" : decision?.reason === "revoked" ? "invalid" : "suppressed";
+        db.prepare("INSERT INTO assistant_dispatch (digest_id,decision_json,recognized_at,settled_at,outcome) VALUES (?,?,?,?,?)")
+          .run(id, JSON.stringify(audit), now, dispatch ? null : now, result);
+        db.prepare("UPDATE events SET sorter_pending=?,pending_rules_json=? WHERE id IN (SELECT value FROM json_each(?))")
+          .run(pending ? 1 : 0, pending ? JSON.stringify(pending) : null, JSON.stringify(i.eventIds));
       });
       return compact({ ...i, id, digest, threadHint, category, situationKey });
     });
@@ -372,20 +504,56 @@ export class AssistantLedger {
     });
   }
 
-  settleDispatch(ids: readonly string[], outcome: "delivered" | "suppressed" | "invalid") {
-    return this.#write(() => this.#exec(`UPDATE assistant_dispatch SET settled_at=?,outcome=?,decision_json='{}'
-      WHERE digest_id IN (SELECT value FROM json_each(?)) AND settled_at IS NULL`, Date.now(), outcome, JSON.stringify(ids)));
+  settleDispatch(ids: readonly string[], outcome: Exclude<SorterOutcome, "pending">, recipients: readonly SorterRecipient[] = []) {
+    const at = Date.now();
+    return this.#write(() => this.#exec(`UPDATE assistant_dispatch SET settled_at=?,outcome=?,recipients_json=?,
+      attempts_json=json_insert(coalesce(attempts_json,'[]'),'$[#]',json(?))
+      WHERE digest_id IN (SELECT value FROM json_each(?)) AND settled_at IS NULL`,
+      outcome === "failed" ? null : at, outcome, JSON.stringify(recipients), JSON.stringify({ at, outcome, recipients }), JSON.stringify(ids)));
   }
 
-  recentDigests(opts: { sinceMs?: number; limit?: number; includeNoise?: boolean } = {}) {
+  sorterHistory(opts: SorterHistoryQuery = {}): Promise<SorterHistoryEntry[]> {
+    return this.#run(() => {
+      if (!this.#exists()) return [];
+      const filters = ["p.recognized_at >= ?"], params: SQLInputValue[] = [opts.sinceMs ?? 0];
+      if (opts.appIds) { filters.push("d.app_id IN (SELECT value FROM json_each(?))"); params.push(JSON.stringify(opts.appIds)); }
+      if (opts.digestIds) { filters.push("d.id IN (SELECT value FROM json_each(?))"); params.push(JSON.stringify(opts.digestIds)); }
+      if (opts.eventIds) {
+        filters.push("EXISTS (SELECT 1 FROM json_each(d.event_ids_json) WHERE value IN (SELECT value FROM json_each(?)))");
+        params.push(JSON.stringify(opts.eventIds));
+      }
+      const rows = this.#all(`SELECT d.*,p.* FROM assistant_dispatch p JOIN digests d ON d.id=p.digest_id
+        WHERE ${filters.join(" AND ")} ORDER BY p.recognized_at DESC,p.rowid DESC LIMIT ?`, ...params, Math.max(1, Math.min(opts.limit ?? 60, 200)));
+      return rows.map((row) => {
+        const digest = mapDigest(row), recognizedAt = Number(row.recognized_at);
+        const events = this.#all(`SELECT * FROM events WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
+          ORDER BY ${EVENT_ORDER_SQL}`, String(row.event_ids_json)).map((e) => mapEvent(e, (v) => v));
+        const saved = JSON.parse(String(row.decision_json)) as Partial<AssistantDispatch>;
+        const decision: AssistantDispatch = saved.startedAt !== undefined ? saved as AssistantDispatch :
+          { startedAt: recognizedAt, suggested: "remind", title: "", reason: "decision_missing" };
+        return compact({ digest, events, decision, recognizedAt, settledAt: optNum(row.settled_at),
+          attempts: row.attempts_json ? JSON.parse(String(row.attempts_json)) as SorterHistoryEntry["attempts"] : undefined,
+          outcome: (row.outcome ?? "pending") as SorterOutcome, recipients: JSON.parse(String(row.recipients_json ?? "[]")) as SorterRecipient[] });
+      });
+    });
+  }
+
+  #allowedApps(allow: (appId: string) => boolean) {
+    return JSON.stringify(this.#all("SELECT DISTINCT app_id FROM digests").map((r) => String(r.app_id)).filter(allow));
+  }
+  async recentDigests(opts: { sinceMs?: number; limit?: number; includeNoise?: boolean } = {}) {
+    const allow = await this.#historyAccess?.();
     return this.#run(() => {
       const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
-      const rows = this.#all(`SELECT * FROM digests WHERE created_at>=? ${opts.includeNoise ? "" : "AND disposition!='noise'"} ORDER BY created_at DESC LIMIT ?`, opts.sinceMs ?? 0, limit + 1);
+      const scope = allow ? "AND app_id IN (SELECT value FROM json_each(?))" : "";
+      const rows = this.#all(`SELECT * FROM digests WHERE created_at>=? ${opts.includeNoise ? "" : "AND disposition!='noise'"} ${scope}
+        ORDER BY created_at DESC LIMIT ?`, opts.sinceMs ?? 0, ...allow ? [this.#allowedApps(allow)] : [], limit + 1);
       return { items: rows.slice(0, limit).map(mapDigest), truncated: rows.length > limit };
     });
   }
 
-  searchDigests(opts: { query?: string; appId?: string; sinceMs?: number; limit?: number; foldShadowedNotifications?: boolean } = {}) {
+  async searchDigests(opts: { query?: string; appId?: string; sinceMs?: number; limit?: number; foldShadowedNotifications?: boolean } = {}) {
+    const allow = await this.#historyAccess?.();
     return this.#run(() => {
       const limit = Math.max(1, Math.min(50, opts.limit ?? 20)), fold = opts.foldShadowedNotifications !== false;
       const fetchLimit = fold ? Math.min(100, limit * 2) : limit, sinceMs = opts.sinceMs ?? 0;
@@ -408,18 +576,24 @@ export class AssistantLedger {
         }
       }
       if (af) add(af.clause, ...af.params);
+      if (allow) add(`${fts ? "d." : ""}app_id IN (SELECT value FROM json_each(?))`, this.#allowedApps(allow));
       const from = fts ? "digests_fts f JOIN digests d ON d.id=f.digest_id" : "digests";
-      const rows = this.#all(`SELECT ${fts ? "d.*" : "*"} FROM ${from} WHERE ${where.join(" AND ")} ORDER BY ${tsCol} DESC LIMIT ?`, ...params, fetchLimit);
-      const mapped = rows.map(mapDigest);
+      const alias = fts ? "d" : "digests";
+      const rows = this.#all(`SELECT ${alias}.*,p.outcome,json_extract(p.decision_json,'$.reason') AS reason,
+        json_extract(p.decision_json,'$.evidence') AS evidence FROM ${from} LEFT JOIN assistant_dispatch p ON p.digest_id=${alias}.id
+        WHERE ${where.join(" AND ")} ORDER BY ${tsCol} DESC LIMIT ?`, ...params, fetchLimit);
+      const mapped = rows.map((r) => compact({ ...mapDigest(r), outcome: optStr(r.outcome), reason: optStr(r.reason), evidence: optStr(r.evidence) }));
       return fold ? foldShadowedAssistantDigests(mapped, limit) : mapped.slice(0, limit);
     });
   }
 
-  readEventsByIds(eventIds: readonly string[], redact: (v: string) => string) {
+  async readEventsByIds(eventIds: readonly string[], redact: (v: string) => string) {
+    const allow = await this.#historyAccess?.();
     return this.#run(() => {
       const ids = [...new Set(eventIds.map((id) => id.trim()).filter(Boolean))].slice(0, 20);
       if (!ids.length) return [];
-      return this.#all(`SELECT * FROM events WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`, ...ids).map((r) => mapEvent(r, redact));
+      return this.#all(`SELECT * FROM events WHERE deleted_at IS NULL AND id IN (${ids.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`, ...ids)
+        .filter((r) => !allow || allow(String(r.app_id))).map((r) => mapEvent(r, redact));
     });
   }
 
@@ -428,10 +602,17 @@ export class AssistantLedger {
       if (!this.#exists()) return [];
       const sinceMs = opts.sinceMs ?? Date.now() - 24 * 3_600_000, limit = Math.max(1, Math.min(200, opts.limit ?? 100));
       const rows = this.#all(`SELECT * FROM events WHERE received_at>=? AND body_pruned_at IS NULL
-        AND id NOT IN (SELECT j.value FROM digests d, json_each(d.event_ids_json) j WHERE j.type='text')
+        AND sorter_pending=1
         ORDER BY ${EVENT_ORDER_SQL} LIMIT ?`, sinceMs, limit);
       return rows.map((r) => mapEvent(r, (v) => v));
     });
+  }
+
+  hasPendingSemantic(ev: StoredAssistantEvent) {
+    return this.#run(() => this.#exists() && !!this.#get(`SELECT 1 FROM events WHERE sorter_pending=1 AND app_id=?
+      AND received_at>=? AND pending_rules_json IS NOT NULL AND pending_rules_json!='{}'
+      AND coalesce(json_extract(message_meta_json,'$.chatId'),thread_hint,id)=? LIMIT 1`,
+    ev.appId, Date.now() - 86_400_000, ev.messageMeta?.chatId || ev.threadHint || ev.id));
   }
 
   getLarkSyncCursor(accountKey: string, channel: "im" | "calendar"): Promise<LarkSyncCursorRecord | undefined> {
@@ -456,7 +637,7 @@ export class AssistantLedger {
       const last = this.#get(`SELECT id FROM events WHERE ${filter} ORDER BY rowid DESC LIMIT 1`, ...apps);
       if (!last) return { pending: false, due: false };
       const pending = this.#get(`SELECT 1 FROM events WHERE ${filter} AND body_pruned_at IS NULL
-        AND id NOT IN (SELECT j.value FROM digests d, json_each(d.event_ids_json) j WHERE ${filter} AND j.type='text') LIMIT 1`, ...apps, ...apps) ||
+        AND sorter_pending=1 LIMIT 1`, ...apps) ||
         this.#get(`SELECT 1 FROM assistant_dispatch p JOIN digests d ON d.id=p.digest_id
           WHERE p.settled_at IS NULL AND ${filter} LIMIT 1`, ...apps);
       const due = this.#get(`SELECT 1 FROM events WHERE ${filter} AND native_event_id LIKE 'lark:cal:%'
@@ -490,18 +671,50 @@ export class AssistantLedger {
     return this.#run(() => Number(this.#get("SELECT COUNT(*) AS cnt FROM digests WHERE created_at>=?", sinceMs)?.cnt ?? 0));
   }
   hasAnyRecords() { return this.#run(() => this.#exists() && Boolean(this.#get("SELECT 1 FROM digests LIMIT 1"))); }
-  pruneExpiredBodies(now = Date.now()) {
-    return this.#run(() => {
-      if (!this.#exists()) return 0;
-      const n = this.#exec("UPDATE events SET body='',subtitle=NULL,snapshot_ref=NULL,body_pruned_at=? WHERE body_pruned_at IS NULL AND received_at<?", now, now - this.#rawTtlMs);
-      if (n > 0) this.#onWrite?.();
-      return n;
+  async deleteEvents(eventIds: readonly string[]) {
+    if (!eventIds.length) return 0;
+    const erased = await this.#write(() => this.#sqlite.transaction(() => {
+      const rows = this.#all("SELECT id,snapshot_ref FROM events WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL", JSON.stringify(eventIds));
+      const ids = rows.map((e) => String(e.id));
+      if (!ids.length) return ids;
+      const keys = JSON.stringify(ids);
+      const digests = this.#all(`SELECT DISTINCT d.id FROM digests d,json_each(d.event_ids_json) j
+        WHERE j.value IN (SELECT value FROM json_each(?))`, keys).map((d) => String(d.id));
+      this.#exec("DELETE FROM digests_fts WHERE digest_id IN (SELECT value FROM json_each(?))", JSON.stringify(digests));
+      this.#exec("DELETE FROM digests WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(digests));
+      // Keep only a source tombstone so a stale connector cannot replay this revision.
+      this.#exec(`UPDATE events SET title='',body='',subtitle=NULL,sender=NULL,thread_hint=NULL,snapshot_ref=NULL,snapshot_version=NULL,
+        message_meta_json=NULL,sorter_pending=0,pending_rules_json=NULL,deleted_at=? WHERE id IN (SELECT value FROM json_each(?))`, Date.now(), keys);
+      for (const row of rows) this.#queueDeletion(String(row.id), row.snapshot_ref);
+      return ids;
+    }));
+    await this.flushDeletedEvents();
+    return erased.length;
+  }
+  async pruneExpiredBodies(now = Date.now()) {
+    const ttl = this.#rawTtlMs;
+    if (ttl === undefined) return 0;
+    const expired = await this.#run(() => {
+      if (!this.#exists()) return [];
+      const ids = this.#sqlite.transaction(() => {
+        const where = "body_pruned_at IS NULL AND deleted_at IS NULL AND received_at<?";
+        const rows = this.#all(`SELECT id,snapshot_ref FROM events WHERE ${where}`, now - ttl);
+        if (rows.length) this.#exec(`UPDATE events SET body='',subtitle=NULL,snapshot_ref=NULL,snapshot_version=NULL,body_pruned_at=?,
+          sorter_pending=0,pending_rules_json=NULL WHERE ${where}`, now, now - ttl);
+        for (const row of rows) this.#queueDeletion(String(row.id), row.snapshot_ref);
+        return rows.map((e) => String(e.id));
+      });
+      if (ids.length) this.#onWrite?.();
+      return ids;
     });
+    if (expired.length) await this.flushDeletedEvents();
+    return expired.length;
   }
   async close() {
     if (this.#closed) return;
     this.#closed = true;
-    await this.#queue.drain().catch(() => {});
+    await Promise.allSettled([this.#queue.drain(), this.#deletions.drain()]);
+    this.#snapshots.close();
     try { this.#sqlite.close(); } catch { /* ignore */ }
   }
 }

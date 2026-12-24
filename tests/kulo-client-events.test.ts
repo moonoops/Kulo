@@ -28,7 +28,7 @@ import { ClientEventStream } from "../packages/hub/src/http/client-event-stream.
 import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-event-stream.js";
 import { ProjectError } from "../packages/hub/src/projects.js";
 import { SettingsAssistant } from "../packages/hub/src/settings-assistant.js";
-import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { findRunningHub as findHub, HubStateInUseError as InUseErr, HubStateOwner as StateOwner } from "../packages/hub/src/state-owner.js";
 import { prepareStateStorage as prep } from "../packages/hub/src/state-storage.js";
 import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
@@ -451,16 +451,9 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     const abort = { type: "chat.abort", requestId: "w-abort", topicId: "root", expectedConversationId: cid } as const;
     match((await f.sub(abort)).ack, { action: abort.type, conversationId: cid });
     match(await sendWs(abort), { action: abort.type, deduplicated: true });
-    const mockExt = defaultMockRolesAndClients();
-    await f.hub.harness.commit(async (tx) => {
-      const doc = await tx.doc(KuloSettingsDoc);
-      doc.roles = mockExt.roles;
-      doc.externalClients = mockExt.externalClients;
-    }, ctx);
-    const nextDoc = (await f.hub.harness.snapshot(KuloSettingsDoc, ctx))!;
-    await f.hub._applyLiveSettings(nextDoc, ctx);
+    const member = await saveFixtureMember(f.hub);
     const tk = await f.hub.dispatchTicket({
-      commandId: "w-disp", title: "Watch ticket", goal: "Wait", role: "coder",
+      commandId: "w-disp", title: "Watch ticket", goal: "Wait", memberId: member.id,
       scope: f.hub.config.localEnvRoot ?? f.hub.config.stateDir, executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     const detail = async () => (await f.hub.inspectTicketDetail(tk.id)).ticket;
@@ -713,8 +706,9 @@ describe("Hub state ownership", () => {
     const opening = findHub(dir, TOK);
     const server = await startHubSrv(hub, { host: "localhost", port: 0 });
     onClean(() => server.close());
+    const member = await saveFixtureMember(hub);
     const ticket = await hub.dispatchTicket({
-      commandId: "owner-fence", title: "Later", goal: "wait", scope: dir, role: "coder",
+      commandId: "owner-fence", title: "Later", goal: "wait", scope: dir, memberId: member.id,
       executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     const epoch = (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[ticket.id]!.runEpoch;

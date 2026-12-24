@@ -19,7 +19,7 @@ export type CloudP2pRouteContext = BasePushCtx;
 export type PushChannelRouteContext = BasePushCtx;
 export interface ApnsRouteDeps {
   runtime: Pick<ApnsPushRuntime, "store" | "ready" | "reloadFromDisk" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush"> &
-    Partial<Pick<ApnsPushRuntime, "getDeviceRouteLabel" | "onPushRegistrationRemoved">>;
+    Partial<Pick<ApnsPushRuntime, "getDeviceRouteLabel" | "onPushRegistrationRemoved" | "setWorkspaceReplySupport">>;
   requireMobileConnector(req: IncomingMessage): void;
   mobileTestRequests: Map<string, number>;
   onConfigUpdated?(): void | Promise<void>;
@@ -137,7 +137,9 @@ const apnsRouter = createHubRouter<ApnsCtx>([
   apns("POST", `${MP}/register`, false, async (c, { rt, body }) => {
     const v2 = c.req.headers["x-kulo-push-protocol"] === "2" || ["pushRelay", "e2ee", "resetE2ee"].some((k) => Object.hasOwn(body, k));
     const input = parseSchema(v2 ? P.MobilePushRegisterV2WireRequestSchema : P.MobilePushRegisterWireRequestSchema, body, apnsBad);
-    return P.MobilePushRegisterResponseSchema.parse(await rt.store.registerDevice(c.deviceId, input, { protocolVersion: v2 ? 2 : 1 }, v2 ? () => pushRoute(rt, c.deviceId) : undefined));
+    const result = P.MobilePushRegisterResponseSchema.parse(await rt.store.registerDevice(c.deviceId, input, { protocolVersion: v2 ? 2 : 1 }, v2 ? () => pushRoute(rt, c.deviceId) : undefined));
+    rt.setWorkspaceReplySupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("workspaceReplies") === "1");
+    return result;
   }),
   apns("DELETE", `${MP}/register`, false, async (c, { rt }) => {
     await rt.store.removeDevice(c.deviceId);
@@ -146,7 +148,9 @@ const apnsRouter = createHubRouter<ApnsCtx>([
   }),
   apns("GET", `${MP}/status`, false, (c, { rt }) => {
     const v2 = c.req.headers["x-kulo-push-protocol"] === "2";
-    return P.MobilePushStatusViewSchema.parse(rt.store.getStatus(c.deviceId, { protocolVersion: v2 ? 2 : 1, activeRoute: v2 ? pushRoute(rt, c.deviceId) : undefined }));
+    const status = P.MobilePushStatusViewSchema.parse(rt.store.getStatus(c.deviceId, { protocolVersion: v2 ? 2 : 1, activeRoute: v2 ? pushRoute(rt, c.deviceId) : undefined }));
+    rt.setWorkspaceReplySupport?.(c.deviceId, v2 && c.parsedUrl.searchParams.get("workspaceReplies") === "1");
+    return status;
   }),
   apns("POST", `${MP}/test`, (c) => !c.authority.isMobilePrincipal, async (c, { rt, body, owner }) => {
     const input = parseSchema(P.ApnsTestPushRequestSchema, body, apnsBad);

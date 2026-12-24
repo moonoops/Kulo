@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { HTML_ARTIFACT_CSP, htmlArtifactDocument, isHtmlArtifact, type ChatAttachment, type TopicSummary } from "@kulo/protocol";
@@ -93,6 +93,20 @@ describe("FileMessage Modal.Footer quick-instruction composer", () => {
     await dom.press(dom.named("放大预览：复盘.pdf"));
     await dom.press(dom.named("发指令…"));
   };
+
+  it("locates only the requested message when a shared attachment is loaded with a new history window", async () => {
+    function Window() {
+      useLayoutEffect(() => {
+        dom.window!.dispatchEvent(new dom.window!.CustomEvent("kulo:reveal-file", { detail: { assetId: pdf.id, messageId: 42 } }));
+      }, []);
+      return <>{[41, 42].map((id) => (
+        <div key={id} data-message-id={id}><FileMessage asset={pdf} compact defaultExpanded={false} /></div>
+      ))}</>;
+    }
+    await dom.mount(<Window />);
+    const files = dom.document!.querySelectorAll<HTMLElement>("[data-asset-id]");
+    expect(Array.from(files, (f) => f.dataset.compact)).toEqual(["true", undefined]);
+  });
 
   it("freezes topic snapshot across switches, handles Escape, and preserves draft on archive", async () => {
     const onSend = vi.fn(async () => {});

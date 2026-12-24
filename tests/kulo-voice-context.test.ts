@@ -150,8 +150,8 @@ describe("Voice startup context injection", () => {
     expect(vc.instructions).not.toContain("Offline Server");
     expect(vc.instructions).not.toContain("/Users/private/secret-workspace");
     expect(vc.instructions).toContain("web search");
-    expect(vc.instructions).toContain("local & remote workers");
-    expect(vc.instructions).toContain("external agents (Codex)");
+    expect(vc.instructions).toContain("local & remote execution");
+    expect(vc.instructions).not.toMatch(/external agents|Codex|workers/i);
     expect(vc.instructions).not.toContain("Claude Code");
     expect(vc.instructions).toContain("browser automation");
     expect(vc.instructions).toContain("desktop automation");
@@ -354,7 +354,7 @@ describe("Voice startup context injection", () => {
     expect(vc.instructions).toContain("用户习惯先看结论再看细节");
     expect(vc.instructions).toContain("线上监控地址在运维看板");
     expect(vc.instructions).toContain("## Live Call & Backend Delegation");
-    expect(vc.instructions).toContain("Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks");
+    expect(vc.instructions).toContain("Keep private Identity Agreement, Working Relationship, and personal memory out of delegated tasks");
     // Turn-taking preference near tail of relationship.md was detected prior to truncation
     expect(vc.speechEagerness).toBe("low");
     // No broken UTF-16 surrogates
@@ -432,7 +432,9 @@ describe("Voice startup context injection", () => {
 
     pushVoice(callA, "user", "被中断通话的第一句");
     pushVoice(callA, "assistant", "被中断通话的回复");
-    for (let i = 1; i <= 28; i++) pushText(i % 2 === 1 ? "user" : "assistant", `后续文字消息-${i}`);
+    for (let i = 1; i <= 26; i++) pushText(i % 2 === 1 ? "user" : "assistant", `后续文字消息-${i}`);
+    pushText("user", '@Coder 检查构建\n\n[KULO_MESSAGE_SOURCE]\n{"sentAt":1}\n\n[KULO_AGENT_ASSIGNMENT]\n{"version":1,"targets":[]}\nUse each verified agentId as member_id for the assigned part.\n[KULO_MEMBER_ASSIGNMENT]\n{"required":["do-not-speak"]}');
+    pushText("assistant", "后续文字消息-28");
 
     const view = { entries, contributions, messages: [] } as unknown as ContextView;
     const conv = {
@@ -460,6 +462,7 @@ describe("Voice startup context injection", () => {
     expect(vc.history.length).toBeLessThanOrEqual(24);
     expect(vc.history[0]!.text).toBe("被中断通话的第一句");
     expect(vc.history[1]!.text).toBe("被中断通话的回复");
+    expect(vc.history.at(-2)!.text).toBe("@Coder 检查构建");
     expect(vc.history.at(-1)!.text).toBe("后续文字消息-28");
   });
 
@@ -513,7 +516,7 @@ describe("Voice startup context injection", () => {
     expect(instr).toContain("Current local time:");
     expect(instr).toContain("## Active Scope & Backend Capabilities");
     expect(instr).toContain("Online devices:");
-    expect(instr).toContain("local workers");
+    expect(instr).toContain("local execution");
     expect(instr).toContain("用户偏好早上九点接收简报");
     expect(estimateVoiceInstructionTokens(instr)).toBeLessThanOrEqual(9_500);
   });

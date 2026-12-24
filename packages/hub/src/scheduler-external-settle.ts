@@ -3,6 +3,7 @@ import { ToolResultEntry, type EntryRecord, type TaskRuntime } from "@earendil-w
 import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
 import { requireConfirmedWorkerModel, WorkerModelError } from "./worker-model.js";
+import { assertWorkerStagedCwd } from "./worker-model-runtime.js";
 import { submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
@@ -11,6 +12,7 @@ import { buildExternalAgentRunRequest, reconcileConsumedResumeState } from "./pr
 import { formatExternalPermissionMessage } from "./prompts/events-and-jobs.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
+import { hasNonResumableWorker } from "./ticket-handoff.js";
 import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
@@ -245,6 +247,7 @@ export function applyExternalRunSnapshotToTicket(
   }
   if (ext.sessionId && run.sessionId && run.sessionId !== ext.sessionId) return;
   requireConfirmedWorkerModel(live, run);
+  assertWorkerStagedCwd(live, run.stagedCwd);
   const updates = collectRunFieldUpdates(ext, run);
   for (const [k, v] of updates) (ext as unknown as Record<string, unknown>)[k] = v;
   if (ext.userPromptedPermissions?.length) {
@@ -338,15 +341,20 @@ function settleTerminalRun(
     } else {
       live.latestReport = withVio(fallbackNatural ?? naturalReadyReport(run, redact, now));
     }
+  } else if (run.state === "uncertain" && run.sessionId && hasNonResumableWorker(live)) {
+    const detail = "客户端不支持恢复原会话。请先核查已有结果，再决定是否另行派单。";
+    live.latestReport = withVio({ state: "blocked", at: now, summary: redact(run.error || "执行结果尚未核实。"), question: detail });
+    live.waiting = { reason: "user", since: now, detail };
   } else if (run.state === "uncertain" && run.uncertainReason === "timeout" && Boolean(run.sessionId)) {
     const sec = Math.max(1, Math.round((now - (live.startedRunningAt ?? live.createdAt)) / 1000));
     const diff = run.stagedDiff ?? ext.stagedDiff;
     const cnt = diff?.hasChanges ? `+${diff.added.length} 新增 / ~${diff.modified.length} 修改 / -${diff.deleted.length} 删除` : undefined;
     live.latestReport = withVio({
       state: "blocked", at: now,
-      summary: `外部智能体已运行约 ${sec} 秒并触发单次超时上限，原会话存档点（sessionId）已完整保留${cnt ? `（暂存区已有部分改动：${cnt}）` : ""}。`,
-      question: `该任务已运行约 ${sec} 秒达到单次超时上限，但原生会话进度${cnt ? `与暂存区部分改动（${cnt}）` : ""}均已保留。是否基于原会话继续加时执行，或先审阅当前进度？`,
+      summary: `外部智能体运行约 ${sec} 秒后超时，执行进度尚未核实。${cnt ? `已记录的暂存区改动（${cnt}）。` : ""}`,
+      question: "任务超时，尚未确认能否恢复原会话。要先核查已有结果、尝试继续，还是停止？",
     });
+    live.waiting = { reason: "user", since: now, detail: live.latestReport.question };
   } else if (run.state === "failed" && live.agentAssignment?.source === "orchestrator") {
     live.latestReport = withVio({ state: "failed", summary: redact(run.error || "外部智能体执行失败。"), at: now });
   } else {
@@ -409,7 +417,10 @@ export async function startExternalWorkerRun(
     return stopForModel(rt, ctx, deps, t, err);
   }
   const projMeta = t.projectId && deps.getProjectMeta ? await deps.getProjectMeta(t.projectId, ctx).catch(() => undefined) : undefined;
-  const recalled = !isResuming && t.projectId && deps.recallExternalMemory ? await deps.recallExternalMemory(t, ctx).catch(() => undefined) : undefined;
+  // A member's authorized habits are already part of the assignment.
+  // Sharing a project does not authorize private history or a topic digest.
+  const projectMemory = !t.memberExecution && t.projectId;
+  const recalled = !isResuming && projectMemory && deps.recallExternalMemory ? await deps.recallExternalMemory(t, ctx).catch(() => undefined) : undefined;
   const collab = !isResuming && deps.prepareWorkerCollaborationContext ? await deps.prepareWorkerCollaborationContext(t, ctx).catch((err) => {
     console.warn("[KuloHub] Worker context unavailable", err instanceof ProjectError ? err.code : "worker_context_error");
     return undefined;
@@ -421,7 +432,7 @@ export async function startExternalWorkerRun(
     materialized = [...materialized, ...collab.reviewMaterialized];
   }
   const [livingSummary, skillBundlePaths, enabledMcpTools, capFlags] = await Promise.all([
-    t.projectId ? deps.getLivingSummary?.({ topicId: t.originTopicId, projectId: t.projectId }, ctx).catch(() => undefined) : undefined,
+    projectMemory ? deps.getLivingSummary?.({ topicId: t.originTopicId, projectId: projectMemory }, ctx).catch(() => undefined) : undefined,
     deps.getSkillBundlePaths?.(t, ctx).catch(() => undefined),
     deps.resolveEnabledMcpTools?.(t, ctx).catch(() => undefined),
     deps.getCapabilityFlags?.(t, ctx).catch(() => undefined),
@@ -431,8 +442,8 @@ export async function startExternalWorkerRun(
     ticket: t, runEpoch: input.runEpoch, runId, isResumingNativeSession: isResuming, followUpText: followUp,
     projectName: projMeta?.name, recalledMemory: recalled, boardContext: collab?.boardContext, reviewContext: collab?.reviewContext,
     materialized, localEnvId: deps.envManager.localEnvId, hasConnections: Boolean(deps.hasTicketConnections?.(t)),
-    memoryEnabled: Boolean(t.projectId && deps.isExternalMemoryEnabled?.()),
-    memoryMode: deps.getExternalMemoryMode ? (t.projectId ? deps.getExternalMemoryMode() : "none") : undefined,
+    memoryEnabled: Boolean(projectMemory && deps.isExternalMemoryEnabled?.()),
+    memoryMode: t.memberExecution ? "none" : deps.getExternalMemoryMode ? (t.projectId ? deps.getExternalMemoryMode() : "none") : undefined,
     envCapabilities: envDesc?.capabilities,
     livingSummary, skillBundlePaths, enabledMcpTools,
     browserPoolEnabled: capFlags?.browserPoolEnabled,
@@ -485,18 +496,16 @@ export async function startExternalWorkerRun(
     const res = await reqExt(deps, launched, runReq, ctx);
     const run = assertExternalRunMatch(res, runId, t, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
     await checkExecutionModel(rt, ctx, deps, launched);
-    if (ext.modelRequirement && !run.confirmedModelId) return commitLive(rt, ctx, launched, async (live) => {
-      if (live.delegation?.admission?.runId === run.id) live.delegation.admission.acceptedAt ??= rt.now();
-      reconcileConsumedResumeState(live, consumedPrompt, consumedAtts);
-      return runPhase({ phase: "external_wait" });
-    });
-    emitTelemetry(deps, t, input.runEpoch, run);
+    const starting = ext.modelRequirement && !run.confirmedModelId;
+    assertWorkerStagedCwd(launched, run.stagedCwd);
+    if (!starting) emitTelemetry(deps, t, input.runEpoch, run);
     await commitLive(rt, ctx, launched, async (live) => {
       if (live.status === "running") {
         const le = live.externalExecution!;
         le.runId = run.id;
         if (run.confirmedModelId) le.confirmedModelId = run.confirmedModelId;
-        le.sessionId = run.sessionId;
+        if (!starting) le.sessionId = run.sessionId;
+        assertWorkerStagedCwd(live, run.stagedCwd);
         if (run.stagedCwd) le.stagedCwd = run.stagedCwd;
         le.lastActivityAt = rt.now();
         if (live.delegation?.admission?.runId === run.id) live.delegation.admission.acceptedAt ??= rt.now();
@@ -576,6 +585,7 @@ export async function pollExternalWorkerRun(
     if (res.type !== "run") throw new Error("外部任务状态无效。");
     let activeT = await readActiveRun(rt, ctx, deps, t);
     let run = assertExternalRunMatch(res, ext.runId, activeT, input.runEpoch, "外部任务执行归属不匹配。", true);
+    assertWorkerStagedCwd(activeT, run.stagedCwd);
     if (ext.modelRequirement && !run.confirmedModelId) {
       offInspectDelta?.();
       return rt.commit(async () => sleepPhase(rt.now() + 750, { phase: "external_wait" }), ctx);

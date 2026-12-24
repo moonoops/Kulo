@@ -428,10 +428,12 @@ function OwnedModelConfigurationCard({
             <>
               <FormField layout="context" variant="primary" ariaLabel={t("搜索模型", "Search models")} type="search" placeholder={t("搜索模型", "Search models")} value={st.query} onChange={(query) => patchSt({ query })} isDisabled={blocked} />
               <SettingsTable ariaLabel={t("选择并校准模型", "Select and calibrate models")} wide columns={<TableCols cols={cols} />}>{filtered.map(renderRow)}</SettingsTable>
-              <SelectField label={t("默认模型", "Default model")} variant="primary" value={draft.defaultModelId ?? KEEP_DEFAULT} isDisabled={blocked}
-                options={[{ value: KEEP_DEFAULT, label: t("保留当前默认模型", "Keep current default model") },
-                  ...namedOptions(prov.models.filter((m) => selectedIds.has(m.id) && isConversationModel(m)))]}
-                onChange={(val) => setDraft({ ...draft, defaultModelId: val === KEEP_DEFAULT ? undefined : val })} />
+              {!hasDefaultModel && (
+                <SelectField label={t("默认模型", "Default model")} variant="primary" value={draft.defaultModelId ?? KEEP_DEFAULT} isDisabled={blocked}
+                  options={[{ value: KEEP_DEFAULT, label: t("保留当前默认模型", "Keep current default model") },
+                    ...namedOptions(prov.models.filter((m) => selectedIds.has(m.id) && isConversationModel(m)))]}
+                  onChange={(val) => setDraft({ ...draft, defaultModelId: val === KEEP_DEFAULT ? undefined : val })} />
+              )}
             </>
           )}
           <div className="kulo-field-action-row">

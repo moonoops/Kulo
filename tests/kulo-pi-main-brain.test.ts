@@ -8,7 +8,7 @@ import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
   canUseExternalChat, EXTERNAL_CLIENT_KIND_LABELS, MAIN_BRAIN_MCP_TOOL_NAMES, MAIN_BRAIN_SUPPORTED_KINDS,
   mainBrainPostureForKind, mainBrainProviderId, parseMainBrainProviderId,
-  type EnvNodeDescriptor, type ExternalAgentRequest, type ExternalClientConnection,
+  type EnvNodeDescriptor, type ExternalAgentRequest, type ExternalAgentTokenUsage, type ExternalClientConnection,
 } from "@kulo/protocol";
 import {
   connectPi, detectPiAuthenticated, diagnosePiFailure, ExternalAgentService, extractPiModelEfforts, isValidPiSessionId,
@@ -16,6 +16,7 @@ import {
   PI_CAPABILITY_HINTS, prepareMainBrainAcpLaunchConfig, preparePiRunDir, refreshPiModelCatalogs,
 } from "@kulo/env";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { isExternalAgentResponse } from "../packages/env/src/external-agent-validation.js";
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { createExternalPipeFactory, resolveExternalExecutable } from "../packages/env/src/external-agent-drivers.js";
@@ -28,7 +29,7 @@ import { normalizeToolActionName } from "../packages/hub/src/tool-surface.js";
 import { buildMainBrainProviderGroups } from "../packages/web/src/features/settings/main-brain-provider-options.js";
 import type { ExternalAgentPipe, ExternalAgentPipeOptions } from "../packages/env/src/external-agent-rpc.js";
 import { createScriptedModels } from "./helpers/hub-harness.js";
-import { useTempDir } from "./helpers/temp-env.js";
+import { stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const cleanupFns: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -281,6 +282,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     const fakeHome = path.join(root, "home");
     const stateDir = path.join(root, "state");
     fs.mkdirSync(path.join(fakeHome, ".pi", "agent"), { recursive: true });
+    stubEnv({ PI_CODING_AGENT_DIR: path.join(fakeHome, ".pi", "agent") });
 
     const seenCommands: Array<Record<string, unknown>> = [];
     const { capturedSpecs, pipeFactory } = createMockPiPipe((cmd, emit) => {
@@ -309,7 +311,13 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
         emit({ id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
         emit({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Confirm?", message: "Allow?" });
         emit({ type: "message_start", message: { role: "assistant" } });
-        emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "Planning..." } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "Planning..." }, usage: { input: 500 } });
+        const step = { role: "assistant", provider: "google-ai-ultra", model: "gemini-4-neon", responseId: "reply-1",
+          stopReason: "toolUse", usage: { input: 500, output: 80, cacheWrite: 40, totalTokens: 620 } };
+        emit({ type: "message_end", message: step });
+        emit({ type: "message_end", message: step });
+        emit({ type: "message_end", message: { ...step, provider: "other", responseId: "reply-2" } });
+        emit({ type: "message_end", message: { role: "toolResult", usage: { input: 6000 } } });
         emit({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "mcp__kulo_brain__kulo_web" });
         emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hello from Pi!" } });
         emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage: { input: 900, cacheRead: 300, cacheWrite: 0 } } });
@@ -318,7 +326,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
       } else if (cmd.type === "get_session_stats") {
         emit({
           id, type: "response", command: "get_session_stats", success: true,
-          data: { contextUsage: { tokens: 1200, contextWindow: 1048576, percent: 0.11 } },
+          data: { contextUsage: { tokens: 1200, contextWindow: 1048576, percent: 0.11 }, tokens: { total: 50000 } },
         });
       } else if (cmd.type === "steer") {
         emit({ id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
@@ -340,7 +348,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
       submitted: () => {},
       complete: () => {},
       permission: async () => "",
-    }, true, { stateDir, homeDir: fakeHome });
+    }, true, { stateDir, homeDir: fakeHome, refreshCatalog: false });
     await probeRes.driver.cleanup?.();
     expect(probeRes.authenticated).toBe(true);
     expect(probeRes.models).toHaveLength(1);
@@ -353,6 +361,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     let confirmedModel = "";
     let compacted = false;
     let contextTokens = 0;
+    const usage: ExternalAgentTokenUsage[] = [];
     let completionResolve!: (r: { state: string; error?: string }) => void;
     const completed = new Promise<{ state: string; error?: string }>((r) => { completionResolve = r; });
 
@@ -391,6 +400,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
       submitted: (m) => { confirmedModel = m ?? ""; },
       compacted: () => { compacted = true; },
       contextUsage: (u) => { contextTokens = u.usedTokens; },
+      tokenUsage: (u) => { usage.push(u); },
       complete: (state, error) => completionResolve({ state, error }),
     });
 
@@ -403,6 +413,10 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(confirmedModel).toBe("google-ai-ultra/gemini-4-neon");
     expect(compacted).toBe(true);
     expect(contextTokens).toBe(1200);
+    expect(usage).toEqual([
+      { input: 500, output: 80, cacheRead: 0, cacheWrite: 40, totalTokens: 620 },
+      { input: 900, output: 0, cacheRead: 300, cacheWrite: 0, totalTokens: 1200 },
+    ]);
     expect(events).toEqual(expect.arrayContaining([
       { type: "thought", text: "Planning..." },
       { type: "tool", text: "mcp__kulo_brain__kulo_web" },
@@ -422,6 +436,28 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     const isoPrep = prepareMainBrainAcpLaunchConfig({ stateDir, kind: "pi", homeDir: fakeHome });
     expect(isoPrep.posture).toBe("isolated_brain");
     expect(isoPrep.noLocalClient).toBe(true);
+
+    // The actual multi-device RPC validator must accept Pi runs without a Codex-only model proof.
+    const projectRegistry = new ProjectDirectoryRegistry({
+      deviceId: "local", filePath: path.join(stateDir, "grants.json"), scratchRoot: path.join(stateDir, "scratch"),
+    });
+    const svc = new ExternalAgentService({ envId: "local", rootDir: stateDir, projectRegistry, pipeFactory });
+    cleanupFns.push(() => svc.close());
+    const runId = "pi-usage";
+    await svc.request({
+      operation: "run", binding: { kind: "pi", envId: "local", executable: process.execPath },
+      taskId: "main-brain-conv-2", runEpoch: 1, requestId: runId, prompt: "hello", cwd: "/", readOnly: true,
+      allowSubagents: false, timeoutMs: 10000, modelId: "google-ai-ultra/gemini-4-neon",
+      mainBrain: { mode: "main_brain", conversationId: 2, turnToken: "pi-turn", agentName: "kulo-main" },
+    });
+    const result = await waitFor(async () => {
+      const res = await svc.request({ operation: "inspect", runId, compact: true });
+      return res.type === "run" && res.run.quiescent && res;
+    });
+    expect(isExternalAgentResponse(result)).toBe(true);
+    expect(result.run).toMatchObject({ state: "completed", tokenUsage: {
+      input: 1400, output: 80, cacheRead: 300, cacheWrite: 40, totalTokens: 1820,
+    } });
   });
 
   const realPiBin = resolveExternalExecutable("pi");
@@ -654,7 +690,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
       expect(req1.tools).not.toContain(forbidden);
     }
     // Pure Kulo Plane-1 prompt: ZERO Pi default coding-agent prompt bloat!
-    expect(req1.system).toContain("动态运行上下文（Kulo 主脑）");
+    expect(req1.system).toContain("动态运行上下文（Kulo）");
     expect(req1.system).not.toContain("coding assistant running inside pi");
     expect(req1.system).not.toContain("Pi documentation");
 
@@ -868,7 +904,8 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(llmSnapshots).toHaveLength(3);
     expect(llmSnapshots[2]!.sys).toBe(llmSnapshots[0]!.sys);
     expect(llmSnapshots[2]!.tools).toEqual(llmSnapshots[0]!.tools);
-    expect(llmSnapshots[0]!.tools).toHaveLength(MAIN_BRAIN_MCP_TOOL_NAMES.length);
+    const legacyTools = MAIN_BRAIN_MCP_TOOL_NAMES.filter(name => name !== "kulo_service");
+    expect([...llmSnapshots[0]!.tools].sort()).toEqual(legacyTools.map(name => `mcp__kulo_brain__${name}`).sort());
   }, 30_000);
 
   it("refreshes Pi remote model catalog during probe (syncing models-store.json and failing open on refresh error)", async () => {

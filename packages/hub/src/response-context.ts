@@ -3,6 +3,7 @@ import { isRecoveryInputBoundary, WorkerRecoveryEntry } from "./state.js";
 import { sha256Hex } from "./ticket-card-view.js";
 import { TurnAbortedEntry } from "./turn-aborted.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
+import { WORKSPACE_REPLY } from "./workspace-context.js";
 
 const hash = (v: unknown) => sha256Hex(JSON.stringify(v));
 
@@ -17,7 +18,7 @@ export function resolveResponseContext(entries: readonly EntryRecord[]): { respo
 
   for (const entry of entries) {
     const id = Number(entry.id);
-    if (isRecoveryInputBoundary(entry)) {
+    if (isRecoveryInputBoundary(entry) || entry.kind === WORKSPACE_REPLY) {
       resetTurn(id);
       recovering = WorkerRecoveryEntry.is(entry);
     } else if (TurnAbortedEntry.is(entry)) {

@@ -1,0 +1,10 @@
+.kulo-ui .kulo-agent-editor.modal__dialog {
+  height: min(516px, calc(100dvh - 40px));
+  max-height: calc(100dvh - 40px);
+}
+.kulo-agent-editor .tabs__panel > .kulo-form-field,
+.kulo-agent-editor .kulo-agent-document {
+  height: 100%;
+  min-height: 0;
+  resize: none;
+}

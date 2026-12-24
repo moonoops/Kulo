@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
-import { preferenceInstruction, preferenceMarkdown, readPreferences } from "../packages/hub/src/memory-preferences.js";
+import { preferenceInstruction, preferenceMarkdown, readPreferences, validPreferenceIds } from "../packages/hub/src/memory-preferences.js";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { waitFor } from "./helpers/temp-env.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { createHubFixture, sendAndWait, toolResults, toolTurn } from "./helpers/hub-harness.js";
 
@@ -25,6 +28,57 @@ async function setup(suggestion?: string) {
 }
 
 describe("built-in preference capture from chat", () => {
+  it("keeps native direct messages out of owner preferences even after a completed turn", async () => {
+    const { hub, say, get } = await setup();
+    const peer = await hub.collaboration.saveAgent({
+      name: "Memo", instructions: "", memory: "",
+      assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+    });
+    await hub.sendUserMessage("请记住，我布置画室时偏好春分糖罐主题。", { topicId: peer.topicId }, BG);
+    await waitFor(async () => {
+      const v = await hub.getTopicView(peer.topicId, BG);
+      return !v.live.busy && v.messages.some(m => m.role === "assistant");
+    }, 6500);
+    expect(await get()).toMatchObject({ entries: [], proposals: [] });
+    expect(await say("我布置画室时偏好什么主题？")).not.toContain("春分糖罐");
+  });
+
+  it("ignores old scoped sources before ranking, validating plans or injecting preferences", async () => {
+    const { hub, say, get, md } = await setup();
+    const peer = await hub.collaboration.saveAgent({ name: "Memo", instructions: "", memory: "", assistant: null });
+    const group = await hub.collaboration.saveTopic({ title: "周末", members: ["kulo", peer.id], adminId: "kulo" });
+    const item = await hub.collaboration.saveTopic({ title: "餐饮", parentId: group.id });
+    await say("记住我喝咖啡不加糖");
+    const cid = (await hub.getTopicView(peer.topicId, BG)).conversationId;
+    const legacy = randomUUID();
+    await hub.harness.commit(async tx => {
+      const text = "我喝咖啡要加糖";
+      const at = Date.now();
+      const entry = await tx.appendEntry(KuloUserEntry, cid as ConversationId, {
+        data: { kuloContentVersion: 1, text: "记住" + text, attachments: [], createdAt: at, projectScope: null },
+        model: [{ role: "user", content: "记住" + text, timestamp: at }],
+      });
+      const p = (await tx.doc(BuiltinMemoryDoc)).preferences!;
+      const source = { cid: Number(cid), entry: Number(entry.id), at, grant: null };
+      p.entries.push({ id: legacy, key: "legacy", text, sources: [source], version: 1, previous: [], updatedAt: at + 1000 });
+      p.proposals.push({ id: "hidden", key: "legacy", text: "我喝奶茶加糖", source, baseVersion: 0 });
+    }, BG);
+    const view = await get();
+    expect(view.entries.map(e => e.text)).toEqual(["我喝咖啡不加糖"]);
+    expect(view.proposals).toEqual([]);
+    expect(await md("咖啡")).toContain("不加糖");
+    expect(await md("咖啡")).not.toContain("要加糖");
+    expect(await hub.harness.commit(tx => validPreferenceIds(tx, [legacy]), BG)).toBe(false);
+    const d = { harness: hub.harness, memory: hub.memoryRuntime.builtinMemory, redact: (s: string) => s };
+    for (const conversationId of [cid, group.conversationId, item.conversationId]) {
+      expect(await preferenceMarkdown(d, { conversationId: Number(conversationId) }, "咖啡")).toBeUndefined();
+    }
+    const dest = await hub.createTopic("补给");
+    const caller = { role: "router" as const, conversationId: String(dest.conversationId) };
+    expect(await d.memory.recallForTool({ caller, bank: "private", query: "咖啡", includeDefaults: true }))
+      .toMatchObject([{ content: "我喝咖啡不加糖" }]);
+  });
+
   it("surfaces a confirmed general default for a paraphrased question without the temporary exception", async () => {
     const { say, md, hub } = await setup();
     await say("记住我平时订票要靠窗，这次坐过道");

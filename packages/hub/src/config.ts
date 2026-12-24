@@ -161,7 +161,8 @@ export function resolveHubConfig(overrides: KuloHubConfigOverrides = {}): KuloHu
   const env = process.env;
   const stateDir = resolveHubStateDir(overrides.stateDir);
   const rawIdDir = overrides.identityDir ?? env.KULO_IDENTITY_DIR?.trim();
-  const roles = P.defaultRolePresets();
+  // An explicit empty catalog is a valid member-only installation.
+  const roles: Record<string, P.RolePreset> = overrides.roles && !Object.keys(overrides.roles).length ? {} : P.defaultRolePresets();
   for (const r of Object.values(roles)) r.enabled ??= true;
   for (const [id, keys] of ROLE_MODEL_ENVS) {
     const mid = keys.map((k) => env[k]?.trim()).find(Boolean);

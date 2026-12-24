@@ -186,7 +186,7 @@ describe("connections, credentials, MCP, and Composio", () => {
       enabled: true, mutedApps: [], permission: "full_disk_access_required" as const,
     });
     const assistant: AssistantWorkspaceView = {
-      revision: 2, digestCount24h: 4, backgroundModel: { mode: "auto", running: false, revision: 1 },
+      revision: 2, digestCount24h: 4, backgroundModel: { mode: "off", running: false, revision: 1 },
       enabled: true, localHost: true, canManageHub: true, mutedApps: ["com.tinyspeck.slackmacgap"],
       sources: [src("local", "This Mac"), src("remote-1", "Office Mac")],
       spark: { enabled: true, available: false, accountCount: 0, error: "CLI missing" },

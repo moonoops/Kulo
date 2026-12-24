@@ -1,4 +1,4 @@
-import { checkRunAdmission } from "./external-agent-admission.js";
+import { checkRunAdmission, waitForMainBrainSession } from "./external-agent-admission.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -148,6 +148,10 @@ export class ExternalAgentService {
     if (req.operation === "quota") return { type: "quota", quota: await this.#quota(req.binding, sig) };
     if (req.operation === "run") {
       if (!req.binding.executable || (req.binding.kind === "claude-code" && P.isBundledClaudeSdkExecutable(req.binding.executable))) await D.primeLoginShellPath();
+      if (req.sessionId && !this.#runs.has(req.requestId) && req.binding.envId === this.#o.envId) await waitForMainBrainSession(req, this.#live.values(), live =>
+        live.stored.cwd === this.#mainBrainCwd(req) && live.stored.executable === D.resolveExternalExecutable(req.binding.kind, req.binding.executable) && this.#settle(live));
+      if (this.#s.closed) throw new Error("Runtime closed");
+      if (sig?.aborted) throw new Error("Request aborted");
       return { type: "run", run: this.#start(req) };
     }
     if (req.operation === "diff") return { type: "diff", diff: this.#diff(req.taskId, req.filePath) };
@@ -307,6 +311,10 @@ export class ExternalAgentService {
           : D.connectAcp(ctx, probe);
   }
 
+  #mainBrainCwd(req: RunReq) {
+    const posture = resolveMainBrainPosture(req.binding.kind, req.mainBrain!.posture);
+    return resolveMainBrainWorkspace(req, posture, this.#reg) ?? ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
+  }
   #start(req: RunReq): P.ExternalAgentRun {
     const { binding, taskId, runEpoch, requestId, projectId, directoryId, grantRevision, readOnly, timeoutMs, sessionId } = req;
     this.#bindingEnv(binding);
@@ -314,14 +322,10 @@ export class ExternalAgentService {
     if (req.workspaceMode === "staged" && (isMb || !projectId || runEpoch < 1 || binding.kind === "grok-bot")) {
       throw new Error("Staged workspace requires a project and supported ticket execution");
     }
-    let cwd = "";
-    let startupErr: Error | undefined;
+    let cwd = "", startupErr: Error | undefined;
     if (isMb) {
-      try {
-        const posture = resolveMainBrainPosture(binding.kind, req.mainBrain!.posture);
-        cwd = resolveMainBrainWorkspace(req, posture, this.#reg)
-          ?? ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir;
-      } catch (e) {
+      try { cwd = this.#mainBrainCwd(req); }
+      catch (e) {
         cwd = path.join(this.rootDir, "main-brain-workspace");
         startupErr = e instanceof Error ? e : new Error("Main-brain isolation failed");
       }
@@ -551,6 +555,7 @@ export class ExternalAgentService {
         void this.#p.flush(stored);
       },
       contextUsage: (u, s) => this.#setScoped(live, s, "contextUsage", P.normalizeExternalContextUsage(u)),
+      tokenUsage: (u, sessionId) => this.#setScoped(live, { envId: binding.envId, sessionId, runEpoch }, "tokenUsage", P.addExternalAgentTokenUsage(run.tokenUsage, u)),
       sessionMode: (m, s) => this.#setScoped(live, s, "activeSessionMode", R.stripCtrl(this.#redact(m), 128) || undefined),
       compacted: () => { if (!isTerm(run.state) && !run.compacted) { run.compacted = true; this.#emitDelta(live, { compacted: true }); void this.#p.flush(stored); } },
       session: (sid) => {
@@ -566,7 +571,8 @@ export class ExternalAgentService {
       submitted: (confirmedModelId) => {
         if (isTerm(run.state) || Date.now() >= (live.deadline ?? Infinity)) throw new Error("Run expired");
         if (req.modelRequirement && req.modelRequirement.modelId !== confirmedModelId) throw new Error("Exact model not confirmed");
-        if (confirmedModelId) run.confirmedModelId = confirmedModelId;
+        // This wire field is reserved for Codex's exact-model verification.
+        if (run.kind === "codex" && confirmedModelId) run.confirmedModelId = confirmedModelId;
         live.submitted = true;
         run.state = "running";
         if (!run.phase || run.phase === "starting") run.phase = "investigating";
@@ -594,7 +600,7 @@ export class ExternalAgentService {
     if (this.#o.onStreamDelta) R.ignore(() => this.#o.onStreamDelta!(delta));
     if (this.#s.deltaHandler) R.ignore(() => this.#s.deltaHandler!(delta));
   }
-  #setScoped<K extends "contextUsage" | "activeSessionMode">(
+  #setScoped<K extends "contextUsage" | "tokenUsage" | "activeSessionMode">(
     live: LiveRun, sc: { envId: string; sessionId: string; runEpoch: number }, key: K, val: P.ExternalAgentRun[K] | undefined,
   ): void {
     const { stored } = live;
@@ -656,6 +662,7 @@ export class ExternalAgentService {
       event: finEv, state: run.state,
       ...(run.sessionId ? { sessionId: run.sessionId } : {}),
       ...(run.contextUsage ? { contextUsage: run.contextUsage } : {}), ...(run.compacted ? { compacted: true } : {}),
+      ...(run.tokenUsage ? { tokenUsage: run.tokenUsage } : {}),
       ...(run.error ? { error: run.error } : {}),
     });
     if (!live.launched) this.#p.writeSyncIfIdle(stored);

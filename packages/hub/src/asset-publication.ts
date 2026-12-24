@@ -9,6 +9,7 @@ import {
   wrapInlineDiagramDocument, type ChatAttachment, type DiagramMotionMode, type TicketRecord,
 } from "@kulo/protocol";
 import { errCode, own, safeInt, sha256 as sha, vals } from "./capability-helpers.js";
+import { assertAttachmentImport, prepareAttachmentPublication } from "./attachment-delivery.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
@@ -249,6 +250,7 @@ function callerSource(state: KuloDurableState | undefined, settings: Readonly<Se
     const scope = resolveTicketExecutionScope(state, api.conversationId);
     checkScope(scope && scope.ticket.status === "running" && (!scope.subagent || scope.subagent.state === "running"), "当前任务无法发送文件。");
     ticket = scope.ticket;
+    checkScope(!ticket.memberExecution?.previewOnly, "本次只允许预览，不能发送附件。");
     topicId = ticket.originTopicId ?? "root";
   }
   const originCid = ticket?.originConversationId ?? (ticket ? Number(ROOT_CONVERSATION_ID) : actor);
@@ -263,6 +265,7 @@ function ownedTicket(state: KuloDurableState | undefined, ticketId: string, call
     req && (!caller.ticket || caller.ticket.id === req.id) && ticketMatchesOrigin(req, caller.originCid, caller.source.topicId),
     caller.ticket ? "只能发送当前任务的文件。" : "任务不属于当前聊天。",
   );
+  checkScope(!req.memberExecution?.previewOnly, "本次只允许预览，不能发送附件。");
   return req;
 }
 
@@ -357,6 +360,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
       }
     }
     checkScope(!ticket || isLiveTicket(ticket), "任务已停止、关闭或仍在清理，无法发送文件。");
+    checkScope(!ticket?.memberExecution?.previewOnly, "本次只允许预览，不能发送附件。");
     const projectId = ticket?.projectId ?? (!caller.ticket ? state?.topics?.[caller.source.topicId!]?.projectId : undefined);
     const project = projectId ? await opts.projects().get(projectId, ctx) : undefined;
     checkScope(!(ticket && project && !sameGrant(project, ticket)), "原任务的项目授权已变化，无法发送旧任务文件。");
@@ -382,7 +386,12 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
       const cards = opts.cards();
       const actor = Number(api.conversationId);
       const runStageOrPub = (worker: boolean, source: UiCardSource, produce: () => Promise<ChatAttachment>, commit: (tx: Tx, a: ChatAttachment) => Promise<void>) =>
-        (worker || reviewOnly ? cards.stageAsset : cards.publishAsset).call(cards, input, source, produce, commit);
+        worker || reviewOnly ? cards.stageAsset(input, source, produce, commit)
+          : cards.publishAsset(input, source, produce, async (tx, a) => {
+            const delivery = await prepareAttachmentPublication(tx, opts.uploads, actor, a, { ...input, ticketId: source.ticketId ?? input.ticketId });
+            await commit(tx, delivery?.duplicate ?? a);
+            return delivery;
+          });
 
       if (input.assetId) {
         checkCard(input.path === `asset:${input.assetId}`, "invalid_asset_publication", "path 和 asset_id 只能选择一个。");
@@ -400,6 +409,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
       }
       checkCard(input.path.trim(), "invalid_asset_publication", "请提供 path 或已收到附件的 asset_id。");
       const init = (target = await resolve(input, api, ctx));
+      if (!init.worker) await api.commit(tx => assertAttachmentImport(tx, actor, input.path), ctx);
       return await runStageOrPub(
         init.worker, init.source,
         async () => {
@@ -436,7 +446,9 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
         },
       );
     } catch (error) {
-      if (ctx.abortSignal?.aborted) throw error;
+      // A refused proposal is only a tool error. Never post a spurious failure
+      // message (or a rejected private filename) into the conversation.
+      if (ctx.abortSignal?.aborted || (error instanceof UiCardError && error.code === "attachment_delivery_failed")) throw error;
       const reason = opts.redact(error instanceof Error ? error.message : "无法读取或发送文件。").replace(/\s+/g, " ").slice(0, 900);
       const rawName = input.name || (input.assetId ? "图片或附件" : input.path.replace(/\\/g, "/").split("/").at(-1)) || "文件";
       const name = opts.redact(rawName).replace(/\s+/g, " ").slice(0, 120);

@@ -30,6 +30,7 @@ import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
 import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
 import { TopicDraftStore } from "../topics/topic-drafts";
+import type { WorkspaceDraft } from "../chat/workspace-draft";
 import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
 
 export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
@@ -198,7 +199,7 @@ export function useConversationState(
   const [showToBottom, setShowToBottom] = useState(false);
 
   const navReq = useRef<AbortController | null>(null);
-  const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
+  const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string; workspace?: WorkspaceDraft }>());
   const chatNavRef = useRef(false), skipAnchorRef = useRef(false), nearBottomRef = useRef(true), scrollLatestRef = useRef(false);
   const rt = useRef({
     timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
@@ -358,13 +359,13 @@ export function useConversationState(
     nearBottomRef.current = false;
     chatNavRef.current = true;
     skipAnchorRef.current = true;
-    if (j.assetId) window.dispatchEvent(new CustomEvent("kulo:reveal-file", { detail: { assetId: j.assetId } }));
+    if (j.assetId) window.dispatchEvent(new CustomEvent("kulo:reveal-file", { detail: { assetId: j.assetId, messageId: id } }));
     const frame = requestAnimationFrame(() => {
       sc?.querySelectorAll("[data-message-located]").forEach((el) => el.removeAttribute("data-message-located"));
       if (rt.current.timer) clearTimeout(rt.current.timer);
       const asset = j.assetId ? [...node.querySelectorAll<HTMLElement>("[data-asset-id]")].find((el) => el.dataset.assetId === j.assetId) : undefined;
       (asset ?? node).scrollIntoView({ block: "start", behavior: "auto" });
-      node.focus({ preventScroll: true });
+      if (!document.activeElement?.closest(".kulo-history")) node.focus({ preventScroll: true });
       node.dataset.messageLocated = "true";
       rt.current.timer = setTimeout(() => node.removeAttribute("data-message-located"), 2600);
       setShowToBottom(true);
@@ -504,7 +505,10 @@ export function useConversationState(
     if (sub.state !== "failed" || !sub.outboxScope || !sub.localSequence || sub.outboxScope !== scope) return;
     const id = submissionKey(sub);
     if (editSubRef.current.get(key)?.id === id) return composerRef.current?.focus();
-    editSubRef.current.set(key, { id, sequence: sub.localSequence, scope: sub.outboxScope });
+    const workspace = sub.envelope.type === "chat.send" ? {
+      workspaceMentions: sub.envelope.workspaceMentions, expectedWorkspaceRevision: sub.envelope.expectedWorkspaceRevision,
+    } : undefined;
+    editSubRef.current.set(key, { id, sequence: sub.localSequence, scope: sub.outboxScope, workspace });
     editRevRef.current++;
     setDrafts((c) => restoreComposerDraft(c, key, sub.rawUserText));
     setReplyDrafts((c) => restoreReplyDraft(c, key, sub.envelope.replyTo));
@@ -595,7 +599,10 @@ export function useConversationState(
       throw e;
     }
   };
-  const rootPayload = activeId === "root" && rootConvId !== undefined ? { expectedConversationId: rootConvId } : {};
+  const turnTarget = {
+    ...(activeId === "root" && rootConvId !== undefined ? { expectedConversationId: rootConvId } : {}),
+    ...(live.workspaceTurnId ? { expectedWorkspaceTurnId: live.workspaceTurnId } : {}),
+  };
   const retryTurn = async () => {
     if (retryingTurn || live.busy) return;
     setRetryingTurn(true);
@@ -603,13 +610,13 @@ export function useConversationState(
     hub.clearError();
     try {
       await targetDevice.waitForPendingTargetDevice(activeId);
-      await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...rootPayload });
+      await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...turnTarget });
     }
     catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); }
     finally { setRetryingTurn(false); }
   };
   const abort = () => {
-    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
+    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...turnTarget }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
     focusComposerIfUnblocked(composerRef);
   };
   const adjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {
@@ -630,7 +637,7 @@ export function useConversationState(
     loadEarlier, recoverSub, openTopic, navigate, openFromNotify, createTopic, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
     submissionSlice: {
       connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics, checkTarget,
-      rootConversationId: rootConvId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
+      rootConversationId: rootConvId, workspaceTurnId: live.workspaceTurnId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,
       getCurrentDraft,
       currentReply: reply, currentAttachments: curAtts, draftEditRevisionRef: editRevRef, editingSubmissionRef: editSubRef,
       selectedTargetDeviceId: targetDevice.selectedTargetDeviceId, persistedTargetDeviceId: targetDevice.persistedTargetDeviceId,

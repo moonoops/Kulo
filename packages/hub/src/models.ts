@@ -5,6 +5,7 @@ import * as P from "@kulo/protocol";
 import { DEFAULT_CONTEXT_WINDOW, normalizeProviderBaseUrl, type KuloModelConfig, type OpenAIApiMode } from "./config.js";
 import { compact } from "./core/validation.js";
 import { modelFetch } from "./http-transport.js";
+import { goSessionHeaders, withGoSessions } from "./opencode-go.js";
 import * as PC from "./provider-connections.js";
 
 export { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, openAIResponsesCompat, sanitizeThinkingLevelMapForApi } from "./provider-connections.js";
@@ -104,7 +105,7 @@ export function syncOpenAICompatibleModels(
     }
   }
   const apiMode: OpenAIApiMode = cfg.apiMode === "openai-responses" ? "openai-responses" : "openai-completions";
-  models.setProvider(createProvider({
+  models.setProvider(withGoSessions(createProvider({
     id: PC.KULO_PROVIDER_ID, name: "Kulo OpenAI-Compatible Provider", baseUrl: cfg.baseUrl,
     auth: {
       apiKey: {
@@ -119,7 +120,7 @@ export function syncOpenAICompatibleModels(
       .filter((id) => P.isConversationModel({ id }))
       .map((id) => createOpenAIModelEntry(id, cfg.baseUrl, apiMode, PC.KULO_PROVIDER_ID, cfg.contextWindow ?? DEFAULT_CONTEXT_WINDOW)),
     api: { "openai-completions": openAICompletionsApi(), "openai-responses": openAIResponsesApi() },
-  }));
+  })));
 }
 
 const probeSignal = (ms: number, ext?: AbortSignal) =>
@@ -209,7 +210,7 @@ export async function probeOpenAICompatibleGateway(
   try {
     const spec = probeSpec(targetApi, baseUrl, modelBaseUrl, model);
     const res = await modelFetch(spec.endpoint, {
-      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeaders },
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeaders, ...goSessionHeaders(spec.endpoint) },
       body: JSON.stringify(spec.body), signal: probeSignal(15_000, signal),
     });
     const latencyMs = Math.max(0, Date.now() - start);

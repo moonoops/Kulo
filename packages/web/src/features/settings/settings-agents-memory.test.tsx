@@ -60,11 +60,11 @@ describe("external agents, connect cards, workers, and role mutations", () => {
   );
   const rl = (
     clients: P.ExternalClientConnection[],
-    roles: Record<string, P.RolePreset> = {},
+    members: Array<Pick<P.WorkspaceAgent, "id" | "name" | "assistant">> = [],
     envs?: P.EnvNodeDescriptor[],
     actions = false,
   ) => ssr(
-    <ExternalClientsList clients={clients} roles={roles} envs={envs}
+    <ExternalClientsList clients={clients} members={members} envs={envs}
       onRefreshClient={actions ? vi.fn() : undefined}
       onVerifyClient={actions ? vi.fn() : undefined}
       onRemoveClient={actions ? vi.fn() : undefined} />,
@@ -88,7 +88,7 @@ describe("external agents, connect cards, workers, and role mutations", () => {
   it("renders AgentsModule, candidates, login hints, device priority, Grok, derived ACP", () => {
     const extSettings = sFix({ externalClients: { [codexClient.id]: codexClient } });
     has(ssr(<AgentsModule settings={extSettings} envs={[device]} onSettingsUpdated={vi.fn()} />),
-      ["角色预设", "运行设置"], ["第三方 Agent"]);
+      ["新建 Agent", "运行设置"], ["第三方 Agent", "角色预设"]);
     has(ssr(<ExternalClientsModule settings={extSettings} envs={[device]} onSettingsUpdated={vi.fn()} />),
       ["第三方 Agent", "Codex @ 开发电脑"]);
 
@@ -139,7 +139,7 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     });
     const derived = P.deriveConnectedExternalClients({ [kimi.id]: kimi });
     mo(derived[0], { id: "acp:macbook:kimi-code", label: "Kimi Code", acpArgs: ["acp"] });
-    has(rl(derived, { [kimi.id]: kimi }, [macbook]), ["Kimi Code @ Macbook"]);
+    has(rl(derived, [], [macbook]), ["Kimi Code @ Macbook"]);
     eq(card.parseAcpArgsInput('acp --profile "my profile" --fast'), ["acp", "--profile", "my profile", "--fast"]);
   });
 
@@ -150,7 +150,7 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     const initialScan = mkScan(envs, envs.map((d) => cand("codex", "Codex", d)));
     has(rc("client", { initialScan, envs }), ["连接 Codex（开发电脑 · mac）", "连接 Codex（开发电脑 · studio）"]);
     const names = ["Codex @ 开发电脑 · codex:mac", "Codex @ 开发电脑 · codex:studio"];
-    has(rl(clients, {}, envs, true), names);
+    has(rl(clients, [], envs, true), names);
     has(ssr(<AgentPresetFields value={extRole0} externalClients={clients} envs={envs} onChange={noop} />), names);
     const settings = sFix({ blocks: { roles: { revision: 1, value: { [extRole0.id]: extRole0 } } },
       externalClients: Object.fromEntries(clients.map((c) => [c.id, c])) });
@@ -158,14 +158,14 @@ describe("external agents, connect cards, workers, and role mutations", () => {
     const acp = ["alpha", "beta"].map((agentRef) => ({
       ...codexClient, kind: "acp" as const, id: `acp:mac:${agentRef}`, label: "Kimi", agentRef,
     }));
-    has(rl(acp, {}, [device]), ["Kimi @ 开发电脑 · acp:mac:alpha", "Kimi @ 开发电脑 · acp:mac:beta"]);
+    has(rl(acp, [], [device]), ["Kimi @ 开发电脑 · acp:mac:alpha", "Kimi @ 开发电脑 · acp:mac:beta"]);
 
     // Multiple named non-ACP instances render their custom names distinctly and support "再添一个"
     const namedCodex: P.ExternalClientConnection[] = [
       { ...codexClient, id: "codex:mac", label: "个人 Codex" },
       { ...codexClient, id: "codex:mac:2", agentRef: "2", label: "工作 Codex" },
     ];
-    has(rl(namedCodex, {}, [device], true), ["个人 Codex @ 开发电脑", "工作 Codex @ 开发电脑"]);
+    has(rl(namedCodex, [], [device], true), ["个人 Codex @ 开发电脑", "工作 Codex @ 开发电脑"]);
     const connectedScan = mkScan([device], [
       cand("codex", "Codex", device, { alreadyConnected: true, connectedClientId: "codex:mac", connectedVerified: true, version: "1.0" }),
     ]);
@@ -173,20 +173,23 @@ describe("external agents, connect cards, workers, and role mutations", () => {
   });
 
   it("renders ExternalClientsList/Module summaries and all client statuses", () => {
-    const tester = makeRole("codex-tester", "Codex 测试员", { externalClientId: "codex:mac", external: codexExt });
+    const members = ["Coder", "Designer"].map(name => ({
+      id: name, name, assistant: { defaultModel: "", thinkingLevel: "off" as const,
+        mainBrain: { provider: P.mainBrainProviderId("codex"), modelId: "test", clientId: codexClient.id, thinkingLevel: "off" as const } },
+    }));
     const hermesClient: P.ExternalClientConnection = {
       id: "hermes:mac", kind: "hermes", envId: "mac", version: "0.4.0", verifiedAt: 123, updatedAt: 123, models: [],
     };
     const openclawClient: P.ExternalClientConnection = {
       id: "openclaw:mac", kind: "openclaw", envId: "mac", updatedAt: 123, models: [],
     };
-    has(rl([codexClient], { ...P.defaultRolePresets(), [extRole0.id]: extRole0, [tester.id]: tester }, [device], true),
+    has(rl([codexClient], members, [device], true),
       ["Codex @ 开发电脑", "已连接", "刷新模型", "2 个模型", "2 个智能体使用", 'aria-label="Codex @ 开发电脑连接操作"']);
-    has(rl([hermesClient, openclawClient], {}, [device], true), [
+    has(rl([hermesClient, openclawClient], [], [device], true), [
       "Hermes Agent @ 开发电脑", "OpenClaw @ 开发电脑", "已连接", "待验证", "验证连接",
     ]);
-    has(rl([], P.defaultRolePresets()), ["暂无已连接的第三方 Agent"]);
-    has(rl([{ ...codexClient, verifiedAt: undefined }], {}, [device], true), ["验证连接"]);
+    has(rl([]), ["暂无已连接的第三方 Agent"]);
+    has(rl([{ ...codexClient, verifiedAt: undefined }], [], [device], true), ["验证连接"]);
     has(ssr(<ExternalClientsModule settings={sFix()} envs={[device]} onSettingsUpdated={vi.fn()} />), ["第三方 Agent", "连接客户端"]);
 
     const hermesScan = mkScan([device], [
@@ -201,7 +204,7 @@ describe("external agents, connect cards, workers, and role mutations", () => {
       [{ ...codexClient, id: "grok-bot:mac", kind: "grok-bot" as const, experimental: true, verifiedAt: undefined }, undefined, "实验"],
       [{ ...codexClient, id: "dots:mac", kind: "dots" as const, verifiedAt: undefined }, undefined, "待支持"],
       [{ ...codexClient, id: "muse:mac", kind: "muse" as const, verifiedAt: undefined }, undefined, "待支持"],
-    ] as const) has(rl([client], {}, envs ? [...envs] : undefined), [status]);
+    ] as const) has(rl([client], [], envs ? [...envs] : undefined), [status]);
   });
 
   const defModel = { ...makeSettings().blocks.model.value, defaultProvider: "api-demo", defaultModel: "demo-model", thinkingLevel: "careful" };
@@ -371,7 +374,7 @@ describe("built-in memory settings and IdentityModule", () => {
       enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null,
     };
     const built = ssr(<BuiltinMemorySection connected initialState={activeSt} />);
-    has(built, ["启用内置记忆", "跨话题检索历史对话", "RawRAG", "清空内置记忆"], ["历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
+    has(built, ["启用记忆", "跨话题检索历史对话", "RawRAG", "清除记忆"], ["历史摘要", "选择话题", "选择旧对话", "Hindsight"]);
     cnt(built, /role="switch"/g, 3);
     cnt(built, /<button\b/g, 1);
     const enabledRawRag: P.RawRagStateView = {
@@ -428,16 +431,16 @@ describe("built-in memory settings and IdentityModule", () => {
     }
     has(ssr(<BuiltinMemorySection connected={false} initialState={activeSt} />), [], ["跨话题检索历史对话", "RawRAG", "选择旧对话", "选择话题"]);
     has(ssr(<BuiltinMemorySection connected initialState={{ ...activeSt, blocked: true, replicaPaused: true }} />),
-      ["备机接管后无法核对最新授权", "清空内置记忆"], ["跨话题检索历史对话", "选择旧对话", "选择话题"]);
+      ["备机接管后无法核对最新授权", "清除记忆"], ["跨话题检索历史对话", "选择旧对话", "选择话题"]);
     const loadingHtml = ssr(<BuiltinMemorySection connected />);
     has(loadingHtml, [], ["已启用"]);
-    expect(loadingHtml.match(/<button\b[^>]*>清空内置记忆<\/button>/)?.[0]).toContain("disabled");
+    expect(loadingHtml.match(/<button\b[^>]*>清除记忆<\/button>/)?.[0]).toContain("disabled");
 
     const panelHtml = ssr(<MemorySettingsPanel connected initialState={activeSt} />);
-    has(panelHtml, ["内置记忆", "启用内置记忆", "清空内置记忆"], ["长期偏好", "还没有保存的偏好", "Hindsight"]);
+    has(panelHtml, ["记忆选项", "启用记忆", "清除记忆"], ["长期偏好", "还没有保存的偏好", "Hindsight"]);
 
     const idHtml = ssr(<IdentityModule settings={makeSettings()} onSettingsUpdated={noop} />);
-    has(idHtml, ["身份约定", "协作关系", "长期记忆", "近期工作", "内置记忆"], ["工作台名称", "Hindsight"]);
+    has(idHtml, ["身份约定", "协作关系", "长期记忆", "近期工作", "记忆选项"], ["工作台名称", "Hindsight"]);
     cnt(idHtml, /data-inert="true"/g, 3);
     has(idHtml, [], ["自动更新协作关系", "更新间隔"]);
   });

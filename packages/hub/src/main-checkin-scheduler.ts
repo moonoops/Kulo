@@ -1,43 +1,40 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  defineDoc, defineExtension, defineTask, InboxDoc, LiveDoc,
-  type ConversationHandle, type ConversationId, type Cursor, type Harness, type JsonObject,
+  defineExtension, defineTask, InboxDoc, LiveDoc,
+  type ConversationHandle, type ConversationId, type Cursor, type Harness,
   type RunningTask, type TaskId, type TaskRuntime, type Tx,
 } from "@earendil-works/pi-durable";
 import {
   buildMainCheckinOccurrenceKey, escapeUntrustedText, isAssistantItemExpired, MainCheckinCreateInputSchema,
-  MainCheckinSchema, MainCheckinUpdateInputSchema, parseMainCheckinCronExpr, safeJsonForXmlTag,
+  MainCheckinSchema, MainCheckinUpdateInputSchema, safeJsonForXmlTag,
   type MainCheckin, type MainCheckinCreateInput, type MainCheckinDomain, type MainCheckinOutcome,
-  type MainCheckinPausedReason, type MainCheckinScheduleSpec, type MainCheckinUpdateInput,
-  type OngoingPlanControl, type OngoingTaskActionInput,
+  type MainCheckinPausedReason, type MainCheckinUpdateInput,
+  type OngoingTaskActionInput,
 } from "@kulo/protocol";
 import { computeQuietHoursEndAfter, submitWakeOrContextOnly } from "./assistant-proactive.js";
 import { AssistantDoc, isAssistantSourceEnabled, isLarkAppId } from "./assistant-state.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import type { LarkCheckinObservation } from "./connectors/lark-connector.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
-import { planError, planProblem, planSources, reasonText, revisePlan, type PlanAuthority } from "./ongoing-plan.js";
+import { planError, planProblem, planSources, planVersion, reasonText, revisePlan, type PlanAuthority } from "./ongoing-plan.js";
+import { OngoingPauseTimer } from "./ongoing-pause.js";
+import {
+  checkinResumeAt, computeNextMainCheckinRunAt, followingOccurrence, KuloMainCheckinsDoc,
+  type Binding, type CheckinsState, type StoredCheckin, type TaskCp, type TaskInput,
+} from "./recurring-calendar.js";
+import {
+  approvedCheckinId, parseApprovedRecurringPlan, requireApproval,
+  type ApprovedBindings, type ApprovedRecurringPlan, type RecurringHost,
+} from "./recurring-plan.js";
+import { controlApproved, executeApproved } from "./recurring-run.js";
 
+export { computeNextMainCheckinRunAt, KuloMainCheckinsDoc, type StoredCheckin };
 export const MAIN_CHECKIN_TASK_NAME = "kulo.main_checkin";
-const OVERDUE_SKIP_MS = 2 * 3_600_000, MAX_QUIET_DEFER_MS = 2 * 3_600_000, DAY_MS = 86_400_000;
+const OVERDUE_SKIP_MS = 2 * 3_600_000, MAX_QUIET_DEFER_MS = 2 * 3_600_000;
 
-export type StoredCheckin = MainCheckin & {
-  activeTaskId?: number; lastDeliveredOccurrenceKey?: string; quietDeferredForOccurrenceKey?: string;
-  lastLarkCheck?: Pick<LarkCheckinObservation, "through" | "revision">;
-  plan?: OngoingPlanControl; independent?: boolean; onceFor?: number; lastOccurrenceAt?: number;
-};
-type CheckinsState = { revision: number; checkins: Record<string, StoredCheckin> };
-type TaskInput = { checkinId: string; planVersion: number; scheduledAtMs: number };
-type TaskCp = TaskInput & { phase: "wait" };
-type Binding = Pick<MainCheckin, "topicId" | "boundConversationId"> & { independent?: boolean };
-
-export const KuloMainCheckinsDoc = defineDoc<CheckinsState & JsonObject>({
-  kind: "kulo.main_checkins", version: 1, scope: "session", initial: () => ({ revision: 1, checkins: {} }),
-  checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 32,
-});
-
-interface SchedulerHost {
+export interface SchedulerHost {
+  recurring?: RecurringHost;
   readonly harness: Harness; isClosed(): boolean; isRecovering(): boolean; canMutateState(): boolean;
   redact(t: string): string; now?(): number;
   inspectLark?(since: number, until: number): Promise<LarkCheckinObservation | undefined>;
@@ -54,56 +51,10 @@ const sleep = (until: number, checkpoint: TaskCp) => ({ status: "sleeping", unti
 const findRec = (doc: Readonly<CheckinsState> | undefined, id: string) =>
   doc && Object.hasOwn(doc.checkins, id) ? doc.checkins[id] : undefined;
 const publicView = ({ activeTaskId: _a, lastDeliveredOccurrenceKey: _l, quietDeferredForOccurrenceKey: _q, lastLarkCheck: _c,
-  plan: _p, independent: _i, onceFor: _f, lastOccurrenceAt: _o, ...v }: StoredCheckin) =>
+  plan: _p, independent: _i, onceFor: _f, lastOccurrenceAt: _o, work: _w, ...v }: StoredCheckin) =>
   MainCheckinSchema.parse(v);
 const occKey = (r: StoredCheckin, at: number) =>
   buildMainCheckinOccurrenceKey({ checkinId: r.id, planVersion: r.version, scheduledAtMs: at, boundConversationId: r.boundConversationId });
-
-const wallStamp = (fmt: Intl.DateTimeFormat, ms: number) => {
-  const p = Object.fromEntries(fmt.formatToParts(ms).map(({ type, value }) => [type, Number(value)]));
-  return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!);
-};
-function firstWallInstant(fmt: Intl.DateTimeFormat, wall: number): number {
-  let [lo, hi] = [wall - 36 * 3_600_000, wall + 36 * 3_600_000].map((p) => wall - (wallStamp(fmt, p) - p)).sort((a, b) => a - b) as [number, number];
-  if (wallStamp(fmt, lo) === wall) return lo;
-  if (wallStamp(fmt, hi) === wall) return hi;
-  while (hi - lo > 1000) { const mid = lo + Math.floor((hi - lo) / 2000) * 1000; if (wallStamp(fmt, mid) < wall) lo = mid; else hi = mid; }
-  return hi;
-}
-export function computeNextMainCheckinRunAt(schedule: MainCheckinScheduleSpec, afterMs: number): number {
-  if (schedule.kind === "interval") return afterMs + schedule.everySeconds * 1000;
-  const fmt = new Intl.DateTimeFormat("en-GB", {
-    timeZone: schedule.timezone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-  });
-  const today = Math.floor(wallStamp(fmt, afterMs) / DAY_MS) * DAY_MS;
-  if (schedule.kind === "cron") {
-    const parsed = parseMainCheckinCronExpr(schedule.expr);
-    if (!parsed) throw new RangeError("Invalid cron check-in expression.");
-    const domSet = new Set(parsed.daysOfMonth), monSet = new Set(parsed.months), dowSet = new Set(parsed.daysOfWeek);
-    for (let offset = 0; offset <= 1466; offset++) {
-      const day = today + offset * DAY_MS;
-      const dt = new Date(day);
-      if (!monSet.has(dt.getUTCMonth() + 1)) continue;
-      const domOk = domSet.has(dt.getUTCDate()), dowOk = dowSet.has(dt.getUTCDay());
-      const dayOk = parsed.domWildcard && parsed.dowWildcard ? true : parsed.domWildcard ? dowOk : parsed.dowWildcard ? domOk : domOk || dowOk;
-      if (!dayOk) continue;
-      for (const hour of parsed.hours) {
-        for (const minute of parsed.minutes) {
-          const ms = firstWallInstant(fmt, day + (hour * 60 + minute) * 60_000);
-          if (ms > afterMs) return ms;
-        }
-      }
-    }
-    throw new RangeError("The cron check-in schedule has no upcoming run.");
-  }
-  for (let day = today; day <= today + 7 * DAY_MS; day += DAY_MS) {
-    if (schedule.kind === "weekly" && !schedule.daysOfWeek.includes(new Date(day).getUTCDay())) continue;
-    const ms = firstWallInstant(fmt, day + (schedule.hour * 60 + schedule.minute) * 60_000);
-    if (ms > afterMs) return ms;
-  }
-  throw new RangeError("The check-in schedule has no upcoming day.");
-}
 
 function bindingProblem(state: Readonly<KuloDurableState> | undefined, b: Binding): MainCheckinPausedReason | undefined {
   const topic = state?.topics?.[b.topicId], mapped = state?.conversationToTopic?.[String(b.boundConversationId)];
@@ -156,7 +107,8 @@ export class MainCheckinScheduler {
     phases: { wait: (task, rt, ctx) => this.#wait(task, rt, ctx) },
     abort: async (_t, rt, ctx) => { await rt.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx); },
   });
-  readonly extension = defineExtension({ name: "kulo-main-checkins", tasks: [this.task] });
+  readonly pauses = new OngoingPauseTimer(() => this.#canRun(), () => this.#host.recurring?.lark);
+  readonly extension = defineExtension({ name: "kulo-main-checkins", tasks: [this.task, this.pauses.task] });
 
   constructor(host: SchedulerHost) { this.#host = host; }
   close() { this.#closed = true; }
@@ -198,13 +150,62 @@ export class MainCheckinScheduler {
       return { value: publicView(rec) };
     }, ctx))!;
   }
+
+  async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings, ctx: Context = BACKGROUND_CONTEXT) {
+    const p = parseApprovedRecurringPlan(input), id = approvedCheckinId(p.requestId);
+    const host = this.#host.recurring;
+    const duplicate = (doc: Readonly<CheckinsState>) => {
+      const existing = findRec(doc, id);
+      if (!existing) return false;
+      if (!existing.work || planVersion(existing.work.request) !== planVersion(p)) throw planError("原申请已使用，请重新确认变更。");
+      return true;
+    };
+    // Account lookup may run a CLI. Keep it outside the transaction, then
+    // re-check both the origin and the exact grants at admission.
+    const grants = await this.#host.harness.commit(async tx => {
+      if (!this.#canRun()) throw planError("当前主机暂时不能创建计划。");
+      if (duplicate(await tx.doc(KuloMainCheckinsDoc))) return;
+      await requireBinding(tx, p);
+      return requireApproval(tx, host, p, this.#now());
+    }, ctx);
+    if (!grants) return id;
+    if (expected && (expected.grants.length !== grants.length || grants.some((grant, i) => grant !== expected.grants[i]))) {
+      throw planError("批准的成员或连接已改变，请重新核对计划。");
+    }
+    const account = p.source || p.target ? await host!.lark!.recurringAccount(p.profile) : undefined;
+    if (expected && expected.account !== account?.fingerprint) throw planError("批准的飞书账号或权限已改变。");
+    await this.#commitPlan(async (tx, doc) => {
+      if (duplicate(doc)) return null;
+      const now = this.#now(), firstAt = computeNextMainCheckinRunAt(p.schedule, now);
+      if (firstAt <= now || p.expiresAt !== undefined && p.expiresAt <= firstAt) throw planError("请选择授权期内的未来执行时间。");
+      const work = { request: p, grants, firstAt, ...(account ? { account } : {}) };
+      await requireBinding(tx, p);
+      const current = await requireApproval(tx, host, p, now, { work, originalAt: firstAt });
+      if (grants.some((grant, i) => current[i] !== grant)) {
+        throw planError("计划成员的授权已改变。");
+      }
+      const rec: StoredCheckin = {
+        id, domain: "general", version: 1, enabled: true, title: p.title, instruction: p.title,
+        boundConversationId: p.boundConversationId, topicId: p.topicId,
+        schedule: { ...p.schedule }, createdAt: now, updatedAt: now, nextRunAt: firstAt,
+        plan: { revision: 1 }, work,
+      };
+      if (account) rec.sources = ["lark"];
+      await this.#spawn(tx, rec, firstAt);
+      doc.checkins[id] = rec;
+      return { value: id };
+    }, ctx);
+    return id;
+  }
   update(id: string, patch: MainCheckinUpdateInput, ctx: Context = BACKGROUND_CONTEXT) { return this.#update(id, MainCheckinUpdateInputSchema.parse(patch), "owner_paused", ctx); }
   pause(id: string, reason: MainCheckinPausedReason = "owner_paused", ctx: Context = BACKGROUND_CONTEXT) { return this.#update(id, { enabled: false }, reason, ctx); }
   resume(id: string, ctx: Context = BACKGROUND_CONTEXT) { return this.update(id, { enabled: true }, ctx); }
   #update(id: string, patch: MainCheckinUpdateInput, reason: MainCheckinPausedReason, ctx: Context) {
     return this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
-      if (!r || r.plan?.cancelledAt) return null;
+      if (!r || r.work || r.plan?.cancelledAt) return null;
+      if (r.plan?.pausedUntil) revisePlan(r);
+      if (r.plan && patch.schedule) delete r.plan.pausedSlot;
       if (r.domain !== "general" && patch.delivery === "lark_changes") throw new Error("仅通用计划可使用飞书增量检查。");
       const abortId = await ownedTaskId(tx, r), now = this.#now();
       if (patch.delivery !== undefined) r.delivery = patch.delivery;
@@ -223,7 +224,12 @@ export class MainCheckinScheduler {
         await requireBinding(tx, r);
         if (r.domain === "general") await this.#authorize(tx, r);
         delete r.pausedReason;
-        r.nextRunAt = computeNextMainCheckinRunAt(r.schedule, now); await this.#spawn(tx, r, r.nextRunAt);
+        r.nextRunAt = checkinResumeAt(r, now)!;
+        if (r.plan?.pausedSlot) {
+          if (r.plan.pausedSlot.at === r.nextRunAt) r.onceFor = r.plan.pausedSlot.originalAt;
+          delete r.plan.pausedSlot;
+        }
+        await this.#spawn(tx, r, r.nextRunAt);
       } else stopPlan(r, patch.enabled === false ? reason : r.pausedReason ?? reason, now);
       return { value: publicView(r), abortId };
     }, ctx);
@@ -239,7 +245,7 @@ export class MainCheckinScheduler {
     ctx: Context = BACKGROUND_CONTEXT) {
     return this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
-      if (!r?.enabled || r.plan?.cancelledAt || r.boundConversationId !== expected.conversationId ||
+      if (!r?.enabled || r.work || r.plan?.cancelledAt || r.boundConversationId !== expected.conversationId ||
           r.version !== expected.version || r.nextRunAt !== expected.nextRunAt) {
         throw planError("请在原话题重新查看计划，再确认要修改的那一次。");
       }
@@ -254,6 +260,13 @@ export class MainCheckinScheduler {
   // transaction. A replaced timer is only aborted after the new one commits.
   async controlInTx(tx: Tx, r: StoredCheckin, input: Pick<OngoingTaskActionInput, "action" | "time" | "at">, now: number,
     reason: MainCheckinPausedReason = "owner_paused") {
+    if (r.work) {
+      const old = await ownedTaskId(tx, r);
+      const changed = await controlApproved(tx, this.#host.recurring, r, input, now, reason);
+      if (!changed) return;
+      if (r.enabled && r.nextRunAt) await this.#spawn(tx, r, r.nextRunAt);
+      return old;
+    }
     const plan = revisePlan(r);
     if (input.action === "archive" || input.action === "restore") {
       plan.archived = input.action === "archive";
@@ -266,6 +279,7 @@ export class MainCheckinScheduler {
     r.version++;
     if (input.action === "pause" || input.action === "cancel") {
       if (input.action === "cancel") plan.cancelledAt = now;
+      else if (r.nextRunAt && r.onceFor) plan.pausedSlot = { at: r.nextRunAt, originalAt: r.onceFor };
       stopPlan(r, reason, now);
       return old;
     }
@@ -284,16 +298,20 @@ export class MainCheckinScheduler {
       if (input.at <= now || input.at >= computeNextMainCheckinRunAt(r.schedule, base)) throw planError("请选择未来且早于下下次执行的时间。");
       r.nextRunAt = input.at;
       r.onceFor = base;
+    } else if (input.action === "resume" && plan.pausedSlot) {
+      r.nextRunAt = checkinResumeAt(r, now)!;
+      if (r.nextRunAt === plan.pausedSlot.at) r.onceFor = plan.pausedSlot.originalAt;
     } else {
       r.nextRunAt = computeNextMainCheckinRunAt(r.schedule, input.action === "skip" ? Math.max(base, now) : now);
     }
+    delete plan.pausedSlot;
     await this.#spawn(tx, r, r.nextRunAt);
     return old;
   }
   async delete(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
     return Boolean(await this.#commitPlan(async (tx, doc) => {
       const r = findRec(doc, id);
-      if (!r) return null;
+      if (!r || r.work) return null;
       const abortId = await ownedTaskId(tx, r);
       delete doc.checkins[id];
       return { value: true, abortId };
@@ -302,12 +320,12 @@ export class MainCheckinScheduler {
   async list(filter?: { domain?: MainCheckinDomain; topicId?: string }, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin[]> {
     const doc = await this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx);
     return Object.values(doc?.checkins ?? {})
-      .filter((c) => !c.plan?.cancelledAt && (!filter?.domain || c.domain === filter.domain) && (!filter?.topicId || c.topicId === filter.topicId))
+      .filter((c) => !c.work && !c.plan?.cancelledAt && (!filter?.domain || c.domain === filter.domain) && (!filter?.topicId || c.topicId === filter.topicId))
       .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id)).map(publicView);
   }
   async get(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<MainCheckin | null> {
     const r = findRec(await this.#host.harness.snapshot(KuloMainCheckinsDoc, ctx), id);
-    return r && !r.plan?.cancelledAt ? publicView(r) : null;
+    return r && !r.work && !r.plan?.cancelledAt ? publicView(r) : null;
   }
 
   async reconcile(ctx: Context = BACKGROUND_CONTEXT) {
@@ -336,7 +354,7 @@ export class MainCheckinScheduler {
       for (const r of Object.values(doc.checkins)) {
         if (!r.enabled) { if (r.activeTaskId !== undefined) { delete r.activeTaskId; changed = true; } continue; }
         const problem = bindingProblem(state, r) ?? (!(await tx.conversation(r.boundConversationId as ConversationId)) ? "topic_deleted" :
-          r.domain === "general" ? await planProblem(tx, state.topics?.[r.topicId], r.plan, planSources(r), await tx.doc(AssistantDoc),
+          r.domain === "general" && !r.work ? await planProblem(tx, state.topics?.[r.topicId], r.plan, planSources(r), await tx.doc(AssistantDoc),
             this.#host.available, r.preferenceIds) : undefined);
         if (problem) { stopPlan(r, problem, now); changed = true; continue; }
         const ids = cands.get(r.id) ?? [], active = r.activeTaskId !== undefined && ids.includes(r.activeTaskId) ? r.activeTaskId : ids[0];
@@ -355,7 +373,7 @@ export class MainCheckinScheduler {
 
   async #wait(task: RunningTask<TaskInput, TaskCp, null>, rt: TaskRuntime<TaskInput, TaskCp, null, object>, ctx: Context) {
     const cp = task.state.checkpoint, { scheduledAtMs } = cp;
-    let target: Binding | undefined, changed = false, delivered = false;
+    let target: Binding | undefined, changed = false, delivered = false, approved = false;
     let scan: { since: number; until: number; configRevision: number } | undefined;
     let observation: LarkCheckinObservation | undefined;
     let acpRelay: AcpMainBrainRelayDispatch | undefined;
@@ -370,6 +388,7 @@ export class MainCheckinScheduler {
       if (!r?.enabled || r.version !== task.input.planVersion || r.boundConversationId !== Number(task.conversationId) ||
           (r.activeTaskId !== undefined && r.activeTaskId !== Number(task.id))) return completed();
       r.activeTaskId ??= Number(task.id);
+      if (r.work) { approved = true; return; }
       const pause = (reason: MainCheckinPausedReason) => { stopPlan(r, reason, now); doc.revision++; changed = true; return completed(); };
       const problem = bindingProblem(state, r);
       if (problem) return pause(problem);
@@ -380,13 +399,7 @@ export class MainCheckinScheduler {
         delete r.quietDeferredForOccurrenceKey;
         const base = r.onceFor ?? scheduledAtMs;
         delete r.onceFor;
-        let next = computeNextMainCheckinRunAt(r.schedule, base);
-        if (next <= now) {
-          if (r.schedule.kind === "interval") {
-            const period = r.schedule.everySeconds * 1000;
-            next += (1 + Math.floor((now - next) / period)) * period;
-          } else next = computeNextMainCheckinRunAt(r.schedule, now);
-        }
+        const next = followingOccurrence(r.schedule, base, now)!;
         r.nextRunAt = next; r.updatedAt = now; doc.revision++; changed = true;
         return sleep(next, { ...cp, scheduledAtMs: next });
       };
@@ -459,6 +472,7 @@ export class MainCheckinScheduler {
     }, ctx);
 
     await admit();
+    if (approved) return executeApproved(task, rt, ctx, this.#host, () => this.#canRun());
     if (target && scan && this.#host.inspectLark) {
       // Poll outside durable transactions and the chat queue. Revalidate the
       // plan, binding, quiet hours and source permissions before acting on it.

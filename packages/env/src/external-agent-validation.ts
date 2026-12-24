@@ -157,7 +157,7 @@ const okRun = H({
   phase: O(E("starting investigating editing verifying responding waiting_permission")),
   touchedFiles: O(paths(25, 1024)), readOnlyViolation: O(H({ mutatedPaths: paths(50), totalCount: I(1), discardedFromClone: B })),
   pendingReports: O(L(16, okReport)), latestQuota: O(isValidQuotaProbeResult),
-  contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), compacted: OB, error: OS(4000),
+  contextUsage: O(isValidExternalContextUsage), tokenUsage: O(P.isExternalAgentTokenUsage), activeSessionMode: OS(128), compacted: OB, error: OS(4000),
 });
 const okEvType = E("message thought tool permission state error");
 const okStreamEvent = H({ sequence: I(1), at: F(0), type: okEvType, text: S(16_000, 0) }, true);
@@ -165,7 +165,7 @@ const okStreamDelta = H({
   envId: isSafeId, runId: isSafeId, taskId: isSafeId, runEpoch: I(0), sequence: I(0),
   event: O(okStreamEvent), state: O(E("starting running waiting completed failed cancelled uncertain")),
   sessionId: OS(512), textDelta: O(S(256_000, 0)), thinkingDelta: O(S(128_000, 0)),
-  error: OS(4000), contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), compacted: OB,
+  error: OS(4000), contextUsage: O(isValidExternalContextUsage), tokenUsage: O(P.isExternalAgentTokenUsage), activeSessionMode: OS(128), compacted: OB,
 }, true);
 export function isValidExternalStreamDelta(v: unknown): v is P.ExternalAgentStreamDelta {
   return okStreamDelta(v);

@@ -17,10 +17,11 @@ import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js"
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import {
-  collectContextTools, contentText, createHubFixture, reportTurn, seedKuloTicket, sendAndWait,
+  collectContextTools, configureFauxBackground, contentText, createHubFixture, reportTurn, seedKuloTicket, sendAndWait,
   textTurn as txt, toolTurn as call,
 } from "./helpers/hub-harness.js";
-import { defaultMockExternalRole, defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { routeSettingsTitleRequests } from "./helpers/settings-title-provider.js";
@@ -431,7 +432,8 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
     });
     const sd = await hub.harness.snapshot(SettingsAssistantDoc, BG);
     const sAg = await (await hub.harness.conversation(sd!.conversationId as never, BG))!.agent(BG);
-    eq(sAg.deferred.map((t) => t.name), expect.arrayContaining(["kulo_dispatch", "read"]));
+    eq(sAg.deferred.map((t) => t.name), expect.arrayContaining(["kulo_status", "kulo_stop", "read"]));
+    expect([...sAg.callable, ...sAg.deferred].map(t => t.name)).not.toContain("kulo_dispatch");
     is(sAg.callable.some((t) => /kulo_report|kulo_subagent|^bash$|^write$|^edit$/.test(t.name)), false);
 
     await setBlk(hub, "executor", { watchdogMinutes: 7 });
@@ -473,35 +475,32 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
     is(calls, 2);
   });
 
-  it("dispatches workers, routes dual-window main-chat actions, seals join_ref pairing, and isolates peer SSH/host_action", async () => {
+  it("rejects new work from the isolated settings assistant, routes dual-window main-chat actions, seals join_ref pairing, and isolates peer SSH/host_action", async () => {
     const fd = makeFixture();
-    const scoutExt = defaultMockRolesAndClients({ roleId: "scout" });
-    fd.init.config = {
-      ...fd.init.config,
-      roles: { scout: { ...scoutExt.roles.scout!, readOnly: true, allowSubagents: false, dispatchPolicy: undefined } },
-      externalClients: scoutExt.externalClients,
-    };
+    let memberId: string, denied = false, visible = true;
     fd.provider.setResponses([
       () => call("tool_search", { query: "kulo_dispatch", limit: 3 }),
-      () => call("kulo_dispatch", { command_id: "cmd-env", title: "env", goal: "env", scope: "ro", role: "scout" }),
-      () => txt("disp"), () => txt("passed"),
+      c => {
+        visible = collectContextTools(c).has("kulo_dispatch");
+        return call("kulo_dispatch", { command_id: "cmd-env", title: "env", goal: "env", scope: "ro", member_id: memberId });
+      },
+      c => {
+        denied = c.messages.some(m => m.role === "toolResult" && m.toolName === "kulo_dispatch" && m.isError);
+        return txt("passed");
+      },
       () => multi([["tool_search", { query: "打开设置添加 API 密钥", limit: 3 }], ["tool_search", { query: "切换深色模式夜间主题", limit: 3 }]]),
       () => multi([["kulo_settings_navigate", { module: "models", intent: "add-api" }], ["kulo_settings_appearance", { mode: "dark" }]]),
       () => txt("switched"),
     ]);
     const hD = await openHub(fd.init);
-    installMockExternalWorker(hD, {
-      onRun: async (h) => {
-        await h.callHubTool(hD, "kulo_task_report", { state: "ready", summary: "ok" });
-        h.emitText("ok");
-        h.finish("completed");
-      },
-    });
+    memberId = (await saveFixtureMember(hD, "Scout")).id;
+    const worker = installMockExternalWorker(hD, { confirmSelectedModel: true });
     const saD = hD.settingsAssistant;
     await saD.send("env", ctx, "disp-s");
     const sD = await settledText(hD, "passed");
-    eq([sD.messages.some((m) => m.role === "dispatch"), (await hD.getTopicView("root")).messages.length], [true, 0]);
-    is((await hD.getBoardSnapshot()).tickets[0]?.originTopicId, sD.topicId);
+    eq([visible, denied, worker.runs.size], [false, true, 0]);
+    eq([sD.messages.some((m) => m.role === "dispatch"), (await hD.getTopicView("root")).messages.length], [false, 0]);
+    expect((await hD.getBoardSnapshot()).tickets).toEqual([]);
 
     ["win-mm", "win-mb"].forEach((clientId) =>
       saD.updateContext({ clientId, module: "models", active: false, hasUnsavedChanges: false, appearance: "light" }),
@@ -664,16 +663,30 @@ describe("settings assistant safety boundaries", () => {
     await sa.decide("s3", "undo", ctx.clientId);
     eq([exVal(hub).maxConcurrentWorkers, hub.getSettingsView().globalRevision], [4, rU]);
 
-    const roleId = Object.keys(hub.getSettingsView().blocks.roles.value)[0]!;
+    const roles = hub.getSettingsView().blocks.roles;
+    const roleId = Object.keys(roles.value)[0] ?? "coder";
+    expect(await sa.read("workers")).not.toHaveProperty("roles");
     await runSeq([
       ["model", '{"apiKey":"synthetic-test-value"}', "sec", "专用操作"],
       ["executor", '{"paused":"false"}', "bb", "类型无效"],
       ["model", '{"defaultModel":"invented-model"}', "bm", "有效模型"],
       ["model", '{"thinkingLevel":"invented-level"}', "bt", "不支持"],
-      ["roles", js({ [`${roleId}.provider`]: "invented-p" }), "brp", "有效模型"],
-      ["roles", js({ [`${roleId}.modelId`]: "invented-m" }), "brm", "有效模型"],
-      ["roles", js({ [`${roleId}.thinkingLevel`]: "invented-l" }), "brt", "不支持"],
+      ["roles", js({ [`${roleId}.provider`]: "invented-p" }), "brp", "旧角色已停用"],
+      ["roles", js({ [`${roleId}.modelId`]: "invented-m" }), "brm", "旧角色已停用"],
+      ["roles", js({ [`${roleId}.thinkingLevel`]: "invented-l" }), "brt", "旧角色已停用"],
     ] as const, ([blk, body, id, pat]) => rej(sa.update(blk, body, id, id), pat));
+    eq(hub.getSettingsView().blocks.roles, roles);
+    await hub.harness.commit(async tx => {
+      const state = await tx.doc(SettingsAssistantDoc);
+      for (const action of ["confirm", "undo"] as const) {
+        state.actions.push({ block: "roles", revision: roles.revision, before: {}, after: {},
+          view: { ...set3, id: "legacy-" + action, requiresConfirmation: true, canUndo: true,
+            status: action === "confirm" ? "pending" : "applied" } });
+      }
+    }, BG);
+    for (const action of ["confirm", "undo"] as const) await rej(sa.decide("legacy-" + action, action, ctx.clientId), "旧角色已停用");
+    await sa.decide("legacy-confirm", "reject", ctx.clientId);
+    eq(hub.getSettingsView().blocks.roles, roles);
     no(js(await snap(hub)), "synthetic-test-value");
 
     sa.updateContext({ ...ctx, hasUnsavedChanges: true });
@@ -822,6 +835,7 @@ describe("settings session titles & appearance customization", () => {
     const f = makeFixture({ providerId: "settings-title-test", models: [{ id: "test" }], enableLocalEnv: false, respondTitle });
     f.provider.setResponses(Array.from({ length: 30 }, () => () => fauxAssistantMessage("check")));
     let hub = await openHub(f.init);
+    await configureFauxBackground(hub, "settings-title-test", "test");
     return {
       get hub() { return hub; },
       get sa() { return hub.settingsAssistant; },
@@ -1230,18 +1244,20 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
   });
 
   it("isolates personality tools from Workers", async () => {
-    const ext = defaultMockRolesAndClients();
+    let memberId: string;
     const f = await httpFx({
       localEnv: true,
-      config: { roles: { coder: { ...ext.roles.coder!, dispatchPolicy: undefined } }, externalClients: ext.externalClients },
+      config: { roles: {} },
       reply: (ctx) => collectContextTools(ctx).has("kulo_dispatch")
-        ? (ctx.messages.some((m) => m.role === "toolResult") ? txt("已安排。") : call("kulo_dispatch", { command_id: "p-wc", title: "边界", goal: "汇报", scope: "只读", role: "coder" }))
+        ? (ctx.messages.some((m) => m.role === "toolResult") ? txt("已安排。") : call("kulo_dispatch", { command_id: "p-wc", title: "边界", goal: "汇报", scope: "只读", member_id: memberId, inline_wait_ms: 0 }))
         : reportTurn("完成"),
     });
     const extReqs: P.ExternalAgentRequest[] = [];
     const toolRejects: string[] = [];
     const pTools = [PROP_TOOL, "kulo_relationship_update", "kulo_identity_read"];
+    memberId = (await saveFixtureMember(f.hub, "Coder", "codex")).id;
     installMockExternalWorker(f.hub, {
+      confirmSelectedModel: true,
       onRun: async (h) => {
         extReqs.push(h.req);
         for (const t of pTools) {

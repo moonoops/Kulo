@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
+import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type {
   IdentityProposal, IdentityRead, IdentitySaved, KuloLanguage,
   PersonalitySettings, PersonalitySnapshot, RelationshipRollbackRequest, RelationshipWriteRequest,
@@ -11,6 +11,8 @@ import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./memory-helpers.js";
 import { IDENTITY_AGREEMENT_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
+import { KuloStateDoc } from "./state.js";
+import { purgeWorkspaceMemory } from "./workspace-memory-state.js";
 export { PersonalityDoc, defaultPersonalitySettings, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 
 const BG = BACKGROUND_CONTEXT;
@@ -180,8 +182,8 @@ export class KuloPersonality {
   }
   #now = () => this.#o.now?.() ?? Date.now();
   #changed = async () => void (await this.#o.onChanged?.());
-  #commit = <T>(fn: (state: PersonalityState) => T | Promise<T>) =>
-    this.#o.harness.commit(async (tx) => fn(await tx.doc(PersonalityDoc) as unknown as PersonalityState), BG);
+  #commit = <T>(fn: (state: PersonalityState, tx: Tx) => T | Promise<T>) =>
+    this.#o.harness.commit(async (tx) => fn(await tx.doc(PersonalityDoc) as unknown as PersonalityState, tx), BG);
 
   async #state(): Promise<PersonalityState> {
     const state = await this.#o.harness.snapshot(PersonalityDoc, BG);
@@ -273,7 +275,8 @@ export class KuloPersonality {
   addForgottenTerm(rawTerm: string, reason?: string): Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }> {
     const { term, normalized } = normalizeForgetTerm(rawTerm), cleanReason = reason?.trim().slice(0, 200) || undefined;
     return this.#q.run(async () => {
-      const outcome = await this.#commit((state) => {
+      const outcome = await this.#commit(async (state, tx) => {
+        purgeWorkspaceMemory(await tx.doc(KuloStateDoc), e => matchesForgottenTerm(e.text, term));
         const list = state.forgottenTerms ?? [], existing = list.find((item) => item.normalized === normalized);
         if (existing) return { added: false, entry: plainJson(existing), total: list.length };
         const entry: ForgottenTermEntry = compact({ term, normalized, reason: cleanReason, addedAt: this.#now() });

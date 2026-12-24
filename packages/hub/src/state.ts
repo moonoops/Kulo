@@ -20,6 +20,12 @@ export type TopicTitleJob = {
   failure?: { code: "thinking_configuration" | "provider_error" | "invalid_response" | "generation_error"; message: string };
 };
 export type KuloDurableState = {
+  workspaceMemory?: import("./workspace-memory-state.js").WorkspaceMemoryState;
+  workspaceAssignments?: import("./workspace-assignment.js").WorkspaceAssignmentState;
+  workspaceAgents?: Rec<P.WorkspaceAgent>;
+  workspaceModelsMigrated?: true;
+  workspacePreferences?: P.WorkspacePreferences;
+  workspaceReplies?: Rec<{ author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number }>;
   nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
   chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
   subagents?: Rec<P.SubagentRecord>; conversationToSubagent?: Rec; nextBoardNumber?: number; boards?: Rec<P.TaskBoardRecord>;
@@ -290,7 +296,7 @@ function rSl(s: S, id: string, o: { force?: boolean; releaseWrite?: boolean } = 
 export { rWr as releaseProjectWrite, rSl as releaseSlot };
 export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).reduce((n, t) => n + +(t.status === "queued"), 0)): P.SlotSummary =>
   ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
-export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant ? clone(t) : { ...t })
+export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map(t => t.assistant || t.collaboration ? clone(t) : { ...t })
   .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number }[], max = 140) {
   for (let i = ms.length - 1; i >= 0; i--) {

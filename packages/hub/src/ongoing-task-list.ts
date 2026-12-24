@@ -1,11 +1,12 @@
 import { AssistantEntry, LiveDoc, type ConversationId, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import type { AssistantWatchRule, MainCheckin, OngoingTask, OngoingTaskAction, TicketRecord, TopicSummary } from "@kulo/protocol";
+import type { AssistantWatchRule, OngoingTask, OngoingTaskAction, TicketRecord, TopicSummary } from "@kulo/protocol";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { compact } from "./core/validation.js";
 import { extractDisplayMessages } from "./hub-display-projection.js";
-import { computeNextMainCheckinRunAt, KuloMainCheckinsDoc, type StoredCheckin } from "./main-checkin-scheduler.js";
+import { approvedResumeAt, checkinResumeAt, KuloMainCheckinsDoc, type StoredCheckin } from "./recurring-calendar.js";
 import { validPreferenceIds } from "./memory-preferences.js";
 import { planProblem, planSources, planVersion, reasonText, watchSources, type PlanAuthority } from "./ongoing-plan.js";
+import { KuloRecurringRunsDoc, selectedSteps } from "./recurring-plan.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 import { computeNextRepeatRunAt } from "./ticket-dispatch.js";
 
@@ -17,7 +18,8 @@ const outcomes = {
   skipped_paused: "已暂停", skipped_quiet: "安静时段已跳过", failed: "未完成",
 };
 const fmt = (n: number) => String(n).padStart(2, "0");
-function describe(s: MainCheckin["schedule"]) {
+function describe(s: StoredCheckin["schedule"]) {
+  if (s.kind === "once") return "单次";
   if (s.kind === "interval") return `每 ${s.everySeconds / 60} 分钟`;
   if (s.kind === "cron") return s.expr;
   const days = s.kind === "weekly" ? s.daysOfWeek.map((d) => "周" + "日一二三四五六"[d]).join("、") : "每天";
@@ -68,6 +70,7 @@ const hidden = (topic: TopicSummary | undefined, reason?: string) => !eligible(t
 const enabledStatus = (enabled: boolean) => enabled ? "active" as const : "paused" as const;
 
 async function checkinRow(tx: Tx, host: TaskListHost, r: StoredCheckin, topic: TopicSummary | undefined, doc: AssistantDurableState, now: number): Promise<TaskRow> {
+  if (r.work) return approvedRow(tx, host, r, topic, doc, now);
   const health = r.domain === "health", auth = planSources(r);
   const invalid = !eligible(topic) || topic!.conversationId !== r.boundConversationId ? "topic_deleted" :
     topic!.archived && !r.independent ? "topic_archived" : await planProblem(tx, topic, r.plan, auth, doc, host.available, r.preferenceIds);
@@ -79,7 +82,7 @@ async function checkinRow(tx: Tx, host: TaskListHost, r: StoredCheckin, topic: T
   const enabled = r.enabled && !invalid && !r.plan?.cancelledAt;
   const status = cur.run ? r.plan?.stopRequestedAt ? "stopping" : "running" : r.plan?.cancelledAt ? "cancelled" : enabledStatus(enabled);
   const common = { enabled, status, source: "checkin", archived: Boolean(r.plan?.archived),
-    resumeAt: !enabled && canResume && !r.plan?.cancelledAt ? computeNextMainCheckinRunAt(r.schedule, now) : undefined } as const;
+    resumeAt: !enabled && canResume && !r.plan?.cancelledAt ? checkinResumeAt(r, now) : undefined } as const;
   const opts = actions(common, Boolean(canResume), Boolean(cur.run));
   if (enabled) opts.unshift("reschedule", "skip");
   const reason = invalid ?? r.pausedReason;
@@ -88,13 +91,52 @@ async function checkinRow(tx: Tx, host: TaskListHost, r: StoredCheckin, topic: T
     version: planVersion([r.version, r.plan, r.nextRunAt, r.lastRunAt, status, invalid, topic?.assistantRevision, r.lastDeliveredOccurrenceKey]),
     topicId: r.topicId, independent: Boolean(r.independent), owner: owner(topic), actions: opts,
     nextRunAt: enabled ? r.nextRunAt : undefined, trigger: describe(r.schedule),
-    timezone: r.schedule.kind !== "interval" ? r.schedule.timezone : undefined,
+    timezone: "timezone" in r.schedule ? r.schedule.timezone : undefined,
     rescheduleTime: r.schedule.kind === "daily" || r.schedule.kind === "weekly",
     authorization: sources(auth), delivery: r.delivery === "always" ? "按时交付" : r.delivery === "lark_changes" ? "飞书有变化时提醒" : "按需提醒",
     lastRunAt: r.lastRunAt, lastOutcome: r.lastOutcome === "completed" ? cur.outcome ?? outcomes.completed : r.lastOutcome && outcomes[r.lastOutcome],
     lastResult: cur.lastResult, pauseReason: reason && reasonText[reason],
   });
   return { view, checkin: r, run: cur.run };
+}
+
+async function approvedRow(tx: Tx, host: TaskListHost, r: StoredCheckin, topic: TopicSummary | undefined,
+  doc: AssistantDurableState, now: number): Promise<TaskRow> {
+  const w = r.work!, request = w.request, schedule = r.schedule, plan = r.plan;
+  const invalid = !eligible(topic) || topic?.conversationId !== r.boundConversationId ? "topic_deleted" :
+    topic.archived ? "topic_archived" : await planProblem(tx, topic, plan, planSources(r), doc);
+  const expired = request.expiresAt !== undefined && request.expiresAt <= now;
+  const enabled = r.enabled && !invalid && !plan?.cancelledAt && !expired && !w.completed && !w.uncertain && !w.revoked;
+  const status: OngoingTask["status"] = plan?.cancelledAt ? "cancelled" : w.completed ? "completed" :
+    expired ? "expired" : w.running && enabled ? "running" : enabledStatus(enabled);
+  const recurring = schedule.kind !== "once", next = approvedResumeAt(r, now);
+  const canResume = status === "paused" && !invalid && !w.uncertain && !w.running && !w.revoked && !!next &&
+    (request.expiresAt === undefined || request.expiresAt > next);
+  const common = { enabled, status, source: "checkin", archived: Boolean(plan?.archived), resumeAt: canResume ? next : undefined } as const;
+  const options = actions(common, canResume, status === "running");
+  if (!w.running && !w.uncertain && !w.revoked && (enabled || !invalid && !recurring && !w.latest && status === "paused")) {
+    options.unshift("reschedule");
+    if (recurring && enabled) options.unshift("skip");
+  }
+  const latest = w.latest ? (await tx.doc(KuloRecurringRunsDoc)).runs[w.latest] : undefined;
+  const lastOutcome = latest?.status === "completed" ? latest.write?.verifiedRevision ? "已核对写入结果" : "已完成" :
+    latest?.status === "stopped" ? "本次已停止" : latest && "未完成";
+  const st = await tx.doc(KuloStateDoc);
+  const owner = selectedSteps(w, r.onceFor ?? r.nextRunAt ?? next ?? latest?.originalAt ?? w.firstAt)
+    .map(s => st.workspaceAgents?.[s.memberId]?.name ?? s.memberId).join(" → ");
+  const view: OngoingTask = compact({
+    ...common, id: "checkin:" + r.id, sourceId: r.id, topicId: r.topicId, independent: false,
+    version: planVersion([r.version, plan, r.nextRunAt, r.onceFor, w.running, w.latest, status, invalid]),
+    title: invalid === "topic_deleted" ? "原话题已删除" : r.title, owner, actions: options,
+    nextRunAt: enabled && !w.running ? r.nextRunAt : undefined,
+    trigger: describe(schedule),
+    timezone: "timezone" in schedule ? schedule.timezone : undefined,
+    authorization: sources(planSources(r)), delivery: request.notify === "failure" ? "失败时提醒" : "按时交付",
+    lastRunAt: r.lastRunAt, lastOutcome,
+    lastResult: !invalid && latest?.error ? host.redact(latest.error) : undefined,
+    pauseReason: invalid ? reasonText[invalid] : plan?.pauseReason,
+  });
+  return { view, checkin: r };
 }
 
 async function watchRow(tx: Tx, host: TaskListHost, r: AssistantWatchRule, topic: TopicSummary | undefined, doc: AssistantDurableState, now: number): Promise<TaskRow> {
@@ -167,6 +209,12 @@ export async function taskRows(tx: Tx, host: TaskListHost, now: number, id?: str
   }
   for (const t of Object.values(st.tickets)) if (t.schedule && (!t.schedule.deletedAt || t.schedule.plan?.cancelledAt) && (!id || id === `ticket:${t.id}`)) {
     rows.push(await ticketRow(tx, host, t, st.topics?.[t.originTopicId ?? "root"], now));
+  }
+  for (const row of rows) {
+    const until = (row.checkin?.plan ?? row.watch?.plan ?? row.ticket?.schedule?.plan)?.pausedUntil;
+    if (!until || row.view.status !== "paused") continue;
+    row.view.pausedUntil = until;
+    if (row.view.pauseReason === reasonText.owner_paused) row.view.pauseReason = "暂停至 " + new Date(until).toLocaleString("zh-CN");
   }
   return rows;
 }

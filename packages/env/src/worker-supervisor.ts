@@ -36,6 +36,21 @@ function signalProc(target: number, sig: NodeJS.Signals | 0): boolean {
   catch (err) { if ((err as NodeJS.ErrnoException).code === "ESRCH") return false; throw err; }
 }
 
+// macOS can deny even kill(-pgid, 0) while the final group members are exiting.
+// Only ESRCH proves absence. After a denial, observe without sending another signal.
+function signalExecution(target: number, sig: NodeJS.Signals | 0): boolean | undefined {
+  try { return signalProc(target, sig); }
+  catch (err) {
+    if (process.platform === "darwin" && target < 0 && (err as NodeJS.ErrnoException).code === "EPERM") return undefined;
+    throw err;
+  }
+}
+
+async function pendingExit(target: number): Promise<boolean> {
+  const gone = () => signalExecution(target, 0) === false;
+  return !(await pollUntil(2_000, () => gone() ? true : undefined) ?? gone());
+}
+
 async function pollUntil<T>(ms: number, check: () => T | undefined): Promise<T | undefined> {
   const until = Date.now() + ms;
   for (let d = 15; Date.now() < until; d = Math.min(d * 2, 200)) {
@@ -131,7 +146,19 @@ async function workerSupervisor(): Promise<void> {
     stdio: [childStdin === "null" ? "ignore" : "pipe", "pipe", "pipe"], detached: !win32, windowsHide: true,
     ...(spawnEnv ? { env: spawnEnv } : {}), ...(spec.windowsVerbatimArguments && !(win32 && spec.windowsJobObject) ? { windowsVerbatimArguments: true } : {}),
   });
-  let stopping = false, exited = false;
+  let stopping = false, exited = false, groupDenied = false;
+  // This supervisor runs standalone. A denied group signal must still lead to
+  // a final read-only check and a durable stopped or cleanup_pending receipt.
+  const signalGroup = (kind: NodeJS.Signals | 0) => {
+    if (groupDenied && kind !== 0) return true;
+    try { process.kill(-child.pid!, kind); return true; }
+    catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return false;
+      if (process.platform === "darwin" && code === "EPERM") { groupDenied = true; return true; }
+      throw err;
+    }
+  };
   const signal = (kind: NodeJS.Signals) => {
     if (!child.pid) return;
     if (sandboxCleanup.length) {
@@ -145,10 +172,10 @@ async function workerSupervisor(): Promise<void> {
       okEsrch(() => { child.kill(kind); });
       return;
     }
-    okEsrch(() => process.kill(-child.pid!, kind));
+    signalGroup(kind);
   };
   const destroyIo = () => { try { child.stdin?.destroy(); } catch { /* ignore */ } try { child.stdout?.destroy(); } catch { /* ignore */ } try { child.stderr?.destroy(); } catch { /* ignore */ } };
-  const stop = () => { if (stopping) return; stopping = true; signal("SIGTERM"); setTimeout(() => { signal("SIGKILL"); destroyIo(); }, 500).unref(); };
+  const stop = () => { if (stopping || exited) return; stopping = true; signal("SIGTERM"); setTimeout(() => { if (!exited) signal("SIGKILL"); destroyIo(); }, 500).unref(); };
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, stop);
   process.stdin.on("end", stop); process.stdin.on("error", stop); process.stdout.on("error", stop);
   if (childStdin === "null") { process.stdin.on("data", () => {}); process.stdin.resume(); }
@@ -175,9 +202,9 @@ async function workerSupervisor(): Promise<void> {
     exited = true; signal("SIGKILL");
     let pending = false;
     if (!win32 && child.pid && !sandboxCleanup.length) {
+      pending = true;
       for (const until = Date.now() + 1_500; Date.now() < until;) {
-        try { process.kill(-child.pid, 0); pending = true; }
-        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err; pending = false; break; }
+        if (!signalGroup(0)) { pending = false; break; }
         await sleep(30);
       }
     }
@@ -251,16 +278,27 @@ export async function cleanSupervisedExecution(controlDir: string): Promise<bool
   }
 
   if (state.state === "stopped") return false;
-  if (state.state === "cleanup_pending" && !win32 && state.childPid && !signalProc(-state.childPid, 0)) return false;
+  if (state.state === "cleanup_pending" && !win32 && state.childPid && Number.isSafeInteger(state.childPid) && state.childPid > 0) {
+    const present = signalExecution(-state.childPid, 0);
+    if (present === false) return false;
+    if (present === undefined) return pendingExit(-state.childPid);
+  }
   if (state.supervisorPid && Number.isSafeInteger(state.supervisorPid) && state.supervisorPid > 0) {
     if (!state.supervisorIdentity || processFingerprint(state.supervisorPid) !== state.supervisorIdentity) {
       if (!state.childPid || !Number.isSafeInteger(state.childPid) || state.childPid < 1) return true;
-      const target = win32 ? state.childPid : -state.childPid, alive = () => signalProc(target, 0);
-      if (!alive()) return false;
-      if (!state.childIdentity || processFingerprint(state.childPid) !== state.childIdentity) return true;
-      signalProc(target, "SIGTERM"); await wait(500);
-      if (alive()) { if (processFingerprint(state.childPid) !== state.childIdentity) return true; signalProc(target, "SIGKILL"); }
-      return (await pollUntil(2_000, () => (alive() ? undefined : false))) ?? alive();
+      const target = win32 ? state.childPid : -state.childPid;
+      for (const sig of ["SIGTERM", "SIGKILL"] as const) {
+        const present = signalExecution(target, 0);
+        if (present === false) return false;
+        if (present === undefined) break;
+        if (!state.childIdentity) return true;
+        const actual = processFingerprint(state.childPid);
+        if (!win32 && !actual) break; // The leader exited. Only observe the remaining group.
+        if (actual !== state.childIdentity) return true;
+        if (!signalExecution(target, sig)) break;
+        if (sig === "SIGTERM") await wait(500);
+      }
+      return pendingExit(target);
     }
     signalProc(state.supervisorPid, "SIGTERM");
     const first = await pollUntil(800, () => {

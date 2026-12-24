@@ -100,7 +100,7 @@ export function spillOversizedReport(o: {
     ownerId: `agent:${o.ownerConversationId}`, idempotencyKey: `spillover:${o.ticketId}:${o.runEpoch}:${o.version}`, bindScopes,
   });
   const overflowAsset: OverflowReportAsset = { id: saved.id, name: saved.name, size: saved.size, totalChars: full.length };
-  const note = `[Deliverable truncated to ${head.length} of ${full.length} chars; full text stored in internal overflowAsset "${saved.id}" (${saved.name}). Inspect via kulo_inspect_asset(asset_id="${saved.id}", offset=..., limit=...).]`;
+  const note = `[Deliverable truncated to ${head.length} of ${full.length} chars. Full text stored in internal overflowAsset "${saved.id}" (${saved.name}) for review only.]`;
   return { ...bounded, overflowAsset, deliverable: `${head}\n\n${note}${sources}` };
 }
 

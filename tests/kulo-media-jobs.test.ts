@@ -41,7 +41,8 @@ import { CAT_APPEARANCES, CAT_SHEET_URLS, getCatAppearanceCrop } from "../packag
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { collectContextTools, createHubFixture, isOrchestratorContext, lastUserText,
   reportTurn, textTurn, toolResults, toolResultText, toolTurn, waitForTicketStatus } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createMockHttpServer, listenServer } from "./helpers/net-ws-harness.js";
 import { createDeferred, createGate, makeExecutable, readJson, registerCleanup,
   stubEnv, TINY_PNG as PNG, TINY_PNG_B64 as PNG64, useTempDir, waitFor, writeFile,
@@ -573,16 +574,11 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     const relays: string[] = [];
     const notifs: MainSessionNotificationEvent[] = [];
     let fn = opts.respond ?? (() => textTurn("已收到。"));
-    const { roles } = defaultMockRolesAndClients();
-    const extRoles = {
-      coder: { ...roles.coder!, dispatchPolicy: undefined },
-      developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
-    };
     const f = await createHubFixture({
       modelId: "relay-model", enableLocalEnv: true, withTitleRouter: true,
       scripted: { models: [{ id: "relay-model", input: ["text", "image"] }] },
       config: { stateDir: path.join(dir, "state"), identityDir: path.join(dir,
-        "identity"), localEnvRoot: path.join(dir, "runtime"), roles: extRoles },
+        "identity"), localEnvRoot: path.join(dir, "runtime"), roles: {}, externalClients: {} },
       respond: async (ctx) => {
         const t = lastUserText(ctx);
         if (t.startsWith(MR)) {
@@ -719,7 +715,7 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     await f2.hub.sendUserMessage("继续", { requestId: "res-pause" });
     await f2.waitRelays(2);
     const tk = await f2.hub.dispatchTicket({ commandId: "gt", title: "无关", goal: "等",
-      scope: "当前任务", role: "developer", executeAt: "2099-01-01T00:00:00Z" });
+      scope: "当前任务", memberId: (await saveFixtureMember(f2.hub, "Developer")).id, executeAt: "2099-01-01T00:00:00Z" });
     let [stopErr, tries] = ["", 0];
     f2.setFn((ctx) => {
       if (lastUserText(ctx).startsWith(MR) && ++tries === 1) {
@@ -755,8 +751,8 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
 
   it("recovers Hub media waits across unrelated user waits, auth wakeups, and epoch steer", async () => {
     const tkt = async (h: KuloHub, id: string) => (await h.inspectTicketDetail(id)).ticket;
-    const disp = (h: KuloHub, commandId: string) => h.dispatchTicket({ commandId,
-      title: commandId, goal: "生图", scope: "当前任务", role: "developer" });
+    const disp = async (h: KuloHub, commandId: string) => h.dispatchTicket({ commandId,
+      title: commandId, goal: "生图", scope: "当前任务", memberId: (await saveFixtureMember(h, "Developer")).id });
     const waitUser = (h: KuloHub, id: string) => waitFor(async () => (await tkt(h,
       id)).waiting?.reason === "user");
     const job0 = async (h: KuloHub) => (await h.mediaJobs.list())[0]!;
@@ -777,13 +773,8 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
         "POST /v1/jobs": () => handler.onPost(),
         "GET /v1/jobs/rem-1": () => handler.onPoll(),
       });
-      const { roles } = defaultMockRolesAndClients();
-      const extRoles = {
-        coder: { ...roles.coder!, dispatchPolicy: undefined },
-        developer: { ...roles.coder!, id: "developer", label: "External Developer", dispatchPolicy: undefined },
-      };
       const f = await createHubFixture({
-        prefix: "kulo-media-wait-", enableLocalEnv: true, config: { roles: extRoles },
+        prefix: "kulo-media-wait-", enableLocalEnv: true, config: { roles: {}, externalClients: {} },
         orchestrator: () => textTurn("收到进度。"),
       });
       const hub = f.hub;

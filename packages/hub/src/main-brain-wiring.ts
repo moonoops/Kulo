@@ -9,13 +9,15 @@ import {
   type EnvManager, type MainBrainEffectiveCapabilityHints, type MainBrainToolHandler,
 } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, isExactModelId, normalizeExternalAudioMimeType, redactSensitiveText,
+  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, normalizeExternalAudioMimeType, redactSensitiveText,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView, type TicketRecord,
 } from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
+import { isStagedDraft } from "./ticket-handoff.js";
+import { memberWorkStatus } from "./workspace-work-status.js";
 import { inferAgentTaskKind } from "./agent-routing.js";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
@@ -42,7 +44,7 @@ import type { KuloProjects } from "./projects.js";
 import { KuloStateDoc } from "./state.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
-import type { DispatchTicketModelOutcome, SteerTicketParams } from "./tools-router.js";
+import { workspaceDispatchOptions, type DispatchTicketModelOutcome, type SteerTicketParams } from "./tools-router.js";
 import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
 
 export type {
@@ -54,6 +56,7 @@ const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface MainBrainMcpDispatchDeps {
+  service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
   dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context): Promise<DispatchTicketModelOutcome>;
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
@@ -62,7 +65,7 @@ export interface MainBrainMcpDispatchDeps {
   inspectWorker?(convId: number, taskId: string, ctx?: Context): Promise<unknown>;
   inspectStagedDiff?(convId: number, taskId: string, filePath?: string, ctx?: Context): Promise<unknown>;
   applyStagedChanges?(
-    input: { commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId: number },
+    input: { commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId: number; originTurn?: ModelOriginTurn },
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
   steerTicket?(params: SteerTicketParams & { originTurn?: ModelOriginTurn }, ctx?: Context): Promise<TicketCardView>;
@@ -75,6 +78,8 @@ export interface MainBrainMcpDispatchDeps {
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
   getEnvironment?(convId: number, topicId: string, ctx?: Context): Promise<unknown>;
+  getMembers?(convId: number, ctx?: Context): Promise<unknown>;
+  getMemberWork?(turn: MainBrainAuthorizedTurn, taskId?: string): Promise<unknown[] | undefined>;
   messages?: MainBrainMessagesDeps;
   schedule?: MainBrainScheduleDeps;
   capabilities?: MainBrainCapabilitiesDeps;
@@ -139,6 +144,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       fail("main_brain_scope_invalid", "授权无效或过期。");
     }
     await turn.assertScope?.();
+    if (turn.scopedTools && (!turn.scopedTools.includes(inv.name) ||
+      (inv.name === "kulo_tasks" && isRecord(inv.args) && inv.args.action === "environment") ||
+      (inv.name === "kulo_memory" && (!isRecord(inv.args) ||
+        (inv.args.action !== "history_search" && inv.args.action !== "history_read"))))) {
+      fail("workspace_scope_denied", "当前会话未授权该工具。");
+    }
     if (!ALLOWED_TOOLS.has(inv.name)) fail("main_brain_tool_unknown", "不支持此工具。");
     const originTurn = { conversationId: turn.conversationId, inputEntryIds: [...turn.inputEntryIds] };
 
@@ -161,14 +172,14 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_dispatch": {
         if (review) fail("rework_same_ticket", "请用 steer 在原任务内返工一次，仍有问题请交由用户决定。");
         const a = argsObj(inv.args, [
-          "goal", "target_device", "target_scope", "project_id", "agent", "model_id", "task_kind", "read_only",
-          "workspace_dir", "workspace_mode", "inline_wait_ms",
+          "goal", "target_device", "target_scope", "project_id", "member_id", "assignment_versions", "task_kind", "read_only",
+          "workspace_mode", "inline_wait_ms",
           "scope", "acceptance", "attachments", "execute_at", "repeat_every_seconds", "preference_ids",
         ]);
-        const role = optText(a.agent, "智能体", 200);
-        if (a.model_id !== undefined && !isExactModelId(a.model_id)) badArg("model_id 无效，请使用客户端返回的完整型号 ID。");
-        const modelId = a.model_id;
-        if (modelId && !role) badArg("指定 model_id 时请同时指定 agent。");
+        const memberId = optText(a.member_id, "member_id", 200);
+        const assignmentVersions = a.assignment_versions;
+        if (assignmentVersions !== undefined && (!Array.isArray(assignmentVersions) || assignmentVersions.length > 64
+          || !assignmentVersions.every(v => Number.isSafeInteger(v) && v >= 1))) badArg("assignment_versions 须是分工规则的版本号列表。");
         const readOnly = optBool(a.read_only, "read_only");
         const workspaceModeRaw = optText(a.workspace_mode, "workspace_mode", 20);
         if (workspaceModeRaw !== undefined && workspaceModeRaw !== "staged" && workspaceModeRaw !== "direct" && workspaceModeRaw !== "read_only") {
@@ -183,7 +194,6 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (taskKindRaw !== undefined && taskKindRaw !== "general" && !(AGENT_TASK_KINDS as readonly string[]).includes(taskKindRaw)) {
           badArg("task_kind 无效。");
         }
-        const workspaceDir = optText(a.workspace_dir, "workspace_dir", 4096);
         const rawInlineWaitMs = optInt(a.inline_wait_ms, "inline_wait_ms", 0, 55_000);
         const inlineWaitMs = rawInlineWaitMs !== undefined ? Math.min(rawInlineWaitMs, 24_000) : undefined;
         const atts = optStrArr(a.attachments, "附件", 16, 200);
@@ -207,19 +217,20 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           envId: optText(a.target_device, "设备", 120),
           targetScope: targetScopeRaw as DispatchTargetScope | undefined,
           projectId: optText(a.project_id, "项目", 120),
-          role, modelId, taskKind, workspaceDir, workspaceMode, inlineWaitMs,
+          memberId, assignmentVersions, taskKind, workspaceMode, inlineWaitMs,
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
           preferenceIds: optStrArr(a.preference_ids, "preference_ids", 16, 128),
           originConversationId: turn.conversationId, originTurn, ownerAssistant: turn.assistant,
         }), BACKGROUND_CONTEXT);
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
+        if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.();
         return clean(compact({
-          ticket: out.ticket, inline_delivery: out.inlineDelivery,
+          task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
           blocked_by_pending_merge: out.blockedByPendingMerge,
           ...(backgroundRunning ? {
             background_running: true,
-            next_action: "Worker is running in the background. Do NOT poll kulo_tasks in a loop — briefly inform the user and end your turn now; Kulo will automatically wake you with [KULO_WORKER_RELAY] when the worker finishes.",
+            next_action: BACKGROUND_TASK_HINT,
           } : {}),
         }));
       }
@@ -228,9 +239,21 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           "action", "task_id", "reason", "text", "interrupt", "file_path", "paths", "allow_conflicts",
           "ask_user", "command_id", "permission_id", "run_epoch", "mode", "choice_id", "request_id", "decision",
         ]);
+        if (a.action === "members") {
+          if (!deps.getMembers) fail("main_brain_tool_unavailable", "本次无法查询候选成员。");
+          return clean(await deps.getMembers(turn.conversationId, BACKGROUND_CONTEXT));
+        }
         if (a.action === "status") {
           const id = optText(a.task_id, "任务", 120);
-          return clean(await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id)));
+          const list = await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id));
+          const work = turn.topicId === "root" && !turn.detached && !turn.relayRequestId ? await deps.getMemberWork?.(turn, id) : undefined;
+          if (!work || !isRecord(list)) return clean(list);
+          await turn.assertScope?.();
+          return clean(compact({ ...list, message: work.length ? undefined : list.message, member_work: work }));
+        }
+        if (typeof a.action === "string" && ["inspect", "diff", "apply", "steer", "stop", "approve_permission"].includes(a.action)
+          && (typeof a.task_id !== "string" || !a.task_id.trim())) {
+          badArg("未执行。请传入原回执中的 task_id，缺失时用 kulo_tasks(action='status') 查询，勿重新派单。");
         }
         if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
         if (a.action === "environment") {
@@ -241,7 +264,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           if (!deps.inspectWorker) fail("main_brain_tool_unavailable", "任务详情查询暂不可用。");
           const inspected = await deps.inspectWorker(turn.conversationId, reqText(a.task_id, "任务", 120), BACKGROUND_CONTEXT);
           await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
-          return clean(enrichInspectResult(inspected));
+          return clean(enrichInspectResult(inspected, reqText(a.task_id, "任务", 120)));
         }
         if (a.action === "diff") {
           if (!deps.inspectStagedDiff) fail("main_brain_tool_unavailable", "暂存差异查看暂不可用。");
@@ -258,7 +281,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           const allowConflicts = optBool(a.allow_conflicts, "allow_conflicts");
           const askUser = optBool(a.ask_user, "ask_user");
           return clean(await deps.applyStagedChanges(
-            compact({ commandId, ticketId, paths: paths?.length ? paths : undefined, allowConflicts, askUser, originConversationId: turn.conversationId }),
+            compact({ commandId, ticketId, paths: paths?.length ? paths : undefined, allowConflicts, askUser, originConversationId: turn.conversationId, originTurn }),
             { conversationId: turn.conversationId, callId: `mb-apply:${turn.conversationId}:${ticketId}:${commandId}` },
             BACKGROUND_CONTEXT,
           ));
@@ -312,11 +335,16 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
             BACKGROUND_CONTEXT,
           ));
         }
-        fail("main_brain_task_action_denied", "仅支持 status、environment、inspect、diff、apply、steer、stop、approve_permission 与 decide_host_action。");
+        fail("main_brain_task_action_denied", "仅支持 status、members、environment、inspect、diff、apply、steer、stop、approve_permission 与 decide_host_action。");
       }
       case "kulo_messages": {
         if (!deps.messages) fail("main_brain_tool_unavailable", "消息与通知桥接暂不可用。");
         return clean(await dispatchMainBrainMessages(deps.messages, inv.args, turn, ARG_HELPERS));
+      }
+      case "kulo_service": {
+        const source = turn.inputEntryIds.at(-1);
+        if (!source || turn.relayRequestId || !deps.service) fail("workspace_scope_denied", "请在当前用户对话中申请服务。");
+        return clean(await deps.service(turn.conversationId, source, inv.args));
       }
       case "kulo_schedule": {
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
@@ -344,13 +372,15 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
 
 const TERMINAL_TICKET_STATUSES = new Set(["ready", "closed", "failed", "stopped"]);
+const BACKGROUND_TASK_HINT = "Task accepted. Do NOT poll kulo_tasks in a loop. Briefly acknowledge it and end your turn. Await [KULO_WORKER_RELAY].";
 
-function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean): {
+function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean, id: string): {
   completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string;
 } {
   if (!TERMINAL_TICKET_STATUSES.has(status)) {
     return {
-      next_action: "Worker is still active in the background. Do NOT poll kulo_tasks in a loop — briefly inform the user and end your turn now; Kulo will automatically wake you with [KULO_WORKER_RELAY] when the worker finishes.",
+      next_action: status === "waiting" || status === "blocked"
+        ? "Explain the blocker and any decision needed. Continue the same task_id only when authorized." : BACKGROUND_TASK_HINT,
     };
   }
   const state_label = status === "ready"
@@ -358,11 +388,11 @@ function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean
     : status === "closed" ? "completed (closed)" : status === "failed" ? "failed (terminal)" : "stopped (terminal)";
   const next_action = status === "ready"
     ? (hasPendingStagedDiff
-      ? "Worker has finished with staged workspace changes. Review via kulo_tasks(action='diff') if needed, merge via kulo_tasks(action='apply'), and deliver the verified outcome to the user now."
-      : "Worker has finished (status='ready' means completed). Deliver the verified outcome to the user now — do NOT wait or poll further.")
+      ? `Changes are staged. Review via kulo_tasks(action='diff', task_id=${JSON.stringify(id)}). Only after authorization use kulo_tasks(action='apply', task_id=${JSON.stringify(id)}). A failed lookup is no reason to repeat a write.`
+      : "Execution completed. Check the result against the request. Report supported facts and gaps. Do NOT wait or poll further.")
     : status === "closed"
-      ? "Worker task is closed. Deliver the verified outcome to the user now."
-      : "Worker ended in a terminal non-success state. Report the error or blocker plainly to the user.";
+      ? "Task closed. Report only verified outcomes when asked."
+      : "Task ended in a terminal non-success state. Report the error or blocker plainly to the user.";
   return compact({
     completed: true as const,
     state_label,
@@ -372,29 +402,31 @@ function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean
 }
 
 function hasPendingStagedDiffRecord(t: TicketRecord): boolean {
-  if (t.status !== "ready") return false;
+  if (t.status !== "ready" || isStagedDraft(t)) return false;
   if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt && Boolean(t.workspaceStaging.stagedCwd)) return true;
   return Boolean(t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt && t.externalExecution.stagedCwd);
 }
 
-function enrichInspectResult(inspected: unknown): unknown {
+function enrichInspectResult(inspected: unknown, taskId: string): unknown {
   if (!inspected || typeof inspected !== "object" || Array.isArray(inspected)) return inspected;
   const rec = inspected as Record<string, unknown>;
   const status = typeof rec.status === "string" ? rec.status : undefined;
   if (!status) return inspected;
   const ext = rec.external && typeof rec.external === "object" ? rec.external as Record<string, unknown> : undefined;
-  const hasPendingStagedDiff = status === "ready" && ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd);
-  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff);
+  const hasPendingStagedDiff = status === "ready" && !rec.stagedDraft && (rec.pendingWorkspaceApply === true
+    || (ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd) && !ext?.stagedAppliedAt));
+  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff, taskId);
   const terminalPhase = TERMINAL_TICKET_STATUSES.has(status)
     ? (status === "ready" || status === "closed" ? "completed" : status)
     : rec.phase;
-  return compact({ ...rec, phase: terminalPhase, ...hints });
+  return compact({ ...rec, task_id: taskId, phase: terminalPhase, ...hints });
 }
 
 const sumTicket = (t: TicketRecord, redact: (s: string) => string) => compact({
-  id: t.id, title: redact(t.title), status: t.status, role: t.role, envId: t.envId, projectId: t.projectId,
+  id: t.id, task_id: t.id, title: redact(t.title), status: t.status, executor: t.memberExecution?.name, envId: t.envId, projectId: t.projectId,
   runEpoch: t.runEpoch, waiting: Boolean(t.waiting), updatedAt: t.updatedAt, schedule: t.schedule,
-  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t)),
+  stagedDraft: isStagedDraft(t) || undefined,
+  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t), t.id),
   pendingPermissions: t.status === "running" && t.externalExecution?.pendingPermissions?.length
     ? t.externalExecution.pendingPermissions.map((p) => ({
         id: p.id, title: redact(p.title).slice(0, 200),
@@ -543,6 +575,7 @@ async function materializeImages(
 }
 
 export function createMainBrainWiring(d: {
+  service?: MainBrainMcpDispatchDeps["service"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: Harness; envManager: EnvManager; getSettings: () => MainBrainSettingsSlice; getIdentityDir: () => string;
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
@@ -571,6 +604,7 @@ export function createMainBrainWiring(d: {
   getSkillBundlePaths?: (kind: ExternalAgentKind) => Promise<string[]>;
   resolveEnabledMcpTools?: (opts: { kind: ExternalAgentKind; posture: MainBrainPosture; capabilityHints?: AgentCapabilityHints }) => string[];
   onLiveChange: (topicId: string, convId: number) => void; redact: (t: string) => string;
+  onConversationIdle?: (topicId: string, convId: number) => void;
 }): MainBrainWiring {
   const recall = createMainBrainAutoRecall({
     harness: d.harness, builtinMemory: d.memory.builtinMemory, redact: d.redact,
@@ -612,6 +646,7 @@ export function createMainBrainWiring(d: {
     decideHostAction: d.tickets.decideHostAction,
     messages: d.messages,
     schedule: d.schedule,
+    service: d.service,
     capabilities: d.capabilities,
     assertTaskAccess: async (turn, id) => {
       const ok = await d.harness.commit(async tx =>
@@ -622,6 +657,13 @@ export function createMainBrainWiring(d: {
       const tickets = (await visibleAssistantTickets(tx, cid, id, actor)).map(t => sumTicket(t, d.redact));
       return id && !tickets.length ? { tickets, message: "未找到可查看的任务。" } : { tickets };
     }, BACKGROUND_CONTEXT),
+    getMemberWork: (turn, id) => d.harness.commit(tx =>
+      memberWorkStatus(tx, turn.conversationId, turn.inputEntryIds, d.redact, id), BACKGROUND_CONTEXT),
+    getMembers: async (cid, ctx = BACKGROUND_CONTEXT) => {
+      const options = workspaceDispatchOptions(await d.harness.snapshot(KuloStateDoc, ctx), cid, d.getSettings());
+      if (!options) fail("workspace_scope_denied", "仅 Kulo 可以查看分工和候选成员。当前成员请自行办理。");
+      return options;
+    },
     getEnvironment: async (convId, topicId, ctx = BACKGROUND_CONTEXT) => {
       const settings = d.getSettings();
       const [state, projects] = await Promise.all([
@@ -637,8 +679,6 @@ export function createMainBrainWiring(d: {
         envs: d.envManager.listEnvs(),
         localEnvId: d.envManager.localEnvId,
         projects: scope.projects,
-        roles: settings.roles,
-        externalClients: settings.externalClients,
         topicProjectId: topic?.projectId ?? undefined,
         topicTargetDeviceId: topic?.targetDeviceId,
         livingSummary,

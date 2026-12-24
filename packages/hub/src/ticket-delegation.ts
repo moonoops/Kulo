@@ -7,7 +7,8 @@ import { getMainBrainBinding } from "./main-brain-state.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { assistantFromModel, resolveConversationAssistant } from "./topic-assistant.js";
+import { memberBindingBlock, memberTicketInScope } from "./workspace-binding.js";
+import { assistantFromModel, memberAssistant, resolveConversationAssistant } from "./topic-assistant.js";
 import { executorGrantKey } from "./worker-model.js";
 
 type ReadTx = Pick<Tx, "doc">;
@@ -45,8 +46,8 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
     throw new KuloHttpError(409, "assistant_unverified", "负责人已失去访问权限，请重新连接。");
   }
   if (mb && !mb.clientId && c) mb.clientId = c.id;
-  const ext = t.externalExecution!;
-  const executor = cfg.externalClients?.[ext.clientId!];
+  const ext = t.externalExecution;
+  const executor = ext?.clientId ? cfg.externalClients?.[ext.clientId] : undefined;
   const prior = [...(t.supersedes ?? []), t.recovery?.rootTicketId, t.parentTicketId]
     .flatMap(id => id && st.tickets[id]?.originConversationId === cid ? [st.tickets[id]!.delegation] : [])
     .filter((d): d is P.TicketDelegation => !!d);
@@ -55,8 +56,8 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
   const reworkCount = Math.max(0, ...prior.map(x => x.reworkCount), ...related.map(x => x.delegation!.reworkCount));
   // Only an explicitly enabled collaboration role can create children. An
   // ordinary ACP handoff cannot opt into that privilege in its tool arguments.
-  const advanced = !!ext.allowSubagents && !selected && prior.every(d => d.mode === "advanced");
-  ext.allowSubagents = advanced;
+  const advanced = !t.memberExecution && !!ext?.allowSubagents && !selected && prior.every(d => d.mode === "advanced");
+  if (ext) ext.allowSubagents = advanced;
   t.relayAssistant = cloneDurable(a);
   t.delegation = {
     id: prior[0]?.id ?? digest([cid, t.commandId]), rootTicketId, fingerprint, reworkCount, mode: advanced ? "advanced" : "standard",
@@ -66,7 +67,7 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
       clientKey: c && clientProof(c), sessionKey: binding && sessionProof(binding),
     }),
     executor: compact({
-      clientId: ext.clientId!, envId: t.envId, role: t.role, modelId: ext.modelId, accountRef: executor?.accountRef,
+      clientId: ext?.clientId, envId: t.envId, role: t.role, modelId: ext?.modelId ?? t.memberExecution?.assistant.defaultModel, accountRef: executor?.accountRef,
       bindingKey: executorGrantKey(t),
     }),
   };
@@ -80,7 +81,8 @@ export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
   if (!a || !d || !cid || await ownerKey(tx, t) !== t.relayOwnerKey || d.executor.bindingKey !== executorGrantKey(t)) return;
   const { owner, executor } = d;
   const cfg = await tx.doc(KuloSettingsDoc);
-  if (executor.accountRef && executor.accountRef !== cfg.externalClients?.[executor.clientId]?.accountRef) return;
+  if (executor.accountRef && (!executor.clientId || executor.accountRef !== cfg.externalClients?.[executor.clientId]?.accountRef)) return;
+  if ((t.executionVersion !== undefined || t.memberExecution) && (!memberTicketInScope(await tx.doc(KuloStateDoc), t) || memberBindingBlock(t, cfg.externalClients, cfg.model))) return;
   if (owner.sessionKey) {
     const binding = await getMainBrainBinding(tx, cid, a);
     if (!binding || sessionProof(binding) !== owner.sessionKey) return;
@@ -90,7 +92,10 @@ export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
     const c = cfg.externalClients?.[owner.clientId];
     if (!c || !P.verifiedChatModel(c, mb) || clientProof(c) !== owner.clientKey) return;
   } else {
-    const current = await resolveConversationAssistant(tx, cid);
+    const state = await tx.doc(KuloStateDoc);
+    const scope = t.originTopicId && state.topics?.[t.originTopicId]?.collaboration;
+    const current = t.memberExecution && scope ? memberAssistant(state, scope, t.memberExecution.authorId, cfg)
+      : await resolveConversationAssistant(tx, cid);
     if (digest(assistantFromModel(current, cfg.externalClients)) !== digest(a)) return;
   }
   return t.relayOwnerKey;

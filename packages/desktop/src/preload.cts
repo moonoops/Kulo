@@ -38,6 +38,8 @@ if (process.isMainFrame) {
       listen("kulo:app-command", (c) => (typeof c === "string" && APP_COMMANDS.has(c) ? (c as DesktopAppCommand) : null), cb),
     openFile: (id: string, target: "default" | "browser") => invoke<void>("kulo:open-file", "文件操作", id, target),
     saveFile: (id: string) => invoke<"saved" | "canceled">("kulo:save-file", "文件操作", id),
+    saveProtectedData: (kind: "key" | "backup", version: string, rotate: boolean) =>
+      invoke<"saved" | "canceled">("kulo:save-protected-data", "保存文件", kind, version, rotate),
     pickDirectory: (opts?: DesktopPickDirectoryOptions) =>
       opts === undefined ? invoke<string | null>("kulo:pick-directory", "目录选择") : invoke<string | null>("kulo:pick-directory", "目录选择", opts),
     notify: (payload: DesktopNotificationPayload): Promise<boolean> => ipcRenderer.invoke("kulo:notify", payload),

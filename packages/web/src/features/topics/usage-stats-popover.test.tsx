@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { EnvNodeDescriptor, ExternalClientQuotasView } from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { makeSettings } from "../../../test/helpers/fixtures";
-import { ExternalQuotasPanel, ExternalQuotasSyncStatus, UsageStatsPopover } from "./usage-stats-popover";
+import { ExternalQuotasPanel, ExternalQuotasSyncStatus, UsageBreakdown, UsageStatsPopover } from "./usage-stats-popover";
 
 const { forceOpenPopover } = vi.hoisted(() => ({ forceOpenPopover: { current: false } }));
 
@@ -27,6 +27,37 @@ const localEnv: EnvNodeDescriptor = {
 };
 
 describe("UsageStatsPopover", () => {
+  it("shows both connection names for an identical model, separates background work and excludes unreported calls from bars", () => {
+    const html = renderToStaticMarkup(<UsageBreakdown data={{
+      range: "today", totalTokens: 1000, turns: 5, backgroundTurns: 2, unreportedTurns: 2,
+      models: [
+        { provider: "oauth-a", connectionName: "工作账号", source: "conversation", model: "luna", totalTokens: 990, turns: 2 },
+        { provider: "oauth-b", connectionName: "个人账号", source: "background", model: "luna", totalTokens: 10, turns: 2, unreportedTurns: 1 },
+        { provider: "acp:pi", connectionName: "Pi · Mac mini", source: "conversation", model: "luna", totalTokens: 0, turns: 1, unreportedTurns: 1 },
+      ],
+    }} />);
+    for (const s of ["工作账号 · 对话 · luna", "个人账号 · 后台 · luna", "Pi · Mac mini", "1 次未上报", "3 轮", "后台 2 次", "已上报"]) {
+      expect(html).toContain(s);
+    }
+    expect(html.match(/role="progressbar"/g)).toHaveLength(2);
+    expect(html).toContain('aria-valuenow="1"');
+    expect(html).not.toContain("oauth-a");
+    expect(html).not.toContain("oauth-b");
+  });
+
+  it("distinguishes zero activity from unreported usage and supports old Hub responses", () => {
+    const noReports = renderToStaticMarkup(<UsageBreakdown data={{
+      range: "7", totalTokens: 0, turns: 1, models: [{ provider: "acp:codex", model: "luna", totalTokens: 0, turns: 1 }],
+    }} />);
+    expect(noReports).toContain("未上报");
+    expect(noReports).not.toContain("tokens");
+    expect(noReports).not.toContain('role="progressbar"');
+    const empty = renderToStaticMarkup(<UsageBreakdown data={{ range: "30", totalTokens: 0, turns: 0, models: [] }} />);
+    expect(empty).toContain("0 轮");
+    expect(empty).toContain("tokens");
+    expect(empty).not.toContain("未上报");
+  });
+
   it("switches between single-view usage and tabbed external-agent views based on connected clients", () => {
     forceOpenPopover.current = true;
     const single = renderToStaticMarkup(<UsageStatsPopover settings={makeSettings()} envs={[localEnv]} messagesCount={0} />);

@@ -46,6 +46,7 @@ import {
   type ScriptedFn,
 } from "./helpers/hub-harness.js";
 import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { connectHubWs, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
 import {
   createGate, registerCleanup,
@@ -113,10 +114,6 @@ const heldOrch: ScriptedFn = async (req, call) => {
 async function openHub(opts: { stateDir?: string; enableLocalEnv?: boolean; respond?: ScriptedFn; orchestrator?: ScriptedFn; worker?: ScriptedFn } = {}) {
   const dir = opts.stateDir ?? useTempDir();
   const { roles } = defaultMockRolesAndClients();
-  const extRoles = {
-    ...roles,
-    engineer: { ...roles.coder!, id: "engineer", label: "External Engineer" },
-  };
   return createHubFixture({
     http: true, enableLocalEnv: opts.enableLocalEnv ?? true,
     scripted: {
@@ -127,7 +124,7 @@ async function openHub(opts: { stateDir?: string; enableLocalEnv?: boolean; resp
     },
     config: {
       stateDir: dir, identityDir: j(dir, "identity"), localEnvRoot: j(dir, "workspace"), workerEnvIds: [],
-      roles: Object.fromEntries(Object.entries(extRoles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])),
+      roles: Object.fromEntries(Object.entries(roles).map(([k, r]) => [k, { ...r, dispatchPolicy: undefined }])),
       model: { defaultProvider: "openai", defaultModel: "delivery-model", thinkingLevel: "off", baseUrl: "http://127.0.0.1:9/v1" },
     },
   });
@@ -170,9 +167,9 @@ function pauseSnap(hub: KuloHub, orig: KuloHub["getFullClientSnapshot"]) {
   return { entered, resume };
 }
 
-async function schedTicket(fx: DelFx, id = "sched-1", repeatEverySeconds?: number) {
+async function schedTicket(fx: DelFx, memberId: string, id = "sched-1", repeatEverySeconds?: number) {
   const t = await fx.hub.dispatchTicket({
-    commandId: id, title: id, goal: "g", scope: fx.stateDir, role: "coder",
+    commandId: id, title: id, goal: "g", scope: fx.stateDir, memberId,
     executeAt: new Date(Date.now() + 86_400_000).toISOString(),
     ...(repeatEverySeconds === undefined ? {} : { repeatEverySeconds }),
   });
@@ -406,7 +403,7 @@ describe("Delivery Receipts, Attachment Grants & Recovery", () => {
     const pChat = chat("p-chat", "a");
     await deliv(hub, pChat, "dev-a");
     await expConf(hub, pChat, "dev-b");
-    const pTick = await schedTicket(fx, "p-task");
+    const pTick = await schedTicket(fx, (await saveFixtureMember(hub)).id, "p-task");
     const pSteer: RelMsg = { type: "ticket.steer", ticketId: pTick.id, commandId: "p-cmd", text: "a" };
     await deliv(hub, pSteer, "dev-a");
     await expConf(hub, pSteer, "dev-b");
@@ -460,8 +457,9 @@ describe("Delivery Receipts, Attachment Grants & Recovery", () => {
   it("persists ticket, abort/retry, schedule & deleted-topic receipts across restarts", async () => {
     const fx = await openHub();
     const { hub } = fx;
+    const member = await saveFixtureMember(hub);
     const [tSteer, tOld, tInt, tClose, tSStop, tSDel, tSPart, tSDone] = await Promise.all(
-      ([["ts"], ["to"], ["ti"], ["tc"], ["ss", 60], ["sd", 60], ["sp", 60], ["sn"]] as const).map(([id, rep]) => schedTicket(fx, id, rep)),
+      ([["ts"], ["to"], ["ti"], ["tc"], ["ss", 60], ["sd", 60], ["sp", 60], ["sn"]] as const).map(([id, rep]) => schedTicket(fx, member.id, id, rep)),
     );
     const steerCmd: RelMsg = { type: "ticket.steer", commandId: "st-1", ticketId: tSteer.id, text: "a" };
     const retryCmd: RelMsg = { type: "ticket.retry", commandId: "rt-1", ticketId: tSteer.id };
@@ -762,7 +760,9 @@ describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Secu
       orchestrator: () => "ok",
     });
     const { hub } = fx;
+    const member = await saveFixtureMember(hub);
     installMockExternalWorker(hub, {
+      confirmSelectedModel: true,
       onRun: async (x) => {
         wCalls += 1;
         if (wCalls === 1) {
@@ -789,7 +789,7 @@ describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Secu
     mo(inspErr, { action: "ticket.inspect", ticketId: "T-9999" });
     has(inspErr.message, "T-9999");
 
-    const t = await hub.dispatchTicket({ commandId: "dp", title: "P", goal: "g", scope: fx.localEnvRoot, role: "coder" });
+    const t = await hub.dispatchTicket({ commandId: "dp", title: "P", goal: "g", scope: fx.localEnvRoot, memberId: member.id });
     await c.wait("hub.tickets", (m) => m.tickets.some((x) => x.id === t.id && x.status === "waiting" && x.waiting?.reason === "coordinator"));
     const pausedEp = (await tk(hub, t.id)).runEpoch;
 
@@ -813,7 +813,7 @@ describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Secu
     mo(await c.cErr("after-cl"), { code: "ticket_stopped", action: "ticket.steer" });
     eq(await hub.hasProcessedCommand("after-cl"), false);
 
-    const t2 = await hub.dispatchTicket({ commandId: "ds", title: "S", goal: "g", scope: fx.localEnvRoot, role: "coder" });
+    const t2 = await hub.dispatchTicket({ commandId: "ds", title: "S", goal: "g", scope: fx.localEnvRoot, memberId: member.id });
     await waitFor(async () => (await tk(hub, t2.id)).status === "running");
     await hub.stopTicket(t2.id, "manual");
     await expect(hub.closeTicket({ ticketId: t2.id, commandId: "ai-cl", originConversationId: 1, kind: "obsolete", reason: "AI" }))
@@ -982,18 +982,21 @@ describe("Durable Chat Interjections & Response Ownership", () => {
 
     const [fg, wk] = [createGate(), createGate()];
     let [rCalls, wStart, wAb, wDone] = [0, false, false, false];
+    let memberId: string;
     const bgCtxs: TranscriptContext[] = [];
     const fx3 = await openHub({
       enableLocalEnv: true,
       respond: async (req, call) => {
         bgCtxs.push(req);
-        if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "B", goal: "w", scope: "d", role: "engineer" });
+        if (++rCalls === 1) return toolTurn("kulo_dispatch", { command_id: "bg-stop", title: "B", goal: "w", scope: "d", member_id: memberId, inline_wait_ms: 0 });
         if (rCalls === 2) await waitGate(fg.promise, call.options?.signal);
         const ab = Boolean(call.options?.signal?.aborted);
         return fauxAssistantMessage(ab ? "" : "done", { stopReason: ab ? "aborted" : "stop" });
       },
     });
+    memberId = (await saveFixtureMember(fx3.hub, "Engineer", "codex")).id;
     installMockExternalWorker(fx3.hub, {
+      confirmSelectedModel: true,
       onRun: async (x) => {
         wStart = true;
         await wk.promise;
@@ -1009,6 +1012,7 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     });
     await fx3.hub.sendUserMessage("run-bg", { requestId: "bg-s" });
     await waitFor(async () => wStart && rCalls === 2 && (await fx3.hub.getBoardSnapshot()).tickets.length === 1, 8_000);
+    expect(Object.values((await snap(fx3.hub, KuloStateDoc))!.tickets)[0]?.memberExecution).toMatchObject({ memberId, mode: "delegated" });
     await fx3.hub.sendUserMessage("keep-sup", { requestId: "bg-k" });
     await fx3.hub.abortForegroundTurn("root");
     eq([(await fx3.hub.getBoardSnapshot()).tickets[0]?.status, wAb], ["running", false]);

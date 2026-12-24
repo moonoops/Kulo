@@ -15,7 +15,8 @@ import { EnvManager } from "@kulo/env";
 import type { ExternalAgentToolHandler } from "../packages/env/src/external-agents.js";
 import {
   ANDROID_TOOL_CATALOG, inspectSensitiveText, redactSensitiveText,
-  type AgentDispatchPolicy, type AgentTaskKind, type AndroidEnvStatus, type ExternalAgentDetection,
+  EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
+  type AgentTaskKind, type AndroidEnvStatus, type ExternalAgentDetection,
   type ExternalAgentKind, type ExternalAgentQuickConnectResult, type ExternalAgentRequest,
   type ExternalAgentResponse, type ExternalAgentRun, type ExternalAgentScanResult,
   type KuloSettingsView, type RolePreset, type SettingsAssistantContext, type TicketRecord,
@@ -29,6 +30,7 @@ import { buildPhilosophyPrompt, buildSettingsPhilosophyPrompt, createOrchestrato
 import { buildExternalAgentPrompt } from "../packages/hub/src/prompts/external-agent.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { SettingsAssistant, SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { buildRecentWorkSnapshot } from "../packages/hub/src/task-boards.js";
 import {
@@ -47,7 +49,8 @@ import {
   createScriptedModels, reportTurn, sendAndWait, textTurn, toolResults, toolTurn,
   waitForTicketStatus, waitForTopicSettled,
 } from "./helpers/hub-harness.js";
-import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
+import { saveFixtureMember } from "./helpers/fixture-member.js";
+import { installMockExternalWorker, mockChatClient } from "./helpers/mock-external-worker.js";
 import { createGate, registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -89,7 +92,7 @@ const extRole = (id: string, kind: ExternalAgentKind, x: Partial<RolePreset> = {
 const [cx, cc] = [(x?: Partial<RolePreset>) => extRole(CX, CX, x), (x?: Partial<RolePreset>) => extRole(CC, CC, x)];
 const pol = (defaultFor: AgentTaskKind[], projectIds?: string[]) => ({ dispatchPolicy: { defaultFor, ...(projectIds ? { projectIds } : {}) } });
 const act = (commandId: string, taskKind: AgentTaskKind = "coding", x: Rec = {}): Action =>
-  ({ name: "kulo_dispatch", args: { command_id: commandId, title: "t", goal: "g", scope: "w", role: "coder", task_kind: taskKind, ...x } });
+  ({ name: "kulo_dispatch", args: { command_id: commandId, title: "t", goal: "g", scope: "w", inline_wait_ms: 0, task_kind: taskKind, ...x } });
 const toolRes = (ctxs: TranscriptContext[], name = "kulo_dispatch") => (ctxs.at(-1) ? allToolResults(ctxs.at(-1)!, name) : []);
 const gates = () => [createGate(), createGate()] as const;
 
@@ -196,7 +199,7 @@ async function hubFixture(opts: {
         }
       } else {
         const text = allUserText(c);
-        const plan = [...opts.plans].reverse().find((p) => text.includes(p.needle));
+        const plan = [...opts.plans].reverse().find((p) => text.includes(`[${p.needle}]`));
         const step = plan?.steps[plan.used ?? 0];
         if (plan && step) {
           plan.used = (plan.used ?? 0) + 1;
@@ -218,7 +221,8 @@ async function hubFixture(opts: {
     },
   });
   const devices = [CA, CB].map((id) =>
-    makeEnvDescriptor({ id, name: id, kind: "reverse-ws", platform: "linux", arch: "x64", rootDir: j(base.dir, id) }),
+    makeEnvDescriptor({ id, name: id, kind: "reverse-ws", platform: "linux", arch: "x64", rootDir: j(base.dir, id),
+      capabilities: ["worker-isolation", "external-agents", EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY] }),
   );
   const em = base.hub.envManager;
   const execution = vi.spyOn(em, "createWorkerExecutionEnv").mockImplementation((_i, cwd) => new NodeExecutionEnv({ cwd }));
@@ -246,7 +250,7 @@ async function hubFixture(opts: {
     }
     if (req.operation === "run") {
       const r = runRes(req.requestId, req.taskId, req.runEpoch, req.binding.kind, {
-        sessionId: req.sessionId ?? `session:${req.taskId}`, state: "running", quiescent: false,
+        sessionId: req.sessionId ?? `session:${req.taskId}`, state: "running", quiescent: false, confirmedModelId: req.modelId,
       });
       runs.set(req.requestId, (r as Extract<ExternalAgentResponse, { type: "run" }>).run);
       return r;
@@ -260,19 +264,25 @@ async function hubFixture(opts: {
   const ready = (n: number) => waitFor(async () => {
     const all = await tickets();
     return all.length === n && all.every((t) => t.status === "ready" && !t.cleanupPending) ? all : false;
-  }, 12_000);
+  }, { timeoutMs: 6_000, diagnose: async () => ({
+    work: (await tickets()).map(t => [t.status, t.latestReport?.summary, t.waiting?.reason]),
+    errors: toolRes(routerContexts).filter(r => "isError" in r && r.isError),
+  }) });
   const idle = (topicId = "root") => waitForTopicSettled(base.hub, topicId, () => true, 8_000);
   const runCalls = () => native.mock.calls.filter((c): c is [string, NativeRun] => c[1].operation === "run");
   const send = base.hub.sendUserMessage.bind(base.hub);
   return {
     ...base, devices, native, execution, routerContexts, tickets, ready, idle, runCalls, send,
-    configureAgent: async (agentId: string, patch: { dispatchPolicy?: AgentDispatchPolicy; modelId?: string }) => {
-      const role = base.hub.getSettingsView().blocks.roles.value[agentId]!;
-      const ac = base.hub.agentConfiguration;
-      const clientId = `p-${agentId}`;
-      let d = await ac.prepare({ clientId, agentId, kind: role.external!.kind, envId: role.external!.envId });
-      d = await ac.probe(clientId, (await ac.updateDraft({ clientId, expectedRevision: d.revision, patch })).revision);
-      return ac.save({ clientId, expectedRevision: d.revision, commandId: `s-${agentId}-${Date.now()}` });
+    saveMember: (kind: typeof CX | typeof CC, envId: string = CA) =>
+      saveFixtureMember(base.hub, kind === CX ? "Codex" : "Claude Code", kind, envId),
+    revokeClient: async (kind: typeof CX | typeof CC, clearVerification = false) => {
+      const id = mockChatClient(kind, CA).id;
+      await base.hub.harness.commit(async tx => {
+        const clients = (await tx.doc(KuloSettingsDoc)).externalClients!;
+        if (clearVerification) delete clients[id]!.verifiedAt;
+        else delete clients[id];
+      }, BG);
+      await base.hub.refreshLiveSettings(BG);
     },
     taskTool: (run: NativeRun, name: string, args: Rec) => taskHandler!({
       envId: run.binding.envId, runId: run.requestId, taskId: run.taskId,
@@ -421,7 +431,7 @@ describe("agent configuration & direct HTTP", () => {
     await rej(f.detect(ds), { code: "agent_device_offline" });
 
     await runSeq([
-      [undefined, "Only for the active Settings -> Agents assistant"],
+      [undefined, "Connect a model source on an authorized computer"],
       ["dsh", "returning success does not prove"], ["grok-bot", "without sending"], ["muse", "distinct from Muse Code"],
     ] as Array<[ExternalAgentKind | undefined, string]>, async ([k, sub]) => has(await f.service.readGuide(k), sub));
     await rej(f.service.readGuide("../../secrets" as never), { code: "unknown_external_agent" });
@@ -473,84 +483,94 @@ describe("agent configuration & direct HTTP", () => {
 });
 
 describe("Hub Agent assignment", () => {
-  it("binds explicit Codex, routes defaults & preserves builtin", async () => {
+  it("binds explicit members and leaves autonomous choices independent of legacy defaults", async () => {
     const f = await hubFixture({
       roles: { [CX]: cx(), [CC]: cc(pol(["coding"])) },
       plans: [{ needle: "named", steps: [act("named-codex", "coding", { goal: "Use builtin coder." })] }],
     });
+    const codex = await f.saveMember(CX);
     const [t] = await f.sendReady("[named] 让 Codex 改。", "named", 1);
-    mo(t, { role: CX, agentAssignment: { agentId: CX, source: "explicit", taskKind: "coding" }, externalExecution: { binding: { kind: CX } } });
+    mo(t, {
+      role: codex.id, agentAssignment: { agentId: codex.id, source: "explicit", taskKind: "coding" },
+      memberExecution: { memberId: codex.id, authorId: "kulo", mode: "delegated" }, externalExecution: { binding: { kind: CX } },
+    });
     const src = await f.hub.harness.commit((tx) => tx.entry(t!.agentAssignment!.sourceEntryId as never), BG);
-    expect(js(src?.data.agentDispatchIntent)).toMatch(/codex/i);
+    eq(src?.data.agentDispatchIntent?.targets, [{ agentId: codex.id, name: codex.name }]);
 
-    const legacy = act("pol-code");
-    delete legacy.args.task_kind;
+    const self = act("pol-code");
+    delete self.args.task_kind;
     const fd = await hubFixture({
       roles: { [CX]: cx(pol(["coding"])), [CC]: cc(pol(["review"])) },
-      plans: [{ needle: "def-c", steps: [legacy] }, { needle: "def-r", steps: [act("pol-rev", "review")] }],
+      plans: [{ needle: "def-c", steps: [self] }, { needle: "def-r", steps: [act("pol-rev", "review")] }],
     });
+    await fd.saveMember(CX);
+    await fd.saveMember(CC);
     await fd.sendReady("[def-c] 实现功能。", "def-c", 1);
-    await fd.sendReady("[def-r] 审查修改。", "def-r", 2);
-    eq(fd.runCalls().map(([, r]) => r.binding.kind), [CX, CC]);
+    const own = await fd.sendReady("[def-r] 审查修改。", "def-r", 2);
+    eq(own.map(t => t.memberExecution?.memberId), ["kulo", "kulo"]);
+    eq(fd.runCalls().length, 0);
 
-    const fp = await hubFixture({ plans: [{ needle: "sc1", steps: [act("p-scoped")] }, { needle: "sc2", steps: [act("p-global")] }] });
+    const scoped = act("p-scoped");
+    const fp = await hubFixture({ plans: [{ needle: "sc1", steps: [scoped] }, { needle: "sc2", steps: [act("p-global", "review", { workspace_mode: "read_only" })] }] });
     const mkProj = (id: string, name: string) => fp.hub.projects.create({ commandId: id, name, deviceId: CA, workspaceDir: j(fp.dir, id) });
     const [p1, p2] = [await mkProj("p1", "S"), await mkProj("p2", "G")];
-    await fp.configureAgent(CX, pol(["coding"]));
-    await fp.configureAgent(CC, pol(["coding"], [p1.id]));
-    fp.native.mockClear();
+    const selected = await fp.saveMember(CC);
+    scoped.args.member_id = selected.id;
     const [top1, top2] = [await fp.hub.createTopic("S", BG, p1.id), await fp.hub.createTopic("G", BG, p2.id)];
     await fp.sendReady("[sc1] 改项目。", "sc1", 1, top1.id);
-    const ts = await fp.sendReady("[sc2] 改另一项目。", "sc2", 2, top2.id);
+    const ts = await fp.sendReady("[sc2] 审查另一项目。", "sc2", 2, top2.id);
     hasAll(ts, [
-      expect.objectContaining({ commandId: "p-scoped", projectId: p1.id, role: CC }),
-      expect.objectContaining({ commandId: "p-global", projectId: p2.id, role: CX }),
+      expect.objectContaining({ commandId: "p-scoped", projectId: p1.id, role: selected.id }),
+      expect.objectContaining({ commandId: "p-global", projectId: p2.id, role: "kulo" }),
     ]);
 
     const ordPrompts = ["普通任务：整理说明。", "介绍：\n> 让 Codex 修复\n\n```text\n让 Codex 修改\n```", "请解释 `codex app-server` 命令。"];
     const fo = await hubFixture({ plans: ordPrompts.map((_, i) => ({ needle: `ord${i}`, steps: [act(`ord-${i}`, "writing")] })) });
+    await fo.saveMember(CX);
     await runSeq(ordPrompts, async (content, i) => {
-      await fo.send(`[ord${i}] ${content}`, { requestId: `ord-${i}` });
-      await fo.expectRejected(i + 1, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除|外部智能体/);
+      const work = await fo.sendReady(`[ord${i}] ${content}`, `ord-${i}`, i + 1);
+      expect(work.every(t => t.memberExecution?.memberId === "kulo")).toBe(true);
     });
     eq(fo.runCalls().length, 0);
   });
 
   it.each([
-    ["offline", /离线|offline/i], ["disabled", /停用|禁用|disabled/i],
-    ["unverified", /验证|verif/i], ["missing", /未配置|不存在|找不到|尚未接入|not configured|not.*found/i],
-  ] as const)("refuses unavailable Codex (%s)", async (avail, reasonRx) => {
-    const codex = cx(avail === "disabled" ? { enabled: false } : avail === "unverified" ? { external: { kind: CX, envId: CA } } : {});
+    ["offline", /离线/], ["revoked", /连接不可用/],
+    ["unverified", /验证|连接不可用/], ["missing", /未找到指定的成员/],
+  ] as const)("refuses unavailable Codex (%s) without using a same-name legacy role", async (avail, reasonRx) => {
     const f = await hubFixture({
-      roles: { ...(avail === "missing" ? {} : { [CX]: codex }), [CC]: cc() },
+      roles: { [CX]: cx(pol(["coding"])), [CC]: cc() },
       plans: [{ needle: "unav", steps: [act("u1"), act("u2", "coding", { goal: "use builtin coder" })] }],
     });
-    if (avail === "offline") {
-      f.devices[0]!.online = false;
-    }
+    if (avail !== "missing") await f.saveMember(CX);
+    if (avail === "offline") f.devices[0]!.online = false;
+    if (avail === "revoked" || avail === "unverified") await f.revokeClient(CX, avail === "unverified");
     await f.send("[unav] 让 Codex 改。", { requestId: `u-${avail}` });
-    await f.expectRejected(2, /codex/i);
-    expect(js(toolRes(f.routerContexts))).toMatch(reasonRx);
+    await f.expectRejected(2, reasonRx);
   });
 
-  it("refuses ambiguous candidates, resumes bound, relays & blocks queued", async () => {
-    await runSeq(["explicit", "default"] as const, async (mode) => {
-      const p = mode === "default" ? pol(["coding"]) : {};
-      const fa = await hubFixture({
-        roles: { c1: extRole("c1", CX, p), c2: extRole("c2", CX, { ...p, external: { kind: CX, envId: CB, verifiedAt: 1_700_000_000_000 } }) },
-        plans: [{ needle: "amb", steps: [act("amb")] }],
-      });
-      await fa.send(mode === "explicit" ? "[amb] 让 Codex 改。" : "[amb] 帮我改。", { requestId: `a-${mode}` });
-      await fa.expectRejected(1, /多个|不唯一|歧义|冲突|ambig|明确/i);
+  it("prevents duplicate member names and ignores ambiguity among old role defaults", async () => {
+    const policy = pol(["coding"]);
+    const fa = await hubFixture({
+      roles: { c1: extRole("c1", CX, policy), c2: extRole("c2", CX, { ...policy, external: { kind: CX, envId: CB, verifiedAt: 1_700_000_000_000 } }) },
+      plans: [{ needle: "amb", steps: [act("amb")] }],
     });
+    await fa.saveMember(CX);
+    await rej(fa.saveMember(CX, CB), { code: "agent_name_in_use" });
+    const [t] = await fa.sendReady("[amb] 帮我改。", "amb", 1);
+    mo(t, { memberExecution: { memberId: "kulo", mode: "self" } });
+    eq(fa.runCalls().length, 0);
+  });
 
-    const fr = await hubFixture({ plans: [{ needle: "rel", steps: [act("r1")] }], relayAction: act("r2", "review", { role: "coder" }) });
+  it("resumes bound members, rejects relay duplicates and blocks revoked queued work", async () => {
+    const fr = await hubFixture({ plans: [{ needle: "rel", steps: [act("r1")] }], relayAction: act("r2", "review") });
+    const bound = await fr.saveMember(CX);
     await fr.send("[rel] 让 Codex 改并核实。", { requestId: "rel" });
     // A relay can steer the original delegation, but cannot create a second task for rework.
     const reviews = await waitFor(() => toolRes(fr.routerContexts).length === 2 && toolRes(fr.routerContexts));
     expect(reviews[1]).toMatchObject({ isError: true });
     expect(js(reviews[1])).toMatch(/rework_same_ticket|原委托内追加要求/);
-    expect(await fr.ready(1)).toMatchObject([{ role: CX, commandId: "r1" }]);
+    expect(await fr.ready(1)).toMatchObject([{ role: bound.id, commandId: "r1" }]);
     expect(fr.runCalls()).toHaveLength(1);
 
     let tid = "";
@@ -558,6 +578,8 @@ describe("Hub Agent assignment", () => {
     const fb = await hubFixture({
       plans: [{ needle: "b1", steps: [act("b1")] }, { needle: "b2", steps: [() => steer("s1")] }, { needle: "b3", steps: [() => steer("s2")] }],
     });
+    await fb.saveMember(CX);
+    await fb.saveMember(CC);
     tid = (await fb.sendReady("[b1] 让 Codex 改。", "b1", 1))[0]!.id;
     await fb.send("[b2] 继续原任务。", { requestId: "b2" });
     await waitFor(() => fb.runCalls().length === 2, 10_000);
@@ -566,26 +588,31 @@ describe("Hub Agent assignment", () => {
     eq(fb.runCalls()[1]?.[1].sessionId, fb.runCalls()[0]?.[1].sessionId ?? `session:${tid}`);
     await fb.send("[b3] 让 Claude Code 接着处理。", { requestId: "b3" });
     await waitFor(() => toolRes(fb.routerContexts, "kulo_steer").length === 2);
-    expect(js(toolRes(fb.routerContexts, "kulo_steer"))).toMatch(/agent_binding_conflict|绑定|固定由|更换执行者|换.*智能体|another.*agent/i);
+    const conflict = toolRes(fb.routerContexts, "kulo_steer")[1];
+    mo(conflict, { isError: true });
+    expect(js(conflict)).toMatch(/原任务不同|更换执行者/);
+    eq(fb.runCalls().length, 2);
 
     const held = new Set<ExternalAgentKind>([CX]);
     const fq = await hubFixture({
       maxConcurrentWorkers: 1, holdNative: held,
       plans: [{ needle: "q1", steps: [act("slot-1")] }, { needle: "q2", steps: [act("slot-2")] }],
     });
+    await fq.saveMember(CX);
+    await fq.saveMember(CC);
     await fq.send("[q1] 让 Codex 改。", { requestId: "q1" });
     await waitFor(() => fq.runCalls().length === 1);
     await fq.idle();
     await fq.send("[q2] 让 Claude Code 改。", { requestId: "q2" });
     await waitFor(async () => (await fq.tickets()).find((t) => t.commandId === "slot-2")?.status === "queued");
     await fq.idle();
-    no((await fq.configureAgent(CC, { modelId: "new-unverified" })).enabled);
+    await fq.revokeClient(CC);
     held.clear();
     await waitFor(async () => {
       const ts = await fq.tickets();
       return ts.find((t) => t.commandId === "slot-1")?.status === "ready" && ts.find((t) => t.commandId === "slot-2")?.status === "waiting";
     }, 10_000);
-    expect(js((await fq.tickets()).find((t) => t.commandId === "slot-2")!.latestReport)).toMatch(/停用|验证|配置.*改变/);
+    expect(js((await fq.tickets()).find((t) => t.commandId === "slot-2")!.latestReport)).toMatch(/连接|授权|验证|配置.*改变/);
   });
 
   it("handles followUp binding, policy race, collab & device scope", async () => {
@@ -600,6 +627,8 @@ describe("Hub Agent assignment", () => {
         await rel1.promise;
       },
     });
+    const first = await fi.saveMember(CX);
+    await fi.saveMember(CC);
     await fi.send("[inf1] 让 Codex 改。", { requestId: "inf1" });
     await ent1.promise;
     await fi.send("[inf2] 让 Claude Code 改。", { requestId: "inf2", whenBusy: "followUp" });
@@ -607,12 +636,13 @@ describe("Hub Agent assignment", () => {
     rel1.resolve();
     const [ft] = await fi.ready(1);
     const src = await fi.hub.harness.commit((tx) => tx.entry(ft!.agentAssignment!.sourceEntryId as never), BG);
-    is(ft?.role, CX);
+    is(ft?.memberExecution?.memberId, first.id);
     ok(src?.data.text.includes("inf1"));
     no(src?.data.text.includes("inf2"));
 
     const [ent2, rel2] = gates();
     const fr = await hubFixture({ roles: { [CX]: cx(pol(["coding"])), [CC]: cc() }, plans: [{ needle: "race", steps: [act("race")] }] });
+    await fr.saveMember(CX);
     const proj = await fr.hub.projects.create({ commandId: "pr", name: "Race", deviceId: CA, workspaceDir: j(fr.dir, "pr") });
     const top = await fr.hub.createTopic("Race", BG, proj.id);
     const authSpy = vi.mocked(fr.hub.envManager.authorizeProjectDirectory);
@@ -624,12 +654,12 @@ describe("Hub Agent assignment", () => {
       }
       return origAuth(e, i);
     });
-    await fr.send("[race] 实现项目。", { topicId: top.id, requestId: "race" });
+    await fr.send("[race] 让 Codex 实现项目。", { topicId: top.id, requestId: "race" });
     await ent2.promise;
-    await fr.configureAgent(CX, pol(["review"]));
+    await fr.revokeClient(CX);
     rel2.resolve();
     await waitFor(() => toolRes(fr.routerContexts).length === 1);
-    expect(js(toolRes(fr.routerContexts))).toMatch(/派单期间|承接范围.*改变|配置.*改变|重新指派|内置 Coding Worker 已在 Kulo 0\.2\.0 移除/);
+    expect(js(toolRes(fr.routerContexts))).toMatch(/派单期间|连接不可用|配置.*改变|重新指派|授权已变化/);
     eq(await fr.tickets(), []);
 
     const held = new Set<ExternalAgentKind>([CX]);
@@ -637,24 +667,28 @@ describe("Hub Agent assignment", () => {
       maxConcurrentWorkers: 1, holdNative: held, roles: { [CX]: cx({ allowSubagents: true }), [CC]: cc() },
       plans: [{ needle: "collab", steps: [act("cp")] }],
     });
+    await fc.saveMember(CX);
+    const claude = await fc.saveMember(CC);
     await fc.send("[collab] 让 Codex 改。", { requestId: "collab" });
     await waitFor(() => fc.runCalls().length === 1);
     const pRun = fc.runCalls()[0]![1];
-    mo(await fc.taskTool(pRun, "kulo_request_collaboration", { request_id: "ch1", agent_id: CC, goal: "Review" }), { requiresParentYield: true });
+    await rej(fc.taskTool(pRun, "kulo_request_collaboration", { request_id: "ch1", agent_id: claude.id, goal: "Review" }),
+      { code: "external_collaboration_disabled" });
     held.clear();
-    const ct = await fc.ready(2);
-    mo(ct.find((t) => t.parentTicketId === pRun.taskId), { role: CC, agentAssignment: { agentId: CC, source: "manual" } });
-    eq(fc.runCalls().map(([, r]) => r.binding.kind), [CX, CC]);
+    const ct = await fc.ready(1);
+    eq(ct[0]!.id, pRun.taskId);
+    eq(fc.runCalls().map(([, r]) => r.binding.kind), [CX]);
 
     const fdev = await hubFixture({
       workerEnvIds: [CA, CB], roles: { [CX]: cx(pol(["coding"])) },
       plans: [{ needle: "mdev", steps: [act("d-bad", "coding", { env_id: CB })] }, { needle: "udev", steps: [act("d-ok", "coding", { env_id: CB })] }],
     });
-    await fdev.send("[mdev] 改代码。", { requestId: "mdev" });
+    await fdev.saveMember(CX);
+    await fdev.send("[mdev] 让 Codex 改代码。", { requestId: "mdev" });
     await fdev.expectRejected(1, /codex|computer-a|绑定.*设备|agent.*device/i);
     await fdev.idle();
-    await fdev.send("[udev] 在选定设备改代码。", { requestId: "udev", targetDeviceId: CB });
-    await fdev.expectRejected(2, /内置 Coding Worker 已在 Kulo 0\.2\.0 移除|外部智能体/);
+    await fdev.send("[udev] 让 Codex 在选定设备改代码。", { requestId: "udev", targetDeviceId: CB });
+    await fdev.expectRejected(2, /绑定.*设备|目标设备/);
     eq(fdev.runCalls().length, 0);
 
     const cbExtRole = extRole("c2", CX, { external: { kind: CX, envId: CB, verifiedAt: 1_700_000_000_000 }, ...pol(["coding"]) });
@@ -662,9 +696,10 @@ describe("Hub Agent assignment", () => {
       workerEnvIds: [CA, CB], roles: { c2: cbExtRole },
       plans: [{ needle: "udev-cb", steps: [act("d-cb", "coding", { env_id: CB })] }],
     });
-    await fdevCb.send("[udev-cb] 在选定设备改代码。", { requestId: "udev-cb", targetDeviceId: CB });
+    const second = await fdevCb.saveMember(CX, CB);
+    await fdevCb.send("[udev-cb] 让 Codex 在选定设备改代码。", { requestId: "udev-cb", targetDeviceId: CB });
     const [dt] = await fdevCb.ready(1);
-    eq([dt?.role, dt?.envId], ["c2", CB]);
+    eq([dt?.memberExecution?.memberId, dt?.envId], [second.id, CB]);
   });
 });
 
@@ -818,12 +853,10 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     const [seenMain, seenSet]: string[][][] = [[], []];
     const extReqs: Array<{ taskId: string; enabledMcpTools?: string[]; developerInstructions?: string }> = [];
     let [phase, dispPaused] = [0, false];
-    const { roles: mockRoles, externalClients: mockClients } = defaultMockRolesAndClients();
-    mockRoles.coder = { ...mockRoles.coder!, dispatchPolicy: undefined };
     const fx = await createHubFixture({
       provider: "surf-t", modelId: "m1", withTitleRouter: true, enableLocalEnv: true,
       config: {
-        roles: mockRoles, externalClients: mockClients,
+        roles: {}, externalClients: {},
       },
       respond: (req) => {
         const offered = [...collectContextTools(req)];
@@ -835,13 +868,14 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
         return [
           toolTurn("tool_search", { query: "读取设置 修改设置", limit: 3 }),
           toolTurn("kulo_settings_read", { section: "workers" }),
-          toolTurn("kulo_settings_update", { block: "executor", changes: '{"maxSubagentsPerTicket":5}', title: "cap" }),
+          toolTurn("kulo_settings_update", { block: "executor", changes: '{"maxConcurrentWorkers":5}', title: "cap" }),
           textTurn("updated"),
           toolTurn("kulo_skill_read", { id: "diagram-design" }),
         ][phase++] ?? textTurn("mounted");
       },
     });
     const { hub } = fx;
+    const member = await saveFixtureMember(hub);
     installMockExternalWorker(hub, {
       onRun: async (run) => {
         extReqs.push({
@@ -862,7 +896,7 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     });
     await sendAndWait(hub, "cap 5");
     await hub.memoryRuntime.builtinMemory.setEnabled(false, 1, BG);
-    is(hub.getSettingsView().blocks.executor.value.maxSubagentsPerTicket, 5);
+    is(hub.getSettingsView().blocks.executor.value.maxConcurrentWorkers, 5);
     hasNone(seenMain[0], ["kulo_settings_read"]);
 
     await sendAndWait(hub, "diagram");
@@ -879,8 +913,8 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     });
     no(seenSet[0].includes("kulo_device_invite"));
 
-    const { card: disp } = await createProjectAndDispatch(hub, j(fx.dir, "proj"), { tag: "sync", role: "coder" });
-    const ug = await hub.dispatchTicket({ commandId: "w-ug", title: "U", goal: "w", scope: "r", role: "coder", executeAt: "2099-01-01T00:00:00Z" });
+    const { card: disp } = await createProjectAndDispatch(hub, j(fx.dir, "proj"), { tag: "sync", memberId: member.id });
+    const ug = await hub.dispatchTicket({ commandId: "w-ug", title: "U", goal: "w", scope: "r", memberId: member.id, executeAt: "2099-01-01T00:00:00Z" });
     await Promise.all([waitForTicketStatus(hub, disp.id, "waiting"), waitForTicketStatus(hub, ug.id, "waiting")]);
     no((extReqs[0]?.enabledMcpTools ?? []).includes("kulo_memory_recall"));
 
@@ -896,12 +930,12 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     const projDir2 = j(fx.dir, "proj2");
     fs.mkdirSync(projDir2, { recursive: true });
     const proj = await hub.projects.create({ commandId: "p-mem2", name: "Proj-mem2", deviceId: "local", workspaceDir: projDir2 });
-    const disp2 = await hub.dispatchTicket({ commandId: "w-p2", title: "P2", goal: "g", scope: "s", role: "coder", projectId: proj.id });
-    const stand2 = await hub.dispatchTicket({ commandId: "w-s2", title: "S2", goal: "g", scope: "s", role: "coder" });
+    const disp2 = await hub.dispatchTicket({ commandId: "w-p2", title: "P2", goal: "g", scope: "s", memberId: member.id, projectId: proj.id });
+    const stand2 = await hub.dispatchTicket({ commandId: "w-s2", title: "S2", goal: "g", scope: "s", memberId: member.id });
     await Promise.all([waitForTicketStatus(hub, disp2.id, "ready"), waitForTicketStatus(hub, stand2.id, "ready")]);
     const p2Req = extReqs.find((r) => r.taskId === disp2.id)!;
     const s2Req = extReqs.find((r) => r.taskId === stand2.id)!;
-    eq([(p2Req.enabledMcpTools ?? []).includes("kulo_memory_recall"), (s2Req.enabledMcpTools ?? []).includes("kulo_memory_recall")], [true, false]);
+    eq([(p2Req.enabledMcpTools ?? []).includes("kulo_memory_recall"), (s2Req.enabledMcpTools ?? []).includes("kulo_memory_recall")], [false, false]);
 
     await hub.steerTicket({ commandId: "w-res", ticketId: disp.id, text: "go" });
     await waitForTicketStatus(hub, disp.id, "ready");
@@ -920,12 +954,10 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
 
     let phase = 0;
     const seen: string[][] = [];
-    const { roles: recRoles, externalClients: recClients } = defaultMockRolesAndClients();
-    recRoles.coder = { ...recRoles.coder!, dispatchPolicy: undefined };
     const { hub } = await createHubFixture({
       provider: "rec-t", modelId: "m1", withTitleRouter: true, enableLocalEnv: true,
       config: {
-        roles: recRoles, externalClients: recClients,
+        roles: {}, externalClients: {},
         customization: { repoRoot: useTempDir("kulo-rc-") } as never,
         model: { compaction: { enabled: true, reserveTokens: 256, keepRecentTokens: 120, backgroundTokens: 50_000 } },
       },
@@ -934,6 +966,7 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
         return ++phase === 1 ? toolTurn("tool_search", { query: "深色模式 外观", limit: 2 }) : textTurn(`P${phase} ${"padding content. ".repeat(80)}`);
       },
     });
+    const member = await saveFixtureMember(hub);
     installMockExternalWorker(hub);
     vi.spyOn(hub.voice, "snapshot").mockResolvedValue({
       asr: { enabled: false, status: "not_installed" },
@@ -983,7 +1016,7 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
     }).filter((t) => t.deferred);
     await score("and", androidPool as typeof orchPool, AND_BENCH);
     const tk = await hub.dispatchTicket({
-      commandId: "and-pool", title: "A", goal: "g", scope: "s", role: "coder", envId: "phone-recall", executionDomain: "android",
+      commandId: "and-pool", title: "A", goal: "g", scope: "s", memberId: member.id, envId: "phone-recall", executionDomain: "android",
     });
     mo(await waitForTicketStatus(hub, tk.id, "ready"), { executionDomain: "android", androidDeviceIds: ["phone-recall"] });
 
@@ -1119,12 +1152,14 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
       getEnvs: () => [makeEnvDescriptor({ id: "local", name: "MacBook", online, capabilities: ["worker-isolation"] }), { ...makeAndroid("android-1", [], paused, "Pixel"), online, capabilities: [] }],
       getMemoryConfig: () => resolveHubConfig({}).memory,
     });
-    const [envS, roleS] = [sections.find((s) => s.key === "kulo_envs")!, sections.find((s) => s.key === "kulo_roles")!];
+    const envS = sections.find((s) => s.key === "kulo_envs")!;
+    expect(sections.some(s => s.key === "kulo_roles")).toBe(false);
     const rIn = { conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as any;
-    const [e1, r1] = [await envS.render(rIn, BG), await roleS.render(rIn, BG)];
+    const e1 = await envS.render(rIn, BG);
+    expect(String(e1)).not.toContain("codex_peer");
     online = false;
     paused = true;
-    eq([await envS.render(rIn, BG), await roleS.render(rIn, BG), /\| Status \||android \(paused\)/.test(e1)], [e1, r1, false]);
+    eq([await envS.render(rIn, BG), /\| Status \||android \(paused\)/.test(e1)], [e1, false]);
 
     const rwSt = {
       tickets: { t1: { id: "t1", commandId: "c1", title: "R", goal: "R", scope: "p", status: "queued", role: "coder", envId: "local", workspaceDir: "/r", workerConversationId: 100, runEpoch: 1, createdAt: 10, updatedAt: 10 } as TicketRecord },
@@ -1194,8 +1229,8 @@ describe("Tool Step Summary, Prompt Budgets, Prefix Stability & OpenAI Responses
         eq(["supportsStrictMode" in (model.compat ?? {}), "strict" in tool], [false, false]);
       });
     });
-    const callArgs = { command_id: "once", title: "t", goal: "g", scope: "s", role: "antigravity", task_kind: "coding", env_id: "local" };
+    const callArgs = { command_id: "once", title: "t", goal: "g", scope: "s", member_id: "member-1", task_kind: "coding", env_id: "local" };
     await dTool.execute(callArgs as never, { callId: "c1", conversationId: 1, taskId: 1 } as unknown as ToolExecutionApi, BG);
-    eq([dispatchTicket.mock.calls.length, dispatchTicket.mock.calls[0]![0]], [1, expect.objectContaining({ executeAt: undefined, repeatEverySeconds: undefined, thinkingLevel: undefined })]);
+    eq([dispatchTicket.mock.calls.length, dispatchTicket.mock.calls[0]![0]], [1, expect.objectContaining({ executeAt: undefined, repeatEverySeconds: undefined, memberId: "member-1" })]);
   });
 });

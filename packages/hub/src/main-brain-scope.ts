@@ -3,7 +3,7 @@ import path from "node:path";
 import * as P from "@kulo/protocol";
 
 export class MainBrainScopeError extends Error {}
-export type MainBrainTopicMeta = Partial<Pick<P.TopicSummary, "projectId" | "targetDeviceId" | "archived" | "deletedAt" | "conversationId">>;
+export type MainBrainTopicMeta = Partial<Pick<P.TopicSummary, "id" | "collaboration" | "projectId" | "targetDeviceId" | "archived" | "deletedAt" | "conversationId">>;
 interface ScopeReader {
   getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
   listProjects?: () => Promise<P.ProjectView[]>;
@@ -55,6 +55,15 @@ export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid:
     }
   }
   const projectScope = project ? projectScopeKey(project) : undefined;
+  if (meta.collaboration && meta.id !== "root") {
+    const linked = (meta.collaboration.directories ?? []).map(ref => {
+      const p = projects.find(item => item.id === ref.projectId);
+      if (!p || p.grantRevision !== ref.grantRevision || p.error || !hasValidProjectGrant(p)) throw new MainBrainScopeError(changed);
+      return p;
+    });
+    if (project && !linked.includes(project)) linked.unshift(project);
+    return { topicMeta, project, projectScope, projects: linked };
+  }
   return { topicMeta, project, projectScope, projects: project ? [project] : projects.filter((p) => p.dataPolicy === undefined) };
 }
 

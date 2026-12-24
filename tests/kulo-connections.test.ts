@@ -20,7 +20,7 @@ import { COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
   disconnectComposioAccount, generateComposioUserId, listComposioAccounts, } from "../packages/hub/src/composio-bridge.js";
 import { handleComposioRoutes } from "../packages/hub/src/http/voice-assistant-connections-routes.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn,
+import { configureFauxBackground, createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn,
 } from "./helpers/hub-harness.js";
 import { createTestVault, makeApiKeyCred, makeConnection, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import { createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeFile, writeJson,
@@ -591,7 +591,7 @@ describe("connection credential ingress & HTTP boundary", () => {
     const f = await createHubFixture({
       prefix: "ki-", provider: "conn-ing", modelId: "test", withTitleRouter: true, enableLocalEnv,
       respond: (t) => {
-        const s = js(t.messages);
+        const s = js({ systemPrompt: t.systemPrompt, messages: t.messages });
         requests.push(s);
         if (s.includes("Generate a concise noun-phrase title for this Kulo conversation")) {
           titles += 1;
@@ -632,6 +632,7 @@ describe("connection credential ingress & HTTP boundary", () => {
     const pw = "ing-pw-57218";
     const f = await ingressFx();
     const { hub: h, mgr: m } = f;
+    await configureFauxBackground(h, "conn-ing", "test");
     const sa = h.settingsAssistant;
     const vals = ["ing-t1", "ing-s2", "ing-k3"];
     const cMsg = `请保存这组「星云网关」凭据：\n凭据类型：自定义签名\n租户代号=${vals[0]}\n签名种子=${vals[1]}\n交换票据=${vals[2]}`;

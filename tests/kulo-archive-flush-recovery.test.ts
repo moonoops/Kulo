@@ -4,8 +4,57 @@ import { expect, it, vi } from "vitest";
 import { BuiltinMemoryDoc } from "../packages/hub/src/builtin-memory-service.js";
 import { MEMORY_FLUSH_TASK_NAME } from "../packages/hub/src/memory-flush.js";
 import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
+
+it("resumes an archive at the original cursor after background off, lost auth and a timeout", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => '{"items":[]}' });
+    const { harness, rootConversation, memoryRuntime, _rt: { models } } = hub;
+    const cid = rootConversation.id, key = String(cid);
+    const send = vi.spyOn(models, "completeSimple");
+    const target = await rootConversation.commit(async (tx) => {
+      (await tx.doc(BuiltinMemoryDoc)).enabled = true;
+      return Number((await tx.appendEntry(UserEntry, cid, {
+        model: [{ role: "user", content: "Remember my preference for concise replies.", timestamp: Date.now() }],
+      })).id);
+    }, bg);
+    const waitForTask = async (status: "sleeping" | "terminal") => {
+      for (let i = 0; i < 300; ++i) {
+        const page = await harness.commit((tx) => tx.scanTasks({ conversationId: cid, kind: MEMORY_FLUSH_TASK_NAME }, 2), bg);
+        const state = page.items[0]?.state;
+        if (state?.status === status && (state.status !== "sleeping" || state.until > Date.now())) return state;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw Error(`Expected the archive task to be ${status}`);
+    };
+    const cursor = async () => (await harness.snapshot(KuloWorkingMemoryDoc, bg))!.cursors[key]!;
+    const resume = async () => {
+      const state = await waitForTask("sleeping");
+      const pending = await cursor();
+      expect(pending).toMatchObject({ lastFlushedEntryId: 0, pendingTargetMaxEntryId: target, pendingTrigger: "archive" });
+      expect(pending.consecutiveFlushFailures).toBeUndefined();
+      if (state.status !== "sleeping") throw Error("archive task did not pause");
+      vi.setSystemTime(state.until + 1);
+      harness.resume();
+    };
+    expect(await memoryRuntime.scheduleForArchive(Number(cid), target, bg)).toBe("scheduled");
+    await waitForTask("sleeping");
+    await configureFauxBackground(hub);
+    vi.spyOn(models, "checkAuth").mockResolvedValueOnce(undefined);
+    await resume();
+    await waitForTask("sleeping");
+    expect(send).not.toHaveBeenCalled();
+    send.mockRejectedValueOnce(new Error("timeout"));
+    await resume();
+    await resume();
+    await waitForTask("terminal");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((await cursor()).lastFlushedEntryId).toBe(target);
+    expect((await cursor()).pendingTargetMaxEntryId).toBeUndefined();
+  } finally { vi.useRealTimers(); }
+});
 
 it.each([true, false])("bounds pending archive recovery with built-in memory enabled=%s", async (enabled) => {
   const { hub } = await createHubFixture({ enableLocalEnv: false });

@@ -28,13 +28,13 @@ function makeController(bots: P.PersonalBridgeAccountView[] = []): PersonalBotsC
 }
 
 describe("Third-party Personal Agents UI", () => {
-  it("renders a unified list with Add button and empty state instead of a permanent preset card grid", () => {
+  it("renders a compact connection list with separate management menus and an empty state", () => {
     const emptyHtml = renderToStaticMarkup(
       <PersonalBotsModule connected controller={makeController([])} />,
     );
-    expect(emptyHtml).toContain("Personal Agent 列表");
-    expect(emptyHtml).toContain("添加");
-    expect(emptyHtml).toContain("暂无已添加的第三方 Personal Agent");
+    expect(emptyHtml).toContain("第三方 Agent");
+    expect(emptyHtml).toContain("连接");
+    expect(emptyHtml).toContain("尚未连接第三方 Agent");
     expect(emptyHtml).toContain("高级网络选项");
     expect(emptyHtml).not.toContain("kulo-personal-bot-grid");
 
@@ -62,7 +62,7 @@ describe("Third-party Personal Agents UI", () => {
         ])}
       />,
     );
-    for (const label of ["Spark 晨报助手", "已连接", "连接信息", "编辑", "移除", "高级网络选项"]) {
+    for (const label of ["管理 Spark 晨报助手", "已连接", "Gemini Agent", "每天 8 点同步 Gmail 摘要", "高级网络选项"]) {
       expect(listHtml).toContain(label);
     }
     expect(listHtml).not.toContain("kulo-personal-bot-grid");

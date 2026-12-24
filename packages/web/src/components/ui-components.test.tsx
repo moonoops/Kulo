@@ -4,7 +4,10 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { KULO_ICONS } from "../kulo-icons";
 import { CatAvatar, catFrameStyle } from "./cat-avatar";
-import { ANIMAL_AVATARS, ANIMAL_AVATARS_BY_STYLE, CAT_APPEARANCES as CATS, CAT_NATIVE_FRAME_SIZE as NATIVE, getCatAppearanceCrop as crop } from "./cat-catalog";
+import {
+  ANIMAL_AVATARS, applyServerAvatarCatalog, CAT_APPEARANCES as CATS, CAT_NATIVE_FRAME_SIZE as NATIVE,
+  getCatAppearanceCrop as crop, PICKER_CAT_APPEARANCES as PICKER_CATS, resetAvatarCatalogForTests,
+} from "./cat-catalog";
 import { CAT_REACTION_MS, CAT_SUCCESS_MS, catAppearanceForState as look, catMotion as motion, createCatAnimationLoop as animLoop, type CatState } from "./cat-motion";
 import { CatPicker } from "./cat-picker";
 import * as prefs from "./cat-preferences";
@@ -128,7 +131,9 @@ it("cat preferences storage & tab sync", async () => {
   expect(() => a3.saveCatPreferences({ appearance: "data:image/png;base64,abc" } as never)).toThrow(TypeError);
   expect(s3.st.setItem).not.toHaveBeenCalled();
   expect(a3.saveCatPreferences({ appearance: "paper-capybara" })).toBe(true);
-  eq(a3.getCatPreferences(), pref("paper-capybara", true, null));
+  eq(a3.getCatPreferences(), pref("capybara", true, null));
+  expect(a3.saveCatPreferences({ appearance: "grok-bot" })).toBe(true);
+  eq(a3.getCatPreferences(), pref("grok-bot", true, null));
   expect(a3.saveCatPreferences({ appearance: "/api/uploads/att_avatar_001" })).toBe(true);
   eq(a3.getCatPreferences(), pref("/api/uploads/att_avatar_001", true, null));
 });
@@ -187,20 +192,42 @@ it("cat avatar crops, image picker & device identity", () => {
   const html = pk();
   const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
   const choiceBtns = btns.filter((b) => b.includes("kulo-cat-picker-choice"));
-  eq(choiceBtns.length, 24);
-  ok(html, ["黑猫", "纸绘", "水彩", "粘土", "上传头像"], ["palette", "跟随状态", 'role="switch"']);
+  eq(choiceBtns.length, PICKER_CATS.length + ANIMAL_AVATARS.length);
+  ok(html, ["上传头像", 'aria-label="土拨鼠"', 'aria-label="卡皮巴拉"', 'aria-label="胶囊机"'], ["纸绘", "水彩", "粘土", 'role="tablist"', "palette", "跟随状态", 'role="switch"']);
   ok(btns[0]!, ['aria-label="更换 Kulo 形象"']);
   const checked = btns.filter((button) => button.includes("kulo-cat-picker-check"));
   expect(checked).toHaveLength(1);
   ok(checked[0]!, ['aria-pressed="true"', KULO_ICONS.check], ["button--secondary"]);
-  CATS.forEach((a) => ok(choiceBtns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
+  PICKER_CATS.forEach((a) => ok(choiceBtns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
     [DA(a.id), `aria-pressed="${a.id === "programmer"}"`, AF],));
 
+  // Legacy preset id highlights its canonical tile in the single unified grid
   setP("paper-capybara");
-  const paperHtml = pk();
-  const paperChoices = (paperHtml.match(/<button\b[\s\S]*?<\/button>/g) ?? []).filter((b) => b.includes("kulo-cat-picker-choice"));
-  eq(paperChoices.length, ANIMAL_AVATARS_BY_STYLE.paper.length);
-  ok(paperChoices.find((b) => b.includes('aria-label="水豚"'))!, [DA("paper-capybara"), 'aria-pressed="true"', "kulo-cat-picker-check"]);
+  const legacyHtml = pk();
+  const legacyChoices = (legacyHtml.match(/<button\b[\s\S]*?<\/button>/g) ?? []).filter((b) => b.includes("kulo-cat-picker-choice"));
+  eq(legacyChoices.length, PICKER_CATS.length + ANIMAL_AVATARS.length);
+  ok(legacyChoices.find((b) => b.includes('aria-label="卡皮巴拉"'))!, [DA("capybara"), 'aria-pressed="true"', "kulo-cat-picker-check"]);
+
+  // Server-driven catalog override renders freshly added server avatar without rebuilding
+  applyServerAvatarCatalog({
+    version: "srv-v9",
+    defaultUserAvatar: "server-dragon",
+    pickerCatIds: ["sunglasses"],
+    legacyAliases: {},
+    avatars: [{
+      id: "server-dragon",
+      style: "character",
+      labelZh: "小飞龙",
+      labelEn: "Dragon",
+      url: "/api/avatars/assets/server-dragon/abcdef123456",
+      sha256: "abcdef123456".padEnd(64, "0"),
+      bytes: 2048,
+    }],
+  }, '"avatar-cat-srv-v9"');
+  setP("server-dragon");
+  const srvHtml = pk();
+  ok(srvHtml, ['aria-label="小飞龙"', "/api/avatars/assets/server-dragon/abcdef123456", 'aria-pressed="true"']);
+  resetAvatarCatalogForTests();
 
   setP("/api/uploads/att_custom_01");
   const customHtml = pk({

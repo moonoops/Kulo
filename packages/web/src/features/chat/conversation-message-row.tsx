@@ -1,8 +1,8 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Chip, Disclosure, Spinner } from "@heroui/react";
 import {
   getMessageParts, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
-  type LiveStreamState, type ToolActionStatus, type UiCardSnapshot, type UiValues,
+  type LiveStreamState, type ToolActionStatus, type TopicSummary, type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
 import { CatAvatar } from "../../components/cat-avatar";
 import type { CatAppearance } from "../../components/cat-catalog";
@@ -10,6 +10,8 @@ import { useCatPreferences } from "../../components/cat-preferences";
 import { UserAvatar } from "../../components/user-avatar";
 import { useUserProfilePreferences, type UserAvatarValue } from "../../components/user-profile-preferences";
 import { useI18n } from "../../kulo-i18n";
+import { WorkspaceAvatar } from "../settings/workspace-avatar";
+import { conversationDay } from "./conversation-day";
 import type { PreviewableImage } from "./asset-preview";
 import { resolveChatGroupFlags } from "./chat-bubble-layout";
 import { useChatDisplayPreferences } from "./chat-display-preferences";
@@ -19,6 +21,7 @@ import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-sce
 import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
+import { SenderAvatar } from "./sender-avatar";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { VoiceCallSummaryCard } from "./voice-call-summary";
 import "./chat-bubbles.css";
@@ -34,12 +37,13 @@ const hasContent = (item: ChatDisplayItem) => Boolean(item.text.trim() || item.p
 const mergeBy = <T,>(a: T[] | undefined, b: T[] | undefined, key: (item: T) => string): T[] | undefined =>
   !a && !b ? undefined : [...new Map([...(a ?? []), ...(b ?? [])].map((i) => [key(i), i])).values()];
 
-export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly T[]): T[] {
-  const merged: T[] = [];
+export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly T[]) {
+  const merged: (T & { mergedMessageIds?: readonly number[] })[] = [];
   for (const item of items) {
     if (item.role === "dispatch") continue;
     const prev = merged.at(-1);
-    if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" || prev.responseId !== item.responseId) {
+    if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" ||
+      prev.responseId !== item.responseId || prev.author?.id !== item.author?.id) {
       merged.push(item);
       continue;
     }
@@ -47,6 +51,7 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
     const ids = new Set(prevParts.map((p) => p.partId));
     merged[merged.length - 1] = {
       ...(hasContent(prev) || !hasContent(item) ? prev : item),
+      mergedMessageIds: [...(prev.mergedMessageIds ?? [prev.id]), item.id],
       text: [prev.text, item.text].filter(Boolean).join("\n\n"),
       parts: [...prevParts, ...getMessageParts(item).map((p) => (ids.has(p.partId) ? { ...p, partId: `${item.id}:${p.partId}` } : p))],
       attachments: mergeBy(prev.attachments, item.attachments, (a) => a.id),
@@ -61,7 +66,8 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
 
 export const liveResponseMessageId = (items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined => {
   const last = items.at(-1);
-  return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId && hasContent(last) ? last.id : undefined;
+  return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId
+    && last.author?.id === live.author?.id && hasContent(last) ? last.id : undefined;
 };
 
 export type ChatToolCallItem = NonNullable<ChatDisplayItem["toolCalls"]>[number];
@@ -200,6 +206,7 @@ export function KuloLiveWaitRow({ live, topicKey, showProcess, bubbleMode = fals
 }
 
 interface RowSharedProps {
+  readOnly?: boolean;
   activeTopicId: string; agentName: string; connected: boolean; deliveryScope?: string; showProcess: boolean; outboxReady: boolean;
   onPreviewImage: (image: PreviewableImage) => void; onReply: (reply: ChatReplyReference) => void;
   onSideQuestion: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply: (messageId: number) => void;
@@ -221,19 +228,38 @@ const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
   return Boolean(item.text || item.parts?.length || item.attachments?.length || (showProcess && (item.thinking || item.toolCalls?.length)));
 };
 
+function AssistantRow({ children, author, fallback, name, continued, hasNextSame }: {
+  children: ReactNode; author?: ChatDisplayItem["author"]; fallback: ReactNode;
+  name: string; continued?: boolean; hasNextSame?: boolean;
+}) {
+  const by = author?.name || name;
+  return (
+    <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
+      <SenderAvatar name={by} continued={continued}>
+        {author && (author.avatar || author.id !== "kulo") ? <WorkspaceAvatar agentId={author.id} avatar={author.avatar} name={by} size={32} /> : fallback}
+      </SenderAvatar>
+      <div className="kulo-chat-row-body">
+        <span className="kulo-chat-sender" aria-hidden={!continued}>{by}</span>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 export const ConversationMessageRow = memo(function ConversationMessageRow(p: ConversationMessageRowProps) {
   const { t } = useI18n();
   const { item, activeTopicId: tid, showProcess: proc, motionKey, animateEntry, isLiveTurn, bubbleMode = false, continued = false, hasNextSame = false } = p;
   const contentProps = {
-    item, connected: p.connected, conversationKey: tid, deliveryScope: p.deliveryScope, bubbleMode,
+    item, connected: p.connected, readOnly: p.readOnly, conversationKey: tid, deliveryScope: p.deliveryScope, bubbleMode,
     onPreviewImage: p.onPreviewImage, onReply: p.onReply, onSideQuestion: p.onSideQuestion, onNavigateReply: p.onNavigateReply,
   };
   if (item.role === "user") {
     if (!isConversationTurn(item)) return null;
+    const name = p.userName || t("我", "Me");
     const body = (
       <>
         <MessageMotion className="w-full" scopeKey={motionKey} animateEntry={animateEntry}><ConnectedMessageContent {...contentProps} /></MessageMotion>
-        <UserDeliveryStatus item={item} status={p.deliveryStatus} backup={p.backup} outboxReady={p.outboxReady} editing={p.editing} isLastPaused={p.isLastPaused} resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onResumePaused={p.onResumePaused} />
+        <UserDeliveryStatus item={item} status={p.deliveryStatus} backup={p.readOnly ? undefined : p.backup} outboxReady={p.outboxReady} editing={p.editing} isLastPaused={!p.readOnly && p.isLastPaused} resumingPaused={p.resumingPaused} liveBusy={p.liveBusy} onRetry={p.onRetrySubmission} onEdit={p.onEditSubmission} onResumePaused={p.onResumePaused} />
       </>
     );
     return (
@@ -245,10 +271,11 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
       >
         {bubbleMode ? (
           <div className="kulo-chat-row" data-role="user" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-            <div className="kulo-chat-row-body">{body}</div>
-            <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true">
-              {!continued && <UserAvatar avatar={p.userAvatar} name={p.userName || t("我", "Me")} size={32} />}
+            <div className="kulo-chat-row-body">
+              <span className="kulo-chat-sender" aria-hidden={!continued}>{name}</span>
+              {body}
             </div>
+            <SenderAvatar name={name} continued={continued}><UserAvatar avatar={p.userAvatar} size={32} /></SenderAvatar>
           </div>
         ) : body}
       </div>
@@ -292,44 +319,40 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
       className="kulo-message-target"
     >
       {bubbleMode ? (
-        <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-          <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true" title={p.agentName}>
-            {!continued && (
-              <CatAvatar
-                appearance={p.agentAvatar ?? "auto"}
-                animated={Boolean(isLiveTurn && p.agentAnimated)}
-                state={isLiveTurn ? "speaking" : "idle"}
-                className="kulo-chat-cat-avatar"
-              />
-            )}
-          </div>
-          <div className="kulo-chat-row-body">{article}</div>
-        </div>
+        <AssistantRow author={item.author} name={p.agentName} continued={continued} hasNextSame={hasNextSame}
+          fallback={<CatAvatar appearance={p.agentAvatar ?? "auto"} animated={Boolean(isLiveTurn && p.agentAnimated)}
+            state={isLiveTurn ? "speaking" : "idle"} className="kulo-chat-cat-avatar" />}>
+          {article}
+        </AssistantRow>
       ) : article}
     </div>
   );
 });
 
 export interface ConversationMessageListProps extends RowSharedProps {
+  topic?: TopicSummary;
   responseMessages: readonly ChatViewItem[]; pendingMessages: readonly ChatViewItem[]; pendingSubmissions: readonly PendingSubmissionBackup[];
   viewingHistory: boolean; live: LiveStreamState; deliveryStatusNow: number; lastPausedMessageId?: number; resumingQueuedTopic?: string;
   animateMessageEntry: (item: ChatViewItem) => boolean; animateLiveEntry: boolean; isEditingSubmission: (backup: PendingSubmissionBackup) => boolean;
 }
 
 export function ConversationMessageList(p: ConversationMessageListProps) {
-  const { responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
+  const { topic, responseMessages, pendingMessages, pendingSubmissions, viewingHistory, live, deliveryStatusNow, lastPausedMessageId, resumingQueuedTopic, animateMessageEntry, animateLiveEntry, isEditingSubmission, ...shared } = p;
   const { activeTopicId: tid, showProcess: proc } = shared;
   const { chatStyle } = useChatDisplayPreferences();
   const cat = useCatPreferences();
   const userProfile = useUserProfilePreferences();
-  const bubbleMode = chatStyle === "bubble";
+  const group = topic?.collaboration?.kind === "topic" || topic?.collaboration?.kind === "item";
+  const bubbleMode = group || chatStyle === "bubble";
   const liveId = !viewingHistory ? liveResponseMessageId(responseMessages, live) : undefined;
   const hasStandaloneLive = !viewingHistory && live.busy && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
-  const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live), [responseMessages, pendingMessages, live.responseId]);
+  const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live), [responseMessages, pendingMessages, live.responseId, live.author?.id]);
   const pendingMap = useMemo(() => new Map(pendingSubmissions.map((s) => [submissionKey(s), s])), [pendingSubmissions]);
 
   const groupMeta = useMemo(() => {
+    const byKey = new Map<string, { continued: boolean; hasNextSame: boolean }>();
+    if (group) return { byKey, liveFlags: { continued: false, hasNextSame: false } };
     const visibleResponse = responseMessages.filter((item) => isVisibleRow(item, proc));
     const visiblePending = pendingMessages.filter((item) => isVisibleRow(item, proc));
     const speakers: Array<"user" | "assistant" | "system"> = [
@@ -338,13 +361,12 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       ...visiblePending.map((i) => (i.role === "user" ? "user" as const : i.role === "system_note" ? "system" as const : "assistant" as const)),
     ];
     const flags = resolveChatGroupFlags(speakers);
-    const byKey = new Map<string, { continued: boolean; hasNextSame: boolean }>();
     let idx = 0;
     for (const item of visibleResponse) byKey.set(`r:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
     const liveFlags = hasStandaloneLive ? flags[idx++]! : { continued: false, hasNextSame: false };
     for (const item of visiblePending) byKey.set(`p:${item.id}:${item.requestId ?? ""}`, flags[idx++]!);
     return { byKey, liveFlags };
-  }, [responseMessages, pendingMessages, proc, hasStandaloneLive]);
+  }, [responseMessages, pendingMessages, proc, hasStandaloneLive, group]);
 
   const liveInner = !viewingHistory && live.busy ? (
     <MessageMotion key={scopes.live} as={liveId === undefined ? "article" : "div"} className="flex w-full min-w-0 flex-col gap-2" scopeKey={scopes.live} animateEntry={animateLiveEntry && liveId === undefined}>
@@ -362,29 +384,16 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
         data-continued={groupMeta.liveFlags.continued || undefined}
         className="kulo-message-target"
       >
-        <div
-          className="kulo-chat-row"
-          data-role="assistant"
-          data-bubble="true"
-          data-continued={groupMeta.liveFlags.continued || undefined}
-          data-has-next-same={groupMeta.liveFlags.hasNextSame || undefined}
-        >
-          <div className="kulo-chat-row-avatar" data-spacer={groupMeta.liveFlags.continued || undefined} aria-hidden="true" title={shared.agentName}>
-            {!groupMeta.liveFlags.continued && (
-              <CatAvatar
-                appearance={cat.appearance}
-                animated={cat.animated}
-                state={live.streamingText ? "speaking" : "thinking"}
-                className="kulo-chat-cat-avatar"
-              />
-            )}
-          </div>
-          <div className="kulo-chat-row-body">{liveInner}</div>
-        </div>
+        <AssistantRow author={live.author} name={shared.agentName} {...groupMeta.liveFlags}
+          fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
+            state={live.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
+          {liveInner}
+        </AssistantRow>
       </div>
     ) : liveInner
   ) : null;
 
+  let lastDay: string | undefined;
   const renderRow = (bucket: "r" | "p") => (item: ChatViewItem) => {
     if (isSkipped(item.role)) return null;
     const user = item.role === "user";
@@ -393,21 +402,27 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const rowKey = sys ? item.id : user ? messageMotionKey(item) : (scopes.messages.get(item.id) ?? messageMotionKey(item));
     const backup = user && item.clientSubmission ? pendingMap.get(item.clientSubmission.key) : undefined;
     const paused = user && item.id === lastPausedMessageId;
-    const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy
+    const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy && item.author?.id === live.author?.id
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id))));
     const g = groupMeta.byKey.get(`${bucket}:${item.id}:${item.requestId ?? ""}`);
+    const day = group && isVisibleRow(item, proc) ? conversationDay(item.createdAt) : undefined;
+    const showDay = day && day !== lastDay;
+    if (day) lastDay = day;
     return (
-      <ConversationMessageRow
-        key={rowKey} {...shared} item={item} motionKey={String(rowKey)} animateEntry={animateMessageEntry(item)}
-        deliveryStatus={user ? visibleChatDeliveryLabel(item, shared.connected, deliveryStatusNow) : undefined}
-        backup={backup} editing={Boolean(backup && isEditingSubmission(backup))} isLastPaused={paused}
-        resumingPaused={paused && resumingQueuedTopic === tid} liveBusy={paused && live.busy}
-        isLiveTurn={isLive} activeToolIds={isLive ? toolIds : undefined}
-        trailingContent={asst && item.id === liveId ? liveInner : undefined}
-        bubbleMode={bubbleMode} continued={g?.continued} hasNextSame={g?.hasNextSame}
-        agentAvatar={cat.appearance} agentAnimated={cat.animated}
-        userAvatar={userProfile.userAvatar} userName={userProfile.userName}
-      />
+      <Fragment key={rowKey}>
+        {showDay && <div className="kulo-chat-day">{day}</div>}
+        <ConversationMessageRow
+          {...shared} item={item} motionKey={String(rowKey)} animateEntry={animateMessageEntry(item)}
+          deliveryStatus={user ? visibleChatDeliveryLabel(item, shared.connected, deliveryStatusNow) : undefined}
+          backup={backup} editing={Boolean(backup && isEditingSubmission(backup))} isLastPaused={paused}
+          resumingPaused={paused && resumingQueuedTopic === tid} liveBusy={paused && live.busy}
+          isLiveTurn={isLive} activeToolIds={isLive ? toolIds : undefined}
+          trailingContent={asst && item.id === liveId ? liveInner : undefined}
+          bubbleMode={bubbleMode} continued={g?.continued} hasNextSame={g?.hasNextSame}
+          agentAvatar={cat.appearance} agentAnimated={cat.animated}
+          userAvatar={userProfile.userAvatar} userName={userProfile.userName}
+        />
+      </Fragment>
     );
   };
   return <>{responseMessages.map(renderRow("r"))}{standaloneLiveNode}{pendingMessages.map(renderRow("p"))}</>;

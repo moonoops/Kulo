@@ -12,8 +12,10 @@ import { KuloMarkdown } from "../../kulo-markdown";
 import { resolveChatGroupFlags, splitBubbleMarkdownSegments } from "../chat/chat-bubble-layout";
 import { useChatDisplayPreferences } from "../chat/chat-display-preferences";
 import { ConversationScene } from "../chat/conversation-scene";
+import { useConversationFocus } from "../chat/use-conversation-focus";
 import { formatMessageTime } from "../chat/message-actions";
 import { useClipboardCopy } from "../chat/message-motion";
+import { SenderAvatar } from "../chat/sender-avatar";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import { personalBotDisplayName, personalBotMessageStatusLabel } from "./personal-bot-catalog";
 import "../chat/chat-bubbles.css";
@@ -77,6 +79,7 @@ function PersonalBotMessageRow({
   }
 
   if (msg.direction === "user") {
+    const name = userName || t("我", "Me");
     const statusNote = msg.optimistic ? t("发送中…", "Sending…") : personalBotMessageStatusLabel(msg.status);
     const userContent = (
       <div className="kulo-message-with-actions" data-role="user">
@@ -124,10 +127,11 @@ function PersonalBotMessageRow({
       >
         {bubbleMode ? (
           <div className="kulo-chat-row" data-role="user" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-            <div className="kulo-chat-row-body">{userContent}</div>
-            <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true">
-              {!continued && <UserAvatar avatar={userAvatar} name={userName || t("我", "Me")} size={32} />}
+            <div className="kulo-chat-row-body">
+              <span className="kulo-chat-sender" aria-hidden={!continued}>{name}</span>
+              {userContent}
             </div>
+            <SenderAvatar name={name} continued={continued}><UserAvatar avatar={userAvatar} name={name} size={32} /></SenderAvatar>
           </div>
         ) : userContent}
       </div>
@@ -240,10 +244,13 @@ function PersonalBotMessageRow({
     >
       {bubbleMode ? (
         <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-          <div className="kulo-chat-row-avatar" data-spacer={continued || undefined} aria-hidden="true" title={botName}>
-            {!continued && <PersonalBotAvatar kind={bot.agentKind} name={botName} avatarUrl={bot.avatarUrl} size={32} />}
+          <SenderAvatar name={botName} continued={continued}>
+            <PersonalBotAvatar kind={bot.agentKind} name={botName} avatarUrl={bot.avatarUrl} size={32} />
+          </SenderAvatar>
+          <div className="kulo-chat-row-body">
+            <span className="kulo-chat-sender" aria-hidden={!continued}>{botName}</span>
+            {botArticle}
           </div>
-          <div className="kulo-chat-row-body">{botArticle}</div>
         </div>
       ) : botArticle}
     </div>
@@ -253,6 +260,7 @@ function PersonalBotMessageRow({
 export function PersonalBotChatView({
   bot,
   connected,
+  viewingConversation = true,
   onMarkRead,
   onOpenSettings,
   onHandOffToKulo,
@@ -261,6 +269,7 @@ export function PersonalBotChatView({
 }: {
   bot: P.PersonalBridgeAccountView;
   connected: boolean;
+  viewingConversation?: boolean;
   onMarkRead: (accountId: string) => void;
   onOpenSettings: () => void;
   onHandOffToKulo: (prompt: string) => void;
@@ -285,8 +294,7 @@ export function PersonalBotChatView({
   const lastMarkedBotMsgIdRef = useRef<string | null>(null);
   const activeAccountRef = useRef(bot.accountId);
   activeAccountRef.current = bot.accountId;
-  const unreadCountRef = useRef(bot.unreadCount ?? 0);
-  unreadCountRef.current = bot.unreadCount ?? 0;
+  const focused = useConversationFocus();
 
   const name = personalBotDisplayName(bot);
   const conversationKey = `personal-bot:${bot.accountId}`;
@@ -307,18 +315,13 @@ export function PersonalBotChatView({
       if (activeAccountRef.current !== targetAccountId) return;
       setMessages(res.messages);
       setError(null);
-      const latestBot = [...res.messages].reverse().find((m) => m.direction === "bot");
-      if (latestBot && unreadCountRef.current > 0 && lastMarkedBotMsgIdRef.current !== latestBot.id) {
-        lastMarkedBotMsgIdRef.current = latestBot.id;
-        onMarkRead(targetAccountId);
-      }
     } catch (e) {
       if (activeAccountRef.current !== targetAccountId) return;
       setError(errMsg(e, "无法加载对话记录", "Could not load conversation"));
     } finally {
       if (activeAccountRef.current === targetAccountId) setLoading(false);
     }
-  }, [bot.accountId, connected, onMarkRead]);
+  }, [bot.accountId, connected]);
 
   useEffect(() => {
     lastMarkedBotMsgIdRef.current = null;
@@ -333,6 +336,17 @@ export function PersonalBotChatView({
   useEffect(() => {
     void loadMessages();
   }, [loadMessages]);
+
+  useEffect(() => {
+    if (!connected || !viewingConversation || !focused || showToBottom || loading || error || !bot.unreadCount) return;
+    // Account counters and messages are fetched separately. Wait for the matching view.
+    const latest = messages.at(-1);
+    if (!latest || latest.accountId !== bot.accountId || latest.createdAt < (bot.lastMessageAt ?? 0)) return;
+    const reply = messages.findLast((m) => m.direction === "bot");
+    if (!reply || lastMarkedBotMsgIdRef.current === reply.id) return;
+    lastMarkedBotMsgIdRef.current = reply.id;
+    onMarkRead(bot.accountId);
+  }, [connected, viewingConversation, focused, showToBottom, loading, error, bot.accountId, bot.unreadCount, bot.lastMessageAt, messages, onMarkRead]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

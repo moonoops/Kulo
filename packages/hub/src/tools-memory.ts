@@ -10,6 +10,9 @@ import type { MemoryForgetOutcome } from "./personality.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { isMainOrchestratorConversation, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloStateDoc, resolveTicketExecutionScope, type KuloDurableState } from "./state.js";
+import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
+import { isMemberMemoryRequest } from "./workspace-memory-language.js";
+import { workspaceMemoryReceipt } from "./workspace-memory-state.js";
 
 type ToolExecApi = Parameters<Parameters<typeof defineTool>[0]["execute"]>[1];
 type ToolExecCtx = Parameters<Parameters<typeof defineTool>[0]["execute"]>[2];
@@ -37,8 +40,14 @@ export function memoryCallerFromState(
   });
 }
 
-async function resolveCaller(api: ToolExecApi, context: ToolExecCtx): Promise<MemoryCallerContext> {
+async function resolveCaller(api: ToolExecApi, context: ToolExecCtx, write: boolean): Promise<MemoryCallerContext> {
   const [state, settings] = await Promise.all([api.snapshot(KuloStateDoc, context), api.snapshot(SettingsAssistantDoc, context)]);
+  const cid = Number(api.conversationId);
+  if (isScopedWorkspace(state, cid)) throw new Error("当前成员不能访问个人记忆库。");
+  if (resolveTicketExecutionScope(state, cid)?.ticket.memberExecution) throw new Error("本任务只能使用已提供的授权上下文。");
+  if (write && (workspaceMemoryReceipt(state, cid) || isMemberMemoryRequest(workspaceTopic(state, cid)?.lastMessagePreview ?? ""))) {
+    throw new Error("本次仅处理指定成员的笔记，不能修改个人记忆库。");
+  }
   return memoryCallerFromState(state, api.conversationId, api.callId, settings);
 }
 
@@ -54,7 +63,7 @@ export function createMemoryForgetTool(
     description: "Permanently forget a personal fact (hide matching lines in assistant context, preserve user files and invalidate private memories). 关键词：忘掉 别再记住 清除记忆 遗忘黑名单 删除个人偏好",
     parameters: toolObj({ term: reqStr(), reason: optStr() }),
     catchError: catchErr("遗忘记忆失败。"),
-    execute: async (args, api, ctx) => forgetMemory(args.term, args.reason, await resolveCaller(api, ctx), ctx.abortSignal),
+    execute: async (args, api, ctx) => forgetMemory(args.term, args.reason, await resolveCaller(api, ctx, true), ctx.abortSignal),
   });
 }
 
@@ -78,7 +87,7 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
   const scopeParam = optEnum(["global", "project", "topic"] as const);
   const guard = () => (options.port.isEffectiveActive() ? undefined : "内置记忆当前未启用。");
   const resolveAccess = async (api: ToolExecApi, ctx: ToolExecCtx, reqBank: MemoryBank | undefined, write: boolean) => {
-    const caller = await resolveCaller(api, ctx);
+    const caller = await resolveCaller(api, ctx, write);
     const bank: MemoryBank = caller.role === "worker" ? "shared" : (reqBank ?? options.defaultBank);
     if (caller.role === "worker" && bank !== "shared") throw new Error(write ? "Worker 禁止写入个人私有记忆库。" : "Worker 禁止读取个人私有记忆库。");
     if (write && caller.role === "router" && bank !== "private") throw new Error("主脑禁止写入项目共享记忆库。");

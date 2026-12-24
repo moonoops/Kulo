@@ -33,6 +33,7 @@ import {
   seedKuloTicket, sendAndWait, textTurn, toolResultText, toolResults, toolTurn, waitForTicketStatus,
   type ScriptedFn,
 } from "./helpers/hub-harness.js";
+import { saveFixtureMember, fixtureStagedDir } from "./helpers/fixture-member.js";
 import { defaultMockRolesAndClients, installMockExternalWorker } from "./helpers/mock-external-worker.js";
 import { createEnvWsHost as wsHost, startEnvAgent as startAgent } from "./helpers/net-ws-harness.js";
 import { createDeferred, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree } from "./helpers/temp-env.js";
@@ -105,10 +106,15 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     let mode: "direct" | "ask_user" = "direct";
     let lastApply = "";
     let pid = "";
-    const stagedByTask = new Map<string, { rel: string; content: string }>();
     const h = (await createHubFixture({
       enableLocalEnv: true,
-      config: { roles: mockExtRoles() },
+      config: { roles: {}, externalClients: {} },
+      worker: (c) => {
+        const last = toolResults(c, "write").at(-1);
+        if (last) return last.isError ? toolTurn("kulo_report", { state: "failed", summary: toolResultText(last) }) : reportTurn("Added");
+        const file = mode === "direct" ? "ci" : "release";
+        return toolTurn("write", { path: `${WF}/${file}.yml`, content: mode === "direct" ? "name: DirectCI\n" : "name: ReleaseCI\n" });
+      },
       orchestrator: (c) => {
         const res = toolResults(c, APPLY_T)[0];
         if (res) {
@@ -123,30 +129,10 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
         if (user.includes(UI_ACT)) return "merged";
         return toolResults(c).length
           ? "dispatched"
-          : toolTurn("kulo_dispatch", { command_id: `d-${mode}`, title: "wf", goal: "wf", scope: `${WF}/`, role: "coder", project_id: pid, workspace_mode: "staged" });
+          : toolTurn("kulo_dispatch", { command_id: `d-${mode}`, title: "wf", goal: "wf", scope: `${WF}/`, member_id: coder.id, project_id: pid, workspace_mode: "staged" });
       },
     })).hub;
-    installMockExternalWorker(h, {
-      onRun: async (x) => {
-        const rel = mode === "direct" ? `${WF}/ci.yml` : `${WF}/release.yml`;
-        const content = mode === "direct" ? "name: DirectCI\n" : "name: ReleaseCI\n";
-        const stagedDir = useTempDir("kulo-cfm-stg-");
-        writeFile(path.join(stagedDir, rel), content);
-        stagedByTask.set(x.req.taskId, { rel, content });
-        x.setStagedDiff({
-            digest: "a".repeat(64),
-          hasChanges: true, added: [rel], modified: [], deleted: [], conflictFiles: [],
-          sensitivePaths: [rel], unifiedPreview: `+ ${content}`, truncated: false,
-        }, stagedDir);
-        await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "Added" });
-        x.finish("completed");
-      },
-      onApply: (taskId) => {
-        const entry = stagedByTask.get(taskId);
-        if (entry) writeFile(path.join(pDir, entry.rel), entry.content);
-        return { appliedAdded: entry ? [entry.rel] : [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
-      },
-    });
+    const coder = await h.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "" });
     pid = (await h.projects.create({ commandId: "p-cfm", name: "Cfm", deviceId: "local", workspaceDir: pDir })).id;
     await h.sendUserMessage("ci");
     await waitFor(() => lastApply.includes(AWAIT), 12_000);
@@ -283,7 +269,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
           return;
         }
         if (mode === "p04") {
-          const stagedDir = useTempDir("kulo-p04-stg-");
+          const stagedDir = await fixtureStagedDir(h, x.req.taskId);
           writeFile(path.join(stagedDir, `${WF}/p04.yml`), "name: P04\n");
           x.setStagedDiff({
             digest: "a".repeat(64),
@@ -300,7 +286,8 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
     const getCard = (id: string) => h.uiCards.get(id);
     const canc = async (id: string) => (await h.harness.snapshot(KuloProjectsDoc, ctx))?.cancellations?.[id];
     const disp = (commandId: string, extra: Record<string, unknown> = {}) =>
-      h.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "local", role: "coder", ...extra });
+      h.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "local", memberId: coder.id, ...extra });
+    const coder = await saveFixtureMember(h);
     const failListOnce = async (msg: string, fn: () => Promise<unknown>) => {
       const sp = vi.spyOn(h.mediaJobs, "list").mockRejectedValueOnce(new Error(msg));
       await expect(fn()).rejects.toThrow(msg);
@@ -656,8 +643,11 @@ describe("Host action authority, settlement & routing", () => {
         x.finish("completed");
       },
     });
-    const disp = (commandId: string, role = "coder") =>
-      hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: dir, role, envId: "local" });
+    const coder = await saveFixtureMember(hub);
+    const scout = await saveFixtureMember(hub, "Scout");
+    const disp = (commandId: string, readOnly = false) =>
+      hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: dir, envId: "local",
+        memberId: readOnly ? scout.id : coder.id, workspaceMode: readOnly ? "read_only" : undefined });
     const cardsLen = async () => (await rootCards(hub)).length;
 
     await sendAndWait(hub, "主脑直接本机运维");
@@ -673,7 +663,7 @@ describe("Host action authority, settlement & routing", () => {
     ], [false, true, false]);
 
     mode = "ro";
-    await waitForTicketStatus(hub, (await disp("ha-ro", "scout")).id, "failed");
+    await waitForTicketStatus(hub, (await disp("ha-ro", true)).id, "failed");
     expect(roErr).toContain("只读");
 
     mode = "chat";

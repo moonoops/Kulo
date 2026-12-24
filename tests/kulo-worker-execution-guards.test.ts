@@ -1,3 +1,4 @@
+import { saveFixtureMember } from "./helpers/fixture-member.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +18,7 @@ function validMockRolesAndClients() {
   return { roles, externalClients };
 }
 
-function orchestratorGuard(opts: { trusted?: boolean; hasExternalWorkers?: () => boolean } = {}) {
+function orchestratorGuard(opts: { trusted?: boolean; locked?: boolean } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-orch-guard-"));
   const stateDir = path.join(tmp, "state");
   const mainWs = path.join(tmp, "main-ws");
@@ -29,7 +30,7 @@ function orchestratorGuard(opts: { trusted?: boolean; hasExternalWorkers?: () =>
     topics: { root: { id: "root", title: "Root" } },
     conversationToTopic: { [String(ROOT_CONVERSATION_ID)]: "root" },
     conversationToTicket: {},
-    tickets: { "T-1": { id: "T-1", title: "Active", status: "running", envId: "local", workspaceDir: activeWs, readOnly: false } },
+    tickets: opts.locked ? { "T-1": { id: "T-1", title: "Active", status: "running", envId: "local", workspaceDir: activeWs, readOnly: false } } : {},
   };
   const ext = createOrchestratorCodingGuardExtension({
     stateDir,
@@ -37,7 +38,6 @@ function orchestratorGuard(opts: { trusted?: boolean; hasExternalWorkers?: () =>
     defaultIdentityDir: "/private/kulo/identity",
     getLiveIdentityDir: () => "/private/kulo/identity",
     getExecutionTrustMode: () => (opts.trusted ? "trusted" : "sandboxed"),
-    hasExternalWorkers: opts.hasExternalWorkers,
     envManager: { localEnvId: "local", isLocalEnv: (id: string) => id === "local" },
     redact: (t: string) => t,
     assertChatReadTarget: async () => undefined,
@@ -68,7 +68,7 @@ function orchestratorGuard(opts: { trusted?: boolean; hasExternalWorkers?: () =>
 
 describe("Worker execution guards", () => {
   it("bounds orchestrator shell commands and clamps oversized timeouts in sandboxed and trusted modes", async () => {
-    const sb = orchestratorGuard({ hasExternalWorkers: () => false });
+    const sb = orchestratorGuard();
     try {
       await sb.invoke("bash", { command: "ping -c 1 127.0.0.1" });
       await sb.invoke("bash", { command: "quick", timeout: 0.1 });
@@ -80,7 +80,7 @@ describe("Worker execution guards", () => {
       ]);
     } finally { sb.cleanup(); }
 
-    const tr = orchestratorGuard({ trusted: true, hasExternalWorkers: () => false });
+    const tr = orchestratorGuard({ trusted: true });
     try {
       await tr.invoke("bash", { command: "build" });
       await tr.invoke("bash", { command: "very-long", timeout: 1800 });
@@ -91,15 +91,17 @@ describe("Worker execution guards", () => {
     } finally { tr.cleanup(); }
   });
 
-  it("enforces protected path guards and switches write-lock redirect by external worker count", async () => {
-    let hasExternal = true;
-    const g = orchestratorGuard({ hasExternalWorkers: () => hasExternal });
+  it("enforces protected paths and holds write locks without any configured external workers", async () => {
+    const g = orchestratorGuard({ locked: true });
     try {
       const priv = await g.invoke("bash", { command: "cat /private/kulo/identity/identity-agreement.md" });
       expect(JSON.stringify(priv)).toContain("私有身份目录");
       const locked = await g.invoke("write", { path: "app.ts", content: "x" });
       expect(JSON.stringify(locked)).toContain("写锁");
-      hasExternal = false;
+      expect(JSON.stringify(locked)).not.toMatch(/Active|T-1|active-ws/);
+      expect((await g.invoke("bash", { command: "echo test > app.ts" })).isError).toBe(true);
+      expect(g.executed).toHaveLength(0);
+      g.state.tickets["T-1"]!.status = "closed";
       const direct = await g.invoke("write", { path: "app.ts", content: "x" });
       expect(direct).toEqual({ content: [{ type: "text", text: "ok" }] });
       const stillProtected = await g.invoke("read", { path: "/private/kulo/identity/identity-agreement.md" });
@@ -122,7 +124,7 @@ describe("Worker execution guards", () => {
       model: { defaultProvider: "guard-test", defaultModel: "test", thinkingLevel: "off" }, memory: { enabled: false } } });
     const mockWorker = installMockExternalWorker(hub);
     try {
-      const ticket = await hub.dispatchTicket({ commandId: "scheduled-guard", title: "稍后检查", goal: "只用于停止语义验证", scope: "测试目录", role: "coder", executeAt: new Date(Date.now() + 60_000).toISOString() });
+      const ticket = await hub.dispatchTicket({ commandId: "scheduled-guard", title: "稍后检查", goal: "只用于停止语义验证", scope: "测试目录", memberId: (await saveFixtureMember(hub)).id, executeAt: new Date(Date.now() + 60_000).toISOString() });
       const automatic = await hub.rootConversation.submit({ type: "input", content: "[KULO_WORKER_WATCHDOG] 请检查任务异常。",
         entry: { kind: WorkerWatchdogEntry.kind, data: { ticketId: ticket.id, title: ticket.title, role: ticket.role,
           reason: "stalled", idleSec: 5, runningSec: 5, runEpoch: 1 } } }, BACKGROUND_CONTEXT);
@@ -161,7 +163,7 @@ describe("Worker execution guards", () => {
       roles, externalClients,
       model: { defaultProvider: "timeout-test", defaultModel: "test", thinkingLevel: "off" }, memory: { enabled: false } } });
     try {
-      const ticket = await hub.dispatchTicket({ commandId: "timeout-command", title: "执行时限验证", goal: "运行受限时长的本地测试命令", scope: "测试目录", role: "coder" });
+      const ticket = await hub.dispatchTicket({ commandId: "timeout-command", title: "执行时限验证", goal: "运行受限时长的本地测试命令", scope: "测试目录", memberId: (await saveFixtureMember(hub)).id });
       const deadline = Date.now() + 10_000;
       while ((await hub.getBoardSnapshot()).tickets.find((entry) => entry.id === ticket.id)?.status !== "waiting") {
         if (Date.now() > deadline) throw new Error("Command did not reach a bounded waiting state");

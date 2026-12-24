@@ -50,6 +50,49 @@ async function fixture() {
 }
 
 describe("built-in original evidence", () => {
+  it("locates an older intersection even after every individual term's candidate list fills up", async () => {
+    const f = await fixture(), topic = await f.hub.createTopic("移居安排");
+    const fact = "Our finalized relocation budget is 9320.";
+    const noise = Array.from({ length: 128 }, (_, i) =>
+      [`We finalized a budget for hiking ${i}.`, `The relocation materials are packed ${i}.`]).flat();
+    await f.append(topic.conversationId, [fact, ...noise], false);
+    await f.history.drain();
+    const query = "finalized relocation budget";
+    const search = (after?: number) => f.history.search(f.topic.conversationId, { query, limit: 4, after });
+    const first = (await search()).matches[0]!;
+    expect(first.excerpt).toBe(fact);
+    expect((await search(first.createdAt + 1)).matches.some(m => m.excerpt === fact)).toBe(false);
+    expect(await f.context("What was my finalized relocation budget?")).toContain(fact);
+    await f.hub.deleteTopic(topic.id);
+    expect((await search()).matches).toEqual([]);
+  });
+
+  it("finds the answer to a Chinese recall question with or without punctuation, preserving literal search", async () => {
+    const f = await fixture();
+    const answer = "出差上海的时候，我住在云海酒店。", question = "我上次出差住在哪家酒店";
+    const topic = await f.hub.createTopic("差旅");
+    await f.append(topic.conversationId, [answer, question + "？", question], false);
+    await f.history.drain();
+    for (const query of [question, question + "？"]) {
+      const page = await f.history.search(f.topic.conversationId, { query });
+      expect(page.matches.map(m => m.excerpt)).toEqual([answer]);
+    }
+    const literal = await f.history.search(f.topic.conversationId, { query: question, mode: "phrase" });
+    expect(literal.matches.map(m => m.excerpt)).toEqual([question, question + "？"]);
+  });
+
+  it("keeps unpunctuated statements with Chinese indefinite pronouns searchable verbatim", async () => {
+    const f = await fixture();
+    const source = await f.hub.createTopic("安排");
+    const statements = ["我怎么都行", "我什么都没买", "我什么都能吃", "谁都能参加", "我上次什么也没买", "我之前谁也没告诉"];
+    await f.append(source.conversationId, statements, false);
+    await f.history.drain();
+    for (const query of statements) {
+      const matches = (await f.history.search(f.topic.conversationId, { query })).matches;
+      expect(matches.map(m => m.excerpt)).toEqual([query]);
+    }
+  });
+
   it("uses the same authorized user source in direct and external chats and never indexes an uncited echo", async () => {
     const f = await fixture();
     const src = await f.hub.createTopic("交接");

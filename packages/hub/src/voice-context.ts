@@ -1,13 +1,13 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ContextView, Conversation, Harness } from "@earendil-works/pi-durable";
 import {
-  externalClientDisplayName, hasAndroidNativeCapability, isIosPlatform, isSilentCoordinatorReplyText,
-  isStableExternalAgentBinding, isWorkerEnvReady, redactSecrets, redactSensitiveText,
-  type EnvNodeDescriptor, type ExecutionTrustMode, type ExternalClientConnection, type RolePreset,
+  hasAndroidNativeCapability, isIosPlatform, isSilentCoordinatorReplyText,
+  isWorkerEnvReady, redactSecrets, redactSensitiveText,
+  type EnvNodeDescriptor, type ExecutionTrustMode,
 } from "@kulo/protocol";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
-import { MemoryContextRevocationEntry, isMemoryContextMessageText, privateEntryIds, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { MemoryContextRevocationEntry, isMemoryContextMessageText, privateEntryIds, stripChatPromptMetadata, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { KuloCapabilitiesDoc, type KuloCapabilitiesState } from "./capabilities.js";
 import { asRecord, compact } from "./core/validation.js";
 import { historyRevocations, type RevocationMask } from "./history-revocations.js";
@@ -25,6 +25,7 @@ import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
 import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "./working-memory.js";
+import { WORKSPACE_REPLY, workspacePrompt } from "./workspace-context.js";
 
 type HistMsg = { role: "user" | "assistant"; text: string };
 type TaggedHistMsg = { item: HistMsg; isResumed: boolean };
@@ -49,11 +50,8 @@ const MAX_HIST_BYTES = 24 * 1024;
 const MAX_RESUMED_RESERVED_TURNS = 16;
 const MAX_RESUMED_RESERVED_BYTES = 16 * 1024;
 
-const SKIP = new Set(["kulo.voice.delegation", "kulo.memory-context", MemoryContextRevocationEntry.kind]);
+const SKIP = new Set(["kulo.voice.delegation", "kulo.memory-context", MemoryContextRevocationEntry.kind, WORKSPACE_REPLY]);
 const VOICE_GREETING_RE = /^(?:你好|您好|哈喽|嗨|喂+|在吗|在不在|能听到(?:我说话)?吗|听得到吗|听得见吗|测试|hello|hi|hey|yo|testing|mic check)[.!?,。！？，、~～\s]*$/i;
-const stripMeta = (s: string) => s
-  .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
-  .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim();
 
 const tokWeight = (ch: string): number => {
   const c = ch.codePointAt(0)!;
@@ -168,6 +166,23 @@ function mergeResumedChronological(entries: readonly TaggedHistMsg[], redact: (s
   return [...chosen].sort((a, b) => a - b).map((i) => cleaned[i]!.item);
 }
 
+function privateVoiceEntries(view: ContextView, mask?: RevocationMask) {
+  const turns = transcriptPrivacyTurns(view.entries);
+  if (mask) for (const t of turns) {
+    let question: string | undefined;
+    for (let i = t.from; !t.private && i < t.to; i++) {
+      const e = view.entries[i]!;
+      const messages = view.contributions[i] ?? [];
+      t.private = mask.blocked(e, messages.map(m => textOf(m.content)).join(" "));
+      for (const m of messages) {
+        if (m.role === "user") question ??= textOf(m.content);
+        if (m.role === "assistant" && mask.echo(e, textOf(m.content), question)) t.private = true;
+      }
+    }
+  }
+  return privateEntryIds(view.entries, turns);
+}
+
 export function voiceHistory(view: ContextView, redact: (text: string) => string, mask?: RevocationMask,
   scope?: {
     projectScope: string | null; conversationId: number;
@@ -184,13 +199,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
     const binding = asRecord(e.data)?.projectScope;
     return binding !== undefined && binding !== scope.projectScope;
   });
-  const turns = transcriptPrivacyTurns(view.entries);
-  if (mask) for (const t of turns) {
-    for (let i = t.from; !t.private && i < t.to; i++) {
-      t.private = mask.blocked(view.entries[i]!, (view.contributions[i] ?? []).map(m => textOf(m.content)).join(" "));
-    }
-  }
-  const privateIds = privateEntryIds(view.entries, turns);
+  const privateIds = privateVoiceEntries(view, mask);
   for (const [i, e] of view.entries.entries()) {
     const contrib = view.contributions[i] ?? [];
     if (i <= boundary || privateIds.has(+e.id) || VoiceFactEntry.is(e)
@@ -225,7 +234,7 @@ export function voiceHistory(view: ContextView, redact: (text: string) => string
       if (m.role !== "user" && m.role !== "assistant") continue;
       const raw = textOf(m.content);
       if (m.role === "user" && (isContextSyncMessageText(raw) || isMemoryContextMessageText(raw))) continue;
-      const t = m.role === "user" ? stripMeta(raw) : raw;
+      const t = m.role === "user" ? stripChatPromptMetadata(raw) : raw;
       if ((m.role !== "assistant" || !isSilentCoordinatorReplyText(t)) && t.trim()) {
         const item: HistMsg = { role: m.role, text: t };
         hist.push(item);
@@ -246,8 +255,6 @@ function buildVoiceRuntimeContext(opts: {
   asstDoc?: Readonly<AssistantDurableState>;
   envs?: readonly EnvNodeDescriptor[];
   localEnvId?: string;
-  roles?: Readonly<Record<string, RolePreset>>;
-  externalClients?: Readonly<Record<string, ExternalClientConnection>>;
   executionTrustMode?: ExecutionTrustMode;
   webSearchAvailable?: boolean;
   connectedApps?: readonly string[];
@@ -256,7 +263,7 @@ function buildVoiceRuntimeContext(opts: {
   const clean = (s: string) => redactSecrets(redactSensitiveText(opts.redact(s))).replace(/[\r\n\0]+/g, " ").trim();
   const hasInputs = Boolean(
     opts.projectsDoc !== undefined || opts.capsDoc !== undefined || opts.asstDoc !== undefined
-    || opts.envs !== undefined || opts.roles !== undefined || opts.externalClients !== undefined
+    || opts.envs !== undefined
     || opts.webSearchAvailable !== undefined || opts.connectedApps !== undefined,
   );
   if (!hasInputs) return "";
@@ -305,23 +312,14 @@ function buildVoiceRuntimeContext(opts: {
   const caps: string[] = [];
   if (opts.webSearchAvailable) caps.push("web search");
   const trust = opts.executionTrustMode ?? "trusted";
-  const workerEnvs = onlineEnvs.filter((e) =>
+  const executionEnvs = onlineEnvs.filter((e) =>
     e.executionKind !== "native-device" && isWorkerEnvReady(e, trust, { isLocal: e.kind === "local" || e.id === opts.localEnvId }),
   );
-  const hasRoles = opts.roles ? Object.values(opts.roles).some((r) => r.enabled !== false) : true;
-  if (hasRoles && workerEnvs.length) {
-    const hasLocal = workerEnvs.some((e) => e.kind === "local" || e.id === opts.localEnvId);
-    const hasRemote = workerEnvs.some((e) => e.kind !== "local" && e.id !== opts.localEnvId);
-    caps.push(hasLocal && hasRemote ? "local & remote workers" : hasRemote ? "remote workers" : "local workers");
+  if (executionEnvs.length) {
+    const hasLocal = executionEnvs.some((e) => e.kind === "local" || e.id === opts.localEnvId);
+    const hasRemote = executionEnvs.some((e) => e.kind !== "local" && e.id !== opts.localEnvId);
+    caps.push(hasLocal && hasRemote ? "local & remote execution" : hasRemote ? "remote execution" : "local execution");
   }
-  const verifiedExt = [...new Set(
-    Object.values(opts.externalClients ?? {})
-      .filter((c) => isStableExternalAgentBinding(c) && Boolean(c.verifiedAt))
-      .map((c) => clean(externalClientDisplayName(c)))
-      .filter(Boolean),
-  )];
-  if (verifiedExt.length) caps.push(`external agents (${verifiedExt.slice(0, 4).join(", ")})`);
-
   const cu = opts.capsDoc?.computerUse;
   if (onlineEnvs.some((e) => e.capabilities.includes("agent-browser")) && cu?.browserEnabled !== false) caps.push("browser automation");
   if (onlineEnvs.some((e) => e.capabilities.includes("agent-desktop")) && cu?.desktopEnabled !== false) caps.push("desktop automation");
@@ -359,8 +357,6 @@ export async function createVoiceContext(opts: {
   liveMode?: LiveMode;
   envs?: readonly EnvNodeDescriptor[];
   localEnvId?: string;
-  roles?: Readonly<Record<string, RolePreset>>;
-  externalClients?: Readonly<Record<string, ExternalClientConnection>>;
   executionTrustMode?: ExecutionTrustMode;
   webSearchAvailable?: boolean;
   connectedApps?: readonly string[];
@@ -376,6 +372,7 @@ export async function createVoiceContext(opts: {
   ]);
   const cid = Number(conv.id), topicId = opts.state?.conversationToTopic?.[String(cid)];
   const topic = topicId ? opts.state?.topics?.[topicId] : undefined;
+  const profile = workspacePrompt(opts.state, cid, opts.agentName, "voice", mask?.memoryEnabled);
   const canResume = Boolean(
     topic && !topic.archived && topic.deletedAt == null && topic.conversationId === cid
     && Boolean(topic.projectId) === Boolean(opts.projectScope),
@@ -387,13 +384,7 @@ export async function createVoiceContext(opts: {
       const binding = asRecord(e.data)?.projectScope;
       return binding !== undefined && binding !== scopeNull;
     });
-    const turns = transcriptPrivacyTurns(view.entries);
-    if (mask) for (const t of turns) {
-      for (let i = t.from; !t.private && i < t.to; i++) {
-        t.private = mask.blocked(view.entries[i]!, (view.contributions[i] ?? []).map(m => textOf(m.content)).join(" "));
-      }
-    }
-    const privateIds = privateEntryIds(view.entries, turns);
+    const privateIds = privateVoiceEntries(view, mask);
     const visibleEntries = view.entries.filter((e, i) =>
       i > boundary && !privateIds.has(+e.id) && (e.conversationId == null || +e.conversationId === cid),
     );
@@ -423,6 +414,11 @@ export async function createVoiceContext(opts: {
 
   const renderSection = async (key: string): Promise<string> => {
     if (mask?.paused) return "";
+    if (profile.scoped) {
+      if (key !== "kulo_identity") return "";
+      const docs = profile.docs.map(doc => `## ${doc.file}\n${doc.text}`).join("\n\n");
+      return redactSecrets(redactSensitiveText(redact(docs)));
+    }
     const sec = agent.sections.find((s) => s.key === key);
     if (!sec) return "";
     const raw = await sec.render({ conversationId: conv.id, agent, env: undefined, shown: {}, read: harness }, ctx);
@@ -433,7 +429,7 @@ export async function createVoiceContext(opts: {
     renderSection("kulo_identity"),
     renderSection("kulo_relationship"),
     renderSection("kulo_recent_work"),
-    !mask?.paused && hasSnapshot
+    !mask?.paused && !profile.scoped && hasSnapshot
       ? Promise.all([
           harness.snapshot(KuloWorkingMemoryDoc, ctx).catch(() => undefined),
           harness.snapshot(KuloProjectsDoc, ctx).catch(() => undefined),
@@ -475,15 +471,13 @@ export async function createVoiceContext(opts: {
     }
   }
 
-  const runtimeContext = mask?.paused ? "" : buildVoiceRuntimeContext({
+  const runtimeContext = mask?.paused || profile.scoped ? "" : buildVoiceRuntimeContext({
     topic,
     projectsDoc,
     capsDoc,
     asstDoc,
     envs: opts.envs,
     localEnvId: opts.localEnvId,
-    roles: opts.roles,
-    externalClients: opts.externalClients,
     executionTrustMode: opts.executionTrustMode,
     webSearchAvailable: opts.webSearchAvailable,
     connectedApps: opts.connectedApps,
@@ -515,6 +509,8 @@ export async function createVoiceContext(opts: {
   const recallQuery = substantiveUsers.slice(-3).join("\n").slice(-1000).trim();
   if (mask?.paused) {
     recalled = "Personal history is paused after failover. Do not retrieve previous messages or memories.";
+  } else if (profile.scoped) {
+    recalled = "Use only this conversation and its supplied documents. Do not retrieve other conversations or account-wide memories.";
   } else if (opts.builtinMemoryRecall) {
     const caller = memoryCallerFromState(opts.state, conv.id);
     const r = await opts.builtinMemoryRecall(compact({ conversationId: Number(conv.id), projectId: caller.projectId, query: recallQuery }), ctx)
@@ -528,7 +524,7 @@ export async function createVoiceContext(opts: {
       : "Built-in long-term memory is active (no matching historical notes on call startup). Delegate to the Kulo backend when needed.";
   }
 
-  const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(opts.agentName || "Kulo"))), 256);
+  const cleanAgentName = bounded(redactSecrets(redactSensitiveText(redact(profile.author?.name || opts.agentName || "Kulo"))), 256);
   const cleanUserName = opts.userName?.trim()
     ? bounded(redactSecrets(redactSensitiveText(redact(opts.userName.replace(/[\r\n\0]+/g, " ").trim()))), 120)
     : undefined;

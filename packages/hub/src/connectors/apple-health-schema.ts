@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from "node:sqlite";
+import { openDatabase } from "../core/protected-sqlite.js";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import { SqliteDb, runSqliteTransaction } from "../core/sqlite-db.js";
 
 export const APPLE_HEALTH_SCHEMA_VERSION_V1 = 1;
@@ -397,7 +397,7 @@ export function openSafeHealthWriter(dbPath: string, create: boolean): SqliteDb 
 export function openSafeHealthReader(dbPath: string, configured: boolean): { db: DatabaseSync; cacheable: boolean } | undefined {
   const { exists, hasSidecar } = checkSafePaths(dbPath);
   if (!exists) return undefined;
-  const db = new DatabaseSync(!configured && !hasSidecar ? `${pathToFileURL(dbPath).href}?immutable=1` : dbPath, { readOnly: true });
+  const db = openDatabase(dbPath, { readOnly: true, immutable: !configured && !hasSidecar });
   try {
     initOrValidateSchema(db, false);
     return { db, cacheable: configured };

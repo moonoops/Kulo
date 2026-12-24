@@ -4,6 +4,8 @@ import { asRecord } from "./core/validation.js";
 import { MainBrainScopeError } from "./main-brain-scope.js";
 import { isWorkerDecisionRequest, isWorkerRelayWakeCurrent } from "./scheduler-relay.js";
 import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { withoutRevokedEntries } from "./workspace-memory-replay.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 export const isTicketWake = (id?: string) => Boolean(isWorkerDecisionRequest(id) || id?.startsWith("kulo:relay:") || id?.startsWith("kulo:external-permission:"));
@@ -52,7 +54,8 @@ export async function visibleTurnEntries(
     const key = entryProjectScope(e);
     return key !== undefined && key !== (projectScope ?? null);
   });
-  const filtered = entries.slice(boundary + 1).filter((e) => !unverifiedLegacyRelay(e) && !asRecord(e.data)?.detachedReview);
+  const prefs = (await harness.snapshot(BuiltinMemoryDoc, BG))?.preferences;
+  const filtered = withoutRevokedEntries(entries.slice(boundary + 1), prefs).filter((e) => !unverifiedLegacyRelay(e) && !asRecord(e.data)?.detachedReview);
   const ids = new Set(filtered.flatMap(ticketDependencies));
   if (!ids.size) return filtered;
   const permitted = await harness.commit(async (tx) => {

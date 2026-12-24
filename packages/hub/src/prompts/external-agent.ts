@@ -183,9 +183,9 @@ function buildWorkspaceSection(ticket: Readonly<TicketRecord>, workspaceMode: Ex
   if (ticket.projectId) {
     const projectLine = `Project: ${projectName ?? ticket.projectId} (project_id=${ticket.projectId})`;
     const modeLine = effectiveReadOnly
-      ? `Workspace Mode: read_only — inspect and analyze only; never modify project files. Write any notes or long standalone audit reports only to ${notesPath}, or return them directly in your final response / kulo_task_report(deliverable).`
+      ? `Workspace Mode: read_only — inspect and analyze only, never modify project files. Start at the current project root with relative file paths. Prefer file tools. If execution is permitted, combine calculations in one read-only inline script without temporary files or system changes. Return findings inline in the final answer. Write notes or long reports only to ${notesPath}.`
       : workspaceMode === "staged"
-        ? "Workspace Mode: staged clone — your current working directory is an isolated staged working copy. Edit and run checks strictly inside the current working directory; the coordinator will review and merge your diff."
+        ? "Workspace Mode: staged clone — your current working directory is an isolated staged working copy. Edit and run checks strictly inside the current working directory; review and approval are required before applying the diff."
         : `Workspace Mode: direct — bound directly to project directory (${ticket.workspaceDir}). Keep edits strictly within authorized scope.`;
     return `${projectLine}\n${modeLine}${androidLine}`;
   }
@@ -201,6 +201,15 @@ function capDeveloperInstructions(sections: Array<string | undefined>): string {
     : `${combined.slice(0, DEVELOPER_INSTRUCTIONS_MAX - 16).trimEnd()}\n[Truncated]`;
 }
 
+function executionIdentity(ticket: Readonly<TicketRecord>): string {
+  const member = ticket.memberExecution;
+  if (!member) return "Stay on this task. Do not delegate or start new work.";
+  const delivery = member.mode === "self" ? "Report your results to the originating conversation."
+    : member.scope === "private" ? "Report through Kulo. Kulo handles all user questions and final delivery."
+    : "You may ask necessary questions or report milestones in this group. Kulo verifies and summarizes once.";
+  return `Act as ${JSON.stringify(member.name)}. Work independently within scope. Never delegate, impersonate another member or disclose private notes. ${delivery}`;
+}
+
 function buildDeveloperInstructions(params: {
   ticket: Readonly<TicketRecord>; bindingKind?: ExternalAgentKind; instructions?: string;
   workspaceMode: ExternalWorkspaceMode; projectName?: string; localEnvId?: string;
@@ -209,15 +218,14 @@ function buildDeveloperInstructions(params: {
 }): string {
   const {
     ticket, bindingKind, instructions, workspaceMode, projectName, localEnvId,
-    allowSubagents, memoryEnabled, memoryMode, hasConnections, taskTools, lightweight, enabledMcpTools,
+    memoryEnabled, memoryMode, hasConnections, taskTools, lightweight, enabledMcpTools,
   } = params;
   const effectiveReadOnly = workspaceMode === "read_only" || isEffectiveExternalReadOnly(ticket);
   const rolePrompt = instructions?.trim();
   if (bindingKind === "grok-bot" || lightweight) {
     return capDeveloperInstructions([
-      effectiveReadOnly
-        ? "Read-only mode: delegated task from Kulo. Reply directly without modifying files."
-        : "Delegated task from Kulo. Reply directly with your findings or answer.",
+      executionIdentity(ticket),
+      effectiveReadOnly ? "Read-only mode: reply directly without modifying files." : "Reply with your findings or answer.",
       rolePrompt && !isDefaultExternalAgentRolePrompt(rolePrompt) ? rolePrompt : undefined,
       formatCrossDeviceGuard(ticket, localEnvId, "external_plain"),
     ]);
@@ -225,10 +233,10 @@ function buildDeveloperInstructions(params: {
   const hasMcp = (name: string) => !enabledMcpTools || enabledMcpTools.includes(name);
   const reportingLines = [
     "Reporting Contract:",
-    "- For routine text-only answers, return a concise technical summary of actual changes or findings, exact file paths, and real verification results directly in your final response.",
+    "- For routine text-only answers including calculations, skip the report tool. Return actual findings or changes, paths and verification directly in your final response.",
     "- If blocked, state concrete evidence and what prerequisite or decision is needed.",
     ...(taskTools ? [
-      "- Use `kulo_task_report` when reporting milestone progress, a blocking question (`state=\"blocked\"` with `question`), staging artifact files (`files`), proposing new project facts (`proposed_facts`), or delivering a structured final report (`state=\"ready\"` / `\"failed\"`).",
+      "- Use `kulo_task_report` when reporting milestone progress, a blocking question (`state=\"blocked\"` with `question`), staging requested files (`files`, never local links), or delivering a structured final report (`state=\"ready\"` / `\"failed\"`).",
       "- After calling `kulo_task_report` with `state=\"ready\"`, `\"blocked\"`, or `\"failed\"`, end your turn immediately with one brief sentence; do not repeat the full report or make further edits.",
       "- For long standalone design proposals or multi-section audit reports, save the full Markdown document in your scratch notes directory and stage it via `kulo_task_report` `files`, keeping your text summary to core conclusions and trade-offs.",
       "- Use `kulo_task_context` if you need to re-check task scope, workspace mode, or scratch paths.",
@@ -241,14 +249,10 @@ function buildDeveloperInstructions(params: {
         ...(enabledMcpTools.includes("kulo_android") ? ["`kulo_android`"] : []),
         ...(enabledMcpTools.includes("kulo_skill") ? ["`kulo_skill`"] : []),
         ...(enabledMcpTools.includes("kulo_web") ? ["`kulo_web`"] : []),
-        ...(enabledMcpTools.includes("kulo_living_summary") ? ["`kulo_living_summary`"] : []),
+        ...(!ticket.memberExecution && enabledMcpTools.includes("kulo_living_summary") ? ["`kulo_living_summary`"] : []),
       ]
     : [];
-  const collabTools = enabledMcpTools && enabledMcpTools.includes("kulo_collab_call")
-    ? "`kulo_agents`, `kulo_collab_call`, `kulo_request_collaboration`, `kulo_child_task`"
-    : "`kulo_agents`, `kulo_request_collaboration`, `kulo_child_task`";
   const optionalTools = taskTools ? [
-    ...(allowSubagents ? [`- Collaboration (${collabTools}): prefer solving directly with your own tools unless another Kulo agent's distinct capability or specialization is clearly needed. Reuse \`request_id\` on retry. If \`kulo_request_collaboration\` returns \`requiresParentYield: true\`, immediately stop and hand back to the coordinator — never poll \`kulo_child_task\` in a loop.`] : []),
     ...(memoryEnabled && hasMcp("kulo_memory_recall") ? [
       "- Shared Project Memory (read-only — `kulo_memory_recall`): query shared project history when needed; project memory is read-only—submit newly verified non-secret project findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`.",
     ] : []),
@@ -256,7 +260,7 @@ function buildDeveloperInstructions(params: {
     ...(hostCaps.length ? [`- Host Capabilities (${hostCaps.join(", ")}): invoke these Kulo host tools when needed within authorized task scope.`] : []),
   ] : [];
   return capDeveloperInstructions([
-    "You are an external specialist agent executing a bounded task delegated by Kulo's coordinator. Your final output and any workspace changes will be reviewed by the coordinator before final delivery.",
+    executionIdentity(ticket),
     rolePrompt,
     buildWorkspaceSection(ticket, workspaceMode, projectName),
     formatCrossDeviceGuard(ticket, localEnvId, taskTools ? "external_tools" : "external_plain"),
@@ -271,8 +275,8 @@ function resolveExternalFlags(input: {
 }) {
   const effectiveReadOnly = input.workspaceMode === "read_only" || isEffectiveExternalReadOnly(input.ticket);
   const clientSupportsMcp = input.bindingKind !== "grok-bot";
-  const effectiveAllowSubagents = clientSupportsMcp && input.allowSubagents && input.ticket.delegation?.mode !== "standard";
-  const effectiveMemoryEnabled = clientSupportsMcp && Boolean(input.ticket.projectId) && input.memoryEnabled;
+  const effectiveAllowSubagents = false;
+  const effectiveMemoryEnabled = !input.ticket.memberExecution && clientSupportsMcp && Boolean(input.ticket.projectId) && input.memoryEnabled;
   const effectiveHasConnections = clientSupportsMcp && input.hasConnections;
   const lightweight = clientSupportsMcp && isLightweightStandaloneExternalTask({
     ticket: input.ticket, effectiveReadOnly, allowSubagents: effectiveAllowSubagents,
@@ -305,12 +309,16 @@ export function buildExternalAgentPrompt(params: ExternalAgentPromptInput): Buil
     hasConnections: flags.effectiveHasConnections, taskTools: flags.effectiveTaskTools, lightweight: flags.lightweight,
     enabledMcpTools,
   }));
-  const budgeted = budgetExternalContextSections({ reviewContext, boardContext, contextSummary: ticket.contextSummary, recalledMemory, memoryEnabled: flags.effectiveMemoryEnabled });
-  const cleanLivingSummary = livingSummary?.replace(/\0/g, "").trim();
+  const budgeted = budgetExternalContextSections({ reviewContext, boardContext, contextSummary: ticket.contextSummary, recalledMemory: ticket.memberExecution ? undefined : recalledMemory, memoryEnabled: flags.effectiveMemoryEnabled });
+  const cleanLivingSummary = ticket.memberExecution ? undefined : livingSummary?.replace(/\0/g, "").trim();
   const cappedLivingSummary = cleanLivingSummary ? fitSectionBudget(cleanLivingSummary, LIVING_SUMMARY_MAX_CHARS, LIVING_SUMMARY_MAX_CHARS, "\n[Truncated]") : undefined;
+  // Dispatch defaults an omitted scope to the full goal. Keep the stored grant
+  // intact and abbreviate only an exact duplicate in the worker's prompt.
+  const sameScope = "Same as the goal above.";
+  const scope = ticket.scope === ticket.goal && ticket.scope.length > sameScope.length ? sameScope : ticket.scope;
   const taskLines = [
     `Goal: ${escapeXmlContent(ticket.goal)}`,
-    `${flags.lightweight || !flags.clientSupportsMcp ? "Scope" : "Authorized Scope"}: ${escapeXmlContent(ticket.scope)}`,
+    `${flags.lightweight || !flags.clientSupportsMcp ? "Scope" : "Authorized Scope"}: ${escapeXmlContent(scope)}`,
     ...(ticket.acceptance ? [`Acceptance Criteria: ${escapeXmlContent(ticket.acceptance)}`] : []),
     ...(ticket.assignment ? [`Specific Instructions: ${escapeXmlContent(ticket.assignment)}`] : []),
   ];
@@ -341,6 +349,7 @@ export function formatWorkerInitialPrompt(
   const budgeted = budgetExternalContextSections({ reviewContext: extra?.reviewContext, boardContext: extra?.boardContext, contextSummary: ticket.contextSummary });
   const inheritedBrowserNote = formatInheritedBrowserSessionNote(ticket.inheritedBrowserSession);
   return [
+    executionIdentity(ticket),
     `Begin executing ticket "${ticket.title}" (${ticket.id}) per your mandate above.`,
     `Goal: ${formatInlineGoalAnchor(ticket.goal)}`,
     ...(budgeted.contextSummary ? [xmlTag("context_summary", budgeted.contextSummary, { trust: "redacted_brief" })] : []),
@@ -366,7 +375,7 @@ export function formatExternalAgentFollowUpPrompt(params: {
   const footer = taskTools
     ? `Continue in your existing native session within authorized scope${ro}, verify any changes with real checks, and report concrete results via your final response or kulo_task_report.`
     : `Continue in your existing session${ro} and reply directly.`;
-  return [`[Follow-up on Ticket ${ticket.id}: ${ticket.title}]`, followUp, formatAttachmentBlock(materialized), footer].filter(Boolean).join("\n\n");
+  return [`[Follow-up on Ticket ${ticket.id}: ${ticket.title}]`, followUp, formatAttachmentBlock(materialized), executionIdentity(ticket), footer].filter(Boolean).join("\n\n");
 }
 
 export function reconcileConsumedResumeState(
@@ -411,10 +420,12 @@ export function buildExternalAgentRunRequest(params: {
   });
   const wireMemoryMode: ExternalMemoryMode | undefined =
     flags.effectiveMemoryEnabled && supportsMemoryMode && requestedMemoryMode !== "none" ? requestedMemoryMode : undefined;
-  const enabledMcpTools = params.ticket.delegation?.mode === "standard"
-    ? params.enabledMcpTools?.filter(name => !["kulo_agents", "kulo_collab_call", "kulo_request_collaboration", "kulo_child_task"].includes(name))
-    : params.enabledMcpTools;
-  const cleanLivingSummary = params.ticket.projectId ? params.livingSummary?.replace(/\0/g, "").trim() || undefined : undefined;
+  const hasHistoricalChildren = !params.ticket.memberExecution && !!Object.keys(external.children ?? {}).length;
+  const enabledMcpTools = params.enabledMcpTools?.filter(name =>
+    !["kulo_agents", "kulo_collab_call", "kulo_request_collaboration"].includes(name)
+    && (name !== "kulo_child_task" || hasHistoricalChildren)
+    && (!params.ticket.memberExecution || !["kulo_memory_recall", "kulo_memory_ingest", "kulo_living_summary"].includes(name)));
+  const cleanLivingSummary = !params.ticket.memberExecution && params.ticket.projectId ? params.livingSummary?.replace(/\0/g, "").trim() || undefined : undefined;
   const built = buildExternalAgentPrompt(compact({
     ticket: params.ticket, bindingKind: external.binding.kind, instructions: external.instructions, workspaceMode,
     projectName: params.projectName, recalledMemory: params.recalledMemory, boardContext: params.boardContext,

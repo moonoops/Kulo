@@ -1,5 +1,5 @@
 import type { HistoryCandidate } from "./authorized-history-index.js";
-import { isOnlyQuestion, type HistoryQuery } from "./history-relevance.js";
+import { chineseRecallQuestion, isOnlyQuestion, type HistoryQuery } from "./history-relevance.js";
 
 export type HistoryFragment = HistoryCandidate & {
   role: "user" | "assistant";
@@ -7,6 +7,26 @@ export type HistoryFragment = HistoryCandidate & {
   offset: number;
   normalized: string;
 };
+
+const months = "january february march april may june july august september october november december".split(" ");
+
+// An event may be recounted later. Prefer contemporaneous evidence in a
+// targeted search but leave date filtering to explicit after/before bounds.
+function queryMonth(text: string) {
+  let start: number | undefined, end: number | undefined;
+  for (const match of text.matchAll(/\b([a-z]{3,9})\.?\s+(?=((?:19|20)\d{2})(?!\d))|(?<!\d)((?:19|20)\d{2})(?:年(1[0-2]|0?[1-9])月|-(0[1-9]|1[0-2])(?!\d))/g)) {
+    const index = match[1]
+      ? months.findIndex(name => name === match[1] || name.slice(0, 3) === match[1])
+      : Number(match[4] ?? match[5]) - 1;
+    if (index < 0) continue;
+    const year = Number(match[2] ?? match[3]);
+    const from = Date.UTC(year, index);
+    if (start !== undefined && from !== start) return;
+    start = from;
+    end = Date.UTC(year, index + 1);
+  }
+  if (start !== undefined && end !== undefined) return { start, end };
+}
 
 function locate(q: HistoryQuery, text: string) {
   const found = new Map<number, { position: number; weight: number }>();
@@ -27,14 +47,49 @@ function locate(q: HistoryQuery, text: string) {
   return found;
 }
 
+// In supplied dialogue, "Alex: I bought a wheel" and "Casey: Nice wheel,
+// Alex" share the same search words. Use a small tie-break for a first-hand
+// account only if repeated speaker labels identify one unambiguous subject.
+// This changes relevance, never the source role, permissions or attribution.
+function preferSpeakerReports<T extends HistoryFragment & { score: number }>(hits: T[], q: HistoryQuery) {
+  if (hits.length < 4 || !q.english || q.userClaim || q.reply || q.groups.length < 2) return;
+  const speakers = new Map<string, T[]>();
+  for (const hit of hits) {
+    if (hit.offset || hit.role !== "user") continue;
+    const name = /^([a-z]{2,28})\s*:\s+/.exec(hit.normalized)?.[1];
+    if (!name) continue;
+    const rows = speakers.get(name) ?? [];
+    rows.push(hit);
+    speakers.set(name, rows);
+  }
+  if ([...speakers.values()].filter(rows => rows.length > 1).length < 2) return;
+  const named = q.groups.filter(group => speakers.has(group[0]!));
+  if (named.length !== 1) return;
+  const reports = speakers.get(named[0]![0]!)!;
+  if (reports.length < 2) return;
+  const clues = new Set(q.groups.filter(group => group !== named[0]).flat());
+  const preferred = new Set<T>();
+  for (const row of reports) {
+    const text = row.normalized.slice(row.normalized.indexOf(":") + 1);
+    if (/\bi(?:['’](?:ve|m)|\s+(?:\w+\s+)?(?:\w+ed|had|have|did|went|was|got|took|felt|made|left|met|saw|bought|won|lost|found|began))\b/.test(text)
+      && text.match(/[a-z0-9_]+/g)?.some(t => clues.has(t))) preferred.add(row);
+  }
+  if (!preferred.size) return;
+  // Keep the strongest direct hit and preserve identical ordering on all pages.
+  const first = hits[0]!;
+  const score = (hit: T) => hit === first ? Infinity : hit.score * (preferred.has(hit) ? 1.2 : 1);
+  hits.sort((a, b) => score(b) - score(a));
+}
+
 // Count only currently authorized topics. This deliberately avoids global BM25
 // statistics, which would let activity in one project affect another.
-export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: number, deep: boolean) {
+export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: number, deep: boolean, roleFiltered = false) {
   const support = q.groups.map(() => new Set<number>());
   const candidates = [];
+  const questionBody = chineseRecallQuestion(q.normalized) ? q.normalized.replace(/[?？]$/, "") : undefined;
   for (const row of rows) {
     const text = row.normalized.trimEnd();
-    if ((q.normalized === text && /[?？]$/.test(text)) || (!q.reply && isOnlyQuestion(text))) continue;
+    if (questionBody === text || (q.normalized === text && /[?？]$/.test(text)) || (!q.reply && isOnlyQuestion(text))) continue;
     const found = locate(q, text);
     if (!found.size) continue;
     for (const i of found.keys()) support[i]!.add(row.cid);
@@ -48,6 +103,7 @@ export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: num
     if (!topic) topics.set(row.cid, topic = new Set());
     for (const i of found.keys()) topic.add(i);
   }
+  const month = deep ? queryMonth(q.normalized) : undefined;
   const ranked = candidates.map(({ row, found }) => {
     let score = 0, center = Infinity, strongest = -1;
     for (const [i, { position, weight }] of found) {
@@ -66,6 +122,7 @@ export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: num
         if (!found.has(i)) score += weights[i]! * 0.24;
       }
       if (q.reply && row.role === "assistant") score *= 1.28;
+      if (month && row.created >= month.start && row.created < month.end) score *= 1.4;
     }
     return { ...row, score, position: row.offset + center };
   }).sort((a, b) =>
@@ -92,5 +149,6 @@ export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: num
     }
     hits.sort((a, b) => b.score - a.score);
   }
+  if (deep && !roleFiltered) preferSpeakerReports(hits, q);
   return hits.slice(0, limit);
 }

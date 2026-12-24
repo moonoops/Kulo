@@ -160,6 +160,7 @@ export function loadStoredReceipts(
     fix(run.clarifications !== undefined, () => { delete run.clarifications; });
     fix(run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota), () => { delete run.latestQuota; });
     fix(run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage), () => { delete run.contextUsage; });
+    fix(run.tokenUsage !== undefined && !P.isExternalAgentTokenUsage(run.tokenUsage), () => { delete run.tokenUsage; });
     fix(run.confirmedModelId !== undefined && (run.kind !== "codex" || !P.isExactModelId(run.confirmedModelId)), () => { delete run.confirmedModelId; });
     fix(run.activeSessionMode !== undefined && (typeof run.activeSessionMode !== "string" || !run.activeSessionMode.trim() || run.activeSessionMode.length > 128), () => { delete run.activeSessionMode; });
     fix(!isTermState(run.state), () => Object.assign(run, { state: "uncertain", uncertainReason: "env_restart", quiescent: false, error: "Env restarted before terminal result" }));

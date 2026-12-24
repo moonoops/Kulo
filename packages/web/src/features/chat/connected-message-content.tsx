@@ -236,8 +236,8 @@ export function DeviceInvitationCopy({ hubId, hubName, connected, deliveryScope,
   );
 }
 
-function ConnectedCard({ part, connected, conversationKey, onAdjust, onPreviewImage }: {
-  part: UiPart; connected: boolean; conversationKey: string; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void; onPreviewImage?: (image: PreviewableImage) => void;
+function ConnectedCard({ part, connected, readOnly, conversationKey, onAdjust, onPreviewImage }: {
+  part: UiPart; connected: boolean; readOnly?: boolean; conversationKey: string; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void; onPreviewImage?: (image: PreviewableImage) => void;
 }) {
   const [card, setCard] = useState(part.card);
   useEffect(() => void (part.card && setCard(part.card)), [part.card]);
@@ -252,7 +252,7 @@ function ConnectedCard({ part, connected, conversationKey, onAdjust, onPreviewIm
   return (
     <Suspense fallback={fallback}>
       <LazyGeneratedCard
-        card={card} fallbackText={part.fallbackText} isConnected={connected} onAdjust={onAdjust}
+        card={card} fallbackText={part.fallbackText} isConnected={connected} historyOnly={readOnly} onAdjust={readOnly ? undefined : onAdjust}
         onAction={async (input) => {
           const r = await kuloRest.submitUiAction(input);
           if (r.card) setCard(r.card);
@@ -270,8 +270,8 @@ function ConnectedCard({ part, connected, conversationKey, onAdjust, onPreviewIm
   );
 }
 
-export function ConnectedMessageContent({ connected = true, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, ...rest }: {
-  item: ChatDisplayItem; connected?: boolean; conversationKey?: string; deliveryScope?: string;
+export function ConnectedMessageContent({ connected = true, readOnly, conversationKey = "root", deliveryScope, onAdjust, onReply, onSideQuestion, contentOnly = false, trailingContent, bubbleMode = false, ...rest }: {
+  item: ChatDisplayItem; connected?: boolean; readOnly?: boolean; conversationKey?: string; deliveryScope?: string;
   onPreviewImage?: (image: PreviewableImage) => void; onAdjust?: (card: UiCardSnapshot, values: UiValues) => void;
   animateEntry?: boolean; contentOnly?: boolean; trailingContent?: ReactNode; bubbleMode?: boolean;
   onReply?: (reply: ChatReplyReference) => void; onSideQuestion?: (input: { quoteSnippet: string; sourceMessageId?: number }) => void; onNavigateReply?: (messageId: number) => void;
@@ -279,10 +279,10 @@ export function ConnectedMessageContent({ connected = true, conversationKey = "r
   const content = (
     <MessageContent
       {...rest} conversationKey={conversationKey} bubbleMode={bubbleMode}
-      renderDeviceInvitation={(p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
-      renderUiPart={(p) => <ConnectedCard part={p} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
-      renderMcpAppPart={(p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}
+      renderDeviceInvitation={readOnly ? undefined : (p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
+      renderUiPart={(p) => <ConnectedCard part={p} readOnly={readOnly} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
+      renderMcpAppPart={readOnly ? undefined : (p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}
     />
   );
-  return contentOnly ? <>{content}{trailingContent}</> : <MessageActions item={rest.item} onReply={onReply} onSideQuestion={onSideQuestion} showFooter={!trailingContent}>{content}{trailingContent}</MessageActions>;
+  return contentOnly ? <>{content}{trailingContent}</> : <MessageActions item={rest.item} onReply={readOnly ? undefined : onReply} onSideQuestion={readOnly ? undefined : onSideQuestion} showFooter={!trailingContent}>{content}{trailingContent}</MessageActions>;
 }

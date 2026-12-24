@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
+import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -394,6 +395,22 @@ interface Bucket {
 const TOP_TAGS = new Set(["Record", "Workout", "StateOfMind", "Me", "ActivitySummary"]);
 const post = (msg: HealthImportWorkerMessage) => parentPort!.postMessage(msg);
 
+// Flushes insert into import_rows. Finish each bounded read before writing to
+// the same connection, while retaining the original order across batches.
+function* orderedRows(db: DatabaseSync, table: "mindful_intervals" | "buckets") {
+  const cols = table === "buckets" ? ["metric", "day", "minute"] : ["day", "start_ms", "end_ms", "zone"];
+  const order = cols.join(","), limit = 512;
+  const query = (filter: string) => db.prepare(`SELECT * FROM ${table} ${filter} ORDER BY ${order} LIMIT ${limit}`);
+  const next = query(`WHERE (${order}) > (${cols.map(() => "?").join(",")})`);
+  let rows = query("").all();
+  while (rows.length) {
+    yield* rows;
+    if (rows.length < limit) return;
+    const last = rows.at(-1)!;
+    rows = next.all(...cols.map((column) => last[column]!));
+  }
+}
+
 class ExportRows {
   readonly #data: HealthImportWorkerInput;
   readonly #db: DatabaseSync;
@@ -573,7 +590,7 @@ class ExportRows {
         computedAt: Date.now(), earliestSampleMs: day.earliest, sum: day.duration / 60_000,
       });
     };
-    for (const r of this.#db.prepare("SELECT * FROM mindful_intervals ORDER BY day,start_ms,end_ms,zone").iterate()) {
+    for (const r of orderedRows(this.#db, "mindful_intervals")) {
       const s = Number(r.start_ms), e = Number(r.end_ms);
       if (!day || r.day !== day.date) { flush(); day = { date: String(r.day), zone: String(r.zone), earliest: s, end: s, duration: 0 }; }
       day.duration += Math.max(0, e - Math.max(s, day.end));
@@ -594,7 +611,7 @@ class ExportRows {
         ...(isCumulative ? { sum } : { avg: sum / n, min, max, latest, sampleCount: daily.split ? undefined : n }),
       } satisfies AppleHealthDailyMetricInputV2 & { earliestSampleMs: number });
     };
-    for (const raw of this.#db.prepare("SELECT * FROM buckets ORDER BY metric,day,minute").iterate()) {
+    for (const raw of orderedRows(this.#db, "buckets")) {
       const b = raw as unknown as Bucket;
       if (!daily || daily.day !== b.day || daily.metric !== b.metric) { flush(); daily = b; continue; }
       daily.sum += b.sum; daily.n += b.n; daily.split ||= b.split;
@@ -607,11 +624,22 @@ class ExportRows {
   }
 }
 
+async function openStaging(data: HealthImportWorkerInput): Promise<DatabaseSync> {
+  if (!data.stagingKey) return new DatabaseSync(data.stagedPath);
+  const ext = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
+  const sqlite: typeof import("../core/protected-sqlite.js") = await import(new URL(`../core/protected-sqlite${ext}`, import.meta.url).href);
+  const key = Buffer.from(data.stagingKey);
+  data.stagingKey.fill(0);
+  const release = sqlite.registerDataKey(path.dirname(data.stagedPath), key);
+  try { return sqlite.openDatabase(data.stagedPath); }
+  finally { key.fill(0); release(); }
+}
+
 async function parse(data: HealthImportWorkerInput, file: FileHandle) {
   const { size } = await file.stat();
   const zip = data.input.endsWith(".zip") ? await selectXml(file, size) : undefined;
   closeSync(openSync(data.stagedPath, "wx", 0o600));
-  const db = new DatabaseSync(data.stagedPath);
+  const db = await openStaging(data);
   try {
     const rows = new ExportRows(db, data);
     const parser = new HealthXmlParser(data.limits, (n, a, d) => rows.enter(n, a, d), (n, d) => rows.leave(n, d));

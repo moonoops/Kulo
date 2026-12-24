@@ -35,8 +35,10 @@ import { RAW_RAG_EMBED_RECALL_MS } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
 import { clearNativeBindings } from "./native-memory-scope.js";
+import { revokeAgentNotes } from "./topic-api-handover.js";
 import { preferenceMarkdown, recallDefaults } from "./memory-preferences.js";
 import { purgePreferences } from "./memory-preferences-state.js";
+import { purgeWorkspaceMemory } from "./workspace-memory-state.js";
 import type { ResolvedRawRagProviderModel } from "./rawrag-client.js";
 import type { LocalRawRagRuntime } from "./rawrag-local-runtime.js";
 import { RawRagService } from "./rawrag-service.js";
@@ -212,6 +214,7 @@ export class BuiltinMemoryService {
     });
     this.rawRag = new RawRagService({
       stateDir: deps.stateDir, getHarness: deps.getHarness, store: this.store, historyIndex: this.history.index,
+      authorizeHistoryIndex: chunks => this.history.authorizeIndex(chunks),
       redact: deps.redact, isMemoryActive: this.isEffectiveActive,
       isPaused: () => this.#s.failoverPaused || this.#s.scrubBlocked || !!deps.historyPaused?.(),
       getClearEpoch: () => this.#s.appliedEpoch,
@@ -360,6 +363,7 @@ export class BuiltinMemoryService {
           doc.initializedWatermarks = true;
         }
         await updateHistoryBoundary(tx, doc, enabled);
+        await revokeAgentNotes(tx, false, this.#externalBusyCheck);
         return true;
       }, ctx);
       const view = this.buildStateView();
@@ -396,6 +400,12 @@ export class BuiltinMemoryService {
         purgePreferences(doc);
         await clearNativeBindings(tx);
         await updateHistoryBoundary(tx, doc, Boolean(doc.enabled), true);
+        // Bump revisions along with MEMORY.md to reject stale open editors.
+        await revokeAgentNotes(tx, true, this.#externalBusyCheck);
+        const state = await tx.doc(KuloStateDoc);
+        purgeWorkspaceMemory(state, () => true);
+        if (state.workspaceMemory?.sharedNeedsReview) state.workspaceMemory = { entries: [], receipts: {}, sharedNeedsReview: true };
+        else delete state.workspaceMemory;
         return { dedup: false, targetEpoch: nextEpoch };
       }, ctx);
       this.#replicaClearConfirmed = this.#d.isClusterStandbyActive?.() ? false : undefined;
@@ -476,7 +486,7 @@ export class BuiltinMemoryService {
   }
   async retainExternalMcpMemory(input: { ticket: Readonly<TicketRecord>; runId: string; title: string; content: string }, _ctx: Context = BG): Promise<{ id: string; bank: MemoryBank }> {
     this.#assertShared();
-    if (!input.ticket.projectId) fail(403, "builtin_shared_disabled", "共享项目记忆当前未开启。");
+    if (!input.ticket.projectId || input.ticket.memberExecution) fail(403, "builtin_shared_disabled", "本任务无法写入共享项目记忆。");
     const epochs = this.getCurrentEpochs();
     const safe = this.#sanitizeStrict(`${input.title.trim()}: ${input.content.trim()}`);
     const hash = createHash("sha256").update(`${input.runId}\0${safe}`).digest("hex").slice(0, 24);
@@ -626,7 +636,9 @@ export class BuiltinMemoryService {
       const stale = item.clearEpoch !== doc.clearTargetEpoch || item.engineEpoch !== doc.engineEpoch;
       if (!stale && (!this.isEffectiveActive() || (item.bank === "shared" && !this.isSharedEffectiveActive()))) break;
       const liveTopicId = item.conversationId !== undefined ? (liveState?.conversationToTopic?.[String(item.conversationId)] ?? item.topicId) : item.topicId;
-      const drop = stale || Boolean(liveTopicId && liveState?.topics?.[liveTopicId]?.deletedAt !== undefined)
+      const ticket = item.ticketId ? liveState?.tickets[item.ticketId] : undefined;
+      const drop = stale || (item.bank === "shared" && (!ticket || ticket.memberExecution))
+        || Boolean(liveTopicId && liveState?.topics?.[liveTopicId]?.deletedAt !== undefined)
         || Boolean(item.projectId && (!liveProjects?.projects?.[item.projectId] || liveProjects.projects[item.projectId]?.deletedAt !== undefined))
         || (item.bank === "private" && Boolean(findMatchingForgottenTerm(item.content, forgottenForScope(personality, item.projectId))));
       if (drop || (item.relayKey !== undefined && (!item.ticketId || !await h.commit((tx) => isWorkerRelayCommitted(tx, item.ticketId!, item.relayKey!), ctx)))) {
@@ -654,7 +666,7 @@ export class BuiltinMemoryService {
     input: { source: "worklog" | "external_report"; sourceId: string; ticket: Readonly<TicketRecord>; content: string },
     ctx: Context = BG,
   ): Promise<boolean> {
-    if (!this.isSharedEffectiveActive() || !input.ticket.projectId) return false;
+    if (!this.isSharedEffectiveActive() || !input.ticket.projectId || input.ticket.memberExecution) return false;
     const epochs = this.getCurrentEpochs();
     const safe = this.#cleanText(input.content);
     if (!safe || !isSafeMemoryText(safe) || isSuspiciousMemoryInstruction(safe)) return false;
@@ -677,7 +689,7 @@ export class BuiltinMemoryService {
     return true;
   }
   recallForWorkerTicket = (ticket: Readonly<TicketRecord>, query: string, limit = 6, _ctx: Context = BG): Promise<BuiltinMemoryRecallHit[]> =>
-    !this.isSharedEffectiveActive() || !ticket.projectId
+    !this.isSharedEffectiveActive() || !ticket.projectId || ticket.memberExecution
       ? Promise.resolve([])
       : this.store.recall(query, { callerRole: "worker", bank: "shared", projectId: ticket.projectId, scopeFilter: "project", limit, now: this.#now() });
   async #recallVoiceDefaults(
@@ -840,7 +852,7 @@ export class BuiltinMemoryService {
       for (const topic of Object.values(state?.topics ?? {})) {
         const cid = topic.conversationId;
         const wmCur = wmDoc?.cursors?.[String(cid)];
-        if (topic.deletedAt !== undefined || !isOrchestratorConversation(cid, state) || isActiveSettingsConversation(cid, settingsDoc)
+        if ((topic.collaboration && topic.id !== "root") || topic.deletedAt !== undefined || !isOrchestratorConversation(cid, state) || isActiveSettingsConversation(cid, settingsDoc)
           || busy.has(cid) || this.#d.isConversationBusy?.(cid) || this.#externalBusyCheck?.(cid)
           || activeTopics.has(topic.id) || !topic.lastMessageAt || now - topic.lastMessageAt < CFG.quietMs
           || (wmCur?.nextFlushEligibleAt && wmCur.nextFlushEligibleAt > now)) continue;

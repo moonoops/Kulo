@@ -260,7 +260,7 @@ it("prevents an old attachment id from reaching a second agent through dispatch,
     )).rejects.toMatchObject({ code: "capability_forbidden" });
   }
   await expect(f.hub.dispatchTicket({
-    commandId: "copy", title: "copy", goal: "copy", scope: "*", role: "reader", attachmentIds: [f.file.id],
+    commandId: "copy", title: "copy", goal: "copy", scope: "*", memberId: "kulo", attachmentIds: [f.file.id],
   })).rejects.toMatchObject({ code: "attachment_forbidden" });
   await expect(f.hub.steerTicket({
     commandId: "continue", ticketId: t.id, text: "copy", attachments: [f.file],

@@ -52,6 +52,22 @@ async function fixture() {
 }
 
 describe("P2 authorized verbatim history", () => {
+  it("honors the memory switch for same-chat search and legacy numeric reads without deleting the transcript", async () => {
+    const f = await fixture();
+    const id = await f.append(f.root, "旧约定在书房");
+    const find = () => f.hub.history.search(f.root, { query: "旧约定", scope: "conversation" });
+    const read = () => f.hub.history.read(f.root, { entryId: id });
+    expect((await find()).matches).toHaveLength(1);
+    const off = await f.memory.setEnabled(false, (await f.memory.getStateView()).revision);
+    await expect(find()).rejects.toMatchObject({ status: 403 });
+    await expect(read()).rejects.toMatchObject({ status: 403 });
+    expect((await f.hub.getTopicView("root", BG)).messages.some(m => m.text === "旧约定在书房")).toBe(true);
+    const gapId = await f.append(f.root, "暂停时的新约定");
+    await f.memory.setEnabled(true, off.revision);
+    expect((await read()).text).toBe("旧约定在书房");
+    await expect(f.hub.history.read(f.root, { entryId: gapId })).rejects.toMatchObject({ status: 404 });
+  });
+
   it("keeps both derived history databases and sidecars out of ACP file access", () => {
     for (const mode of ["sandboxed", "trusted"] as const) for (const write of [true, false]) {
       for (const name of ["authorized-history", "conversation-history"]) for (const suffix of ["", "-wal", "-shm"]) {
