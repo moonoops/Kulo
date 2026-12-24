@@ -20,6 +20,7 @@ import {
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
+import { normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -255,9 +256,7 @@ const MEMBER_DELIVERY_AFFIRM_RE =
 const BARE_RELAY_ACK_ONLY_RE =
   /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
 const COMBINED_ALL_AFFIRM_RE =
-  /(?:(?:两|二|双|三)\s*(?:单|项|个|边|部分|方|者)(?:\s*(?:任务|工单|子任务|结果|成果))?|全部\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|所有\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|(?:两单|双单|二者|两者|以上(?:全部|所有)?|上述(?:全部|所有)?)(?:\s*(?:均|都))?(?:已|通过|交付|完成)|(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth(?:\s+(?:tasks?|tickets?|items?|subtasks?|results?))?\b|\ball\s+(?:tasks?|tickets?|items?|subtasks?|results?|stages?)\b)/iu;
-const WRAPPED_METRIC_NEWLINE_RE =
-  /(\d)[ \t]*\r?\n[ \t]*(?=(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,3}(?:failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b)/giu;
+  /(?:(?<!第)(?:两|双|三)\s*单|(?<!第)(?:两|双|三)\s*(?:个|项|部分|边)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|(?<!第)(?:两|双|三)\s*(?:个|项|边|部分|方|者)?\s*(?:均|都)(?:已|通过|交付|完成)|(?:二者|两者|双方|以上(?:全部|所有)?|上述(?:全部|所有)?)\s*(?:均|都)?(?:已|通过|交付|完成)|(?:全部|所有)\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|items?|subtasks?|assignments?|results?)|(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped))\b|\ball\s+(?:tasks?|tickets?|items?|subtasks?|assignments?|results?|stages?)\b)/iu;
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 const QUERY_ONLY_TOOL_NAME_RE =
@@ -393,15 +392,28 @@ export function extractCombinedMemberReplySlice(
       if (matchesCurrentDeliverableContent(clause, m)) contentHits.add(m.id);
     }
     const sharedDeliverableClause = contentHits.size > 1;
-    // Strip matched shared deliverable text before testing ordinals so an explicit ticket subject
-    // outside the shared summary (e.g. "第二单已正式交付：已修复全部...") stays active while ordinals inside it cannot expand targets (`#114` Row 6b).
+    // Strip matched shared deliverable fragments (punctuation-normalized) before testing ordinals (`#118` Row 6b).
     let nonSharedText = clause;
     if (sharedDeliverableClause) {
+      const frags: string[] = [];
       for (const mid of contentHits) {
         const m = effGroup.find((x) => x.id === mid);
         for (const raw of [m?.latestReport?.deliverable, m?.latestReport?.summary]) {
-          const t = raw?.trim();
-          if (t && t.length >= 6) nonSharedText = nonSharedText.split(t).join(" ");
+          if (!raw?.trim()) continue;
+          const cleanWhole = raw.trim().replace(/^[\s，,。；;！!？?：:]+|[\s，,。；;！!？?：:]+$/gu, "");
+          if (cleanWhole.length >= 6) frags.push(cleanWhole);
+          for (const seg of raw.split(/[\n\r；;。！!？?，,]+/u)) {
+            const c = seg.trim().replace(/^[\s：:]+|[\s：:]+$/gu, "");
+            if (c.length >= 6) frags.push(c);
+          }
+        }
+      }
+      frags.sort((a, b) => b.length - a.length);
+      for (const f of frags) nonSharedText = nonSharedText.split(f).join(" ");
+      if (nonSharedText === clause) {
+        const normC = clause.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+        if (frags.some((f) => { const nf = f.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ""); return nf.length >= 6 && normC === nf; })) {
+          nonSharedText = "";
         }
       }
     }
@@ -421,8 +433,8 @@ export function extractCombinedMemberReplySlice(
     // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` / `#109` Row 6b).
     return contentHits.size === 1 ? contentHits : new Set<string>();
   };
-  // Preserve single-newline-wrapped metric counts (e.g. "1\nfailed 0 skipped 13 total") before clause splitting (`#114` Row 7a).
-  const metricNormalized = trimmed.replace(WRAPPED_METRIC_NEWLINE_RE, "$1 ");
+  // Preserve single-newline-wrapped metric counts across digits, test nouns & status words (`#118` Row 7a).
+  const metricNormalized = normalizeWrappedMetricNewlines(trimmed);
   const subClauses: Array<{ text: string; sepBefore: string }> = [];
   const rawParts = metricNormalized.split(/([\n\r；;。！!？?，,]+)/u);
   for (let i = 0; i < rawParts.length; i += 2) {
