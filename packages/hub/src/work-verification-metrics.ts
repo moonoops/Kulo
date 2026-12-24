@@ -40,7 +40,7 @@ const POST_MARKER_RE =
 const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
-  /(?:[，,\r\n/|]|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+  /(?:[，,\r\n|]|(?<!\d[ \t]*)\/|\/(?![ \t]*\d)|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
 const CLOSED_PAREN_RE = /[（(\[【]([^()（）\[\]【】]*)[)）\]】]/gu;
 const PURE_PAREN_QUALIFIER_RE =
   /^[ \t]*(?:目标|预期|期望|计划|要求|标准|实际|实测|target|goal|expected|planned|required|actual|measured)[ \t]*$/iu;
@@ -117,6 +117,9 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
     const closedParenSpans = findClosedParenSpans(seg);
     let outerClauseStart = 0;
     let lastOuterScanPos = 0;
+    let activeParenOpen = -1;
+    let innerLastPos = 0;
+    let innerClauseStart = 0;
     const scrubRanges: Array<[number, number]> = [];
     EXIT_CODE_TOKEN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -140,7 +143,20 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       let roleText: string;
       let scopeText: string;
       if (enclosing) {
-        const insidePrefix = seg.slice(enclosing[0] + 1, start);
+        if (enclosing[0] !== activeParenOpen) {
+          activeParenOpen = enclosing[0];
+          innerLastPos = enclosing[0] + 1;
+          innerClauseStart = enclosing[0] + 1;
+        }
+        const innerBetween = seg.slice(innerLastPos, start);
+        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+        let inSep: RegExpExecArray | null;
+        while ((inSep = CLAUSE_SPLIT_BEFORE_RE.exec(innerBetween)) !== null) {
+          innerClauseStart = innerLastPos + inSep.index + inSep[0].length;
+        }
+        const insidePrefix = seg.slice(innerClauseStart, start);
+        innerClauseStart = end;
+        innerLastPos = end;
         const inHasRole =
           ACTUAL_RATE_MARKER_RE.test(insidePrefix) || TARGET_RATE_QUALIFIER_RE.test(insidePrefix)
           || PRE_MARKER_RE.test(insidePrefix) || POST_MARKER_RE.test(insidePrefix);
@@ -218,6 +234,10 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
     const closedParenSpans = findClosedParenSpans(seg);
     let outerClauseStart = 0;
     let lastOuterScanPos = 0;
+    let activeParenOpen = -1;
+    let innerLastPos = 0;
+    let innerClauseStart = 0;
+    let innerLastPolarity: "fail" | "pass" | undefined;
     const scrubRanges: Array<[number, number]> = [];
 
     RATE_VALUE_TOKEN_RE.lastIndex = 0;
@@ -241,17 +261,36 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         lastOuterScanPos = scanEnd;
       }
 
-      const clauseStart = enclosing ? enclosing[0] + 1 : outerClauseStart;
+      if (enclosing) {
+        if (enclosing[0] !== activeParenOpen) {
+          activeParenOpen = enclosing[0];
+          innerLastPos = enclosing[0] + 1;
+          innerClauseStart = enclosing[0] + 1;
+          innerLastPolarity = undefined;
+        }
+        const innerBetween = seg.slice(innerLastPos, valStart);
+        if (ASSERTION_CONTEXT_BREAK_RE.test(innerBetween)) innerLastPolarity = undefined;
+        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+        let inSep: RegExpExecArray | null;
+        while ((inSep = CLAUSE_SPLIT_BEFORE_RE.exec(innerBetween)) !== null) {
+          innerClauseStart = innerLastPos + inSep.index + inSep[0].length;
+        }
+      }
+
+      const clauseStart = enclosing ? innerClauseStart : outerClauseStart;
       const rawOuterToVal = seg.slice(outerClauseStart, scanEnd);
       const outerBefore = stripIndependentClosedParens(rawOuterToVal);
-      const localPrefix = enclosing ? seg.slice(enclosing[0] + 1, valStart) : rawOuterToVal;
+      const localPrefix = enclosing ? seg.slice(innerClauseStart, valStart) : rawOuterToVal;
       const tailSlice = seg.slice(valEnd, enclosing ? Math.min(enclosing[1] - 1, valEnd + 24) : valEnd + 24);
       const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）/|]|(?:^|[ \t]+)(?:且|并|并且|同时|以及|但(?:是)?|\band\b|\bwhile\b|\bbut\b)/iu);
       const rawLocalSuffix = tailStop >= 0 ? tailSlice.slice(0, tailStop) : tailSlice;
       const nextNumIdx = rawLocalSuffix.search(/\d/);
       const beforeNextNum = nextNumIdx >= 0 ? rawLocalSuffix.slice(0, nextNumIdx) : rawLocalSuffix;
       const localSuffix = nextNumIdx >= 0 && /(?:[:：=]|为|是)[ \t]*$/u.test(beforeNextNum) ? "" : beforeNextNum;
-      if (!enclosing) {
+      if (enclosing) {
+        innerClauseStart = valEnd;
+        innerLastPos = valEnd;
+      } else {
         outerClauseStart = valEnd;
         lastOuterScanPos = valEnd;
       }
@@ -262,13 +301,17 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         if (allowGenericSuccess && CONTEXT_SUCCESS_RATE_RE.test(s)) return "pass";
         return undefined;
       };
+      const activePrevPol = enclosing ? (innerLastPolarity ?? lastPolarity) : lastPolarity;
       const allowGenSuccess =
-        lastPolarity !== undefined || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix)
+        activePrevPol !== undefined || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix)
         || PRE_MARKER_RE.test(outerBefore) || POST_MARKER_RE.test(outerBefore);
       const outerPol = detectLabel(outerBefore, allowGenSuccess);
       const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
+      const insideIsOtherMetric = enclosing && insidePol === undefined && OTHER_METRIC_RATE_NOUN_RE.test(localPrefix);
       const fallbackRawPol = !enclosing && outerPol === undefined ? detectLabel(rawOuterToVal, allowGenSuccess) : undefined;
-      const prefixPol = enclosing ? (insidePol ?? outerPol) : (outerPol ?? fallbackRawPol);
+      const prefixPol = enclosing
+        ? (insideIsOtherMetric ? undefined : (insidePol ?? (innerLastPolarity === undefined ? outerPol : undefined)))
+        : (outerPol ?? fallbackRawPol);
       const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
       const explicitPolarity = prefixPol ?? suffixPol;
 
@@ -276,16 +319,20 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       if (!polarity) {
         const prefixForOther = enclosing ? localPrefix : outerBefore;
         if (OTHER_METRIC_RATE_NOUN_RE.test(prefixForOther) || OTHER_METRIC_RATE_NOUN_RE.test(localSuffix)) {
-          if (!enclosing) lastPolarity = undefined;
+          if (enclosing) innerLastPolarity = undefined;
+          else lastPolarity = undefined;
           continue;
         }
         const canInherit = !isZeroWord
           ? (POST_MARKER_RE.test(prefixForOther) || ACTUAL_RATE_MARKER_RE.test(prefixForOther) || TARGET_RATE_QUALIFIER_RE.test(prefixForOther))
           : (POST_MARKER_RE.test(prefixForOther) && !NON_RATE_ZERO_FIELD_RE.test(prefixForOther));
-        if (canInherit) polarity = lastPolarity;
+        if (canInherit) polarity = enclosing ? (innerLastPolarity ?? outerPol ?? lastPolarity) : lastPolarity;
       }
       if (!polarity) continue;
-      if (explicitPolarity && !enclosing) lastPolarity = explicitPolarity;
+      if (explicitPolarity) {
+        if (enclosing) innerLastPolarity = explicitPolarity;
+        else lastPolarity = explicitPolarity;
+      }
 
       let roleText: string;
       if (enclosing) {
@@ -726,5 +773,24 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
     }
     return true;
   }
+  return false;
+}
+
+const WHOLE_GROUP_ANY_LEN_RE =
+  /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+const WHOLE_GROUP_TWO_RE =
+  /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+const WHOLE_GROUP_THREE_RE =
+  /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+
+/**
+ * Matches an explicit ticket-group universal quantifier whose cardinality matches `groupLen` (`#182` Row 6b).
+ * Bare pronouns (`两者`/`二者`/`双方`) never expand beyond active targets, and `两单` never expands a 3-ticket group.
+ */
+export function matchesWholeCombinedGroup(clause: string, groupLen: number): boolean {
+  if (groupLen < 2) return false;
+  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return true;
+  if (groupLen === 2 && WHOLE_GROUP_TWO_RE.test(clause)) return true;
+  if (groupLen === 3 && WHOLE_GROUP_THREE_RE.test(clause)) return true;
   return false;
 }

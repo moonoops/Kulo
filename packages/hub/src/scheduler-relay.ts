@@ -20,7 +20,7 @@ import {
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
-import { isCoordinatedOrdinalWithId, normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
+import { isCoordinatedOrdinalWithId, matchesWholeCombinedGroup, normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -257,8 +257,6 @@ const BARE_RELAY_ACK_ONLY_RE =
   /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
 const COMBINED_ALL_AFFIRM_RE =
   /(?:(?<!第)(?:两|双|三)\s*单|(?<!第)(?:两|双|三)\s*(?:个|项|部分|边)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|(?<!第)(?:两|双|三)\s*(?:个|项|边|部分|方|者)?\s*(?:均|都)(?:已|通过|交付|完成)|(?:二者|两者|双方|以上(?:全部|所有)?|上述(?:全部|所有)?)\s*(?:均|都)?(?:已|通过|交付|完成)|(?:全部|所有)\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|items?|subtasks?|assignments?|results?)|(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped))\b|\ball\s+(?:tasks?|tickets?|items?|subtasks?|assignments?|results?|stages?)\b)/iu;
-const COMBINED_GROUP_UNIVERSAL_RE =
-  /(?:(?<!第)(?:两|双|三)\s*单|(?<!第)(?:两|双|三)\s*(?:个|项|部分)\s*(?:任务|工单|子任务|委派|事项)|(?:二者|两者|以上(?:全部|所有)?|上述(?:全部|所有)?)\s*(?:均|都)|(?:全部|所有)\s*(?:任务|工单|子任务|委派|事项)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b|\ball\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
 const QUERY_ONLY_TOOL_NAME_RE =
@@ -467,7 +465,7 @@ export function extractCombinedMemberReplySlice(
     const rawHits = mentionedIn(sc.text);
     const hits = rawHits.size > 0
       ? rawHits
-      : (effGroup.length > 1 && COMBINED_GROUP_UNIVERSAL_RE.test(sc.text) ? new Set(effGroup.map((m) => m.id)) : rawHits);
+      : (matchesWholeCombinedGroup(sc.text, effGroup.length) ? new Set(effGroup.map((m) => m.id)) : rawHits);
     if (hits.size > 0) {
       anyExplicit = true;
       activeTargets = hits;

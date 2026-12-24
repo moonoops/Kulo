@@ -3729,4 +3729,121 @@ describe("Astra Gate 1 R6 (#101) — Structural Root-Cause Regression Matrix", (
       expect(st.tickets[rejected]!.verification?.verdict, rejected).toBe("rework");
     }
   });
+
+  it("R26 (#182) Rows 5/6b/7a/7b: multi-field inner-paren cursor, bare '两者' & 3-ticket cardinality matching, fraction '1/4（25%）' preservation", async () => {
+    const mk = (report: string): P.TicketRecord => {
+      const t = {
+        id: "T-R26-ROW5", commandId: "cmd-r26-r5", title: "单测核验", goal: "修复逻辑", scope: "src/",
+        acceptance: "测试通过", role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".",
+        workerConversationId: 62, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: report, deliverable: report, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(t);
+      return t;
+    };
+
+    // Accepted cases
+    for (const accepted of [
+      "12 个单元测试通过，集成测试（预期退出码：0，最终退出码：0）",
+      "12 个单元测试通过，集成测试（修复前退出码：1，修复后退出码：0）",
+      "12 个单元测试通过，集成测试（目标失败率：0%，实际通过率：100%）",
+      "12 个单元测试通过，集成测试通过率：4/4（100%）",
+      "12 个单元测试通过，集成测试实际通过率（代码覆盖率：80%）：100%",
+    ]) {
+      expect(evaluateWorkVerification({ ticket: mk(accepted), authorizationCurrent: true, now: 10 }).verdict, accepted).toBe("accepted");
+    }
+
+    // Rework cases
+    for (const rework of [
+      "12 个单元测试通过，集成测试（预期退出码：0，最终退出码：1）",
+      "12 个单元测试通过，集成测试（目标失败率：0%，实际通过率：0%）",
+      "12 个单元测试通过，集成测试（修复前失败率：25%，修复后：10%）",
+      "12 个单元测试通过，集成测试通过率：1/4（25%）",
+    ]) {
+      expect(evaluateWorkVerification({ ticket: mk(rework), authorizationCurrent: true, now: 11 }).verdict, rework).toBe("rework");
+    }
+
+    // End-to-end combined settlement for Row 5, 6b (2-ticket bare `两者` + 3-ticket cardinality `两单` vs `三单`), 7a, 7b
+    const now = Date.now();
+    const fx = await createHubFixture({ enableLocalEnv: true, respond: () => txt("ok") });
+    const cid = Number(fx.hub.rootConversation.id);
+    const proj = await fx.hub.projects.create({
+      commandId: "cmd-r26-proj", name: "Gate1R26Proj", deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/gate1-r26-proj`, createDirectory: true,
+    });
+
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc), pRec = (await tx.doc(KuloProjectsDoc)).projects[proj.id]!;
+      const hash = projectScopeKey(pRec), ownerKey = await workerRelayOwnerKey(tx, cid);
+      st.topics!.root!.projectId = proj.id;
+
+      const mkTk = async (id: string, title: string, memberName: string, deliverable: string) => {
+        const tk = {
+          id, commandId: `cmd-${id}`, title, goal: "专项核验", scope: "src/", role: memberName,
+          agentAssignment: { agentId: `ag-${id}`, source: "explicit" as const, requestedName: memberName },
+          status: "ready" as const, envId: "local", workspaceDir: pRec.workspaceDir,
+          projectId: proj.id, projectRevision: pRec.revision, directoryId: pRec.directoryId, grantRevision: pRec.grantRevision,
+          originTopicId: "root", originConversationId: cid, originProjectId: proj.id,
+          workerConversationId: cid + 22_100 + Object.keys(st.tickets).length, runEpoch: 1, createdAt: now, updatedAt: now,
+          relayOwnerKey: ownerKey, deliveryClaim: "escalated" as const,
+          latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: now },
+        } as P.TicketRecord;
+        freezeTicketAcceptance(tk);
+        await captureDelegation(tx, tk, `fp-${id}`);
+        tk.verification = evaluateWorkVerification({ ticket: tk, authorizationCurrent: true, now });
+        tk.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(tk), state: "submitted" };
+        st.tickets[id] = tk;
+        return tk;
+      };
+
+      const mkGroup = async (members: Array<[string, string]>, reply: string, offset: number) => {
+        const tks: P.TicketRecord[] = [];
+        for (let i = 0; i < members.length; i++) {
+          const [id, d] = members[i]!;
+          tks.push(await mkTk(id, `工单${i + 1}-${id}`, `M${i + 1}-${id}`, d));
+        }
+        const primary = tks[0]!;
+        const reqId = `kulo:relay:${primary.id}:1`;
+        st.tickets[primary.id]!.finalRelay!.combined = tks.slice(1).map((t) => ({
+          ticketId: t.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(t), key: t.finalRelay!.key,
+        }));
+        for (const peer of tks.slice(1)) {
+          st.tickets[peer.id]!.finalRelay!.combinedPrimary = { ticketId: primary.id, runEpoch: 1, requestId: reqId };
+        }
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: WorkerRelayEntry.kind,
+          data: {
+            ticketId: primary.id, runEpoch: 1, requestId: reqId, relayKey: primary.finalRelay!.key, deliverableRevision: computeDeliverableRevision(primary),
+            combinedMembers: tks.map((t) => ({ ticketId: t.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(t), relayKey: t.finalRelay!.key })),
+            at: now + offset,
+          },
+        } as never);
+        await tx.appendEntry(fx.hub.rootConversation.id, {
+          kind: AssistantEntry.kind, data: { projectScope: hash, relayRequestIds: [reqId] },
+          model: [asstMsg(reply)],
+        } as never);
+      };
+
+      // Row 6b-1: bare `两者` refers to two endpoints of T-R26-0002 -> ONLY T-R26-0002 delivered!
+      await mkGroup([["T-R26-0001", "认证服务优化完成。"], ["T-R26-0002", "登录登出接口完成。"]], "T-R26-0002 包含登录和登出两个接口，两者均已通过验收。", 10);
+      // Row 6b-2: 3-ticket group where `两单` refers to T-R26-A2 & T-R26-A3 -> ONLY those 2 delivered, NEVER T-R26-A1!
+      await mkGroup([["T-R26-A1", "缓存预热完成。"], ["T-R26-A2", "账单导出完成。"], ["T-R26-A3", "消息推送完成。"]], "T-R26-A2 与 T-R26-A3 已验收，两单均已正式交付。", 15);
+      // Row 6b-3: 3-ticket group where `三单均未通过验收` matches groupLen=3 -> ALL 3 rejected!
+      await mkGroup([["T-R26-B1", "网关限流整改完成。"], ["T-R26-B2", "熔断降级整改完成。"], ["T-R26-B3", "灰度发布整改完成。"]], "首单已完成整改，但 T-R26-B2 与 T-R26-B3 存在缺陷，三单均未通过验收。", 20);
+      // Row 5 + Row 7a + Row 7b: inner-paren cursor & `1/4（25%）` -> ALL rejected!
+      await mkGroup([["T-R26-R1", "告警模块完成。"], ["T-R26-R2", "日志模块完成。"]], "T-R26-R1 12 个单元测试通过，集成测试（预期退出码：0，最终退出码：1）；T-R26-R2 12 个单元测试通过，集成测试（目标失败率：0%，实际通过率：0%）", 25);
+      await mkGroup([["T-R26-K1", "定时任务完成。"], ["T-R26-K2", "批处理完成。"]], "T-R26-K1 已正式交付，12 个单元测试通过，集成测试通过率：4/4（100%）；T-R26-K2 12 个单元测试通过，集成测试通过率：1/4（25%）", 30);
+    }, BG);
+
+    const out = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(out.deliveredTicketIds.sort()).toEqual(["T-R26-0002", "T-R26-A2", "T-R26-A3", "T-R26-K1"]);
+    const st = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    for (const untouched of ["T-R26-0001", "T-R26-A1"]) {
+      expect(readTicketDeliveryReceipt(st.tickets[untouched]!), untouched).toBeUndefined();
+    }
+    for (const rejected of ["T-R26-B1", "T-R26-B2", "T-R26-B3", "T-R26-R1", "T-R26-R2", "T-R26-K2"]) {
+      expect(readTicketDeliveryReceipt(st.tickets[rejected]!), rejected).toBeUndefined();
+      expect(st.tickets[rejected]!.verification?.verdict, rejected).toBe("rework");
+    }
+  });
 });
