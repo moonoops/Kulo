@@ -132,7 +132,7 @@ describe("Kulo Core Hub + Pi Env End-to-End", () => {
       'rl.on("line", (line) => {',
       '  if (!line.trim()) return;',
       '  const m = JSON.parse(line);',
-      '  if (m.id === 901 && promptId !== null) { send({ id: promptId, result: { stopReason: "end_turn" } }); promptId = null; return; }',
+      '  if (m.id === 901 && promptId !== null) { send({ method: "session/update", params: { sessionId: "acp-rem-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Wrote laptop-note.md." } } } }); send({ id: promptId, result: { stopReason: "end_turn" } }); promptId = null; return; }',
       '  if (m.method === "initialize") return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: {} } } });',
       '  if (m.method === "session/new") return send({ id: m.id, result: { sessionId: "acp-rem-1", models: { currentModelId: "rem-m1", availableModels: [{ modelId: "rem-m1", name: "Rem M1" }] } } });',
       '  if (m.method === "session/set_model" || m.method === "session/set_config_option") return send({ id: m.id, result: {} });',

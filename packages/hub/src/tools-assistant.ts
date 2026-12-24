@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { defineExtension, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
@@ -12,7 +12,7 @@ import type { AssistantCoordinator } from "./assistant-engine.js";
 import { findAssistantHistory, readAssistantHistory } from "./assistant-history-view.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
-import { AssistantDoc } from "./assistant-state.js";
+import { AssistantDoc, computePendingActionPayloadHash } from "./assistant-state.js";
 import { assertSafeHaServiceCallDeep, sanitizeServiceData, type HomeAssistantService } from "./connectors/home-assistant.js";
 import { normalizeLarkReplyText, type LarkConnectorService } from "./connectors/lark-connector.js";
 import type { SparkMailService, SparkStatusSnapshot } from "./connectors/spark-mail-service.js";
@@ -25,7 +25,7 @@ import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 
-export { normalizeLarkReplyText };
+export { computePendingActionPayloadHash, normalizeLarkReplyText };
 
 export const normalizeSparkDraftBodyText = (raw: unknown): string =>
   typeof raw === "string" ? raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, 8_000) : "";
@@ -35,34 +35,6 @@ export const normalizeSparkSingleLine = (raw: unknown, max: number): string =>
 
 let pendingActionRevisionSeq = 0;
 export const nextPendingActionRevision = (): number => ++pendingActionRevisionSeq;
-
-function canonicalizeForPayloadHash(value: unknown): unknown {
-  if (value === undefined) return null;
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((item) => canonicalizeForPayloadHash(item));
-  const rec = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(rec).sort()) {
-    if (rec[key] !== undefined) out[key] = canonicalizeForPayloadHash(rec[key]);
-  }
-  return out;
-}
-
-export function computePendingActionPayloadHash(
-  action: Pick<AssistantPendingAction, "kind" | "driverId" | "operation" | "envId" | "fullBody" | "binding" | "params">,
-): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalizeForPayloadHash({
-      kind: action.kind,
-      driverId: action.driverId,
-      operation: action.operation,
-      envId: action.binding?.envId ?? action.envId ?? null,
-      fullBody: action.fullBody ?? null,
-      binding: action.binding ?? null,
-      params: action.params ?? {},
-    })))
-    .digest("hex");
-}
 
 export function resolveLarkProfileAccountId(snap: LarkConnectorSnapshot | undefined, profile: string): string | undefined {
   const pv = snap?.profiles?.find((p) => p.name === profile);

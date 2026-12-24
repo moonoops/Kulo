@@ -227,7 +227,7 @@ function prepareCompletedReports(
   const spill = (version: number, report: P.WorkerReportRecord) => spillOversizedReport({
     uploads, ticketId: t.id, runEpoch, version, ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
   });
-  const adapted = !exp ? adaptExternalCandidateReport(run, redact, now) : undefined;
+  const adapted = !exp && !t.waiting ? adaptExternalCandidateReport(run, redact, now) : undefined;
   return {
     adaptedCandidate: adapted ? { ...adapted, report: spill(0, adapted.report) } : undefined,
     backfilledExplicitReady: exp && !exp.deliverable && !exp.overflowAsset && run.text.trim().length > 0
@@ -329,8 +329,8 @@ function settleTerminalRun(
     applyQuotaPauseInTx(live, quotaPause, now);
     live.latestReport = withVio(live.latestReport!);
   } else if (run.state === "completed") {
-    if (live.latestReport && (live.latestReport.state === "blocked" || live.latestReport.state === "failed")) {
-      live.latestReport = withVio(live.latestReport);
+    if (live.waiting || (live.latestReport && (live.latestReport.state === "blocked" || live.latestReport.state === "failed"))) {
+      if (live.latestReport) live.latestReport = withVio(live.latestReport);
     } else if (exp) {
       const preserved = stripExp(exp);
       live.latestReport = withVio(

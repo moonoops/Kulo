@@ -191,19 +191,34 @@ export function doesOutgoingMatchMatter(target: OutgoingMatchTarget, ev: StoredA
 export const hasUnfinishedSituationObligation = (s: Readonly<AssistantSituationRecord>): boolean =>
   s.status === "open" || (s.promisedAt !== undefined && (s.completedAt ?? 0) < s.promisedAt);
 
-function canonicalActionValue(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonicalActionValue).join(",")}]`;
-  if (!v || typeof v !== "object") return JSON.stringify(v);
-  const r = v as Record<string, unknown>;
-  return `{${Object.keys(r).sort().filter((k) => r[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalActionValue(r[k])}`).join(",")}}`;
+function canonicalizeForPayloadHash(value: unknown): unknown {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeForPayloadHash(item));
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort()) {
+    if (rec[key] !== undefined) out[key] = canonicalizeForPayloadHash(rec[key]);
+  }
+  return out;
 }
 export const resolvePendingActionFullBody = (pa: Readonly<AssistantPendingAction>): string =>
   (typeof pa.fullBody === "string" && pa.fullBody) || (typeof pa.params?.body === "string" && pa.params.body) || (typeof pa.params?.text === "string" && pa.params.text) || pa.previewText;
-export const computePendingActionPayloadHash = (pa: Readonly<AssistantPendingAction>): string =>
-  createHash("sha256").update(canonicalActionValue({
-    kind: pa.kind, driverId: pa.driverId, envId: pa.envId, operation: pa.operation,
-    params: pa.params, fullBody: resolvePendingActionFullBody(pa), binding: pa.binding,
-  })).digest("hex");
+export function computePendingActionPayloadHash(
+  action: Pick<AssistantPendingAction, "kind" | "driverId" | "operation" | "envId" | "fullBody" | "binding" | "params">,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizeForPayloadHash({
+      kind: action.kind,
+      driverId: action.driverId,
+      operation: action.operation,
+      envId: action.binding?.envId ?? action.envId ?? null,
+      fullBody: action.fullBody ?? null,
+      binding: action.binding ?? null,
+      params: action.params ?? {},
+    })))
+    .digest("hex");
+}
 
 export const selectActiveAssistantItems = (items: readonly AssistantItemView[] | undefined, now = Date.now()): AssistantItemView[] =>
   Array.isArray(items) && items.length ? plainJson(items.filter((i) => !isAssistantItemExpired(i, now)).sort(compareAssistantItems)) : [];
@@ -317,8 +332,20 @@ export function upsertAssistantCardInDoc(
   let pendingAction = prev ? (locked ? prev.pendingAction : (cleanPa ?? prev.pendingAction)) : cleanPa;
   let isFreshAction = false;
   if (pendingAction && !locked) {
+    const hadNoHash = !pendingAction.payloadHash;
+    const hadValidHash = Boolean(pendingAction.payloadHash && pendingAction.payloadHash === computePendingActionPayloadHash(pendingAction));
     const fullBody = resolvePendingActionFullBody(pendingAction);
-    const payloadHash = pendingAction.payloadHash || computePendingActionPayloadHash({ ...pendingAction, fullBody });
+    const enrichedBinding = matterIdentity && !pendingAction.binding?.matter
+      ? { ...pendingAction.binding, matter: matterIdentity }
+      : pendingAction.binding;
+    const enrichedAction: AssistantPendingAction = {
+      ...pendingAction,
+      fullBody,
+      ...(enrichedBinding ? { binding: enrichedBinding } : {}),
+    };
+    const payloadHash = hadNoHash || hadValidHash
+      ? computePendingActionPayloadHash(enrichedAction)
+      : pendingAction.payloadHash!;
     const samePrevAction = Boolean(
       prev?.pendingAction
       && prev.pendingAction.actionId === pendingAction.actionId
@@ -328,19 +355,10 @@ export function upsertAssistantCardInDoc(
       isFreshAction = true;
       const nextSeq = Math.max((doc.nextActionSeq ?? 0) + 1, pendingAction.actionRevision ?? 0);
       doc.nextActionSeq = nextSeq;
-      pendingAction = {
-        ...pendingAction,
-        fullBody,
-        payloadHash,
-        actionRevision: nextSeq,
-        ...(matterIdentity && !pendingAction.binding?.matter
-          ? { binding: { ...pendingAction.binding, matter: matterIdentity } }
-          : {}),
-      };
+      pendingAction = { ...enrichedAction, payloadHash, actionRevision: nextSeq };
     } else {
       pendingAction = {
-        ...pendingAction,
-        fullBody,
+        ...enrichedAction,
         payloadHash,
         actionRevision: prev!.pendingAction!.actionRevision ?? pendingAction.actionRevision ?? 1,
       };
