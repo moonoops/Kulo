@@ -231,14 +231,14 @@ const browserStepSchema = O({
   timeout_ms: I(100, 15_000), mode: E(SNAP_MODES),
 }, ["action"]);
 
-const makeBrowserTool = () => T("kulo_browser", "Operate shared browser session (`status`/`open`/`snapshot`/`get-url`/`get-text`/`click`/`fill`/`type`/`scroll`/`wait`/`back`/`forward`/`batch`/`close`/`handoff`).", O({
+const makeBrowserTool = () => T("kulo_browser", "Operate shared browser session.", O({
   action: E(["status", "open", "snapshot", "get-url", "get-text", "click", "fill", "type", "scroll", "wait", "back", "forward", "batch", "close", "handoff"]),
   profile_ref: S(64), url: S(4096), ref: S(64), text: S(20_000, 0), direction: E(DIRS),
   amount: I(1, 4000), timeout_ms: I(100, 15_000), snapshot: B(), snapshot_mode: E(SNAP_MODES),
   steps: A(browserStepSchema, 5), reason: S(400),
 }, ["action"]), false);
 
-const makeDesktopTool = () => T("kulo_desktop", "Operate desktop application accessibility tree (`status`/`snapshot`/`click`/`type`/`set-value`/`scroll`/`wait`/`close`/`handoff`).", O({
+const makeDesktopTool = () => T("kulo_desktop", "Operate desktop app accessibility tree.", O({
   action: E(["status", "snapshot", "click", "type", "set-value", "scroll", "wait", "close", "handoff"]),
   app: S(256), ref: S(128), text: S(20_000, 0), direction: E(DIRS), amount: I(1, 20), timeout_ms: I(200, 15_000), reason: S(400),
 }, ["action"]), false);
@@ -434,13 +434,13 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "recall: facts by query or UTC after/before (YYYY-MM-DD). retain: one fact, no secrets/health. history_search: nonempty query <=1024 (phrase <=256), role, after/before, sort=chronological for timelines, limit <=20. Keep subject, vary one clue. For more repeat with cursor=nextCursor. history_read: exact ref, optional offset/max_chars only. Stop once supported, max 3-4 calls. Verify dates/counts and cite key evidence.", O({
+  kulo_memory: T("kulo_memory", "recall(query|after/before YYYY-MM-DD); retain(no secrets/health); history_search(query, role, after/before, sort, limit<=20, cursor); history_read(exact ref, offset?, max_chars?). Max 3-4 calls.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
     ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Run as yourself. Only Kulo may choose a member_id from kulo_tasks(members). Include matching assignment_versions. Use the member's own model. Keep task_id for follow-up. If background_running, end turn without polling.", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch work (Kulo only may set member_id + assignment_versions). Keep task_id; if background_running, end turn without polling.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
@@ -448,14 +448,14 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "status lists task_id. members: Kulo only, duties and rules. environment: devices and projects. inspect, diff, apply, steer, stop and approve_permission require task_id. Permission also needs numeric run_epoch (runEpoch), permission_id and mode (decide + choice_id or ask_user).", O({
+  kulo_tasks: T("kulo_tasks", "status/members(Kulo)/environment; inspect/diff/apply/steer/stop/approve_permission(task_id; perm:+run_epoch,permission_id,mode,choice_id); host_action.", O({
     action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members"]),
     task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
     permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
     request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
   }, ["action"]), false),
-  kulo_messages: T("kulo_messages", "Read digests (24h default), events, Lark (336h max) or Spark. Propose L2 replies/drafts.", O({
+  kulo_messages: T("kulo_messages", "Read digests/events/Lark(<=336h)/Spark; propose L2 replies/drafts.", O({
     action: E([
       "digests", "event_read", "lark_status", "lark_sync", "lark_chats", "lark_read", "lark_search",
       "lark_propose_reply", "spark_status", "spark_emails", "spark_search", "spark_thread", "spark_events",
@@ -466,7 +466,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Manage recurring check-ins, watch rules and quiet hours. For checkin_skip/checkin_move pass plan_version=version, expected_at=nextRunAt, next_at (move only, epoch ms). Set sources for required connectors, preference_ids for confirmed dependencies. Use delivery=always for promised reports, lark_changes only for change-only Lark monitoring.", O({
+  kulo_schedule: T("kulo_schedule", "Manage check-ins, watch rules, quiet hours. skip/move: plan_version, expected_at, next_at(ms). sources=connectors; delivery=always|lark_changes; preference_ids=dependencies.", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
@@ -483,7 +483,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     quiet_enabled: B(), quiet_start: S(16), quiet_end: S(16),
     quiet_timezone: S(128), allow_watch_rules: B(),
   }, ["action"]), false),
-  kulo_life: T("kulo_life", "Query or update Apple Health, Home Assistant smart home controls, and agent expression.", O({
+  kulo_life: T("kulo_life", "Apple Health, Home Assistant, and agent expression.", O({
     action: E(LIFE_ACTIONS), date: S(16), from_date: S(16), to_date: S(16), days: I(1, 365),
     metric: S(64), activity_type: S(128), workout_id: S(128), limit: I(1, 50),
     domain: S(64), service: S(64), entity_id: S(256), entity_ids: A(S(256), 32), area: S(120),
@@ -496,7 +496,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_desktop: makeDesktopTool(),
   kulo_android: makeAndroidTool(),
   kulo_skill: makeSkillTool(["list", "read", "materialize", "import", "enable", "disable", "update", "rollback", "remove"]),
-  kulo_connections: T("kulo_connections", "List saved connections, invoke authorized actions, decide worker requests, grant access, or update metadata.", O({
+  kulo_connections: T("kulo_connections", "List/use/decide/grant/describe saved connections.", O({
     action: E(["list", "use", "decide", "grant", "describe"]),
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
     command: S(32_000), timeout_ms: I(1000, 600_000), path: S(4096), method: E(HTTP_METHODS),
@@ -507,7 +507,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     name: S(120), type_label: S(120), instructions: S(8000),
   }, []), false),
   kulo_web: makeWebTool(),
-  kulo_present: T("kulo_present", "Show UI, diagrams, speech or media. Attach files via publish_asset with asset_id. Only published confirms delivery.", O({
+  kulo_present: T("kulo_present", "Show UI/diagrams/speech/media; publish_asset(asset_id) attaches files.", O({
     action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status"]),
     title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),
     actions: A(O({ id: S(64), label: S(120), kind: E(["submit", "cancel"]), fields_json: S(16_384) }, ["id", "label", "kind"]), 12),

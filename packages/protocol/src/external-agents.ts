@@ -129,8 +129,8 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present",
 ] as const;
-// Rebuild old native sessions for scoped memory and the revised dispatch/check-in tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 8;
+// Rebuild old native sessions for scoped memory, schedule plan actions, and revised tool schemas.
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 9;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
@@ -168,6 +168,7 @@ export interface MainBrainInstructionDeliveryState {
 }
 export interface MainBrainSessionBinding {
   clientId: string; envId: string; sessionId: string; syncedThroughEntryId?: number;
+  consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number;
   assistant?: import("./domain.js").TopicAssistant; fingerprint?: string; assistantRevision?: number;
   toolSurfaceVersion?: number; posture?: MainBrainPosture; instructionState?: MainBrainInstructionDeliveryState;
   projectScope?: string; memoryScope?: string;

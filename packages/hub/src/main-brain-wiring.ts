@@ -37,7 +37,7 @@ import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
 import {
   dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
-  type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainToolArgHelpers,
+  type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainScheduleTurn, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
 import { relationshipForModel, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
@@ -52,7 +52,7 @@ import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
 
 export type {
   MainBrainAuthorizedTurn, MainBrainCapabilitiesDeps, MainBrainCapabilityHandler,
-  MainBrainCapabilitySource, MainBrainMessagesDeps, MainBrainScheduleDeps,
+  MainBrainCapabilitySource, MainBrainMessagesDeps, MainBrainScheduleDeps, MainBrainScheduleTurn,
 };
 export const MAIN_BRAIN_MCP_RESULT_MAX_BYTES = 128 * 1024;
 const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
@@ -364,7 +364,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       }
       case "kulo_schedule": {
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
-        return clean(await dispatchMainBrainSchedule(deps.schedule, inv.args, turn, ARG_HELPERS));
+        const scheduleDeps = deps.schedule.service || !deps.service ? deps.schedule : { ...deps.schedule, service: deps.service };
+        return clean(await dispatchMainBrainSchedule(scheduleDeps, inv.args, turn, ARG_HELPERS));
       }
       case "kulo_life":
       case "kulo_browser":

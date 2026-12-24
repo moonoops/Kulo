@@ -40,7 +40,16 @@ export interface MainBrainScheduleDeps {
   watchRules: AssistantWatchRuleHost;
   workspaceSnapshot: () => Promise<AssistantWorkspaceSnapshot>;
   assistantDocSnapshot: (ctx?: Context) => Promise<Readonly<AssistantDurableState> | undefined>;
+  service?: (conversationId: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   redact: (text: string) => string;
+}
+export interface MainBrainScheduleTurn {
+  conversationId: number;
+  topicId: string;
+  inputEntryIds?: readonly number[];
+  relayRequestId?: string;
+  scopedTools?: readonly string[];
+  assertScope?: () => Promise<void>;
 }
 
 export interface MainBrainCapabilitySource {
@@ -273,7 +282,7 @@ function parseScheduleSpec(a: Record<string, unknown>, h: MainBrainToolArgHelper
 export async function dispatchMainBrainSchedule(
   deps: MainBrainScheduleDeps,
   rawArgs: unknown,
-  turn: { conversationId: number; topicId: string },
+  turn: MainBrainScheduleTurn,
   h: MainBrainToolArgHelpers,
 ): Promise<unknown> {
   const a = h.argsObj(rawArgs, SCHEDULE_FIELDS);

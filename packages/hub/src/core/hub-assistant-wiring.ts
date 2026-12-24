@@ -1,0 +1,287 @@
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { Conversation } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { AmbientModelService } from "../ambient-model-service.js";
+import { AssistantCoordinator, AssistantEchoSuppressor, AssistantSorter } from "../assistant-engine.js";
+import { AssistantLedger } from "../assistant-ledger.js";
+import { AssistantProactiveWakeService } from "../assistant-proactive.js";
+import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
+import {
+  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState, isAssistantAppActive,
+  listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
+} from "../assistant-state.js";
+import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../chat-control.js";
+import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
+import { HomeAssistantService } from "../connectors/home-assistant.js";
+import { LarkConnectorService } from "../connectors/lark-connector.js";
+import { SparkMailService } from "../connectors/spark-mail-service.js";
+import { bindHubHealthWatchBridge, createHubAppleHealthService } from "../health-wiring.js";
+import type { HubDeliveryCoordinator } from "../hub-delivery-coordinator.js";
+import type { HubRuntimeGates } from "../hub-kernel-ports.js";
+import type { HubTopicManager } from "../hub-topic-manager.js";
+import { planError, planProblem, reasonText, watchSources, type PlanAuthority } from "../ongoing-plan.js";
+import type { OngoingTasks } from "../ongoing-tasks.js";
+import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
+import * as S from "../settings.js";
+import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
+import type { SpecialistServices } from "../specialist-services.js";
+import { KuloStateDoc } from "../state.js";
+import type { AssistantWatchRuleHost } from "../tools-assistant.js";
+import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
+import type { KuloVoiceCalls } from "../voice-calls.js";
+import type { KuloVoiceService } from "../voice-service.js";
+import { executeAssistantPendingAction } from "./hub-confirmations.js";
+import { isLoopbackEndpointUrl, type HubEventListener } from "./hub-extensions.js";
+import type { ClusterDirtyKind } from "./hub-kernel.js";
+import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
+import { recordBackgroundUsage } from "./hub-usage.js";
+import { compact } from "./validation.js";
+
+const BG = BACKGROUND_CONTEXT;
+
+export interface HubAssistantWiringState {
+  readonly activeRootConversation: Conversation;
+  readonly closed: boolean;
+  readonly recovering: boolean;
+  readonly acceptingNewWork: boolean;
+  readonly handoverBarrierActive: boolean;
+  readonly clusterHostContext?: { localNodeId: string; legacyLocalNodeId?: string };
+  readonly lanHttpEndpointProvider?: () => { lanReachable: boolean; port: number } | undefined;
+  readonly specialists?: SpecialistServices;
+}
+
+export interface HubAssistantWiringDeps {
+  rt: HubRuntime;
+  init: HubRuntimeInit;
+  state: HubAssistantWiringState;
+  delivery: HubDeliveryCoordinator;
+  runtimeGates: HubRuntimeGates;
+  assistantEchoSuppressor: AssistantEchoSuppressor;
+  acpRelay: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined>;
+  emit: (fn: (l: HubEventListener) => void) => void;
+  lazy: {
+    topics: () => HubTopicManager;
+    voice: () => KuloVoiceService;
+    voiceCalls: () => KuloVoiceCalls;
+    ongoingTasks: () => OngoingTasks;
+  };
+}
+
+export interface HubAssistantAssembly {
+  assistantLedger: AssistantLedger;
+  ambientModel: AmbientModelService;
+  sparkMail: SparkMailService;
+  larkConnector: LarkConnectorService;
+  appleHealth: ReturnType<typeof createHubAppleHealthService>;
+  haLanAudio: HaLanAudioRelay;
+  homeAssistant: HomeAssistantService;
+  available: PlanAuthority;
+  asstShared: { canMutateState: () => boolean };
+  assistantProactiveWake: AssistantProactiveWakeService;
+  assistantCoordinator: AssistantCoordinator;
+  assistantSorter: AssistantSorter;
+  assistantWatchRules: AssistantWatchRuleHost;
+  closeHealthBridge: () => Promise<void>;
+}
+
+export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAssistantAssembly {
+  const { rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit, lazy } = deps;
+  const {
+    config, envManager: em, harness, connectionManager: cm, uploads, models,
+    providerId, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss,
+  } = p;
+  const redact = (t: string) => cm.redact(t);
+  const redactAsst = (t: string) => redact(P.redactSensitiveText(t));
+  const live = () => ss.get();
+  const dirty = (k: ClusterDirtyKind) => rt._notifyClusterDirty(k);
+  const envs = () => em.listEnvs();
+  const orchAgent = () => rt._resolveOrchestratorAgent();
+  const logErr = (tag: string) => (e: unknown) => console.error(tag, redact(e instanceof Error ? e.message : String(e)));
+
+  const assistantLedger = new AssistantLedger({ stateDir: config.stateDir });
+  assistantLedger.setOnWrite(() => dirty("assistant"));
+  const snapAsst = () => harness.snapshot(AssistantDoc, BG);
+  assistantLedger.setHistoryAccess(async () => {
+    const s = await snapAsst();
+    return appId => isAssistantAppActive(s, appId);
+  });
+  const commitAsst = <T>(fn: (doc: AssistantDurableState) => T): Promise<T> =>
+    harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      return fn(doc);
+    }, BG);
+  const patchAsst = (mutate: (doc: AssistantDurableState) => void) =>
+    commitAsst((doc) => {
+      mutate(doc);
+      doc.revision += 1;
+    });
+
+  const ambientModel = new AmbientModelService({
+    installed: { env: em, clients: () => live().externalClients },
+    stateDir: config.stateDir, models, modelConfig: () => live().model, redact: redactAsst,
+    defaultModel: async () => {
+      // Use the same saved account as a new message in Kulo's current conversation.
+      // An ACP selection cannot authorize a provider-based extraction.
+      const main = await harness.commit(tx => resolveConversationAssistant(tx, Number(_rt.activeRootConversation.id)), BG);
+      if (main.mainBrain || !main.defaultModel) return undefined;
+      return { provider: main.defaultProvider?.trim() || providerId, modelId: main.defaultModel };
+    },
+    persistedConfig: async () => safeBackground(live(), (await snapAsst())?.backgroundModel),
+    orchestrator: async () => {
+      const state = await harness.snapshot(KuloStateDoc, BG);
+      return state && agentSelection(state, live(), "orchestrator");
+    },
+    onNeedsConsent: () => _rt.specialists?.offerBackground(),
+    onUsage: (usage) => recordBackgroundUsage(harness, usage, models.getProvider(usage.provider)?.name).catch(logErr("[KuloUsage]")),
+    saveConfig: async (next) => {
+      await harness.commit(tx => storeBackground(tx, next), BG);
+      await _rt.specialists?.bindingChanged();
+    },
+  });
+
+  const sparkMail = new SparkMailService({
+    listOnlineEnvs: envs, callConnector: (envId, req, timeoutMs) => em.callConnector(envId, req, timeoutMs),
+    isEnabled: async () => Boolean((await snapAsst())?.spark?.enabled), redact: redactAsst,
+  });
+  const larkConnector = new LarkConnectorService({
+    persistedConfig: async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] },
+    saveConfig: (next) => patchAsst((doc) => {
+      doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
+    }),
+    cursorStore: assistantLedger.larkCursorStore(), redact: redactAsst,
+    onEvents: (prof, evs) => rt._ingestInternalAssistantEvents("lark-cli", evs, `lark:${prof}`),
+  });
+  const appleHealth = createHubAppleHealthService(harness, {
+    revokePlans: async () => { await lazy.ongoingTasks().revoke({ source: "apple-health" }); },
+    stateDir: config.stateDir, identityDir: config.identityDir,
+    getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
+    ambientModel, uploads,
+    canWrite: () => _rt.acceptingNewWork && !_rt.recovering && !_rt.handoverBarrierActive,
+    vault: cm.localVault, rememberSecrets: (vals) => cm.rememberSecrets(vals), redact: redactAsst,
+  });
+  appleHealth.setOnWrite(() => dirty("memory"));
+
+  const haLanAudio = new HaLanAudioRelay();
+  const homeAssistant = new HomeAssistantService({
+    vault: cm.localVault, ledger: assistantLedger, stateDir: config.stateDir, lanAudioRelay: haLanAudio, redact: redactAsst,
+    persistedConfig: async () => {
+      const raw = (await snapAsst())?.homeAssistant ?? { enabled: false };
+      return raw.enabled && raw.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)
+        ? { ...raw, enabled: false } : raw;
+    },
+    saveConfig: (next) => patchAsst((doc) => {
+      const hc = _rt.clusterHostContext;
+      const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
+      doc.homeAssistant = compact({
+        enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
+      }) as typeof doc.homeAssistant;
+    }),
+    onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(logErr("[Kulo HA ingest]")),
+    onSituationResolved: (key) => void assistantCoordinator.resolveSituationByKey(key).catch(() => {}),
+    synthesizeTts: (text) => lazy.voice().synthesize(text).then((o) => ({ bytes: o.bytes, mimeType: o.mimeType }), () => undefined),
+    lanHttpEndpoint: () => _rt.lanHttpEndpointProvider?.(),
+    completeVisionJson: (inp) => ambientModel.completeZeroToolVisionJson(inp),
+  });
+  if (homeAssistant.sentinel) em.protectPaths([homeAssistant.sentinel.snapshotDir]);
+
+  const available: PlanAuthority = async (tx, topic) =>
+    !topic.assistant || isAssistantAvailable(topic.assistant, await tx.doc(S.KuloSettingsDoc), envs());
+  const asstShared = {
+    available,
+    harness, redact: redactAsst, agentName: () => live().presentation.agentName,
+    canMutateState: () => !_rt.closed && !_rt.recovering && !_rt.handoverBarrierActive,
+    isVoiceCallActive: () => lazy.voiceCalls().hasActiveCalls(),
+    queueChat: <T>(tid: string, fn: () => Promise<T>) => delivery.queueChat(tid, fn),
+    resolveWatchedTopic: (tid: string, ctx: Context) => lazy.topics().resolveWatchedTopic(tid, ctx),
+    resumeIfNotRecovering: () => runtimeGates.resumeIfNotRecovering(),
+    onItemsChanged: (rev: number, items: P.AssistantItemView[]) => rt._emitAssistantItems(rev, items),
+    onTopicsChanged: (ts: P.TopicSummary[]) => lazy.topics().emitTopics(ts),
+    emitNotification: (ev: P.MainSessionNotificationEvent) => emit((l) => l.onNotification?.(ev)),
+  };
+  const assistantProactiveWake = new AssistantProactiveWakeService({
+    ...asstShared,
+    recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
+    onAcpMainBrainRelay: acpRelay,
+  });
+  const assistantCoordinator = new AssistantCoordinator({
+    ...asstShared, ledger: assistantLedger, ambientModel,
+    isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
+    onTopicContentChanged: (tid) => lazy.topics().refreshTopic(tid),
+    createDetachedOrchestratorConversation: async (ctx) => ({
+      id: (await harness.createConversation({
+        ownership: { kind: "ownerless" },
+        agent: {
+          ...orchAgent(), extensions: rt._orchestratorExtensions(false),
+          tools: rt._orchestratorTools(false), cwd: mainWorkspaceDir, maxTurns: PROACTIVE_WAKE_MAX_TURNS,
+        },
+      }, ctx)).id,
+    }),
+    envDisplayName: (envId) => em.getEnvDescriptor(envId)?.name,
+    materializeSnapshot: async (snapshotRef, convId) => {
+      const s = homeAssistant.sentinel?.readTemporarySnapshot(snapshotRef);
+      if (!s) return undefined;
+      const asset = uploads.saveUpload({
+        name: s.fileName, mimeType: s.mimeType, bytes: s.bytes,
+        ownerId: "assistant:home-assistant", idempotencyKey: `ha-snapshot:${snapshotRef}`,
+      });
+      uploads.bindAttachments([asset], `conversation:${convId}`, "assistant:home-assistant");
+      return asset;
+    },
+    executeProactiveWake: (input) => assistantProactiveWake.executeWake(input),
+    onCardAlertNotification: (input) => assistantProactiveWake.emitCardAlertNotification(input),
+    onAlertSurfaced: (ev) => {
+      const text = ev.summary.includes(ev.title) ? ev.summary : `${ev.title}：${ev.summary}`;
+      void homeAssistant.announce({ text, urgency: ev.urgency, critical: isCriticalSafetyAlert(ev), situationId: ev.situationId }).catch(() => {});
+    },
+    onMutedAppsChanged: (mutedApps) =>
+      void snapAsst().then((s) => em.setConnectorConfig({ driverId: "macos-notifications", enabled: Boolean(s?.enabled), mutedApps })).catch(() => {}),
+    executePendingAction: (action) => executeAssistantPendingAction(rt, action),
+  });
+  const assistantSorter = new AssistantSorter({
+    getSorterPolicy: appId => _rt.specialists!.evolver.getSorterPolicy(appId),
+    ledger: assistantLedger, ambientModel, echoSuppressor: assistantEchoSuppressor, redact: redactAsst,
+    getWatchConfig: async () => {
+      const s = await snapAsst();
+      return compact({
+        rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours,
+        isAppActive: (appId: string) => isAssistantAppActive(s, appId),
+      });
+    },
+    onNotifyBrain: (payload) => assistantCoordinator.enqueueEscalation(payload),
+    onAnalyzed: (events) => assistantCoordinator.clearUnanalyzed(events),
+    onUnanalyzed: (events, rules) => assistantCoordinator.noteUnanalyzed(events, rules),
+  });
+  const assistantWatchRules: AssistantWatchRuleHost = {
+    list: async () => {
+      const s = await snapAsst();
+      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours, mutedApps: s?.mutedApps ? [...s.mutedApps] : [] });
+    },
+    create: (draft) => harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      const topic = (await tx.doc(KuloStateDoc)).topics?.[draft.targetTopicId ?? "root"];
+      const issue = await planProblem(tx, topic, draft.plan, [], doc, available);
+      if (issue) throw planError(reasonText[issue]);
+      return createWatchRuleInDoc(doc, { ...draft, plan: { ...draft.plan, revision: 1, assistantRevision: topic?.assistantRevision ?? 0 } }, Date.now());
+    }, BG),
+    update: (ruleId, patch) => harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc), rule = updateWatchRuleInDoc(doc, ruleId, patch, Date.now());
+      if (rule && rule.status === "active") {
+        const topic = (await tx.doc(KuloStateDoc)).topics?.[rule.targetTopicId ?? "root"];
+        const issue = await planProblem(tx, topic, rule.plan, patch.status === "active" ? watchSources(rule) : [], doc, available);
+        if (issue) throw planError(reasonText[issue]);
+      }
+      return rule;
+    }, BG),
+    remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
+    setQuietHours: (qh) => commitAsst((doc) => setQuietHoursInDoc(doc, qh)),
+  };
+  const closeHealthBridge = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake }).close;
+  em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
+
+  return {
+    assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
+    available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
+    assistantWatchRules, closeHealthBridge,
+  };
+}

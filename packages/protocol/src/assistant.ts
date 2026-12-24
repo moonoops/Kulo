@@ -50,14 +50,33 @@ export type AssistantItemKind = "alert" | "fyi" | "decision";
 export type AssistantItemAction = "acknowledge" | "mute_app" | "promote_to_topic" | "confirm_action";
 export type AssistantPendingActionKind = "spark_create_draft" | "ha_call_service" | "ha_upsert_automation" | "ha_delete_automation" | "lark_send_reply";
 export type ActionEffectState = "none" | "dispatched" | "confirmed" | "failed_pre_dispatch" | "unknown";
+export interface AssistantMatterIdentity {
+  accountKey?: string; chatId?: string; threadId?: string; messageId?: string;
+  replyToMessageId?: string; matterKey?: string; sourceVersion?: string;
+}
+export interface AssistantPendingActionBinding {
+  driverId?: ConnectorDriverId; envId?: string; accountId?: string; profile?: string;
+  chatId?: string; threadId?: string; replyToMessageId?: string;
+  recipient?: string; subject?: string; sourceVersion?: string;
+  matter?: AssistantMatterIdentity;
+}
 export interface AssistantPendingAction {
   actionId: string; kind: AssistantPendingActionKind; label: string; targetLabel: string; previewText: string;
+  /** Full normalized execution body for confirmation review; never truncated to 400 chars. */
+  fullBody?: string;
+  /** Immutable SHA-256 hex digest of normalized action payload + binding. */
+  payloadHash?: string;
+  /** Action revision bound at creation/update for anti-replay checks. */
+  actionRevision?: number;
+  /** Strictly bound execution identity (device/account/chat/thread/recipient/subject/sourceVersion). */
+  binding?: AssistantPendingActionBinding;
   driverId: ConnectorDriverId; envId?: string; operation: string; params: Record<string, unknown>;
   executionState?: ActionEffectState; dispatchedAt?: number; lastError?: string;
 }
 export interface AssistantItemView {
   id: string; revision: number; situationId: string; kind: AssistantItemKind; sourceApp: string;
   rulesOnly?: boolean;
+  matterIdentity?: AssistantMatterIdentity;
   sourceLabel: string; envName?: string; title: string; summary: string; primaryActionLabel?: string;
   pendingAction?: AssistantPendingAction; linkedTopicId?: string; createdAt: number; updatedAt: number; expiresAt?: number;
 }

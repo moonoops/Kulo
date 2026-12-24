@@ -1,21 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
-import { clearNativeInputs, syncNativeInputs } from "./native-input-cards.js";
-import { applyPiNativeMediaPatchCapabilities, type EnvManager, type MainBrainEffectiveCapabilityHints, type MainBrainToolHandler } from "@kulo/env";
+import { clearNativeInputs } from "./native-input-cards.js";
+import { applyPiNativeMediaPatchCapabilities, type EnvManager, type MainBrainEffectiveCapabilityHints } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import type { ChatMessageSource } from "./chat-submissions.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { compact } from "./core/validation.js";
+import {
+  absorbMeta, after, cancelRemoteExternalRun, computeNextSyncedEntryId, createExternalRunStreamController,
+  deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
+  type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
+  type MainBrainToolScope, type QueuedTurn,
+} from "./main-brain-acp-helpers.js";
 import * as DS from "./main-brain-delta-sync.js";
-import { MainBrainLiveUpdates, isSilentAckPrefix } from "./main-brain-live.js";
+import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
-import { confirmPendingMainTool, mainSkillBundles, pickRunnerFallbackPermissionChoice, verifyCodexRun, prewarmMainClient, routeMainTurn, selectMainClient } from "./main-brain-routing.js";
+import { confirmPendingMainTool, mainSkillBundles, verifyCodexRun, prewarmMainClient, routeMainTurn, selectMainClient } from "./main-brain-routing.js";
 import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 export { pickRunnerFallbackPermissionChoice } from "./main-brain-routing.js";
+export type { MainBrainAuthorizedTurn, MainBrainEnqueueInput, MainBrainSettingsSlice, MainBrainToolScope } from "./main-brain-acp-helpers.js";
 import { externalChatTools } from "./workspace-context.js";
 import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
@@ -32,28 +38,6 @@ const assertOngoing = (tx: D.Tx, cid: number, requestId?: string) =>
   assertOngoingWakeCurrent(tx, cid, requestId).catch(() => { throw new ExpiredRelayError(); });
 const memoryChanged = () => new MainBrainScopeError("记忆权限已变更，请重新发送。");
 export { MainBrainStateDoc };
-export interface MainBrainEnqueueInput {
-  expectedProjectScope?: string | null; expectedAssistantRevision?: number; relayRequestId?: string;
-  topicId: string; conversationId: number; inputEntryId?: number; promptText: string;
-  attachments?: P.ExternalAgentInputAttachment[]; attachmentIds?: string[]; requestId?: string;
-  whenBusy?: "steer" | "followUp"; receivedAt?: number; source?: ChatMessageSource; sourceDeviceId?: string;
-}
-export type MainBrainToolScope = Pick<Parameters<MainBrainToolHandler>[0], "envId" | "conversationId" | "turnToken" | "runId" | "taskId" | "runEpoch">;
-export interface MainBrainAuthorizedTurn {
-  scopedTools?: string[];
-  markBackgroundDispatch?: () => void;
-  relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
-  conversationId: number; topicId: string; inputEntryIds: number[]; envId: string; sourceDeviceId?: string; markPrivateHealth: () => void; assertScope?: () => Promise<void>;
-}
-export interface MainBrainSettingsSlice {
-  model: Pick<P.ModelGatewayConfig, "mainBrain" | "defaultProvider" | "defaultModel">;
-  executor?: Pick<P.ExecutorSlotsConfig, "executionTrustMode">; executionTrustModeRevision?: number;
-  externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
-  presentation?: { agentName?: string; userName?: string; language?: string };
-  getLivingSummary?: (projectId?: string, query?: string) => Promise<string | undefined>;
-  getSkillBundlePaths?: (kind: P.ExternalAgentKind) => Promise<string[]>;
-  resolveEnabledMcpTools?: (opts: { kind: P.ExternalAgentKind; posture: P.MainBrainPosture; capabilityHints?: P.AgentCapabilityHints }) => string[];
-}
 type IdentityDocuments = Array<{ file: string; text: string }>;
 export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
   uiCards?: import("./ui-cards.js").KuloUiCards;
@@ -78,44 +62,6 @@ export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLi
   getTurnContext?: (input: { conversationId: number; topicId: string; inputEntryIds: readonly number[] }) => Promise<string | undefined>;
 }
 type RunnerDeps = MainBrainRunnerDeps;
-interface QueuedTurn extends MainBrainEnqueueInput {
-  turnId: string; resolveDone: () => void; carriedText?: string; carriedInputEntryIds?: number[];
-  carriedPrivateHealth?: boolean; carriedDoneResolvers?: Array<() => void>; coalescedItems?: QueuedTurn[];
-  carriedUsage?: DS.MainBrainReplyUsage;
-  carriedScope?: { memory?: string; project?: string; relayIds: string[] }; forceNewSession?: boolean;
-}
-interface ActiveTurn {
-  workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[];
-  dispatchedInput?: number;
-  turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;
-  inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;
-  assertScope?: (finishing?: boolean) => Promise<void>; projectScope?: string; memoryScope?: string; relayIds: Set<string>; isWake: boolean; relayRequestId?: string;
-  assistant?: P.TopicAssistant; fingerprint?: string; detached?: boolean; assistantRevision?: number; verifying?: boolean; capabilityHints?: MainBrainEffectiveCapabilityHints;
-  preLaunchSteers: QueuedTurn[]; steerChain: Promise<void>; deferredSteers: QueuedTurn[];
-  doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; cancelling?: Promise<void>; wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
-}
-function deferred() {
-  let resolve!: () => void;
-  return { promise: new Promise<void>((r) => void (resolve = r)), resolve };
-}
-function after(ms: number, fn: () => void) {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return t;
-}
-const resolveAll = (item: QueuedTurn) => {
-  item.resolveDone();
-  item.carriedDoneResolvers?.forEach((r) => r());
-  item.coalescedItems?.forEach(resolveAll);
-};
-const drainSteers = (a: ActiveTurn) => [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)].forEach(resolveAll);
-function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
-  const added = s.inputEntryId && s.inputEntryId > 0 && !a.inputEntryIds.includes(s.inputEntryId) ? s.inputEntryId : undefined;
-  if (added !== undefined) a.inputEntryIds.push(added);
-  const dev = s.source?.deviceId ?? s.sourceDeviceId;
-  if (dev) a.sourceDeviceId = dev;
-  return added;
-}
 
 export class MainBrainAcpRunner {
   readonly #d: RunnerDeps;
@@ -293,20 +239,8 @@ export class MainBrainAcpRunner {
     const active = this.#active.get(cid);
     this.#overlays.publish(cid, { topic: tid, overlay, check: active?.assertScope ? () => active.assertScope!(true) : undefined }, imm);
   }
-  async #cancelRemote(envId: string, runId: string, a: ActiveTurn) {
-    const bounded = <T>(p: Promise<T>, ms: number) => {
-      let t: NodeJS.Timeout | undefined;
-      return Promise.race([
-        p.finally(() => { if (t) clearTimeout(t); }),
-        new Promise<undefined>((r) => { t = after(ms, () => r(undefined)); }),
-      ]);
-    };
-    const res = await bounded(this.#req(envId, { operation: "cancel", runId }).catch(() => undefined), 3_500);
-    if (res?.type === "run") a.cancelSnapshot = res.run;
-    if (!res || res.type !== "run" || !DS.isTerminalExternalRunState(res.run.state)) {
-      const closed = await bounded(this.#req(envId, { operation: "close", runId }).catch(() => undefined), 2_500);
-      if (closed?.type === "run") a.cancelSnapshot = closed.run;
-    }
+  #cancelRemote(envId: string, runId: string, a: ActiveTurn) {
+    return cancelRemoteExternalRun((id, body) => this.#req(id, body), envId, runId, a);
   }
   async #drain(cid: number) {
     const topicId = this.#queues.get(cid)?.[0]?.topicId;
@@ -501,9 +435,8 @@ export class MainBrainAcpRunner {
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
       const getLivingSummaryFn = this.#d.getLivingSummary ?? settings.getLivingSummary;
 
-      let runReady = false, needReconcile = false, receivedPush = false, pushStalled = false, lastDeltaSeq = 0, firstTokenFlushed = false;
+      let runReady = false;
       const pendingDeltas: P.ExternalAgentStreamDelta[] = [];
-      const oooDeltas = new Map<number, P.ExternalAgentStreamDelta>();
       let applyDelta!: (delta: P.ExternalAgentStreamDelta) => void;
       if (typeof envMgr.onExternalAgentStreamDelta === "function") {
         unsubDelta = envMgr.onExternalAgentStreamDelta((delta) => {
@@ -603,207 +536,79 @@ export class MainBrainAcpRunner {
       a.dispatched = true;
       if (stopped()) await this.#cancelRemote(client.envId, a.runId, a);
       for (const s of a.preLaunchSteers.splice(0)) a.steerChain = a.steerChain.then(() => this.#steer(a, s));
-      let run: P.ExternalAgentRun = { ...startRes.run, events: [...startRes.run.events] };
-      submitted = DS.wasMainBrainRunSubmitted(run);
-      let lastSeq = 0, lastLen = 0, pollErrs = 0;
-      let activeTool: { id: string; name: string; status: string } | undefined;
-      const pollMs = (errs: number) => {
-        const fast = this.#d.pollIntervalMs ?? 250;
-        const connOffline = envMgr.getEnvDescriptor(client.envId)?.online === false;
-        const pushActive = receivedPush && !pushStalled && !connOffline;
-        const pushDelay = this.#d.pushPollIntervalMs ?? (this.#d.pollIntervalMs !== undefined ? fast : 5_000);
-        const base = pushActive ? pushDelay : fast;
-        return errs ? Math.min(5_000, base * (errs + 1)) : base;
-      };
       const joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
-      const apply = (snap: P.ExternalAgentRun, immediateToken = false) => {
-        if (client.kind === "codex") a.verifying = !verifyCodexRun(snap, a, chosen.modelId, !!a.verifying);
-        if (DS.wasMainBrainRunSubmitted(snap)) submitted = true;
-        let sawTool = false;
-        let sawFirstToken = false;
-        for (const ev of snap.events) {
-          if (ev.sequence <= lastSeq) continue;
-          lastSeq = ev.sequence;
-          if (ev.type === "tool") {
-            sawTool = true;
-            activeTool = { id: `tool-${ev.sequence}`, name: ev.text, status: "running" };
-            if (!firstTokenFlushed) sawFirstToken = true;
-          } else if (ev.type === "message" && ev.text.length) {
-            sawTool = false;
-            activeTool = undefined;
-            if (!firstTokenFlushed) sawFirstToken = true;
-          } else if (ev.type === "thought" && ev.text.length && !firstTokenFlushed) {
-            sawFirstToken = true;
-          }
-        }
-        if (!firstTokenFlushed && (immediateToken || sawFirstToken || snap.text.length > 0 || Boolean(snap.streamingThinking))) {
-          firstTokenFlushed = true;
-          sawFirstToken = true;
-        }
-        const term = DS.isTerminalExternalRunState(snap.state), termFail = term && snap.state !== "completed";
-        if ((!sawTool && snap.text.length > lastLen) || term) activeTool = undefined;
-        lastLen = snap.text.length;
-        const rawStream = joinCarried(this.#redact(snap.text));
-        this.#overlay(tid, cid, {
-          busy: !termFail, responseId: item.turnId, streamingText: a.isWake && isSilentAckPrefix(rawStream) ? "" : rawStream,
-          streamingThinking: this.#redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],
-        }, termFail || sawFirstToken);
-      };
-      const applyOneDelta = (delta: P.ExternalAgentStreamDelta): boolean => {
-        let changed = false;
-        let eventGap = false;
-        if (delta.sessionId && run.sessionId !== delta.sessionId) { run.sessionId = delta.sessionId; changed = true; }
-        if (delta.state && run.state !== delta.state) { run.state = delta.state; changed = true; }
-        if (delta.error !== undefined && run.error !== delta.error) { run.error = delta.error; changed = true; }
-        if (delta.contextUsage) { run.contextUsage = delta.contextUsage; changed = true; }
-        if (delta.tokenUsage && delta.taskId === run.taskId && delta.runEpoch === run.runEpoch) run.tokenUsage = delta.tokenUsage;
-        if (delta.activeSessionMode !== undefined) { run.activeSessionMode = delta.activeSessionMode; changed = true; }
-        if (delta.compacted && !run.compacted) { run.compacted = true; changed = true; }
-        if (delta.event) {
-          if (delta.event.sequence > lastSeq) {
-            if (delta.event.sequence > lastSeq + 1) eventGap = true;
-            run.events = [...run.events, delta.event];
-            if (delta.textDelta) run.text = (run.text + delta.textDelta).slice(-256_000);
-            else if (delta.event.type === "message") run.text = (run.text + delta.event.text).slice(-256_000);
-            if (delta.thinkingDelta) run.streamingThinking = ((run.streamingThinking ?? "") + delta.thinkingDelta).slice(-128_000);
-            else if (delta.event.type === "thought") run.streamingThinking = ((run.streamingThinking ?? "") + delta.event.text).slice(-128_000);
-            changed = true;
-          }
-        } else {
-          if (delta.textDelta) { run.text = (run.text + delta.textDelta).slice(-256_000); changed = true; }
-          if (delta.thinkingDelta) { run.streamingThinking = ((run.streamingThinking ?? "") + delta.thinkingDelta).slice(-128_000); changed = true; }
-        }
-        const hasTok = Boolean(delta.textDelta || delta.thinkingDelta || (delta.event && (delta.event.type === "message" || delta.event.type === "thought" || delta.event.type === "tool")));
-        if (delta.state === "waiting" || delta.event?.type === "permission") eventGap = true;
-        if (changed) apply(run, hasTok && !firstTokenFlushed);
-        return eventGap;
-      };
-      applyDelta = (delta: P.ExternalAgentStreamDelta) => {
-        if (a.verifying) { needReconcile = true; a.wakePoll?.(); return; }
-        receivedPush = true;
-        pushStalled = false;
-        if (delta.sequence <= lastDeltaSeq || oooDeltas.has(delta.sequence)) return;
-        if (delta.sequence > lastDeltaSeq + 1) {
-          if (oooDeltas.size < 512) oooDeltas.set(delta.sequence, delta);
-          needReconcile = true;
-          a.wakePoll?.();
-          return;
-        }
-        let gap = applyOneDelta(delta);
-        lastDeltaSeq = delta.sequence;
-        while (oooDeltas.has(lastDeltaSeq + 1)) {
-          const next = oooDeltas.get(lastDeltaSeq + 1)!;
-          oooDeltas.delete(lastDeltaSeq + 1);
-          gap = applyOneDelta(next) || gap;
-          lastDeltaSeq = next.sequence;
-        }
-        if (gap) needReconcile = true;
-        else if (oooDeltas.size === 0) needReconcile = false;
-        if (needReconcile || DS.isTerminalExternalRunState(run.state)) a.wakePoll?.();
+      const stream = createExternalRunStreamController({
+        initialRun: startRes.run, active: a, client, chosenModelId: chosen.modelId, turnId: item.turnId,
+        joinCarried, redact: this.#redact,
+        isEnvOffline: () => envMgr.getEnvDescriptor(client.envId)?.online === false,
+        pollIntervalMs: this.#d.pollIntervalMs, pushPollIntervalMs: this.#d.pushPollIntervalMs,
+        publishOverlay: (patch, imm) => this.#overlay(tid, cid, patch, imm),
+      });
+      submitted = stream.submitted;
+      applyDelta = (delta) => {
+        stream.applyDelta(delta);
+        if (stream.submitted) submitted = true;
       };
       const handledPerms = new Set<string>();
-      const resolvePendingPerms = async (snap: P.ExternalAgentRun) => {
-        if (snap.clarifications?.length && client.kind === "codex" && this.#d.uiCards) {
-          await syncNativeInputs(this.#d.uiCards, envMgr, snap, {
-            conversationId: cid, topicId: tid, envId: client.envId,
-            assertActive: async () => {
-              if (stopped() || this.#active.get(cid) !== a || snap.id !== a.runId || snap.confirmedModelId !== chosen.modelId) {
-                throw new MainBrainScopeError("问题已失效。");
-              }
-              await a.assertScope?.(true);
-            },
-          });
-        }
-        for (const perm of snap.permissions) {
-          if (stopped() || handledPerms.has(perm.id) || !perm.choices.length) continue;
-          handledPerms.add(perm.id);
-          await a.assertScope?.();
-          const chosen = await this.#d.resolvePermission?.({
-            envId: client.envId, runId: a.runId, conversationId: cid, topicId: tid,
-            kind: client.kind, posture, permission: perm,
-          }).catch(() => undefined);
-          const validChosen = chosen && perm.choices.some((c) => c.id === chosen) ? chosen : undefined;
-          const choiceId = validChosen ?? pickRunnerFallbackPermissionChoice(perm);
-          await a.assertScope?.();
-          if (!choiceId) {
-            a.cancelling ??= this.#cancelRemote(client.envId, a.runId, a);
-            await a.cancelling;
-            if (a.cancelSnapshot) { run = a.cancelSnapshot; apply(run); }
-            return;
-          }
-          try {
-            const resp = await this.#req(client.envId, { operation: "respond", runId: a.runId, permissionId: perm.id, choiceId });
-            if (resp.type === "run") { run = resp.run; apply(run); }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!/no longer active|not found/i.test(msg)) handledPerms.delete(perm.id);
-          }
-        }
-      };
-      apply(run);
-      if (run.permissions.length || run.clarifications?.length) await resolvePendingPerms(run);
+      const resolvePendingPerms = (snap: P.ExternalAgentRun) => resolveExternalTurnPermissions({
+        snap, stream, handledPerms, active: a, isActiveTurn: () => this.#active.get(cid) === a, stopped,
+        client, chosenModelId: chosen.modelId, posture, uiCards: this.#d.uiCards, envMgr,
+        resolvePermission: this.#d.resolvePermission, cancelRemote: () => this.#cancelRemote(client.envId, a.runId, a),
+      });
+      stream.apply(stream.run);
+      submitted = stream.submitted;
+      if (stream.run.permissions.length || stream.run.clarifications?.length) await resolvePendingPerms(stream.run);
       runReady = true;
       for (const d of pendingDeltas.splice(0).sort((x, y) => x.sequence - y.sequence)) applyDelta(d);
-      while ((!DS.isTerminalExternalRunState(run.state) || needReconcile) && !stopped()) {
-        if (!needReconcile) {
+      let pollErrs = 0;
+      while ((!DS.isTerminalExternalRunState(stream.run.state) || stream.needReconcile) && !stopped()) {
+        if (!stream.needReconcile) {
           await new Promise<void>((res) => {
             const fin = () => {
               clearTimeout(t);
               if (a.wakePoll === fin) a.wakePoll = undefined;
               res();
             };
-            const t = after(pollMs(pollErrs), fin);
+            const t = after(stream.pollMs(pollErrs), fin);
             a.wakePoll = fin;
           });
         }
         if (stopped()) break;
-        if (DS.isTerminalExternalRunState(run.state) && !needReconcile) break;
+        if (DS.isTerminalExternalRunState(stream.run.state) && !stream.needReconcile) break;
         try {
-          const preSeq = lastSeq, preState = run.state, preTextLen = run.text.length, wasReconcile = needReconcile;
-          const insp = await this.#req(client.envId, { operation: "inspect", runId: a.runId, afterSequence: lastSeq });
+          const preSeq = stream.lastSeq, preState = stream.run.state, preTextLen = stream.run.text.length, wasReconcile = stream.needReconcile;
+          const insp = await this.#req(client.envId, { operation: "inspect", runId: a.runId, afterSequence: stream.lastSeq });
           pollErrs = 0;
-          needReconcile = false;
+          stream.needReconcile = false;
           if (insp.type !== "run") break;
           await a.assertScope(true);
           // An inspect started by a sequence gap can arrive after pushes already filled it.
-          if (!a.verifying && insp.run.nextSequence <= lastSeq && !DS.isTerminalExternalRunState(insp.run.state) && !insp.run.clarifications?.length) {
+          if (!a.verifying && insp.run.nextSequence <= stream.lastSeq && !DS.isTerminalExternalRunState(insp.run.state) && !insp.run.clarifications?.length) {
             if (client.kind === "codex") verifyCodexRun(insp.run, a, chosen.modelId, false);
             continue;
           }
-          run = insp.run;
-          apply(run);
-          if (run.permissions.length || run.clarifications?.length) await resolvePendingPerms(run);
-          if (!wasReconcile && receivedPush && (lastSeq > preSeq || run.state !== preState || run.text.length !== preTextLen)) {
-            pushStalled = true;
+          stream.run = insp.run;
+          stream.apply(stream.run);
+          submitted = stream.submitted;
+          if (stream.run.permissions.length || stream.run.clarifications?.length) await resolvePendingPerms(stream.run);
+          if (!wasReconcile && stream.receivedPush && (stream.lastSeq > preSeq || stream.run.state !== preState || stream.run.text.length !== preTextLen)) {
+            stream.pushStalled = true;
           }
-          if (oooDeltas.size) {
-            const sorted = [...oooDeltas.keys()].sort((x, y) => x - y);
-            for (const seq of sorted) {
-              const d = oooDeltas.get(seq)!;
-              oooDeltas.delete(seq);
-              if (d.event && d.event.sequence <= lastSeq) {
-                lastDeltaSeq = Math.max(lastDeltaSeq, d.sequence);
-                continue;
-              }
-              if (d.event && d.event.sequence > lastSeq + 1) {
-                oooDeltas.set(seq, d);
-                needReconcile = true;
-                break;
-              }
-              if (applyOneDelta(d)) needReconcile = true;
-              lastDeltaSeq = Math.max(lastDeltaSeq, d.sequence);
-            }
-          }
+          stream.drainOooDeltas();
+          if (stream.submitted) submitted = true;
         } catch (err) {
           if (stopped()) break;
           if (err instanceof MainBrainScopeError || ++pollErrs >= 3) throw err;
         }
       }
+      const run = stream.run;
+      submitted = submitted || stream.submitted;
       let sp: Promise<void> | undefined;
       while (a.steerChain !== sp) await (sp = a.steerChain);
-      const syncedIds = [sameClient ? prev?.syncedThroughEntryId : undefined, ...a.inputEntryIds, convCtx.fallbackInputEntryId, convCtx.highestReplayedEntryId]
-        .filter((id): id is number => Boolean(id && id > 0));
-      const syncedId = syncedIds.length ? Math.max(...syncedIds) : undefined;
+      const syncedId = computeNextSyncedEntryId({
+        sameClient, prevSyncedThroughEntryId: prev?.syncedThroughEntryId, inputEntryIds: a.inputEntryIds,
+        fallbackInputEntryId: convCtx.fallbackInputEntryId, highestReplayedEntryId: convCtx.highestReplayedEntryId,
+      });
       const nextInstrState = (crSnap?: P.ExternalAgentRun) => DS.advanceMainBrainInstructionState({
         prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, preferencesHash,
         compacted: Boolean(crSnap?.compacted || run.compacted),

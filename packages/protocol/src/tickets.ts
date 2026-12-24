@@ -164,12 +164,27 @@ export interface TicketModelEscalation {
 export interface TicketResumeOverrideRequest { commandId?: string; provider?: string; modelId?: string; thinkingLevel?: RoleThinkingEffort; note?: string }
 export interface TicketResumeOverrideResponse { ticket: TicketCardView; resumed: boolean; warning?: string }
 
+export type VerificationEvidenceTrust = "authorization_capable" | "untrusted";
+export type VerificationCriterionStatus = "passed" | "failed" | "pending" | "unverifiable";
+export type VerificationVerdict = "accepted" | "rework" | "partial" | "blocked" | "unverifiable";
+export type VerificationNextAction = "advance" | "rework" | "wait_user" | "reconcile" | "stop";
+export interface VerificationCriterionResult {
+  id: string; result: VerificationCriterionStatus; evidenceRefs: string[];
+  trustLevel: VerificationEvidenceTrust; gap?: string;
+}
+export interface VerificationReceipt {
+  ticketId: string; runEpoch: number; planRevision: number; deliverableRevision: string;
+  criteria: VerificationCriterionResult[]; verdict: VerificationVerdict;
+  pendingEffects: string[]; nextAction: VerificationNextAction; verifiedAt: number; summary?: string;
+}
+
 export interface TicketHandoffView {
   stagedDraft?: boolean;
   stage: "queued" | "running" | "verifying" | "needs_input" | "needs_permission" | "reviewing"
     | "staged" | "applied" | "delivered" | "failed" | "stopping" | "stopped";
   runEpoch: number; executor?: string; confirmedModelId?: string; owner?: string; reworkCount: number;
   evidence: "unverified" | "reported" | "reviewed";
+  verificationVerdict?: VerificationVerdict;
   actions: Array<"inspect" | "steer" | "stop" | "answer" | "authorize" | "diff" | "apply" | "discard" | "open_origin">;
 }
 
@@ -203,7 +218,7 @@ export interface TicketRecord {
     steps?: string[]; prerequisites?: { ticketId: string; runEpoch: number; key: string }[];
     memoryGrant?: { records: string[]; shared: string[] };
   };
-  handoff?: TicketHandoffView; delegation?: TicketDelegation; relayAssistant?: import("./domain.js").TopicAssistant;
+  handoff?: TicketHandoffView; verification?: VerificationReceipt; delegation?: TicketDelegation; relayAssistant?: import("./domain.js").TopicAssistant;
   id: string; commandId: string; title: string; userSummary?: string; goal: string; scope: string;
   acceptance?: string; assignment?: string; contextSummary?: string; inputAttachmentIds?: string[];
   role: string; providerOverride?: string; modelOverride?: string; thinkingOverride?: RoleThinkingEffort;
@@ -241,6 +256,7 @@ export interface TicketRecord {
 export type TicketResultReview = { state: "unread" | "read"; key: string } | { state: "stopped" | "unavailable" };
 export interface TicketCardView {
   handoff?: TicketHandoffView;
+  verificationVerdict?: VerificationVerdict;
   resultReview?: TicketResultReview;
   resultDelivery?: "pending" | "withheld" | "submitted" | "inline";
   externalAgentKind?: import("./external-agents.js").ExternalAgentKind;
