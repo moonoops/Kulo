@@ -26,6 +26,7 @@ export async function withAssistantTimeout<T>(ctrls: Set<AbortController>, ms: n
 // --- Background Event Sorter ---
 export interface EscalationPayload {
   digest: StoredAssistantDigest; events: StoredAssistantEvent[];
+  matterIdentity?: P.AssistantMatterIdentity; outgoingPromiseEvent?: StoredAssistantEvent;
   matchedRuleIds?: string[]; deterministicRuleIds?: string[]; rulesOnly?: boolean;
   decision?: AssistantDispatch; dispatchIds?: string[]; recovered?: boolean;
 }
@@ -111,7 +112,8 @@ export class AssistantSorter {
         await this.opt.ledger.settleDispatch([digest.id], "invalid");
         continue;
       }
-      this.opt.onNotifyBrain({ digest, events, ...decision, decision, dispatchIds: [digest.id], recovered: true });
+      const matterIdentity = S.buildAssistantMatterIdentity(events);
+      this.opt.onNotifyBrain(compact({ digest, events, matterIdentity, ...decision, decision, dispatchIds: [digest.id], recovered: true }));
     }
     const list = await this.opt.ledger.listUndigestedEvents(compact({ sinceMs, limit: 100 }));
     if (list.length && !this.#closed) this.enqueue(list);
@@ -134,8 +136,12 @@ export class AssistantSorter {
         this.#quickSave(ev, "noise", "noise", msg, ev.threadHint || ev.sender || ev.title || "echo", Date.now());
         continue;
       }
-      const key = JSON.stringify([ev.driverId, ev.appId, ev.messageMeta?.chatId || ev.threadHint || ev.sender || ev.title || "default",
-        ev.messageMeta?.threadId, ev.messageMeta?.backfill, ev.pendingRuleVersions]);
+      const m = ev.messageMeta;
+      const matterBucket = m?.threadId ? `thread:${m.threadId}`
+        : m?.replyToMessageId ? `msg:${m.replyToMessageId}`
+        : (m?.chatType === "group" || m?.chatType === "topic") && m.messageId ? `msg:${m.messageId}` : undefined;
+      const key = JSON.stringify([ev.driverId, ev.appId, m?.chatId || ev.threadHint || ev.sender || ev.title || "default",
+        matterBucket, m?.backfill, ev.pendingRuleVersions]);
       let b = this.#buckets.get(key);
       if (!b) {
         b = { events: [], max: this.#maxCoalesceMs > 0 ? unref(setTimeout(() => this.#flush(key), this.#maxCoalesceMs)) : undefined };
@@ -198,7 +204,8 @@ export class AssistantSorter {
   }
   async #classify(events: StoredAssistantEvent[], rules: P.AssistantWatchRule[], revoked: boolean): Promise<void> {
     const sample = events.at(-1)!, now = Date.now(), eventIds = events.map((e) => e.id);
-    const situationKey = `${sample.appId}:${sample.messageMeta?.chatId || sample.threadHint || sample.sender || sample.title || sample.nativeEventId}`.slice(0, 120);
+    const matterIdentity = S.buildAssistantMatterIdentity(events);
+    const situationKey = S.deriveMatterSituationKey(sample, events);
     const recheck = async () => {
       const unavailable = await this.opt.ledger.unavailableEventIds(eventIds);
       if (!unavailable.size) return true;
@@ -213,6 +220,22 @@ export class AssistantSorter {
       await this.opt.onAnalyzed?.(events);
     };
     if (revoked) return reject();
+    const suppressSettledReply = async (policyVersion = "mandatory-v1", modelVersion?: string) => {
+      const outCheck = await this.opt.ledger.inspectOutgoingResolution({ events, situationKey, matter: matterIdentity });
+      if (!outCheck.replied || !outCheck.settled) return outCheck;
+      const tgt = sample.title || sample.sender || sample.appLabel;
+      await this.#save(
+        sample,
+        { createdAt: digestTs(sample, Date.now()), category: "message", disposition: "archive", urgency: "low",
+          digest: `[${sample.appLabel}] ${tgt}：已回复消解`.slice(0, 200), eventIds, situationKey },
+        compact({ startedAt: now, suggested: "remind" as const, title: (sample.title || sample.appLabel).slice(0, 120),
+          reason: "already_replied", rulesOnly: true, policyVersion, modelVersion, candidateRules: [] }),
+      );
+      await this.opt.onAnalyzed?.(events);
+      return null;
+    };
+    let liveOutgoing = await suppressSettledReply();
+    if (!liveOutgoing) return;
     const baseline = prepareSorter(events, rules, now);
     const { deterministicMatches, semanticCandidates } = baseline;
     const detIds = deterministicMatches.map((r) => r.id);
@@ -260,25 +283,36 @@ export class AssistantSorter {
       if (!await recheck()) return;
       const current = await this.opt.getWatchConfig?.();
       if (current?.isAppActive?.(sample.appId) === false) return reject(policyVersion, modelVersion);
+      liveOutgoing = await suppressSettledReply(policyVersion, modelVersion);
+      if (!liveOutgoing) return;
     }
     const pending = !parsed && (semanticCandidates.length || !mandatory) ? versions(semanticCandidates) : undefined;
     const result = parsed ?? baseline.mandatory();
+    const hasPartialPromise = Boolean(liveOutgoing.replied && !liveOutgoing.settled && liveOutgoing.promiseEvent);
+    const effectiveDisposition = !parsed && !mandatory
+      ? "unresolved"
+      : hasPartialPromise ? "notify_brain" : result.disposition;
     const matched = result.matchedRuleIds ?? [];
     const decision: AssistantDispatch = compact({
-      startedAt: now, suggested: parsed?.suggested ?? (parsed && matched.length ? "verify" as const : "remind" as const),
-      title: this.opt.redact(result.title).slice(0, 120), rulesOnly: !parsed || undefined, modelVersion, policyVersion, reason,
+      startedAt: now, suggested: hasPartialPromise ? "remind" as const : parsed?.suggested ?? (parsed && matched.length ? "verify" as const : "remind" as const),
+      title: this.opt.redact(result.title).slice(0, 120), rulesOnly: !parsed || undefined, modelVersion, policyVersion,
+      reason: hasPartialPromise ? "partial_reply_obligation" : reason,
       candidateRules: all.map((r) => candidateSnapshot(r, this.opt.redact)), ruleVersions: versions(all),
       matchedRuleIds: matched.length ? matched : undefined, deterministicRuleIds: detIds.length ? detIds : undefined,
       pendingRuleVersions: pending, evidence: result.evidence, ruleEvidence: result.ruleEvidence,
     });
     const saved = await this.#save(sample, {
       createdAt: digestTs(sample, Date.now()), category: result.category,
-      disposition: !parsed && !mandatory ? "unresolved" : result.disposition,
-      urgency: !parsed && !mandatory ? "low" : result.urgency,
+      disposition: effectiveDisposition,
+      urgency: !parsed && !mandatory ? "low" : (hasPartialPromise ? "high" : result.urgency),
       digest: !parsed && !mandatory ? "尚未完成分拣" : result.digest, eventIds, situationKey,
     }, decision);
     if (saved.disposition === "notify_brain" && !this.#closed) {
-      this.opt.onNotifyBrain({ digest: saved, events, ...decision, decision, dispatchIds: [saved.id] });
+      this.opt.onNotifyBrain(compact({
+        digest: saved, events, matterIdentity,
+        outgoingPromiseEvent: hasPartialPromise ? liveOutgoing.promiseEvent : undefined,
+        ...decision, decision, dispatchIds: [saved.id],
+      }));
     }
     if (pending) {
       if (reason === "rate_limited") this.#retry();

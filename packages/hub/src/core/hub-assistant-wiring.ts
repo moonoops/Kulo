@@ -229,6 +229,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       return asset;
     },
     executeProactiveWake: (input) => assistantProactiveWake.executeWake(input),
+    reconcileProactiveDeliveries: (ctx) => assistantProactiveWake.reconcilePendingDeliveries(ctx).then(() => {}),
     onCardAlertNotification: (input) => assistantProactiveWake.emitCardAlertNotification(input),
     onAlertSurfaced: (ev) => {
       const text = ev.summary.includes(ev.title) ? ev.summary : `${ev.title}：${ev.summary}`;

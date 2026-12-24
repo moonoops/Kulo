@@ -49,12 +49,16 @@ export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number,
   }
 }
 
-const BINDING_KEYS = ["clientId", "envId", "sessionId", "syncedThroughEntryId", "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision"] as const;
+const BINDING_KEYS = [
+  "clientId", "envId", "sessionId", "syncedThroughEntryId", "consumedPublicationThroughEntryId",
+  "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision",
+] as const;
 export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
   turn?: SpecialistTurnScope,
 ) {
   if (prev && BINDING_KEYS.every((k) => prev[k] === next[k])
+    && JSON.stringify(prev.consumedPublicationRefs ?? null) === JSON.stringify(next.consumedPublicationRefs ?? null)
     && JSON.stringify(prev.assistant) === JSON.stringify(next.assistant)
     && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
   await harness.commit(async (tx) => {

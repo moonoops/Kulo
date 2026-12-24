@@ -477,9 +477,11 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     const classified = (summary: string, key: string, title: string, urgency: string) => () =>
       ((coordCalls += 1), sortMsg(summary, key, title, { urgency, suggested: "remind" }));
     const fix = await openAsstHub(mkFaux([
-      classified("Q4 预算", "mail:q4", "Q4 预算确认", "high"), classified("合同修改", "mail:cc", "合同修改", "normal"),
+      classified("Q4 预算", "mail:q4", "Q4 预算确认", "high"), () => cardMsg("alert", "Q4 预算确认", "Q4 预算"),
+      classified("合同修改", "mail:cc", "合同修改", "normal"), () => cardMsg("fyi", "合同修改", "合同修改"),
       async () => ((coordCalls += 1), await new Promise<void>((r) => { releaseDelay = r; }), sortMsg(
-        "合同补充", "mail:cc", "不应复活", { suggested: "remind" })),]), { http: true });
+        "合同补充", "mail:cc", "不应复活", { suggested: "remind" })),
+      () => cardMsg("fyi", "不应复活", "合同补充"),]), { http: true });
     const api = fix.api!;
     const ws = await connectWsClient<P.HubToClientMessage, P.ClientToHubMessage>(withHubTestAuth(fix.server!.clientWsUrl));
     eq((await waitMsg(ws, "hub.snapshot")).assistantItems, []);
@@ -623,7 +625,7 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
         base + 10_000 + i * 1_000);}
     eq([doc.items.filter((i) => i.sourceApp === LARK &&
       i.kind === "fyi").map((i) => i.situationId),
-      doc.situations["lark-1"]?.status], [["lark-3", "lark-2"], "resolved"]);
+      doc.situations["lark-1"]?.status], [["lark-3", "lark-2"], "open"]);
     putCard(doc, "mail-1", MAIL, "邮件", "fyi", "M1", base + 20_000);
     expect(doc.items.filter((i) => i.kind === "fyi")).toHaveLength(4);
     const tExp = base + 20_000 + P.ASSISTANT_FYI_TTL_MS + 5_000;
@@ -881,7 +883,9 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
     async () => {let phase = 0;
     let memberId: string;
     const seen: Array<{toolName: string; isError?: boolean; text: string }> = [];
-    const hub = (await openAsstHub(mkFaux([() => sortMsg("发布清单", "lark:boss_rel", "清单", { suggested: "verify" }),
+    const hub = (await openAsstHub(mkFaux([
+      () => sortMsg("发布清单", "lark:boss_rel", "清单", { suggested: "verify" }),
+      () => jsonMsg({ action: "wake_chat", kind: "alert", title: "清单", summary: "发布清单" }),
       ...Array.from({ length: 12 },
         () => (req: TranscriptContext) => {for (const m of req.messages) {
           if (m.role !== "toolResult") {
@@ -1874,7 +1878,7 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
     ], now)).inserted);
     await sleep(60);
     await sorter.flushAll();
-    eq([llmCalls, escalated.length], [3, 2]);
+    eq([llmCalls, escalated], [2, ["lark:default:oc_grp:thread:t_a"]]);
     const vDigs = await lValve.searchDigests({ appId: "飞书", limit: 20,
       foldShadowedNotifications: false });
     expect(vDigs.find((d) => d.direction === "outgoing")?.digest).toContain("我在「项目群」回复：浦东路");
@@ -1887,7 +1891,7 @@ describe("Lark CLI sync, dual-org bridge, Token Valves #1/#2, recall scrub, and 
     is(await sorter.recoverUndigested(now - 60_000), 1);
     await sorter.flushAll();
     eq([llmCalls, (await lValve.searchDigests({ query: "重启前回复" })).length],
-      [3, 1]);
+      [2, 1]);
 
     const lGate = mkLed("kulo-lk-g-");
     const ingG = await ingL(lGate, "b-g",

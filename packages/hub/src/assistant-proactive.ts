@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
-  type EntryId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
+  InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId,
+  type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import {
   escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES,
-  PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantQuietHours, type AssistantWatchRule,
+  PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantMatterIdentity,
+  type AssistantQuietHours, type AssistantWatchRule,
   type AssistantWatchRuleMode, type MainSessionNotificationEvent, type TopicSummary,
 } from "@kulo/protocol";
 import {
@@ -24,11 +25,18 @@ import {
   type AssistantDurableState,
 } from "./assistant-state.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
-import { admitRules, claimEvents } from "./assistant-delivery.js";
+import {
+  admitEventReceipts, admitRules, claimEvents, commitProactiveWakeDirectOutcome,
+  commitProactiveWakeFailureOrCompensation, reconcilePendingProactiveDeliveries, settleEventReceipts,
+} from "./assistant-delivery.js";
 import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import {
+  admitProactiveDeliveryInTx, classifyProactiveTrack, inspectWakeTurnOutcome,
+  proactiveDeliveryKey, type ProactiveDeliveryTrack,
+} from "./proactive-delivery.js";
 import { ProjectError } from "./projects.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import {
@@ -282,7 +290,7 @@ export function sanitizeQuietHoursInput(i: { enabled: boolean; start?: string; e
 // --- Proactive Wake Service ---
 
 const COOLDOWN_MS = 5 * 60_000, CROSS_MS = 5 * 60_000, NOTIFIED_TTL = 15 * 60_000;
-const FALLBACK_MS = 60_000, QUEUED_GRACE = 60_000, POST_DONE_MS = 2_000;
+const FALLBACK_MS = 60_000, QUEUED_GRACE = 60_000;
 
 export interface ProactiveWakeHost {
   available?: import("./ongoing-plan.js").PlanAuthority;
@@ -299,6 +307,7 @@ export interface ProactiveWakeHost {
 export interface ExecuteProactiveWakeInput {
   situationId: string; situationKey: string; digest: StoredAssistantDigest; events: StoredAssistantEvent[];
   title: string; summary: string; envName?: string; snapshotRef?: string;
+  matterIdentity?: AssistantMatterIdentity; requested?: boolean;
   matchedRules: readonly AssistantWatchRule[]; isCritical: boolean;
   priorStatus?: "open" | "resolved" | "dismissed"; priorUpdatedAt: number;
   wakeEnvelopeOverride?: string; dedupeExactKey?: string; skipAssistantCard?: boolean;
@@ -310,7 +319,10 @@ export type ExecuteProactiveWakeOutcome =
   | { status: "fallback_notified"; topicId: string; reason: string }
   | { status: "cooled_down" | "deduplicated" | "deferred_by_gate" | "deferred_by_voice" | "dismissed" | "skipped" | "health_rules_changed" };
 
-type PrivateCheck = (tx: Tx, doc: AssistantDurableState, now: number, after?: boolean) => Promise<"skipped" | "health_rules_changed" | undefined>;
+type PrivateCheck = (
+  tx: Tx, doc: AssistantDurableState, now: number,
+  mode?: "complete" | "after" | { admitWakeId: string; generation: number },
+) => Promise<"skipped" | "health_rules_changed" | undefined>;
 type CardNotif = { situationId: string; topicId?: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean };
 interface RecentWake { exact?: string; fuzzy?: ReturnType<typeof fuzzyFp>; at: number; }
 
@@ -364,6 +376,7 @@ function updateWakeCard(doc: AssistantDurableState, i: ExecuteProactiveWakeInput
   upsertAssistantCardInDoc(doc, {
     situationId: i.situationId, situationKey: i.situationKey, kind: "alert",
     sourceApp: i.digest.appId, sourceLabel: i.digest.appLabel, envName: i.envName,
+    matterIdentity: i.matterIdentity,
     title: i.title, summary: i.summary, snapshotRef: i.snapshotRef, rulesOnly: i.rulesOnly, eventIds: i.digest.eventIds,
     linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: wokenAt, now,
   });
@@ -395,11 +408,9 @@ export class AssistantProactiveWakeService {
   isWakeNotified(wakeId: string): boolean {
     const at = this.#notified.get(wakeId);
     if (at === undefined) return false;
-    if (this.#now() - at > NOTIFIED_TTL) {
-      this.#notified.delete(wakeId);
-      return false;
-    }
-    return true;
+    if (this.#now() - at <= NOTIFIED_TTL) return true;
+    this.#notified.delete(wakeId);
+    return false;
   }
 
   decorateTopicNotification(event: MainSessionNotificationEvent, entriesAsc: readonly EntryRecord[], maxVisibleId: number): MainSessionNotificationEvent | null {
@@ -486,17 +497,26 @@ export class AssistantProactiveWakeService {
     };
     if (isPriv && (!healthOk(stateSnap, candTopic) || input.isHealthEpochCurrent?.() === false)) return { status: "skipped" };
 
-    const validatePriv: PrivateCheck | undefined = isPriv ? async (tx, doc, at, after) => {
+    const validatePriv: PrivateCheck | undefined = isPriv ? async (tx, doc, at, mode) => {
+      const after = mode === "after";
       const st = await tx.doc(KuloStateDoc);
       if (this.#gate() || !healthOk(st, candTopic, bound?.conversationId) || input.isHealthEpochCurrent?.() === false || !isAssistantAppActive(doc, d.appId)) return "skipped";
       if (!canAdmitHealthWatchRules(doc, input.matchedRules, input.events, candTopic, at, after)) return "health_rules_changed";
-    } : input.receiptKeys ? async (tx, doc, at, after) => {
+    } : input.receiptKeys ? async (tx, doc, at, mode) => {
+      const after = mode === "after";
       const live = (await tx.doc(KuloStateDoc)).topics?.[candTopic];
       if (!live || live.conversationId !== bound?.conversationId || this.#gate() || !isAssistantAppActive(doc, d.appId) ||
           !await admitRules(tx, doc, input.matchedRules, candTopic, at, h.available, after)) return "skipped";
       if (await input.eventsAvailable?.() === false) return "skipped";
-      if (!after && !await claimEvents(tx, input.receiptKeys, at, ruleIds)) return "skipped";
+      if (after) return undefined;
+      const ok = typeof mode === "object" && mode !== null
+        ? await admitEventReceipts(tx, input.receiptKeys, at, { wakeId: mode.admitWakeId, target: candTopic, generation: mode.generation, ruleIds })
+        : await claimEvents(tx, input.receiptKeys, at, ruleIds);
+      if (!ok) return "skipped";
     } : undefined;
+
+    const track = classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
+    const generation = 1;
 
     const stableWakeId = isPriv && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;
     const replay = (wakeId: string, deliveredRuleIds: readonly string[]) => {
@@ -562,11 +582,24 @@ export class AssistantProactiveWakeService {
             const [live, inbox] = await Promise.all([tx.doc(LiveDoc, convId as ConversationId), tx.doc(InboxDoc, convId as ConversationId)]);
             failedInbox = live.run === undefined && inbox.items.length > 0;
           }
-          const denied = await validatePriv?.(tx, doc, ts);
+          const denied = await validatePriv?.(tx, doc, ts, { admitWakeId: wakeId, generation });
           if (denied) return { kind: denied };
+          const preExistingOwed = Boolean(sit?.promisedAt && (sit.completedAt ?? 0) < sit.promisedAt) || undefined;
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
           if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts, sitId);
-          if (paused || failedInbox) return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged };
+          const recKey = proactiveDeliveryKey(wakeId, reqTopic, generation);
+          if (paused || failedInbox) {
+            await settleEventReceipts(tx, input.receiptKeys, ts, ruleIds, wakeId);
+            await admitProactiveDeliveryInTx(tx, {
+              wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
+              sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
+              isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
+              preExistingOwed, ruleIds, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
+              reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "published",
+              outcomeReason: paused ? "chat_paused" : "failed_inbox_kept", compensatedAt: ts, createdAt: ts, updatedAt: ts,
+            });
+            return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged, recKey };
+          }
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",
@@ -582,10 +615,24 @@ export class AssistantProactiveWakeService {
               r.plan.lastWake = { conversationId: convId, topicId: reqTopic, requestId: `kulo:assistant-wake:${wakeId}` };
             }
           }
+          if (submissionId === undefined) await settleEventReceipts(tx, input.receiptKeys, ts, ruleIds, wakeId);
+          await admitProactiveDeliveryInTx(tx, {
+            wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
+            sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
+            isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
+            preExistingOwed, ruleIds, receiptKeys: input.receiptKeys,
+            submissionId: submissionId !== undefined ? Number(submissionId) : undefined,
+            requestId: `kulo:assistant-wake:${wakeId}`, contextOnly: contextOnly || undefined,
+            ...(submissionId === undefined ? {
+              reviewOutcome: "blocked" as const, deliveryStatus: "published" as const,
+              outcomeReason: "submit_deferred", compensatedAt: ts,
+            } : {}),
+            createdAt: ts, updatedAt: ts,
+          });
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
             reason: submissionId !== undefined ? (contextOnly ? "context_only" : "submitted") : "submit_deferred",
-            submissionId, contextOnly, acpRelay, itemsChanged,
+            submissionId, contextOnly, acpRelay, itemsChanged, recKey,
           };
         }, BACKGROUND_CONTEXT);
         if (committed.kind === "replayed") return replay(wakeId, committed.deliveredRuleIds);
@@ -597,22 +644,33 @@ export class AssistantProactiveWakeService {
           this.#notifyCard(notif, reqTopic, wakeId);
           return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
         }
+        const allowCompensation = validatePriv
+          ? () => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), "after")), BACKGROUND_CONTEXT)
+          : undefined;
         if (!committed.contextOnly) h.resumeIfNotRecovering();
-        if (committed.contextOnly && committed.acpRelay && h.onAcpMainBrainRelay) {
-          const turn = await Promise.resolve(h.onAcpMainBrainRelay(committed.acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined);
-          if (input.isCritical || (!turn && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
-          else if (turn && !input.isCritical && committed.submissionId !== undefined) {
-            this.#watchAcpFallback({
-              ...notif, convId, submissionId: committed.submissionId, wakeId, topicId: reqTopic,
-              turnDone: turn.done, skipAssistantCard: input.skipAssistantCard,
-              allowFallback: validatePriv && (() => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), true)), BACKGROUND_CONTEXT)),
+        if (input.isCritical) this.#notifyCard(notif, reqTopic, wakeId);
+        if (committed.contextOnly) {
+          const turn = committed.acpRelay && h.onAcpMainBrainRelay
+            ? await Promise.resolve(h.onAcpMainBrainRelay(committed.acpRelay, BACKGROUND_CONTEXT)).catch(() => undefined)
+            : undefined;
+          if (!turn) {
+            await this.#finalizeFailedOrCompensated({
+              recKey: committed.recKey, wakeId, topicId: reqTopic, track, notif,
+              receiptKeys: input.receiptKeys, ruleIds, reviewOutcome: "failed", reason: "acp_relay_unavailable",
+              skipAssistantCard: input.skipAssistantCard, allowCompensation,
+            });
+          } else if (committed.submissionId !== undefined) {
+            this.#watchWakeSettlement({
+              recKey: committed.recKey, convId, submissionId: committed.submissionId, wakeId, topicId: reqTopic,
+              track, notif, receiptKeys: input.receiptKeys, ruleIds, turnDone: turn.done,
+              skipAssistantCard: input.skipAssistantCard, allowCompensation,
             });
           }
-        } else if (input.isCritical || (committed.contextOnly && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
-        else if (!committed.contextOnly && committed.submissionId !== undefined) {
-          this.#watchFallback({
-            ...notif, submissionId: committed.submissionId, wakeId, topicId: reqTopic, skipAssistantCard: input.skipAssistantCard,
-            allowFallback: validatePriv && (() => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), true)), BACKGROUND_CONTEXT)),
+        } else if (committed.submissionId !== undefined) {
+          this.#watchWakeSettlement({
+            recKey: committed.recKey, convId, submissionId: committed.submissionId, wakeId, topicId: reqTopic,
+            track, notif, receiptKeys: input.receiptKeys, ruleIds,
+            skipAssistantCard: input.skipAssistantCard, allowCompensation,
           });
         }
         return compact({ status: "woken" as const, topicId: reqTopic, wakeId, deliveredRuleIds: stableWakeId ? ruleIds : undefined });
@@ -688,10 +746,7 @@ export class AssistantProactiveWakeService {
       let done = false;
       const fin = (v: T | "timeout" | "aborted") => {
         if (done) return;
-        done = true;
-        clearTimeout(t);
-        this.#abort.signal.removeEventListener("abort", onAbort);
-        resolve(v);
+        done = true; clearTimeout(t); this.#abort.signal.removeEventListener("abort", onAbort); resolve(v);
       };
       const onAbort = () => fin("aborted"), t = setTimeout(() => fin("timeout"), ms);
       t.unref();
@@ -700,60 +755,83 @@ export class AssistantProactiveWakeService {
     });
   }
 
-  #watchFallback(p: CardNotif & { submissionId: SubmissionId; wakeId: string; topicId: string; skipAssistantCard?: boolean; allowFallback?: () => Promise<boolean> }) {
-    const emit = async () => {
-      if (this.#closed || this.isWakeNotified(p.wakeId)) return;
-      if (p.allowFallback) {
-        const ok = await p.allowFallback().catch(() => {
-          if (!this.#closed) console.warn("[KuloAssistant] Health fallback check failed");
-          return false;
-        });
-        if (!ok || this.#closed || this.isWakeNotified(p.wakeId)) return;
-      }
-      this.#notifyCard({ ...p, isCritical: false }, p.topicId, p.wakeId);
-    };
-    const task = (async () => {
-      const sub = await this.#host.harness.submission(p.submissionId, BACKGROUND_CONTEXT).catch(() => undefined);
-      if (!sub || this.#closed) return;
-      const waitSub = (ms: number) => this.#raceAbort<{ status: string }>(ms, sub.wait(BACKGROUND_CONTEXT));
-      let res = await waitSub(this.#host.fallbackTimeoutMs ?? FALLBACK_MS);
-      if (this.#closed || res === "aborted") return;
-      if (res === "timeout" && (await sub.status(BACKGROUND_CONTEXT).catch(() => undefined))?.status === "queued" && !this.#closed) res = await waitSub(QUEUED_GRACE);
-      if (this.#closed || res === "aborted") return;
-      if (res === "timeout" || res.status === "unanswered") return emit();
-      if (res.status === "done" && p.skipAssistantCard && p.privateContext) return;
-      if ((await this.#raceAbort(this.#host.postDoneGraceMs ?? POST_DONE_MS)) === "timeout") await emit();
-    })().catch(emit);
-    this.#waiters.add(task);
-    void task.finally(() => this.#waiters.delete(task));
+  reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
+    const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean }): CardNotif =>
+      ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext });
+    return reconcilePendingProactiveDeliveries(this.#host.harness, {
+      isClosed: () => this.#closed, now: () => this.#now(),
+      onInFlight: (rec) => this.#watchWakeSettlement({
+        recKey: rec.key, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId,
+        wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
+        receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, skipAssistantCard: rec.skipAssistantCard,
+      }),
+      onFailedOrUncertain: (rec, reviewOutcome, reason, wakeEntryId, c) => this.#finalizeFailedOrCompensated({
+        recKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
+        receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, reviewOutcome, reason, wakeEntryId,
+        skipAssistantCard: rec.skipAssistantCard, ensureCardOnRecovery: rec,
+      }, c),
+    }, ctx);
   }
 
-  #watchAcpFallback(p: CardNotif & {
-    convId: number; submissionId: SubmissionId; wakeId: string; topicId: string;
-    turnDone: Promise<void>; skipAssistantCard?: boolean; allowFallback?: () => Promise<boolean>;
+  async #finalizeFailedOrCompensated(
+    p: {
+      recKey: string; wakeId: string; topicId: string; track: ProactiveDeliveryTrack; notif: CardNotif;
+      receiptKeys?: readonly string[]; ruleIds: readonly string[]; reviewOutcome: "failed" | "uncertain";
+      reason: string; wakeEntryId?: number; skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
+      ensureCardOnRecovery?: { situationKey: string; sourceApp: string; sourceLabel: string };
+    },
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    if (this.#closed) return;
+    const res = await commitProactiveWakeFailureOrCompensation(this.#host.harness, {
+      ...p, situationId: p.notif.situationId, title: p.notif.title, summary: p.notif.summary, now: () => this.#now(),
+    }, ctx);
+    if (!res.shouldNotify || this.#closed) return;
+    if (res.itemsChanged) this.#host.onItemsChanged(res.itemsChanged.revision, res.itemsChanged.items);
+    if (!this.isWakeNotified(p.wakeId)) this.#notifyCard({ ...p.notif, isCritical: false }, p.topicId, p.wakeId);
+  }
+
+  #watchWakeSettlement(p: {
+    recKey: string; convId: number; submissionId: SubmissionId; wakeId: string; topicId: string;
+    track: ProactiveDeliveryTrack; notif: CardNotif; receiptKeys?: readonly string[]; ruleIds: readonly string[];
+    turnDone?: Promise<void>; skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
   }) {
-    const emit = async () => {
-      if (this.#closed || this.isWakeNotified(p.wakeId) || (p.skipAssistantCard && p.privateContext)) return;
-      if (p.allowFallback) {
-        const ok = await p.allowFallback().catch(() => false);
-        if (!ok || this.#closed || this.isWakeNotified(p.wakeId)) return;
-      }
-      this.#notifyCard({ ...p, isCritical: false }, p.topicId, p.wakeId);
-    };
     const task = (async () => {
-      const done = await this.#raceAbort(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, p.turnDone.then(() => "done" as const));
-      if (this.#closed || done === "aborted") return;
-      if (done === "timeout") return emit();
-      const sub = await this.#host.harness.submission(p.submissionId, BACKGROUND_CONTEXT).catch(() => undefined);
-      const rec = sub ? await sub.status(BACKGROUND_CONTEXT).catch(() => undefined) : undefined;
-      const minId = rec?.status === "done" && rec.entry != null ? Number(rec.entry) + 1 : undefined;
-      if (minId !== undefined) {
-        const conv = await this.#host.harness.conversation(p.convId as ConversationId, BACKGROUND_CONTEXT).catch(() => undefined);
-        const page = conv ? await conv.entries({ minEntryId: minId as EntryId, order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT).catch(() => undefined) : undefined;
-        if (page?.items.some((e) => AssistantEntry.is(e))) return;
+      let timedOut = false;
+      if (p.turnDone) {
+        const done = await this.#raceAbort(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, p.turnDone.then(() => "done" as const));
+        if (this.#closed || done === "aborted") return;
+        timedOut = done === "timeout";
+      } else {
+        const sub = await this.#host.harness.submission(p.submissionId, BACKGROUND_CONTEXT).catch(() => undefined);
+        if (!sub || this.#closed) return;
+        let res = await this.#raceAbort<{ status: string }>(this.#host.fallbackTimeoutMs ?? FALLBACK_MS, sub.wait(BACKGROUND_CONTEXT));
+        if (this.#closed || res === "aborted") return;
+      if (!this.#closed && res === "timeout" && (await sub.status(BACKGROUND_CONTEXT).catch(() => undefined))?.status === "queued") {
+        res = await this.#raceAbort<{ status: string }>(QUEUED_GRACE, sub.wait(BACKGROUND_CONTEXT));
       }
-      await emit();
-    })().catch(emit);
+        if (this.#closed || res === "aborted") return;
+        timedOut = res === "timeout";
+      }
+      const outcome = await inspectWakeTurnOutcome(this.#host.harness, {
+        conversationId: p.convId, submissionId: Number(p.submissionId),
+        requestId: `kulo:assistant-wake:${p.wakeId}`, contextOnly: Boolean(p.turnDone),
+      }, { timedOut });
+      if (this.#closed) return;
+      if (outcome.kind === "silent_decided" || outcome.kind === "published") {
+        return commitProactiveWakeDirectOutcome(this.#host.harness, {
+          recKey: p.recKey, wakeId: p.wakeId, kind: outcome.kind, reason: outcome.reason,
+          publicationRef: outcome.publicationRef, wakeEntryId: outcome.wakeEntryId,
+          receiptKeys: p.receiptKeys, ruleIds: p.ruleIds, now: () => this.#now(),
+        });
+      }
+      await this.#finalizeFailedOrCompensated({
+        ...p, reviewOutcome: outcome.kind === "uncertain" ? "uncertain" : "failed",
+        reason: outcome.reason, wakeEntryId: outcome.wakeEntryId,
+      });
+    })().catch((err) => {
+      if (!this.#closed) console.warn("[KuloAssistant] Wake settlement check failed", this.#host.redact(String(err)).slice(0, 160));
+    });
     this.#waiters.add(task);
     void task.finally(() => this.#waiters.delete(task));
   }

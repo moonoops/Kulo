@@ -23,7 +23,8 @@ import {
 import { CoordinatorEventEntry } from "./state.js";
 import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.js";
-import { KuloUserEntry } from "./ui-cards.js";
+import { extractPublicationPlainText, wakeConsumptionRef } from "./proactive-delivery.js";
+import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 import {
   MAX_INLINE_TEXT_BYTES, MAX_INLINE_TEXT_CHARS, parseUserEntryContent,
   type KuloUploadStore, type StoredUploadRecord,
@@ -467,9 +468,11 @@ function formatReply(text: string, replyTo?: ChatReplyReference): string {
 }
 
 export function extractMainBrainEntryPlainText(
-  entry: EntryRecord, options?: { uploads?: MainBrainUploadReader; redact?: (t: string) => string },
-): { role: string; isUser?: boolean; text: string; retryPromptText?: string; attachmentIds?: string[]; createdAt?: number; source?: ChatMessageSource } | undefined {
+  entry: EntryRecord, options?: { uploads?: MainBrainUploadReader; redact?: (t: string) => string; conversationId?: number },
+): { role: string; isUser?: boolean; publicationRef?: string; text: string; retryPromptText?: string; attachmentIds?: string[]; createdAt?: number; source?: ChatMessageSource } | undefined {
   const redact = options?.redact ?? ((t: string) => t);
+  const pub = extractPublicationPlainText(entry, { conversationId: options?.conversationId, redact });
+  if (pub) return pub;
   const first = entry.model?.[0] as { timestamp?: unknown; content?: unknown } | undefined;
   const fallbackTs = typeof first?.timestamp === "number" && Number.isFinite(first.timestamp) && first.timestamp > 0 ? first.timestamp : undefined;
 
@@ -585,12 +588,14 @@ export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
   onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
-}): { deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number; hasPrivateHealth: boolean } {
+  conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
+}): { deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number; replayedPublicationRefs: string[]; hasPrivateHealth: boolean } {
   const { orderedEntries, excludeEntryIds: excl, queuedInputEntryIds: queued, resetSession, envs, uploads, redact } = opts;
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
-  let fallbackInputEntryId: number | undefined, hasPrivateHealth = false;
-  const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean }> = [];
+  let fallbackInputEntryId: number | undefined, hasPrivateHealth = false, firstSkippedUserId: number | undefined;
+  const cands: Array<{ entry: EntryRecord; id: number; line: string; priv: boolean; pubRef?: string }> = [];
   const privateIds = privateEntryIds(orderedEntries);
+  const markSkippedUser = (id: number) => { firstSkippedUserId = firstSkippedUserId === undefined ? id : Math.min(firstSkippedUserId, id); };
 
   let speaker: string | undefined;
   for (const entry of orderedEntries) {
@@ -598,12 +603,19 @@ export function buildMainBrainDeltaContext(opts: {
       speaker = readWorkspaceAuthor(entry.data)?.name;
     }
     const id = Number(entry.id);
-    if (queued.has(id) || (minQ !== undefined && id >= minQ)) continue;
     const isVoiceDelegation = entry.kind === "kulo.voice.delegation";
     const isVoiceTranscript = VoiceTranscriptEntry.is(entry);
+    const isPublication = ContentPublicationEntry.is(entry);
     const isUser = KuloUserEntry.is(entry) || UserEntry.is(entry) || isVoiceDelegation;
+    if (queued.has(id) || (minQ !== undefined && id >= minQ)) {
+      if (isUser) markSkippedUser(id);
+      continue;
+    }
     if (excl.has(id)) { if (marksPrivateHealthTurn(entry)) hasPrivateHealth = true; continue; }
-    if (isUser && maxEx !== undefined && id > maxEx) continue;
+    if (isUser && maxEx !== undefined && id > maxEx) {
+      markSkippedUser(id);
+      continue;
+    }
     if (isUser) fallbackInputEntryId = id;
     if (isVoiceTranscript) {
       if (entry.data.incomplete === true || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
@@ -613,23 +625,35 @@ export function buildMainBrainDeltaContext(opts: {
         if (opts.projectScope ? txScope !== opts.projectScope : txScope !== undefined && txScope !== null) continue;
       }
     }
+    if (isPublication && (privateIds.has(id) || marksPrivateHealthTurn(entry))) continue;
+    const wakeRef = !resetSession && opts.conversationId !== undefined && CoordinatorEventEntry.is(entry)
+      ? wakeConsumptionRef(opts.conversationId, id) : undefined;
+    if (wakeRef && opts.consumedPublicationRefs?.has(wakeRef)) continue;
     const assistantProvider = AssistantEntry.is(entry) ? (entry.model?.[0] as { provider?: unknown } | undefined)?.provider : undefined;
     if (opts.handover) {
-      if ((isUser ? !isRealUserEntry(entry) : (!AssistantEntry.is(entry) && !isVoiceTranscript)) || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
+      if ((isUser ? !isRealUserEntry(entry) : (!AssistantEntry.is(entry) && !isVoiceTranscript && !isPublication))
+        || privateIds.has(id) || marksPrivateHealthTurn(entry)) continue;
       if (KuloUserEntry.is(entry) && entry.data.text?.startsWith('{"type":"kulo.ui.action"')) continue;
       if (isRecord(entry.data) && Array.isArray(entry.data.relayRequestIds)) continue;
     } else if (!resetSession && isMainBrainProviderId(assistantProvider)) continue;
     const voice = opts.handover && KuloUserEntry.is(entry) && Array.isArray(entry.data.attachments)
       && entry.data.attachments.length && entry.data.attachments.every(a => isRecord(a) && a.kind === "audio");
-    const ext = extractMainBrainEntryPlainText(entry, { uploads: opts.handover && !voice ? undefined : uploads, redact });
+    const ext = extractMainBrainEntryPlainText(entry, {
+      uploads: opts.handover && !voice ? undefined : uploads, redact, conversationId: opts.conversationId,
+    });
     if (!ext) continue;
+    if (!resetSession && ext.publicationRef && opts.consumedPublicationRefs?.has(ext.publicationRef)) continue;
     if (opts.handover && ext.isUser && !voice && !isVoiceTranscript) {
       if (!ext.retryPromptText) continue;
       ext.text = ext.retryPromptText;
     }
     if (AssistantEntry.is(entry)) ext.role = readWorkspaceAuthor(entry.data)?.name ?? speaker ?? ext.role;
     const head = ext.isUser ? formatMainBrainMessageHeader({ receivedAt: ext.createdAt, source: ext.source, envs, redact, fallbackToNow: false }) : "";
-    cands.push({ entry, id, priv: marksPrivateHealthTurn(entry), line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}` });
+    cands.push({
+      entry, id, priv: marksPrivateHealthTurn(entry),
+      pubRef: ext.publicationRef ?? wakeRef,
+      line: head ? `[${ext.role}] ${head} ${redact(ext.text)}` : `[${ext.role}] ${redact(ext.text)}`,
+    });
   }
 
   const maxChars = resetSession ? RESET_DELTA_MAX_CHARS : DELTA_MAX_CHARS;
@@ -644,11 +668,24 @@ export function buildMainBrainDeltaContext(opts: {
   }
 
   const kept = keptRev.reverse();
+  const keptIds = new Set(kept.map((item) => item.id));
+  for (const cand of cands) {
+    if (!keptIds.has(cand.id) && (KuloUserEntry.is(cand.entry) || UserEntry.is(cand.entry) || cand.entry.kind === "kulo.voice.delegation")) {
+      markSkippedUser(cand.id);
+    }
+  }
   let highestReplayedEntryId: number | undefined;
+  const replayedPublicationRefs: string[] = [];
   for (const item of kept) {
     opts.onReplay?.(item.entry);
     if (item.priv) hasPrivateHealth = true;
-    highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id);
+    if (item.pubRef) replayedPublicationRefs.push(item.pubRef);
+    // Background publications and background wakes never advance the foreground input cursor.
+    if (!ContentPublicationEntry.is(item.entry) && !CoordinatorEventEntry.is(item.entry)) {
+      if (firstSkippedUserId === undefined || item.id < firstSkippedUserId) {
+        highestReplayedEntryId = Math.max(highestReplayedEntryId ?? 0, item.id);
+      }
+    }
   }
   const truncated = resetSession && kept.length < cands.length;
   const header = opts.handover
@@ -660,7 +697,7 @@ export function buildMainBrainDeltaContext(opts: {
   const deltaPrefix = kept.length
     ? `<kulo_conversation_sync>\n${header}\n${kept.map((i) => i.line).join("\n")}\n</kulo_conversation_sync>`
     : "";
-  return { deltaPrefix, fallbackInputEntryId, highestReplayedEntryId, hasPrivateHealth };
+  return { deltaPrefix, fallbackInputEntryId, highestReplayedEntryId, replayedPublicationRefs, hasPrivateHealth };
 }
 
 export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;

@@ -93,7 +93,7 @@ export function createTopicHandoverExtension(redact: (t: string) => string) {
         const state = await api.snapshot(KuloStateDoc, ctx);
         const tid = state?.conversationToTopic?.[String(api.conversationId)];
         const t = tid && state?.topics?.[tid];
-        if (!t || (!t.assistantRevision && !t.collaboration) || t.assistant?.mainBrain || t.deletedAt || t.archived) return;
+        if (!t || (!t.assistantRevision && !t.collaboration && tid !== "root") || t.assistant?.mainBrain || t.deletedAt || t.archived) return;
         const page = await api.entries({ order: "descending" }, 32, undefined, ctx);
         const i = page.items.findIndex(e => Handover.is(e));
         const marker = page.items[i];
@@ -112,6 +112,7 @@ export function createTopicHandoverExtension(redact: (t: string) => string) {
         const eligible = withoutRevokedEntries(memoryScopedHistory(old.slice(boundary + 1), [], scope, current), prefs)
           .filter(e => !priv.has(Number(e.id)));
         const { deltaPrefix } = buildMainBrainDeltaContext({
+          conversationId: Number(api.conversationId),
           orderedEntries: eligible, excludeEntryIds: new Set(), queuedInputEntryIds: new Set(),
           resetSession: true, handover: true, envs: [], redact,
         });

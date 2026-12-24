@@ -91,11 +91,16 @@ export function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
 
 export function computeNextSyncedEntryId(input: {
   sameClient: boolean;
+  isWake?: boolean;
   prevSyncedThroughEntryId?: number;
   inputEntryIds: readonly number[];
   fallbackInputEntryId?: number;
   highestReplayedEntryId?: number;
 }): number | undefined {
+  // Background wake/relay turns must NEVER advance the foreground input cursor.
+  if (input.isWake) {
+    return input.sameClient ? input.prevSyncedThroughEntryId : undefined;
+  }
   const syncedIds = [
     input.sameClient ? input.prevSyncedThroughEntryId : undefined,
     ...input.inputEntryIds,
@@ -103,6 +108,36 @@ export function computeNextSyncedEntryId(input: {
     input.highestReplayedEntryId,
   ].filter((id): id is number => Boolean(id && id > 0));
   return syncedIds.length ? Math.max(...syncedIds) : undefined;
+}
+
+const MAX_CONSUMED_PUB_REFS = 64;
+
+export function computeNextConsumedPublications(input: {
+  sameClient: boolean;
+  conversationId: number;
+  isWake?: boolean;
+  inputEntryIds: readonly number[];
+  prevRefs?: readonly string[];
+  prevThroughEntryId?: number;
+  replayedRefs?: readonly string[];
+  wakeRefFn: (conversationId: number, entryId: number) => string;
+}): { consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number } {
+  const base = input.sameClient && Array.isArray(input.prevRefs) ? input.prevRefs : [];
+  const wakeRefs = input.isWake
+    ? input.inputEntryIds.filter((id) => id > 0).map((id) => input.wakeRefFn(input.conversationId, id))
+    : [];
+  const merged = [...new Set([...base, ...(input.replayedRefs ?? []), ...wakeRefs])].slice(-MAX_CONSUMED_PUB_REFS);
+  let maxPubId = input.sameClient ? input.prevThroughEntryId : undefined;
+  const pubPrefix = `pub:${input.conversationId}:`;
+  for (const ref of merged) {
+    if (!ref.startsWith(pubPrefix)) continue;
+    const n = Number(ref.slice(pubPrefix.length));
+    if (Number.isSafeInteger(n) && n > 0) maxPubId = Math.max(maxPubId ?? 0, n);
+  }
+  return {
+    ...(merged.length ? { consumedPublicationRefs: merged } : {}),
+    ...(maxPubId !== undefined ? { consumedPublicationThroughEntryId: maxPubId } : {}),
+  };
 }
 
 export async function cancelRemoteExternalRun(
