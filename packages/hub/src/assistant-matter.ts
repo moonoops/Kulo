@@ -136,15 +136,20 @@ export function canCoordinatorOperateOnItem(opts: {
   if (itemChat && inChat && itemChat !== inChat) return false;
   const itemThread = itemMatter?.threadId?.trim();
   const inThread = incomingMatter?.threadId?.trim();
-  if (itemThread && inThread && itemThread !== inThread) return false;
-  if (mode === "resolve") {
-    const anchors = (itemSituation?.incomingMessageIds ?? []).filter(Boolean);
-    const inAnchor = incomingMatter?.replyToMessageId?.trim() || incomingMatter?.messageId?.trim();
-    if (!itemThread && anchors.length > 1) {
-      // Multi-matter group card: a single reply/event for one message cannot wipe out all other open matters.
+  const anchors = (itemSituation?.incomingMessageIds ?? []).filter(Boolean);
+  const inAnchor = incomingMatter?.replyToMessageId?.trim() || incomingMatter?.messageId?.trim();
+  if (mode === "merge") {
+    if ((itemThread ?? "") !== (inThread ?? "")) return false;
+  } else {
+    if (inThread && itemThread !== inThread) return false;
+    if (itemThread && !inThread && !(inAnchor && (inAnchor === itemThread || anchors.includes(inAnchor)))) {
       return false;
     }
-    if (!itemThread && anchors.length === 1 && inAnchor && !anchors.includes(inAnchor)) {
+    if (anchors.length > 1) {
+      // Multi-matter card: a single reply/event for one message cannot wipe out all other open matters.
+      return false;
+    }
+    if (anchors.length === 1 && inAnchor && !anchors.includes(inAnchor)) {
       return false;
     }
     const itemMsg = anchors[0] || itemMatter?.replyToMessageId?.trim() || itemMatter?.messageId?.trim();
@@ -162,9 +167,9 @@ export function canCoordinatorOperateOnItem(opts: {
 }
 
 /**
- * Settles only the specifically replied incoming anchor(s) in an aggregated group situation.
- * Returns `{ remainingAnchors, settledAll }` so replying to matter A in a group card never
- * silently resolves an unrelated open matter B aggregated on the same card.
+ * Settles only the specifically replied incoming anchor(s) in an open situation.
+ * Enforces strict thread isolation (`threadId`) and per-anchor matching so replying to
+ * one matter or in an unrelated thread never silently clears open sibling anchors.
  */
 export function settleOutgoingAnchorsForSituation(
   sit: {
@@ -175,24 +180,30 @@ export function settleOutgoingAnchorsForSituation(
 ): { remainingAnchors: string[] | undefined; settledAll: boolean; matchedAnchor?: string } {
   const anchors = (sit.incomingMessageIds ?? []).filter(Boolean);
   const sharedThread = sit.matterIdentity?.threadId?.trim();
-  if (anchors.length <= 1) {
-    const single = anchors[0];
-    const replyTo = outEvent.messageMeta?.replyToMessageId?.trim();
-    if (!sharedThread && single && replyTo && replyTo !== single) {
-      return { remainingAnchors: [single], settledAll: false };
-    }
-    return { remainingAnchors: [], settledAll: true, matchedAnchor: single };
-  }
   const replyTo = outEvent.messageMeta?.replyToMessageId?.trim();
   const outThread = outEvent.messageMeta?.threadId?.trim();
-  if (sharedThread && outThread === sharedThread && !replyTo) {
+  if (sharedThread) {
+    if ((outThread && outThread !== sharedThread) || (!outThread && !(replyTo && (replyTo === sharedThread || anchors.includes(replyTo))))) {
+      return { remainingAnchors: [...anchors], settledAll: false };
+    }
+  } else if (outThread && !anchors.includes(outThread) && !(replyTo && anchors.includes(replyTo))) {
+    return { remainingAnchors: [...anchors], settledAll: false };
+  }
+  if (replyTo) {
+    if (anchors.length > 0) {
+      if (!anchors.includes(replyTo)) return { remainingAnchors: [...anchors], settledAll: false };
+      const remaining = anchors.filter((id) => id !== replyTo);
+      return { remainingAnchors: remaining, settledAll: remaining.length === 0, matchedAnchor: replyTo };
+    }
     return { remainingAnchors: [], settledAll: true };
   }
-  if (replyTo && anchors.includes(replyTo)) {
-    const remaining = anchors.filter((id) => id !== replyTo);
-    return { remainingAnchors: remaining, settledAll: remaining.length === 0, matchedAnchor: replyTo };
+  if (sharedThread && outThread === sharedThread) {
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: anchors[0] };
   }
-  // Without an explicit anchor covering all aggregated group matters, keep remaining anchors open.
+  if (outEvent.messageMeta?.chatType === "p2p" || anchors.length === 0) {
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: anchors.at(-1) };
+  }
+  // Without an explicit anchor covering aggregated group matters, keep remaining anchors open.
   return { remainingAnchors: [...anchors], settledAll: false };
 }
 
@@ -268,20 +279,35 @@ export function doesOutgoingMatchMatter(target: OutgoingMatchTarget, ev: StoredA
   if (!(boundChat ? boundChat === outChat : Boolean(outChat && key.split(":").includes(outChat)) || okTitle)) return false;
 
   const msgIds = new Set<string>(target.incomingMessageIds ?? []);
-  if (target.matter?.messageId && !target.matter.messageId.startsWith("lark:")) msgIds.add(target.matter.messageId);
+  const rawMatterMsg = target.matter?.messageId?.trim();
+  const normMatterMsg = rawMatterMsg?.startsWith("lark:im:") ? rawMatterMsg.slice(8) : rawMatterMsg;
+  if (normMatterMsg && !normMatterMsg.startsWith("lark:")) msgIds.add(normMatterMsg);
   if (target.matter?.replyToMessageId) msgIds.add(target.matter.replyToMessageId);
   const effectiveThread = target.matter?.threadId?.trim() ?? /:thread:([^:]+)$/i.exec(target.situationKey ?? "")?.[1];
   const keyMsg = /:msg:([^:]+)$/i.exec(target.situationKey ?? "")?.[1];
   if (keyMsg) msgIds.add(keyMsg);
+  const outThread = m?.threadId?.trim();
+
+  if (effectiveThread) {
+    if (outThread && outThread !== effectiveThread) return false;
+    if (!outThread && !(m?.replyToMessageId && (m.replyToMessageId === effectiveThread || msgIds.has(m.replyToMessageId)))) {
+      return false;
+    }
+  } else if (outThread && !msgIds.has(outThread) && !(m?.replyToMessageId && msgIds.has(m.replyToMessageId))) {
+    // An outgoing reply inside an unrelated thread must never cross-settle a non-thread card/matter.
+    return false;
+  }
+
+  if (m?.replyToMessageId && msgIds.size > 0 && !msgIds.has(m.replyToMessageId)) return false;
 
   if (m?.chatType === "group" || m?.chatType === "topic" || Boolean(effectiveThread || keyMsg)) {
-    if (!m?.replyToMessageId && !m?.threadId) return false;
-    if (effectiveThread) return m?.threadId === effectiveThread || Boolean(!m?.threadId && m?.replyToMessageId && msgIds.has(m.replyToMessageId));
-    return msgIds.size > 0 ? Boolean(m?.replyToMessageId && msgIds.has(m.replyToMessageId)) : Boolean(m?.replyToMessageId || m?.threadId);
+    if (!m?.replyToMessageId && !outThread) return false;
+    if (effectiveThread) return true;
+    return msgIds.size > 0
+      ? Boolean((m?.replyToMessageId && msgIds.has(m.replyToMessageId)) || (outThread && msgIds.has(outThread)))
+      : Boolean(m?.replyToMessageId);
   }
-  if (effectiveThread && m?.threadId && m.threadId !== effectiveThread) return false;
-  if (m?.replyToMessageId && msgIds.size > 0 && !msgIds.has(m.replyToMessageId)) return false;
-  return m?.chatType === "p2p" || Boolean(m?.replyToMessageId || m?.threadId);
+  return m?.chatType === "p2p" || Boolean(m?.replyToMessageId);
 }
 
 export function buildOutgoingSqlFilter(opts: {
@@ -318,6 +344,9 @@ export interface OutgoingResolutionEval {
   latestReply?: StoredAssistantEvent;
   promiseEvent?: StoredAssistantEvent;
   completedAt?: number;
+  settledEventIds?: string[];
+  settledMessageIds?: string[];
+  unsettledEvents?: StoredAssistantEvent[];
 }
 
 export function evaluateOutgoingResolution(opts: {
@@ -359,15 +388,22 @@ export function evaluateOutgoingResolution(opts: {
     });
   }
 
-  // Per-incoming-message resolution: an earlier reply to message A never settles a subsequent message B.
+  // Per-incoming-anchor resolution: an explicit reply to A never settles sibling B (in group OR p2p).
   const matchedOutIds = new Set<string>();
   const matchedOutList: StoredAssistantEvent[] = [];
+  const settledEventIds: string[] = [];
+  const settledMessageIds: string[] = [];
+  const unsettledEvents: StoredAssistantEvent[] = [];
+  let allCovered = true;
+
   for (const inc of inOnly) {
     const incPos = parseMsgPos(inc.messageMeta?.messagePosition);
     const isGroupInc = inc.messageMeta?.chatType === "group" || inc.messageMeta?.chatType === "topic";
     const incThread = readNonEmptyString(inc.messageMeta?.threadId, 128) ?? matter?.threadId;
     const incDirectIds = new Set<string>(
-      [inc.messageMeta?.messageId, inc.messageMeta?.replyToMessageId].filter((x): x is string => Boolean(x && !x.startsWith("lark:"))),
+      [inc.messageMeta?.messageId, inc.messageMeta?.replyToMessageId]
+        .map((x) => (x?.startsWith("lark:im:") ? x.slice(8) : x))
+        .filter((x): x is string => Boolean(x && !x.startsWith("lark:"))),
     );
     const incMatter: AssistantMatterIdentity | undefined = incDirectIds.size || incThread || matter
       ? compact({
@@ -379,14 +415,15 @@ export function evaluateOutgoingResolution(opts: {
         })
       : undefined;
 
-    let covered = false;
+    const incMatches: StoredAssistantEvent[] = [];
     for (const out of outgoing) {
       if (out.occurredAt < inc.occurredAt) continue;
       const outPos = parseMsgPos(out.messageMeta?.messagePosition);
       if (out.occurredAt === inc.occurredAt && incPos !== undefined && outPos !== undefined && outPos <= incPos) continue;
 
       let allowedMsgIds: Set<string> | undefined;
-      if (isGroupInc && !incThread) {
+      if (out.messageMeta?.replyToMessageId || (isGroupInc && !incThread)) {
+        // Explicit reply anchor (`replyToMessageId`) or plain group chat MUST match THIS incoming message directly!
         allowedMsgIds = incDirectIds.size ? incDirectIds : undefined;
       } else {
         allowedMsgIds = new Set<string>();
@@ -410,15 +447,46 @@ export function evaluateOutgoingResolution(opts: {
         incomingMessageIds: allowedMsgIds,
       });
       if (!doesOutgoingMatchMatter(incTarget, out)) continue;
-      covered = true;
+      incMatches.push(out);
       if (!matchedOutIds.has(out.id)) {
         matchedOutIds.add(out.id);
         matchedOutList.push(out);
       }
     }
-    if (!covered) {
-      return { replied: false, settled: false };
+    if (!incMatches.length) {
+      allCovered = false;
+      unsettledEvents.push(inc);
+      continue;
     }
+    let incPromise: StoredAssistantEvent | undefined;
+    let incCompletedAt: number | undefined;
+    for (const ev of incMatches) {
+      const intent = classifyOutgoingReplyIntent(ev.body);
+      if (intent === "promise") {
+        incPromise = ev;
+        incCompletedAt = undefined;
+      } else if (intent === "complete") {
+        incCompletedAt = ev.occurredAt;
+      }
+    }
+    const incHasUnfinishedPromise = Boolean(incPromise && (incCompletedAt === undefined || incCompletedAt < incPromise.occurredAt));
+    if (!incHasUnfinishedPromise) {
+      settledEventIds.push(inc.id);
+      const mid = readNonEmptyString(inc.messageMeta?.messageId, 128);
+      if (mid && !settledMessageIds.includes(mid)) settledMessageIds.push(mid);
+    } else {
+      unsettledEvents.push(inc);
+    }
+  }
+
+  const partialMeta = compact({
+    settledEventIds: settledEventIds.length ? settledEventIds : undefined,
+    settledMessageIds: settledMessageIds.length ? settledMessageIds : undefined,
+    unsettledEvents: unsettledEvents.length ? unsettledEvents : undefined,
+  });
+
+  if (!allCovered) {
+    return { replied: false, settled: false, ...partialMeta };
   }
 
   let latestReply: StoredAssistantEvent | undefined;
@@ -434,7 +502,7 @@ export function evaluateOutgoingResolution(opts: {
       completedAt = ev.occurredAt;
     }
   }
-  if (!latestReply) return { replied: false, settled: false };
+  if (!latestReply) return { replied: false, settled: false, ...partialMeta };
   const hasUnfinishedPromise = Boolean(promiseEvent && (completedAt === undefined || completedAt < promiseEvent.occurredAt));
   return compact({
     replied: true,
@@ -442,6 +510,7 @@ export function evaluateOutgoingResolution(opts: {
     latestReply,
     promiseEvent: hasUnfinishedPromise ? promiseEvent : undefined,
     completedAt,
+    ...partialMeta,
   });
 }
 

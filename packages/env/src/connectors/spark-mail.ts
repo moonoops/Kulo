@@ -108,10 +108,34 @@ const EMAIL_MESSAGE_SIGNAL_KEYS = [
   "messageId", "message_id", "subject", "from", "body", "text", "html", "snippet", "preview", "date", "sentAt", "sent_at", "receivedAt", "received_at",
 ] as const;
 
+function isSparkNonSuccessStatus(status: unknown, allowMailReadStates = false): boolean {
+  if (status === undefined) return false;
+  if (typeof status !== "string") return true;
+  const s = status.trim().toLowerCase();
+  if (!s) return true;
+  if (s === "ok" || s === "success" || s === "succeeded" || s === "ready" || s === "complete" || s === "completed") return false;
+  if (allowMailReadStates && (s === "read" || s === "unread" || s === "seen" || s === "unseen" || s === "sent" || s === "received")) return false;
+  return true;
+}
+
+function hasSparkRecordError(rec: Record<string, unknown>, allowMailReadStates = false): boolean {
+  if (rec.error !== undefined || rec.ok === false || rec.success === false || isSparkNonSuccessStatus(rec.status, allowMailReadStates)) {
+    return true;
+  }
+  for (const mk of ["meta", "metadata"] as const) {
+    const meta = rec[mk];
+    if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+      const m = meta as Record<string, unknown>;
+      if (m.error !== undefined || m.ok === false || m.success === false || isSparkNonSuccessStatus(m.status, false)) return true;
+    }
+  }
+  return false;
+}
+
 function isValidSparkEmailRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const rec = value as Record<string, unknown>;
-  if (rec.error !== undefined || rec.ok === false) return false;
+  if (hasSparkRecordError(rec, true)) return false;
   return EMAIL_MESSAGE_SIGNAL_KEYS.some((k) => {
     const v = rec[k];
     return (typeof v === "string" && v.trim().length > 0) || (typeof v === "number" && Number.isFinite(v)) || (Boolean(v) && typeof v === "object");
@@ -132,7 +156,7 @@ export function verifySparkThreadOwnership(
     return { ok: false, code: "thread_not_found", error: "无法解析目标邮件线索，已拒绝创建草稿。" };
   }
   const obj = !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
-  if (obj && (obj.error !== undefined || obj.ok === false)) {
+  if (obj && hasSparkRecordError(obj, false)) {
     return { ok: false, code: "thread_not_found", error: "Spark 返回异常邮件线索结果，已拒绝创建草稿。" };
   }
   const rawList = Array.isArray(parsed)
@@ -146,6 +170,9 @@ export function verifySparkThreadOwnership(
           : undefined;
   if (rawList !== undefined && rawList.length === 0) {
     return { ok: false, code: "thread_not_found", error: "待回复的邮件线索不包含任何有效邮件，已拒绝创建草稿。" };
+  }
+  if (rawList?.some((item) => Boolean(item && typeof item === "object" && !Array.isArray(item) && hasSparkRecordError(item as Record<string, unknown>, true)))) {
+    return { ok: false, code: "thread_not_found", error: "Spark 邮件线索包含异常状态记录，已拒绝创建草稿。" };
   }
   const validMsgs = rawList
     ? rawList.filter(isValidSparkEmailRecord)
@@ -187,29 +214,17 @@ export function verifySparkThreadOwnership(
   const records = [...(obj ? [obj] : []), ...validMsgs];
   const explicitAccounts: string[] = [];
   for (const rec of records) {
-    for (const key of ["account", "accountId", "account_id", "accountEmail", "account_email", "mailboxAccount"] as const) {
+    for (const key of ["account", "accountId", "account_id", "accountEmail", "account_email", "mailboxAccount", "mailbox_account"] as const) {
       collectAddressTokens(rec[key], explicitAccounts);
     }
   }
-  if (explicitAccounts.length > 0) {
-    const allMatch = explicitAccounts.every((tok) => matchesExpectedAccountToken(tok, cleanAccount));
-    return allMatch
-      ? { ok: true }
-      : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${cleanAccount}），已拒绝创建草稿。` };
+  if (explicitAccounts.length === 0) {
+    return { ok: false, code: "thread_account_unverified", error: "邮件线索缺少明确的账号归属字段，无法核验发件账号，已拒绝创建草稿。" };
   }
-  const participants: string[] = [];
-  for (const rec of validMsgs) {
-    for (const key of ["from", "to", "cc", "bcc", "deliveredTo", "delivered_to", "recipients", "participants"] as const) {
-      collectAddressTokens(rec[key], participants);
-    }
-  }
-  if (!participants.length) {
-    return { ok: false, code: "thread_account_unverified", error: "无法核验待回复邮件线索的归属账号，已拒绝创建草稿。" };
-  }
-  if (!participants.some((tok) => matchesExpectedAccountToken(tok, cleanAccount))) {
-    return { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索未关联已确认账号（${cleanAccount}），已拒绝创建草稿。` };
-  }
-  return { ok: true };
+  const allMatch = explicitAccounts.every((tok) => matchesExpectedAccountToken(tok, cleanAccount));
+  return allMatch
+    ? { ok: true }
+    : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${cleanAccount}），已拒绝创建草稿。` };
 }
 
 export function buildSparkCliArgs(request: ConnectorCallRequest): string[] {

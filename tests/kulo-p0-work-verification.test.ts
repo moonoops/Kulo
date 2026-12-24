@@ -1179,12 +1179,23 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     expect(ticketHandoff(afterChitchat)?.stage).toBe("reviewing");
     expect(readTicketDeliveryReceipt(afterChitchat)).toBeUndefined();
 
-    // Turn 3: genuine follow-up referencing the ticket's deliverable -> settles to `delivered`!
+    // Turn 2b: overlapping 2-word reply ("网关限流...") without explicit ticket ID or bound tool call MUST NOT cross-deliver T-MF07-1!
     await fx.hub.harness.commit(async (tx) => {
       await tx.appendEntry(fx.hub.rootConversation.id, {
         kind: AssistantEntry.kind,
         data: { projectScope: null },
-        model: [{ role: "assistant", content: [{ type: "text", text: "网关限流审计结论：限流阈值 800 QPS 策略合规。" }] }],
+        model: [{ role: "assistant", content: [{ type: "text", text: "网关限流模块另一项日常巡检已完成。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(readTicketDeliveryReceipt((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tId]!)).toBeUndefined();
+
+    // Turn 3: genuine follow-up explicitly referencing ticket ID `T-MF07-1` -> settles to `delivered`!
+    await fx.hub.harness.commit(async (tx) => {
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: null },
+        model: [{ role: "assistant", content: [{ type: "text", text: `工单 ${tId} 网关限流审计结论：限流阈值 800 QPS 策略合规。` }] }],
       } as never);
     }, BG);
     await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
@@ -1297,5 +1308,211 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       expect.objectContaining({ ticketId: tACard.id, runEpoch: 2 }),
       expect.objectContaining({ ticketId: b2Id, runEpoch: 1 }),
     ]);
+
+    // 5. #74 Astra residual counterexamples (MF-06 weather-report.log & Chinese word order, MF-07 real projectScope fingerprint & combined relay per-ticket settlement, MF-08b post-staged viewKey stability & manual close terminal state):
+    // 5A) MF-06: "必须通过测试" MUST freeze `acceptance:test_evidence`, and an unrelated `weather-report.log` MUST NOT satisfy test, build, or comparison!
+    const weatherTicket = {
+      id: "T-MF06-WEATHER", commandId: "cw", title: "全链路构建测试", goal: "优化性能", scope: "src/",
+      acceptance: "必须通过测试、通过构建并提供修改前后对比差异", role: "coder", status: "ready" as const,
+      envId: "local", workspaceDir: ".", workerConversationId: 15, runEpoch: 1, createdAt: 1, updatedAt: 2,
+      latestReport: {
+        state: "ready" as const,
+        summary: "代码修改已提交，详见日志文件",
+        deliverable: "已整理好日志文件。",
+        attachments: [{ id: "att-weather-log", name: "weather-report.log", mimeType: "text/plain", sizeBytes: 64 }],
+        at: 2,
+      },
+    } as P.TicketRecord;
+    const frozenReqs = freezeTicketAcceptance(weatherTicket);
+    expect(frozenReqs.map((r) => r.id)).toEqual([
+      "acceptance_criteria",
+      "acceptance:test_evidence",
+      "acceptance:build_evidence",
+      "acceptance:comparison_evidence",
+    ]);
+    const weatherRec = evaluateWorkVerification({
+      ticket: weatherTicket,
+      authorizationCurrent: true,
+      readEvidenceText: () => "2026-12-24 Weather Report: Sunny 25C in Shenzhen, humidity 55%",
+      now: 3,
+    });
+    expect(weatherRec.verdict).toBe("unverifiable");
+    expect(weatherRec.criteria.find((c) => c.id === "acceptance:test_evidence")?.result).toBe("unverifiable");
+    expect(weatherRec.criteria.find((c) => c.id === "acceptance:build_evidence")?.result).toBe("unverifiable");
+    expect(weatherRec.criteria.find((c) => c.id === "acceptance:comparison_evidence")?.result).toBe("unverifiable");
+
+    // Independent domain proofs pass only when all three domains have substantive evidence!
+    weatherTicket.latestReport = {
+      state: "ready",
+      summary: "Vitest: 42 passed, 0 failed；pnpm build 构建通过；变更前 P99 120ms，变更后 P99 38ms",
+      deliverable: "测试全部通过 (42 passed, 0 failed)。项目构建成功 (built in 1.4s)。前后对比：变更前 120ms vs 变更后 38ms。",
+      at: 4,
+    };
+    const domainPassRec = evaluateWorkVerification({ ticket: weatherTicket, authorizationCurrent: true, now: 5 });
+    expect(domainPassRec.verdict).toBe("accepted");
+
+    // 5B) MF-07: Real bound project (`originProjectId = proj.id` plaintext vs `AssistantEntry.data.projectScope = projectScopeKey(proj)` hash) MUST deliver!
+    const { projectScopeKey } = await import("../packages/hub/src/main-brain-scope.js");
+    const realProj = await fx.hub.projects.create({
+      commandId: "cmd-mf07-real-proj",
+      name: "GatewayProj",
+      deviceId: "local",
+      workspaceDir: `${fx.localEnvRoot}/mf07-gateway-proj`,
+      createDirectory: true,
+    });
+    const projScopeHash = await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const pDoc = await tx.doc(KuloProjectsDoc);
+      const pRec = pDoc.projects[realProj.id]!;
+      const hash = projectScopeKey(pRec);
+      expect(hash).not.toBe(realProj.id);
+      st.topics!.root!.projectId = realProj.id;
+      const ownerKey = await workerRelayOwnerKey(tx, cid);
+
+      // Combined relay with 3 project-bound tickets: T-COMB-1 (accepted), T-COMB-2 (accepted), T-COMB-3 (unverifiable)!
+      const mkCombTicket = async (id: string, summary: string, unverifiable = false) => {
+        const tk = {
+          id, commandId: `cmd-${id}`, title: `子任务 ${id}`, goal: "检查模块", scope: "src/",
+          ...(unverifiable ? { acceptance: "必须通过测试" } : {}),
+          role: "coder", status: "ready" as const, envId: "local", workspaceDir: pRec.workspaceDir,
+          projectId: realProj.id, projectRevision: pRec.revision, directoryId: pRec.directoryId, grantRevision: pRec.grantRevision,
+          originTopicId: "root", originConversationId: cid, originProjectId: realProj.id,
+          workerConversationId: cid + Number(id.slice(-1)) + 9_000, runEpoch: 1, createdAt: now + 40, updatedAt: now + 40,
+          relayOwnerKey: ownerKey,
+          latestReport: { state: "ready" as const, summary, deliverable: summary, at: now + 40 },
+        } as P.TicketRecord;
+        freezeTicketAcceptance(tk);
+        await captureDelegation(tx, tk, `fp-${id}`);
+        tk.verification = evaluateWorkVerification({ ticket: tk, authorizationCurrent: true, now: now + 40 });
+        tk.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(tk), state: "submitted" };
+        st.tickets[id] = tk;
+        return tk;
+      };
+      const tc1 = await mkCombTicket("T-COMB-0001", "认证模块核查完成，全部测试通过 (8 passed, 0 failed)。");
+      const tc2 = await mkCombTicket("T-COMB-0002", "计费模块核查完成，全部测试通过 (6 passed, 0 failed)。");
+      const tc3 = await mkCombTicket("T-COMB-0003", "仅口头完成无测试输出", true);
+      expect(tc1.verification?.verdict).toBe("accepted");
+      expect(tc2.verification?.verdict).toBe("accepted");
+      expect(tc3.verification?.verdict).toBe("unverifiable");
+
+      const combReqId = `kulo:relay:${tc1.id}:1`;
+      st.tickets[tc1.id]!.finalRelay!.combined = [
+        { ticketId: tc2.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(tc2), key: tc2.finalRelay!.key },
+        { ticketId: tc3.id, runEpoch: 1, deliverableRevision: computeDeliverableRevision(tc3), key: tc3.finalRelay!.key },
+      ];
+      st.tickets[tc2.id]!.finalRelay!.combinedPrimary = { ticketId: tc1.id, runEpoch: 1, requestId: combReqId };
+      st.tickets[tc3.id]!.finalRelay!.combinedPrimary = { ticketId: tc1.id, runEpoch: 1, requestId: combReqId };
+
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: WorkerRelayEntry.kind,
+        data: {
+          ticketId: tc1.id, runEpoch: 1, requestId: combReqId, relayKey: tc1.finalRelay!.key,
+          deliverableRevision: computeDeliverableRevision(tc1),
+          combinedMembers: [tc1, tc2, tc3].map((t) => ({
+            ticketId: t.id, runEpoch: t.runEpoch, deliverableRevision: computeDeliverableRevision(t), relayKey: t.finalRelay!.key,
+          })),
+          at: now + 41,
+        },
+      } as never);
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: hash, relayRequestIds: [combReqId] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "已合并复核 T-COMB-0001 与 T-COMB-0002 通过并交付；T-COMB-0003 仍缺测试结果。" }] }],
+      } as never);
+      return hash;
+    }, BG);
+    expect(projScopeHash).toHaveLength(64);
+    const combSettled = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(combSettled.deliveredTicketIds.sort()).toEqual(["T-COMB-0001", "T-COMB-0002"]);
+    const postCombSt = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    expect(readTicketDeliveryReceipt(postCombSt.tickets["T-COMB-0001"]!)).toBeDefined();
+    expect(readTicketDeliveryReceipt(postCombSt.tickets["T-COMB-0002"]!)).toBeDefined();
+    expect(readTicketDeliveryReceipt(postCombSt.tickets["T-COMB-0003"]!)).toBeUndefined();
+
+    // 5C) MF-08b: Real `discardStagedChanges` (`viewKey !== key`) across 3 consecutive settlements MUST spawn ONLY ONE downstream ticket (0 aborts),
+    //     and manually closing that downstream ticket MUST preserve its closed terminal state (no auto-redispatch until upstream enters new runEpoch)!
+    const stgSrcId = await fx.hub.harness.commit(async (tx) => {
+      const src = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: {
+          kuloContentVersion: 1, text: "先 Arch 暂存设计，再 Builder 实现。", attachments: [], createdAt: now + 60,
+          agentDispatchIntent: {
+            version: 1, sequential: true,
+            targets: [{ agentId: aMem.id, name: "Arch" }, { agentId: bMem.id, name: "Builder" }],
+          },
+        },
+      });
+      (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
+      return Number(src.id);
+    }, BG);
+    const stgStage1 = await fx.hub.dispatchTicket({
+      commandId: "cmd-mf08b-viewkey-s1",
+      title: "ArchStaged",
+      goal: "暂存设计",
+      scope: "src/",
+      projectId: realProj.id,
+      memberId: aMem.id,
+      originConversationId: cid,
+      originTurn: { conversationId: cid, inputEntryIds: [stgSrcId] },
+    });
+    await waitFor(async () => {
+      const tk = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[stgStage1.id];
+      return tk?.status === "ready" && tk.activeTaskId === undefined;
+    });
+    // Mint original `finalRelay.key` while staged diff is present, then run REAL `discardStagedChanges` so `viewKey !== key`!
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      delete st.pausedChats;
+      const s1 = st.tickets[stgStage1.id]!;
+      s1.workspaceStaging = {
+        mode: "staged",
+        stagedCwd: `${realProj.scratchRoot}/staged/${s1.id}`,
+        stagedDiff: { hasChanges: true, digest: "b".repeat(64), added: ["draft.md"], modified: [], deleted: [], conflictFiles: [], unifiedPreview: "+draft", truncated: false },
+      };
+      s1.verification = evaluateWorkVerification({ ticket: s1, authorizationCurrent: true, hasPendingWorkspaceApply: true, now: now + 70 });
+      s1.finalRelay = { runEpoch: 1, taskId: s1.finalRelay?.taskId ?? 1, key: workerRelayKey(s1), state: "submitted" };
+    }, BG);
+    await fx.hub._rt.stagedApply.discardStagedChanges(
+      { ticketId: stgStage1.id, commandId: "cmd-mf08b-real-discard", originConversationId: cid },
+      BG,
+    );
+    const afterRealDiscardS1 = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[stgStage1.id]!;
+    expect(afterRealDiscardS1.finalRelay?.viewKey).toBeDefined();
+    expect(afterRealDiscardS1.finalRelay?.viewKey).not.toBe(afterRealDiscardS1.finalRelay?.key);
+
+    await fx.hub.harness.commit(async (tx) => {
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: projScopeHash, relayRequestIds: [`kulo:relay:${stgStage1.id}:1`] },
+        model: [{ role: "assistant", content: [{ type: "text", text: `已复核 ${stgStage1.id} 通过。` }] }],
+      } as never);
+    }, BG);
+
+    const run1 = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(run1.advancedTicketIds).toHaveLength(1);
+    const spawnedDownstreamId = run1.advancedTicketIds[0]!;
+    // Consecutive 2nd and 3rd settlements MUST NOT spawn new downstream tickets or abort `spawnedDownstreamId`!
+    const run2 = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    const run3 = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(run2.advancedTicketIds).toEqual([]);
+    expect(run3.advancedTicketIds).toEqual([]);
+    expect((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[spawnedDownstreamId]?.closure).toBeUndefined();
+
+    // Wait for `spawnedDownstreamId` to finish running, then manually close it as user -> MUST NOT auto-redispatch in same runEpoch 1!
+    await waitFor(async () => {
+      const tk = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[spawnedDownstreamId];
+      return tk && !["queued", "running", "pausing"].includes(tk.status);
+    });
+    await fx.hub.closeTicket({ ticketId: spawnedDownstreamId, commandId: "cmd-manual-close-downstream", kind: "obsolete", reason: "用户手动关闭下游任务" });
+    expect((await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[spawnedDownstreamId]?.status).toBe("closed");
+
+    const afterManualCloseSettle = await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    expect(afterManualCloseSettle.advancedTicketIds).toEqual([]);
+    const manualCloseCheck = await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const s1 = st.tickets[stgStage1.id]!;
+      return advanceSequentialAssignmentInTx(tx, st, s1, s1.finalRelay!.key, host, now + 90);
+    }, BG);
+    expect(manualCloseCheck).toEqual({ kind: "already_claimed", ticketId: spawnedDownstreamId });
   });
 });

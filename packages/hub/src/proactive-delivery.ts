@@ -11,6 +11,7 @@ import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
+import { DeliveryReceiptDoc } from "./delivery-receipts.js";
 import { entryProjectScope } from "./main-brain-relay.js";
 import { memoryScopedHistory, nativeMemoryScope } from "./native-memory-scope.js";
 import { KuloProjectsDoc } from "./projects.js";
@@ -35,7 +36,7 @@ export interface ProactiveDeliveryRecord {
   sourceApp: string; sourceLabel: string; title: string; summary: string;
   isCritical?: boolean; privateContext?: boolean; skipAssistantCard?: boolean; preExistingOwed?: boolean;
   ruleIds: string[]; ruleVersions?: Record<string, string>; authEpoch?: string;
-  sourceEventIds?: string[]; sourceEventVersions?: Record<string, string>;
+  sourceEventIds?: string[]; sourceEventVersions?: Record<string, string>; sourceEpochs?: Record<string, string>;
   receiptKeys?: string[]; submissionId?: number; wakeEntryId?: number;
   requestId: string; contextOnly?: boolean;
   reviewOutcome: BackstageReviewOutcome; disposition: HandoffDisposition; deliveryStatus: ProactiveDeliveryStatus;
@@ -160,11 +161,15 @@ export async function admitProactiveDeliveryInTx(
   const cleanEventVersions = input.sourceEventVersions
     ? Object.fromEntries(Object.entries(input.sourceEventVersions).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0))
     : undefined;
+  const cleanSourceEpochs = input.sourceEpochs
+    ? Object.fromEntries(Object.entries(input.sourceEpochs).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0))
+    : undefined;
   const authEpoch = input.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.target, input.sourceApp);
   const record: ProactiveDeliveryRecord = compact({
     ...input, key, ruleVersions, authEpoch,
     sourceEventIds: cleanEventIds?.length ? cleanEventIds : undefined,
     sourceEventVersions: cleanEventVersions && Object.keys(cleanEventVersions).length ? cleanEventVersions : undefined,
+    sourceEpochs: cleanSourceEpochs && Object.keys(cleanSourceEpochs).length ? cleanSourceEpochs : undefined,
     reviewOutcome: input.reviewOutcome ?? "pending",
     disposition: input.disposition ?? "deliver",
     deliveryStatus: input.deliveryStatus ?? (input.track === "requested" ? "owed" : "none"),
@@ -187,7 +192,8 @@ export async function settleProactiveDeliveryInTx(
   const doc = await tx.doc(ProactiveDeliveryDoc);
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
-  if (!rec || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
+  // `cancelled` (source event deleted / revoked) is an irreversible terminal state (MF-10).
+  if (!rec || rec.reviewOutcome === "cancelled" || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
 
   const prevOwed = rec.deliveryStatus === "owed";
   rec.reviewOutcome = patch.reviewOutcome;
@@ -236,7 +242,10 @@ export async function confirmProactiveNotificationInTx(tx: Tx, key: string, now:
   const doc = await tx.doc(ProactiveDeliveryDoc);
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
-  if (!rec) return false;
+  if (!rec || rec.reviewOutcome === "cancelled") {
+    if (rec) delete rec.notificationPending;
+    return false;
+  }
   delete rec.notificationPending;
   rec.notifiedAt ??= now;
   if (rec.compensatedAt !== undefined && rec.deliveryStatus === "owed") {
@@ -316,11 +325,19 @@ export async function inspectWakeTurnOutcome(
 ): Promise<WakeTurnInspection> {
   const conv = await harness.conversation(rec.conversationId as ConversationId, ctx).catch(() => undefined);
   let wakeEntryId = rec.wakeEntryId, subStatus: string | undefined, subType: string | undefined, subAnswerId: number | undefined, subReason: string | undefined;
+  let acpAnswerEntryId: number | undefined;
   let st = rec.submissionId !== undefined
     ? await (await harness.submission(rec.submissionId as SubmissionId, ctx).catch(() => undefined))?.status(ctx).catch(() => undefined)
     : undefined;
-  if (!st && rec.requestId) {
-    st = await harness.commit((tx) => tx.submissionByRequest(rec.conversationId as ConversationId, rec.requestId), ctx).catch(() => undefined);
+  if (rec.requestId) {
+    const looked = await harness.commit(async (tx) => {
+      const cid = rec.conversationId as ConversationId;
+      const wakeSub = !st ? await tx.submissionByRequest(cid, rec.requestId) : undefined;
+      const acpSub = await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${rec.requestId}`);
+      return { wakeSub, acpEntry: acpSub?.entry != null ? Number(acpSub.entry) : undefined };
+    }, ctx).catch(() => undefined);
+    if (!st && looked?.wakeSub) st = looked.wakeSub;
+    acpAnswerEntryId = looked?.acpEntry;
   }
   if (st) {
     subType = st.type;
@@ -343,32 +360,48 @@ export async function inspectWakeTurnOutcome(
     return compact({ kind: "in_flight" as const, reason: "running", wakeEntryId });
   }
 
-  // Exact durable attribution for built-in `pi-durable` input submissions via `SubmissionRecord.answer`.
-  if (!rec.contextOnly && subType === "input" && conv && wakeEntryId !== undefined) {
-    if (subStatus === "done" && subAnswerId !== undefined) {
-      const span = await conv.entries(
-        { minEntryId: (wakeEntryId + 1) as EntryId, maxEntryId: subAnswerId as EntryId, order: "ascending" },
-        64, undefined, ctx,
-      ).catch(() => undefined);
-      const toolCallIds = new Set<string>();
-      let attributedPubRef: string | undefined;
-      let answerEntry: EntryRecord | undefined;
-      for (const entry of span?.items ?? []) {
-        if (Number(entry.id) === subAnswerId) {
-          answerEntry = entry;
-          break;
-        }
+  const findAttributedPubBetween = async (minId: number, maxId: number): Promise<string | undefined> => {
+    if (!conv || minId > maxId) return undefined;
+    const toolCallIds = new Set<string>();
+    let pCur: import("@earendil-works/pi-durable").Cursor | undefined;
+    for (let i = 0; i < 64; i++) {
+      const span = await conv.entries({ minEntryId: minId as EntryId, maxEntryId: maxId as EntryId, order: "ascending" }, 256, pCur, ctx).catch(() => undefined);
+      if (!span?.items.length) break;
+      for (const entry of span.items) {
+        if (Number(entry.id) === maxId) break;
         for (const tcId of collectAssistantToolCallIds(entry)) toolCallIds.add(tcId);
-        if (!attributedPubRef && isPublicationAttributedToWake(entry, rec, toolCallIds)
+        if (isPublicationAttributedToWake(entry, rec, toolCallIds)
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
-          attributedPubRef = publicationRef(rec.conversationId, Number(entry.id));
+          return publicationRef(rec.conversationId, Number(entry.id));
         }
       }
-      if (!answerEntry) {
-        const direct = await conv.entries({ minEntryId: subAnswerId as EntryId, maxEntryId: subAnswerId as EntryId }, 1, undefined, ctx).catch(() => undefined);
-        answerEntry = direct?.items[0];
-      }
+      if (!span.next) break;
+      pCur = span.next;
+    }
+    return undefined;
+  };
+
+  // O(1) direct submission lookup for external ACP wake replies (`acp:<cid>:<wakeRequestId>`, MF-09).
+  if (conv && acpAnswerEntryId !== undefined) {
+    const direct = await conv.entries({ minEntryId: acpAnswerEntryId as EntryId, maxEntryId: acpAnswerEntryId as EntryId }, 1, undefined, ctx).catch(() => undefined);
+    const acpEntry = direct?.items[0];
+    if (acpEntry && AssistantEntry.is(acpEntry)) {
+      const quick = classifyWakeAssistantEntry(acpEntry, rec.conversationId, wakeEntryId);
+      if (quick.reason !== "empty_output" || wakeEntryId === undefined) return quick;
+      const pubRef = await findAttributedPubBetween(wakeEntryId + 1, acpAnswerEntryId);
+      return classifyWakeAssistantEntry(acpEntry, rec.conversationId, wakeEntryId, pubRef);
+    }
+  }
+
+  // O(1) exact durable attribution for built-in `pi-durable` input submissions via `SubmissionRecord.answer`.
+  if (!rec.contextOnly && subType === "input" && conv) {
+    if (subStatus === "done" && subAnswerId !== undefined) {
+      const direct = await conv.entries({ minEntryId: subAnswerId as EntryId, maxEntryId: subAnswerId as EntryId }, 1, undefined, ctx).catch(() => undefined);
+      const answerEntry = direct?.items[0];
       if (answerEntry && AssistantEntry.is(answerEntry)) {
+        const quick = classifyWakeAssistantEntry(answerEntry, rec.conversationId, wakeEntryId);
+        if (quick.reason !== "empty_output" || wakeEntryId === undefined) return quick;
+        const attributedPubRef = await findAttributedPubBetween(wakeEntryId + 1, subAnswerId);
         return classifyWakeAssistantEntry(answerEntry, rec.conversationId, wakeEntryId, attributedPubRef);
       }
     }
@@ -377,16 +410,19 @@ export async function inspectWakeTurnOutcome(
     }
   }
 
+  let scanExhausted = true;
   if (conv && (rec.contextOnly || wakeEntryId !== undefined)) {
     const startId = wakeEntryId !== undefined ? ((wakeEntryId + 1) as EntryId) : undefined;
-    // Direct requestId scan across paginated chunks (MF-09): intervening user messages must NEVER hide a wake's bound answer.
+    // Paginated requestId scan (MF-09): intervening user messages never hide a bound wake answer,
+    // and an unexhausted scan without failure evidence must NEVER misjudge failure or re-push.
     const boundToolCallIds = new Set<string>();
     let boundPubRef: string | undefined;
     let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-    for (let pageIdx = 0; pageIdx < 6; pageIdx++) {
+    const maxPages = 128;
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
       const page = await conv.entries(
         startId !== undefined ? { minEntryId: startId, order: "ascending" } : { order: "ascending" },
-        64, cursor, ctx,
+        256, cursor, ctx,
       ).catch(() => undefined);
       if (!page?.items.length) break;
       for (const entry of page.items) {
@@ -411,6 +447,7 @@ export async function inspectWakeTurnOutcome(
       }
       if (!page.next) break;
       cursor = page.next;
+      if (pageIdx === maxPages - 1) scanExhausted = false;
     }
     if (boundPubRef) {
       return { kind: "published", reason: "content_published", publicationRef: boundPubRef, wakeEntryId };
@@ -444,6 +481,9 @@ export async function inspectWakeTurnOutcome(
         }
       }
     }
+  }
+  if (!scanExhausted && subStatus !== "unanswered") {
+    return compact({ kind: "in_flight" as const, reason: "scan_unexhausted", wakeEntryId });
   }
   if (opts.timedOut) return compact({ kind: "uncertain" as const, reason: "timeout", wakeEntryId });
   if (subStatus === "unanswered") return compact({ kind: "failed" as const, reason: subReason || "unanswered", wakeEntryId });
@@ -529,6 +569,14 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
     delete rec.preExistingOwed;
     rec.wakeSettledAt = input.now;
     rec.updatedAt = Math.max(rec.updatedAt, input.now);
+    for (const rk of rec.receiptKeys ?? []) {
+      const receipt = await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk });
+      if (receipt.phase === "complete") continue;
+      const ackWake = (receipt.ack as { wakeId?: unknown })?.wakeId;
+      if (receipt.phase === "admitted" && ackWake && ackWake !== rec.wakeId) continue;
+      receipt.phase = "complete";
+      receipt.ack = { deliveredAt: input.now, cancelled: true, ruleIds: [...rec.ruleIds], wakeId: rec.wakeId };
+    }
     cancelled++;
   }
   return cancelled;

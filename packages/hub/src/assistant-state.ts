@@ -407,6 +407,151 @@ export function resolveAssistantItemInDoc(doc: AssistantDurableState, pred: (i: 
   doc.assistantRevision++;
   return match;
 }
+
+export function settleOutgoingBatchInDoc(
+  doc: AssistantDurableState,
+  opts: {
+    ids: ReadonlySet<string>;
+    cardlessSitIds: ReadonlySet<string>;
+    out: readonly import("./assistant-ledger.js").StoredAssistantEvent[];
+    matches: (
+      item: Pick<AssistantItemView, "kind" | "pendingAction" | "sourceApp" | "title" | "updatedAt" | "matterIdentity">,
+      sit: AssistantSituationRecord | undefined,
+      ev: import("./assistant-ledger.js").StoredAssistantEvent,
+    ) => boolean;
+    redactSummary: (body: string) => string;
+    ts: number;
+  },
+): number {
+  let n = 0;
+  for (const id of opts.ids) {
+    const live = doc.items.find((i) => i.id === id);
+    const sit = live && doc.situations[live.situationId];
+    if (!live || !sit || !isAssistantAppActive(doc, live.sourceApp)) continue;
+    const baseUpdatedAt = live.updatedAt;
+    let changed = false;
+    for (const ev of opts.out) {
+      const replyAnchor = ev.messageMeta?.replyToMessageId?.trim();
+      const hasPendingAnchor = Boolean(replyAnchor && sit.incomingMessageIds?.includes(replyAnchor));
+      if (!opts.matches({ ...live, updatedAt: baseUpdatedAt }, sit, ev)
+          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && ev.occurredAt < (sit.repliedAt ?? 0))
+          || ev.id === sit.promiseEventId) continue;
+      const anchorOutcome = settleOutgoingAnchorsForSituation(sit, ev);
+      if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
+      sit.repliedAt = Math.max(sit.repliedAt ?? 0, ev.occurredAt);
+      changed = true;
+      const intent = classifyOutgoingReplyIntent(ev.body);
+      if (intent === "promise") {
+        sit.promisedAt = ev.occurredAt;
+        sit.promiseEventId = ev.id;
+        live.kind = "alert";
+        live.summary = opts.redactSummary(ev.body);
+      } else {
+        if (intent === "complete") sit.completedAt = Math.max(sit.completedAt ?? 0, ev.occurredAt);
+        applyOutgoingAnchorSettlement(sit, anchorOutcome, live);
+      }
+    }
+    if (!changed) continue;
+    const hasOpenAnchors = Boolean(sit.incomingMessageIds && sit.incomingMessageIds.length > 0);
+    const hasOpenPromise = Boolean(sit.promisedAt !== undefined && (sit.completedAt ?? 0) < sit.promisedAt);
+    if (!hasOpenAnchors && !hasOpenPromise) {
+      resolveAssistantItemInDoc(doc, (i) => i.id === id, opts.ts);
+    } else {
+      live.updatedAt = opts.ts;
+      live.revision++;
+      doc.assistantRevision++;
+    }
+    n++;
+  }
+  for (const sitId of opts.cardlessSitIds) {
+    const sit = doc.situations[sitId];
+    if (!sit || sit.status !== "open" || doc.items.some((i) => i.situationId === sitId) || !isAssistantAppActive(doc, sit.sourceApp)) continue;
+    const baseUpdatedAt = sit.updatedAt;
+    let changed = false;
+    for (const ev of opts.out) {
+      const syn = { kind: "alert" as const, sourceApp: sit.sourceApp, title: sit.title, updatedAt: baseUpdatedAt, matterIdentity: sit.matterIdentity };
+      const replyAnchor = ev.messageMeta?.replyToMessageId?.trim();
+      const hasPendingAnchor = Boolean(replyAnchor && sit.incomingMessageIds?.includes(replyAnchor));
+      if (!opts.matches(syn, sit, ev)
+          || (!hasPendingAnchor && !sit.incomingMessageIds?.length && ev.occurredAt < (sit.repliedAt ?? 0))
+          || ev.id === sit.promiseEventId) continue;
+      const anchorOutcome = settleOutgoingAnchorsForSituation(sit, ev);
+      if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
+      sit.repliedAt = Math.max(sit.repliedAt ?? 0, ev.occurredAt);
+      changed = true;
+      const intent = classifyOutgoingReplyIntent(ev.body);
+      if (intent === "promise") {
+        sit.promisedAt = ev.occurredAt;
+        sit.promiseEventId = ev.id;
+      } else {
+        if (intent === "complete") sit.completedAt = Math.max(sit.completedAt ?? 0, ev.occurredAt);
+        applyOutgoingAnchorSettlement(sit, anchorOutcome);
+      }
+    }
+    if (!changed) continue;
+    if ((!sit.incomingMessageIds || sit.incomingMessageIds.length === 0)
+        && (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt)) {
+      sit.status = "resolved";
+      sit.updatedAt = opts.ts;
+    }
+    doc.assistantRevision++;
+    n++;
+  }
+  return n;
+}
+
+/**
+ * Settles only the specified resolved incoming message anchors on an existing open situation/card.
+ * Never deletes a card on `situationId` that still retains other unanswered anchors or open promises (MF-04/05).
+ */
+export function settleSituationAnchorsInDoc(
+  doc: AssistantDurableState,
+  opts: {
+    situationId: string;
+    sourceApp: string;
+    matter?: AssistantMatterIdentity;
+    settledMessageIds?: readonly string[];
+    now: number;
+  },
+): AssistantItemView | boolean | null {
+  ensureAssistantState(doc);
+  const sit = doc.situations[opts.situationId];
+  const item = doc.items.find((i) => i.situationId === opts.situationId && !isAssistantDecisionItem(i));
+  const refMatter = item?.matterIdentity ?? sit?.matterIdentity;
+  if (!isCompatibleAssistantAccount(item?.sourceApp ?? sit?.sourceApp ?? opts.sourceApp, opts.sourceApp, refMatter, opts.matter)) {
+    return null;
+  }
+  const sitThread = refMatter?.threadId?.trim() ?? "";
+  const inThread = opts.matter?.threadId?.trim() ?? "";
+  if (sitThread !== inThread) return null;
+  const settledSet = new Set((opts.settledMessageIds ?? []).filter(Boolean));
+  let changed = false;
+  if (sit?.incomingMessageIds?.length && settledSet.size > 0) {
+    const remaining = sit.incomingMessageIds.filter((id) => !settledSet.has(id));
+    if (remaining.length !== sit.incomingMessageIds.length) {
+      const matched = sit.incomingMessageIds.find((id) => settledSet.has(id));
+      applyOutgoingAnchorSettlement(sit, { remainingAnchors: remaining, matchedAnchor: matched }, item);
+      changed = true;
+    }
+  }
+  const hasRemainingAnchors = Boolean(sit?.incomingMessageIds && sit.incomingMessageIds.length > 0);
+  const hasOpenPromise = Boolean(sit?.promisedAt !== undefined && (sit.completedAt ?? 0) < sit.promisedAt);
+  if (hasRemainingAnchors || hasOpenPromise) {
+    if (!changed) return null;
+    if (sit) sit.updatedAt = opts.now;
+    if (item) { item.updatedAt = opts.now; item.revision++; }
+    doc.assistantRevision++;
+    return true;
+  }
+  if (item) return resolveAssistantItemInDoc(doc, (i) => i.id === item.id, opts.now);
+  if (sit && sit.status === "open") {
+    sit.status = "resolved";
+    sit.updatedAt = opts.now;
+    doc.assistantRevision++;
+    return true;
+  }
+  return null;
+}
 function touchPending(item: AssistantItemView, state: "none" | "dispatched" | "unknown", now: number, err?: string) {
   const pa = item.pendingAction!;
   pa.executionState = state;

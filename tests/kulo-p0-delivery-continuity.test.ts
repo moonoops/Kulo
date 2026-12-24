@@ -109,10 +109,15 @@ async function openDualBrainHub(opts: {
   });
   const seenApiRequests: TranscriptContext[] = [];
   const models = [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high"], effortCapability: "supported" as const, isDefault: true }];
+  const piModels = [{ id: "anthropic/claude-sonnet-4", name: "Pi Sonnet 4", efforts: ["low", "medium", "high"], effortCapability: "supported" as const, isDefault: true }];
   const externalClients: Record<string, P.ExternalClientConnection> = {
     "antigravity:local": {
       id: "antigravity:local", kind: "antigravity", envId: "local", label: "Antigravity @ Local",
       executable: process.execPath, verifiedAt: Date.now(), updatedAt: Date.now(), models,
+    },
+    "pi:local": {
+      id: "pi:local", kind: "pi", envId: "local", label: "Pi @ Local",
+      executable: process.execPath, verifiedAt: Date.now(), updatedAt: Date.now(), models: piModels,
     },
   };
   const fx = await createHubFixture({
@@ -148,16 +153,56 @@ async function openDualBrainHub(opts: {
     },
     pipeFactory: acp.pipeFactory,
   }));
+  let piSessSeq = 0;
+  const piRuns = new Map<string, P.ExternalAgentRunSnapshot>();
   vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req, sig) => {
-    if (req.operation === "probe" && req.binding.kind === "antigravity") {
+    if (req.operation === "probe" && (req.binding.kind === "antigravity" || req.binding.kind === "pi")) {
       return {
         type: "detection",
         detection: {
-          kind: "antigravity", installed: true, authenticated: true, executable: process.execPath,
-          capabilities: { models: true, permissions: true, collaboration: true, resume: true, cancel: true, terminalEvidence: "native" },
-          models,
+          kind: req.binding.kind, installed: true, authenticated: true, executable: process.execPath,
+          capabilities: { models: true, permissions: true, collaboration: true, resume: true, cancel: true, mainBrain: true, terminalEvidence: "native" },
+          models: req.binding.kind === "pi" ? piModels : models,
         },
       };
+    }
+    if (req.operation === "run" && req.binding.kind === "pi") {
+      const sessionId = req.sessionId || `pi-sess-${++piSessSeq}`;
+      const promptText = [req.mainBrain?.sessionSeed, req.mainBrain?.contextDelta, req.prompt].filter(Boolean).join("\n\n");
+      acp.seenPrompts.push(promptText);
+      const chunks: string[] = [];
+      let stopReason = "end_turn";
+      await opts.onAcpTurn({
+        id: req.requestId,
+        sessionId,
+        promptText,
+        promptBlocks: [{ type: "text", text: promptText }],
+        isSteer: false,
+        emitThought: () => {},
+        emitText: (t) => { chunks.push(t); },
+        emitTool: () => {},
+        emitUpdate: () => {},
+        finish: (r) => { if (r) stopReason = r; },
+        onCancel: () => {},
+      }, ++acpTurns);
+      const text = chunks.join("");
+      const snap: P.ExternalAgentRunSnapshot = {
+        id: req.requestId,
+        taskId: req.taskId,
+        runEpoch: req.runEpoch,
+        kind: "pi",
+        state: stopReason === "cancelled" ? "cancelled" : "completed",
+        text,
+        events: text ? [{ sequence: 1, at: Date.now(), type: "message", text }] : [],
+        permissions: [],
+        nextSequence: text ? 2 : 1,
+        sessionId,
+      };
+      piRuns.set(req.requestId, snap);
+      return { type: "run", run: snap };
+    }
+    if (req.operation === "inspect" && piRuns.has(req.runId)) {
+      return { type: "run", run: piRuns.get(req.runId)! };
     }
     return extSvc.request(req, sig);
   });
@@ -1579,4 +1624,397 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     const remaining = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? [];
     expect(remaining.find((x) => x.id === "attach-cas-1")).toMatchObject({ revision: v2.revision, summary: "新版本顺带提醒" });
   });
+
+  it("Astra #74 residual counterexamples (MF-04/05, MF-09, MF-10 TOCTOU & Apple Health source routing, MF-11 agy->Pi switch, separated watermark rebuild & 1025-pub single-turn advance)", async () => {
+    const now = Date.now();
+    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => txt("ok") });
+    const rootConv = hub.rootConversation;
+    const rootCid = Number(rootConv.id);
+
+    // 1. MF-04/05 all 4 residual counterexamples:
+    //    (a) Same-group pre-delivery recheck on already-replied B MUST NOT delete existing open card for unanswered A!
+    const grpKey = "lark:work:oc_grp_keep_a";
+    const grpSitId = situationIdFromKey(grpKey);
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["work"] };
+      upsertAssistantCardInDoc(doc, {
+        situationId: grpSitId, situationKey: grpKey, kind: "alert",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "未答问题 A", summary: "报价单请确认",
+        matterIdentity: { accountKey: "lark:work", chatId: "oc_grp_keep_a", messageId: "om_open_A", matterKey: "oc_grp_keep_a:msg:om_open_A" },
+        incomingMessageIds: ["om_open_A"],
+        now,
+      });
+    }, BG);
+    const ingGrpB = await hub.assistantLedger.ingestBatch("local", makeConnectorBatch({
+      batchId: "b-grp-b-replied", driverId: "lark-cli", streamId: "hub:local:lark:work", cursorAfter: "1",
+      events: [
+        makeConnectorEvent({
+          nativeEventId: "lark:im:om_new_B", eventVersion: "v:0:b", appId: "lark:work", appLabel: "飞书",
+          threadHint: "oc_grp_keep_a", sender: "同事B", title: "评审群", body: "问题 B", occurredAt: now + 100,
+          direction: "incoming", messageMeta: { chatId: "oc_grp_keep_a", chatType: "group", messageId: "om_new_B" },
+        }),
+        makeConnectorEvent({
+          nativeEventId: "lark:im:om_out_B", eventVersion: "v:0:ob", appId: "lark:work", appLabel: "飞书",
+          threadHint: "oc_grp_keep_a", sender: "我", title: "评审群", body: "问题 B 已回", occurredAt: now + 200,
+          direction: "outgoing", messageMeta: { chatId: "oc_grp_keep_a", chatType: "group", messageId: "om_out_B", replyToMessageId: "om_new_B" },
+        }),
+      ],
+    }), idFn, now + 200);
+    const evBOnly = ingGrpB.inserted.filter((e) => e.direction !== "outgoing");
+    hub.assistantCoordinator.enqueueEscalation({
+      digest: {
+        id: "dig-grp-b", createdAt: now + 210, appId: "lark:work", appLabel: "飞书",
+        category: "work", disposition: "notify_brain", urgency: "high",
+        digest: "问题 B 摘要", eventIds: evBOnly.map((e) => e.id), situationKey: grpKey,
+      },
+      events: evBOnly,
+      matterIdentity: buildAssistantMatterIdentity(evBOnly),
+      rulesOnly: true,
+      decision: { startedAt: now + 210, suggested: "remind", title: "问题 B", policyVersion: "v1", candidateRules: [], rulesOnly: true },
+    });
+    await hub.assistantCoordinator.waitIdle();
+    const afterBRecheck = (await hub.harness.snapshot(AssistantDoc, BG))!;
+    expect(afterBRecheck.items.some((i) => i.situationId === grpSitId)).toBe(true);
+    expect(afterBRecheck.situations[grpSitId]?.incomingMessageIds).toEqual(["om_open_A"]);
+
+    //    (b) Private DM (`p2p`) batch `[A, B]` where user only explicitly replied to A (`replyToMessageId: "om_dm_A"`) MUST NOT archive the whole batch!
+    const ingDmAB = await hub.assistantLedger.ingestBatch("local", makeConnectorBatch({
+      batchId: "b-dm-ab", driverId: "lark-cli", streamId: "hub:local:lark:work", cursorAfter: "2",
+      events: [
+        makeConnectorEvent({
+          nativeEventId: "lark:im:om_dm_A", eventVersion: "v:0:dma", appId: "lark:work", appLabel: "飞书",
+          threadHint: "oc_dm_ab", sender: "客户", title: "客户", body: "私聊问题 A", occurredAt: now + 300,
+          direction: "incoming", messageMeta: { chatId: "oc_dm_ab", chatType: "p2p", messageId: "om_dm_A" },
+        }),
+        makeConnectorEvent({
+          nativeEventId: "lark:im:om_dm_B", eventVersion: "v:0:dmb", appId: "lark:work", appLabel: "飞书",
+          threadHint: "oc_dm_ab", sender: "客户", title: "客户", body: "私聊问题 B 未回", occurredAt: now + 350,
+          direction: "incoming", messageMeta: { chatId: "oc_dm_ab", chatType: "p2p", messageId: "om_dm_B" },
+        }),
+        makeConnectorEvent({
+          nativeEventId: "lark:im:om_dm_reply_A", eventVersion: "v:0:dmra", appId: "lark:work", appLabel: "飞书",
+          threadHint: "oc_dm_ab", sender: "我", title: "客户", body: "只回了 A", occurredAt: now + 400,
+          direction: "outgoing", messageMeta: { chatId: "oc_dm_ab", chatType: "p2p", messageId: "om_dm_reply_A", replyToMessageId: "om_dm_A" },
+        }),
+      ],
+    }), idFn, now + 400);
+    const dmIncoming = ingDmAB.inserted.filter((e) => e.direction !== "outgoing");
+    const dmRes = await hub.assistantLedger.inspectOutgoingResolution({
+      events: dmIncoming, situationKey: "lark:work:oc_dm_ab", matter: buildAssistantMatterIdentity(dmIncoming),
+    });
+    expect(dmRes.settled).toBe(false);
+    expect(dmRes.settledMessageIds).toEqual(["om_dm_A"]);
+    expect(dmRes.unsettledEvents?.map((e) => e.messageMeta?.messageId)).toEqual(["om_dm_B"]);
+
+    //    (c) Replying in an unrelated thread `omt_unrelated` MUST NEVER cross-resolve a card, AND replying to both A & B in ONE batch MUST cleanly remove the card without leaving an empty card!
+    const batchSitKey = "lark:work:oc_grp_batch_ab";
+    const batchSitId = situationIdFromKey(batchSitKey);
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      upsertAssistantCardInDoc(doc, {
+        situationId: batchSitId, situationKey: batchSitKey, kind: "alert",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "双事项卡", summary: "A + B",
+        matterIdentity: { accountKey: "lark:work", chatId: "oc_grp_batch_ab", messageId: "om_ba_1", matterKey: "oc_grp_batch_ab:msg:om_ba_1" },
+        incomingMessageIds: ["om_ba_1", "om_ba_2"],
+        now: now + 500,
+      });
+    }, BG);
+    const unrelatedThreadOut = makeAssistantEvent({
+      driverId: "lark-cli", appId: "lark:work", appLabel: "飞书", direction: "outgoing",
+      title: "群聊", body: "无关话题回复", occurredAt: now + 600,
+      messageMeta: { chatId: "oc_grp_batch_ab", chatType: "p2p", messageId: "om_out_unrel_thr", threadId: "omt_unrelated" },
+    });
+    await hub.assistantCoordinator.resolvePassiveCardsForOutgoingReply([unrelatedThreadOut], BG);
+    expect((await hub.harness.snapshot(AssistantDoc, BG))!.items.some((i) => i.situationId === batchSitId)).toBe(true);
+    expect(canCoordinatorOperateOnItem({
+      mode: "resolve",
+      item: (await hub.harness.snapshot(AssistantDoc, BG))!.items.find((i) => i.situationId === batchSitId)!,
+      itemSituation: { incomingMessageIds: ["om_ba_1"] },
+      incomingApp: "lark:work",
+      incomingMatter: { accountKey: "lark:work", chatId: "oc_grp_batch_ab", threadId: "omt_unrelated", messageId: "om_ba_1" },
+    })).toBe(false);
+
+    // Same-batch reply to BOTH `om_ba_1` and `om_ba_2` -> card MUST be removed cleanly (no empty residual card)!
+    const sameBatchOutA = makeAssistantEvent({
+      driverId: "lark-cli", appId: "lark:work", appLabel: "飞书", direction: "outgoing",
+      title: "群聊", body: "回完 A", occurredAt: now + 700,
+      messageMeta: { chatId: "oc_grp_batch_ab", chatType: "group", messageId: "om_out_ba1", replyToMessageId: "om_ba_1" },
+    });
+    const sameBatchOutB = makeAssistantEvent({
+      driverId: "lark-cli", appId: "lark:work", appLabel: "飞书", direction: "outgoing",
+      title: "群聊", body: "回完 B", occurredAt: now + 710,
+      messageMeta: { chatId: "oc_grp_batch_ab", chatType: "group", messageId: "om_out_ba2", replyToMessageId: "om_ba_2" },
+    });
+    await hub.assistantCoordinator.resolvePassiveCardsForOutgoingReply([sameBatchOutA, sameBatchOutB], BG);
+    const afterSameBatchBoth = (await hub.harness.snapshot(AssistantDoc, BG))!;
+    expect(afterSameBatchBoth.items.some((i) => i.situationId === batchSitId)).toBe(false);
+    expect(afterSameBatchBoth.situations[batchSitId]?.status).toBe("resolved");
+
+    // 2. MF-09: `acp:<cid>:<wakeRequestId>` O(1) lookup (and paginated scan) finds `[COORDINATOR_OK]` even after 450+ intervening/subsequent entries!
+    const deepWakeReq = "kulo:assistant-wake:wake-mf09-deep-450";
+    const deepWakeEntryId = await hub.harness.commit(async (tx) => {
+      const w = await tx.appendEntry(CoordinatorEventEntry, rootConv.id, {
+        data: { eventKind: "assistant_proactive_wake", wakeId: "wake-mf09-deep-450", requestId: deepWakeReq },
+        model: [{ role: "user", content: "[KULO_ASSISTANT_WAKE] deep", timestamp: now + 800 }],
+      });
+      for (let i = 0; i < 450; i++) {
+        await tx.appendEntry(ContentPublicationEntry, rootConv.id, {
+          data: { parts: [{ type: "markdown", partId: `pad-${i}`, text: `填充记录 ${i}` }], fallbackText: `填充记录 ${i}`, createdAt: now + 801 + i, projectScope: null } as unknown as ContentPublicationData & JsonObject,
+        });
+      }
+      return Number(w.id);
+    }, BG);
+    await hub.harness.commit(async (tx) => {
+      await rootConv.admit(tx, {
+        type: "write",
+        requestId: `acp:${rootCid}:${deepWakeReq}`,
+        entry: {
+          kind: "pi.assistant",
+          data: { wakeRequestId: deepWakeReq, relayRequestIds: [deepWakeReq] },
+          model: [{ role: "assistant", content: [{ type: "text", text: "[COORDINATOR_OK]" }] }],
+        } as never,
+      });
+    }, BG);
+    await hub.harness.commit(async (tx) => {
+      for (let i = 0; i < 450; i++) {
+        await tx.appendEntry(ContentPublicationEntry, rootConv.id, {
+          data: { parts: [{ type: "markdown", partId: `post-pad-${i}`, text: `后续记录 ${i}` }], fallbackText: `后续记录 ${i}`, createdAt: now + 1300 + i, projectScope: null } as unknown as ContentPublicationData & JsonObject,
+        });
+      }
+    }, BG);
+    const deepOutcome = await inspectWakeTurnOutcome(hub.harness, {
+      wakeId: "wake-mf09-deep-450", conversationId: rootCid, requestId: deepWakeReq,
+      wakeEntryId: deepWakeEntryId, contextOnly: true,
+    });
+    expect(deepOutcome).toMatchObject({ kind: "silent_decided", reason: "coordinator_ok" });
+
+    // 3. MF-10 TOCTOU deletion race & irreversible `cancelled` terminal state + receipt settlement:
+    const raceRule = await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      return createWatchRuleInDoc(doc, { label: "竞态删除监控", mode: "continuous", apps: ["lark:work"], keywords: ["机密"] }, now + 1500);
+    }, BG);
+    const raceIng = await hub.assistantLedger.ingestBatch("hub", makeConnectorBatch({
+      driverId: "lark-cli", streamId: "lark:work",
+      events: [makeConnectorEvent({
+        nativeEventId: "lark:im:om_toctou_1", eventVersion: "v:0:toc",
+        appId: "lark:work", appLabel: "飞书", title: "机密群", body: "即将撤回的机密摘要", occurredAt: now + 1600,
+      })],
+    }), idFn);
+    const raceEvId = raceIng.inserted[0]!.id;
+    const raceWakeId = "wake-mf10-toctou";
+    const raceRecKey = proactiveDeliveryKey(raceWakeId, "root", 1);
+    await hub.harness.commit(async (tx) => {
+      await admitEventReceipts(tx, ["rcpt-mf10-toctou"], now + 1610, {
+        wakeId: raceWakeId, target: "root", generation: 1, ruleIds: [raceRule.id],
+      });
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: raceWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_mf10_toctou", situationKey: "lark:work:sit_mf10_toctou", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "机密群", summary: "即将撤回的机密摘要", ruleIds: [raceRule.id],
+        receiptKeys: ["rcpt-mf10-toctou"], sourceEventIds: [raceEvId], sourceEventVersions: { [raceEvId]: "v:0:toc" },
+        requestId: `kulo:assistant-wake:${raceWakeId}`, createdAt: now + 1610, updatedAt: now + 1610,
+      });
+    }, BG);
+    expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-mf10-toctou", BG))?.phase).toBe("admitted");
+
+    // Simulate TOCTOU race: pre-tx `verifySourceEvents` call #1 returns `true`, then IMMEDIATELY deletes & forgets the event before write-tx commits!
+    let verifyCalls = 0;
+    const raceRes = await commitProactiveWakeFailureOrCompensation(hub.harness, {
+      recKey: raceRecKey, wakeId: raceWakeId, topicId: "root", track: "requested",
+      situationId: "sit_mf10_toctou", title: "机密群", summary: "即将撤回的机密摘要",
+      receiptKeys: ["rcpt-mf10-toctou"], ruleIds: [raceRule.id],
+      reviewOutcome: "failed", reason: "empty_output",
+      verifySourceEvents: async (ids, versions) => {
+        verifyCalls++;
+        if (verifyCalls === 1) {
+          const ok = await hub.assistantLedger.verifySourceEvents(ids, versions);
+          // Delete event right AFTER pre-check returns true, BEFORE commit transaction!
+          await hub.assistantLedger.deleteEvents([raceEvId]);
+          await hub.assistantCoordinator.forgetEvents([raceEvId]);
+          return ok;
+        }
+        return hub.assistantLedger.verifySourceEvents(ids, versions);
+      },
+      now: () => now + 1700,
+    }, BG);
+    expect(raceRes.shouldNotify).toBe(false);
+    expect((await hub.harness.snapshot(DeliveryReceiptDoc, "rcpt-mf10-toctou", BG))?.phase).toBe("complete");
+    expect((await hub.harness.snapshot(AssistantDoc, BG))!.items.some((i) => i.situationId === "sit_mf10_toctou")).toBe(false);
+    // Irreversible `cancelled`: subsequent `settleProactiveDeliveryInTx` cannot resurrect `cancelled` back to `owed` or `published`!
+    await hub.harness.commit(async (tx) => {
+      await settleProactiveDeliveryInTx(tx, raceRecKey, { reviewOutcome: "failed", notificationPending: true, now: now + 1800 });
+    }, BG);
+    const raceFinalRec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![raceRecKey]!;
+    expect(raceFinalRec).toMatchObject({ reviewOutcome: "cancelled", deliveryStatus: "none", summary: "" });
+    expect(Boolean(raceFinalRec.notificationPending)).toBe(false);
+
+    // 4. MF-10 Apple Health `once` reminder recovery with non-empty ordinary `assistantLedger`:
+    //    `assistantLedger` ALREADY has Feishu events from above (`hasAnyRow === true`)!
+    //    Health synthetic event recovery MUST verify against Apple Health `health_event_log` & `clearEpoch` (NOT `assistantLedger`)!
+    const healthNotifs: P.MainSessionNotificationEvent[] = [];
+    hub.subscribe({ onNotification: (ev) => healthNotifs.push(ev) });
+    const healthOnceRule = await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      doc.appleHealth = { enabled: true, aiAccessEnabled: true, retentionDays: 30, allowedCategories: [...P.APPLE_HEALTH_CATEGORIES] };
+      return createWatchRuleInDoc(doc, { label: "今晚睡眠同步提醒", mode: "once", apps: ["apple-health"], keywords: ["sleep"] }, now + 2000);
+    }, BG);
+    const { createSqliteHealthEventLogPort } = await import("../packages/hub/src/connectors/health-watch-bridge.js");
+    const curHealthEpoch = hub.appleHealth.getClearState().clearEpoch;
+    hub.appleHealth.store.withWriteTransaction((db) => {
+      createSqliteHealthEventLogPort(() => db).recordDelivered({
+        eventKey: `health:sleep_synced:2026-12-24:day:${encodeURIComponent(healthOnceRule.id)}:ep:${curHealthEpoch}`,
+        eventType: "sleep_synced", ruleId: healthOnceRule.id, topicId: "root",
+        clearEpoch: curHealthEpoch, notifiedRevision: 1, triggeredAt: now + 2010,
+      });
+    });
+    const healthWakeId = "wake-health-once-recover";
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      const r = doc.watchRules!.find((x) => x.id === healthOnceRule.id)!;
+      r.status = "triggered";
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: healthWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_health_once", situationKey: `health:sleep_synced:2026-12-24:day:root:ep:${curHealthEpoch}`,
+        sourceApp: "apple-health", sourceLabel: "Apple Health",
+        title: "Kulo", summary: P.NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH ?? "你有一条新的健康与训练更新",
+        privateContext: true, skipAssistantCard: true,
+        ruleIds: [healthOnceRule.id],
+        sourceEventIds: ["health:sleep_synced:2026-12-24:day"],
+        sourceEventVersions: { "health:sleep_synced:2026-12-24:day": "1" },
+        sourceEpochs: { "health:sleep_synced:2026-12-24:day": String(curHealthEpoch) },
+        requestId: `kulo:assistant-wake:${healthWakeId}`, createdAt: now + 2020, updatedAt: now + 2020,
+      });
+    }, BG);
+    await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+    const recoveredHealthRec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![proactiveDeliveryKey(healthWakeId, "root", 1)]!;
+    expect(recoveredHealthRec.reviewOutcome).not.toBe("cancelled");
+    expect(recoveredHealthRec.deliveryStatus).toBe("published");
+    expect(healthNotifs.some((n) => n.id === `asst-wake-comp:${healthWakeId}:1`)).toBe(true);
+
+    // After clearing Apple Health data (`clearEpoch` increments), a stale epoch wake MUST be cancelled and NEVER compensated!
+    const staleHealthWakeId = "wake-health-after-clear";
+    const healthRule2 = await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      return createWatchRuleInDoc(doc, { label: "清除前锻炼提醒", mode: "continuous", apps: ["apple-health"], keywords: ["workout"] }, now + 2100);
+    }, BG);
+    await hub.harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: staleHealthWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_health_cleared", situationKey: `health:workout_synced:2026-12-24:w1:root:ep:${curHealthEpoch}`,
+        sourceApp: "apple-health", sourceLabel: "Apple Health",
+        title: "Kulo", summary: "你有一条新的健康与训练更新",
+        privateContext: true, skipAssistantCard: true,
+        ruleIds: [healthRule2.id],
+        sourceEventIds: ["health:workout_synced:2026-12-24:w1"],
+        sourceEventVersions: { "health:workout_synced:2026-12-24:w1": "1" },
+        sourceEpochs: { "health:workout_synced:2026-12-24:w1": String(curHealthEpoch) },
+        requestId: `kulo:assistant-wake:${staleHealthWakeId}`, createdAt: now + 2110, updatedAt: now + 2110,
+      });
+    }, BG);
+    await hub.appleHealth.store.clearAll();
+    expect(hub.appleHealth.getClearState().clearEpoch).toBeGreaterThan(curHealthEpoch);
+    healthNotifs.length = 0;
+    await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+    const clearedHealthRec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![proactiveDeliveryKey(staleHealthWakeId, "root", 1)]!;
+    expect(clearedHealthRec).toMatchObject({ reviewOutcome: "cancelled", outcomeReason: "source_event_deleted" });
+    expect(healthNotifs).toHaveLength(0);
+
+    // 5. MF-11 all 3 residual counterexamples:
+    //    (a) First switch `agy -> Pi`: Pi has NO prior `byAssistant` binding, yet inherits conversation watermarks so unread `#41` is NEVER skipped!
+    //    (b) Separated watermarks (`synced=80`, `pubThrough=73`) followed by session rebuild NEVER skips unconsumed publications `#74..#78`!
+    //    (c) Old ACP answer `#41` + 1,025 consecutive publications `#42..#1066` advances `syncedThroughEntryId` past `#41..#1066` in ONE turn (never stalls at `#40`)!
+    const dual = await openDualBrainHub({
+      enableMainBrain: true,
+      onAcpTurn: async (turn) => {
+        turn.emitText(`mb-ok:${turn.promptText.includes("跨底座未读41") ? "u41" : "nou41"}:${turn.promptText.includes("分离未消费发布74") ? "p74" : "nop74"}`);
+        turn.finish("end_turn");
+      },
+    });
+    const dConv = dual.hub.rootConversation;
+    const dCid = Number(dConv.id);
+    const patchMain = async (provider: "acp:antigravity" | "acp:pi", clientId: string, modelId: string) => {
+      const cur = (await dual.hub.harness.snapshot(KuloStateDoc, BG))!.topics.root!;
+      await dual.hub.patchTopic("root", {
+        assistant: { mainBrain: { provider, modelId, clientId, thinkingLevel: "medium" }, defaultModel: "", thinkingLevel: "medium" },
+        expectedConversationId: dCid, expectedAssistantRevision: cur.assistantRevision ?? 0,
+      }, BG);
+    };
+    await patchMain("acp:antigravity", "antigravity:local", "gemini-4-neon");
+    await dual.hub.sendUserMessage("在 agy 建立基线水位", { requestId: "req-agy-base" }, BG);
+    await dual.waitReply("mb-ok:");
+
+    // Append unread `#41` + 25 long publications, then switch `agy -> Pi` for the VERY FIRST TIME!
+    await appendQueuedUserEntry(dConv, "跨底座未读41：切换到Pi也绝不可跳过", "req-agy-to-pi-41");
+    for (let i = 1; i <= 25; i++) {
+      await appendPublication(dConv, `【跨底座长发布#${i}】${"内容摘录明细。".repeat(80)}`, `agy-pi-pub-${i}`);
+    }
+    await patchMain("acp:pi", "pi:local", "anthropic/claude-sonnet-4");
+    await dual.hub.sendUserMessage("首次用 Pi 发送第67条消息", { requestId: "req-first-pi-67" }, BG);
+    await dual.waitReply("mb-ok:u41:");
+    expect(dual.acp.seenPrompts.at(-1)).toContain("跨底座未读41：切换到Pi也绝不可跳过");
+
+    // (b) Separated watermarks (`syncedThroughEntryId` ahead of `consumedPublicationThroughEntryId`) + rebuild (`Pi -> agy` switch with >16 newer entries after `#74..#78`):
+    const pub74Ids: number[] = [];
+    for (let i = 74; i <= 78; i++) {
+      pub74Ids.push(await appendPublication(dConv, i === 74 ? "分离未消费发布74：关键结论" : `分离未消费发布${i}`, `sep-pub-${i}`));
+    }
+    const preSepPubWatermark = pub74Ids[0]! - 1;
+    let maxAfter80Id = pub74Ids.at(-1)!;
+    await dual.hub.harness.commit(async (tx) => {
+      for (let k = 0; k < 18; k++) {
+        const e = await tx.appendEntry(dConv.id, {
+          kind: "pi.assistant",
+          data: { projectScope: null },
+          model: [{
+            role: "assistant",
+            provider: "acp:pi",
+            model: "anthropic/claude-sonnet-4",
+            api: "openai-responses",
+            stopReason: "stop",
+            timestamp: now + 2000 + k,
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            content: [{ type: "text", text: `已同步尾部对话 ${k}` }],
+          }],
+        } as never);
+        maxAfter80Id = Number(e.id);
+      }
+      const mbDoc = await tx.doc(MainBrainStateDoc);
+      const curPi = mbDoc.sessions[String(dCid)]!;
+      curPi.syncedThroughEntryId = maxAfter80Id;
+      curPi.consumedPublicationThroughEntryId = preSepPubWatermark;
+      curPi.consumedPublicationRefs = [];
+      mbDoc.watermarks ??= {};
+      mbDoc.watermarks[String(dCid)] = {
+        syncedThroughEntryId: maxAfter80Id,
+        consumedPublicationThroughEntryId: preSepPubWatermark,
+        ...(curPi.projectScope !== undefined ? { projectScope: curPi.projectScope } : {}),
+        ...(curPi.memoryScope !== undefined ? { memoryScope: curPi.memoryScope } : {}),
+      };
+    }, BG);
+    // Switch back to `agy` (triggers `tail: true` rebuild while `#74..#78` lie behind 18 newer entries AND `<= syncedThroughEntryId`)!
+    await patchMain("acp:antigravity", "antigravity:local", "gemini-4-neon");
+    await dual.hub.sendUserMessage("重建后检查74-78号分离发布是否保留", { requestId: "req-sep-rebuild" }, BG);
+    await dual.waitReply("mb-ok:nou41:p74");
+    expect(dual.acp.seenPrompts.at(-1)).toContain("分离未消费发布74：关键结论");
+    expect(dual.acp.seenPrompts.at(-1)).toContain("分离未消费发布78");
+
+    // (c) Old ACP answer (`#41`) + 1,025 consecutive publications (`#42..#1066`) + new user turn (`#1067`) MUST advance `syncedThroughEntryId` past `#40` in ONE turn!
+    const cursorBefore1025 = (await dual.hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions[String(dCid)]!.syncedThroughEntryId!;
+    let last1025PubId = cursorBefore1025;
+    await dual.hub.harness.commit(async (tx) => {
+      for (let i = 0; i < 1_025; i++) {
+        const p = await tx.appendEntry(ContentPublicationEntry, dConv.id, {
+          data: { parts: [{ type: "markdown", partId: `m1025-${i}`, text: `海量后台发布 ${i}` }], fallbackText: `海量后台发布 ${i}`, createdAt: now + 3000 + i, projectScope: null } as unknown as ContentPublicationData & JsonObject,
+        });
+        last1025PubId = Number(p.id);
+      }
+    }, BG);
+    await dual.hub.sendUserMessage("跨越1025条发布单轮推进前台游标", { requestId: "req-1025-single-pass" }, BG);
+    await dual.waitReply("mb-ok:");
+    const cursorAfter1025 = (await dual.hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions[String(dCid)]!.syncedThroughEntryId!;
+    expect(cursorAfter1025).toBeGreaterThanOrEqual(last1025PubId);
+  }, 45_000);
 });

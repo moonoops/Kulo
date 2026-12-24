@@ -1,19 +1,22 @@
-import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
-import type { TicketRecord } from "@kulo/protocol";
+import { AgentDoc, AssistantEntry, ToolResultEntry, type ConversationId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
+import type { ProjectRecord, TicketRecord } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
+import { asRecord } from "./core/validation.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
+import { hasValidProjectGrant, projectScopeKey } from "./main-brain-scope.js";
 import { nativeMemoryScopeInTx } from "./native-memory-scope.js";
+import type { KuloProjectsState } from "./projects.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc } from "./settings-doc.js";
 import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { isActiveRootConversation, KuloStateDoc } from "./state.js";
+import { CoordinatorEventEntry, isActiveRootConversation, KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { currentDelegationOwner } from "./ticket-delegation.js";
 import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
 import {
-  applyReviewObservationToVerification, isDeferredReviewReply,
+  applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, isDeferredReviewReply,
   isVerificationAcceptedForCurrentTicket, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 
@@ -155,7 +158,7 @@ export async function isWorkerRelayCommitted(tx: ReadTx, ticketId: string, key: 
   const receipt = t?.finalRelay;
   if (!t || !receipt || receipt.runEpoch !== t.runEpoch || t.deliveryClaim === "inline_waiting"
     || receipt.key !== key || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId)
-    || workerRelayKey(t) !== key) return false;
+    || (workerRelayKey(t) !== key && receipt.viewKey !== workerRelayKey(t))) return false;
   const requestId = `kulo:relay:${t.id}:${t.runEpoch}`;
   const inPaused = Boolean(t.originConversationId && st.pausedChats?.[String(t.originConversationId)]?.some((d) => d.requestId === requestId));
   const drainedFromPaused = receipt.state === "pending" && !t.finalRelayPending && !inPaused
@@ -164,9 +167,12 @@ export async function isWorkerRelayCommitted(tx: ReadTx, ticketId: string, key: 
   if ((receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline")) return false;
   for (const ref of receipt.combined ?? []) {
     const peer = st.tickets[ref.ticketId];
+    const peerLiveOk = peer?.finalRelay?.key === ref.key
+      && (workerRelayKey(peer) === ref.key || peer.finalRelay?.viewKey === workerRelayKey(peer));
     if (!peer || peer.originConversationId !== t.originConversationId ||
-        peer.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId || peer.finalRelay?.state !== "submitted" ||
-        peer.finalRelay.key !== ref.key || workerRelayKey(peer) !== ref.key || !await isWorkerRelayOriginCurrent(tx, peer)) return false;
+        peer.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId ||
+        (peer.finalRelay?.state !== "submitted" && !(drainedFromPaused && peer.finalRelay?.state === "pending" && !peer.finalRelayPending)) ||
+        !peerLiveOk || !await isWorkerRelayOriginCurrent(tx, peer)) return false;
   }
   return isWorkerRelayOriginCurrent(tx, t);
 }
@@ -240,22 +246,39 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
 }
 
 /** Records only that the originating assistant viewed the relay (never equates non-empty text with verified delivery). */
-/** Records only that the originating assistant viewed the relay (never equates non-empty text with verified delivery). */
 export async function recordAssistantReview(tx: ReadTx, cid: number, requestId: string | undefined, text: string) {
   const id = /^kulo:relay:([^:]+):\d+$/.exec(requestId ?? "")?.[1];
   const trimmed = text.trim();
   if (!id || !trimmed || trimmed === "[COORDINATOR_OK]") return;
-  const t = (await tx.doc(KuloStateDoc)).tickets[id];
+  const st = await tx.doc(KuloStateDoc);
+  const t = st.tickets[id];
   if (!t || !t.delegation || !await isWorkerRelayWakeCurrent(tx, requestId, cid)) return;
   if (t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "pending" && !t.finalRelayPending) {
     t.finalRelay.state = "submitted";
   }
   const now = Date.now();
-  if (t.delegation.review?.runEpoch !== t.runEpoch) {
-    t.delegation.review = { runEpoch: t.runEpoch, at: now };
+  const hasAnyExplicitTicketId = /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(trimmed);
+  const applyToMember = (member: TicketRecord) => {
+    if (!member.delegation) return;
+    if (member.finalRelay?.runEpoch === member.runEpoch && member.finalRelay.state === "pending" && !member.finalRelayPending) {
+      member.finalRelay.state = "submitted";
+    }
+    if (member.delegation.review?.runEpoch !== member.runEpoch) {
+      member.delegation.review = { runEpoch: member.runEpoch, at: now };
+    }
+    if (!hasAnyExplicitTicketId || containsExactTicketId(trimmed, member.id)) {
+      applyReviewObservationToVerification(member, trimmed, now);
+    }
+    member.updatedAt = Math.max(member.updatedAt, now);
+  };
+  applyToMember(t);
+  for (const ref of t.finalRelay?.runEpoch === t.runEpoch ? (t.finalRelay.combined ?? []) : []) {
+    const peer = st.tickets[ref.ticketId];
+    if (!peer || peer.originConversationId !== cid || (ref.runEpoch !== undefined && peer.runEpoch !== ref.runEpoch)) continue;
+    if (peer.finalRelay?.runEpoch !== peer.runEpoch || peer.finalRelay.key !== ref.key) continue;
+    if (!await isWorkerRelayOriginCurrent(tx, peer)) continue;
+    applyToMember(peer);
   }
-  applyReviewObservationToVerification(t, trimmed, now);
-  t.updatedAt = Math.max(t.updatedAt, now);
 }
 
 export async function recordTicketDeliveryInTx(
@@ -274,7 +297,7 @@ export async function recordTicketDeliveryInTx(
   const receipt = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
   if (!receipt) return undefined;
   if (receipt.state === "pending" && !t.finalRelayPending) {
-    const reqId = `kulo:relay:${t.id}:${t.runEpoch}`;
+    const reqId = receipt.combinedPrimary?.requestId ?? `kulo:relay:${t.id}:${t.runEpoch}`;
     const st = await tx.doc(KuloStateDoc);
     const inPaused = Boolean(st.pausedChats?.[String(cid)]?.some((d) => d.requestId === reqId));
     if (!inPaused && Boolean(await tx.submissionByRequest?.(cid as ConversationId, reqId))) {
@@ -290,7 +313,12 @@ export async function recordTicketDeliveryInTx(
   if (t.delegation.review?.runEpoch !== t.runEpoch) {
     t.delegation.review = { runEpoch: t.runEpoch, at: now };
   }
-  if (replyText) applyReviewObservationToVerification(t, replyText, now);
+  if (replyText) {
+    const hasExplicitIds = /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(replyText);
+    if (!hasExplicitIds || containsExactTicketId(replyText, t.id)) {
+      applyReviewObservationToVerification(t, replyText, now);
+    }
+  }
   if (!isVerificationAcceptedForCurrentTicket(t)) return undefined;
   return writeTicketDeliveryReceipt(t, ref, now);
 }
@@ -316,4 +344,106 @@ export async function claimAutomaticRework(tx: ReadTx, t: TicketRecord, requestI
     throw new KuloHttpError(409, "rework_limit", "这项委托已自动返工一次，请说明剩余问题并交由用户决定。");
   }
   for (const other of lineage) other.delegation!.reworkCount = 1;
+}
+
+export interface VisibleSettlementPub {
+  id: number; kind: "assistant" | "publication"; text?: string;
+  relayIds: ReadonlySet<string>; projectScope?: string | null;
+  turnStartId: number; turnToolTexts: string[];
+}
+
+function extractVisibleAssistantText(e: EntryRecord): string | undefined {
+  if (!AssistantEntry.is(e)) return undefined;
+  const d = asRecord(e.data);
+  if (d?.detachedReview || d?.memberUpdate) return undefined;
+  if (e.model?.some((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((p) => p.type === "toolCall"))) return undefined;
+  const parts: string[] = [];
+  for (const m of e.model ?? []) {
+    if (m.role !== "assistant") continue;
+    if (typeof m.content === "string") parts.push(m.content);
+    else if (Array.isArray(m.content)) for (const p of m.content) if (p.type === "text" && typeof p.text === "string") parts.push(p.text);
+  }
+  const text = parts.join("\n").trim();
+  return text && text !== "[COORDINATOR_OK]" ? text : undefined;
+}
+
+export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[], conversationId: number): VisibleSettlementPub[] {
+  const visiblePubs: VisibleSettlementPub[] = [];
+  let lastFinalAsstId = 0;
+  let curTurnToolTexts: string[] = [];
+  for (const e of entriesAsc) {
+    if (ToolResultEntry.is(e)) {
+      curTurnToolTexts.push(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""));
+      continue;
+    }
+    const text = extractVisibleAssistantText(e);
+    if (text !== undefined) {
+      const data = asRecord(e.data);
+      const rawIds = data?.relayRequestIds;
+      const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
+      const rawProj = data?.projectScope;
+      const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
+      visiblePubs.push({ id: Number(e.id), kind: "assistant", text, relayIds, projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: curTurnToolTexts });
+      lastFinalAsstId = Number(e.id);
+      curTurnToolTexts = [];
+    } else if (e.kind === "kulo.content_publication") {
+      const data = asRecord(e.data), src = asRecord(data?.source);
+      if (Number(src?.conversationId) === conversationId && typeof src?.callId === "string" && src.callId.trim()) {
+        const rawProj = data?.projectScope;
+        const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
+        visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set(), projectScope: pScope, turnStartId: lastFinalAsstId, turnToolTexts: [...curTurnToolTexts] });
+      }
+    }
+  }
+  return visiblePubs;
+}
+
+export function resolveExpectedTicketProjectScope(t: Ticket, projectsDoc: Readonly<KuloProjectsState>): string | null | undefined {
+  const pid = t.originProjectId !== undefined ? t.originProjectId : (t.projectId ?? null);
+  if (pid == null) return null;
+  const proj = projectsDoc.projects?.[pid];
+  if (!proj) return pid;
+  if (!hasValidProjectGrant(proj) || projectsDoc.needsAuthorization?.[pid] || projectsDoc.errors?.[pid] || projectsDoc.cleanup?.[`${proj.deviceId}:${pid}`]) {
+    return undefined;
+  }
+  const bound: ProjectRecord = t.projectId === pid && t.directoryId && typeof t.grantRevision === "number"
+    ? { ...proj, directoryId: t.directoryId, workspaceDir: t.workspaceDir || proj.workspaceDir, grantRevision: t.grantRevision }
+    : proj;
+  return projectScopeKey(bound);
+}
+
+export function resolveTicketSettlementAnchor(
+  t: Ticket, entriesAsc: readonly EntryRecord[], isInline: boolean, ownReqId: string, effReqId: string,
+): { anchorId?: number; boundReqIds: Set<string> } {
+  const boundReqIds = new Set<string>([ownReqId, effReqId]);
+  let anchorId: number | undefined;
+  if (isInline) {
+    for (const e of entriesAsc) {
+      if (ToolResultEntry.is(e) && containsExactTicketId(JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? ""), t.id)) {
+        anchorId = Number(e.id);
+      }
+    }
+    if (anchorId === undefined) anchorId = t.agentAssignment?.sourceEntryId ?? t.memberExecution?.sourceEntryId;
+    return { anchorId, boundReqIds };
+  }
+  const receipt = t.finalRelay!;
+  const curDelivRev = computeDeliverableRevision(t);
+  for (const e of entriesAsc) {
+    if (!WorkerRelayEntry.is(e) && !CoordinatorEventEntry.is(e)) continue;
+    const d = asRecord(e.data);
+    const directMatch = d?.requestId === ownReqId || d?.requestId === effReqId || (d?.ticketId === t.id && !d?.requestId);
+    const rawMembers = Array.isArray(d?.combinedMembers) ? d.combinedMembers : undefined;
+    const memberMatch = rawMembers?.map(asRecord).find((m) =>
+      m?.ticketId === t.id
+      && (m.runEpoch === undefined || Number(m.runEpoch) === t.runEpoch)
+      && (typeof m.relayKey !== "string" || m.relayKey === receipt.key)
+      && (typeof m.deliverableRevision !== "string" || m.deliverableRevision === curDelivRev || receipt.viewKey !== undefined),
+    );
+    if (directMatch || memberMatch) {
+      if (directMatch && typeof d?.relayKey === "string" && d.ticketId === t.id && d.relayKey !== receipt.key) continue;
+      anchorId = Number(e.id);
+      if (typeof d?.requestId === "string" && d.requestId) boundReqIds.add(d.requestId);
+    }
+  }
+  return { anchorId, boundReqIds };
 }

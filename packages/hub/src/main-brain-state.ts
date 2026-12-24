@@ -1,10 +1,20 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
+import { compact } from "./core/validation.js";
 import { assertSpecialistTurn, type SpecialistTurnScope } from "./main-brain-scope.js";
 
+export interface MainBrainConversationWatermarks {
+  syncedThroughEntryId?: number;
+  consumedPublicationThroughEntryId?: number;
+  consumedPublicationRefs?: string[];
+  projectScope?: string;
+  memoryScope?: string;
+}
+
 type Sessions = Record<string, P.MainBrainSessionBinding>;
-type BindingState = { sessions: Sessions; byAssistant?: Sessions } & D.JsonObject;
+type Watermarks = Record<string, MainBrainConversationWatermarks>;
+type BindingState = { sessions: Sessions; byAssistant?: Sessions; watermarks?: Watermarks } & D.JsonObject;
 export const MainBrainStateDoc = D.defineDoc<BindingState>({
   kind: "kulo.main_brain", version: 1, scope: "session",
   initial: () => ({ sessions: {} }) as BindingState,
@@ -27,6 +37,23 @@ export async function writeDetachedAnswer(tx: D.Tx, cid: number, requestId: stri
   const entry = await tx.appendEntry(conversationId, draft);
   await tx.appendEntry(conversationId, { kind: "kulo.topic.review-scope", edits: [{ target: entry.id, action: "omit" }] });
   await tx.createSubmission({ type: "write", status: "done", conversationId, requestId, entry: entry.id });
+}
+
+export async function getMainBrainWatermarks(
+  tx: Pick<D.Tx, "doc">, cid: number,
+): Promise<MainBrainConversationWatermarks | undefined> {
+  const doc = await tx.doc(MainBrainStateDoc);
+  const wm = doc.watermarks?.[String(cid)];
+  if (wm) return wm;
+  const s = doc.sessions?.[String(cid)];
+  if (!s) return undefined;
+  return compact({
+    syncedThroughEntryId: s.syncedThroughEntryId,
+    consumedPublicationThroughEntryId: s.consumedPublicationThroughEntryId,
+    consumedPublicationRefs: s.consumedPublicationRefs ? [...s.consumedPublicationRefs] : undefined,
+    projectScope: s.projectScope,
+    memoryScope: s.memoryScope,
+  });
 }
 
 export async function getMainBrainBinding(tx: Pick<D.Tx, "doc">, cid: number, assistant: P.TopicAssistant) {
@@ -57,7 +84,7 @@ export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
   turn?: SpecialistTurnScope,
 ) {
-  if (prev && BINDING_KEYS.every((k) => prev[k] === next[k])
+  if (prev && prev.sessionId && BINDING_KEYS.every((k) => prev[k] === next[k])
     && JSON.stringify(prev.consumedPublicationRefs ?? null) === JSON.stringify(next.consumedPublicationRefs ?? null)
     && JSON.stringify(prev.assistant) === JSON.stringify(next.assistant)
     && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
@@ -66,6 +93,16 @@ export async function saveMainBrainBinding(
     const doc = await tx.doc(MainBrainStateDoc);
     doc.sessions ??= {};
     if (next.assistant) (doc.byAssistant ??= {})[bindingKey(cid, next.assistant)] = next;
-    if (!detached) doc.sessions[String(cid)] = next;
+    if (!detached) {
+      doc.sessions[String(cid)] = next;
+      doc.watermarks ??= {};
+      doc.watermarks[String(cid)] = compact({
+        syncedThroughEntryId: next.syncedThroughEntryId,
+        consumedPublicationThroughEntryId: next.consumedPublicationThroughEntryId,
+        consumedPublicationRefs: next.consumedPublicationRefs ? [...next.consumedPublicationRefs] : undefined,
+        projectScope: next.projectScope,
+        memoryScope: next.memoryScope,
+      });
+    }
   }, BG);
 }

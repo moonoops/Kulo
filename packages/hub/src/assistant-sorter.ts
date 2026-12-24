@@ -227,6 +227,20 @@ export class AssistantSorter {
     const mandatory = detIds.length > 0 || baseline.requiredAlert;
     const checkOrSuppressSettledReply = async (exemptSuppression: boolean, policyVersion = "mandatory-v1", modelVersion?: string) => {
       const outCheck = await this.opt.ledger.inspectOutgoingResolution({ events, situationKey, matter: matterIdentity });
+      if (!exemptSuppression && outCheck.settledEventIds?.length && outCheck.unsettledEvents?.length) {
+        const settledSet = new Set(outCheck.settledEventIds);
+        const settledEvents = events.filter((e) => settledSet.has(e.id));
+        const tgt = settledEvents.at(-1)?.title || sample.title || sample.sender || sample.appLabel;
+        await this.#save(
+          settledEvents.at(-1) ?? sample,
+          { createdAt: digestTs(settledEvents.at(-1) ?? sample, Date.now()), category: "message", disposition: "archive", urgency: "low",
+            digest: `[${sample.appLabel}] ${tgt}：已回复消解`.slice(0, 200), eventIds: settledEvents.map((e) => e.id), situationKey },
+          compact({ startedAt: now, suggested: "remind" as const, title: (sample.title || sample.appLabel).slice(0, 120),
+            reason: "already_replied", rulesOnly: true, policyVersion, modelVersion, candidateRules: [] }),
+        );
+        await this.#classify(outCheck.unsettledEvents, rules, revoked);
+        return null;
+      }
       if (!outCheck.replied || !outCheck.settled || exemptSuppression) return outCheck;
       const tgt = sample.title || sample.sender || sample.appLabel;
       await this.#save(

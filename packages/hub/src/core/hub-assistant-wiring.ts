@@ -199,11 +199,22 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     onTopicsChanged: (ts: P.TopicSummary[]) => lazy.topics().emitTopics(ts),
     emitNotification: (ev: P.MainSessionNotificationEvent) => emit((l) => l.onNotification?.(ev)),
   };
+  let verifyHealthSourceEvents: ((
+    ids: readonly string[],
+    versions?: Readonly<Record<string, string>>,
+    ctx?: { situationKey?: string; ruleIds?: readonly string[]; sourceEpochs?: Readonly<Record<string, string>> },
+  ) => Promise<boolean>) | undefined;
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
     onAcpMainBrainRelay: acpRelay,
-    verifySourceEvents: (ids, versions) => assistantLedger.verifySourceEvents(ids, versions),
+    verifySourceEvents: (ids, versions, ctx) => {
+      if (ctx?.sourceApp === "apple-health" || ctx?.sourceApp === "com.apple.Health"
+          || (ids.length > 0 && ids.every((id) => id.startsWith("health:")))) {
+        return verifyHealthSourceEvents ? verifyHealthSourceEvents(ids, versions, ctx) : Promise.resolve(false);
+      }
+      return assistantLedger.verifySourceEvents(ids, versions);
+    },
   });
   const assistantCoordinator = new AssistantCoordinator({
     ...asstShared, ledger: assistantLedger, ambientModel,
@@ -278,7 +289,9 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
     setQuietHours: (qh) => commitAsst((doc) => setQuietHoursInDoc(doc, qh)),
   };
-  const closeHealthBridge = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake }).close;
+  const healthBridgeBinding = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake });
+  verifyHealthSourceEvents = healthBridgeBinding.verifySourceEvents;
+  const closeHealthBridge = healthBridgeBinding.close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
   return {

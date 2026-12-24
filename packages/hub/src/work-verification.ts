@@ -32,32 +32,52 @@ const UNVERIFIED_CLAIM_RE =
   /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
   /\b[1-9]\d*\s+(?:(?:tests?|specs?|suites?|assertions?|cases?|checks?|errors?)\s+)?failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|\bfailed\s*[:=]\s*[1-9]\d*\b|\b[1-9]\d*\s+errors?\b|(?:测试结果|测试执行|验收结果|验证结果)\s*[:：]?\s*(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:单元测试|集成测试|验收测试|测试套件|类型检查|构建)(?:执行|运行)?(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|[1-9]\d*\s*(?:个|条|项)?(?:用例|测试|单测|检查)?\s*(?:失败|未通过|不通过)|(?:失败|未通过)\s*[:：]?\s*[1-9]\d*\s*(?:个|条|项)?/iu;
+const FAILED_BUILD_EVIDENCE_RE =
+  /(?:构建|编译|打包)(?:过程|结果|执行|运行)?\s*[:：]?\s*(?:失败|未通过|不通过|报错)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\b(?:build|compile|compilation|bundle)\s+(?:failed|errored|error)\b|\berror\s+TS\d{3,5}\b/iu;
 const REVIEW_REJECTION_GAP_RE =
   /(?:缺少|缺失|未提供|没有提供|未附带)(?:必需|必要|相应|实际|有效)?(?:的)?(?:测试|验证|验收)?(?:证据|报告|日志|结果|产物)|(?:测试|验证|验收)(?:证据)?(?:显示)?(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:无法确认|不能确认)(?:本次|当前|该|任务|工作)?(?:已)?(?:完成|通过|交付)|\b(?:missing|lacks?)\s+(?:required\s+)?(?:test\s+)?evidence\b|\b(?:tests?|verification)\s+failed\b/iu;
 const DEFERRED_REVIEW_REPLY_RE =
   /^(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下(?:[，,\s]*(?:稍后|回头|晚点)再看)?|暂不处理|稍后处理|(?:i(?:'ll|\s+will)\s+)?(?:check|review|look(?:\s+at\s+(?:it|this))?)\s+later|will\s+review\s+later)[!！。.,，\s]*$/iu;
 
 const ACCEPTANCE_REQUIRES_TEST_RE =
-  /(?:测试(?:报告|通过|结果|输出|证据|用例|全绿)|单测(?:通过|报告|结果|全绿)?|单元测试|集成测试|typecheck|类型检查|\b(?:unit\s+|integration\s+)?tests?\s+(?:pass(?:ing|ed)?|report|results?|output|evidence)\b|\brun\s+(?:all\s+)?tests?\b|\btypecheck\b)/iu;
+  /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|运行|执行|完成|补齐|新增|提供|附带)[^，。；\n]{0,12}?(?:全部|所有|相关|目标|回归)?(?:测试|单测|单元测试|集成测试|回归测试|端到端测试|typecheck|类型检查)|(?:测试|单测|单元测试|集成测试|回归测试|验收测试|typecheck|类型检查)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均|都)?(?:通过|全绿|成功|无报错|无失败|0\s*失败|报告|结果|输出|证据|用例)|(?:单元测试|集成测试|回归测试|typecheck|类型检查|测试报告|测试证据|测试用例)|\b(?:(?:unit|integration|regression|e2e|all)\s+)?tests?\s+(?:must\s+|should\s+|need\s+to\s+)?(?:pass(?:ing|ed)?|succeed|be\s+green|report|results?|output|evidence)\b|\b(?:pass|run)\s+(?:all\s+)?(?:(?:unit|integration|regression)\s+)?tests?\b|\b(?:pnpm|npm|yarn|vitest|jest|pytest|cargo)\s+test\b|\btypecheck\b)/iu;
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
 const POSITIVE_TEST_EVIDENCE_RE =
-  /(?:测试|单测|单元测试|集成测试|typecheck|类型检查|test(?:s|\s+suite)?|vitest|jest|pytest)\b[^。\n]{0,48}?(?:通过|全绿|无报错|0\s*failed|pass(?:ed|ing)?|ok\b|green\b)|[1-9]\d*\s+(?:passed|tests?\s+passed)|(?:通过|完成)[^。\n]{0,20}?(?:全部)?(?:测试|单测|单元测试|类型检查)|\bPASS\b/iu;
+  /(?:单元测试|集成测试|回归测试|端到端测试|测试套件|测试用例|测试|单测|类型检查)[^，。；\n]{0,36}?(?:通过|全绿|0\s*失败|无失败|0\s*failed)|(?:通过|跑通)(?:了)?[^，。；\n]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试|单测|类型检查)|[1-9]\d*\s*(?:个|条|项)\s*(?:测试|单测|用例)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|test\s+files?|test\s+suites?|tests?|specs?)\b[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|0\s+failed|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
 
 const ACCEPTANCE_REQUIRES_BUILD_RE =
-  /(?:构建(?:通过|成功)|编译(?:通过|成功)|\bbuild\s+(?:pass(?:ing|ed)?|succeed(?:s|ed)?|clean)\b)/iu;
+  /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|完成|执行|运行)[^，。；\n]{0,10}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|(?:构建|编译|打包)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均)?(?:通过|成功|无报错|正常|完成|证据|结果|日志)|\b(?:pass|run|complete)\s+(?:the\s+)?build\b|\bbuild\s+(?:must\s+|should\s+)?(?:pass(?:ing|ed)?|succeed(?:s|ed)?|complete|clean)\b|\b(?:pnpm|npm|yarn|cargo)\s+(?:run\s+)?build\b)/iu;
 const ACCEPTANCE_NEGATED_BUILD_RE =
-  /(?:无需|不用|不必|不需要)(?:构建|编译)|\b(?:no|without|skip)\s+build\b/iu;
+  /(?:无需|不用|不必|不需要)(?:构建|编译|打包)|\b(?:no|without|skip)\s+build\b/iu;
 const POSITIVE_BUILD_EVIDENCE_RE =
-  /(?:构建|编译|\bbuild\b|\bcompile\b)[^。\n]{0,36}?(?:通过|成功|完成|无报错|pass(?:ed)?|succeed(?:ed)?|clean|ok\b)/iu;
+  /(?:构建|编译|打包)[^，。；\n]{0,32}?(?:通过|成功|完成|无报错|正常)|(?:通过|完成)(?:了)?[^，。；\n]{0,12}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|\b(?:build|compile|compilation|bundle)\b[^.;\n]{0,44}?\b(?:pass(?:ed|ing)?|succeed(?:ed)?|completed?|clean|ok\b|built\s+in)\b|\bbuilt\s+in\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/iu;
 
 const ACCEPTANCE_REQUIRES_ARTIFACT_RE =
   /(?:上传(?:文件|附件|产物|报告)|提交(?:文件|附件|产物)|附带(?:文件|附件|产物)|文件产物|\b(?:attach|upload)\s+(?:the\s+)?(?:file|artifact|report|bundle)\b)/iu;
 
 const ACCEPTANCE_REQUIRES_COMPARISON_RE =
-  /(?:对比(?:报告|分析|表格|结果|差异|证据)|前后对比|\bbefore[\s/-]+and[\s/-]+after\b|\bcomparison\s+(?:table|matrix|evidence|analysis|report)\b)/iu;
+  /(?:(?:对比|比较)[^，。；\n]{0,10}?(?:报告|分析|表格|结果|差异|证据|结论|数据|说明)|(?:前后|新旧|改前改后|修改前后|变更前后|优化前后)[^，。；\n]{0,10}?(?:对比|差异|比较)|(?:提供|包含|给出|附带|输出)[^，。；\n]{0,12}?(?:对比|前后差异)|\bbefore[\s/-]+and[\s/-]+after\b|\bcomparison\s+(?:table|matrix|evidence|analysis|report|results?|summary)\b)/iu;
 const POSITIVE_COMPARISON_EVIDENCE_RE =
-  /(?:对比|差异|变更前|变更后|改前|改后|旧版|新版|\bbefore\b[\s\S]{0,120}\bafter\b|\bvs\.?\b|\bcomparison\b|\bdiff\b)/iu;
+  /(?:(?:变更前|修改前|优化前|改前|旧版|原先|修复前)[\s\S]{1,240}?(?:变更后|修改后|优化后|改后|新版|现在|修复后)|(?:对比(?:结果|结论|分析|数据|表格|摘要)|前后(?:对比|差异)|差异(?:对比|分析|摘要|结论))\s*[:：]?\s*\S{3,}|\bbefore\b[\s:：=-][\s\S]{1,240}?\bafter\b[\s:：=-]|\b(?:vs\.?|versus)\b\s*\S+|@@\s*-\d+(?:,\d+)?\s+\+\d+)/iu;
+
+function hasVerifiedTestEvidence(scrubbed: string): boolean {
+  if (!scrubbed || FAILED_TEST_EVIDENCE_RE.test(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
+  if (/\b0\s+(?:(?:tests?|specs?)\s+)?passed\b/iu.test(scrubbed) && !/\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b/iu.test(scrubbed)) {
+    return false;
+  }
+  return POSITIVE_TEST_EVIDENCE_RE.test(scrubbed);
+}
+
+function hasVerifiedBuildEvidence(scrubbed: string): boolean {
+  if (!scrubbed || FAILED_BUILD_EVIDENCE_RE.test(scrubbed) || SKIPPED_TEST_RE.test(scrubbed)) return false;
+  return POSITIVE_BUILD_EVIDENCE_RE.test(scrubbed);
+}
+
+function hasVerifiedComparisonEvidence(scrubbed: string): boolean {
+  if (!scrubbed) return false;
+  return POSITIVE_COMPARISON_EVIDENCE_RE.test(scrubbed);
+}
 
 export interface FrozenAcceptanceRequirement {
   id: string;
@@ -226,7 +246,7 @@ export function detectReportVerificationGap(
   const clean = text?.trim();
   if (!clean) return undefined;
   const scrubbed = stripHistoricalResolvedClauses(clean);
-  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed)) {
+  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed) || FAILED_BUILD_EVIDENCE_RE.test(scrubbed)) {
     return { status: "failed", reason: "证据显示测试、构建或验证未通过。" };
   }
   if (ACK_ONLY_DELIVERABLE_RE.test(clean)) {
@@ -334,6 +354,7 @@ export interface EvaluateWorkVerificationInput {
   fileDeliveryFailed?: boolean;
   diffError?: string;
   isEvidenceReadable?: (assetId: string) => boolean;
+  readEvidenceText?: (assetId: string) => string | undefined;
   requiredCriteria?: readonly RequiredVerificationCriterionInput[];
   pendingEffects?: readonly string[];
   now?: number;
@@ -426,16 +447,18 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
     criteria.push(compact({ id: "deliverable_evidence", result: gap ? gap.status : ("passed" as const), evidenceRefs, trustLevel: "untrusted" as const, gap: gap?.reason }));
   }
 
-  const isNonMediaDocAsset = (att: { name?: string; mimeType?: string }) => {
-    const mime = (att.mimeType ?? "").toLowerCase();
-    return !(mime.startsWith("image/") || mime.startsWith("audio/") || mime.startsWith("video/"));
-  };
-  const matchingAssetRefs = (nameRe: RegExp) =>
-    (report?.attachments ?? [])
-      .filter((att) => isNonMediaDocAsset(att) && nameRe.test(att.name ?? ""))
-      .map((att) => ref("asset", att.id));
+  // Never accept an attachment based on filename/extension alone (MF-06).
+  // Only substantive verified content in the report or readable text attachment counts.
   const scrubbedCombined = stripHistoricalResolvedClauses(combinedText);
-  const hasFailedEvidence = FAILED_TEST_EVIDENCE_RE.test(scrubbedCombined);
+  const attEvidenceTexts: Array<{ id: string; scrubbed: string }> = [];
+  for (const att of report?.attachments ?? []) {
+    const rawTxt = input.readEvidenceText?.(att.id)?.trim();
+    if (rawTxt) attEvidenceTexts.push({ id: att.id, scrubbed: stripHistoricalResolvedClauses(rawTxt) });
+  }
+  const hasAnyTestFail = FAILED_TEST_EVIDENCE_RE.test(scrubbedCombined)
+    || attEvidenceTexts.some((a) => FAILED_TEST_EVIDENCE_RE.test(a.scrubbed));
+  const hasAnyBuildFail = FAILED_BUILD_EVIDENCE_RE.test(scrubbedCombined)
+    || attEvidenceTexts.some((a) => FAILED_BUILD_EVIDENCE_RE.test(a.scrubbed));
 
   const deliverableCriterion = criteria[criteria.length - 1]!;
   const explicitIds = new Set((input.requiredCriteria ?? []).map((c) => c.id.trim()));
@@ -452,28 +475,40 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
       continue;
     }
     if (frozen.kind === "test") {
-      const testTextOk = !hasFailedEvidence && POSITIVE_TEST_EVIDENCE_RE.test(scrubbedCombined);
-      const testAssetRefs = matchingAssetRefs(/(?:test|spec|vitest|jest|pytest|junit|typecheck|check|report|log)/i);
+      const testTextOk = !hasAnyTestFail && hasVerifiedTestEvidence(scrubbedCombined);
+      const testAssetRefs = hasAnyTestFail
+        ? []
+        : attEvidenceTexts.filter((a) => hasVerifiedTestEvidence(a.scrubbed)).map((a) => ref("asset", a.id));
       const refs = [...(testTextOk ? [ref("report")] : []), ...testAssetRefs];
-      const hasTestProof = refs.length > 0;
+      const result: P.VerificationCriterionStatus = hasAnyTestFail ? "failed" : refs.length > 0 ? "passed" : "unverifiable";
       criteria.push(compact({
         id: frozen.id,
-        result: hasTestProof ? ("passed" as const) : ("unverifiable" as const),
-        evidenceRefs: hasTestProof ? [ref("criterion", "test_evidence"), ...refs] : [],
+        result,
+        evidenceRefs: result === "passed" ? [ref("criterion", "test_evidence"), ...refs] : [],
         trustLevel: "untrusted" as const,
-        gap: hasTestProof ? undefined : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含匹配的测试执行结果。",
+        gap: result === "passed"
+          ? undefined
+          : hasAnyTestFail
+            ? "测试或验证证据包含失败计数，未通过验收。"
+            : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含明确的测试通过结果。",
       }));
     } else if (frozen.kind === "build") {
-      const buildTextOk = !hasFailedEvidence && POSITIVE_BUILD_EVIDENCE_RE.test(scrubbedCombined);
-      const buildAssetRefs = matchingAssetRefs(/(?:build|compile|tsc|webpack|vite|bundle|log)/i);
+      const buildTextOk = !hasAnyBuildFail && hasVerifiedBuildEvidence(scrubbedCombined);
+      const buildAssetRefs = hasAnyBuildFail
+        ? []
+        : attEvidenceTexts.filter((a) => hasVerifiedBuildEvidence(a.scrubbed)).map((a) => ref("asset", a.id));
       const refs = [...(buildTextOk ? [ref("report")] : []), ...buildAssetRefs];
-      const hasBuildProof = refs.length > 0;
+      const result: P.VerificationCriterionStatus = hasAnyBuildFail ? "failed" : refs.length > 0 ? "passed" : "unverifiable";
       criteria.push(compact({
         id: frozen.id,
-        result: hasBuildProof ? ("passed" as const) : ("unverifiable" as const),
-        evidenceRefs: hasBuildProof ? [ref("criterion", "build_evidence"), ...refs] : [],
+        result,
+        evidenceRefs: result === "passed" ? [ref("criterion", "build_evidence"), ...refs] : [],
         trustLevel: "untrusted" as const,
-        gap: hasBuildProof ? undefined : "冻结验收条件要求构建或编译通过，但回报中缺少匹配的构建验证结果。",
+        gap: result === "passed"
+          ? undefined
+          : hasAnyBuildFail
+            ? "构建或编译证据显示未通过。"
+            : "冻结验收条件要求构建或编译通过，但回报中缺少明确的构建通过结果。",
       }));
     } else if (frozen.kind === "artifact") {
       const attRefs = (report?.attachments ?? []).map((a) => ref("asset", a.id));
@@ -486,8 +521,10 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
         gap: hasArtifact ? undefined : "冻结验收条件要求提交可读文件或附件产物，但回报未附带文件。",
       }));
     } else if (frozen.kind === "comparison") {
-      const compTextOk = POSITIVE_COMPARISON_EVIDENCE_RE.test(scrubbedCombined);
-      const compAssetRefs = matchingAssetRefs(/(?:diff|compar|before|after|matrix|report|table|csv|patch)/i);
+      const compTextOk = hasVerifiedComparisonEvidence(scrubbedCombined);
+      const compAssetRefs = attEvidenceTexts
+        .filter((a) => hasVerifiedComparisonEvidence(a.scrubbed))
+        .map((a) => ref("asset", a.id));
       const refs = [...(compTextOk ? [ref("report")] : []), ...compAssetRefs];
       const hasComp = refs.length > 0;
       criteria.push(compact({
@@ -495,7 +532,7 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
         result: hasComp ? ("passed" as const) : ("unverifiable" as const),
         evidenceRefs: hasComp ? [ref("criterion", "comparison_evidence"), ...refs] : [],
         trustLevel: "untrusted" as const,
-        gap: hasComp ? undefined : "冻结验收条件要求提供对比分析或前后差异证据，但回报中未见匹配的对比依据。",
+        gap: hasComp ? undefined : "冻结验收条件要求提供对比分析或前后差异证据，但回报中未见实质对比结论。",
       }));
     } else {
       criteria.push({
@@ -721,37 +758,65 @@ export function isTicketDeliverablePublished(t: Readonly<P.TicketRecord>): boole
   );
 }
 
-const DELIVER_STOPWORDS = new Set([
-  "已经", "完成", "结果", "通过", "可以", "一下", "刚才", "现在", "今天", "明天", "昨天", "好的", "收到", "问题", "处理", "继续", "我们", "你们", "他们", "这个", "那个", "关于", "目前", "全部",
-  "the", "and", "for", "with", "this", "that", "from", "have", "done", "result", "task", "check", "today",
-]);
-
-function extractSubstantiveTokens(text: string): Set<string> {
-  const tokens = new Set<string>();
-  for (const m of text.toLowerCase().matchAll(/[a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,}/gu)) {
-    const raw = m[0]!;
-    if (/^[a-z0-9_-]+$/.test(raw)) {
-      if (!DELIVER_STOPWORDS.has(raw)) tokens.add(raw);
-    } else {
-      for (let i = 0; i <= raw.length - 2; i++) {
-        const bg = raw.slice(i, i + 2);
-        if (!DELIVER_STOPWORDS.has(bg)) tokens.add(bg);
-      }
-    }
-  }
-  return tokens;
+export function containsExactTicketId(text: string | undefined, ticketId: string): boolean {
+  const clean = text?.trim(), id = ticketId.trim();
+  if (!clean || !id) return false;
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`, "i").test(clean);
 }
 
-export function doesReplyReferenceTicket(replyText: string | undefined, t: Readonly<P.TicketRecord>): boolean {
-  const text = replyText?.trim();
-  if (!text) return false;
-  if (text.includes(t.id) || (t.title.trim().length >= 2 && text.includes(t.title.trim()))) return true;
-  const ticketSource = [t.title, t.latestReport?.summary, t.latestReport?.deliverable].filter(Boolean).join(" ");
-  const ticketTokens = extractSubstantiveTokens(ticketSource);
-  if (!ticketTokens.size) return false;
-  let hits = 0;
-  for (const tok of extractSubstantiveTokens(text)) {
-    if (ticketTokens.has(tok) && ++hits >= 2) return true;
+const CJK_CHAR_RE = /\p{Script=Han}/u;
+
+function normalizeDeliverableChars(raw: string | undefined): string {
+  return (raw ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function stripTitleOverlapLength(span: string, normTitle: string): number {
+  if (!normTitle || normTitle.length < 2) return span.length;
+  if (normTitle.includes(span)) return 0;
+  let maxOverlap = 0;
+  for (let len = Math.min(span.length, normTitle.length); len >= 2; len--) {
+    if (normTitle.includes(span.slice(0, len)) || normTitle.includes(span.slice(span.length - len))) {
+      maxOverlap = len;
+      break;
+    }
+  }
+  return span.length - maxOverlap;
+}
+
+/**
+ * Verifies whether a follow-up assistant reply reproduces substantive content from
+ * this ticket's current version-bound deliverable (excluding shared title/goal words).
+ * Never matches on 2-word token similarity.
+ */
+export function matchesCurrentDeliverableContent(replyText: string | undefined, t: Readonly<P.TicketRecord>): boolean {
+  const cleanReply = replyText?.trim();
+  if (!cleanReply || !t.latestReport || !isVerificationBoundToCurrentTicket(t)) return false;
+  if (/\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(cleanReply) && !containsExactTicketId(cleanReply, t.id)) return false;
+  const normReply = normalizeDeliverableChars(cleanReply);
+  if (normReply.length < 8) return false;
+  const normTitle = normalizeDeliverableChars(t.title);
+  const normGoal = normalizeDeliverableChars(t.goal);
+  const sources = [t.latestReport.deliverable, t.latestReport.summary]
+    .map((s) => normalizeDeliverableChars(s))
+    .filter((s) => s.length >= 8);
+  for (const src of sources) {
+    const minWin = CJK_CHAR_RE.test(src) ? 8 : 16;
+    if (src.length < minWin || normReply.length < minWin) continue;
+    for (let i = 0; i <= src.length - minWin; i++) {
+      const span = src.slice(i, i + minWin);
+      if (!normReply.includes(span)) continue;
+      if (normGoal.length >= minWin && normGoal.includes(span)) continue;
+      if (stripTitleOverlapLength(span, normTitle) >= Math.min(6, minWin)) return true;
+    }
   }
   return false;
+}
+
+/**
+ * Strict ticket attribution for deferred follow-up replies (MF-07):
+ * matches explicit ticket ID or current-version deliverable content (never 2-word overlap).
+ */
+export function doesReplyReferenceTicket(replyText: string | undefined, t: Readonly<P.TicketRecord>): boolean {
+  return containsExactTicketId(replyText, t.id) || matchesCurrentDeliverableContent(replyText, t);
 }

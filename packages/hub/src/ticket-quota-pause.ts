@@ -424,11 +424,22 @@ export class TicketStagedApplyService {
   async #reverifyAndAdvanceInTx(tx: Tx, st: S.KuloDurableState, cur: P.TicketRecord, now: number) {
     const uploads = this.#uploads();
     const ownerKey = await resolveWorkerRelayOrigin(tx, cur);
+    const readEvidenceText = uploads && typeof uploads.readUploadBytes === "function"
+      ? (id: string) => {
+          const loaded = uploads.getUpload(id);
+          if (!loaded || loaded.record.kind !== "file" || loaded.record.size > 65_536) return undefined;
+          try {
+            const bytes = uploads.readUploadBytes(loaded);
+            return bytes.subarray(0, Math.min(bytes.length, 4096)).includes(0) ? undefined : bytes.toString("utf8");
+          } catch { return undefined; }
+        }
+      : undefined;
     cur.verification = evaluateWorkVerification({
       ticket: cur,
       authorizationCurrent: Boolean(ownerKey && cur.originConversationId),
       hasPendingWorkspaceApply: S.hasPendingWorkspaceApply(cur),
       isEvidenceReadable: uploads ? (id) => Boolean(uploads.getUpload(id)) : undefined,
+      readEvidenceText,
       now,
     });
     if (cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
@@ -442,7 +453,8 @@ export class TicketStagedApplyService {
       && !cur.resumePrompt
       && isVerificationAcceptedForCurrentTicket(cur)
     ) {
-      const relKey = cur.finalRelay?.viewKey ?? cur.finalRelay?.key ?? workerRelayKey(cur);
+      // Always bind downstream sequential claim & prerequisite lineage to the original immutable `finalRelay.key` (MF-08b).
+      const relKey = cur.finalRelay?.key ?? workerRelayKey(cur);
       const adv = await advanceSequentialAssignmentInTx(tx, st, cur, relKey, {
         envManager: this.d.envManager,
         uploads,

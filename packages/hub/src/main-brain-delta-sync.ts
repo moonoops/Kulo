@@ -587,7 +587,7 @@ export const buildMainBrainAssistantMessage = (
 export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
   alreadyConsumedEntryIds?: ReadonlySet<number>; unscannedForegroundMinId?: number;
-  prevSyncedThroughEntryId?: number; unscannedPublicationMinId?: number;
+  prevSyncedThroughEntryId?: number; prevConsumedPubThroughEntryId?: number; unscannedPublicationMinId?: number;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
   onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
   conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
@@ -697,14 +697,26 @@ export function buildMainBrainDeltaContext(opts: {
     return true;
   };
   if (resetSession) {
-    // Prioritize unread foreground inputs (id > prevSyncedThroughEntryId) before tail rebuild excerpt (MF-11).
+    // 1. Prioritize unread foreground inputs (`id > prevSync`), then 2. unconsumed publications (`#74..#78`), then 3. tail rebuild excerpt (MF-11).
     const prevSync = opts.prevSyncedThroughEntryId;
+    const prevPub = opts.prevConsumedPubThroughEntryId;
+    const isUnconsumedPub = (item: (typeof cands)[number]) =>
+      item.isPublication
+      && !(item.pubRef && opts.consumedPublicationRefs?.has(item.pubRef))
+      && (prevPub === undefined || item.id > prevPub);
     if (prevSync !== undefined) {
       for (const item of cands) if (!item.isBackground && item.id > prevSync && !tryTake(item)) break;
     }
-    for (let i = cands.length - 1; i >= 0 && selectedById.size < RESET_DELTA_MAX_ENTRIES; i--) {
+    if (prevPub !== undefined || opts.consumedPublicationRefs?.size) {
+      for (const item of cands) if (isUnconsumedPub(item) && !selectedById.has(item.id) && !tryTake(item)) break;
+    }
+    let tailAdded = 0;
+    for (let i = cands.length - 1; i >= 0 && tailAdded < RESET_DELTA_MAX_ENTRIES; i--) {
       const item = cands[i]!;
-      if (!selectedById.has(item.id) && !tryTake(item)) break;
+      if (!selectedById.has(item.id)) {
+        if (!tryTake(item)) break;
+        tailAdded++;
+      }
     }
   } else {
     // Incremental sync (MF-11): contiguous foreground inputs first, then contiguous background publications/wakes.
@@ -714,10 +726,16 @@ export function buildMainBrainDeltaContext(opts: {
   const kept = cands.filter((c) => selectedById.has(c.id)).map((c) => selectedById.get(c.id)!);
 
   const keptIds = new Set(kept.map((item) => item.id));
+  const prevSyncCap = resetSession ? opts.prevSyncedThroughEntryId : undefined;
+  const prevPubCap = resetSession ? opts.prevConsumedPubThroughEntryId : undefined;
   for (const cand of cands) {
     if (keptIds.has(cand.id)) continue;
-    if (cand.isUser) markSkippedUser(cand.id);
-    if (cand.isPublication) markSkippedPub(cand.id);
+    if (cand.isUser && (prevSyncCap === undefined || cand.id > prevSyncCap)) markSkippedUser(cand.id);
+    if (cand.isPublication
+        && !(cand.pubRef && opts.consumedPublicationRefs?.has(cand.pubRef))
+        && (prevPubCap === undefined || cand.id > prevPubCap)) {
+      markSkippedPub(cand.id);
+    }
   }
   let highestReplayedEntryId: number | undefined;
   const replayedPublicationRefs: string[] = [];

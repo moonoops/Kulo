@@ -12,7 +12,8 @@ import {
 } from "./connectors/health-training-extract.js";
 import type { TrainingSyncStateRecord } from "./connectors/health-training-store.js";
 import {
-  createSqliteHealthEventLogPort, HealthWatchBridge, type CommittedHealthWatchEvent, type HealthEventLogPort,
+  createSqliteHealthEventLogPort, HealthWatchBridge, verifyHealthSourceEventsFromDb,
+  type CommittedHealthWatchEvent, type HealthEventLogPort,
 } from "./connectors/health-watch-bridge.js";
 import { XunjiConnector, type XunjiConnectorOptions, type XunjiSyncStateRecord } from "./connectors/xunji-connector.js";
 import { isRecord } from "./core/validation.js";
@@ -252,5 +253,20 @@ export function bindHubHealthWatchBridge(deps: {
       .all(events.map((e) => deliver(e).catch(() => console.warn("[AppleHealth] Could not deliver a committed watch event."))))
       .then(() => eventLog.flush());
   });
-  return { bridge, async close() { await appleHealth.drainPostCommit(); unsubscribe(); await eventLog.flush(); } };
+  return {
+    bridge,
+    verifySourceEvents: async (
+      ids: readonly string[],
+      versions?: Readonly<Record<string, string>>,
+      context?: { situationKey?: string; ruleIds?: readonly string[]; sourceEpochs?: Readonly<Record<string, string>> },
+    ): Promise<boolean> => {
+      await eventLog.flush();
+      if (appleHealth.isDegraded()) return false;
+      const currentEpoch = appleHealth.getClearState().clearEpoch;
+      return Boolean(appleHealth.store.withReadDb((db, v) =>
+        db ? verifyHealthSourceEventsFromDb(db, v, currentEpoch, ids, versions, context) : false,
+      ));
+    },
+    async close() { await appleHealth.drainPostCommit(); unsubscribe(); await eventLog.flush(); },
+  };
 }

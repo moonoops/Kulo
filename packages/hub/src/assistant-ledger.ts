@@ -63,6 +63,9 @@ export interface OutgoingResolutionCheck {
   latestReply?: StoredAssistantEvent;
   promiseEvent?: StoredAssistantEvent;
   completedAt?: number;
+  settledEventIds?: string[];
+  settledMessageIds?: string[];
+  unsettledEvents?: StoredAssistantEvent[];
 }
 
 type Foldable = Pick<StoredAssistantDigest, "createdAt" | "appId" | "appLabel" | "threadHint" | "driverId" | "digest" | "situationKey">;

@@ -955,13 +955,22 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
   });
 
   it("Gate 1 closure (MF-01, MF-02, MF-04): rejects Spark empty/error threads & legacy remote Envs, enforces atomic write-tx auth, and uses desc pagination + partial fail-closed on Lark", async () => {
-    // 1. MF-01 Spark: empty object / bare account / error payload MUST NOT pass verifySparkThreadOwnership!
+    // 1. MF-01 Spark: empty object / bare account / error payload / participant-only CC/To without explicit account field / status:error metadata MUST NOT pass verifySparkThreadOwnership!
     expect(verifySparkThreadOwnership({ account: "me@co.com" }, "thr_1", "me@co.com")).toMatchObject({ ok: false, code: "thread_not_found" });
     expect(verifySparkThreadOwnership({ error: "not found", account: "me@co.com" }, "thr_1", "me@co.com")).toMatchObject({ ok: false, code: "thread_not_found" });
+    expect(verifySparkThreadOwnership({ status: "error", threadId: "thr_1", account: "me@co.com", messages: [{ id: "m1", subject: "Q4", from: "a@co.com" }] }, "thr_1", "me@co.com"))
+      .toMatchObject({ ok: false, code: "thread_not_found" });
+    expect(verifySparkThreadOwnership({ meta: { status: "error" }, threadId: "thr_1", account: "me@co.com", messages: [{ id: "m1", subject: "Q4", from: "a@co.com" }] }, "thr_1", "me@co.com"))
+      .toMatchObject({ ok: false, code: "thread_not_found" });
     expect(verifySparkThreadOwnership({ messages: [{ subject: "Hi", from: "a@co.com", to: ["me@co.com"] }] }, "thr_1", "me@co.com"))
       .toMatchObject({ ok: false, code: "thread_binding_mismatch" });
+    // CC / To participant match WITHOUT explicit account ownership field MUST be rejected!
     expect(verifySparkThreadOwnership(
-      { threadId: "thr_1", messages: [{ id: "m1", subject: "Q4", from: "boss@co.com", to: ["me@co.com"] }] },
+      { threadId: "thr_1", messages: [{ id: "m1", subject: "Q4", from: "boss@co.com", cc: ["me@co.com"] }] },
+      "thr_1", "me@co.com",
+    )).toMatchObject({ ok: false, code: "thread_account_unverified" });
+    expect(verifySparkThreadOwnership(
+      { threadId: "thr_1", account: "me@co.com", messages: [{ id: "m1", subject: "Q4", from: "boss@co.com", to: ["me@co.com"] }] },
       "thr_1", "me@co.com",
     )).toEqual({ ok: true });
 
@@ -1020,8 +1029,24 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
             stderr: "",
           };
         }
+        if (args.includes("+chat-list")) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                items: [
+                  { chat_id: "oc_contract", name: "合同评审群", chat_mode: "group" },
+                  { chat_id: "oc_unnamed_dm_1", name: "", chat_mode: "p2p" },
+                  { chat_id: "oc_unnamed_dm_2", name: "", chat_mode: "p2p" },
+                ],
+              },
+            }),
+            stderr: "",
+          };
+        }
         if (args.includes("+chats-list")) {
-          return { ok: true, stdout: JSON.stringify({ ok: true, data: { items: [{ chat_id: "oc_contract", name: "合同评审群", chat_mode: "group" }] } }), stderr: "" };
+          throw new Error("unexpected_inconsistent_chats_list_command");
         }
         if (args.includes("+messages-mget")) {
           return {
@@ -1067,9 +1092,118 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     });
     registerCleanup(() => lark.close());
 
-    // MF-01 Lark display resolution fetches trusted chat name, sender, and excerpt!
+    // MF-01 Lark display resolution fetches trusted chat name, sender, and excerpt via +chat-list (and distinguishes two unnamed p2p chats with (#XXXX) != (#YYYY))!
     const display = await lark.resolveReplyTargetDisplay({ profile: "default", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1" });
     expect(display).toEqual({ chatName: "合同评审群", replyTargetSender: "张总", replyTargetPreview: "明天发最终报价" });
+    const dmDisp1 = await lark.resolveReplyTargetDisplay({ profile: "default", chatId: "oc_unnamed_dm_1" });
+    const dmDisp2 = await lark.resolveReplyTargetDisplay({ profile: "default", chatId: "oc_unnamed_dm_2" });
+    expect(dmDisp1.chatName).toMatch(/^私聊 \(#[A-Z0-9]{4}\)$/);
+    expect(dmDisp2.chatName).toMatch(/^私聊 \(#[A-Z0-9]{4}\)$/);
+    expect(dmDisp1.chatName).not.toBe(dmDisp2.chatName);
+
+    const { buildAssistantConfirmationReview } = await import("../packages/web/src/features/tasks/assistant-rail-section.js");
+    const mkPlaceholderCard = (chatId: string, chatName: string) => ({
+      id: `asst-${chatId}`, revision: 1, situationId: `sit-${chatId}`, kind: "decision" as const,
+      sourceApp: "lark:default", sourceLabel: "飞书", title: "确认发送", summary: "待发",
+      createdAt: 1, updatedAt: 1,
+      pendingAction: {
+        actionId: `act-${chatId}`, kind: "lark_send_reply" as const, label: "发送",
+        previewText: "你好", fullBody: "你好", driverId: "lark-cli" as const, operation: "send_reply",
+        binding: { driverId: "lark-cli" as const, profile: "default", chatId, chatName },
+      },
+    });
+    const rev1 = buildAssistantConfirmationReview(mkPlaceholderCard("oc_unnamed_dm_1", "私聊"), (zh) => zh)!;
+    const rev2 = buildAssistantConfirmationReview(mkPlaceholderCard("oc_unnamed_dm_2", "私聊"), (zh) => zh)!;
+    const grpRev = buildAssistantConfirmationReview(mkPlaceholderCard("oc_unnamed_grp_1", "群聊"), (zh) => zh)!;
+    const r1Val = rev1.rows.find((r) => r.label === "目标会话")?.value;
+    const r2Val = rev2.rows.find((r) => r.label === "目标会话")?.value;
+    const grpVal = grpRev.rows.find((r) => r.label === "目标会话")?.value;
+    expect(r1Val).toMatch(/^私聊 \(#[A-Z0-9]{4}\)$/);
+    expect(r2Val).toMatch(/^私聊 \(#[A-Z0-9]{4}\)$/);
+    expect(grpVal).toMatch(/^群聊 \(#[A-Z0-9]{4}\)$/);
+    expect(r1Val).not.toBe(r2Val);
+
+    // MF-04 anchor priority & missing sender fail-closed:
+    // 1) Explicit later self-reply to a DIFFERENT anchor `om_other_B !== om_q1` MUST NOT block `om_q1`!
+    const { verifyNoRecentSelfReplyBeforeSend } = await import("../packages/hub/src/connectors/lark-cli-parsers.js");
+    const allowDifferentAnchor = await verifyNoRecentSelfReplyBeforeSend({
+      runCli: async () => ({
+        ok: true,
+        data: {
+          has_more: false,
+          items: [
+            {
+              message_id: "om_self_to_B", chat_id: "oc_contract",
+              sender: { id: "ou_me", name: "Me" }, reply_to: "om_other_B",
+              create_time: "1700000099000", body: { content: "回的是 B" }, msg_type: "text",
+            },
+            {
+              message_id: "om_q1", chat_id: "oc_contract",
+              sender: { id: "ou_boss", name: "张总" },
+              create_time: "1700000000000", body: { content: "问题 A" }, msg_type: "text",
+            },
+          ],
+        },
+      }),
+      profile: "default", chatId: "oc_contract", replyTo: "om_q1",
+      targetMsg: { messageId: "om_q1", chatId: "oc_contract", occurredAt: 1700000000000, msgType: "text", content: "问题 A", deleted: false, updated: false, mentions: [] },
+      selfOpenId: "ou_me", sentMessageIds: new Set(), pollIntervalMs: 90_000, nowMs: 1700000100000,
+    });
+    expect(allowDifferentAnchor).toEqual({ ok: true });
+
+    // 2) Candidate reply to `om_q1` missing `sender` identity MUST fail closed (`preDispatch: true`)!
+    const rejectMissingSender = await verifyNoRecentSelfReplyBeforeSend({
+      runCli: async () => ({
+        ok: true,
+        data: {
+          has_more: false,
+          items: [
+            {
+              message_id: "om_unknown_reply", chat_id: "oc_contract",
+              reply_to: "om_q1", create_time: "1700000050000",
+              body: { content: "缺失 sender 的目标回复" }, msg_type: "text",
+            },
+            {
+              message_id: "om_q1", chat_id: "oc_contract",
+              sender: { id: "ou_boss", name: "张总" },
+              create_time: "1700000000000", body: { content: "问题 A" }, msg_type: "text",
+            },
+          ],
+        },
+      }),
+      profile: "default", chatId: "oc_contract", replyTo: "om_q1",
+      targetMsg: { messageId: "om_q1", chatId: "oc_contract", occurredAt: 1700000000000, msgType: "text", content: "问题 A", deleted: false, updated: false, mentions: [] },
+      selfOpenId: "ou_me", sentMessageIds: new Set(), pollIntervalMs: 90_000, nowMs: 1700000100000,
+    });
+    expect(rejectMissingSender).toMatchObject({ ok: false, preDispatch: true, error: expect.stringContaining("缺少发送者") });
+
+    // MF-01 Spark end-to-end connector guard: CC-only thread without account & metadata status:error MUST never invoke `draft create`!
+    let sparkDraftInvoked = 0;
+    const strictSparkConn = new SparkMailConnector({
+      executablePath: "spark",
+      runner: async (_exe, args) => {
+        if (args[0] === "accounts") return { ok: true, stdout: JSON.stringify({ accounts: [{ email: "me@co.com" }] }), stderr: "" };
+        if (args[0] === "thread") {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              id: args[2],
+              messages: [{ id: "m1", thread_id: args[2], subject: "Deal", from: "ext@co.com", cc: ["me@co.com"] }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "draft") sparkDraftInvoked++;
+        return { ok: true, stdout: "{}", stderr: "" };
+      },
+    });
+    const ccOnlyDraftRes = await strictSparkConn.invoke({
+      driverId: "spark-mail",
+      action: "create_draft",
+      params: { replyToThreadId: "thr_cc_only", body: "Draft body", expectedBody: "Draft body", expectedAccountId: "me@co.com", requireAccountBinding: true },
+    });
+    expect(ccOnlyDraftRes).toMatchObject({ ok: false, code: "thread_account_unverified" });
+    expect(sparkDraftInvoked).toBe(0);
 
     // MF-04 desc pagination blocks 21st self-reply!
     const dupBlock = await lark.executeConfirmedReply({

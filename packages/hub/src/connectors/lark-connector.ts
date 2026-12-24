@@ -732,17 +732,11 @@ export class LarkConnectorService {
     });
   }
 
-  /** Strictly executed ONLY after explicit L2 user confirmation (`confirm_action`). */
-  async resolveReplyTargetDisplay(params: {
-    profile?: string; chatId: string; threadId?: string; replyToMessageId?: string;
-  }): Promise<LarkReplyTargetDisplay> {
+  async resolveReplyTargetDisplay(params: { profile?: string; chatId: string; threadId?: string; replyToMessageId?: string }): Promise<LarkReplyTargetDisplay> {
     const profile = params.profile?.trim() || "default", chatId = params.chatId.trim(), replyTo = params.replyToMessageId?.trim() || undefined;
     if (this.#closed || !SAFE_PROFILE_RE.test(profile) || !SAFE_CHAT_ID_RE.test(chatId) || !this.#resolveExe()) return {};
-    return fetchLarkReplyTargetDisplay({
-      runCli: (args, ms) => this.#runCli(args, ms),
-      profile, chatId, replyTo: replyTo && SAFE_MESSAGE_ID_RE.test(replyTo) ? replyTo : undefined,
-      cachedChat: this.#directoryCache.get(profile)?.chats.get(chatId), redact: this.#host.redact,
-    });
+    const cachedChat = (this.#directoryCache.get(profile) ?? (await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false }).catch(() => undefined))?.entry)?.chats.get(chatId);
+    return fetchLarkReplyTargetDisplay({ runCli: (a, ms) => this.#runCli(a, ms), profile, chatId, replyTo: replyTo && SAFE_MESSAGE_ID_RE.test(replyTo) ? replyTo : undefined, cachedChat, redact: this.#host.redact });
   }
 
   async executeConfirmedReply(

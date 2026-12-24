@@ -56,6 +56,61 @@ export const buildHealthEventKey = (p: {
 }): string =>
   ["health", p.eventType, p.localDate, p.entityId || "day", p.ruleId, "ep", p.clearEpoch].map(encodeURIComponent).join(":");
 
+export function verifyHealthSourceEventsFromDb(
+  db: DatabaseSync,
+  schemaVersion: number,
+  currentClearEpoch: number,
+  ids: readonly string[],
+  versions?: Readonly<Record<string, string>>,
+  context?: { situationKey?: string; ruleIds?: readonly string[]; sourceEpochs?: Readonly<Record<string, string>> },
+): boolean {
+  if (!ids.length) return true;
+  const meta = db.prepare("SELECT clear_epoch FROM sync_meta WHERE id = 1").get() as { clear_epoch?: unknown } | undefined;
+  const dbEpoch = typeof meta?.clear_epoch === "number" ? meta.clear_epoch : Number(meta?.clear_epoch);
+  if (!Number.isSafeInteger(dbEpoch) || dbEpoch !== currentClearEpoch) return false;
+  const sitEpochMatch = /:ep:(\d+)$/.exec(context?.situationKey ?? "");
+  for (const id of ids) {
+    const rawEp = context?.sourceEpochs?.[id] ?? sitEpochMatch?.[1];
+    if (rawEp !== undefined) {
+      const expectedEp = Number(rawEp);
+      if (!Number.isSafeInteger(expectedEp) || expectedEp !== currentClearEpoch) return false;
+    }
+    const m = /^health:(sleep_synced|workout_synced|baseline_anomaly|training_synced):([^:]+):(.+)$/.exec(id);
+    if (!m) return false;
+    const eventType = m[1] as CommittedHealthWatchEvent["type"];
+    const localDate = m[2]!;
+    const entityRaw = m[3]!;
+    const entityId = entityRaw === "day" ? undefined : entityRaw;
+    const minRev = Math.max(1, Number(versions?.[id] ?? 1) || 1);
+    let logged = false;
+    if (schemaVersion >= 2) {
+      if (context?.ruleIds?.length) {
+        const stmt = db.prepare("SELECT 1 FROM health_event_log WHERE event_key = ? AND clear_epoch = ? AND notified_revision >= ? LIMIT 1");
+        logged = context.ruleIds.some((ruleId) => Boolean(
+          stmt.get(buildHealthEventKey({ eventType, localDate, entityId, ruleId, clearEpoch: currentClearEpoch }), currentClearEpoch, minRev),
+        ));
+      } else {
+        const prefix = ["health", eventType, localDate, entityRaw].map(encodeURIComponent).join(":") + ":";
+        logged = Boolean(
+          db.prepare("SELECT 1 FROM health_event_log WHERE clear_epoch = ? AND event_type = ? AND notified_revision >= ? AND substr(event_key, 1, ?) = ? LIMIT 1")
+            .get(currentClearEpoch, eventType, minRev, prefix.length, prefix),
+        );
+      }
+    }
+    if (logged) continue;
+    const rowExists = eventType === "sleep_synced"
+      ? Boolean(db.prepare("SELECT 1 FROM health_sleep_nights WHERE local_wake_date = ? LIMIT 1").get(localDate)
+          || db.prepare("SELECT 1 FROM health_sleep_segments WHERE local_wake_date = ? LIMIT 1").get(localDate))
+      : eventType === "workout_synced"
+        ? Boolean(db.prepare("SELECT 1 FROM health_workouts WHERE local_date = ? LIMIT 1").get(localDate))
+        : eventType === "baseline_anomaly"
+          ? Boolean(schemaVersion >= 2 && db.prepare("SELECT 1 FROM health_baselines WHERE local_date = ? LIMIT 1").get(localDate))
+          : Boolean(schemaVersion >= 2 && db.prepare("SELECT 1 FROM health_training_sessions WHERE canonical_session_id = ? OR local_date = ? LIMIT 1").get(entityRaw, localDate));
+    if (!rowExists) return false;
+  }
+  return true;
+}
+
 export interface HealthWatchBridgeHost {
   harness: Pick<Harness, "snapshot"> & Partial<Pick<Harness, "commit">>;
   eventLog: HealthEventLogPort;
@@ -178,9 +233,11 @@ export class HealthWatchBridge {
         outcome = await execute(matchedRules);
       }
       if (outcome.status === "deduplicated") await recoverReceipts(topicId);
-      if (outcome.status !== "woken") continue;
+      if (outcome.status !== "woken" && outcome.status !== "fallback_notified") continue;
       confirmedTopics.add(outcome.topicId);
-      for (const id of outcome.deliveredRuleIds ?? matchedRules.map((r) => r.id)) record(outcome.topicId, id);
+      for (const id of ("deliveredRuleIds" in outcome ? outcome.deliveredRuleIds : undefined) ?? matchedRules.map((r) => r.id)) {
+        record(outcome.topicId, id);
+      }
     }
     return { status: "dispatched", wokenCount: confirmedTopics.size };
   }

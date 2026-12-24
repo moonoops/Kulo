@@ -23,7 +23,7 @@ import {
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
-import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
+import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 
 export interface WorkerReportDelivery {
   key: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId: number;
@@ -139,6 +139,18 @@ export async function deliverWorkerRelay(
       }));
     });
     const pendingAssets = [...new Set([cur, ...batch.others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
+    const primaryDelivRev = computeDeliverableRevision(cur, report);
+    const combinedMembers = batch.others.length
+      ? [
+          { ticketId: cur.id, runEpoch: cur.runEpoch, deliverableRevision: primaryDelivRev, relayKey: key },
+          ...batch.others.map((t) => ({
+            ticketId: t.id,
+            runEpoch: t.runEpoch,
+            deliverableRevision: computeDeliverableRevision(t, t.latestReport),
+            relayKey: t.finalRelay!.key,
+          })),
+        ]
+      : undefined;
     const next = preparedAdvance.kind === "ready"
       ? `Hub verified this stage; once your review reply commits without steering or rejecting this task, Hub will automatically start the next authorized stage (${preparedAdvance.memberName}). Do NOT call kulo_dispatch.`
       : preparedAdvance.kind === "blocked"
@@ -151,7 +163,9 @@ export async function deliverWorkerRelay(
         kind: S.WorkerRelayEntry.kind,
         data: compact({
           ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
-          requestId, ticketId, title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
+          requestId, ticketId, runEpoch: cur.runEpoch, relayKey: key, deliverableRevision: primaryDelivRev,
+          combinedMembers,
+          title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
           question: report.question ?? null, sources: sources.length ? sources : undefined,
           searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
@@ -164,15 +178,21 @@ export async function deliverWorkerRelay(
     const queuedInPaused = !submittedToChat && Boolean(st.pausedChats?.[String(originConvId)]?.some((draft) => draft.requestId === requestId));
     receipt.state = submittedToChat ? "submitted" : queuedInPaused ? "pending" : "withheld";
     delete cur.finalRelayPending;
-    if (submittedToChat) {
+    if (submittedToChat || queuedInPaused) {
       if (batch.others.length) {
-        receipt.combined = batch.others.map(t => ({ ticketId: t.id, key: t.finalRelay!.key }));
+        receipt.combined = batch.others.map((t) => ({
+          ticketId: t.id,
+          runEpoch: t.runEpoch,
+          deliverableRevision: computeDeliverableRevision(t, t.latestReport),
+          key: t.finalRelay!.key,
+        }));
         for (const t of batch.others) {
-          t.finalRelay!.state = "submitted";
+          t.finalRelay!.state = submittedToChat ? "submitted" : "pending";
+          t.finalRelay!.combinedPrimary = { ticketId: cur.id, runEpoch: cur.runEpoch, requestId };
           delete t.finalRelayPending;
         }
       }
-      committed = cloneDurable(cur);
+      if (submittedToChat) committed = cloneDurable(cur);
     }
     return undefined;
   }, ctx);

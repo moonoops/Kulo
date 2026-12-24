@@ -395,10 +395,29 @@ export function buildImConnectorEvent(input: {
 
 export const extractSentMessageId = (data: unknown): string | undefined => readNonEmptyString(asRecord(data)?.message_id ?? asRecord(data)?.id);
 
+export const LARK_CHAT_DIRECTORY_LIST_FLAGS = ["--types", "p2p,group", "--sort", "active_time", "--page-size", "50"] as const;
 const RAW_LARK_ID_RE = /^(?:oc|om|omt|ou|on|cli)_[A-Za-z0-9._-]+$/i;
+const GENERIC_LARK_CHAT_PLACEHOLDER_RE =
+  /^(?:飞书|lark|feishu)?\s*(?:当前)?(?:私聊|单聊|群聊|群组|话题|会话|聊天|消息|chat|p2p|dm|direct\s*message|private\s*chat|group(?:\s*chat)?|topic|thread|conversation)$/iu;
+
+export const shortLarkDistinguisher = (raw: string): string => {
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i++) h = Math.imul(h ^ raw.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36).padStart(4, "0").slice(-4).toUpperCase();
+};
+
+export const isGenericLarkChatPlaceholder = (raw: string | undefined): boolean => {
+  const s = raw?.replace(/\s+/g, " ").trim();
+  return Boolean(s && !/\(#[A-Z0-9]{4}\)/.test(s) && GENERIC_LARK_CHAT_PLACEHOLDER_RE.test(s));
+};
+
 const cleanDisplayLabel = (raw: string | undefined, max: number): string | undefined => {
   const s = raw?.replace(/\s+/g, " ").trim();
   return s && !RAW_LARK_ID_RE.test(s) ? s.slice(0, max) : undefined;
+};
+const cleanUniqueChatLabel = (raw: string | undefined, max: number): string | undefined => {
+  const c = cleanDisplayLabel(raw, max);
+  return c && !isGenericLarkChatPlaceholder(c) ? c : undefined;
 };
 
 export interface LarkReplyTargetDisplay {
@@ -408,15 +427,21 @@ export interface LarkReplyTargetDisplay {
 }
 
 export function extractLarkReplyTargetDisplay(input: {
+  chatId?: string;
   dirEntry?: LarkChatSummary;
   targetMsg?: LarkImMessage;
   redact: (s: string) => string;
 }): LarkReplyTargetDisplay {
   const { dirEntry, targetMsg, redact } = input;
-  const chatName = cleanDisplayLabel(
-    targetMsg?.chatName ?? dirEntry?.name ?? targetMsg?.chatPartnerName,
-    80,
-  );
+  const effChatId = (input.chatId ?? targetMsg?.chatId ?? dirEntry?.chatId)?.trim() || undefined;
+  const uniqueName = cleanUniqueChatLabel(targetMsg?.chatName, 80)
+    ?? cleanUniqueChatLabel(dirEntry?.name, 80)
+    ?? cleanUniqueChatLabel(targetMsg?.chatPartnerName, 80);
+  const mode = targetMsg?.chatType ?? dirEntry?.chatMode;
+  const placeholderBase = cleanDisplayLabel(targetMsg?.chatName ?? dirEntry?.name, 70)
+    ?? (mode === "p2p" ? "私聊" : mode === "topic" ? "话题" : mode === "group" ? "群聊" : undefined);
+  const chatName = uniqueName
+    ?? (placeholderBase && effChatId ? `${placeholderBase} (#${shortLarkDistinguisher(effChatId)})` : undefined);
   const replyTargetSender = cleanDisplayLabel(
     targetMsg?.senderName ?? targetMsg?.chatPartnerName,
     60,
@@ -441,7 +466,7 @@ export async function fetchLarkReplyTargetDisplay(input: {
 }): Promise<LarkReplyTargetDisplay> {
   let dirEntry = input.cachedChat;
   if (!dirEntry) {
-    const chatRes = await input.runCli(larkImArgs(input.profile, "+chats-list", ["--page-size", "50"]), 8_000).catch(() => null);
+    const chatRes = await input.runCli(larkImArgs(input.profile, "+chat-list", [...LARK_CHAT_DIRECTORY_LIST_FLAGS], false), 8_000).catch(() => null);
     if (chatRes?.ok) dirEntry = extractChatDirectoryFromData(chatRes.data).chats.find((c) => c.chatId === input.chatId);
   }
   let targetMsg: LarkImMessage | undefined;
@@ -450,7 +475,7 @@ export async function fetchLarkReplyTargetDisplay(input: {
     targetMsg = mget?.ok ? extractImMessagesFromData(mget.data, { sourceOrder: "desc" }).messages.find((m) => m.messageId === input.replyTo) : undefined;
     if (targetMsg && targetMsg.chatId !== input.chatId) targetMsg = undefined;
   }
-  return extractLarkReplyTargetDisplay({ dirEntry, targetMsg, redact: input.redact });
+  return extractLarkReplyTargetDisplay({ chatId: input.chatId, dirEntry, targetMsg, redact: input.redact });
 }
 
 export async function verifyNoRecentSelfReplyBeforeSend(input: {
@@ -466,14 +491,62 @@ export async function verifyNoRecentSelfReplyBeforeSend(input: {
   nowMs: number;
 }): Promise<{ ok: true } | { ok: false; preDispatch: true; error: string }> {
   const { runCli, profile, chatId, threadId, replyTo, targetMsg, selfOpenId, sentMessageIds, pollIntervalMs, nowMs } = input;
+  if (!selfOpenId.trim()) {
+    return { ok: false, preDispatch: true, error: "发送前缺少已核验的本人飞书身份标识，为防重复外发已拒绝发送" };
+  }
   const recentWindowMs = Math.max(pollIntervalMs * 2, 180_000);
   const cutoffMs = nowMs - recentWindowMs;
   const maxPages = 5;
   let pageToken: string | undefined;
   let reachedCoverage = false;
   let latestInAt = 0;
-  const selfCandidates: LarkImMessage[] = [];
+  let effTarget = targetMsg;
+  const candidates: LarkImMessage[] = [];
   const seenIds = new Set<string>();
+
+  const checkCandidates = (finalPass: boolean): { ok: false; preDispatch: true; error: string } | undefined => {
+    const targetThread = threadId ?? effTarget?.threadId;
+    for (const m of candidates) {
+      const missingSender = !m.senderId?.trim();
+      const blockMsg = missingSender
+        ? "发送前飞书消息缺少发送者身份信息，无法排除本人已回复，已拒绝发送"
+        : "检测到你刚在飞书目标会话发送了回复，已拦截重复外发";
+      if (replyTo) {
+        if (m.messageId === replyTo) continue;
+        if (m.replyTo === replyTo) {
+          return { ok: false, preDispatch: true, error: blockMsg };
+        }
+        if (m.replyTo && m.replyTo !== replyTo) {
+          // Explicitly anchored to a different message B !== A: never falsely block A.
+          continue;
+        }
+        if (targetThread && m.threadId && m.threadId !== targetThread) continue;
+        if (!targetThread && m.threadId && m.threadId !== replyTo) continue;
+        if (effTarget?.occurredAt !== undefined) {
+          if (m.occurredAt === undefined) {
+            return { ok: false, preDispatch: true, error: "发送前无法核验飞书本人回复时间顺序，为防重复外发已拒绝发送" };
+          }
+          if (m.occurredAt > effTarget.occurredAt) {
+            return { ok: false, preDispatch: true, error: blockMsg };
+          }
+          if (m.occurredAt === effTarget.occurredAt) {
+            const tPos = parseLarkMessagePosition(effTarget.messagePosition);
+            const mPos = parseLarkMessagePosition(m.messagePosition);
+            if (tPos === undefined || mPos === undefined || mPos > tPos) {
+              return { ok: false, preDispatch: true, error: blockMsg };
+            }
+          }
+        } else if (finalPass) {
+          if (m.occurredAt === undefined || m.occurredAt >= cutoffMs || Boolean(threadId && m.threadId === threadId)) {
+            return { ok: false, preDispatch: true, error: blockMsg };
+          }
+        }
+      } else if (m.occurredAt === undefined || m.occurredAt >= cutoffMs || (latestInAt > 0 && m.occurredAt >= latestInAt)) {
+        return { ok: false, preDispatch: true, error: blockMsg };
+      }
+    }
+    return undefined;
+  };
 
   for (let page = 0; page < maxPages; page++) {
     const baseArgs = threadId
@@ -499,46 +572,27 @@ export async function verifyNoRecentSelfReplyBeforeSend(input: {
       if (seenIds.has(m.messageId)) continue;
       seenIds.add(m.messageId);
       if (m.occurredAt !== undefined && m.occurredAt < pageOldestAt) pageOldestAt = m.occurredAt;
-      if (replyTo && m.messageId === replyTo) sawTargetOnPage = true;
+      if (replyTo && m.messageId === replyTo) {
+        sawTargetOnPage = true;
+        effTarget ??= m;
+      }
       if (m.deleted || m.msgType === "system") continue;
-      if (m.senderId && m.senderId !== selfOpenId && m.occurredAt !== undefined) {
-        if (m.occurredAt > latestInAt) latestInAt = m.occurredAt;
-      } else if (m.senderId === selfOpenId && !sentMessageIds.has(m.messageId)) {
-        selfCandidates.push(m);
+      const cleanSender = m.senderId?.trim();
+      if (cleanSender && cleanSender !== selfOpenId) {
+        if (m.occurredAt !== undefined && m.occurredAt > latestInAt) latestInAt = m.occurredAt;
+      } else if ((!cleanSender || cleanSender === selfOpenId) && !sentMessageIds.has(m.messageId) && m.messageId !== replyTo) {
+        candidates.push(m);
       }
     }
 
-    for (const m of selfCandidates) {
-      if (replyTo) {
-        if (m.messageId === replyTo) continue;
-        if (m.replyTo === replyTo) {
-          return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
-        }
-        if (targetMsg?.occurredAt !== undefined) {
-          if (m.occurredAt === undefined) {
-            return { ok: false, preDispatch: true, error: "发送前无法核验飞书本人回复时间顺序，为防重复外发已拒绝发送" };
-          }
-          if (m.occurredAt > targetMsg.occurredAt) {
-            return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
-          }
-          if (m.occurredAt === targetMsg.occurredAt
-              && targetMsg.messagePosition && m.messagePosition
-              && Number(m.messagePosition) > Number(targetMsg.messagePosition)) {
-            return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
-          }
-        } else if (threadId && m.threadId === threadId) {
-          return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标话题发送了回复，已拦截重复外发" };
-        }
-      } else if (m.occurredAt === undefined || m.occurredAt >= cutoffMs || (latestInAt > 0 && m.occurredAt >= latestInAt)) {
-        return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
-      }
-    }
+    const immediateBlock = checkCandidates(false);
+    if (immediateBlock) return immediateBlock;
 
     if (sawTargetOnPage) {
       reachedCoverage = true;
       break;
     }
-    if (replyTo && targetMsg?.occurredAt !== undefined && pageOldestAt < targetMsg.occurredAt) {
+    if (replyTo && effTarget?.occurredAt !== undefined && pageOldestAt < effTarget.occurredAt) {
       reachedCoverage = true;
       break;
     }
@@ -555,6 +609,9 @@ export async function verifyNoRecentSelfReplyBeforeSend(input: {
     }
     pageToken = parsed.pageToken;
   }
+
+  const finalBlock = checkCandidates(true);
+  if (finalBlock) return finalBlock;
 
   if (!reachedCoverage) {
     return { ok: false, preDispatch: true, error: "发送前未能完整回溯至目标消息锚点，为防重复外发已拒绝发送" };

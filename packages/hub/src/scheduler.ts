@@ -483,6 +483,16 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           const isEvidenceReadable = typeof deps.uploads?.getUpload === "function"
             ? (assetId: string) => Boolean(deps.uploads.getUpload(assetId))
             : undefined;
+          const readEvidenceText = typeof deps.uploads?.getUpload === "function" && typeof deps.uploads?.readUploadBytes === "function"
+            ? (assetId: string) => {
+                const loaded = deps.uploads.getUpload(assetId);
+                if (!loaded || loaded.record.kind !== "file" || loaded.record.size > 65_536) return undefined;
+                try {
+                  const bytes = deps.uploads.readUploadBytes(loaded);
+                  return bytes.subarray(0, Math.min(bytes.length, 4096)).includes(0) ? undefined : bytes.toString("utf8");
+                } catch { return undefined; }
+              }
+            : undefined;
           t.verification = evaluateWorkVerification({
             ticket: t,
             report: finalReport,
@@ -491,6 +501,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             fileDeliveryFailed: hasFileDeliveryFail,
             diffError,
             isEvidenceReadable,
+            readEvidenceText,
             now,
           });
           if (ownerKey && t.originConversationId) {

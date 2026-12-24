@@ -454,10 +454,18 @@ export class MainBrainAcpRunner {
       a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
       const samePosture = (prev?.posture ?? P.mainBrainPostureForKind(client.kind)) === posture;
       const sameClient = !item.forceNewSession && Boolean(
-        prev && prev.clientId === client.id && prev.envId === client.envId
+        prev && prev.sessionId && prev.clientId === client.id && prev.envId === client.envId
         && prev.fingerprint === a.fingerprint && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION
         && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && samePosture,
       );
+      const wmSource = !a.detached && route.watermarks
+        && route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope
+        ? route.watermarks
+        : (prev && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope ? prev : undefined);
+      const sameScope = Boolean(wmSource);
+      const effPrevSynced = sameClient ? prev?.syncedThroughEntryId : wmSource?.syncedThroughEntryId;
+      const effPrevPubThrough = sameClient ? prev?.consumedPublicationThroughEntryId : wmSource?.consumedPublicationThroughEntryId;
+      const effPrevPubRefs = sameClient ? (prev?.consumedPublicationRefs ?? []) : (wmSource?.consumedPublicationRefs ?? []);
       prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId; a.capabilityHints = applyPiNativeMediaPatchCapabilities(client.kind, mb.modelId, client.capabilityHints);
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
@@ -485,6 +493,7 @@ export class MainBrainAcpRunner {
           return {
             deltaPrefix: "", replayedPublicationRefs: [] as string[], hasPrivateHealth: false,
             scannedThroughEntryId: undefined as number | undefined,
+            contiguousPubScannedThroughId: undefined as number | undefined,
             verifiedNoForegroundThroughId: undefined as number | undefined,
             firstSkippedUserId: undefined as number | undefined,
             firstSkippedPublicationId: undefined as number | undefined,
@@ -492,22 +501,26 @@ export class MainBrainAcpRunner {
             highestReplayedEntryId: undefined as number | undefined,
           };
         }
-        const tail = !sameClient || !prev?.syncedThroughEntryId;
-        const consumedPubRefsSet = new Set(sameClient ? (prev?.consumedPublicationRefs ?? []) : []);
+        const tail = !sameClient || !effPrevSynced;
+        const consumedPubRefsSet = new Set(effPrevPubRefs);
+        const isOwnAcpAsst = (e: D.EntryRecord) =>
+          D.AssistantEntry.is(e) && P.isMainBrainProviderId((e.model?.[0] as { provider?: unknown } | undefined)?.provider);
         const {
-          pageEntries, scannedThroughEntryId, verifiedNoForegroundThroughId,
+          pageEntries, scannedThroughEntryId, contiguousPubScannedThroughId, verifiedNoForegroundThroughId,
           unscannedForegroundMinId, unscannedPublicationMinId,
         } = await scanMainBrainDeltaEntries({
-          conv, cid, tail, sameClient, prev, projectScope, memoryScope: a.memoryScope,
+          conv, cid, tail, sameClient, prev, watermarks: wmSource, projectScope, memoryScope: a.memoryScope,
           inputEntryIds: a.inputEntryIds, consumedPubRefsSet,
           isPublicationEntry: (e) => ContentPublicationEntry.is(e),
+          isOwnMainBrainAssistantEntry: isOwnAcpAsst,
           applyMemoryScope: memoryScopedHistory, ctx: BG,
         });
         const delta = DS.buildMainBrainDeltaContext({
           conversationId: cid,
           consumedPublicationRefs: consumedPubRefsSet,
           alreadyConsumedEntryIds: prevOooIds.length ? new Set(prevOooIds) : undefined,
-          prevSyncedThroughEntryId: !prev || prev.projectScope === projectScope ? prev?.syncedThroughEntryId : undefined,
+          prevSyncedThroughEntryId: effPrevSynced,
+          prevConsumedPubThroughEntryId: effPrevPubThrough,
           unscannedForegroundMinId,
           unscannedPublicationMinId,
           handover: profile.scoped || route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
@@ -518,7 +531,11 @@ export class MainBrainAcpRunner {
         if (!sameClient && route.pending && route.pending.length) {
           delta.deltaPrefix += "\n尚未完成的任务（由原负责人继续处理）：" + route.pending.join("、");
         }
-        return { ...delta, scannedThroughEntryId, verifiedNoForegroundThroughId };
+        // Contiguously scanned range without any unkept foreground entry advances foreground cursor across 1,024+ pubs (MF-11).
+        const effVerifiedNoFg = scannedThroughEntryId !== undefined && (!delta.firstSkippedUserId || scannedThroughEntryId < delta.firstSkippedUserId)
+          ? Math.max(verifiedNoForegroundThroughId ?? 0, scannedThroughEntryId)
+          : verifiedNoForegroundThroughId;
+        return { ...delta, scannedThroughEntryId, contiguousPubScannedThroughId, verifiedNoForegroundThroughId: effVerifiedNoFg || undefined };
       };
       const query = items.map((s) => DS.stripVoiceDelegationScaffolding(s.promptText)).filter(Boolean).join("\n");
       const [convCtx, prefs, turnContext, ...prepped] = await Promise.all([
@@ -663,16 +680,16 @@ export class MainBrainAcpRunner {
       let sp: Promise<void> | undefined;
       while (a.steerChain !== sp) await (sp = a.steerChain);
       const syncedId = computeNextSyncedEntryId({
-        sameClient, isWake: a.isWake, prevSyncedThroughEntryId: prev?.syncedThroughEntryId, inputEntryIds: a.inputEntryIds,
+        sameClient, sameScope, isWake: a.isWake, prevSyncedThroughEntryId: effPrevSynced, inputEntryIds: a.inputEntryIds,
         fallbackInputEntryId: convCtx.fallbackInputEntryId, highestReplayedEntryId: convCtx.highestReplayedEntryId,
         verifiedNoForegroundThroughId: convCtx.verifiedNoForegroundThroughId,
         firstSkippedUserId: convCtx.firstSkippedUserId,
       });
       const pubWatermarks = computeNextConsumedPublications({
-        sameClient, conversationId: cid, isWake: a.isWake, inputEntryIds: a.inputEntryIds,
-        prevRefs: prev?.consumedPublicationRefs, prevThroughEntryId: prev?.consumedPublicationThroughEntryId,
+        sameClient, sameScope, conversationId: cid, isWake: a.isWake, inputEntryIds: a.inputEntryIds,
+        prevRefs: effPrevPubRefs, prevThroughEntryId: effPrevPubThrough,
         replayedRefs: convCtx.replayedPublicationRefs,
-        scannedThroughEntryId: convCtx.scannedThroughEntryId,
+        scannedThroughEntryId: convCtx.contiguousPubScannedThroughId,
         firstSkippedPublicationId: convCtx.firstSkippedPublicationId,
         wakeRefFn: wakeConsumptionRef,
       });

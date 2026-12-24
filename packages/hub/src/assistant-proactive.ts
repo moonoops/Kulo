@@ -32,7 +32,7 @@ import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import {
   admitEventReceipts, admitRules, claimEvents, commitProactiveWakeDirectOutcome,
   commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
-  reconcilePendingProactiveDeliveries, settleEventReceipts,
+  reconcilePendingProactiveDeliveries, settleEventReceipts, type VerifyProactiveSourceEventsFn,
 } from "./assistant-delivery.js";
 import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
@@ -262,7 +262,7 @@ export interface ProactiveWakeHost {
   recordSelfNotification?(body: string | undefined): void;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
   isRelayInFlight?: (convId: number, requestId: string) => boolean;
-  verifySourceEvents?: (ids: readonly string[], versions?: Readonly<Record<string, string>>) => Promise<boolean>;
+  verifySourceEvents?: VerifyProactiveSourceEventsFn;
   now?: () => number; cooldownMs?: number; fallbackTimeoutMs?: number; postDoneGraceMs?: number;
 }
 export interface ExecuteProactiveWakeInput {
@@ -564,13 +564,17 @@ export class AssistantProactiveWakeService {
             .filter((e) => typeof e.id === "string" && e.id.length > 0 && typeof e.eventVersion === "string" && e.eventVersion.length > 0)
             .map((e) => [e.id, e.eventVersion] as const);
           const sourceEventVersions = versionPairs.length ? Object.fromEntries(versionPairs) : undefined;
+          const epochPairs = input.events
+            .filter((e) => typeof e.id === "string" && e.id.length > 0 && typeof e.sourceEpoch === "string" && e.sourceEpoch.length > 0)
+            .map((e) => [e.id, e.sourceEpoch!] as const);
+          const sourceEpochs = epochPairs.length ? Object.fromEntries(epochPairs) : undefined;
           if (paused || failedInbox) {
             await settleEventReceipts(tx, input.receiptKeys, ts, ruleIds, wakeId);
             await admitProactiveDeliveryInTx(tx, {
               wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
               sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
               isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-              preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
+              preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, sourceEpochs, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
               reviewOutcome: "blocked", disposition: "deliver",
               deliveryStatus: track === "requested" ? "owed" : "published",
               notificationPending: true, notificationId,
@@ -598,7 +602,7 @@ export class AssistantProactiveWakeService {
             wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
             sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
             isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-            preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, receiptKeys: input.receiptKeys,
+            preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, sourceEpochs, receiptKeys: input.receiptKeys,
             submissionId: submissionId !== undefined ? Number(submissionId) : undefined,
             requestId: `kulo:assistant-wake:${wakeId}`, contextOnly: contextOnly || undefined,
             ...(submissionId === undefined ? {
@@ -825,7 +829,7 @@ export class AssistantProactiveWakeService {
         wakeId: p.wakeId, conversationId: p.convId, submissionId: Number(p.submissionId),
         requestId, contextOnly: Boolean(p.turnDone),
       }, { timedOut });
-      if (this.#closed) return;
+      if (this.#closed || outcome.kind === "in_flight") return;
       if (outcome.kind === "silent_decided" || outcome.kind === "published") {
         return commitProactiveWakeDirectOutcome(this.#host.harness, {
           recKey: p.recKey, wakeId: p.wakeId, kind: outcome.kind, reason: outcome.reason,

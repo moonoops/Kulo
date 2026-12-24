@@ -166,6 +166,12 @@ function areRecordedRulesStillAuthorized(
   return true;
 }
 
+export type VerifyProactiveSourceEventsFn = (
+  ids: readonly string[],
+  versions?: Readonly<Record<string, string>>,
+  context?: Readonly<Pick<ProactiveDeliveryRecord, "sourceApp" | "situationKey" | "ruleIds" | "target" | "sourceEpochs">>,
+) => Promise<boolean>;
+
 export async function commitProactiveWakeFailureOrCompensation(
   harness: Harness,
   p: {
@@ -174,7 +180,7 @@ export async function commitProactiveWakeFailureOrCompensation(
     receiptKeys?: readonly string[]; ruleIds: readonly string[];
     reviewOutcome: "failed" | "uncertain"; reason: string; wakeEntryId?: number;
     skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
-    verifySourceEvents?: (ids: readonly string[], versions?: Readonly<Record<string, string>>) => Promise<boolean>;
+    verifySourceEvents?: VerifyProactiveSourceEventsFn;
     ensureCardOnRecovery?: { situationKey: string; sourceApp: string; sourceLabel: string };
     now: () => number;
   },
@@ -191,26 +197,28 @@ export async function commitProactiveWakeFailureOrCompensation(
     }, ctx);
     return { shouldNotify: false };
   }
-  if (p.verifySourceEvents) {
-    const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
-    if (preRec?.sourceEventIds?.length) {
-      const eventsOk = await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions).catch(() => false);
-      if (!eventsOk) {
-        await harness.commit(async (tx) => {
-          const ts = p.now();
-          const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
-          if (cur) {
-            cur.title = "[已删除]";
-            cur.summary = "";
-          }
-          await settleProactiveDeliveryInTx(tx, p.recKey, {
-            reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-            outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-          });
-          await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
-        }, ctx);
-        return { shouldNotify: false };
-      }
+  const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
+  if (preRec?.reviewOutcome === "cancelled") {
+    await harness.commit((tx) => settleEventReceipts(tx, p.receiptKeys ?? preRec.receiptKeys, p.now(), p.ruleIds, p.wakeId), ctx);
+    return { shouldNotify: false };
+  }
+  if (p.verifySourceEvents && preRec?.sourceEventIds?.length) {
+    const eventsOk = await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions, preRec).catch(() => false);
+    if (!eventsOk) {
+      await harness.commit(async (tx) => {
+        const ts = p.now();
+        const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+        if (cur) {
+          cur.title = "[已删除]";
+          cur.summary = "";
+        }
+        await settleProactiveDeliveryInTx(tx, p.recKey, {
+          reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
+          outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
+        });
+        await settleEventReceipts(tx, p.receiptKeys ?? cur?.receiptKeys, ts, p.ruleIds, p.wakeId);
+      }, ctx);
+      return { shouldNotify: false };
     }
   }
   if (p.allowCompensation && !(await p.allowCompensation().catch(() => false))) {
@@ -228,8 +236,24 @@ export async function commitProactiveWakeFailureOrCompensation(
     const doc = await tx.doc(AssistantDoc), state = await tx.doc(KuloStateDoc), ts = p.now();
     ensureAssistantState(doc);
     const curRec = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
-    if (!curRec || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
+    if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
+      if (curRec?.reviewOutcome === "cancelled") {
+        await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
+      }
       return { shouldNotify: false };
+    }
+    if (p.verifySourceEvents && curRec.sourceEventIds?.length) {
+      const stillOk = await p.verifySourceEvents(curRec.sourceEventIds, curRec.sourceEventVersions, curRec).catch(() => false);
+      if (!stillOk) {
+        curRec.title = "[已删除]";
+        curRec.summary = "";
+        await settleProactiveDeliveryInTx(tx, p.recKey, {
+          reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
+          outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
+        });
+        await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
+        return { shouldNotify: false };
+      }
     }
     const topic = state.topics?.[p.topicId];
     const mappedTopic = state.conversationToTopic?.[String(curRec.conversationId)] ?? "root";
@@ -265,7 +289,8 @@ export async function commitProactiveWakeFailureOrCompensation(
       upsertAssistantCardInDoc(doc, {
         situationId: p.situationId, situationKey: cardSeed.situationKey, kind: "alert",
         sourceApp: cardSeed.sourceApp, sourceLabel: cardSeed.sourceLabel,
-        title: p.title, summary: p.summary, linkedTopicId: p.topicId === "root" ? undefined : p.topicId, now: ts,
+        title: curRec.title || p.title, summary: curRec.summary || p.summary,
+        linkedTopicId: p.topicId === "root" ? undefined : p.topicId, now: ts,
       });
       itemsChanged = { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) };
     }
@@ -338,8 +363,8 @@ export async function reconcilePendingProactiveDeliveries(
       allowInFlight: true,
       isContextOnlyInFlight: hooks.isContextOnlyInFlight ? () => hooks.isContextOnlyInFlight!(rec) : undefined,
     }, ctx);
-    if (outcome.kind === "in_flight" && rec.submissionId !== undefined) {
-      hooks.onInFlight(rec);
+    if (outcome.kind === "in_flight") {
+      if (rec.submissionId !== undefined) hooks.onInFlight(rec);
       continue;
     }
     if (outcome.kind === "silent_decided" || outcome.kind === "published") {

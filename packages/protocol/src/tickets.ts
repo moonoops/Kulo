@@ -236,7 +236,12 @@ export interface TicketRecord {
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];
   supersedes?: string[]; originTopicId?: string; originConversationId?: number; finalRelayPending?: boolean;
-  finalRelay?: { runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld"; combined?: { ticketId: string; key: string }[]; readKey?: string; viewKey?: string };
+  finalRelay?: {
+    runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld";
+    combined?: { ticketId: string; runEpoch?: number; deliverableRevision?: string; key: string }[];
+    combinedPrimary?: { ticketId: string; runEpoch: number; requestId: string };
+    readKey?: string; viewKey?: string;
+  };
   relayOwnerKey?: string; originProjectId?: string | null;
   projectId?: string; projectRevision?: number; directoryId?: string; grantRevision?: number;
   waiting?: TicketWait; queuedAt?: number; cleanupPending?: boolean; resumePrompt?: string;

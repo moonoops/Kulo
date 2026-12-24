@@ -6,7 +6,7 @@ import type { MainBrainRunnerDeps, MainBrainSettingsSlice } from "./main-brain-a
 import * as DS from "./main-brain-delta-sync.js";
 import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { MainBrainScopeError } from "./main-brain-scope.js";
-import { isDetachedOwner, getMainBrainBinding } from "./main-brain-state.js";
+import { getMainBrainBinding, getMainBrainWatermarks, isDetachedOwner } from "./main-brain-state.js";
 import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspacePrompt } from "./workspace-context.js";
@@ -26,6 +26,7 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     const route = owner ?? current;
     const detached = isDetachedOwner(cid, current, owner);
     const prev = route && await getMainBrainBinding(tx, cid, route);
+    const watermarks = !detached ? await getMainBrainWatermarks(tx, cid) : undefined;
     const pending = !detached && !requestId && topic && Object.values(st.tickets ?? {})
       .filter(t => t.originConversationId === cid && t.projectId === (topic.projectId ?? undefined) && isTicketUnfinished(t))
       .slice(0, 4).map(t => t.id);
@@ -34,7 +35,7 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     if (workspace.author && st.workspaceReplies?.[String(cid)]?.author.id === workspace.author.id) {
       workspace.author = st.workspaceReplies[String(cid)]!.author;
     }
-    return cloneDurable({ mb: route?.mainBrain, workspace, prev, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
+    return cloneDurable({ mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }
 
