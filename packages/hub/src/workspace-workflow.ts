@@ -1,23 +1,35 @@
-import type { EntryId, Tx } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import {
+  AssistantEntry, ToolResultEntry, UserEntry,
+  type ConversationId, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
+} from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { capturedAgentIntent } from "./agent-routing.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
+import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { sourceProof } from "./recurring-lark.js";
 import { selectedSteps, type ApprovedWork, type RecurringRun } from "./recurring-plan.js";
-import { isWorkerRelayOriginCurrent, workerRelayKey } from "./scheduler-relay.js";
+import { isWorkerRelayOriginCurrent, recordAssistantReview, recordTicketDeliveryInTx, workerRelayKey } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { isOrchestratorConversation, recordProcessedCommand, type KuloDurableState } from "./state.js";
+import {
+  CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, recordProcessedCommand,
+  transitionTicketStatus, WorkerRelayEntry, type KuloDurableState,
+} from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { captureDelegation } from "./ticket-delegation.js";
-import { isWinPath, pathApiFor, setTicketExecModeInTx } from "./ticket-dispatch.js";
+import { bindDispatchedAttachments, isWinPath, pathApiFor, setTicketExecModeInTx, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
+import type { KuloUploadStore } from "./uploads.js";
 import {
-  assertAuthorizationCapableSource,
+  freezeTicketAcceptance,
+  isDeferredReviewReply,
+  isTicketDeliverablePublished,
   isVerificationAcceptedForCurrentTicket,
   sanitizeUntrustedDeliverableText,
 } from "./work-verification.js";
@@ -66,6 +78,16 @@ function sameRequest(st: State, cid: number, m: Member) {
     && t.memberExecution.mode === "delegated" && !t.parentTicketId && !t.closure);
 }
 
+function relayKeyMatchesTicket(t: Ticket, expectedKey?: string): boolean {
+  const receipt = t.finalRelay;
+  if (!receipt || receipt.runEpoch !== t.runEpoch) return false;
+  const liveKey = workerRelayKey(t);
+  const validLive = receipt.key === liveKey || (receipt.viewKey !== undefined && receipt.viewKey === liveKey);
+  if (!validLive) return false;
+  if (expectedKey === undefined) return true;
+  return expectedKey === receipt.key || (receipt.viewKey !== undefined && expectedKey === receipt.viewKey);
+}
+
 // Only final deliverables of the explicitly preceding steps cross this boundary.
 // Re-check the source in the same commit that admits the dependent ticket.
 export function assignmentInputs(st: State, cid: number, m: Member, intent?: P.AgentDispatchIntent) {
@@ -78,7 +100,7 @@ export function assignmentInputs(st: State, cid: number, m: Member, intent?: P.A
     const t = tasks.find(entry => entry.memberExecution!.memberId === id);
     const r = t?.latestReport;
     if (!t || t.status !== "ready" || r?.state !== "ready" || r.readOnlyViolation || !isVerificationAcceptedForCurrentTicket(t) ||
-        !t.finalRelay || t.finalRelay.key !== workerRelayKey(t) || t.finalRelay.state === "withheld") {
+        !t.finalRelay || !relayKeyMatchesTicket(t) || t.finalRelay.state === "withheld") {
       throw new KuloHttpError(409, "assignment_prerequisite", "上一步的成果未通过验收或已撤销。");
     }
     const rawDeliverable = (r.deliverable ?? r.summary)?.slice(0, 8000);
@@ -116,7 +138,9 @@ export async function collectAssignmentResults(tx: Tx, st: State, current: Ticke
 
 export interface SequentialAdvanceHost {
   envManager: Partial<Pick<EnvManager, "getEnvDescriptor" | "isLocalEnv" | "localEnvId" | "getExecutionTrustMode" | "pickDefaultWorkerEnvId">>;
+  uploads?: Partial<Pick<KuloUploadStore, "getUpload" | "canReadUpload" | "bindAttachments">>;
   redact?: (text: string) => string;
+  allowUnreviewed?: boolean;
   spawnNextWorkerTaskInTx: (
     tx: Tx,
     draft: { ticketId: string; originConversationId: number; runEpoch: number; attachmentIds?: string[] },
@@ -127,18 +151,53 @@ export type PreparedSequentialAdvanceOutcome =
   | { kind: "none" }
   | { kind: "already_claimed"; ticketId: string }
   | { kind: "blocked"; reason: string }
-  | { kind: "ready"; ticketId: string; memberName: string; commitInTx: () => Promise<P.TicketRecord> };
+  | { kind: "ready"; ticketId: string; memberName: string; commitInTx: () => Promise<{ ticket: P.TicketRecord; abortedTaskIds: number[] }> };
 
 export type SequentialAdvanceOutcome =
   | { kind: "none" }
   | { kind: "already_claimed"; ticketId: string }
-  | { kind: "advanced"; ticket: P.TicketRecord }
+  | { kind: "advanced"; ticket: P.TicketRecord; abortedTaskIds?: number[] }
   | { kind: "blocked"; reason: string };
 
 const slugTitle = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28) || "task";
 
-export function sequentialStageCommandId(originConvId: number, sourceEntryId: number, memberId: string): string {
-  return `relay-advance:${originConvId}:${sourceEntryId}:${memberId}`;
+export function sequentialStageCommandId(
+  originConvId: number,
+  sourceEntryId: number,
+  memberId: string,
+  priorRunEpoch = 1,
+): string {
+  const base = `relay-advance:${originConvId}:${sourceEntryId}:${memberId}`;
+  return priorRunEpoch > 1 ? `${base}:e${priorRunEpoch}` : base;
+}
+
+export async function inspectNextSequentialStageInTx(
+  tx: Tx,
+  current: Ticket,
+): Promise<{ kind: "none" } | { kind: "blocked"; reason: string } | { kind: "next"; memberId: string; memberName: string }> {
+  const m = current.memberExecution;
+  const cid = current.originConversationId;
+  if (!m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
+    return { kind: "none" };
+  }
+  const sourceEntry = await tx.entry(m.sourceEntryId as EntryId);
+  if (!sourceEntry || Number(sourceEntry.conversationId) !== cid) return { kind: "none" };
+  const entryData = asRecord(sourceEntry.data);
+  const intent = capturedAgentIntent(entryData?.agentDispatchIntent);
+  if (!intent?.sequential || intent.targets.length < 2) return { kind: "none" };
+  const stepIds = intent.targets.map((t) => t.agentId).filter((id): id is string => Boolean(id));
+  const idx = stepIds.indexOf(m.memberId);
+  if (idx < 0 || idx + 1 >= stepIds.length) return { kind: "none" };
+  if (
+    sourceEntry.kind !== "kulo.user"
+    || String(entryData?.requestId ?? "").startsWith("kulo:")
+    || (typeof entryData?.text === "string" && entryData.text.startsWith('{"type":"kulo.ui.action"'))
+  ) {
+    return { kind: "blocked", reason: "原始请求非本人直接授权消息，禁止自动推进下一阶段。" };
+  }
+  const nextMemberId = stepIds[idx + 1]!;
+  const nextName = intent.targets[idx + 1]?.name ?? nextMemberId;
+  return { kind: "next", memberId: nextMemberId, memberName: nextName };
 }
 
 export async function prepareSequentialAssignmentAdvanceInTx(
@@ -149,43 +208,58 @@ export async function prepareSequentialAssignmentAdvanceInTx(
   host: SequentialAdvanceHost,
   now = Date.now(),
 ): Promise<PreparedSequentialAdvanceOutcome> {
-  const m = current.memberExecution;
-  const cid = current.originConversationId;
-  if (!m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
-    return { kind: "none" };
-  }
-  const sourceEntry = await tx.entry(m.sourceEntryId as EntryId);
-  if (!sourceEntry || Number(sourceEntry.conversationId) !== cid) {
-    return { kind: "blocked", reason: "原始用户授权消息已不存在，停止自动推进。" };
-  }
-  const entryData = asRecord(sourceEntry.data);
-  if (sourceEntry.kind !== "kulo.user" || String(entryData?.requestId ?? "").startsWith("kulo:")) {
-    assertAuthorizationCapableSource("worker_report", "推进下一成员阶段");
-  }
-  assertAuthorizationCapableSource("user_entry", "推进下一成员阶段");
-
-  const intent = capturedAgentIntent(entryData?.agentDispatchIntent);
-  if (!intent?.sequential || intent.targets.length < 2) return { kind: "none" };
-  const stepIds = intent.targets.map((t) => t.agentId).filter((id): id is string => Boolean(id));
-  const idx = stepIds.indexOf(m.memberId);
-  if (idx < 0 || idx + 1 >= stepIds.length) return { kind: "none" };
-
-  const nextMemberId = stepIds[idx + 1]!;
-  const claimId = sequentialStageCommandId(cid, m.sourceEntryId, nextMemberId);
-  const existingId = st.commandIndex[claimId]
-    ?? st.processedCommands?.[claimId]?.ticketId
-    ?? sameRequest(st, cid, m).find((t) => t.memberExecution?.memberId === nextMemberId)?.id;
-  if (existingId) return { kind: "already_claimed", ticketId: existingId };
-
-  if (!isVerificationAcceptedForCurrentTicket(current)) {
-    return { kind: "blocked", reason: current.verification?.summary ?? "前序阶段未通过结构化验收，暂不推进下一成员阶段。" };
-  }
-  if (workerRelayKey(current) !== relayKey || current.finalRelay?.key !== relayKey || !await isWorkerRelayOriginCurrent(tx, current)) {
-    return { kind: "blocked", reason: "原始委托授权或回传凭据已变更，停止自动推进。" };
-  }
-
   const redact = (v: string) => host.redact?.(v) ?? v;
   try {
+    const m = current.memberExecution;
+    const cid = current.originConversationId;
+    if (!m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
+      return { kind: "none" };
+    }
+    const sourceEntry = await tx.entry(m.sourceEntryId as EntryId);
+    if (!sourceEntry || Number(sourceEntry.conversationId) !== cid) {
+      return { kind: "none" };
+    }
+    const entryData = asRecord(sourceEntry.data);
+    const intent = capturedAgentIntent(entryData?.agentDispatchIntent);
+    if (!intent?.sequential || intent.targets.length < 2) return { kind: "none" };
+    const stepIds = intent.targets.map((t) => t.agentId).filter((id): id is string => Boolean(id));
+    const idx = stepIds.indexOf(m.memberId);
+    if (idx < 0 || idx + 1 >= stepIds.length) return { kind: "none" };
+
+    if (
+      sourceEntry.kind !== "kulo.user"
+      || String(entryData?.requestId ?? "").startsWith("kulo:")
+      || (typeof entryData?.text === "string" && entryData.text.startsWith('{"type":"kulo.ui.action"'))
+    ) {
+      return { kind: "blocked", reason: "推进下一成员阶段必须源自用户本人直接指令，不可信来源不能产生授权。" };
+    }
+
+    if (current.wakePending || current.resumePrompt || current.activeTaskId !== undefined) {
+      return { kind: "blocked", reason: "前序阶段仍有运行中或待执行的补充要求，暂不推进下一成员阶段。" };
+    }
+    if (!host.allowUnreviewed && current.delegation && current.delegation.review?.runEpoch !== current.runEpoch) {
+      return { kind: "blocked", reason: "等待主脑完成前序阶段复核后再自动推进下一成员阶段。" };
+    }
+
+    const nextMemberId = stepIds[idx + 1]!;
+    const claimId = sequentialStageCommandId(cid, m.sourceEntryId, nextMemberId, current.runEpoch);
+    const staleNextTickets = sameRequest(st, cid, m).filter((t) =>
+      t.memberExecution?.memberId === nextMemberId
+      && (t.memberExecution.prerequisites?.some((ref) => ref.ticketId === current.id && ref.runEpoch < current.runEpoch) ?? false),
+    );
+    const staleIds = new Set(staleNextTickets.map((t) => t.id));
+    const activeExisting = sameRequest(st, cid, m).find((t) => t.memberExecution?.memberId === nextMemberId && !staleIds.has(t.id));
+    const indexedId = st.commandIndex[claimId] ?? st.processedCommands?.[claimId]?.ticketId;
+    const existingId = (indexedId && !staleIds.has(indexedId) ? indexedId : undefined) ?? activeExisting?.id;
+    if (existingId) return { kind: "already_claimed", ticketId: existingId };
+
+    if (!isVerificationAcceptedForCurrentTicket(current)) {
+      return { kind: "blocked", reason: current.verification?.summary ?? "前序阶段未通过结构化验收，暂不推进下一成员阶段。" };
+    }
+    if (!relayKeyMatchesTicket(current, relayKey) || !await isWorkerRelayOriginCurrent(tx, current)) {
+      return { kind: "blocked", reason: "原始委托授权或回传凭据已变更，停止自动推进。" };
+    }
+
     const [settings, projectsDoc, curSet, memDoc] = await Promise.all([
       tx.doc(KuloSettingsDoc), tx.doc(KuloProjectsDoc), tx.doc(SettingsAssistantDoc), tx.doc(BuiltinMemoryDoc),
     ]);
@@ -208,7 +282,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
     const scope = current.projectId ? current.scope : "按用户原始授权完成本成员负责阶段";
     const dispatchSource = { entryId: m.sourceEntryId, input: sourceEntry, intent, continuing: false };
     const nextParams: Parameters<typeof resolveWorkspaceExecutor>[3] = {
-      commandId: claimId, title, goal, scope, memberId: nextMemberId,
+      commandId: claimId, title, goal, scope, acceptance: current.acceptance, memberId: nextMemberId,
       projectId: current.projectId, originConversationId: cid,
     };
     const resolved = resolveWorkspaceExecutor(
@@ -216,8 +290,15 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       Boolean(memDoc.enabled && !memDoc.unverifiedReplica && !memDoc.pendingRevokeAll),
       sourceText, undefined, Boolean(memDoc.unverifiedReplica),
     );
-    assertWorkspaceDispatchOrder(st, cid, m.sourceEntryId, nextMemberId, intent);
-    const priorSteps = assignmentInputs(st, cid, resolved.memberExecution, intent);
+    const viewWithoutStale = staleIds.size
+      ? {
+          ...st,
+          tickets: Object.fromEntries(Object.entries(st.tickets).map(([id, tk]) =>
+            staleIds.has(id) ? [id, { ...tk, status: "closed" as const, closure: { kind: "obsolete" as const, reason: "前序阶段已返工更新", at: now } }] : [id, tk])),
+        }
+      : st;
+    assertWorkspaceDispatchOrder(viewWithoutStale, cid, m.sourceEntryId, nextMemberId, intent);
+    const priorSteps = assignmentInputs(viewWithoutStale, cid, resolved.memberExecution, intent);
     for (const ref of priorSteps?.refs ?? []) {
       const priorTicket = st.tickets[ref.ticketId];
       if (!priorTicket || !await isWorkerRelayOriginCurrent(tx, priorTicket)) {
@@ -247,10 +328,52 @@ export async function prepareSequentialAssignmentAdvanceInTx(
         : proj
           ? proj.deviceId
           : (liveTopic?.targetDeviceId || (getEnv(current.envId)?.online ? current.envId : fallbackEnv));
+    const fixedTargetId = liveTopic?.targetDeviceId;
+    if (fixedTargetId && !isHubRemote) {
+      const fixedDesc = getEnv(fixedTargetId);
+      if (fixedDesc?.executionKind === "native-device") {
+        throw new KuloHttpError(403, "target_device_conflict", "下一阶段任务必须使用当前会话明确选择的手机，当前成员不匹配。");
+      }
+      if (!proj && targetEnvId !== fixedTargetId) {
+        throw new KuloHttpError(403, "target_device_conflict", "任务必须使用当前会话明确选择的电脑。");
+      }
+    }
     const targetDesc = getEnv(targetEnvId);
     if (!isHubRemote && typeof host.envManager.getEnvDescriptor === "function" && !targetDesc?.online) {
       throw new KuloHttpError(409, "agent_device_offline", "下一阶段成员的执行设备已离线。");
     }
+    if (!isHubRemote && targetDesc?.executionKind === "native-device") {
+      throw new KuloHttpError(400, "execution_domain_mismatch", "电脑执行阶段不能派发到原生手机节点。");
+    }
+
+    const atts = priorSteps?.files ?? [];
+    if (atts.length > 16) {
+      throw new KuloHttpError(400, "invalid_attachments", "前序阶段附件数量超过派单上限。");
+    }
+    if (atts.length && typeof host.uploads?.getUpload === "function") {
+      const originTopicId = current.originTopicId ?? mappedTopicId ?? "root";
+      const allowedScopes = new Set<string>([`conversation:${cid}`]);
+      for (const ex of Object.values(st.tickets)) {
+        if (ex.originConversationId === cid && (ex.originTopicId ?? "root") === originTopicId) {
+          allowedScopes.add(`ticket:${ex.id}`);
+          allowedScopes.add(`conversation:${ex.workerConversationId}`);
+        }
+      }
+      for (const attId of atts) {
+        const loaded = host.uploads.getUpload(attId);
+        if (!loaded) {
+          throw new KuloHttpError(404, "attachment_not_found", `前序阶段附件 '${attId}' 不存在或已失效。`);
+        }
+        if (loaded.record.internalOnly) {
+          throw new KuloHttpError(403, "internal_overflow_asset_not_dispatchable", "内部工具溢出资产不可转发给下一阶段后台任务。");
+        }
+        if (typeof host.uploads.canReadUpload === "function"
+            && !host.uploads.canReadUpload(attId, `agent:${cid}`, (s) => allowedScopes.has(s))) {
+          throw new KuloHttpError(403, "attachment_forbidden", "当前对话无权将该前序附件传递给下一阶段后台任务。");
+        }
+      }
+    }
+
     const mb = resolved.memberExecution.assistant.mainBrain;
     const modelRequirement = mb && extBind?.kind === "codex"
       ? memberModelProof(settings.externalClients?.[mb.clientId!], mb, targetDesc)
@@ -275,7 +398,6 @@ export async function prepareSequentialAssignmentAdvanceInTx(
     const scratchRoot = proj?.scratchRoot ?? `${cleanRoot}${sep}scratch`;
     const workspaceDir = isHubRemote ? "" : (proj?.workspaceDir || `${cleanRoot}${sep}table${sep}${ticketId}-${slugTitle(title)}`);
     const scratchDir = isHubRemote || resolved.memberExecution.previewOnly ? undefined : `${scratchRoot}${sep}${ticketId}`;
-    const atts = priorSteps?.files ?? [];
 
     const draft: P.TicketRecord = compact({
       id: ticketId,
@@ -284,6 +406,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       title,
       goal,
       scope,
+      acceptance: current.acceptance,
       contextSummary: priorSteps?.text?.slice(0, 16_000),
       inputAttachmentIds: atts.length ? [...atts] : undefined,
       role: resolved.memberExecution.memberId,
@@ -329,6 +452,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       originProjectId: liveTopic?.projectId ?? null,
       workerConversationId: 0,
     });
+    freezeTicketAcceptance(draft);
 
     // Capture delegation during the read phase before any table write occurs in pi-durable.
     await captureDelegation(
@@ -344,6 +468,18 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       ticketId,
       memberName: resolved.memberExecution.name,
       commitInTx: async () => {
+        const abortedTaskIds: number[] = [];
+        for (const stale of staleNextTickets) {
+          const liveStale = st.tickets[stale.id];
+          if (!liveStale || liveStale.status === "closed") continue;
+          if (liveStale.activeTaskId !== undefined) {
+            abortedTaskIds.push(liveStale.activeTaskId);
+            delete liveStale.activeTaskId;
+          }
+          transitionTicketStatus(liveStale, "closed", now);
+          liveStale.closure = { kind: "obsolete", reason: "前序阶段已返工进入新轮次，旧阶段认领已作废", at: now };
+          liveStale.updatedAt = now;
+        }
         const worker = await tx.createConversation({ ownership: { kind: "ownerless" } });
         const nextTaskId = await host.spawnNextWorkerTaskInTx(tx, {
           ticketId, originConversationId: cid, runEpoch: 1, attachmentIds: atts.length ? [...atts] : undefined,
@@ -353,13 +489,14 @@ export async function prepareSequentialAssignmentAdvanceInTx(
           workerConversationId: Number(worker.id),
           activeTaskId: Number(nextTaskId),
         };
+        freezeTicketAcceptance(created);
         st.nextTicketNumber = Math.max(st.nextTicketNumber, reservedNumber + 1);
         st.tickets[created.id] = created;
         st.commandIndex[created.commandId] = created.id;
         st.conversationToTicket[String(worker.id)] = created.id;
         recordProcessedCommand(st, claimId, created.id, `relay_advance:${relayKey}`);
         setTicketExecModeInTx(st, created.id, 1, effExecMode);
-        return cloneDurable(created);
+        return { ticket: cloneDurable(created), abortedTaskIds };
       },
     };
   } catch (err) {
@@ -378,5 +515,195 @@ export async function advanceSequentialAssignmentInTx(
 ): Promise<SequentialAdvanceOutcome> {
   const prepared = await prepareSequentialAssignmentAdvanceInTx(tx, st, current, relayKey, host, now);
   if (prepared.kind !== "ready") return prepared;
-  return { kind: "advanced", ticket: await prepared.commitInTx() };
+  const committed = await prepared.commitInTx();
+  return { kind: "advanced", ticket: committed.ticket, abortedTaskIds: committed.abortedTaskIds };
+}
+
+export interface RegisteredSettlementHost {
+  envManager: SequentialAdvanceHost["envManager"];
+  uploads?: KuloUploadStore;
+  redact?: (text: string) => string;
+  runtimeGates?: Pick<HubRuntimeGates, "resumeIfNotRecovering" | "broadcastTickets" | "isClosed">;
+  workerTicketTask?: Parameters<typeof spawnWorkerTaskInTx>[1];
+}
+
+const settlementHosts = new WeakMap<Harness, RegisteredSettlementHost>();
+
+export function registerPostTurnSettlementHost(harness: Harness, host: RegisteredSettlementHost): void {
+  settlementHosts.set(harness, host);
+}
+
+export function getRegisteredSettlementHost(harness: Harness): RegisteredSettlementHost | undefined {
+  return settlementHosts.get(harness);
+}
+
+function extractVisibleAssistantText(e: EntryRecord): string | undefined {
+  if (!AssistantEntry.is(e)) return undefined;
+  const d = asRecord(e.data);
+  if (d?.detachedReview || d?.memberUpdate) return undefined;
+  const hasToolCall = e.model?.some((m) =>
+    m.role === "assistant" && Array.isArray(m.content) && m.content.some((p) => p.type === "toolCall"),
+  );
+  if (hasToolCall) return undefined;
+  const parts: string[] = [];
+  for (const m of e.model ?? []) {
+    if (m.role !== "assistant") continue;
+    if (typeof m.content === "string") parts.push(m.content);
+    else if (Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p.type === "text" && typeof p.text === "string") parts.push(p.text);
+      }
+    }
+  }
+  const text = parts.join("\n").trim();
+  return text && text !== "[COORDINATOR_OK]" ? text : undefined;
+}
+
+export async function settleConversationTicketDeliveries(
+  harness: Harness,
+  conversationId: number,
+  ctx: Context = BACKGROUND_CONTEXT,
+): Promise<{ deliveredTicketIds: string[]; advancedTicketIds: string[] }> {
+  const reg = settlementHosts.get(harness);
+  const committed = await harness.commit(async (tx) => {
+    const st = await tx.doc(KuloStateDoc);
+    const candidates = Object.values(st.tickets).filter((t) =>
+      t.originConversationId === conversationId && t.status === "ready" && Boolean(t.delegation && t.finalRelay),
+    );
+    if (!candidates.length) {
+      return { deliveredIds: [] as string[], advanced: [] as P.TicketRecord[], abortedTaskIds: [] as number[], changed: false };
+    }
+    const page = await tx.scanEntries({ conversationId: conversationId as ConversationId, order: "descending" }, 80);
+    const entriesAsc = [...page.items].reverse();
+    const visiblePubs: Array<{ id: number; kind: "assistant" | "publication"; text?: string; relayIds: ReadonlySet<string> }> = [];
+    for (const e of entriesAsc) {
+      const text = extractVisibleAssistantText(e);
+      if (text !== undefined) {
+        const rawIds = asRecord(e.data)?.relayRequestIds;
+        const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
+        visiblePubs.push({ id: Number(e.id), kind: "assistant", text, relayIds });
+      } else if (e.kind === "kulo.content_publication") {
+        visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set() });
+      }
+    }
+    if (!visiblePubs.length) {
+      return { deliveredIds: [] as string[], advanced: [] as P.TicketRecord[], abortedTaskIds: [] as number[], changed: false };
+    }
+
+    const deliveredIds: string[] = [];
+    const advanced: P.TicketRecord[] = [];
+    const abortedTaskIds: number[] = [];
+    let changed = false;
+    const now = Date.now();
+
+    for (const t of candidates) {
+      const receipt = t.finalRelay;
+      if (!receipt || receipt.runEpoch !== t.runEpoch) continue;
+      const reqId = `kulo:relay:${t.id}:${t.runEpoch}`;
+
+      if (receipt.state === "pending" && !t.finalRelayPending) {
+        const inPaused = Boolean(st.pausedChats?.[String(conversationId)]?.some((d) => d.requestId === reqId));
+        if (!inPaused && Boolean(await tx.submissionByRequest?.(conversationId as ConversationId, reqId))) {
+          receipt.state = "submitted";
+          changed = true;
+        }
+      }
+      const isInline = receipt.state === "inline" && t.deliveryClaim === "claimed_inline";
+      if (receipt.state !== "submitted" && !isInline) continue;
+
+      let anchorId: number | undefined;
+      if (isInline) {
+        for (const e of entriesAsc) {
+          if (ToolResultEntry.is(e) && JSON.stringify(e.data ?? "").includes(t.id)) anchorId = Number(e.id);
+        }
+        if (anchorId === undefined && t.agentAssignment?.sourceEntryId) anchorId = t.agentAssignment.sourceEntryId;
+        if (anchorId === undefined) {
+          const lastUser = [...entriesAsc].reverse().find((e) => KuloUserEntry.is(e) || UserEntry.is(e));
+          if (lastUser) anchorId = Number(lastUser.id);
+        }
+      } else {
+        for (const e of entriesAsc) {
+          const d = asRecord(e.data);
+          if ((WorkerRelayEntry.is(e) || CoordinatorEventEntry.is(e))
+              && (d?.requestId === reqId || (d?.ticketId === t.id && !d?.requestId))) {
+            anchorId = Number(e.id);
+          }
+        }
+      }
+
+      const matchingPub = [...visiblePubs].reverse().find((p) =>
+        p.relayIds.has(reqId) || (anchorId !== undefined && p.id > anchorId),
+      );
+      if (!matchingPub) continue;
+
+      if (matchingPub.kind === "assistant" && matchingPub.text) {
+        if (!isInline) {
+          const prevRev = t.delegation?.review?.runEpoch;
+          const prevVerdict = t.verification?.verdict;
+          await recordAssistantReview(tx, conversationId, reqId, matchingPub.text);
+          if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
+        } else if (t.delegation?.review?.runEpoch !== t.runEpoch) {
+          t.delegation!.review = { runEpoch: t.runEpoch, at: now };
+          changed = true;
+        }
+        if (isDeferredReviewReply(matchingPub.text)) continue;
+      }
+
+      if (!isTicketDeliverablePublished(t)) {
+        const pubRef = `entry:${conversationId}:${matchingPub.id}`;
+        const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, pubRef, matchingPub.text);
+        if (rec) {
+          deliveredIds.push(t.id);
+          changed = true;
+        }
+      }
+
+      if (
+        reg?.workerTicketTask
+        && t.delegation?.review?.runEpoch === t.runEpoch
+        && !t.wakePending
+        && !t.resumePrompt
+        && isVerificationAcceptedForCurrentTicket(t)
+      ) {
+        const relKey = receipt.viewKey ?? receipt.key;
+        const adv = await advanceSequentialAssignmentInTx(tx, st, t, relKey, {
+          envManager: reg.envManager,
+          uploads: reg.uploads,
+          redact: reg.redact,
+          spawnNextWorkerTaskInTx: (innerTx, next) =>
+            spawnWorkerTaskInTx(
+              innerTx,
+              reg.workerTicketTask!,
+              { id: next.ticketId, originConversationId: next.originConversationId },
+              { runEpoch: next.runEpoch, promptOverride: null, attachmentIds: next.attachmentIds },
+            ),
+        }, now);
+        if (adv.kind === "advanced") {
+          advanced.push(adv.ticket);
+          if (adv.abortedTaskIds?.length) abortedTaskIds.push(...adv.abortedTaskIds);
+          changed = true;
+        }
+      }
+    }
+    return { deliveredIds, advanced, abortedTaskIds, changed };
+  }, ctx);
+
+  for (const taskId of committed.abortedTaskIds) {
+    await harness.abortTask(taskId as TaskId, ctx).catch(() => {});
+  }
+  if (committed.advanced.length && reg?.uploads) {
+    for (const tk of committed.advanced) {
+      bindDispatchedAttachments(reg.uploads, tk);
+    }
+  }
+  if (committed.advanced.length && reg?.runtimeGates && !reg.runtimeGates.isClosed()) {
+    reg.runtimeGates.resumeIfNotRecovering();
+  }
+  if (committed.changed && reg?.runtimeGates && !reg.runtimeGates.isClosed()) {
+    await reg.runtimeGates.broadcastTickets(ctx);
+  }
+  return {
+    deliveredTicketIds: committed.deliveredIds,
+    advancedTicketIds: committed.advanced.map((t) => t.id),
+  };
 }

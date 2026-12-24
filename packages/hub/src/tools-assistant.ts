@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { defineExtension, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { defineExtension, GenerationTask, hook, ToolTask, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
   CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS,
@@ -22,8 +22,14 @@ import {
 } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
+import {
+  canControlQuietHours, canControlScheduleTarget, canInspectScheduleTarget,
+  detectAutomaticTurnFromDescendingEntries, resolveScheduleCallerFromState,
+  scheduleAuthorityDenied, type ScheduleCaller,
+} from "./schedule-authority.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
-import { isActiveRootConversation, KuloStateDoc } from "./state.js";
+import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 
 export { computePendingActionPayloadHash, normalizeLarkReplyText };
 
@@ -99,7 +105,46 @@ interface WatchToolHost {
   watchRules?: AssistantWatchRuleHost; redact(t: string): string;
   workspaceSnapshot(): Promise<AssistantWorkspaceSnapshot>;
 }
-type CheckinToolHost = Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">;
+type CheckinToolHost = Pick<MainCheckinScheduler, "list" | "create" | "update" | "pause" | "resume" | "delete" | "redact" | "adjustNext">
+  & Partial<Pick<MainCheckinScheduler, "runWhenActive">>;
+
+const activeBuiltInToolCallers = new Map<number, { caller: ScheduleCaller; state?: Readonly<KuloDurableState> }>();
+const BUILTIN_SCHEDULE_TOOLS = new Set(["kulo_assistant_watch", "kulo_main_checkin"]);
+const createBuiltInScheduleCallerHook = () => hook(ToolTask, {
+  beforeTool: async (call, api, ctx) => {
+    if (!BUILTIN_SCHEDULE_TOOLS.has(call.name)) return undefined;
+    const [state, entriesPage] = await Promise.all([
+      api.snapshot(KuloStateDoc, ctx),
+      api.entries({ order: "descending" }, 80, undefined, ctx),
+    ]);
+    const isAuto = detectAutomaticTurnFromDescendingEntries(entriesPage.items);
+    const caller = resolveScheduleCallerFromState(state, {
+      conversationId: Number(api.conversationId),
+      isAutomaticTurn: isAuto,
+    });
+    activeBuiltInToolCallers.set(Number(api.conversationId), { caller, state });
+    if (activeBuiltInToolCallers.size > 256) {
+      const first = activeBuiltInToolCallers.keys().next().value;
+      if (first !== undefined) activeBuiltInToolCallers.delete(first);
+    }
+    return undefined;
+  },
+  afterTool: (_res, _call, api) => {
+    activeBuiltInToolCallers.delete(Number(api.conversationId));
+    return undefined;
+  },
+});
+function readBuiltInToolCaller(api: ToolExecutionApi, state: Readonly<KuloDurableState> | undefined) {
+  const cached = activeBuiltInToolCallers.get(Number(api.conversationId));
+  if (cached) return cached;
+  return {
+    state,
+    caller: resolveScheduleCallerFromState(state, {
+      conversationId: Number(api.conversationId),
+      isAutomaticTurn: false,
+    }),
+  };
+}
 interface AssistantToolsHost extends WatchToolHost {
   ledger: AssistantLedger; sparkMail: SparkMailService;
   homeAssistant: HomeAssistantService; larkConnector: LarkConnectorService;
@@ -205,18 +250,31 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
         };
       };
       if (a.action === "list") {
-        const [st, src] = await Promise.all([wr.list(), summarize()]);
-        return { rules: st.rules, quietHours: st.quietHours ?? null, ...src };
+        const [st, src, kState] = await Promise.all([wr.list(), summarize(), api.snapshot(KuloStateDoc, ctx)]);
+        const { caller } = readBuiltInToolCaller(api, kState);
+        const rules = kState
+          ? st.rules.filter((r) => canInspectScheduleTarget(kState, caller, { topicId: r.targetTopicId || "root" }))
+          : st.rules;
+        return { rules, quietHours: st.quietHours ?? null, ...src };
+      }
+      const kState = await api.snapshot(KuloStateDoc, ctx);
+      const { caller } = readBuiltInToolCaller(api, kState);
+      if (caller.isAutomaticTurn) {
+        return fail("自动唤醒或验收回调回合禁止创建、修改或删除关注规则与免打扰设置。");
       }
       if (a.action === "set_quiet_hours") {
+        if (!canControlQuietHours(caller)) return fail("仅主会话或排程管理会话在当前本人指令下可修改全局免打扰时段。");
         const qh = sanitizeQuietHoursInput({
           enabled: a.quiet_enabled !== false, start: a.quiet_start, end: a.quiet_end, timezone: a.quiet_timezone, allowWatchRules: a.allow_watch_rules,
         });
         return { quietHours: await wr.setQuietHours(qh) };
       }
       if (a.action === "create") {
-        const cur = (await api.snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(api.conversationId)];
+        const cur = kState?.conversationToTopic?.[String(api.conversationId)];
         const topic = a.bind_current_topic !== false && cur && cur !== "root" ? cur : undefined;
+        if (kState && !canControlScheduleTarget(kState, caller, { topicId: topic || "root" })) {
+          return fail(scheduleAuthorityDenied().message);
+        }
         const [src, rule] = await Promise.all([summarize(), wr.create(toDraft(undefined, topic))]);
         const conflicts = findMutedAppsConflict(rule.apps, src.mutedApps), sm = src.activeSources;
         const anyOn = sm.macosNotifications.enabled || sm.lark.enabled || sm.spark.enabled ||
@@ -228,13 +286,17 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
         });
       }
       const id = req(a.rule_id, "需要 rule_id。"), notFound = `未找到规则 '${id}'。`;
+      const cur = (await wr.list()).rules.find((r) => r.id === id);
+      if (!cur) return fail(notFound);
+      if (kState && !canControlScheduleTarget(kState, caller, { topicId: cur.targetTopicId || "root" })) {
+        return fail(scheduleAuthorityDenied().message);
+      }
       if (a.action === "delete") return (await wr.remove(id)) ? { deleted: true, ruleId: id } : fail(notFound);
       if (a.action === "pause" || a.action === "resume") {
         const u = await wr.update(id, { status: a.action === "pause" ? "paused" : "active" });
         return u ? { rule: u } : fail(notFound);
       }
-      const cur = (await wr.list()).rules.find((r) => r.id === id);
-      return cur ? { rule: await wr.update(id, toDraft(cur)) } : fail(notFound);
+      return { rule: await wr.update(id, toDraft(cur)) };
     },
   });
 }
@@ -272,13 +334,19 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
       if (!allowed || isSettings) return fail("仅主对话或话题可用。");
       const topicId = state?.conversationToTopic?.[String(api.conversationId)] ??
         (isActiveRootConversation(api.conversationId, state) ? "root" : undefined);
+      const { caller } = readBuiltInToolCaller(api, state);
       const host = get();
       if (a.action === "list") {
-        if (a.current_topic_only && !topicId) return fail("当前会话无绑定话题。");
-        return { checkins: await host.list(compact({ domain: a.domain, topicId: a.current_topic_only ? topicId : undefined })) };
+        if ((a.current_topic_only || caller.isAutomaticTurn) && !topicId) return fail("当前会话无绑定话题。");
+        const onlyCur = Boolean(a.current_topic_only || caller.isAutomaticTurn);
+        return { checkins: await host.list(compact({ domain: a.domain, topicId: onlyCur ? topicId : undefined }), ctx, caller) };
+      }
+      if (caller.isAutomaticTurn) {
+        return fail("自动唤醒或验收回调回合禁止创建、修改或删除定时计划。");
       }
       if (a.action === "create") {
         if (!topicId) return fail("当前会话无绑定话题。");
+        if (state && !canControlScheduleTarget(state, caller, { topicId })) return fail(scheduleAuthorityDenied().message);
         const title = a.title?.trim(), instruction = a.instruction?.trim(), schedule = readSchedule(a);
         if (!title || !instruction || !schedule) return fail("需要 title、instruction 和 schedule_kind。");
         return {
@@ -286,7 +354,7 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
             topicId, boundConversationId: Number(api.conversationId), domain: a.domain ?? (a.delivery || a.sources ? "general" : "health"),
             ...compact({ delivery: a.delivery, sources: a.sources && CheckinSourcesSchema.parse(a.sources), preferenceIds: a.preference_ids }),
             title: host.redact(title), instruction: host.redact(instruction), schedule, enabled: a.enabled ?? true,
-          }),
+          }, ctx, caller),
         };
       }
       const id = req(a.checkin_id, "需要 checkin_id。"), missing = `未找到 '${id}'。`;
@@ -296,9 +364,9 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
         }
         return { checkin: await host.adjustNext(id, {
           conversationId: Number(api.conversationId), version: a.plan_version, nextRunAt: a.expected_at,
-        }, a.next_at) };
+        }, a.next_at, ctx, caller) };
       }
-      if (a.action === "delete") return (await host.delete(id)) ? { deleted: true, checkinId: id } : fail(missing);
+      if (a.action === "delete") return (await host.delete(id, ctx, caller)) ? { deleted: true, checkinId: id } : fail(missing);
       let checkin;
       if (a.action === "update") {
         const patch = compact({
@@ -308,19 +376,34 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
           sources: a.sources && CheckinSourcesSchema.parse(a.sources),
         });
         if (!Object.keys(patch).length) return fail("至少需一个更新字段。");
-        checkin = await host.update(id, patch);
-      } else checkin = a.action === "pause" ? await host.pause(id) : await host.resume(id);
+        checkin = await host.update(id, patch, ctx, caller);
+      } else checkin = a.action === "pause" ? await host.pause(id, "owner_paused", ctx, caller) : await host.resume(id, ctx, caller);
       return checkin ? { checkin } : fail(missing);
     },
   });
 }
 
 export const createMainCheckinToolsExtension = (get: () => CheckinToolHost) =>
-  defineExtension({ name: "kulo-main-checkin-tools", tools: [createMainCheckinTool(get)] });
+  defineExtension({
+    name: "kulo-main-checkin-tools",
+    tools: [createMainCheckinTool(get)],
+    hooks: [
+      createBuiltInScheduleCallerHook(),
+      hook(GenerationTask, {
+        afterRun: async (_res, api, ctx) => {
+          await get().runWhenActive?.(async (harness, c) => {
+            await settleConversationTicketDeliveries(harness, Number(api.conversationId), c);
+          }, ctx);
+          return undefined;
+        },
+      }),
+    ],
+  });
 
 export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
   return defineExtension({
     name: "kulo-assistant-tools",
+    hooks: [createBuiltInScheduleCallerHook()],
     tools: [
       defineJsonTool({
         name: "kulo_assistant_digests",
@@ -384,6 +467,10 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             if (!fullBody) return fail("草稿正文不能为空。");
             const reqEnvId = normalizeSparkSingleLine(a.env_id, 120) || undefined;
             const st = (await host.sparkMail.status(compact({ force: true, envId: reqEnvId }))) as SparkStatusSnapshot;
+            if ((st.accountCount ?? 0) > 1 || (st.accountIds?.length ?? 0) > 1
+                || (st.available === true && !st.accountId && (st.accountCount !== undefined || st.accountIds !== undefined))) {
+              return fail("目标设备存在多个或无法唯一核验的 Spark 账号，Spark CLI 无法指定发件人，已拒绝生成草稿确认卡。");
+            }
             const to = normalizeSparkSingleLine(a.to, 320) || undefined;
             const subj = normalizeSparkSingleLine(a.subject, 240) || undefined;
             const threadId = normalizeSparkSingleLine(a.thread_id, 200) || undefined;
@@ -528,6 +615,9 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           const profile = a.profile?.trim() || "default";
           const threadId = a.thread_id?.trim() || undefined;
           const replyToMessageId = a.reply_to_message_id?.trim() || undefined;
+          if (threadId && !replyToMessageId) {
+            return fail("飞书话题回复必须提供被回复消息 ID（reply_to_message_id），已拒绝退化为全群发送。");
+          }
           const larkSnap = await lark.status();
           const accountId = resolveLarkProfileAccountId(larkSnap, profile);
           const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
@@ -536,7 +626,8 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             src: profile === "default" ? "飞书" : `飞书 (${profile})`,
             title: a.title?.trim() || "飞书回复待确认", summary: fullBody.slice(0, 140),
             wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
-            target: chatId, preview: fullBody, fullBody, driver: "lark-cli", op: "im.messages.send",
+            target: chatId, preview: fullBody, fullBody, driver: "lark-cli",
+            op: replyToMessageId ? "im.messages.reply" : "im.messages.send",
             params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
             binding: compact({
               driverId: "lark-cli" as const,

@@ -19,29 +19,55 @@ const TXT = "min-w-0 text-xs font-normal";
 const CLAMP = `line-clamp-2 w-full ${TXT}`;
 const PREV = `${CLAMP} border-s-2 border-border ps-2 text-foreground`;
 const nonEmpty = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const isFullTextOutboundKind = (kind: string | undefined) => kind === "lark_send_reply" || kind === "spark_create_draft";
+const RAW_LARK_CHAT_ID_RE = /^oc_[A-Za-z0-9._-]+$/i;
+const RAW_OPAQUE_ENV_ID_RE = /^(?:env[-_]|node[-_]|[0-9a-f]{16,})/i;
+const RAW_OPAQUE_THREAD_ID_RE = /^(?:thr[-_]|thread[-_]|omt[-_]|om[-_]|msg[-_]|[0-9a-f-]{16,})/i;
 
 export function buildAssistantConfirmationReview(
   it: Item,
   t: (zh: string, en: string) => string = translate,
 ): { title: string; fullBody: string; rows: Array<{ label: string; value: string }> } | undefined {
   const pa = it.pendingAction;
-  if (!pa) return undefined;
+  if (!pa || !isFullTextOutboundKind(pa.kind)) return undefined;
   const b = pa.binding;
   const p = pa.params ?? {};
   const fullBody = pa.fullBody ?? nonEmpty(p.body) ?? nonEmpty(p.text) ?? pa.previewText;
-  const device = nonEmpty(it.envName) ?? nonEmpty(b?.envId) ?? nonEmpty(pa.envId);
+  const rawEnv = nonEmpty(b?.envId) ?? nonEmpty(pa.envId);
+  const device = nonEmpty(it.envName)
+    ?? (rawEnv === "local" ? t("本机", "This device") : rawEnv && !RAW_OPAQUE_ENV_ID_RE.test(rawEnv) ? rawEnv : undefined);
   const profile = nonEmpty(b?.profile) ?? nonEmpty(p.profile);
   const accountId = nonEmpty(b?.accountId);
-  const account = profile && accountId ? `${profile} · ${accountId}` : accountId ?? profile;
+  const account = accountId?.includes("@")
+    ? (profile && profile !== "default" ? `${profile} · ${accountId}` : accountId)
+    : profile
+      ? (profile === "default" ? t("默认个人账号", "Default account") : profile)
+      : undefined;
+  const targetLbl = nonEmpty(pa.targetLabel);
+  const rawChat = nonEmpty(b?.chatId) ?? nonEmpty(p.chatId);
   const recipient = pa.kind === "lark_send_reply"
-    ? (nonEmpty(b?.chatId) ?? nonEmpty(p.chatId) ?? nonEmpty(pa.targetLabel))
-    : (nonEmpty(b?.recipient) ?? nonEmpty(p.to) ?? nonEmpty(pa.targetLabel));
+    ? (targetLbl && !RAW_LARK_CHAT_ID_RE.test(targetLbl)
+        ? targetLbl
+        : rawChat && !RAW_LARK_CHAT_ID_RE.test(rawChat)
+          ? rawChat
+          : rawChat || targetLbl
+            ? t("当前飞书会话", "Selected Feishu chat")
+            : undefined)
+    : (nonEmpty(b?.recipient) ?? nonEmpty(p.to) ?? targetLbl);
   const subject = nonEmpty(b?.subject) ?? nonEmpty(p.subject);
-  const replyParts = [
-    nonEmpty(b?.threadId) ?? nonEmpty(p.replyToThreadId) ?? nonEmpty(p.threadId),
-    nonEmpty(b?.replyToMessageId) ?? nonEmpty(p.replyToMessageId),
-  ].filter((x): x is string => Boolean(x));
-  const replyTarget = replyParts.length ? [...new Set(replyParts)].join(" · ") : undefined;
+  const rawThread = nonEmpty(b?.threadId) ?? nonEmpty(p.replyToThreadId) ?? nonEmpty(p.threadId);
+  const rawReplyMsg = nonEmpty(b?.replyToMessageId) ?? nonEmpty(p.replyToMessageId);
+  const replyTarget = pa.kind === "lark_send_reply"
+    ? (rawThread && rawReplyMsg
+        ? t("话题内指定消息", "Message in thread")
+        : rawThread
+          ? t("话题回复", "Thread reply")
+          : rawReplyMsg
+            ? t("指定消息", "Specific message")
+            : undefined)
+    : rawThread
+      ? (RAW_OPAQUE_THREAD_ID_RE.test(rawThread) ? t("原邮件线索", "Original email thread") : rawThread)
+      : undefined;
   const rows: Array<{ label: string; value: string }> = [];
   if (device) rows.push({ label: t("设备", "Device"), value: device });
   if (account) rows.push({ label: t("账号", "Account"), value: account });
@@ -156,7 +182,7 @@ export function AssistantRailSection(p: {
     const aria = (zh: string, en: string) => M.labelFor(zh, en, title);
     const notice = pa?.lastError || (unk ? t("操作已发出但未确认结果，请核对目标应用后再收起。", "Action was sent without confirmation. Verify in the target app before dismissing.") : undefined);
     const nextAct = unk ? "acknowledge" : !sent ? (pa ? "confirm_action" : "promote_to_topic") : null;
-    const canReviewFull = Boolean(pa && (pa.fullBody !== undefined || pa.binding !== undefined || pa.kind === "spark_create_draft" || pa.kind === "lark_send_reply"));
+    const canReviewFull = Boolean(pa && isFullTextOutboundKind(pa.kind));
     const menu = [["promote_to_topic", t("在话题中展开", "Open in topic")], ["mute_app", t(`不再提醒「${sLbl}」`, `Mute ${sLbl}`)]] as const;
     const controls = onAct && (
       <div className="kulo-assistant-card-controls">
@@ -195,14 +221,20 @@ export function AssistantRailSection(p: {
             <div className="kulo-task-card-main">{openBtn}{controls}</div>
             {(hasPrimary || canReviewFull) && (
               <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
-                {hasPrimary && (
+                {canReviewFull ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    aria-label={sent ? undefined : aria("查看全文：", "View full text: ")}
+                    isDisabled={!conn || (clr && !isDec(it)) || st.busyIds.has(id) || sent}
+                    isPending={busy}
+                    onPress={() => setReviewId(id)}
+                  >
+                    {sent ? t("执行中…", "Running…") : t("查看全文", "View full text")}
+                  </Button>
+                ) : (
                   <Button size="sm" variant="secondary" isDisabled={dis} isPending={busy} onPress={() => nextAct && runAct(it, nextAct)}>
                     {sent ? t("执行中…", "Running…") : unk ? t("已核对，收起", "Verified, dismiss") : pa?.label ?? it.primaryActionLabel}
-                  </Button>
-                )}
-                {canReviewFull && (
-                  <Button size="sm" variant="ghost" aria-label={aria("查看全文：", "View full text: ")} onPress={() => setReviewId(id)}>
-                    {t("查看全文", "View full text")}
                   </Button>
                 )}
               </div>

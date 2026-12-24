@@ -22,7 +22,6 @@ import {
 } from "./workspace-workflow.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
-import { bindDispatchedAttachments } from "./ticket-dispatch.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 
@@ -48,7 +47,6 @@ export async function deliverWorkerRelay(
   let busy = false;
   let notifyInline = false, submittedToChat = false;
   let committed: P.TicketRecord | undefined;
-  let advancedTicket: P.TicketRecord | undefined;
   let acpRelay: AcpMainBrainRelayDispatch | undefined;
   await rt.commit(async (tx) => {
     const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[ticketId];
@@ -99,8 +97,10 @@ export async function deliverWorkerRelay(
     if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
     let preparedAdvance: PreparedSequentialAdvanceOutcome = { kind: "none" };
     if (!paused && report.state === "ready" && spawnNextWorkerTaskInTx) {
+      // Preflight only (never commit T2 before main-brain review completes without rework/steer).
       preparedAdvance = await prepareSequentialAssignmentAdvanceInTx(tx, st, cur, key, {
-        envManager: deps.envManager, redact: deps.redact, spawnNextWorkerTaskInTx,
+        envManager: deps.envManager, uploads: deps.uploads, redact: deps.redact,
+        allowUnreviewed: true, spawnNextWorkerTaskInTx,
       }, rt.now());
     }
     const eventTools = [...new Set([
@@ -140,7 +140,7 @@ export async function deliverWorkerRelay(
     });
     const pendingAssets = [...new Set([cur, ...batch.others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
     const next = preparedAdvance.kind === "ready"
-      ? `Hub verified this stage and automatically queued the next authorized stage (${preparedAdvance.ticketId}: ${preparedAdvance.memberName}). Do NOT call kulo_dispatch; await the next [KULO_WORKER_RELAY] before giving the final answer.`
+      ? `Hub verified this stage; once your review reply commits without steering or rejecting this task, Hub will automatically start the next authorized stage (${preparedAdvance.memberName}). Do NOT call kulo_dispatch.`
       : preparedAdvance.kind === "blocked"
         ? `Next authorized stage could not be automatically started by Hub (${preparedAdvance.reason}). Do NOT call kulo_dispatch; explain the blocker clearly to the user.`
         : peers.length ? "Review these results together. Reply once, distinguishing completed, pending approval and blocked work." : "";
@@ -172,17 +172,11 @@ export async function deliverWorkerRelay(
           delete t.finalRelayPending;
         }
       }
-      if (preparedAdvance.kind === "ready") {
-        advancedTicket = await preparedAdvance.commitInTx();
-      }
       committed = cloneDurable(cur);
     }
     return undefined;
   }, ctx);
   if (busy) return "busy" as const;
-  if (advancedTicket && typeof deps.uploads?.bindAttachments === "function") {
-    try { bindDispatchedAttachments(deps.uploads, advancedTicket); } catch { /* validated upstream */ }
-  }
   // Publish the claim and its receipt together. The push consumer must never see an unclaimed result.
   deps.onTicketsChanged?.();
   if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);

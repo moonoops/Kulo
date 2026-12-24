@@ -22,12 +22,12 @@ import { redactCredentialData } from "./credential-redaction.js";
 import { canSwitchEnvDuringRecovery, reconcileTopicRoutingTarget } from "./env-routing-policy.js";
 import { WORKSPACE_REPLY } from "./workspace-context.js";
 import { KuloUserEntry } from "./chat-submissions.js";
-import { assignmentInputs } from "./workspace-workflow.js";
+import { assignmentInputs, registerPostTurnSettlementHost } from "./workspace-workflow.js";
 import { assertWorkspaceDispatchOrder } from "./workspace-assignment.js";
 import type { HubRuntimeGates, InlineDispatchWaiters, LiveSettingsStore, TurnContextReader } from "./hub-kernel-ports.js";
 import { assertProjectBinding, KuloProjects, KuloProjectsDoc } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
-import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
+import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, resolveWorkerRelayOrigin } from "./scheduler-relay.js";
 import { assertTicketOperationInTx, ticketReviewScope } from "./ticket-review.js";
 import { reviewSourceKey } from "./ticket-review-source.js";
 import { ticketInputUpload } from "./ticket-upload-access.js";
@@ -41,6 +41,7 @@ import { cloneDurable } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import type { DispatchTicketModelOutcome } from "./tools-router.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
+import { evaluateWorkVerification, freezeTicketAcceptance } from "./work-verification.js";
 
 export {
   MAX_ORIGIN_TURN_INPUT_ENTRY_IDS, hasModelDispatchOrigin, isModelDispatch, isTrustedManualDispatch,
@@ -124,6 +125,10 @@ export class TicketDispatchService {
     },
   ) {
     this.#d = TD.unpackServices<TicketDispatchServiceDeps>(init);
+    registerPostTurnSettlementHost(this.#d.harness, {
+      envManager: this.#d.envManager, uploads: this.#d.uploads, redact: this.#redact,
+      runtimeGates: this.#d.runtimeGates, workerTicketTask: this.#d.workerOps.workerTicketTask,
+    });
   }
 
   #redact = (v: string) => this.#d.connectionManager.redact(v);
@@ -169,13 +174,20 @@ export class TicketDispatchService {
     const dispatchSource: TD.DispatchSourceContext = modelDispatch
       ? await this.agentDispatchSource(p.originConversationId, p.originToolTaskId, ctx, p.sourceRequestId ? selInput?.id : normTurn ? inputs[0]?.id : undefined, normTurn)
       : { continuing: false };
+    const isCallbackReq = (id?: string) =>
+      /^kulo:(?:relay|external-permission|host-action-request|connection-request|wait-user|task-manual|watchdog):/.test(id ?? "");
+    const firstReqId = chatRoutingData(firstIn).requestId;
     const isRelayReviewTurn = !recGuard && !dispatchSource.input && Boolean(
-      dispatchSource.relayRequestId?.startsWith("kulo:relay:")
-      || (firstIn && (S.WorkerRelayEntry.is(firstIn)
-        || (S.CoordinatorEventEntry.is(firstIn) && firstIn.data?.sourceEntryKind === S.WorkerRelayEntry.kind))),
+      isCallbackReq(dispatchSource.relayRequestId) || isCallbackReq(firstReqId)
+      || (firstIn && (S.WorkerRelayEntry.is(firstIn) || S.WorkerWatchdogEntry.is(firstIn)
+        || (S.CoordinatorEventEntry.is(firstIn) && (
+          firstIn.data?.sourceEntryKind === S.WorkerRelayEntry.kind
+          || firstIn.data?.sourceEntryKind === S.WorkerWatchdogEntry.kind
+          || ["host_action_request", "connection_request", "user_task_instruction"].includes(String(firstIn.data?.eventKind ?? ""))
+        )))),
     );
     if (modelDispatch && isRelayReviewTurn) {
-      fail(409, "rework_same_ticket", "验收回合禁止模型自行新建派单；如需在原委托内追加要求请使用 steer，后续预授权成员阶段由 Hub 自动推进。");
+      fail(409, "rework_same_ticket", "验收回合禁止模型自行新建派单（含系统回调回合）；如需在原委托内追加要求请使用 steer，后续预授权成员阶段由 Hub 自动推进。");
     }
     const rawSender = chatRoutingData(modelDispatch ? selInput ?? dispatchSource.input : undefined);
     if (modelDispatch && !p.sourceRequestId && inputs.length > 1) {
@@ -503,6 +515,12 @@ export class TicketDispatchService {
           discardedStaged.push(cloneDurable(old));
           TD.discardStagedMetadataInTx(old, now);
           S.releaseProjectWrite(st, old.id, { force: true });
+          if (old.verification) {
+            old.verification = evaluateWorkVerification({
+              ticket: old, authorizationCurrent: Boolean(await resolveWorkerRelayOrigin(tx, old)),
+              hasPendingWorkspaceApply: false, now,
+            });
+          }
           old.updatedAt = now;
         }
       }
@@ -588,6 +606,7 @@ export class TicketDispatchService {
         { ownership: { kind: "conversation" }, background: true },
       );
       const created: P.TicketRecord = { ...draft, workerConversationId: Number(worker.id), activeTaskId: Number(taskId) };
+      freezeTicketAcceptance(created);
       await captureDelegation(tx, created, fingerprint, p.ownerAssistant, current.relayEffort);
       st.tickets[created.id] = created;
       st.commandIndex[created.commandId] = created.id;

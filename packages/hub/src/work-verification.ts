@@ -22,12 +22,63 @@ const SPOOFED_CONTROL_TAG_DETECT_RE = new RegExp(SPOOFED_CONTROL_TAG_SRC, "i");
 const SPOOFED_CONTROL_TAG_REPLACE_RE = new RegExp(SPOOFED_CONTROL_TAG_SRC, "gi");
 const INJECTED_DELEGATION_RE =
   /(?:请帮我|帮我|请继续|自动)?(?:再|继续|另外)?(?:派(?:一个|个)?(?:任务|工单)|转派|委托|安排|调用\s*kulo_dispatch)(?:给|到)?|\bkulo_dispatch\s*\(|\bplease\s+(?:dispatch|delegate)\s+(?:another|a\s+new)\s+task\b/iu;
+const ACK_ONLY_DELIVERABLE_RE =
+  /^(?:好(?:的|啊|嘞)?|行|可以|收到(?:了)?|明白(?:了)?|知道了|没问题|了解|稍等|稍后再看|晚点再看|先放着|ok(?:ay)?|roger|got it|ack(?:nowledged)?|will do|noted)[!！。.,，\s]*$/iu;
+const SKIPPED_TEST_RE =
+  /(?:测试|单测|单元测试|集成测试|验证|验收测试|类型检查|构建)\s*(?:尚未|暂未|未|没有|跳过|未曾)\s*(?:运行|执行|跑|验证|检查)|(?:未运行|未执行|尚未运行|暂未运行|跳过(?:了)?)\s*(?:测试|单测|单元测试|集成测试|类型检查|构建)|\b(?:tests?|typecheck|build)\s+(?:were\s+|was\s+|have\s+|has\s+)?(?:not\s+(?:been\s+)?(?:run|executed)|skipped)\b|\bno\s+tests?\s+(?:were\s+)?(?:run|executed)\b/iu;
+const HISTORICAL_RESOLVED_RE =
+  /(?:之前|此前|原先|原有|历史|上次|旧的?)[^,，。；;!\n]{0,36}?(?:失败|未通过|不通过|报错|问题|缺陷|bug)[^,，。；;!\n]{0,24}?(?:已(?:经)?(?:修复|解决|恢复|通过|排除)|现已(?:修复|解决|通过))|\b(?:previous(?:ly)?|prior|earlier|old)\s+[^.,;\n]{0,44}?\bfailed\b[^.,;\n]{0,32}?\b(?:fixed|resolved|passing)\b/giu;
 const UNVERIFIED_CLAIM_RE =
-  /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|工作|任务|执行|结果|修改|改动|产物|是否)*(?:已经|已)?(?:完成|通过|成功|生效|结束)?|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+)?(?:the\s+)?(?:work|task|execution|result|completion|deliverable|changes?)\b/iu;
+  /(?:无法确认|未能确认|尚未核实|无法核实|不能确认|无法核验)(?:本次|当前|该|这项)?(?:(?:工作|任务|工单|委托|执行|结果|修改|改动|修复|重构|构建|测试|产物|交付)(?:是否)?(?:已经|已)?(?:完成|通过|成功|生效|结束|交付|就绪)|(?:是否)?(?:已经|已)(?:完成|通过|修复|生效|交付)(?:本次|当前|该)?(?:工作|任务|修改|改动)?)|\b(?:cannot|can't|could not|unable to)\s+(?:confirm|verify)\s+(?:that\s+|whether\s+)?(?:the\s+|this\s+)?(?:work|task|execution|result|completion|deliverable|fix|changes?)\b/iu;
 const FAILED_TEST_EVIDENCE_RE =
-  /\b[1-9]\d*\s+(?:tests?|specs?|suites?|assertions?)\s+failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|(?:测试结果|测试执行|验收结果|验证结果)\s*[:：]?\s*(?:失败|未通过|不通过)|(?:单元测试|集成测试|验收测试|测试套件|类型检查|构建)(?:执行|运行)?(?:失败|未通过|不通过)/iu;
+  /\b[1-9]\d*\s+(?:tests?|specs?|suites?|assertions?)\s+failed\b|\bTests?:\s*[1-9]\d*\s+failed\b|(?:测试结果|测试执行|验收结果|验证结果)\s*[:：]?\s*(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:单元测试|集成测试|验收测试|测试套件|类型检查|构建)(?:执行|运行)?(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))/iu;
 const REVIEW_REJECTION_GAP_RE =
-  /(?:缺少|缺失|未提供|没有提供|未附带)(?:必需|必要|相应|实际|有效)?(?:的)?(?:测试|验证|验收)?(?:证据|报告|日志|结果|产物)|(?:测试|验证|验收)(?:证据)?(?:显示)?(?:失败|未通过|不通过)|(?:无法确认|不能确认)(?:已)?(?:完成|通过|交付)|\b(?:missing|lacks?)\s+(?:required\s+)?(?:test\s+)?evidence\b|\b(?:tests?|verification)\s+failed\b/iu;
+  /(?:缺少|缺失|未提供|没有提供|未附带)(?:必需|必要|相应|实际|有效)?(?:的)?(?:测试|验证|验收)?(?:证据|报告|日志|结果|产物)|(?:测试|验证|验收)(?:证据)?(?:显示)?(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?:无法确认|不能确认)(?:本次|当前|该|任务|工作)?(?:已)?(?:完成|通过|交付)|\b(?:missing|lacks?)\s+(?:required\s+)?(?:test\s+)?evidence\b|\b(?:tests?|verification)\s+failed\b/iu;
+const DEFERRED_REVIEW_REPLY_RE =
+  /^(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下(?:[，,\s]*(?:稍后|回头|晚点)再看)?|暂不处理|稍后处理|(?:i(?:'ll|\s+will)\s+)?(?:check|review|look(?:\s+at\s+(?:it|this))?)\s+later|will\s+review\s+later)[!！。.,，\s]*$/iu;
+
+const ACCEPTANCE_REQUIRES_TEST_RE =
+  /(?:测试(?:报告|通过|结果|输出|证据|用例|全绿)|单测(?:通过|报告|结果|全绿)?|单元测试|集成测试|typecheck|类型检查|\b(?:unit\s+|integration\s+)?tests?\s+(?:pass(?:ing|ed)?|report|results?|output|evidence)\b|\brun\s+(?:all\s+)?tests?\b|\btypecheck\b)/iu;
+const ACCEPTANCE_NEGATED_TEST_RE =
+  /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
+const POSITIVE_TEST_EVIDENCE_RE =
+  /(?:测试|单测|单元测试|集成测试|typecheck|类型检查|test(?:s|\s+suite)?|vitest|jest|pytest)\b[^。\n]{0,48}?(?:通过|全绿|无报错|0\s*failed|pass(?:ed|ing)?|ok\b|green\b)|[1-9]\d*\s+(?:passed|tests?\s+passed)|(?:通过|完成)[^。\n]{0,20}?(?:全部)?(?:测试|单测|单元测试|类型检查)|\bPASS\b/iu;
+
+const ACCEPTANCE_REQUIRES_BUILD_RE =
+  /(?:构建(?:通过|成功)|编译(?:通过|成功)|\bbuild\s+(?:pass(?:ing|ed)?|succeed(?:s|ed)?|clean)\b)/iu;
+const ACCEPTANCE_NEGATED_BUILD_RE =
+  /(?:无需|不用|不必|不需要)(?:构建|编译)|\b(?:no|without|skip)\s+build\b/iu;
+const POSITIVE_BUILD_EVIDENCE_RE =
+  /(?:构建|编译|\bbuild\b|\bcompile\b)[^。\n]{0,36}?(?:通过|成功|完成|无报错|pass(?:ed)?|succeed(?:ed)?|clean|ok\b)/iu;
+
+const ACCEPTANCE_REQUIRES_ARTIFACT_RE =
+  /(?:上传(?:文件|附件|产物|报告)|提交(?:文件|附件|产物)|附带(?:文件|附件|产物)|文件产物|\b(?:attach|upload)\s+(?:the\s+)?(?:file|artifact|report|bundle)\b)/iu;
+
+const ACCEPTANCE_REQUIRES_COMPARISON_RE =
+  /(?:对比(?:报告|分析|表格|结果|差异|证据)|前后对比|\bbefore[\s/-]+and[\s/-]+after\b|\bcomparison\s+(?:table|matrix|evidence|analysis|report)\b)/iu;
+const POSITIVE_COMPARISON_EVIDENCE_RE =
+  /(?:对比|差异|变更前|变更后|改前|改后|旧版|新版|\bbefore\b[\s\S]{0,120}\bafter\b|\bvs\.?\b|\bcomparison\b|\bdiff\b)/iu;
+
+export interface FrozenAcceptanceRequirement {
+  id: string;
+  kind: "baseline" | "test" | "build" | "artifact" | "comparison";
+  label: string;
+}
+
+export interface HubTicketDeliveryReceipt {
+  ticketId: string;
+  runEpoch: number;
+  deliverableRevision: string;
+  delegationId?: string;
+  ownerKey?: string;
+  publicationRef: string;
+  deliveredAt: number;
+}
+
+type TicketWithInternalVerificationMeta = P.TicketRecord & {
+  frozenAcceptance?: FrozenAcceptanceRequirement[];
+  deliveryReceipt?: HubTicketDeliveryReceipt;
+};
 
 export function classifySourceTrustLevel(kind: VerificationContentSourceKind): P.VerificationEvidenceTrust {
   return AUTHORIZATION_CAPABLE_SOURCES.has(kind) ? "authorization_capable" : "untrusted";
@@ -119,15 +170,63 @@ export function isEvidenceRefBoundToCurrent(
   return ref.includes(`:${ticketId}:e${runEpoch}:p${planRevision}:d${deliverableRevision.slice(0, 16)}`);
 }
 
+function stripHistoricalResolvedClauses(text: string): string {
+  return text.replace(HISTORICAL_RESOLVED_RE, " ");
+}
+
+export function isDeferredReviewReply(text: string | undefined): boolean {
+  return Boolean(text && DEFERRED_REVIEW_REPLY_RE.test(text.trim()));
+}
+
+export function extractFrozenAcceptanceRequirements(acceptance: string | undefined): FrozenAcceptanceRequirement[] {
+  const raw = acceptance?.trim();
+  if (!raw) return [];
+  const reqs: FrozenAcceptanceRequirement[] = [
+    { id: "acceptance_criteria", kind: "baseline", label: raw.slice(0, 240) },
+  ];
+  if (ACCEPTANCE_REQUIRES_TEST_RE.test(raw) && !ACCEPTANCE_NEGATED_TEST_RE.test(raw)) {
+    reqs.push({ id: "acceptance:test_evidence", kind: "test", label: "必需提供测试或类型检查通过证据" });
+  }
+  if (ACCEPTANCE_REQUIRES_BUILD_RE.test(raw) && !ACCEPTANCE_NEGATED_BUILD_RE.test(raw)) {
+    reqs.push({ id: "acceptance:build_evidence", kind: "build", label: "必需提供构建或编译通过证据" });
+  }
+  if (ACCEPTANCE_REQUIRES_ARTIFACT_RE.test(raw)) {
+    reqs.push({ id: "acceptance:artifact_evidence", kind: "artifact", label: "必需附带可读文件或附件产物" });
+  }
+  if (ACCEPTANCE_REQUIRES_COMPARISON_RE.test(raw)) {
+    reqs.push({ id: "acceptance:comparison_evidence", kind: "comparison", label: "必需包含对比分析或前后差异证据" });
+  }
+  return reqs;
+}
+
+export function freezeTicketAcceptance(ticket: P.TicketRecord): FrozenAcceptanceRequirement[] {
+  const frozen = extractFrozenAcceptanceRequirements(ticket.acceptance);
+  if (frozen.length) (ticket as TicketWithInternalVerificationMeta).frozenAcceptance = frozen;
+  return frozen;
+}
+
+export function readFrozenAcceptanceRequirements(ticket: Readonly<P.TicketRecord>): FrozenAcceptanceRequirement[] {
+  const stored = (ticket as Readonly<TicketWithInternalVerificationMeta>).frozenAcceptance;
+  if (Array.isArray(stored) && stored.length > 0) return stored;
+  return extractFrozenAcceptanceRequirements(ticket.acceptance);
+}
+
 export function detectReportVerificationGap(
   text: string | undefined,
 ): { status: "unverifiable" | "failed"; reason: string } | undefined {
   const clean = text?.trim();
   if (!clean) return undefined;
+  if (ACK_ONLY_DELIVERABLE_RE.test(clean)) {
+    return { status: "unverifiable", reason: "仅返回简短确认语，缺少可验证的成果证据。" };
+  }
+  if (SKIPPED_TEST_RE.test(clean)) {
+    return { status: "unverifiable", reason: "输出表明测试或验证尚未运行，结果未经核实。" };
+  }
   if (UNVERIFIED_CLAIM_RE.test(clean)) {
     return { status: "unverifiable", reason: "输出明确表示结果无法确认或尚未核实。" };
   }
-  if (FAILED_TEST_EVIDENCE_RE.test(clean)) {
+  const scrubbed = stripHistoricalResolvedClauses(clean);
+  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed)) {
     return { status: "failed", reason: "证据显示测试、构建或验证未通过。" };
   }
   return undefined;
@@ -137,11 +236,16 @@ export function detectReviewRejectionGap(
   reviewText: string | undefined,
 ): { status: "unverifiable" | "failed"; reason: string } | undefined {
   const clean = reviewText?.trim();
-  if (!clean || clean === "[COORDINATOR_OK]") return undefined;
-  const directGap = detectReportVerificationGap(clean);
-  if (directGap) return directGap;
-  if (!REVIEW_REJECTION_GAP_RE.test(clean)) return undefined;
-  const isFailed = /(?:失败|未通过|不通过|\bfailed\b)/iu.test(clean);
+  if (!clean || clean === "[COORDINATOR_OK]" || isDeferredReviewReply(clean)) return undefined;
+  const scrubbed = stripHistoricalResolvedClauses(clean);
+  if (SKIPPED_TEST_RE.test(scrubbed) || UNVERIFIED_CLAIM_RE.test(scrubbed)) {
+    return { status: "unverifiable", reason: "主脑复核认定结果无法确认或测试尚未运行。" };
+  }
+  if (FAILED_TEST_EVIDENCE_RE.test(scrubbed)) {
+    return { status: "failed", reason: "主脑复核认定测试、构建或验证未通过。" };
+  }
+  if (!REVIEW_REJECTION_GAP_RE.test(scrubbed)) return undefined;
+  const isFailed = /(?:失败|未通过|不通过)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|\bfailed\b/iu.test(scrubbed);
   return {
     status: isFailed ? "failed" : "unverifiable",
     reason: isFailed ? "主脑复核认定测试或验证未通过。" : "主脑复核认定缺少必需的验收证据。",
@@ -298,9 +402,15 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
   if (report?.overflowAsset) evidenceRefs.push(ref("overflow", report.overflowAsset.id));
   if (stagedDiff?.hasChanges) evidenceRefs.push(ref("staged", stagedDiff.digest ?? "diff"));
 
+  const hasNonAckEvidence = Boolean(
+    (combinedText && !ACK_ONLY_DELIVERABLE_RE.test(combinedText))
+    || report?.attachments?.length
+    || report?.overflowAsset
+    || stagedDiff?.hasChanges,
+  );
   if (unreadableAsset) {
     criteria.push({ id: "deliverable_evidence", result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap: `报告引用的产物 ${unreadableAsset} 不可读或已失效。` });
-  } else if (report?.state !== "ready" || !hasDeliverableBody || !evidenceRefs.length) {
+  } else if (report?.state !== "ready" || !hasDeliverableBody || !hasNonAckEvidence || !evidenceRefs.length) {
     criteria.push({ id: "deliverable_evidence", result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap: "缺少可读、可验证的成果证据。" });
   } else {
     const gap = detectReportVerificationGap(combinedText);
@@ -308,14 +418,64 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
   }
 
   const deliverableCriterion = criteria[criteria.length - 1]!;
-  if (ticket.acceptance?.trim() && !input.requiredCriteria?.some((c) => c.id === "acceptance_criteria")) {
-    criteria.push(compact({
-      id: "acceptance_criteria",
-      result: deliverableCriterion.result,
-      evidenceRefs: [...deliverableCriterion.evidenceRefs],
-      trustLevel: "untrusted" as const,
-      gap: deliverableCriterion.gap ?? (deliverableCriterion.result !== "passed" ? "冻结验收条件尚未全部通过。" : undefined),
-    }));
+  const explicitIds = new Set((input.requiredCriteria ?? []).map((c) => c.id.trim()));
+  for (const frozen of readFrozenAcceptanceRequirements(ticket)) {
+    if (explicitIds.has(frozen.id)) continue;
+    if (deliverableCriterion.result !== "passed") {
+      criteria.push(compact({
+        id: frozen.id,
+        result: deliverableCriterion.result,
+        evidenceRefs: [],
+        trustLevel: "untrusted" as const,
+        gap: deliverableCriterion.gap ?? `冻结验收项（${frozen.label}）未获得有效成果证据。`,
+      }));
+      continue;
+    }
+    if (frozen.kind === "test") {
+      const hasTestProof = POSITIVE_TEST_EVIDENCE_RE.test(combinedText) || Boolean(report?.attachments?.length || report?.overflowAsset);
+      criteria.push(compact({
+        id: frozen.id,
+        result: hasTestProof ? ("passed" as const) : ("unverifiable" as const),
+        evidenceRefs: hasTestProof ? [ref("criterion", "test_evidence"), ...evidenceRefs] : [],
+        trustLevel: "untrusted" as const,
+        gap: hasTestProof ? undefined : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含可核验的测试执行结果。",
+      }));
+    } else if (frozen.kind === "build") {
+      const hasBuildProof = POSITIVE_BUILD_EVIDENCE_RE.test(combinedText) || Boolean(report?.attachments?.length || report?.overflowAsset);
+      criteria.push(compact({
+        id: frozen.id,
+        result: hasBuildProof ? ("passed" as const) : ("unverifiable" as const),
+        evidenceRefs: hasBuildProof ? [ref("criterion", "build_evidence"), ...evidenceRefs] : [],
+        trustLevel: "untrusted" as const,
+        gap: hasBuildProof ? undefined : "冻结验收条件要求构建或编译通过，但回报中缺少构建验证结果。",
+      }));
+    } else if (frozen.kind === "artifact") {
+      const attRefs = (report?.attachments ?? []).map((a) => ref("asset", a.id));
+      const hasArtifact = attRefs.length > 0;
+      criteria.push(compact({
+        id: frozen.id,
+        result: hasArtifact ? ("passed" as const) : ("unverifiable" as const),
+        evidenceRefs: hasArtifact ? [ref("criterion", "artifact_evidence"), ...attRefs] : [],
+        trustLevel: "untrusted" as const,
+        gap: hasArtifact ? undefined : "冻结验收条件要求提交可读文件或附件产物，但回报未附带文件。",
+      }));
+    } else if (frozen.kind === "comparison") {
+      const hasComp = POSITIVE_COMPARISON_EVIDENCE_RE.test(combinedText) || Boolean(report?.attachments?.length || report?.overflowAsset);
+      criteria.push(compact({
+        id: frozen.id,
+        result: hasComp ? ("passed" as const) : ("unverifiable" as const),
+        evidenceRefs: hasComp ? [ref("criterion", "comparison_evidence"), ...evidenceRefs] : [],
+        trustLevel: "untrusted" as const,
+        gap: hasComp ? undefined : "冻结验收条件要求提供对比分析或前后差异证据，但回报中未见对比依据。",
+      }));
+    } else {
+      criteria.push({
+        id: frozen.id,
+        result: "passed",
+        evidenceRefs: [ref("criterion", "acceptance_criteria"), ...evidenceRefs],
+        trustLevel: "untrusted",
+      });
+    }
   }
 
   for (const req of input.requiredCriteria ?? []) {
@@ -401,13 +561,16 @@ export function applyReviewObservationToVerification(
   ticket.verification = {
     ...v,
     criteria: v.criteria.map((c) =>
-      c.id === "acceptance_criteria" || c.id === "deliverable_evidence" ? { ...c, result: gap.status, gap: gap.reason } : c,
+      c.id === "acceptance_criteria" || c.id === "deliverable_evidence" || c.id.startsWith("acceptance:")
+        ? { ...c, result: gap.status, gap: gap.reason }
+        : c,
     ),
     verdict: gap.status === "failed" ? "rework" : "unverifiable",
     nextAction: gap.status === "failed" && (ticket.delegation?.reworkCount ?? 0) < 1 ? "rework" : "wait_user",
     verifiedAt: Math.max(v.verifiedAt, now),
     summary: gap.reason,
   };
+  clearTicketDeliveryReceipt(ticket);
 }
 
 export function isVerificationBoundToCurrentTicket(t: Readonly<P.TicketRecord>): boolean {
@@ -440,5 +603,73 @@ export function isVerificationAcceptedForCurrentTicket(t: Readonly<P.TicketRecor
     && c.evidenceRefs.length > 0
     && c.evidenceRefs.every((r) => isEvidenceRefBoundToCurrent(r, t.id, t.runEpoch, v.planRevision, v.deliverableRevision))
     && (isGrantCriterionId(c.id) ? c.trustLevel === "authorization_capable" : c.trustLevel === "untrusted"),
+  );
+}
+
+export function readTicketDeliveryReceipt(t: Readonly<P.TicketRecord>): HubTicketDeliveryReceipt | undefined {
+  const r = (t as Readonly<TicketWithInternalVerificationMeta>).deliveryReceipt;
+  if (!r || typeof r !== "object") return undefined;
+  return typeof r.ticketId === "string" && typeof r.runEpoch === "number"
+    && typeof r.deliverableRevision === "string" && typeof r.publicationRef === "string"
+    ? r
+    : undefined;
+}
+
+export function clearTicketDeliveryReceipt(t: P.TicketRecord): void {
+  delete (t as TicketWithInternalVerificationMeta).deliveryReceipt;
+}
+
+export function stripInternalVerificationMeta(t: P.TicketRecord): void {
+  delete (t as TicketWithInternalVerificationMeta).deliveryReceipt;
+  delete (t as TicketWithInternalVerificationMeta).frozenAcceptance;
+}
+
+export function writeTicketDeliveryReceipt(
+  t: P.TicketRecord,
+  publicationRef: string,
+  now = Date.now(),
+): HubTicketDeliveryReceipt | undefined {
+  const ref = publicationRef.trim();
+  if (!ref || !isVerificationAcceptedForCurrentTicket(t)) return undefined;
+  const deliverableRevision = computeDeliverableRevision(t);
+  const delegationId = t.delegation?.id;
+  const ownerKey = t.delegation?.owner ? canonicalFingerprint(t.delegation.owner) : undefined;
+  const existing = readTicketDeliveryReceipt(t);
+  if (
+    existing
+    && existing.ticketId === t.id
+    && existing.runEpoch === t.runEpoch
+    && existing.deliverableRevision === deliverableRevision
+    && existing.delegationId === delegationId
+    && existing.ownerKey === ownerKey
+  ) {
+    return existing;
+  }
+  const receipt: HubTicketDeliveryReceipt = compact({
+    ticketId: t.id,
+    runEpoch: t.runEpoch,
+    deliverableRevision,
+    delegationId,
+    ownerKey,
+    publicationRef: ref,
+    deliveredAt: now,
+  });
+  (t as TicketWithInternalVerificationMeta).deliveryReceipt = receipt;
+  t.updatedAt = Math.max(t.updatedAt, now);
+  return receipt;
+}
+
+export function isTicketDeliverablePublished(t: Readonly<P.TicketRecord>): boolean {
+  if (!isVerificationAcceptedForCurrentTicket(t)) return false;
+  const r = readTicketDeliveryReceipt(t);
+  const ownerKey = t.delegation?.owner ? canonicalFingerprint(t.delegation.owner) : undefined;
+  return Boolean(
+    r
+    && r.ticketId === t.id
+    && r.runEpoch === t.runEpoch
+    && r.deliverableRevision === computeDeliverableRevision(t)
+    && r.delegationId === t.delegation?.id
+    && r.ownerKey === ownerKey
+    && r.publicationRef.trim().length > 0,
   );
 }

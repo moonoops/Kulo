@@ -752,6 +752,9 @@ export class LarkConnectorService {
     if (!text) return { ok: false, preDispatch: true, error: "回复内容不能为空" };
     if (replyTo && !SAFE_MESSAGE_ID_RE.test(replyTo)) return { ok: false, preDispatch: true, error: "飞书被回复消息 ID 格式无效" };
     if (threadId && !SAFE_THREAD_ID_RE.test(threadId)) return { ok: false, preDispatch: true, error: "飞书话题 ID 格式无效" };
+    if (threadId && !replyTo) {
+      return { ok: false, preDispatch: true, error: "飞书话题回复缺少被回复消息 ID（replyToMessageId），已拒绝退化为全群发送" };
+    }
 
     const eb = params.expectedBinding;
     if (eb) {
@@ -780,12 +783,36 @@ export class LarkConnectorService {
     if (eb?.accountId && eb.accountId.trim() !== liveAccountId) {
       return { ok: false, preDispatch: true, error: `飞书登录账号已变更（当前 ${liveAccountId} ≠ 已确认 ${eb.accountId}），已拒绝发送` };
     }
+    let targetMsg: ReturnType<typeof extractImMessagesFromData>["messages"][number] | undefined;
     if (replyTo) {
       const mget = await this.#runCli(larkImArgs(profile, "+messages-mget", ["--message-ids", replyTo]), 12_000);
-      const targetMsg = mget.ok ? extractImMessagesFromData(mget.data, { sourceOrder: "desc" }).messages.find((m) => m.messageId === replyTo) : undefined;
-      if (!targetMsg || targetMsg.chatId !== chatId || (threadId && targetMsg.threadId && targetMsg.threadId !== threadId)) {
-        return { ok: false, preDispatch: true, error: "无法核验飞书被回复消息归属目标会话，已拒绝发送" };
+      targetMsg = mget.ok ? extractImMessagesFromData(mget.data, { sourceOrder: "desc" }).messages.find((m) => m.messageId === replyTo) : undefined;
+      if (!targetMsg || targetMsg.chatId !== chatId || (threadId && targetMsg.threadId !== threadId && targetMsg.messageId !== threadId)) {
+        return { ok: false, preDispatch: true, error: "无法核验飞书被回复消息归属目标会话或话题，已拒绝发送" };
       }
+    }
+    const recentEnv = await this.#runCli(
+      threadId
+        ? larkImArgs(profile, "+threads-messages-list", ["--thread", threadId, "--order", "asc", "--page-size", "20"])
+        : larkImArgs(profile, "+chat-messages-list", ["--chat-id", chatId, "--order", "desc", "--page-size", "20"]),
+      10_000,
+    );
+    if (!recentEnv.ok) {
+      return { ok: false, preDispatch: true, error: "发送前无法实时核验飞书会话最新消息，为防重复外发已拒绝发送" };
+    }
+    const recentMsgs = extractImMessagesFromData(recentEnv.data, { sourceOrder: threadId ? "asc" : "desc" }).messages
+      .filter((m) => !m.deleted && m.msgType !== "system");
+    const latestInAt = recentMsgs.reduce((mx, m) => (m.senderId && m.senderId !== auth.openId && m.occurredAt ? Math.max(mx, m.occurredAt) : mx), 0);
+    const recentWindowMs = Math.max(this.#pollIntervalMs * 2, 180_000), nowMs = this.#now();
+    if (recentMsgs.some((m) => {
+      if (!m.senderId || m.senderId !== auth.openId || this.#sentMessageIds.has(m.messageId)) return false;
+      if (!replyTo) return m.occurredAt !== undefined && (nowMs - m.occurredAt <= recentWindowMs || (latestInAt > 0 && m.occurredAt >= latestInAt));
+      if (m.messageId === replyTo) return false;
+      return m.replyTo === replyTo || Boolean(threadId && m.threadId === threadId)
+        || (targetMsg?.occurredAt !== undefined && m.occurredAt !== undefined && m.occurredAt >= targetMsg.occurredAt)
+        || Boolean(targetMsg?.messagePosition && m.messagePosition && Number(m.messagePosition) > Number(targetMsg.messagePosition));
+    })) {
+      return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
     }
 
     const sendArgs = replyTo

@@ -427,20 +427,20 @@ const LIFE_ACTIONS = [
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
-  kulo_evolve: T("kulo_evolve", "Diagnose triage. Feedback requires one digest ID. Propose an experiment or schedule for one app. Only the user can approve, adopt or roll back in the original chat.", O({
+  kulo_evolve: T("kulo_evolve", "Diagnose triage; feedback(1 digest ID); propose app experiment/schedule. User approves/adopts/rolls back in original chat.", O({
     action: E(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
     id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650),
     expected_rule_ids: A(S(255), 128), expected_notify: B(), max_calls: I(4, 34), timeout_seconds: I(5, 600),
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "recall(query|after/before YYYY-MM-DD); retain(no secrets/health); history_search(query, role, after/before, sort, limit<=20, cursor); history_read(exact ref, offset?, max_chars?). Max 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "recall(query|after/before YYYY-MM-DD); retain(no secrets/health); history_search(query,role,after/before,sort,limit<=20,cursor); history_read(ref,offset?,max_chars?). Max 3-4 calls.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
     ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch work (Kulo only may set member_id + assignment_versions). Keep task_id; if background_running, end turn without polling.", O({
+  kulo_dispatch: T("kulo_dispatch", "Dispatch work (only Kulo sets member_id + assignment_versions). Keep task_id; on background_running, end turn without polling.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
@@ -462,11 +462,11 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
       "spark_propose_draft",
     ]),
     query: S(500), app: S(120), hours: I(1, MAX_ASSISTANT_HISTORY_HOURS), limit: I(1, 50), event_ids: A(S(160), 10),
-    profile: S(120), chat_id: S(160), text: S(4000), title: S(120),
+    profile: S(120), chat_id: S(160), reply_to_message_id: S(200), text: S(4000), title: S(120),
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Manage check-ins, watch rules, quiet hours, and ongoing plans. skip/move: plan_version, expected_at, next_at(ms). plan_list/plan_history(id); plan_create/plan_change({id,version,action,at?|time?})/plan_pause_until({changes:[{id,version}],until}): plan_json.", O({
+  kulo_schedule: T("kulo_schedule", "Check-ins, watch rules, quiet hours, ongoing plans. skip/move: plan_version, expected_at, next_at(ms). plan_list/plan_history(id); plan_create/plan_change({id,version,action,at?|time?})/plan_pause_until({changes,until}): plan_json.", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
@@ -659,7 +659,10 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
     if (act !== "digests" && typeof value.hours === "number" && value.hours > 336) return false;
     if (act === "event_read") return Array.isArray(value.event_ids) && value.event_ids.length > 0;
     if (act === "lark_read") return nonBlank(value.chat_id);
-    if (act === "lark_propose_reply") return nonBlank(value.chat_id) && nonBlank(value.text);
+    if (act === "lark_propose_reply") {
+      return nonBlank(value.chat_id) && nonBlank(value.text)
+        && (value.reply_to_message_id === undefined || nonBlank(value.reply_to_message_id));
+    }
     if (act === "spark_thread") return nonBlank(value.thread_id);
     if (act === "spark_propose_draft") return nonBlank(value.body);
     return true;

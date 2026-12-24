@@ -16,13 +16,17 @@ import { cloneDurable, isTicketClosed, resolveTicketExecMode, resolveWorkerEffec
 import * as TD from "./ticket-dispatch.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
+import type { TaskId, Tx } from "@earendil-works/pi-durable";
 import { assertTicketOperationInTx, pendingTicketResult, safeTicketCard, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
-import { workerRelayKey } from "./scheduler-relay.js";
+import { resolveWorkerRelayOrigin, workerRelayKey } from "./scheduler-relay.js";
 import { bindStagedReviewInTx, originalReviewIntent, requestedAgainInTx, requestedReviewInTx, reviewable } from "./staged-review.js";
 import type { TurnContextReader } from "./hub-kernel-ports.js";
 import { abortTicketConversations } from "./ticket-stop.js";
 import type { ApplyStagedChangesParams } from "./tools-router.js";
+import type { KuloUploadStore } from "./uploads.js";
+import { evaluateWorkVerification, isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 import { recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
+import { advanceSequentialAssignmentInTx, getRegisteredSettlementHost } from "./workspace-workflow.js";
 
 export const QUOTA_PAUSE_ERROR_MAX_CHARS = 240;
 const BG = BACKGROUND_CONTEXT, RECENT_RESUME_DEDUP_MS = 15_000;
@@ -331,7 +335,7 @@ export class TicketQuotaResumeService {
 
 type StagedApplyDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "delivery" | "runtimeGates"> & {
   actionConfirmations: KuloActionConfirmations; workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
-  turnContext: TurnContextReader;
+  turnContext: TurnContextReader; uploads?: KuloUploadStore;
 };
 
 function filterStagedDiff(prev: P.StagedWorkspaceDiffSummary, appliedSet: ReadonlySet<string>): P.StagedWorkspaceDiffSummary {
@@ -413,6 +417,52 @@ export class TicketStagedApplyService {
     });
   }
 
+  #uploads(): KuloUploadStore | undefined {
+    return this.d.uploads ?? getRegisteredSettlementHost(this.d.harness)?.uploads;
+  }
+
+  async #reverifyAndAdvanceInTx(tx: Tx, st: S.KuloDurableState, cur: P.TicketRecord, now: number) {
+    const uploads = this.#uploads();
+    const ownerKey = await resolveWorkerRelayOrigin(tx, cur);
+    cur.verification = evaluateWorkVerification({
+      ticket: cur,
+      authorizationCurrent: Boolean(ownerKey && cur.originConversationId),
+      hasPendingWorkspaceApply: S.hasPendingWorkspaceApply(cur),
+      isEvidenceReadable: uploads ? (id) => Boolean(uploads.getUpload(id)) : undefined,
+      now,
+    });
+    if (cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
+    let advancedTicket: P.TicketRecord | undefined;
+    let abortedTaskIds: number[] = [];
+    if (
+      !S.hasPendingWorkspaceApply(cur)
+      && cur.status === "ready"
+      && cur.delegation?.review?.runEpoch === cur.runEpoch
+      && !cur.wakePending
+      && !cur.resumePrompt
+      && isVerificationAcceptedForCurrentTicket(cur)
+    ) {
+      const relKey = cur.finalRelay?.viewKey ?? cur.finalRelay?.key ?? workerRelayKey(cur);
+      const adv = await advanceSequentialAssignmentInTx(tx, st, cur, relKey, {
+        envManager: this.d.envManager,
+        uploads,
+        redact: this.#redact,
+        spawnNextWorkerTaskInTx: (innerTx, next) =>
+          TD.spawnWorkerTaskInTx(
+            innerTx,
+            this.d.workerTicketTask,
+            { id: next.ticketId, originConversationId: next.originConversationId },
+            { runEpoch: next.runEpoch, promptOverride: null, attachmentIds: next.attachmentIds },
+          ),
+      }, now);
+      if (adv.kind === "advanced") {
+        advancedTicket = adv.ticket;
+        abortedTaskIds = adv.abortedTaskIds ?? [];
+      }
+    }
+    return { advancedTicket, abortedTaskIds };
+  }
+
   async discardTicketStagedWorkspace(t: Readonly<P.TicketRecord>): Promise<boolean> {
     const online = Boolean(this.d.envManager.getEnvDescriptor(t.envId)?.online);
     const info = stagedInfoOf(t);
@@ -425,11 +475,73 @@ export class TicketStagedApplyService {
         return true;
       }
     };
-    if (t.externalExecution) {
-      const { runId } = t.externalExecution;
-      return runId && info.active ? tryDiscard(() => this.d.envManager.requestExternalAgent(t.envId, { operation: "close", runId, discardStaged: true })) : false;
+    const cleanupPending = t.externalExecution
+      ? (t.externalExecution.runId && info.active
+          ? await tryDiscard(() => this.d.envManager.requestExternalAgent(t.envId, { operation: "close", runId: t.externalExecution!.runId!, discardStaged: true }))
+          : false)
+      : (info.kind === "builtin" && info.active
+          ? await tryDiscard(() => this.d.envManager.discardStagedWorkspace(t.envId, t.id, t.projectId))
+          : false);
+    if (!cleanupPending) {
+      let advancedTicket: P.TicketRecord | undefined;
+      let abortedTaskIds: number[] = [];
+      let changed = false;
+      await this.d.harness.commit(async (tx) => {
+        const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[t.id];
+        if (!cur || !cur.verification || S.hasPendingWorkspaceApply(cur)) return;
+        const hadStagedPending = cur.verification.pendingEffects.includes("pending_staged_workspace_apply");
+        if (!hadStagedPending && cur.status !== "ready") return;
+        const out = await this.#reverifyAndAdvanceInTx(tx, st, cur, Date.now());
+        advancedTicket = out.advancedTicket;
+        abortedTaskIds = out.abortedTaskIds;
+        changed = hadStagedPending || Boolean(advancedTicket);
+      }, BG).catch(() => {});
+      for (const taskId of abortedTaskIds) await this.d.harness.abortTask(taskId as TaskId, BG).catch(() => {});
+      const uploads = this.#uploads();
+      if (advancedTicket && uploads) TD.bindDispatchedAttachments(uploads, advancedTicket);
+      if (advancedTicket) this.d.runtimeGates.resumeIfNotRecovering();
+      if (changed) await this.d.runtimeGates.broadcastTickets(BG).catch(() => {});
     }
-    return info.kind === "builtin" && info.active ? tryDiscard(() => this.d.envManager.discardStagedWorkspace(t.envId, t.id, t.projectId)) : false;
+    return cleanupPending;
+  }
+
+  async discardStagedChanges(
+    params: { ticketId: string; commandId?: string; originConversationId?: number },
+    ctx: Context = BG,
+  ): Promise<{ discarded: boolean }> {
+    return this.d.delivery.queueTicket(params.ticketId, async () => {
+      const { t, info } = await this.#loadStaged(params.ticketId, ctx);
+      if (params.originConversationId !== undefined && TD.originConvIdOf(t) !== params.originConversationId) {
+        fail(403, "ticket_scope_denied", "不能跨会话丢弃其他对话的暂存变更。");
+      }
+      if (info.appliedAt) fail(409, "staged_already_applied", "该任务的隔离副本已经合并，不能再丢弃。");
+      if (info.discardedAt) return { discarded: true };
+      if (S.isTicketUnfinished(t) || t.cleanupPending) fail(409, "ticket_still_running", "请等待任务结束当前轮执行后再丢弃暂存变更。");
+      await this.d.harness.commit((tx) => assertTicketOperationInTx(tx, t, params.originConversationId), ctx);
+      const cleanupFailed = await this.discardTicketStagedWorkspace(t);
+      let advancedTicket: P.TicketRecord | undefined;
+      let abortedTaskIds: number[] = [];
+      await this.d.harness.commit(async (tx) => {
+        const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[t.id];
+        if (!cur) return;
+        await assertTicketOperationInTx(tx, t, params.originConversationId);
+        if (params.commandId?.trim()) S.recordProcessedCommand(st, params.commandId.trim(), t.id, "discard_staged");
+        const now = Date.now();
+        TD.discardStagedMetadataInTx(cur, now);
+        if (cleanupFailed) cur.cleanupPending = true;
+        S.releaseProjectWrite(st, cur.id, { force: !cleanupFailed });
+        const out = await this.#reverifyAndAdvanceInTx(tx, st, cur, now);
+        advancedTicket = out.advancedTicket;
+        abortedTaskIds = out.abortedTaskIds;
+        cur.updatedAt = now;
+      }, ctx);
+      for (const taskId of abortedTaskIds) await this.d.harness.abortTask(taskId as TaskId, ctx).catch(() => {});
+      const uploads = this.#uploads();
+      if (advancedTicket && uploads) TD.bindDispatchedAttachments(uploads, advancedTicket);
+      if (!cleanupFailed || advancedTicket) this.d.runtimeGates.resumeIfNotRecovering();
+      await this.d.runtimeGates.broadcastTickets(ctx);
+      return { discarded: !cleanupFailed };
+    });
   }
 
   async requestUserReviewIfNeeded(ticketId: string, key: string, ctx: Context = BG) {
@@ -619,6 +731,8 @@ export class TicketStagedApplyService {
       }
       const digest = sha256Hex(JSON.stringify([t.id, t.runEpoch, applied.appliedAdded, applied.appliedModified, applied.appliedDeleted])).slice(0, 32);
       let unlocked = false;
+      let advancedTicket: P.TicketRecord | undefined;
+      let abortedTaskIds: number[] = [];
       await d.harness.commit(async (tx) => {
         const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[t.id];
         if (!cur) return;
@@ -642,7 +756,9 @@ export class TicketStagedApplyService {
         }
         // Merging changes deliberately changes the staged diff in the receipt's fingerprint.
         // Preserve the original delivery key and pin the authorized post-merge view separately.
-        if (cur.finalRelay?.runEpoch === cur.runEpoch) cur.finalRelay.viewKey = workerRelayKey(cur);
+        const postApply = await this.#reverifyAndAdvanceInTx(tx, st, cur, now);
+        advancedTicket = postApply.advancedTicket;
+        abortedTaskIds = postApply.abortedTaskIds;
         if (!S.hasPendingWorkspaceApply(cur)) {
           S.releaseProjectWrite(st, cur.id);
           unlocked = true;
@@ -652,7 +768,10 @@ export class TicketStagedApplyService {
         }
         cur.updatedAt = now;
       }, ctx);
-      if (unlocked) d.runtimeGates.resumeIfNotRecovering();
+      for (const taskId of abortedTaskIds) await d.harness.abortTask(taskId as TaskId, ctx).catch(() => {});
+      const uploads = this.#uploads();
+      if (advancedTicket && uploads) TD.bindDispatchedAttachments(uploads, advancedTicket);
+      if (unlocked || advancedTicket) d.runtimeGates.resumeIfNotRecovering();
       // A user can also apply the reviewed version from the task detail.
       // Retire the matching card without reusing its approval or dispatching again.
       if (params.originConversationId === undefined && t.stagedReview?.runEpoch === t.runEpoch &&

@@ -514,9 +514,41 @@ describe("background task rail", () => {
     };
     const rDec = (pendingAction: P.AssistantItemView["pendingAction"]) =>
       rail({ assistantItems: [{ ...alert, kind: "decision", primaryActionLabel: undefined, pendingAction }], onAssistantItemAction: asyncNoop });
-    has(rDec(baseAction), ["会议改期通知", "确认发送", "查看全文"]);
-    has(rDec({ ...baseAction, executionState: "dispatched", dispatchedAt: now }), ["执行中…", "查看全文"], [">确认发送<"]);
-    has(rDec({ ...baseAction, executionState: "unknown", lastError: "连接超时" }), ["连接超时", "已核对，收起", "查看全文"]);
+    has(rDec(baseAction), ["会议改期通知", "查看全文"], [">确认发送<"]);
+    has(rDec({ ...baseAction, executionState: "dispatched", dispatchedAt: now }), ["执行中…"], [">确认发送<", ">查看全文<"]);
+    has(rDec({ ...baseAction, executionState: "unknown", lastError: "连接超时" }), ["连接超时", "查看全文"], [">确认发送<", ">已核对，收起<"]);
+
+    const haAction: P.AssistantPendingAction = {
+      actionId: "ha-1", kind: "ha_call_service", label: "确认执行", targetLabel: "客厅灯",
+      previewText: "light.turn_off → 客厅灯", fullBody: "light.turn_off → 客厅灯",
+      binding: { driverId: "home-assistant", recipient: "客厅灯", matter: { accountKey: "home-assistant", matterKey: "ha:light.living" } },
+      driverId: "home-assistant", operation: "light.turn_off", params: { domain: "light", service: "turn_off", entityId: "light.living" },
+    };
+    expect(buildAssistantConfirmationReview(mkAsst("ha-dec", { kind: "decision", pendingAction: haAction }))).toBeUndefined();
+    has(rDec(haAction), ["确认执行"], ["查看全文"]);
+
+    const rawLarkItem = mkAsst("dec-lark-raw", {
+      kind: "decision", sourceApp: "lark:default", sourceLabel: "飞书", envName: undefined,
+      title: "飞书话题回复待确认",
+      pendingAction: {
+        actionId: "lark-raw-1", kind: "lark_send_reply", label: "确认发送",
+        targetLabel: "oc_raw_group_id_99", previewText: "收到，下午同步。", fullBody: "收到，下午同步。",
+        binding: {
+          driverId: "lark-cli", profile: "default", accountId: "cli_a1b2c3:ou_99887766",
+          chatId: "oc_raw_group_id_99", threadId: "omt_thread_secret", replyToMessageId: "om_msg_secret",
+        },
+        driverId: "lark-cli", envId: "local", operation: "im.messages.reply",
+        params: { profile: "default", chatId: "oc_raw_group_id_99", threadId: "omt_thread_secret", replyToMessageId: "om_msg_secret", text: "收到，下午同步。" },
+      },
+    });
+    const larkReview = buildAssistantConfirmationReview(rawLarkItem);
+    expect(JSON.stringify(larkReview)).not.toMatch(/cli_a1b2c3|ou_99887766|oc_raw_group_id_99|omt_thread_secret|om_msg_secret/);
+    expect(larkReview?.rows).toEqual([
+      { label: "设备", value: "本机" },
+      { label: "账号", value: "默认个人账号" },
+      { label: "目标会话", value: "当前飞书会话" },
+      { label: "回复目标", value: "话题内指定消息" },
+    ]);
 
     const longBody = `尊敬的合作伙伴：\n${"这是完整的 5000 字报价条款与核对明细。".repeat(240)}\n此致敬礼`;
     expect(longBody.length).toBeGreaterThan(5_000);
@@ -542,7 +574,7 @@ describe("background task rail", () => {
       { label: "账号", value: "founder@kulo.dev" },
       { label: "收件人", value: "partner@example.com" },
       { label: "主题", value: "Q4 报价方案" },
-      { label: "回复目标", value: "thr_q4_01" },
+      { label: "回复目标", value: "原邮件线索" },
     ]);
 
     const items: P.AssistantItemView[] = [
@@ -642,6 +674,7 @@ describe("background task rail", () => {
         />,
       );
       expect(document.body.textContent).not.toContain("【末尾全文锚点：FULL-5000-TAIL】");
+      expect(document.body.textContent).not.toContain("确认存为草稿");
       await dom.click("查看全文");
       expect(onAction).not.toHaveBeenCalled();
       const dialog = dom.q('[role="dialog"]');
@@ -649,8 +682,11 @@ describe("background task rail", () => {
       expect(dialog.textContent).toContain("founder@kulo.dev");
       expect(dialog.textContent).toContain("partner@example.com");
       expect(dialog.textContent).toContain("Q4 报价方案");
-      expect(dialog.textContent).toContain("thr_q4_01");
-      await dom.click("关闭", "button", dialog);
+      expect(dialog.textContent).toContain("原邮件线索");
+      expect(dialog.textContent).not.toContain("thr_q4_01");
+      await dom.click("确认存为草稿", "button", dialog);
+      expect(onAction).toHaveBeenCalledExactlyOnceWith(item, "confirm_action");
+      onAction.mockClear();
       await dom.press(dom.q('[data-assistant-open="true"]'));
       expect(onAction).toHaveBeenCalledExactlyOnceWith(item, "promote_to_topic");
     } finally {
