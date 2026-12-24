@@ -20,7 +20,8 @@ import {
   isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
-import { isCoordinatedOrdinalWithId, matchesFallbackWholeGroupAffirm, normalizeWrappedMetricNewlines, resolveCombinedGroupQuantifierTargets } from "./work-verification-metrics.js";
+import { normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
+import { isCoordinatedOrdinalWithId, isPartitiveTicketSubsetClause, matchesFallbackWholeGroupAffirm, resolveCombinedGroupQuantifierTargets } from "./scheduler-relay-attribution.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -461,6 +462,7 @@ export function extractCombinedMemberReplySlice(
   let anyExplicit = false, activeTargets: Set<string> | undefined;
   subClauses.forEach((sc, idx) => {
     const rawHits = mentionedIn(sc.text);
+    if (!rawHits.size && isPartitiveTicketSubsetClause(sc.text)) { activeTargets = undefined; return; }
     const hits = rawHits.size ? rawHits : (resolveCombinedGroupQuantifierTargets(sc.text, groupIds, mentionedHistory, idx ? subClauses[idx - 1]!.text : "") ?? rawHits);
     if (hits.size) {
       anyExplicit = true;

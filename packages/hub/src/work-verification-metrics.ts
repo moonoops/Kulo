@@ -29,7 +29,7 @@ const TARGET_RATE_QUALIFIER_RE = new RegExp(
   `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:失败|未通过|不通过|成功|通过)(?!(?:率|比|占比|比例))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|to[ \\t]+(?:pass|succeed)|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
   "iu",
 );
-const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|最终|最后|末次|\bactual(?:ly)?\b|\bmeasured\b|\bfinal(?:ly)?\b)/iu;
+const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
 const OTHER_METRIC_RATE_NOUN_RE =
   /(?:率|比|占比|比例)|\b(?:rates?|ratios?|coverage|utilization|percentile)\b/iu;
 const NON_RATE_ZERO_FIELD_RE =
@@ -43,7 +43,44 @@ const POST_MARKER_RE =
 const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
-  /(?:[，,\r\n|]|[ \t]+\/[ \t]+|(?<!\d)\/|\/(?!\d)|\/(?=\d+[ \t]*(?:个|条|项|处|次)?[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言|\b(?:passed|failed|skipped|tests?|cases?)\b))|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+  /(?:[，,\r\n|]|\/|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
+const LEFT_INT_BEFORE_SLASH_RE = /(?<![0-9.])(\d+)[ \t]*$/;
+const RIGHT_INT_AFTER_SLASH_RE = /^[ \t]*(\d+)(?![0-9.])/;
+const COUNT_FIELD_BEFORE_SLASH_RE = /(?:数|数量|总数|条数|项数|用例数)[ \t]*[:：=][ \t]*\d+[ \t]*$/u;
+const EXPLICIT_UNIT_COUNT_AFTER_NUM_RE =
+  /^[ \t]*(?:个|条|项|处|次)[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言)/u;
+
+function isFieldSeparatorSlash(seg: string, slashIdx: number, clauseStart: number): boolean {
+  const before = seg.slice(clauseStart, slashIdx);
+  const after = seg.slice(slashIdx + 1);
+  const leftM = LEFT_INT_BEFORE_SLASH_RE.exec(before);
+  const rightM = RIGHT_INT_AFTER_SLASH_RE.exec(after);
+  if (!leftM || !rightM) return true;
+  if (RATE_LABEL_RE.test(before) || PASS_RATE_LABEL_RE.test(before)) return false;
+  if (COUNT_FIELD_BEFORE_SLASH_RE.test(before)) return true;
+  if (EXPLICIT_UNIT_COUNT_AFTER_NUM_RE.test(after.slice(rightM[0].length))) return true;
+  return compareExactDecimals(leftM[1]!, rightM[1]!) > 0;
+}
+
+function findLastClauseSplitEnd(
+  seg: string,
+  from: number,
+  to: number,
+  currentClauseStart: number,
+  closedParenSpans?: ReadonlyArray<[number, number]>,
+): number {
+  let clauseStart = currentClauseStart;
+  const slice = seg.slice(from, to);
+  CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CLAUSE_SPLIT_BEFORE_RE.exec(slice)) !== null) {
+    const absPos = from + m.index;
+    if (closedParenSpans && findEnclosingSpan(closedParenSpans, absPos)) continue;
+    if (m[0] === "/" && !isFieldSeparatorSlash(seg, absPos, clauseStart)) continue;
+    clauseStart = absPos + m[0].length;
+  }
+  return clauseStart;
+}
 const CLOSED_PAREN_RE = /[（(\[【]([^()（）\[\]【】]*)[)）\]】]/gu;
 const PURE_PAREN_QUALIFIER_RE =
   /^[ \t]*(?:目标|预期|期望|计划|要求|标准|实际|实测|target|goal|expected|planned|required|actual|measured)[ \t]*$/iu;
@@ -134,13 +171,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       const enclosing = findEnclosingSpan(closedParenSpans, start);
       const scanEnd = enclosing ? enclosing[0] : start;
       if (scanEnd > lastOuterScanPos) {
-        const between = seg.slice(lastOuterScanPos, scanEnd);
-        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-        let sep: RegExpExecArray | null;
-        while ((sep = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
-          const absPos = lastOuterScanPos + sep.index;
-          if (!findEnclosingSpan(closedParenSpans, absPos)) outerClauseStart = absPos + sep[0].length;
-        }
+        outerClauseStart = findLastClauseSplitEnd(seg, lastOuterScanPos, scanEnd, outerClauseStart, closedParenSpans);
         lastOuterScanPos = scanEnd;
       }
       const outerBefore = stripIndependentClosedParens(seg.slice(outerClauseStart, scanEnd));
@@ -153,12 +184,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
           innerClauseStart = enclosing[0] + 1;
           parenSawInnerRole = false;
         }
-        const innerBetween = seg.slice(innerLastPos, start);
-        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-        let inSep: RegExpExecArray | null;
-        while ((inSep = CLAUSE_SPLIT_BEFORE_RE.exec(innerBetween)) !== null) {
-          innerClauseStart = innerLastPos + inSep.index + inSep[0].length;
-        }
+        innerClauseStart = findLastClauseSplitEnd(seg, innerLastPos, start, innerClauseStart);
         const insidePrefix = seg.slice(innerClauseStart, start);
         innerClauseStart = end;
         innerLastPos = end;
@@ -258,14 +284,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       const enclosing = findEnclosingSpan(closedParenSpans, valStart);
       const scanEnd = enclosing ? enclosing[0] : valStart;
       if (scanEnd > lastOuterScanPos) {
-        const between = seg.slice(lastOuterScanPos, scanEnd);
-        if (ASSERTION_CONTEXT_BREAK_RE.test(between)) lastPolarity = undefined;
-        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-        let sepMatch: RegExpExecArray | null;
-        while ((sepMatch = CLAUSE_SPLIT_BEFORE_RE.exec(between)) !== null) {
-          const absPos = lastOuterScanPos + sepMatch.index;
-          if (!findEnclosingSpan(closedParenSpans, absPos)) outerClauseStart = absPos + sepMatch[0].length;
-        }
+        if (ASSERTION_CONTEXT_BREAK_RE.test(seg.slice(lastOuterScanPos, scanEnd))) lastPolarity = undefined;
+        outerClauseStart = findLastClauseSplitEnd(seg, lastOuterScanPos, scanEnd, outerClauseStart, closedParenSpans);
         lastOuterScanPos = scanEnd;
       }
 
@@ -278,13 +298,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
           parenHasOwnMetricLabel = false;
           parenSawInnerRole = false;
         }
-        const innerBetween = seg.slice(innerLastPos, valStart);
-        if (ASSERTION_CONTEXT_BREAK_RE.test(innerBetween)) innerLastPolarity = undefined;
-        CLAUSE_SPLIT_BEFORE_RE.lastIndex = 0;
-        let inSep: RegExpExecArray | null;
-        while ((inSep = CLAUSE_SPLIT_BEFORE_RE.exec(innerBetween)) !== null) {
-          innerClauseStart = innerLastPos + inSep.index + inSep[0].length;
-        }
+        if (ASSERTION_CONTEXT_BREAK_RE.test(seg.slice(innerLastPos, valStart))) innerLastPolarity = undefined;
+        innerClauseStart = findLastClauseSplitEnd(seg, innerLastPos, valStart, innerClauseStart);
       }
 
       const clauseStart = enclosing ? innerClauseStart : outerClauseStart;
@@ -317,14 +332,26 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         || PRE_MARKER_RE.test(outerBefore) || POST_MARKER_RE.test(outerBefore);
       const outerPol = detectLabel(outerBefore, allowGenSuccess);
       const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
-      const insideIsOtherMetric = enclosing && insidePol === undefined && OTHER_METRIC_RATE_NOUN_RE.test(localPrefix);
-      if (enclosing && (insidePol !== undefined || insideIsOtherMetric)) parenHasOwnMetricLabel = true;
-      const fallbackRawPol = !enclosing && outerPol === undefined ? detectLabel(rawOuterToVal, allowGenSuccess) : undefined;
-      const prefixPol = enclosing
-        ? (insideIsOtherMetric ? undefined : (insidePol ?? (!parenHasOwnMetricLabel ? outerPol : undefined)))
-        : (outerPol ?? fallbackRawPol);
-      const suffixPol = prefixPol === undefined && !isZeroWord ? detectLabel(localSuffix, false) : undefined;
-      const explicitPolarity = prefixPol ?? suffixPol;
+      const ownSuffixPol = !isZeroWord ? detectLabel(localSuffix, false) : undefined;
+      let explicitPolarity: "fail" | "pass" | undefined;
+      let suffixPol: "fail" | "pass" | undefined;
+      let fallbackRawPol: "fail" | "pass" | undefined;
+      if (enclosing) {
+        const ownInnerPol = insidePol ?? ownSuffixPol;
+        const insideHasOwnOtherMetric =
+          ownInnerPol === undefined
+          && (OTHER_METRIC_RATE_NOUN_RE.test(localPrefix) || (!isZeroWord && OTHER_METRIC_RATE_NOUN_RE.test(localSuffix)));
+        if (ownInnerPol !== undefined || insideHasOwnOtherMetric) parenHasOwnMetricLabel = true;
+        explicitPolarity = insideHasOwnOtherMetric
+          ? undefined
+          : (ownInnerPol ?? (!parenHasOwnMetricLabel ? outerPol : undefined));
+        suffixPol = insidePol === undefined ? ownSuffixPol : undefined;
+      } else {
+        fallbackRawPol = outerPol === undefined ? detectLabel(rawOuterToVal, allowGenSuccess) : undefined;
+        const prefixPol = outerPol ?? fallbackRawPol;
+        suffixPol = prefixPol === undefined ? ownSuffixPol : undefined;
+        explicitPolarity = prefixPol ?? suffixPol;
+      }
 
       let polarity: "fail" | "pass" | undefined = explicitPolarity;
       if (!polarity) {
@@ -732,104 +759,4 @@ export function stripFileAndSuiteSummarySegments(text: string): string {
     if (kept.length) lines.push(kept.join("，"));
   }
   return lines.join("\n");
-}
-
-const COORD_CONJ_SRC = "(?:和|与|及|以及|连同|还有|、|\\band\\b)";
-const wrapExact = (inner: string, bareLeftGuard = "", bareRightGuard = ""): string =>
-  `(?:「${inner}」|『${inner}』|"${inner}"|'${inner}'|\`${inner}\`|\\*\\*${inner}\\*\\*|__${inner}__|（${inner}）|\\(${inner}\\)|\\[${inner}\\]|【${inner}】|${bareLeftGuard}${inner}${bareRightGuard})`;
-const TICKET_PREFIX_SRC = "(?:(?:工单|任务|子任务|单号|事项|委派|tickets?|tasks?|subtasks?)[ \\t#：:]*)?";
-const TICKET_ID_EXACT_SRC = wrapExact("\\bT-(?:[A-Z0-9]+-)*\\d+\\b");
-const TICKET_REF_SRC = wrapExact(`(?:${TICKET_PREFIX_SRC}${TICKET_ID_EXACT_SRC})`);
-const ORD_BARE_LEFT_GUARD = "(?<![`*_「『\"'(（\\[【])";
-const ORD_BARE_RIGHT_GUARD = "(?![`*_」』\"')）\\]】])";
-const TEST_INFRA_NOUN_SRC =
-  "(?:环境|集群|服|服务器|机|库|数据库|账号|用户|数据|包|域名|地址|链接|入口|页面|模块|服务|接口|系统|平台|中心|工具|框架|脚本|桩|网关|渠道)";
-const FIRST_ORDER_SYSTEM_HEAD_RE = new RegExp(
-  `^[ \\t]*(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口)(?![ \\t]*(?:测试|单测|验收|复核|回归)(?![ \\t]*${TEST_INFRA_NOUN_SRC}))`,
-  "u",
-);
-const FIRST_ORDER_TEST_ARTIFACT_HEAD_RE = new RegExp(
-  `^[ \\t]*(?:测试|单测|验收|复核|回归)[ \\t]*${TEST_INFRA_NOUN_SRC}`,
-  "u",
-);
-const FIRST_ORDER_ACCEPTANCE_ARTIFACT_RE =
-  /^[ \t]*(?:测试|单测|验收|复核|回归)[ \t]*(?:数据|结果|报告|记录|指标|结论|材料|证据)/u;
-const FIRST_ORDER_ONLY_RE = /^[`*_「『"'(（\[【]*首单[`*_」』"')）\]】]*$/u;
-const ANY_ORD_CORE_SRC =
-  "(?:第\\s*[1-3一二三]\\s*单|首单|另一单|(?:第\\s*[1-3一二三]|首|另一)\\s*(?:个|项)\\s*(?:任务|工单|子任务|委派|事项)|\\b(?:first|1st|second|2nd|third|3rd|the\\s+other)\\s+(?:task|ticket|subtask|assignment)\\b)";
-const ANY_ORD_ITEM_SRC =
-  `(?:${wrapExact(ANY_ORD_CORE_SRC, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD)}|${TICKET_REF_SRC})`;
-
-const DISTRIBUTIVE_PLURAL_PRED_RE =
-  /^[^，,。；;\n]{0,10}?(?:(?<!平|人|日|月|年)均(?!匀|值|摊|分|衡|价|线)[ \t]*(?:已|未|不|没|有|无|为|是|被|遭|受|需|须|应|待|存在|出现|通过|失败|报错|完成|交付|驳回|打回|退回|拒绝)|(?<!手|成|首|全|大)都(?!市|会)[ \t]*(?:已|未|不|没|有|无|为|是|被|遭|受|需|须|应|待|存在|出现|通过|失败|报错|完成|交付|驳回|打回|退回|拒绝))/u;
-
-export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean {
-  const ord = wrapExact(`(?:${ordRe.source})`, ORD_BARE_LEFT_GUARD, ORD_BARE_RIGHT_GUARD);
-  const chain = `(?:[ \\t]*${COORD_CONJ_SRC}[ \\t]*${ANY_ORD_ITEM_SRC}){0,3}`;
-  const re = new RegExp(
-    `(?:(?<ordL>${ord})${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*${TICKET_REF_SRC}|${TICKET_REF_SRC}${chain}[ \\t]*${COORD_CONJ_SRC}[ \\t]*(?<ordR>${ord}))`,
-    "giu",
-  );
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const ordR = m.groups?.ordR?.trim();
-    if (ordR && FIRST_ORDER_ONLY_RE.test(ordR)) {
-      const after = text.slice(m.index + m[0].length);
-      if (FIRST_ORDER_SYSTEM_HEAD_RE.test(after)) continue;
-      if (
-        FIRST_ORDER_TEST_ARTIFACT_HEAD_RE.test(after)
-        && !(FIRST_ORDER_ACCEPTANCE_ARTIFACT_RE.test(after) && DISTRIBUTIVE_PLURAL_PRED_RE.test(after))
-      ) {
-        continue;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
-const PARTIAL_QUANTIFIER_PREFIX_RE = /(?:其中|部分|仅(?:有)?|只(?:有)?|当中|里面|\b(?:some|part|only)\s+of\b)/iu;
-const WHOLE_GROUP_ANY_LEN_RE =
-  /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项|结果|成果|阶段)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?|results?|stages?)\b)/iu;
-const WHOLE_GROUP_TWO_RE =
-  /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项|部分|边)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|items?|subtasks?|assignments?|results?)\b)/iu;
-const WHOLE_GROUP_THREE_RE =
-  /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项|部分)\s*(?:任务|工单|子任务|委派|事项|结果|成果)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?|results?)\b)/iu;
-const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
-const BARE_PLURAL_THREE_RE = /三者/u;
-const NON_TICKET_PLURAL_NP_RE = /(?:两|二|双|三)\s*(?:个|项|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))/u;
-const UNBOUNDED_ALL_AFFIRM_RE =
-  /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
-
-/**
- * Resolves clause-level group quantifiers & plural anaphora (`两单` / `三单` / `两者`) against `groupIds`
- * and ordered `mentionedHistory`, enforcing exact cardinality and blocking non-ticket plural nouns (`两个接口`).
- */
-export function resolveCombinedGroupQuantifierTargets(
-  clause: string,
-  groupIds: readonly string[],
-  mentionedHistory: readonly string[],
-  prevClauseText: string,
-): Set<string> | undefined {
-  if (groupIds.length < 2 || PARTIAL_QUANTIFIER_PREFIX_RE.test(clause)) return undefined;
-  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return new Set(groupIds);
-  const ticketK = WHOLE_GROUP_TWO_RE.test(clause) ? 2 : WHOLE_GROUP_THREE_RE.test(clause) ? 3 : 0;
-  if (ticketK > 0) {
-    if (groupIds.length === ticketK) return new Set(groupIds);
-    if (groupIds.length > ticketK && mentionedHistory.length >= ticketK) return new Set(mentionedHistory.slice(-ticketK));
-    return undefined;
-  }
-  const bareK = BARE_PLURAL_TWO_RE.test(clause) ? 2 : BARE_PLURAL_THREE_RE.test(clause) ? 3 : 0;
-  if (bareK > 0 && mentionedHistory.length >= bareK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
-    return new Set(mentionedHistory.slice(-bareK));
-  }
-  return undefined;
-}
-
-/** Cardinality-aware fallback whole-group affirmation (`!anyExplicit` branch), blocking partial phrases like `其中两单`. */
-export function matchesFallbackWholeGroupAffirm(text: string, groupLen: number): boolean {
-  if (groupLen < 2 || PARTIAL_QUANTIFIER_PREFIX_RE.test(text)) return false;
-  if (WHOLE_GROUP_TWO_RE.test(text) || BARE_PLURAL_TWO_RE.test(text)) return groupLen === 2;
-  if (WHOLE_GROUP_THREE_RE.test(text) || BARE_PLURAL_THREE_RE.test(text)) return groupLen === 3;
-  return WHOLE_GROUP_ANY_LEN_RE.test(text) || UNBOUNDED_ALL_AFFIRM_RE.test(text);
 }
