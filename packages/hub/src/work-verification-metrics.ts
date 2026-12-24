@@ -25,17 +25,19 @@ const PASS_RATE_LABEL_RE =
 const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const TARGET_RATE_QUALIFIER_RE =
-  /(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足)[ \t]*)(?:目标|预期|期望|要求|标准)|计划|阈值|上限|下限|最低|不低于|至少|\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \t]+short[ \t]+of|not[ \t]+meet(?:ing)?|failed[ \t]+to[ \t]+meet)[ \t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)\b)/iu;
+  /(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \t]*)(?:目标|预期|期望|要求|标准)|计划|阈值|上限|下限|最低|不低于|至少|\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \t]+short[ \t]+of|not[ \t]+meet(?:ing)?|failed[ \t]+to[ \t]+meet|as)[ \t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)\b)/iu;
 const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
 const NON_RATE_ZERO_FIELD_RE =
   /(?:预期|期望|实际|实测|失败|未通过|不通过|测试|单测|用例|断言|次数|重试|退出|\b(?:expected|actual|got|received|failed|tests?|cases?|assertions?|retries|exit)\b)/iu;
+const ASSERTION_CONTEXT_BREAK_RE =
+  /(?:\b(?:tests?|assertions?|cases?)[ \t]+failed\b|(?:测试|单测|用例|断言)[ \t]*(?:失败|未通过|报错))/iu;
 const PRE_MARKER_RE =
   /(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)前|旧版|原先|原本|\bbefore(?:\s+(?:the\s+)?(?:fix|change|patch|update))?\b)/iu;
 const POST_MARKER_RE =
   /(?:(?:修复|修改|优化|变更|调整|重构|升级|整改|改)后|现(?:在|已|为)|当前|\bafter(?:\s+(?:the\s+)?(?:fix|change|patch|update))?\b|\bnow\b)/iu;
 const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零|为[ \t]*0(?![0-9.A-Za-z]))/giu;
-const CLAUSE_SPLIT_BEFORE_RE = /(?:[，,\r\n]|->|→|=>)/gu;
+const CLAUSE_SPLIT_BEFORE_RE = /(?:[，,\r\n]|->|→|=>|但(?:是)?|不过|然而|却|\b(?:but|however|yet)\b)/giu;
 
 const RATE_SCOPE_PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ["unit", /(?:单元测试|单测|\bunit[ \t]+tests?\b)/iu],
@@ -83,7 +85,8 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       outParts.push(seg);
       continue;
     }
-    let pendingHistoricalExit = false;
+    const pendingHistoricalScopes = new Set<string>();
+    let lastHistoricalScope: string | undefined;
     const scrubRanges: Array<[number, number]> = [];
     EXIT_CODE_TOKEN_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -97,26 +100,34 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       let sep: RegExpExecArray | null;
       while ((sep = CLAUSE_SPLIT_BEFORE_RE.exec(before)) !== null) clauseStart = sep.index + sep[0].length;
       const localPrefix = seg.slice(clauseStart, start);
-      const outerPrefix = localPrefix.replace(/[（(\[【][^()（）\[\]【】]*[)）\]】]/gu, " ");
-      const parenSplit = unclosedParenTail(outerPrefix);
-      const roleText = parenSplit ? parenSplit.inside : outerPrefix;
+      const roleText = localPrefix;
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
       const isTarget = targetPos >= 0 && actualPos <= targetPos;
       const isHistorical = !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
+      const scope = extractRateScope(localPrefix);
       if (isTarget) {
         scrubRanges.push([start, end]);
       } else if (isHistorical) {
-        if (!isZero) pendingHistoricalExit = true;
+        if (!isZero) {
+          pendingHistoricalScopes.add(scope);
+          lastHistoricalScope = scope;
+        }
         scrubRanges.push([start, end]);
       } else if (isZero) {
-        pendingHistoricalExit = false;
+        if (scope === "") {
+          pendingHistoricalScopes.delete("");
+          if (lastHistoricalScope !== undefined) pendingHistoricalScopes.delete(lastHistoricalScope);
+        } else {
+          pendingHistoricalScopes.delete(scope);
+          pendingHistoricalScopes.delete("");
+        }
         scrubRanges.push([start, end]);
       } else {
         hasNonzeroExit = true;
       }
     }
-    if (pendingHistoricalExit) hasNonzeroExit = true;
+    if (pendingHistoricalScopes.size > 0) hasNonzeroExit = true;
     if (!scrubRanges.length) {
       outParts.push(seg);
     } else {
@@ -171,6 +182,7 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         clauseOffsetInBetween = sepMatch.index + sepMatch[0].length;
       }
       const clauseStart = prevTokenEnd + clauseOffsetInBetween;
+      if (ASSERTION_CONTEXT_BREAK_RE.test(between)) lastPolarity = undefined;
       const localPrefix = seg.slice(clauseStart, valStart);
       const tailSlice = seg.slice(valEnd, valEnd + 24);
       const tailStop = tailSlice.search(/[，,\r\n。！？!?；;()（）]/u);
@@ -198,15 +210,15 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
 
       let polarity: "fail" | "pass" | undefined = explicitPolarity;
       if (!polarity) {
-        const canInherit = POST_MARKER_RE.test(localPrefix) && (!isZeroWord || !NON_RATE_ZERO_FIELD_RE.test(localPrefix));
+        const canInherit = !isZeroWord
+          ? (POST_MARKER_RE.test(localPrefix) || ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix))
+          : (POST_MARKER_RE.test(localPrefix) && !NON_RATE_ZERO_FIELD_RE.test(localPrefix));
         if (canInherit) polarity = lastPolarity;
       }
       if (!polarity) continue;
       if (explicitPolarity) lastPolarity = explicitPolarity;
 
-      const roleText = hasNonTargetOuterLabel
-        ? labelOuter
-        : (parenSplit && insidePol !== undefined ? parenSplit.inside : localPrefix);
+      const roleText = hasNonTargetOuterLabel ? labelOuter : localPrefix;
       const cmpOp = /(>=|≥|>|不低于|至少)[ \t]*$/u.exec(localPrefix)?.[1];
       const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
       const targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
@@ -594,8 +606,10 @@ const TICKET_ID_EXACT_SRC = wrapExact("\\bT-(?:[A-Z0-9]+-)*\\d+\\b");
 const TICKET_REF_SRC = wrapExact(`(?:${TICKET_PREFIX_SRC}${TICKET_ID_EXACT_SRC})`);
 const ORD_BARE_LEFT_GUARD = "(?<![`*_「『\"'(（\\[【])";
 const ORD_BARE_RIGHT_GUARD = "(?![`*_」』\"')）\\]】])";
+const TEST_INFRA_NOUN_SRC =
+  "(?:环境|集群|服|服务器|机|库|数据库|账号|用户|数据|包|域名|地址|链接|入口|页面|模块|服务|接口|系统|平台|中心|工具|框架|脚本|桩|网关|渠道)";
 const ORD_NOT_BUSINESS_MODIFIER_SRC =
-  "(?![ \\t]*(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口)(?![ \\t]*(?:测试|单测|验收|复核|回归)))";
+  `(?![ \\t]*(?:(?:系统|平台|中心|网关|引擎|渠道|服务|模块|活动|流程|页面|功能|接口)(?![ \\t]*(?:测试|单测|验收|复核|回归)(?![ \\t]*${TEST_INFRA_NOUN_SRC}))|(?:测试|单测|验收|复核|回归)[ \\t]*${TEST_INFRA_NOUN_SRC}))`;
 const ANY_ORD_CORE_SRC =
   "(?:第\\s*[1-3一二三]\\s*单|首单|另一单|(?:第\\s*[1-3一二三]|首|另一)\\s*(?:个|项)\\s*(?:任务|工单|子任务|委派|事项)|\\b(?:first|1st|second|2nd|third|3rd|the\\s+other)\\s+(?:task|ticket|subtask|assignment)\\b)";
 const ANY_ORD_ITEM_SRC =
