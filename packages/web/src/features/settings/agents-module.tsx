@@ -8,7 +8,7 @@ import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useDirtyEffect, useKeyedAction } from "../../lib/async-hooks";
 import { useCollaboration } from "../collaboration/context";
-import { specialistRole } from "../collaboration/workspace-agents";
+import { specialistClients, specialistRole } from "../collaboration/workspace-agents";
 import { PersonalBotsModule } from "../personal-bots/personal-bots-settings";
 import type { PersonalBotsController } from "../personal-bots/use-personal-bots";
 import { ConcurrencyModule } from "./concurrency-module";
@@ -72,7 +72,7 @@ export function AgentsModule({
               const role = specialistRole(a);
               const canToggle = role === "evolver";
               const model = a.assistant ? { ...base, ...a.assistant, mainBrain: a.assistant.mainBrain, defaultProvider: a.assistant.defaultProvider } : base;
-              const picker = chatModelPicker(model, groups, role ? undefined : settings.externalClients, envs);
+              const picker = chatModelPicker(model, groups, role ? specialistClients(settings) : settings.externalClients, envs);
               const selected = picker.selected?.models.find((m) => m.id === picker.active.modelId);
               const source = selected ? picker.selected?.label : picker.missing ?? (loadingModels ? t("加载中…", "Loading…") : t("不可用", "Unavailable"));
               const label = a.assistant ? [source, selected?.name ?? picker.active.modelId].filter(Boolean).join(" · ")

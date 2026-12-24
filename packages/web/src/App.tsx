@@ -312,7 +312,7 @@ function AppShell() {
                   <ArchivedTopicBar topicTitle={conv.activeTitle} connected={connected} onRestore={() => conv.patchTopic(s.activeTopic!.id, { archived: false })} />
                 ) : (
                   <KuloComposer
-                    {...sharedComposer} deviceJoin={s.deviceJoin} allowAttachments={!s.deviceJoin} conversationKey={composerKey}
+                    {...sharedComposer} chatEfforts deviceJoin={s.deviceJoin} allowAttachments={!s.deviceJoin} conversationKey={composerKey}
                     voiceCallTarget={{ topicId: s.activeTopicId, title: conv.activeTitle, ...(s.activeTopic?.projectId ? { projectId: s.activeTopic.projectId } : {}) }}
                     onResolveVoiceCallTarget={conv.voiceTarget} onAbort={conv.abort} busy={ml.live.busy}
                   />

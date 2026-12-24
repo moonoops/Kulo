@@ -32,6 +32,16 @@ export interface StoredRun {
   directoryId?: string; grantRevision?: number; readOnly: boolean; pendingReports?: Report[]; run: Run;
 }
 
+export function snapshotRun(st: StoredRun, after?: number, compact?: boolean): P.ExternalAgentRun {
+  const events = st.run.events.filter((e) => after === undefined || e.sequence > after);
+  if (compact) {
+    const { latestQuota: _, ...rest } = st.run;
+    return structuredClone({ ...rest, text: st.run.text.slice(-1600), events: events.slice(-15) });
+  }
+  if (st.pendingReports?.length) return structuredClone({ ...st.run, state: isTermState(st.run.state) ? "running" : st.run.state, pendingReports: st.pendingReports, events });
+  return structuredClone({ ...st.run, events });
+}
+
 export class EnvSecretCache {
   #vals: string[] = [];
   #ok = false;

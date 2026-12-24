@@ -1,4 +1,5 @@
 import { checkRunAdmission, waitForMainBrainSession } from "./external-agent-admission.js";
+import { ExternalModelCompletions } from "./external-model-completion.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +36,7 @@ export type { ClaudeAuthStatusProbe } from "./external-agent-claude.js";
 export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
   "external-agents", P.EXTERNAL_AGENT_QUOTA_CAPABILITY, P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, P.EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
   P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY, P.EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
-  P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY,
+  P.EXTERNAL_AGENT_CLARIFICATION_CAPABILITY, P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, P.EXTERNAL_AGENT_COMPLETION_CAPABILITY,
 ] as const;
 export type ExternalAgentToolPayload = ExternalAgentMcpInvocation | MainBrainMcpInvocation;
 export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId: string }) => Promise<unknown>;
@@ -77,6 +78,7 @@ export class ExternalAgentService {
   readonly #live = new Map<string, LiveRun>();
   readonly #mbRuns = new Set<string>();
   readonly #quotas = new Set<AbortController>();
+  readonly #inference = new ExternalModelCompletions();
   readonly #eph = new Set<string>();
   readonly #sec = new S.EnvSecretCache();
   readonly #p: S.RunReceiptPersister<S.StoredRun>;
@@ -93,7 +95,7 @@ export class ExternalAgentService {
     const root = canon(this.#o.rootDir);
     return this.#reg.protectedPaths().map(canon).some((p) => within(cand, p) && !(p !== root && within(root, p) && within(cand, root)));
   };
-  get hasActiveRuns(): boolean { return [...this.#live.values()].some(({ stored }) => !isTerm(stored.run.state)); }
+  get hasActiveRuns(): boolean { return this.#inference.active || [...this.#live.values()].some(({ stored }) => !isTerm(stored.run.state)); }
   setToolHandler(h: ExternalAgentToolHandler | undefined): void { this.#s.handler = h; }
   setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void { this.#s.mbHandler = h; }
   setStreamDeltaHandler(h: ((delta: P.ExternalAgentStreamDelta) => void) | undefined): void { this.#s.deltaHandler = h; }
@@ -146,6 +148,10 @@ export class ExternalAgentService {
       return { type: "detection", detection: await this.#prewarm(req, sig) };
     }
     if (req.operation === "quota") return { type: "quota", quota: await this.#quota(req.binding, sig) };
+    if (req.operation === "model_complete") {
+      this.#bindingEnv(req.binding);
+      return this.#inference.run(req, this.rootDir, this.#pipeFactory(req.binding.kind), this.#redact, sig);
+    }
     if (req.operation === "run") {
       if (!req.binding.executable || (req.binding.kind === "claude-code" && P.isBundledClaudeSdkExecutable(req.binding.executable))) await D.primeLoginShellPath();
       if (req.sessionId && !this.#runs.has(req.requestId) && req.binding.envId === this.#o.envId) await waitForMainBrainSession(req, this.#live.values(), live =>
@@ -222,7 +228,7 @@ export class ExternalAgentService {
       if (live && isTerm(run.state) && run.quiescent !== true && !live.settling && run.kind !== "grok-bot") await this.#settle(live);
       if (run.quiescent === true) await this.#p.whenIdle(run.id);
     }
-    return { type: "run", run: this.#snapshot(st, req.operation === "inspect" ? req.afterSequence : undefined, req.operation === "inspect" ? req.compact : undefined) };
+    return { type: "run", run: S.snapshotRun(st, req.operation === "inspect" ? req.afterSequence : undefined, req.operation === "inspect" ? req.compact : undefined) };
   }
 
   #bindingEnv(v: P.ExternalAgentBinding): void { if (v.envId !== this.#o.envId) throw new Error("Binding belongs to another device"); }
@@ -341,7 +347,7 @@ export class ExternalAgentService {
       }
     }
     const fp = checkRunAdmission(req, this.#runs, cwd, executable);
-    if (existing) return this.#snapshot(existing);
+    if (existing) return S.snapshotRun(existing);
     const runs = [...this.#runs.values()];
     if (!isMb && runs.some((s) => s.run.quiescent !== true && this.#conflicts(s, cwd, req))) throw new Error("Previous execution cleanup is pending for this workspace");
     if (!isMb && [...this.#live.values()].some((l) => !isTerm(l.stored.run.state) && this.#conflicts(l.stored, cwd, req))) throw new Error("Another task owns write access");
@@ -376,7 +382,7 @@ export class ExternalAgentService {
     this.#live.set(requestId, live);
     if (startupErr) {
       this.#finish(live, "failed", startupErr.message);
-      return this.#snapshot(stored);
+      return S.snapshotRun(stored);
     }
     live.timer = setTimeout(() => {
       live.driver?.close();
@@ -395,7 +401,7 @@ export class ExternalAgentService {
       }
     }).finally(() => { live.launchDone = true; });
     this.#track(live.launchPromise);
-    return this.#snapshot(stored);
+    return S.snapshotRun(stored);
   }
 
   #addMcpSecrets(mcp: ExternalAgentMcpServer | MainBrainMcpServer): void {
@@ -699,16 +705,6 @@ export class ExternalAgentService {
     const p = t.catch((e: unknown) => { this.#s.bgErr = e instanceof Error ? e : new Error("Cleanup failed"); }).finally(() => this.#bg.delete(p));
     this.#bg.add(p);
   }
-  #snapshot(st: S.StoredRun, after?: number, compact?: boolean): P.ExternalAgentRun {
-    const events = st.run.events.filter((e) => after === undefined || e.sequence > after);
-    if (compact) {
-      const { latestQuota: _, ...rest } = st.run;
-      return structuredClone({ ...rest, text: st.run.text.slice(-1600), events: events.slice(-15) });
-    }
-    if (st.pendingReports?.length) return structuredClone({ ...st.run, state: isTerm(st.run.state) ? "running" : st.run.state, pendingReports: st.pendingReports, events });
-    return structuredClone({ ...st.run, events });
-  }
-
   #resolveExe(kind: P.ExternalAgentKind, req?: string): { exe?: string; err?: string } {
     try {
       const exe = D.resolveExternalExecutable(kind, req);
@@ -890,7 +886,7 @@ export class ExternalAgentService {
   async close(): Promise<void> {
     this.#s.closed = true;
     for (const c of this.#quotas) c.abort();
-    await this.#stopMatching(() => true, "Env runtime stopped");
+    await Promise.all([this.#inference.close(), this.#stopMatching(() => true, "Env runtime stopped")]);
     await this.#warmPool.closeAll();
     while (this.#bg.size) await Promise.allSettled([...this.#bg]);
     await cleanupHermesGatewaysForEnv(this.rootDir, this.#hermesHomes).catch(() => {});

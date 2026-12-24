@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Spinner } from "@heroui/react";
 import type { ChatDisplayItem } from "@kulo/protocol";
 import { useI18n } from "../../kulo-i18n";
+import { sameResponseAuthor } from "./chat-bubble-layout";
 import "./chat-ui.css";
 
 export interface ConversationDestination { topicId: string; messageId?: number; assetId?: string }
@@ -27,7 +28,7 @@ export function visibleMessageId(
   }
   if ((original?.role !== "assistant" && original?.role !== "dispatch") || original.responseId === undefined) return undefined;
   return rendered.find((item) => item.role === "assistant" && item.responseId === original.responseId
-    && (original.role === "dispatch" || item.author?.id === original.author?.id))?.id;
+    && (original.role === "dispatch" || sameResponseAuthor(item.author, original.author)))?.id;
 }
 
 export const mergeLocatedMessages = (older: readonly ChatDisplayItem[], current: readonly ChatDisplayItem[]): ChatDisplayItem[] =>

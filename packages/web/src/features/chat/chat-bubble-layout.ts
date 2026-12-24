@@ -1,4 +1,9 @@
 /** Pure helpers for Plan C adaptive bubble layout: Markdown breakout splitting & consecutive message grouping. */
+import type { WorkspaceAuthor } from "@kulo/protocol";
+
+export const sameResponseAuthor = (a?: WorkspaceAuthor, b?: WorkspaceAuthor) =>
+  a?.id === b?.id && a?.thinkingLevelOverride === b?.thinkingLevelOverride &&
+  (!a?.thinkingLevelOverride || a.thinkingLevelLabel === b?.thinkingLevelLabel);
 
 export interface BubbleMarkdownSegment {
   readonly kind: "prose" | "breakout";

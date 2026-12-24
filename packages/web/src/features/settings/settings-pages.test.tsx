@@ -77,6 +77,7 @@ describe("settings entry points", () => {
     expect(modelsHtml).not.toContain("后台模型");
     for (const query of ["后台模型", "云端分拣"]) expect(findSettingsPages(query)).toEqual([]);
     for (const query of ["Orchestrator", "Evolver"]) expect(findSettingsPages(query)).toEqual(["roles"]);
+    for (const query of ["Pi AI", "agy", "Antigravity"]) expect(findSettingsPages(query)).toEqual(["models"]);
     expect(modelsHtml).not.toContain("默认模型");
     const positions = orderedHeadings.map((h) => modelsHtml.indexOf(h));
     expect(positions.every((pos) => pos >= 0)).toBe(true);

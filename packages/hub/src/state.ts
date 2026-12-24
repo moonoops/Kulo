@@ -19,13 +19,17 @@ export type TopicTitleJob = {
   localOnly?: true; assistantText?: string; conversationId?: number; retryCount?: number;
   failure?: { code: "thinking_configuration" | "provider_error" | "invalid_response" | "generation_error"; message: string };
 };
+export type WorkspaceReplyEffort = Pick<P.WorkspaceAuthor, "id" | "thinkingLevelOverride" | "thinkingLevelLabel"> & { thinkingLevel: P.ThinkingEffort };
 export type KuloDurableState = {
   workspaceMemory?: import("./workspace-memory-state.js").WorkspaceMemoryState;
   workspaceAssignments?: import("./workspace-assignment.js").WorkspaceAssignmentState;
   workspaceAgents?: Rec<P.WorkspaceAgent>;
   workspaceModelsMigrated?: true;
   workspacePreferences?: P.WorkspacePreferences;
-  workspaceReplies?: Rec<{ author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number }>;
+  workspaceReplies?: Rec<{
+    author: P.WorkspaceAuthor; remaining: string[]; revision: number; sourceSubmissionId: number; cursor: number;
+    remainingEfforts?: WorkspaceReplyEffort[];
+  }>;
   nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
   chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
   subagents?: Rec<P.SubagentRecord>; conversationToSubagent?: Rec; nextBoardNumber?: number; boards?: Rec<P.TaskBoardRecord>;

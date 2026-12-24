@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Chip, Spinner } from "@heroui/react";
-import { redactSensitiveText, type AssistantBackgroundModelStatus, type KuloSettingsView, type TopicAssistant } from "@kulo/protocol";
+import { redactSensitiveText, type AssistantBackgroundModelStatus, type EnvNodeDescriptor, type KuloSettingsView, type TopicAssistant } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { useKeyedAction, useWorkspaceSnapshot } from "../../lib/async-hooks";
+import { specialistClients } from "../collaboration/workspace-agents";
+import { chatModelPicker } from "./main-brain-provider-options";
 import { useProviderCatalog } from "./use-provider-catalog";
 import { checkItem } from "./settings-shared-utils";
 import { buildProviderModelGroups } from "./settings-helpers";
@@ -25,21 +27,27 @@ export const backgroundModelApi = {
 
 const pending = (bg?: AssistantBackgroundModelStatus) => bg?.job?.status === "running" || bg?.job?.status === "queued";
 
-export function useOrchestratorModel({ enabled, connected, revision, settings, selected }: {
-  enabled: boolean; connected: boolean; revision?: number; settings: KuloSettingsView | null; selected?: TopicAssistant;
+export function useOrchestratorModel({ enabled, connected, revision, settings, selected, envs }: {
+  enabled: boolean; connected: boolean; revision?: number; settings: KuloSettingsView | null; selected?: TopicAssistant; envs: EnvNodeDescriptor[];
 }) {
   const { t, language } = useI18n();
   const catalog = useProviderCatalog(enabled ? settings : null);
-  const provider = selected?.defaultProvider || "kulo-gateway";
-  const model = selected?.defaultModel;
-  const source = useMemo(() => enabled && settings && model && !catalog.loading && !catalog.error
-    ? buildProviderModelGroups(settings.blocks.model.value, catalog.providers)
-      .find(group => group.providerId === provider && group.models.some(m => m.id === model))?.label
-    : undefined, [enabled, settings, model, provider, catalog.providers, catalog.loading, catalog.error, language]);
+  const source = useMemo(() => {
+    if (!enabled || !settings || !selected) return;
+    const { mainBrain, defaultModel, defaultProvider } = selected;
+    if (mainBrain) {
+      if (!mainBrain.clientId) return;
+      const { selected: group } = chatModelPicker(selected, [], specialistClients(settings), envs);
+      return group?.models.some(m => m.id === mainBrain.modelId) ? group.label : undefined;
+    }
+    if (!defaultModel || catalog.loading || catalog.error) return;
+    return buildProviderModelGroups(settings.blocks.model.value, catalog.providers)
+      .find(group => group.providerId === (defaultProvider || "kulo-gateway") && group.models.some(m => m.id === defaultModel))?.label;
+  }, [enabled, settings, selected, envs, catalog.providers, catalog.loading, catalog.error, language]);
   const [poll, setPoll] = useState(false);
   const action = useKeyedAction(t("操作托管模型失败。", "Failed to update the managed model."));
   const snap = useWorkspaceSnapshot<BackgroundModelView>({
-    enabled, connected, load: backgroundModelApi.get, pollMs: 2000, poll: poll && !action.busy, deps: [revision],
+    enabled, connected, load: backgroundModelApi.get, pollMs: 2000, poll: poll && !action.busy, deps: [revision, settings?.blocks.roles.revision],
     fallbackError: t("加载托管模型失败。", "Failed to load the managed model."),
   });
   const bg = snap.snapshot?.backgroundModel;
@@ -109,32 +117,33 @@ export function OrchestratorModelConfirmation({ model, source, settings, mode, l
   mode: "model" | "grant" | "revoke";
   legacy?: "active" | "stopped";
   model?: TopicAssistant; source?: string; settings: KuloSettingsView | null; disabled: boolean;
-  onCancel: () => void; onSave: (allow: boolean, expectedModelRevision?: number) => void;
+  onCancel: () => void; onSave: (allow: boolean, expectedModelRevision?: number, expectedRolesRevision?: number) => void;
 }) {
   const { t } = useI18n();
   const [allow, setAllow] = useState(mode === "grant");
   const [expectedModelRevision] = useState(settings?.blocks.model.revision);
+  const [expectedRolesRevision] = useState(settings?.blocks.roles.revision);
   const mv = settings?.blocks.model.value;
   const id = model?.defaultProvider || "kulo-gateway";
   const api = mv?.customProviders?.find(p => p.id === id);
   const gateway = id === "kulo-gateway";
   const url = gateway ? mv?.baseUrl : api?.baseUrl;
   const endpoint = url && URL.canParse(url) ? new URL(url) : undefined;
-  const local = endpoint && /^https?:$/.test(endpoint.protocol) && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
-  const target = model && source ? `${source} · ${model.defaultModel}` : t("模型不可用", "Model unavailable");
+  const local = !model?.mainBrain && endpoint && /^https?:$/.test(endpoint.protocol) && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
+  const target = model && source ? `${source} · ${model.mainBrain?.modelId ?? model.defaultModel}` : t("模型不可用", "Model unavailable");
   if (mode === "revoke") return <ConfirmDialog open status="warning" title={t("暂停后台推理？", "Pause background inference?")}
     isConfirmDisabled={disabled} isKeyboardDismissDisabled={false} onCancel={onCancel} onConfirm={() => onSave(false)}
     confirmLabel={t("暂停", "Pause")} description={t("将暂停后台生成标题、提取记忆和分拣消息。仍可直接对话。",
       "Pauses background titles, memory extraction and message triage. Direct chat stays available.")} />;
-  if (!source && mode === "model") return <ConfirmDialog open status="warning" title={t("改为跟随 Kulo？", "Follow Kulo?")}
+  if (!source && !model?.mainBrain && mode === "model") return <ConfirmDialog open status="warning" title={t("改为跟随 Kulo？", "Follow Kulo?")}
     isConfirmDisabled={disabled} isKeyboardDismissDisabled={false} onCancel={onCancel}
     onConfirm={() => onSave(false, expectedModelRevision)} confirmLabel={t("保存", "Save")}
-    description={t("当前没有可跟随的直连模型。保存后将暂停后台推理，请在「模型 & 订阅」中连接模型后再对话。",
-      "There is no direct model to follow. Saving pauses background inference. Connect a model in Models & subscriptions to chat.")} />;
+    description={t("当前没有可跟随的直连模型。保存后将暂停后台推理，请在「模型 & 订阅」中连接直连模型或在此选择 Pi。",
+      "There is no direct model to follow. Saving pauses background inference. Connect a direct model in Models & subscriptions or select Pi here.")} />;
   return <ConfirmDialog open status="warning" title={mode === "grant" ? t("允许后台推理？", "Allow background inference?")
     : t("更换 Orchestrator 的模型？", "Change the Orchestrator model?")}
-    isConfirmDisabled={disabled || !source || (allow && expectedModelRevision === undefined)} isKeyboardDismissDisabled={false}
-    onCancel={onCancel} onConfirm={() => onSave(allow, expectedModelRevision)}
+    isConfirmDisabled={disabled || !source || (allow && expectedModelRevision === undefined) || (!!model?.mainBrain && expectedRolesRevision === undefined)}
+    isKeyboardDismissDisabled={false} onCancel={onCancel} onConfirm={() => onSave(allow, expectedModelRevision, expectedRolesRevision)}
     confirmLabel={mode === "grant" ? t("允许", "Allow") : allow ? t("保存并允许", "Save and allow") : t("仅用于对话", "Chat only")}
     description={<div className="flex min-w-0 flex-col gap-3">
       <p className="break-words">{target}</p>

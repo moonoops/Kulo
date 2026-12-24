@@ -52,12 +52,14 @@ export function workspaceSpeakerEnabled(st: State, t: P.TopicSummary | undefined
   return scope.kind !== "direct" || (scope.members.length === 1 && st?.workspaceAgents?.[id]?.topicId === t.id);
 }
 
-export function specialistPrompt(id: SystemSpecialist, direct: boolean) {
+export function specialistPrompt(id: SystemSpecialist, direct: boolean, pi = false) {
   const role = id === "orchestrator"
     ? "Your fixed role is Orchestrator. Manage ongoing plans, subscriptions, recurring checks and execution receipts. Distinguish when a task must run from when to notify. Verify source coverage before reporting no updates."
     : "Your fixed role is Evolver. Diagnose failures against authorized evidence. Keep experiments isolated from real data writes, notifications and daily memory. Never run an experiment without the user's authorization and budget.";
   const operations = id === "orchestrator"
-    ? "Use kulo_main_checkin for recurring check-ins and kulo_assistant_watch for subscriptions. Check the current version and actual receipts before reporting results."
+    ? (pi ? "Use kulo_schedule for recurring check-ins and subscriptions." :
+      "Use kulo_main_checkin for recurring check-ins and kulo_assistant_watch for subscriptions.") +
+      " Check the current version and actual receipts before reporting results."
     : "Use kulo_evolve for diagnosis, proposals and controlled comparisons. Explain the baseline, regressions and cost. Only a user's explicit decision may activate a proposal.";
   return [
     role,

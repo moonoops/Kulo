@@ -294,6 +294,12 @@ export async function connectPi(
   const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
   const requestedModel = parsePiModelRef(ctx.modelId);
   const requestedThinking = normalizePiThinkingLevel(ctx.thinkingLevel);
+  if (mode === "main" && ctx.modelId !== undefined && !P.isPiModelId(ctx.modelId)) {
+    throw new Error("请选择 Pi 目录中的有效型号。");
+  }
+  if (mode === "main" && ctx.thinkingLevel && !requestedThinking && ctx.thinkingLevel !== "auto") {
+    throw new Error("请选择 Pi 支持的思考强度。");
+  }
   const systemPrompt = !probe ? (ctx.developerInstructions?.trim() || ctx.threePlaneTurn?.staticPrompt?.trim() || undefined) : undefined;
 
   const runDir = preparePiRunDir({
@@ -667,8 +673,8 @@ export async function connectPi(
       if (!probe && !st.settled) finish("failed", msg);
     });
 
-    const stateRes = await sendCommand({ type: "get_state" }, 15_000);
-    const state = asObj(stateRes.data);
+    const getState = async () => asObj((await sendCommand({ type: "get_state" }, 15_000)).data);
+    const state = await getState();
     if (mediaPatch && hasPiNativeRpcMediaSupport(state)) mediaPatch.disable();
     const activeModel = asObj(state.model);
     if (typeof activeModel.contextWindow === "number" && activeModel.contextWindow > 0) {
@@ -697,23 +703,39 @@ export async function connectPi(
       ? formatPiModelRef(asStr(activeModel.provider), asStr(activeModel.id))
       : undefined;
 
-    if (requestedModel) {
-      const expectedRef = formatPiModelRef(requestedModel.provider, requestedModel.modelId);
-      if (confirmedModelId !== expectedRef) {
-        const setRes = await sendCommand(
-          { type: "set_model", provider: requestedModel.provider, modelId: requestedModel.modelId },
-          15_000,
-        );
-        const m = asObj(setRes.data);
-        if (typeof m.contextWindow === "number" && m.contextWindow > 0) st.contextWindow = m.contextWindow;
-        confirmedModelId = formatPiModelRef(asStr(m.provider) || requestedModel.provider, asStr(m.id) || requestedModel.modelId);
-      }
+    const expectedRef = requestedModel && formatPiModelRef(requestedModel.provider, requestedModel.modelId);
+    const switchModel = requestedModel && confirmedModelId !== expectedRef;
+    if (switchModel) {
+      const setRes = await sendCommand(
+        { type: "set_model", provider: requestedModel.provider, modelId: requestedModel.modelId },
+        15_000,
+      );
+      const m = asObj(setRes.data);
+      if (typeof m.contextWindow === "number" && m.contextWindow > 0) st.contextWindow = m.contextWindow;
+      confirmedModelId = formatPiModelRef(asStr(m.provider) || requestedModel.provider, asStr(m.id) || requestedModel.modelId);
     } else if (!confirmedModelId) {
       throw new Error("auth_required: Pi has no authenticated default model. Run `pi auth login google-ai-ultra` (or `/login` in pi).");
     }
 
-    if (requestedThinking && trim(state.thinkingLevel)?.toLowerCase() !== requestedThinking) {
-      await sendCommand({ type: "set_thinking_level", level: requestedThinking }, 10_000).catch(() => {});
+    const switchEffort = requestedThinking && (trim(state.thinkingLevel)?.toLowerCase() !== requestedThinking || (mode === "main" && switchModel));
+    if (switchEffort) {
+      try {
+        await sendCommand({ type: "set_thinking_level", level: requestedThinking }, 10_000);
+      } catch (error) {
+        if (mode === "main") throw error;
+        // Worker effort has always been advisory.
+        ctx.event("state", "Pi 未接受任务的思考强度，将沿用当前档位。");
+      }
+    }
+    // A successful setter can still clamp the effort or leave the previous session model active.
+    if (mode === "main" && (switchModel || switchEffort)) {
+      const current = await getState();
+      const model = asObj(current.model);
+      confirmedModelId = formatPiModelRef(asStr(model.provider), asStr(model.id));
+      if (expectedRef && confirmedModelId !== expectedRef) throw new Error("Pi 未切换到所选型号，消息未发送。");
+      if (requestedThinking && trim(current.thinkingLevel)?.toLowerCase() !== requestedThinking) {
+        throw new Error("Pi 未切换到所选思考强度，消息未发送。");
+      }
     }
 
     const imgs = ctx.attachments?.length

@@ -1,0 +1,61 @@
+import type { EnvManager } from "@kulo/env";
+import * as P from "@kulo/protocol";
+import { KuloHttpError } from "./core/errors.js";
+import { compact } from "./core/validation.js";
+import { memberGrantKey } from "./workspace-binding.js";
+
+type Clients = Readonly<Record<string, P.ExternalClientConnection>> | undefined;
+export type InstalledModelHost = {
+  env: Pick<EnvManager, "getEnvDescriptor" | "localEnvId" | "requestExternalAgent">;
+  clients: () => Clients;
+};
+type Completion = Extract<P.ExternalAgentRequest, { operation: "model_complete" }>;
+type Input = Pick<Completion, "systemPrompt" | "userContent" | "maxTokens" | "images">;
+
+const unavailable = () => new KuloHttpError(409, "assistant_model_unavailable", "所选客户端或型号不可用，请检查设备和连接。");
+
+// A consented destination includes the exact installation, verification and provider-qualified model.
+// A different reasoning level alone does not authorize a different account.
+export function installedGrantKey(clients: Clients, mb: Pick<P.MainBrainConfig, "provider" | "clientId" | "modelId">) {
+  if (!mb.clientId || (mb.provider !== "acp:pi" && mb.provider !== "acp:antigravity") ||
+    (mb.provider === "acp:pi" && !P.isPiModelId(mb.modelId))) return;
+  return memberGrantKey({
+    defaultModel: "", thinkingLevel: "off",
+    mainBrain: { provider: mb.provider, modelId: mb.modelId, clientId: mb.clientId, thinkingLevel: "off" },
+  }, clients);
+}
+
+export function resolveInstalled(host: InstalledModelHost | undefined, mb: P.MainBrainConfig) {
+  const clients = host?.clients();
+  const client = mb.clientId && clients?.[mb.clientId];
+  const key = installedGrantKey(clients, mb);
+  if (!host || !client || !key || P.isHubRemoteAgentBinding(client)) throw unavailable();
+  const { kind, envId, version, executable, verifiedAt } = client;
+  const env = host.env.getEnvDescriptor(envId);
+  if (!env?.online) throw unavailable();
+  if (envId !== host.env.localEnvId && !env.capabilities?.includes(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY)) {
+    throw new KuloHttpError(409, "assistant_model_unavailable", "请更新所选设备的 Kulo 后再用于后台推理。");
+  }
+  const model = client.models.find(m => m.id === mb.modelId);
+  const policy = P.resolveExternalModelEffortPolicy(model, kind, client.models);
+  if (!(policy.capability === "unsupported" ? mb.thinkingLevel === "off" : policy.efforts.includes(mb.thinkingLevel))) throw unavailable();
+  const binding = compact({ kind, envId, version, executable, verifiedAt });
+  return { binding, key, destination: P.EXTERNAL_CLIENT_KIND_LABELS[kind] + " · " + (env.name || envId) };
+}
+
+/** No conversation, other member's history, MCP tools or Hub credentials enter this request. */
+export async function completeInstalledModel(host: InstalledModelHost | undefined, mb: P.MainBrainConfig, expectedKey: string,
+  input: Input, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const { binding, key } = resolveInstalled(host, mb);
+  if (!host || !expectedKey || expectedKey !== key) throw unavailable();
+  const response = await host.env.requestExternalAgent(binding.envId, compact({
+    operation: "model_complete" as const, binding, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel, ...input,
+  }), signal);
+  signal?.throwIfAborted();
+  if (resolveInstalled(host, mb).key !== key) throw unavailable();
+  if (response.type !== "model_completion" || response.modelId !== mb.modelId || !response.text?.trim()) {
+    throw new KuloHttpError(409, "assistant_model_invalid_response", "客户端未返回所选模型的有效结果。");
+  }
+  return response;
+}

@@ -52,7 +52,7 @@ export class KuloEnvAgent {
   readonly #m = new WsStreamMux<AgentStreamMeta>();
   readonly #cl = new Map<number, Promise<boolean>>();
   readonly #extTools = new PendingRpcChannel<unknown, ExternalAgentToolPayload>();
-  readonly #t = { computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap() };
+  readonly #t = { computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap(), inference: new AbortableTaskMap() };
   readonly #w: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   readonly #s = {
     ws: null as WebSocket | null, life: undefined as AbortController | undefined, hubId: undefined as string | undefined,
@@ -272,9 +272,11 @@ export class KuloEnvAgent {
       case "hub.open_stream": return this.#spawnStream(ws, msg);
       case "hub.stream_ack": return this.#m.ackOutgoing(msg.streamId, msg.rxSeq, false);
       case "hub.close_stream": return void this.#stopStream(msg.streamId, true).catch(this.#logClean);
+      case "hub.model_completion_cancel":
+        return void (this.#isAct(ws) && typeof msg.requestId === "string" && this.#t.inference.abort(msg.requestId, ws));
       case "hub.external_agent_request":
         return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
-          tasks: msg.request?.operation === "quota" ? this.#t.quota : undefined,
+          tasks: msg.request?.operation === "quota" ? this.#t.quota : msg.request?.operation === "model_complete" ? this.#t.inference : undefined,
           resultType: "env.external_agent_result", validateRequest: isExternalAgentRequest,
           execute: (req, _a, s) => svc.externalAgents.request(req, s),
           formatError: (e) => errMsg(e, "External agent request failed").slice(0, 2000),

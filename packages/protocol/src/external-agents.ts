@@ -125,7 +125,7 @@ export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
 
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
-  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service",
+  "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
   "kulo_connections", "kulo_web", "kulo_present",
 ] as const;
@@ -315,6 +315,9 @@ export interface ExternalModelRequirement {
 }
 export const isExactModelId = (v: unknown): v is string =>
   typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\s\p{C}]/u.test(v);
+/** The Pi catalog qualifies every model with its provider. Model names can contain further slashes. */
+export const isPiModelId = (value: unknown): value is string =>
+  isExactModelId(value) && value.length <= 200 && /^[^/-][^/]*\/[^/-]/.test(value);
 export const isExternalAccountRef = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 
 export interface ExternalClientConnection extends ExternalAgentBinding {
@@ -332,6 +335,7 @@ export function canUseExternalChat(client: Pick<ExternalClientConnection, "kind"
 /** A pinned selection must never be satisfied by another device's catalog. */
 export function verifiedChatModel(client: ExternalClientConnection, selection: { clientId?: string; provider: string; modelId: string }): boolean {
   return client.id === selection.clientId && client.kind === parseMainBrainProviderId(selection.provider)
+    && (client.kind !== "pi" || isPiModelId(selection.modelId))
     && canUseExternalChat(client) && (client.kind !== "codex" || (isExternalAccountRef(client.accountRef) && isExactModelId(selection.modelId)))
     && Number.isFinite(client.verifiedAt) && (client.verifiedAt ?? 0) > 0
     && client.models?.some(m => m.id === selection.modelId);
@@ -406,6 +410,7 @@ export function deriveConnectedExternalClients(
 }
 
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
+export const EXTERNAL_AGENT_COMPLETION_CAPABILITY = "external-model-completion-v1" as const;
 export const EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY = "external-agent-structured-dispatch" as const;
 export const EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY = "external-memory-mode-v1" as const;
 export const EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY = "external-exact-model-v1" as const;
@@ -519,6 +524,10 @@ export interface ExternalAgentStreamDelta {
 
 export type ExternalAgentRequest =
   | { operation: "detect"; kind: ExternalAgentKind; executable?: string }
+  | {
+      operation: "model_complete"; binding: ExternalAgentBinding; modelId: string; thinkingLevel: string;
+      systemPrompt: string; userContent: string; maxTokens: number; images?: Array<{ data: string; mimeType: string }>;
+    }
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
@@ -534,6 +543,7 @@ export type ExternalAgentRequest =
 
 export type ExternalAgentResponse =
   | { type: "detection"; detection: ExternalAgentDetection }
+  | { type: "model_completion"; modelId: string; text: string; tokens?: number; costUSD?: number }
   | { type: "quota"; quota: ExternalAgentQuotaProbeResult }
   | { type: "run"; run: ExternalAgentRun }
   | { type: "diff"; diff: StagedWorkspaceDiffDetail }

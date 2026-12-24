@@ -1,4 +1,10 @@
+import { SILENT_COORDINATOR_REPLY_TOKENS } from "@kulo/protocol";
 import type { MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
+
+export const isSilentAckPrefix = (text: string) => {
+  const trimmed = text.trim();
+  return trimmed.length >= 2 && SILENT_COORDINATOR_REPLY_TOKENS.some((a) => a.startsWith(trimmed));
+};
 
 type Pending = { topic: string; overlay?: MainBrainLiveOverlay; check?: () => Promise<void> };
 const THROTTLE_MS = 100;

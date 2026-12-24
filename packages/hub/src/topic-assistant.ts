@@ -7,7 +7,7 @@ import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
 import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
 import { findConfiguredModel, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
-import { configuredModel, isValidThinkingSelection, parseMainBrainConfig, validateMainBrainConfig } from "./settings-roles.js";
+import { configuredModel, isValidThinkingSelection, parseMainBrainConfig, validateMainBrainConfig, VALID_THINKING_KEYS } from "./settings-roles.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { isSystemSpecialist } from "./workspace-system-agents.js";
@@ -68,6 +68,10 @@ export async function applySettingsWithPrimary(
 
 function supportsEffort(cfg: AssistantConfig, choice: P.TopicAssistant, effort: P.ThinkingEffort) {
   const model = findConfiguredModel(cfg.model, choice.defaultProvider, choice.defaultModel);
+  return supportsConfiguredEffort(model, effort);
+}
+
+function supportsConfiguredEffort(model: P.CustomModelConfig | undefined, effort: P.ThinkingEffort) {
   if (model?.reasoning === false || model?.thinkingEnabled === false) return effort === "off";
   return isValidThinkingSelection(model, effort)
     && (!!model?.thinkingLevels?.length || model?.thinkingLevelMap?.[effort as P.BuiltinThinkingEffort] !== null);
@@ -76,13 +80,13 @@ function supportsEffort(cfg: AssistantConfig, choice: P.TopicAssistant, effort: 
 export function followedAssistant(st: Readonly<KuloDurableState>, cfg: AssistantConfig) {
   const choice = primaryAssistant(st, cfg);
   if (!choice?.mainBrain) return choice;
-  // Specialists only run direct models, even when Kulo uses an external client.
+  // Following a direct model never grants a new external client access to specialist data.
   const { defaultModel, defaultProvider, thinkingLevel } = cfg.model;
   return defaultModel.trim() ? compact({ defaultModel, defaultProvider, thinkingLevel }) : undefined;
 }
 
-export function memberAssistant(
-  st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
+export function defaultMemberAssistant(
+  st: Readonly<KuloDurableState>, id: string, cfg: AssistantConfig,
 ): P.TopicAssistant {
   let choice = id === "kulo" ? primaryAssistant(st, cfg) : st.workspaceAgents?.[id]?.assistant;
   if (isSystemSpecialist(id)) {
@@ -91,9 +95,70 @@ export function memberAssistant(
       const effort = st.workspaceAgents?.[id]?.thinkingLevelOverride;
       if (choice && effort && supportsEffort(cfg, choice, effort)) choice = { ...choice, thinkingLevel: effort };
     }
-    if (choice?.mainBrain) choice = undefined;
+    if (choice?.mainBrain && choice.mainBrain.provider !== "acp:pi") choice = undefined;
   }
   return choice ? assistantFromModel(choice) : { defaultModel: "", thinkingLevel: "off" };
+}
+
+export function withEffort(choice: P.TopicAssistant, thinkingLevel: P.ThinkingEffort): P.TopicAssistant {
+  const mb = choice.mainBrain;
+  return mb ? { ...choice, thinkingLevel, mainBrain: { ...mb, thinkingLevel } } : { ...choice, thinkingLevel };
+}
+
+/** Only send public option IDs and labels to the composer. A provider's wire values stay on the Hub. */
+export function assistantEfforts(cfg: AssistantConfig, choice: P.TopicAssistant): P.WorkspaceEffortMember["options"] {
+  const mb = choice.mainBrain;
+  if (mb) {
+    const client = mb.clientId && cfg.externalClients?.[mb.clientId];
+    if (!client || !P.verifiedChatModel(client, mb)) return [];
+    const model = client.models?.find(m => m.id === mb.modelId);
+    const policy = P.resolveExternalModelEffortPolicy(model, client.kind, client.models);
+    if (!policy.showSelector) return [{ id: "off" }];
+    return policy.efforts.filter(id => client.kind !== "pi" || P.FALLBACK_EXTERNAL_EFFORTS.pi!.includes(id)).map(id => ({ id }));
+  }
+  if (!choice.defaultModel) return [];
+  const model = findConfiguredModel(cfg.model, choice.defaultProvider, choice.defaultModel);
+  if (!P.isConversationModel(model ?? { id: choice.defaultModel })) return [];
+  if (model?.reasoning === false || model?.thinkingEnabled === false) return [{ id: "off" }];
+  if (model?.thinkingLevels?.length) return model.thinkingLevels.map(({ id, label }) => label !== id ? { id, label } : { id });
+  return VALID_THINKING_KEYS.filter(id => supportsConfiguredEffort(model, id)).map(id => ({ id }));
+}
+
+export function customEffortLabel(cfg: AssistantConfig, choice?: P.TopicAssistant, level?: P.ThinkingEffort) {
+  if (!level || !choice?.defaultModel || choice.mainBrain) return;
+  const model = findConfiguredModel(cfg.model, choice.defaultProvider, choice.defaultModel);
+  const option = model?.thinkingLevels?.find(o => o.id === level);
+  return option && option.label !== level ? option.label : undefined;
+}
+
+export function groupEffort(
+  st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
+  choice?: P.TopicAssistant,
+): P.ThinkingEffort | undefined {
+  const group = scope.kind === "item" && scope.parentId ? st.topics?.[scope.parentId]?.collaboration : scope;
+  if (group?.kind !== "topic" || !group.thinkingLevels || !Object.hasOwn(group.thinkingLevels, id)
+    || !scope.members.includes(id) || !group.members.includes(id)) return;
+  const level = group.thinkingLevels[id];
+  if (!level) return;
+  const selected = choice ?? defaultMemberAssistant(st, id, cfg);
+  if (selected.mainBrain) return assistantEfforts(cfg, selected).some(o => o.id === level) ? level : undefined;
+  if (!selected.defaultModel) return;
+  const model = findConfiguredModel(cfg.model, selected.defaultProvider, selected.defaultModel);
+  return P.isConversationModel(model ?? { id: selected.defaultModel }) && supportsConfiguredEffort(model, level) ? level : undefined;
+}
+
+export function memberSelection(
+  st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
+) {
+  const choice = defaultMemberAssistant(st, id, cfg);
+  const level = groupEffort(st, scope, id, cfg, choice);
+  return { assistant: level ? withEffort(choice, level) : choice, level };
+}
+
+export function memberAssistant(
+  st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
+): P.TopicAssistant {
+  return memberSelection(st, scope, id, cfg).assistant;
 }
 
 // Before independent selections, a member without an override used the old
@@ -193,7 +258,7 @@ export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings, ava
     return assistantFromModel({ mainBrain: mb, defaultModel: "", thinkingLevel: mb.thinkingLevel });
   }
   if (typeof raw?.defaultModel !== "string" || !raw.defaultModel.trim() || typeof raw.thinkingLevel !== "string"
-    || (raw.defaultProvider != null && typeof raw.defaultProvider !== "string")
+    || (raw.defaultProvider != null && typeof raw.defaultProvider !== "string") || P.isMainBrainProviderId(raw.defaultProvider)
     || !isAssistantAvailable(raw, cfg, [], available)
     || !supportsEffort(cfg, raw, raw.thinkingLevel)) {
     throw new KuloHttpError(400, "invalid_topic_assistant", "请在已连接的 AI 中选择可对话的型号。");

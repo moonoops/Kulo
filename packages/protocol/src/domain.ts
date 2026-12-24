@@ -62,6 +62,8 @@ export interface MainSessionNotificationEvent {
 
 export interface TopicSummary {
   collaboration?: import("./collaboration.js").TopicCollaboration;
+  /** Updating effort does not invalidate a pending draft or the current turn. */
+  effortRevision?: number;
   id: string; conversationId: number; title: string;
   assistant?: TopicAssistant; assistantRevision?: number;
   master?: boolean; pinned?: boolean; archived?: boolean; archivedFromRoot?: boolean; draft?: boolean;
@@ -115,6 +117,7 @@ export interface ToolActionMeta { category: ToolActionCategory; labelKey: string
 
 export interface ChatDisplayItem {
   author?: import("./collaboration.js").WorkspaceAuthor;
+  workspaceMentions?: Array<{ id: string; name: string; start: number; end: number }>;
   id: number; responseId?: number; requestId?: string; submissionId?: number;
   delivery?: "queued" | "paused"; voiceCallId?: string;
   voiceSummary?: import("./protocol.js").VoiceCallSummaryView;

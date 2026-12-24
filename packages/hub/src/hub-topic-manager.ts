@@ -104,6 +104,7 @@ export interface HubTopicManagerDeps {
   };
   onTopicIdle?: (id: string, cid: number, l: Live, v: D.ConversationView) => void;
   isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean;
+  abortMainBrain?: (cid: number) => Promise<boolean>;
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
   orchestrator: {
     resolveAgent: (assistant?: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
@@ -153,6 +154,7 @@ export class HubTopicManager {
       publish: async ctx => this.emitTopics(await this.listTopics(ctx)),
       closeSideQuestions: (tx, id, cid, reason) => this.#offSq(tx, id, cid, reason),
       abortSideQuestions: (ids, ctx) => this.#abortSq(ids, ctx),
+      abortNative: deps.abortMainBrain,
       recheckVoiceTargets: () => deps.voiceCalls.recheckTargets(),
     });
   }

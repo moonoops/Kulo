@@ -427,6 +427,13 @@ const LIFE_ACTIONS = [
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
+  kulo_evolve: T("kulo_evolve", "Diagnose triage. Feedback requires one digest ID. Propose an experiment or schedule for one app. Only the user can approve, adopt or roll back in the original chat.", O({
+    action: E(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
+    id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650),
+    expected_rule_ids: A(S(255), 128), expected_notify: B(), max_calls: I(4, 34), timeout_seconds: I(5, 600),
+    schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
+    timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
+  }, ["action"]), false),
   kulo_memory: T("kulo_memory", "recall: facts by query or UTC after/before (YYYY-MM-DD). retain: one fact, no secrets/health. history_search: nonempty query <=1024 (phrase <=256), role, after/before, sort=chronological for timelines, limit <=20. Keep subject, vary one clue. For more repeat with cursor=nextCursor. history_read: exact ref, optional offset/max_chars only. Stop once supported, max 3-4 calls. Verify dates/counts and cite key evidence.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),

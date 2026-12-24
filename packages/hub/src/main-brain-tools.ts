@@ -67,7 +67,7 @@ export interface MainBrainCapabilitiesDeps {
 }
 export type MainBrainCapabilityToolName = Exclude<
   MainBrainMcpToolName,
-  "kulo_memory" | "kulo_dispatch" | "kulo_tasks" | "kulo_messages" | "kulo_schedule" | "kulo_service"
+  "kulo_memory" | "kulo_dispatch" | "kulo_tasks" | "kulo_messages" | "kulo_schedule" | "kulo_service" | "kulo_evolve"
 >;
 export const MAIN_BRAIN_CAPABILITY_TOOL_MAP: Readonly<Record<MainBrainCapabilityToolName, keyof MainBrainCapabilitiesDeps>> = {
   kulo_browser: "browser",

@@ -10,6 +10,7 @@ import { isDetachedOwner, getMainBrainBinding } from "./main-brain-state.js";
 import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspacePrompt } from "./workspace-context.js";
+import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 
@@ -18,6 +19,7 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
   return d.harness.commit(async tx => {
     const st = await tx.doc(KuloStateDoc);
     const topic = st.topics?.[st.conversationToTopic?.[String(cid)] ?? ""];
+    if (!workspaceSpeakerEnabled(st, topic)) throw new MainBrainScopeError("当前成员已停用或不可用。");
     const assigned = topic?.assistant;
     const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;
     const current = assigned ?? (fallback && { mainBrain: fallback, thinkingLevel: fallback.thinkingLevel, defaultModel: "" });
@@ -29,7 +31,9 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
       .slice(0, 4).map(t => t.id);
     const memory = await tx.doc(BuiltinMemoryDoc);
     const workspace = workspacePrompt(st, cid, d.getSettings().presentation?.agentName, "chat", memory.enabled && !memory.unverifiedReplica);
-    if (workspace.author && st.workspaceReplies?.[String(cid)]) workspace.author = st.workspaceReplies[String(cid)]!.author;
+    if (workspace.author && st.workspaceReplies?.[String(cid)]?.author.id === workspace.author.id) {
+      workspace.author = st.workspaceReplies[String(cid)]!.author;
+    }
     return cloneDurable({ mb: route?.mainBrain, workspace, prev, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }

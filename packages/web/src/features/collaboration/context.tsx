@@ -1,8 +1,15 @@
 import { createContext, useContext } from "react";
-import type { WorkspaceAgent } from "@kulo/protocol";
+import type { WorkspaceAgent, WorkspaceEffortView } from "@kulo/protocol";
+
+export interface ChatEfforts {
+  view?: WorkspaceEffortView;
+  busy: boolean;
+  select: (agentId: string, level: string | null) => void;
+}
 
 export interface CollaborationContextValue {
   agents: WorkspaceAgent[];
+  efforts?: ChatEfforts;
   available: boolean;
   loading?: boolean;
   error?: string;

@@ -27,7 +27,7 @@ export async function publishMemberUpdate(tx: Tx, ticket: TicketRecord) {
   await tx.appendEntry(cid as ConversationId, {
     kind: AssistantEntry.kind,
     data: compact({
-      workspaceAuthor: workspaceAuthor(member), ticketId: ticket.id, runEpoch: ticket.runEpoch,
+      workspaceAuthor: workspaceAuthor(member, m.thinkingLevelOverride, m.thinkingLevelLabel), ticketId: ticket.id, runEpoch: ticket.runEpoch,
       waitingSince: ticket.waiting?.since, question, memberUpdate: report.state,
       projectScope: ticket.originProjectId ?? null, memoryScope: await nativeMemoryScopeInTx(tx),
     }) as unknown as JsonObject,

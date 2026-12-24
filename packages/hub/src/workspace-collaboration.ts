@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { own, vals } from "./capability-helpers.js";
 import { PendingChatAttachmentsDoc } from "./chat-attachment-deliveries.js";
 import { projectScope } from "./chat-project-scope.js";
@@ -16,7 +16,11 @@ import { ensureDefaultRootTopic, findBlockingTopicTickets, KuloStateDoc, type Ku
 import { invalidateMovedSummary } from "./summary-source-doc.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { startApiContext } from "./topic-api-handover.js";
-import { checkAssistantModel, followedAssistant, initialAgentAssistant, memberAssistant, primaryAssistant, validateTopicAssistant, type CheckAssistantModel } from "./topic-assistant.js";
+import {
+  checkAssistantModel, defaultMemberAssistant, followedAssistant, initialAgentAssistant, memberAssistant, primaryAssistant,
+  validateTopicAssistant, withEffort, type CheckAssistantModel,
+} from "./topic-assistant.js";
+import { effortView, refreshEffortViews, setGroupEffort } from "./workspace-efforts.js";
 import type { KuloUploadStore } from "./uploads.js";
 import {
   EVERY_MEMBER, purgeWorkspaceMemory, reconcileWorkspaceEditor, workspaceAgentView, workspacePreferencesView,
@@ -34,7 +38,7 @@ type Update = [id: SystemSpecialist, old: Agent, next: Agent, effortOnly: boolea
 interface Edit {
   agent: Agent;
   updates?: Update[];
-  cancel?: { tasks: D.TaskId[]; inputs: D.SubmissionId[]; sideQuestions: number[] };
+  cancel?: { tasks: D.TaskId[]; inputs: D.SubmissionId[]; sideQuestions: number[]; native: number[] };
 }
 interface SpecialistEdit {
   name: string;
@@ -56,6 +60,7 @@ interface Dependencies {
   publish: (ctx: Context) => Promise<void>;
   closeSideQuestions: (tx: D.Tx, id: string, cid: number, reason: string) => Promise<number[]>;
   abortSideQuestions: (ids: number[], ctx: Context) => Promise<void>;
+  abortNative?: (cid: number) => Promise<boolean>;
   recheckVoiceTargets: () => Promise<void>;
 }
 
@@ -147,7 +152,7 @@ export class WorkspaceCollaboration {
         const name = uniqueSystemName(defaults.name, used);
         used.add(comparableName(name));
         const assistant = id === "orchestrator" ? legacyOrchestratorAssistant : undefined;
-        if (assistant?.mainBrain) invalid("系统成员只能绑定直连模型。");
+        if (assistant?.mainBrain) invalid("旧版后台设置不能指定外部客户端。");
         const scope: P.TopicCollaboration = {
           kind: "direct", members: [id], enabled: true, avatar: defaults.avatar, revision: 1,
         };
@@ -162,10 +167,10 @@ export class WorkspaceCollaboration {
 
   // Subscription models may advertise capabilities only in the live catalog.
   // A custom effort maps to a virtual model ID after validation against its configured options.
-  #supportsLiveEffort(choice: P.TopicAssistant) {
+  #supportsLiveEffort = (choice: P.TopicAssistant) => {
     const resolved = this.#d.resolveAgent?.(choice);
     return !resolved || resolved.model.modelId !== choice.defaultModel || resolved.thinkingLevel === choice.thinkingLevel;
-  }
+  };
 
   async #validateAssistant(choice: P.TopicAssistant, cfg: KuloDurableSettings) {
     const selected = validateTopicAssistant(choice, cfg, await checkAssistantModel(choice, this.#d.checkAssistantModel));
@@ -193,6 +198,7 @@ export class WorkspaceCollaboration {
       });
       updates.push(...(edit.updates ?? []));
     }
+    refreshEffortViews(st, cfg, this.#supportsLiveEffort);
     return updates;
   }
 
@@ -214,6 +220,80 @@ export class WorkspaceCollaboration {
       const custom = vals(st.workspaceAgents).filter(a => a.id !== "kulo" && !isSystemSpecialist(a.id));
       return [primary(st, await tx.doc(KuloSettingsDoc)), ...specialists, ...custom.map(clone)].map(a => editorView(st, a));
     }, ctx);
+  }
+
+  getEfforts(topicId: string, ctx: Context = BG) {
+    return this.#d.harness.commit(async tx =>
+      effortView(await tx.doc(KuloStateDoc), await tx.doc(KuloSettingsDoc), topicId, this.#supportsLiveEffort), ctx);
+  }
+
+  // The composer edits only effort. Leave the active turn's execution snapshot
+  // alone, even when the same Agent is also responding in another conversation.
+  async #setDefaultEffort(tx: D.Tx, st: State, cfg: KuloDurableSettings, id: string, level: P.ThinkingEffort) {
+    const updates: Update[] = [];
+    const changed = [id];
+    if (id === "kulo") {
+      for (const key of systemSpecialists) {
+        const follower = st.workspaceAgents?.[key];
+        if (!follower || follower.assistant || follower.thinkingLevelOverride) continue;
+        if (defaultMemberAssistant(st, key, cfg).thinkingLevel !== level && !primaryAssistant(st, cfg)?.mainBrain) changed.push(key);
+      }
+    }
+    for (const key of changed) {
+      const agent = own(st.workspaceAgents, key);
+      const topic = agent && own(st.topics, agent.topicId);
+      if (!agent || !topic || topic.deletedAt != null) throw unavailable();
+      const before = clone(agent);
+      if (key === id) {
+        const current = defaultMemberAssistant(st, id, cfg);
+        if (key === "kulo" && !topic.assistant) topic.assistant = clone(current);
+        if (isSystemSpecialist(key) && !agent.assistant) agent.thinkingLevelOverride = level;
+        else agent.assistant = withEffort(current, level);
+      }
+      agent.revision++;
+      if (agent.systemRole) agent.bindingRevision = (agent.bindingRevision ?? 1) + 1;
+      if (isSystemSpecialist(key)) updates.push([key, before, clone(agent), true]);
+      topic.collaboration ??= { kind: "direct", members: [key], revision: 1 };
+      if (await this.#d.busy(tx, topic.conversationId, st)) continue;
+      topic.assistant = defaultMemberAssistant(st, key, cfg);
+      if (!topic.assistant.mainBrain && isWorkspaceAgentEnabled(st, key)) {
+        const cwd = topic.projectId ? (await tx.doc(KuloProjectsDoc)).projects[topic.projectId]?.workspaceDir : undefined;
+        await this.#d.configure(tx, topic.conversationId as D.ConversationId, topic, cwd);
+      }
+    }
+    refreshEffortViews(st, cfg, this.#supportsLiveEffort, changed);
+    return updates;
+  }
+
+  async saveEffort(input: unknown, ctx: Context = BG): Promise<P.WorkspaceEffortView> {
+    if (!isRecord(input)) invalid();
+    const { topicId, agentId, revision, thinkingLevel } = input;
+    if (typeof topicId !== "string" || typeof agentId !== "string" || typeof revision !== "string"
+      || (thinkingLevel !== null && typeof thinkingLevel !== "string")) invalid();
+    const result = await this.#d.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      const cfg = await tx.doc(KuloSettingsDoc);
+      const current = () => effortView(st, cfg, topicId, this.#supportsLiveEffort);
+      const view = current();
+      if (view.revision !== revision) throw new KuloHttpError(409, "collaboration_changed", "成员或思考强度已变更，请重新选择。");
+      const member = view.members.find(m => m.id === agentId);
+      if (!member) invalid("请选择当前会话中的成员。");
+      if (thinkingLevel === null ? !view.groupId : !member.options.some(o => o.id === thinkingLevel)) invalid("所选模型不支持这个思考强度。");
+      const previous = view.groupId ? member.effort ?? null : member.defaultLevel;
+      if (previous === thinkingLevel) return { view };
+      if (thinkingLevel !== null) {
+        await this.#validateAssistant(withEffort(defaultMemberAssistant(st, agentId, cfg), thinkingLevel), cfg);
+      }
+      let updates: Update[] = [];
+      if (view.groupId) setGroupEffort(st, view.groupId, agentId, thinkingLevel);
+      else updates = await this.#setDefaultEffort(tx, st, cfg, agentId, thinkingLevel!);
+      return { view: current(), updates };
+    }, ctx);
+    if (result.updates) {
+      await this.publishSystemAgentChanges(result.updates);
+      await this.#d.publish(ctx);
+    }
+    return result.view;
   }
 
   async getPreferences(ctx: Context = BG): Promise<P.WorkspacePreferences> {
@@ -270,7 +350,7 @@ export class WorkspaceCollaboration {
       || !isDeepStrictEqual(assistant, old.assistant && clone(old.assistant));
     const toggled = enabled !== (old.enabled !== false);
     const changed = modelChanged || toggled;
-    const cancel = { tasks: [] as D.TaskId[], inputs: [] as D.SubmissionId[], sideQuestions: [] as number[] };
+    const cancel: NonNullable<Edit["cancel"]> = { tasks: [], inputs: [], sideQuestions: [], native: [] };
     if (changed) {
       for (const t of vals(st.topics)) {
         const c = t.collaboration;
@@ -283,6 +363,7 @@ export class WorkspaceCollaboration {
           // still see the disabled identity. Never abort a different speaker.
           if (speaker) {
             const cid = t.conversationId as D.ConversationId;
+            if (t.assistant?.mainBrain) cancel.native.push(cid);
             cancel.sideQuestions.push(...await this.#d.closeSideQuestions(tx, t.id, cid, "Evolver 已关闭"));
             const task = (await tx.doc(D.LiveDoc, cid)).run?.taskId;
             if (task) cancel.tasks.push(task);
@@ -329,9 +410,12 @@ export class WorkspaceCollaboration {
       if (enabled) await this.#d.configure(tx, direct.conversationId as D.ConversationId, direct);
     }
     // Effort changes invalidate cached runs but leave the destination and its background consent intact.
+    const current = direct.assistant;
     const effortOnly = consent === undefined && !toggled && !!before.assistant === !!assistant
-      && !!previous && !previous.mainBrain && previous.defaultModel === direct.assistant?.defaultModel
-      && previous.defaultProvider === direct.assistant?.defaultProvider;
+      && !!previous && !!current && (previous.mainBrain
+        ? previous.mainBrain.provider === current.mainBrain?.provider && previous.mainBrain.clientId === current.mainBrain.clientId
+          && previous.mainBrain.modelId === current.mainBrain.modelId
+        : !current.mainBrain && previous.defaultModel === current.defaultModel && previous.defaultProvider === current.defaultProvider);
     const update: Update | undefined = changed || consent !== undefined ? [id, before, clone(next), effortOnly] : undefined;
     if (update && !effortOnly) await this.onSystemAgentUpdate?.(tx, id, before, update[2], consent);
     return { agent: clone(next), updates: update && [update], cancel: toggled && !enabled ? cancel : undefined };
@@ -354,9 +438,7 @@ export class WorkspaceCollaboration {
     if (["all", "所有人", "全体成员", "全员"].includes(comparableName(name)) || comparableName(name).startsWith("@")) invalid("请更换 Agent 名称。");
     const instructions = workspaceText(specialist && input.instructions === undefined ? "" : input.instructions, 32000, this.#d.redact);
     const memory = workspaceText(specialist && input.memory === undefined ? "" : input.memory, 32000, this.#d.redact);
-    if (specialist && (instructions || memory || (isRecord(model) && model.mainBrain !== undefined))) {
-      invalid("系统成员仅可修改名称、头像和直连模型。");
-    }
+    if (specialist && (instructions || memory)) invalid("系统成员的职责和记忆由主机管理。");
     const result = await this.#d.harness.commit(async (tx): Promise<Edit> => {
       const st = await tx.doc(KuloStateDoc);
       const cfg = await tx.doc(KuloSettingsDoc);
@@ -369,6 +451,7 @@ export class WorkspaceCollaboration {
       if (consent === true || input.expectedModelRevision !== undefined) {
         checkRevision(input.expectedModelRevision, cfg.revisions.model);
       }
+      if (input.expectedRolesRevision !== undefined) checkRevision(input.expectedRolesRevision, cfg.revisions.roles);
       if ([main, ...vals(st.workspaceAgents).filter(a => a.id !== "kulo")]
         .some(a => a.id !== id && comparableName(a.name) === comparableName(name))) {
         throw new KuloHttpError(409, "agent_name_in_use", "该名称已被其他 Agent 使用。");
@@ -386,6 +469,12 @@ export class WorkspaceCollaboration {
         assistant = await this.#validateAssistant(model as unknown as P.TopicAssistant, cfg);
       }
       if (isSystemSpecialist(id) && old) {
+        const mb = assistant?.mainBrain;
+        if (mb) {
+          if (mb.provider !== "acp:pi" || !mb.clientId || !P.isPiModelId(mb.modelId) ||
+            !P.FALLBACK_EXTERNAL_EFFORTS.pi!.includes(mb.thinkingLevel)) invalid("系统成员仅支持直连模型或已验证的 Pi。");
+          if (consent) checkRevision(input.expectedRolesRevision, cfg.revisions.roles);
+        }
         const changedAvatar = avatar && old.avatar !== avatar;
         if (effort != null && effort !== old.thinkingLevelOverride) {
           const followed = followedAssistant(st, cfg);
@@ -394,6 +483,7 @@ export class WorkspaceCollaboration {
         }
         const thinkingLevelOverride = assistant ? undefined : effort === undefined ? old.thinkingLevelOverride : effort ?? undefined;
         const edit = await this.#saveSpecialist(tx, st, cfg, id, old, { name, avatar, assistant, thinkingLevelOverride, enabled, consent });
+        refreshEffortViews(st, cfg, this.#supportsLiveEffort, [id]);
         if (avatar && changedAvatar) bindPresentationAvatarUploads(this.#d.uploads, { avatar }, ownerId);
         return edit;
       }
@@ -430,6 +520,7 @@ export class WorkspaceCollaboration {
         } : {}),
       });
       const updates = id === "kulo" ? await this.syncFollowingAgents(tx) : undefined;
+      refreshEffortViews(st, cfg, this.#supportsLiveEffort, [id, ...(updates ?? []).map(u => u[0])]);
       // Private delegation can relay a result before another user message configures the conversation.
       if (old && assistant?.defaultModel && !assistant.mainBrain && !isDeepStrictEqual(initial, assistant)) {
         const cwd = topic.projectId ? (await tx.doc(KuloProjectsDoc)).projects[topic.projectId]?.workspaceDir : undefined;
@@ -447,6 +538,7 @@ export class WorkspaceCollaboration {
         this.publishSystemAgentChanges(result.updates),
         result.cancel && this.#d.abortSideQuestions(result.cancel.sideQuestions, BG),
         result.cancel && this.#d.recheckVoiceTargets(),
+        ...(result.cancel?.native ?? []).map(cid => this.#d.abortNative?.(cid)),
         ...(result.cancel?.inputs ?? []).map(async sid => (await h.submission(sid, BG))?.abort(BG)),
         ...(result.cancel?.tasks ?? []).map(tid => h.abortTask(tid, BG)),
       ]);
@@ -472,6 +564,10 @@ export class WorkspaceCollaboration {
         invalidateReplies(st, t);
         if (t.id === agent.topicId) continue;
         c.members = c.members.filter(member => member !== id);
+        if (c.thinkingLevels) {
+          delete c.thinkingLevels[id];
+          if (!Object.keys(c.thinkingLevels).length) delete c.thinkingLevels;
+        }
         if (!c.members.length) throw empty();
         if (c.adminId === id) delete c.adminId;
         c.revision++;
@@ -570,6 +666,10 @@ export class WorkspaceCollaboration {
         done: parent ? (typeof input.done === "boolean" ? input.done : previous?.done ?? false) : undefined,
         directories: directories.length ? directories : undefined,
       });
+      if (!parent && previous?.thinkingLevels) {
+        const pins = Object.entries(previous.thinkingLevels).filter(([id]) => members.includes(id));
+        if (pins.length) collab.thinkingLevels = Object.fromEntries(pins);
+      }
       let t: Topic;
       if (old) {
         t = old;

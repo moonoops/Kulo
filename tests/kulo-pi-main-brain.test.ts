@@ -88,7 +88,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(parseMainBrainProviderId("acp:pi")).toBe("pi");
     expect(nativeWebSearchToolName("pi")).toBeUndefined();
 
-    // Arbitration: Pi has no native web search or native browser, so ALL 13 Kulo built-in tools are enabled.
+    // Role and conversation checks narrow the Pi transport's full tool set.
     const arb = arbitrateCapabilities({
       kind: "pi",
       posture: "isolated_brain",
@@ -275,6 +275,29 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(fs.existsSync(path.join(lateRunDir.agentDir, "models-store.json"))).toBe(true);
     lateRunDir.cleanup();
     expect(fs.existsSync(modelsStoreFile)).toBe(true);
+  });
+
+  it.each(["model", "effort"])("withholds a chat prompt if Pi ignores the selected %s", async mismatch => {
+    const root = useTempDir("kulo-pi-confirm-");
+    const sourceAgentDir = path.join(root, "agent");
+    fs.mkdirSync(sourceAgentDir);
+    const seen: unknown[] = [];
+    const { pipeFactory } = createMockPiPipe((cmd, emit) => {
+      seen.push(cmd.type);
+      emit({ type: "response", command: cmd.type, id: cmd.id, success: true,
+        data: cmd.type === "get_state" ? {
+          model: { provider: "fake", id: mismatch === "model" ? "wrong" : "selected" },
+          thinkingLevel: mismatch === "effort" ? "low" : "high",
+        } : {} });
+    });
+    await expect(connectPi({
+      binding: { kind: "pi", envId: "local" }, executable: "/test/pi", cwd: root, noLocalClient: true,
+      modelId: "fake/selected", thinkingLevel: "high", prompt: "private", readOnly: true,
+      timeoutMs: 10_000, servers: [], pipe: pipeFactory, event() {}, session() {}, submitted() {}, complete() {},
+      permission: async () => "",
+    }, false, { stateDir: root, homeDir: root, sourceAgentDir })).rejects.toThrow(/Pi.*(型号|思考强度)/);
+    expect(seen).toContain(mismatch === "model" ? "set_model" : "set_thinking_level");
+    expect(seen).not.toContain("prompt");
   });
 
   it("drives Pi RPC lifecycle (probe, isolated main-brain turn, steer, compaction, contextUsage, extension_ui fail-closed)", async () => {
@@ -904,7 +927,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
     expect(llmSnapshots).toHaveLength(3);
     expect(llmSnapshots[2]!.sys).toBe(llmSnapshots[0]!.sys);
     expect(llmSnapshots[2]!.tools).toEqual(llmSnapshots[0]!.tools);
-    const legacyTools = MAIN_BRAIN_MCP_TOOL_NAMES.filter(name => name !== "kulo_service");
+    const legacyTools = MAIN_BRAIN_MCP_TOOL_NAMES.filter(name => name !== "kulo_service" && name !== "kulo_evolve");
     expect([...llmSnapshots[0]!.tools].sort()).toEqual(legacyTools.map(name => `mcp__kulo_brain__${name}`).sort());
   }, 30_000);
 

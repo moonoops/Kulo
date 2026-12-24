@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import type { Harness, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import { KuloStateDoc } from "./state.js";
+import { isSystemSpecialist, workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 
 export class MainBrainScopeError extends Error {}
 export type MainBrainTopicMeta = Partial<Pick<P.TopicSummary, "id" | "collaboration" | "projectId" | "targetDeviceId" | "archived" | "deletedAt" | "conversationId">>;
@@ -9,6 +13,28 @@ interface ScopeReader {
   listProjects?: () => Promise<P.ProjectView[]>;
 }
 const changed = "话题或项目的访问权限已变更，请重新打开话题后再试。";
+
+export interface SpecialistTurnScope {
+  conversationId: number; topicId: string; workspaceAuthor?: P.WorkspaceAuthor;
+  assistantRevision?: number; assistant?: P.TopicAssistant;
+}
+
+// Recheck before publishing streamed output and again inside the durable write.
+// A disable/re-enable cycle must not restore authority to a previous Pi run.
+export async function assertSpecialistTurn(reader: Pick<Harness, "snapshot"> | Pick<Tx, "doc">, turn: SpecialistTurnScope) {
+  const id = turn.workspaceAuthor?.id;
+  if (!isSystemSpecialist(id)) return;
+  const state = "snapshot" in reader ? await reader.snapshot(KuloStateDoc, BG) : await reader.doc(KuloStateDoc);
+  const topic = state?.topics?.[turn.topicId], cid = String(turn.conversationId);
+  const speaker = topic?.collaboration?.kind === "direct" ? topic.collaboration.members[0] : state?.workspaceReplies?.[cid]?.author.id;
+  const selected = state?.workspaceAgents?.[id]?.assistant?.mainBrain;
+  const target = turn.assistant?.mainBrain;
+  if (!topic || topic.deletedAt != null || topic.archived || topic.conversationId !== turn.conversationId ||
+      state?.conversationToTopic?.[cid] !== topic.id || (topic.assistantRevision ?? 0) !== turn.assistantRevision ||
+      !topic.collaboration || topic.collaboration.enabled === false || speaker !== id || !workspaceSpeakerEnabled(state, topic) ||
+      !selected?.clientId || selected.provider !== "acp:pi" || target?.provider !== selected.provider ||
+      target.clientId !== selected.clientId || target.modelId !== selected.modelId) throw new MainBrainScopeError(changed);
+}
 
 export function assertPinnedChatClient(
   settings: { model: Pick<P.ModelGatewayConfig, "mainBrain">; externalClients?: Readonly<Record<string, P.ExternalClientConnection>> },

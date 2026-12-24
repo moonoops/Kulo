@@ -57,6 +57,7 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
     if (input.host.memoryEnabled) enable("kulo_memory");
     else suppress("kulo_memory", "memory_disabled");
     for (const tool of MAIN_CORE_TOOLS) enable(tool);
+    if (input.kind === "pi") enable("kulo_evolve");
   } else {
     enable("kulo_task_context");
     enable("kulo_task_report");

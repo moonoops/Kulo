@@ -11,7 +11,7 @@ import { validPreferenceIds } from "./memory-preferences.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { captureDelegation } from "./ticket-delegation.js";
 import { selectDelegationMaterials, type MaterialSelector } from "./evaluation-materials.js";
-import { assistantConflict, resolveConversationAssistant } from "./topic-assistant.js";
+import { assistantConflict, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import { memberFileBoundary } from "./member-preview.js";
 import * as BT from "./action-confirmations.js";
@@ -417,7 +417,10 @@ export class TicketDispatchService {
       if (!memberProjectAllowed(liveTopic, domain.projectId, proj, explicitId)) fail(403, "project_not_linked", "话题目录已更改，请重新选择。");
       if ((liveTopic?.projectId ?? null) !== (originTopic?.projectId ?? null)) fail(409, "project_binding_changed", "会话所属项目已改变，请重新派单。");
       const settings = await tx.doc(KuloSettingsDoc);
-      if (!p.ownerAssistant && !isDeepStrictEqual(actor, await resolveConversationAssistant(tx, originConvId))) throw assistantConflict();
+      if (!p.ownerAssistant) {
+        const current = await resolveConversationAssistant(tx, originConvId);
+        if (!isDeepStrictEqual(actor, member.relayEffort ? withEffort(current, actor.thinkingLevel) : current)) throw assistantConflict();
+      }
       const liveEnvs = d.envManager.listEnvs();
       const liveOnlineIds = new Set(liveEnvs.filter((e) => e.online).map((e) => e.id));
       const dup = TD.checkDispatchAdmission({
@@ -582,7 +585,7 @@ export class TicketDispatchService {
         { ownership: { kind: "conversation" }, background: true },
       );
       const created: P.TicketRecord = { ...draft, workerConversationId: Number(worker.id), activeTaskId: Number(taskId) };
-      await captureDelegation(tx, created, fingerprint, p.ownerAssistant);
+      await captureDelegation(tx, created, fingerprint, p.ownerAssistant, current.relayEffort);
       st.tickets[created.id] = created;
       st.commandIndex[created.commandId] = created.id;
       st.conversationToTicket[String(worker.id)] = created.id;

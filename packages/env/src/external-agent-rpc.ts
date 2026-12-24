@@ -138,9 +138,9 @@ export function waitUntil(waiters: Set<() => void>, ms: number, check?: () => bo
     if (check?.()) fin();
   });
 }
-export async function readExternalVersion(executable: string, nativePath: string, args: readonly string[] = ["--version"]) {
+export async function readExternalVersion(executable: string, nativePath: string, args: readonly string[] = ["--version"], signal?: AbortSignal) {
   const r = await runBoundedProcess({
-    executable, args, env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: nativePath }), timeoutMs: 10_000,
+    executable, args, env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: nativePath }), timeoutMs: 10_000, signal,
   }).catch(() => undefined);
   return r && !r.overflow && r.code === 0 ? (r.stdout.trim() || r.output.trim()) : "";
 }

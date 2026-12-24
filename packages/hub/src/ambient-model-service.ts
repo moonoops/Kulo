@@ -11,6 +11,7 @@ import type { AssistantBackgroundModelPersisted } from "./assistant-state.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
+import { completeInstalledModel, resolveInstalled, type InstalledModelHost } from "./installed-model.js";
 import { findProviderConnection, KULO_GATEWAY_PROVIDER_ID, QWEN_CHAT_TEMPLATE_THINKING_RE } from "./provider-connections.js";
 import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 import { resolveModelThinkingSelection } from "./models.js";
@@ -44,6 +45,7 @@ type BackgroundUsage = {
 };
 type MainModelSelection = { provider: string; modelId: string } | undefined;
 export interface AmbientModelServiceHost {
+  installed?: InstalledModelHost;
   orchestrator?: () => Promise<P.TopicAssistant | undefined>;
   stateDir: string; models: Models; defaultModel(): MainModelSelection | Promise<MainModelSelection>;
   modelConfig?: () => AmbientModelConfigSlice; persistedConfig(): Promise<AssistantBackgroundModelPersisted>;
@@ -242,6 +244,20 @@ export class AmbientModelService {
     return "model" in res ? res.model : undefined;
   }
 
+  requireInstalled(brain: P.MainBrainConfig) {
+    const { destination, key } = resolveInstalled(this.#h.installed, brain);
+    return { destination, key };
+  }
+
+  async #backgroundPi(cfg: AssistantBackgroundModelPersisted) {
+    const mb = (await this.#h.orchestrator?.())?.mainBrain;
+    if (!mb || mb.provider !== "acp:pi" || mb.clientId !== cfg.clientId || mb.modelId !== cfg.modelId ||
+      !cfg.bindingKey || cfg.consent !== "granted" || this.requireInstalled(mb).key !== cfg.bindingKey) {
+      throw codedError("assistant_model_unavailable");
+    }
+    return mb;
+  }
+
   async status(): Promise<P.AssistantBackgroundModelStatus> {
     const cfg = await this.#h.persistedConfig();
     const job = this.#job ? { ...this.#job } : undefined;
@@ -250,14 +266,20 @@ export class AmbientModelService {
         engine: cfg.engine, modelId: cfg.engine ? cfg.modelId : undefined });
     }
     let error = this.#requestError?.revision === cfg.revision ? this.#requestError.message : undefined;
-    if (cfg.mode === "kulo-provider") {
+    if (cfg.mode === "kulo-provider" && cfg.providerId === "acp:pi") {
+      try { await this.#backgroundPi(cfg); }
+      catch (e) {
+        if (asRecord(e)?.code !== "assistant_model_unavailable") throw e;
+        error = "已选 Pi 不可用，请检查设备、客户端版本与型号。";
+      }
+    } else if (cfg.mode === "kulo-provider") {
       const res = await this.#resolveProviderModel(cfg.providerId, cfg.modelId);
       if ("reason" in res) error = `已选后台模型不可用。${res.reason}`;
     } else {
       error = this.#lastError ?? error;
     }
     return compact({
-      mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId,
+      mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId, clientId: cfg.clientId,
       running: !error && (cfg.mode === "kulo-provider" || this.#running),
       endpoint: cfg.mode === "local-managed" ? this.#endpoint : undefined, error,
       job, revision: cfg.revision,
@@ -293,6 +315,7 @@ export class AmbientModelService {
       if (seq !== this.#opSeq || current.mode !== "kulo-provider" || current.providerId !== input.onlyIfProviderId) return this.status();
     }
     if (input.mode === "kulo-provider") {
+      if (P.isMainBrainProviderId(pid)) throw codedError("assistant_model_unavailable", 400, "请在 Orchestrator 设置中确认客户端与后台授权。");
       const res = await this.#resolveProviderModel(pid, mid);
       if ("reason" in res) throw Object.assign(new Error(res.reason), { status: 400 });
     }
@@ -379,6 +402,7 @@ export class AmbientModelService {
 
   async willUseCloudModel(preferMain = false) {
     const cfg = await this.#h.persistedConfig();
+    if (!preferMain && cfg.mode === "kulo-provider" && cfg.providerId === "acp:pi") return true;
     const m = await this.#resolveActiveModel(cfg, preferMain);
     return Boolean(m && !isLoopbackBaseUrl(m.baseUrl));
   }
@@ -440,20 +464,22 @@ export class AmbientModelService {
       throw codedError("assistant_model_disabled");
     }
     const maxTokens = input.maxTokens ?? (local ? 800 : 1_200);
-    const model = await this.#resolveActiveModel(cfg, main);
+    const pi = !main && cfg.mode === "kulo-provider" && cfg.providerId === "acp:pi" ? await this.#backgroundPi(cfg) : undefined;
+    const model = pi ? undefined : await this.#resolveActiveModel(cfg, main);
     // A separately configured background destination must not inherit a different model's effort.
     const agent = !main && model && await this.#h.orchestrator?.();
     const thinkingLevel = agent && agent.defaultProvider === model?.provider && agent.defaultModel === model?.id
       ? agent.thinkingLevel : undefined;
     signal?.throwIfAborted();
-    if (!local && !model) throw codedError("assistant_model_unavailable");
+    if (!local && !model && !pi) throw codedError("assistant_model_unavailable");
     if (model && Array.isArray(content) && content.some((part) => part.type === "image") && !model.input?.includes("image")) {
       throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
     }
     const beforeSend = async () => {
       if (!main) {
         const now = await this.#h.persistedConfig();
-        if (now.revision !== cfg.revision || now.mode !== cfg.mode || now.modelId !== cfg.modelId || now.providerId !== cfg.providerId) {
+        if (now.revision !== cfg.revision || now.mode !== cfg.mode || now.modelId !== cfg.modelId || now.providerId !== cfg.providerId ||
+            now.clientId !== cfg.clientId || now.bindingKey !== cfg.bindingKey) {
           throw codedError("assistant_model_disabled");
         }
       }
@@ -461,6 +487,15 @@ export class AmbientModelService {
       signal?.throwIfAborted();
     };
     try {
+      if (pi) {
+        const userContent = typeof content === "string" ? content : content.filter(p => p.type === "text").map(p => p.text).join("\n");
+        const images = typeof content === "string" ? undefined : content.filter(p => p.type === "image").map(({ data, mimeType }) => ({ data, mimeType }));
+        const text = await this.completeInstalled(pi, cfg.bindingKey!, {
+          ...input, userContent, maxTokens, signal, beforeSend, images: images?.length ? images : undefined,
+        }, foregroundHealth);
+        if (!lifetime.aborted) this.#requestError = undefined;
+        return text;
+      }
       if (local) await beforeSend();
       input.onModelResolved?.(local ? `local-managed/${cfg.modelId}` : `${model!.provider}/${model!.id}`);
       const text = local
@@ -489,6 +524,24 @@ export class AmbientModelService {
     const res = await this.#resolveProviderModel(provider, modelId);
     if ("reason" in res) throw codedError("assistant_model_unavailable", 409, res.reason);
     return res.model;
+  }
+
+  async completeInstalled(brain: P.MainBrainConfig, key: string,
+    input: BackgroundTextInput & { images?: { data: string; mimeType: string }[] }, health?: { canUseCloud(): boolean }) {
+    if (this.#closed) throw codedError("ambient_model_closed");
+    if (input.localOnly || input.allowCloudFallback === false) throw codedError("ambient_cloud_fallback_disallowed");
+    await input.beforeSend?.();
+    if (health && !health.canUseCloud()) throw codedError("ambient_cloud_fallback_disallowed");
+    input.onModelResolved?.(`${brain.provider}/${brain.modelId}`);
+    const extra = brain.provider === "acp:pi" && brain.thinkingLevel !== "off" ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
+    const result = await completeInstalledModel(this.#h.installed, brain, key, {
+      systemPrompt: input.systemPrompt, userContent: this.#h.redact(input.userContent),
+      maxTokens: (input.maxTokens ?? 1200) + extra, images: input.images,
+    }, input.signal);
+    input.onUsage?.(result.tokens, result.costUSD);
+    await this.#recordUsage(brain.provider, result.modelId, { totalTokens: result.tokens });
+    input.signal?.throwIfAborted();
+    return this.#h.redact(result.text);
   }
 
   /** A bounded text-only step. Never creates an Agent session or opens tools. */

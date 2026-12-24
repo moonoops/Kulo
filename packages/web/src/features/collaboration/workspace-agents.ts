@@ -1,8 +1,13 @@
-import type { KuloSettingsView, TopicSummary, WorkspaceAgent } from "@kulo/protocol";
+import { isHubRemoteAgentBinding, type KuloSettingsView, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
 
 export function specialistRole(agent?: WorkspaceAgent) {
   const role = agent?.systemRole;
   return role === "orchestrator" || role === "evolver" ? role : undefined;
+}
+
+export function specialistClients(settings: KuloSettingsView) {
+  return Object.fromEntries(Object.entries(settings.externalClients ?? {})
+    .filter(([, client]) => client.kind === "pi" && !isHubRemoteAgentBinding(client)));
 }
 
 // A direct topic can be updated before the roster broadcast reaches this client.

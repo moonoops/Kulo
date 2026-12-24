@@ -1,5 +1,5 @@
 import { defineEntry, type ConversationView, type EntryRecord, type InboxState, type JsonObject } from "@earendil-works/pi-durable";
-import type { AgentDispatchIntent, ChatAttachment, ChatReplyReference, DeviceClientKind } from "@kulo/protocol";
+import type { AgentDispatchIntent, ChatAttachment, ChatDisplayItem, ChatReplyReference, DeviceClientKind } from "@kulo/protocol";
 import { kset } from "./capability-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
 
@@ -30,6 +30,29 @@ export function chatReceiptData(v: unknown): ChatReceiptData {
   const at = d.createdAt;
   return compact({ requestId: str(d.requestId) || undefined, createdAt: typeof at === "number" && Number.isFinite(at) ? at : undefined });
 }
+
+// Display only the Hub's original, verified addressees. A direct chat can
+// also contain assignment mentions, so old snapshots without scope stay plain.
+export function chatWorkspaceMentions(data: unknown, text: string): ChatDisplayItem["workspaceMentions"] {
+  const entry = asRecord(data);
+  const raw = entry?.workspaceGroup === true ? asRecord(entry.workspaceAssignment)?.mentions
+    : entry?.workspaceAnswer ? entry.workspaceMentions : undefined;
+  if (!Array.isArray(raw)) return;
+  const mentions: NonNullable<ChatDisplayItem["workspaceMentions"]> = [];
+  let offset = 0;
+  for (const item of raw) {
+    const { id, name, start, end } = asRecord(item) ?? {};
+    if (typeof id !== "string" || !id || id === "*" || id.startsWith("outside:") || typeof name !== "string" || !name ||
+      typeof start !== "number" || !Number.isInteger(start) || start < offset ||
+      typeof end !== "number" || !Number.isInteger(end) || end <= start + 1 || end > text.length) continue;
+    const label = text.slice(start, end).normalize("NFKC").toLowerCase();
+    if (label !== "@" + name.normalize("NFKC").toLowerCase() && !(id === "kulo" && label === "@kulo")) continue;
+    mentions.push({ id, name, start, end });
+    offset = end;
+  }
+  return mentions.length ? mentions : undefined;
+}
+
 export function queuedChatEntries(v: ConversationView) {
   const inbox = v.docs["pi.inbox"] as unknown as InboxState | undefined;
   const delivery = (v.docs["pi.live"] as { run?: unknown } | undefined)?.run ? ("queued" as const) : ("paused" as const);

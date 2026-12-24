@@ -569,6 +569,7 @@ function compactEvidence(entry: EntryRecord): EntryRecord | undefined {
     const data = isRelay && rawData
       ? compact({
         ...(sourceEntryKind ? { sourceEntryKind } : {}),
+        workspaceAuthor,
         sources: sanitizeSearchSources(rawData.sources),
         searchSuggestions: Array.isArray(rawData.searchSuggestions)
           ? rawData.searchSuggestions.filter((v) => typeof v === "string" && v.length <= 24_000).slice(-4) : undefined,

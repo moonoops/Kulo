@@ -135,6 +135,8 @@ export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined
   const parsed = parseMainBrainConfig(mainBrain)!;
   const kind = P.parseMainBrainProviderId(parsed.provider)!;
   const label = P.EXTERNAL_CLIENT_KIND_LABELS[kind] ?? kind;
+  if (kind === "pi" && !P.isPiModelId(parsed.modelId)) err("请重新选择 Pi 目录中的供应商和型号。");
+  if (kind === "pi" && !P.FALLBACK_EXTERNAL_EFFORTS.pi!.includes(parsed.thinkingLevel)) err("请选择 Pi 支持的思考强度。");
   const clients = Object.values(clientsMap ?? {}).filter((c) => c.kind === kind && (!parsed.clientId || parsed.clientId === c.id));
   if (parsed.clientId) {
     const selected = clients[0];
@@ -142,7 +144,7 @@ export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined
       err("所选设备上的 AI 或型号尚未验证，请重新连接。");
     }
   }
-  if (!clients.length) err(`请先在「智能体 → 第三方 Agent」连接 ${label} 客户端。`);
+  if (!clients.length) err(`请先在「模型 & 订阅 → 第三方 Agent 客户端」连接 ${label}。`);
   if (!clients.some((c) => (c.models?.length ?? 0) > 0)) return;
   const matched = clients.flatMap((c) => { const m = (c.models ?? []).find((i) => i.id === parsed.modelId); return m ? [{ c, m }] : []; });
   if (!matched.length) err(`${label} 客户端中不存在模型「${parsed.modelId}」。`);

@@ -17,7 +17,7 @@ import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
 import { apiAdmissionScope } from "./native-memory-scope.js";
-import { assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, type CheckAssistantModel } from "./topic-assistant.js";
+import { assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
 import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, relayAssistantForRequest } from "./scheduler-relay.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
@@ -34,8 +34,8 @@ import { type AssignmentDraft, inlineWorkspaceResult, orderedWorkspaceTickets, p
 import { type WorkspaceReference, greetingOnly, readWorkspaceRequest, verifyWorkspaceReferences } from "./workspace-assignment-intent.js";
 import { type WorkspaceQuestion, workspaceQuestion, verifyWorkspaceQuestion } from "./workspace-assignment-reply.js";
 import { prepareWorkspaceMemoryInTx } from "./workspace-memory.js";
-import { readWorkspaceAuthor, workspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnId } from "./workspace-context.js";
-import { chooseWorkspaceMembers, workspaceNames, workspaceRoute } from "./workspace-routing.js";
+import { readWorkspaceAuthor, workspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnAnchor, workspaceTurnId } from "./workspace-context.js";
+import { captureWorkspaceEffort, chooseWorkspaceMembers, workspaceAtEffort, workspaceNames, workspaceRoute } from "./workspace-routing.js";
 import { workspaceDirectories } from "./workspace-rules.js";
 import { parseUserEntryContent, type KuloUploadStore, type StoredUploadRecord } from "./uploads.js";
 
@@ -47,7 +47,9 @@ type Draft = CAD.ChatDeliveryDraft & {
   assignment?: AssignmentDraft;
   voiceRawText?: string;
   workspaceAuthor?: P.WorkspaceAuthor;
+  workspaceGroup?: true;
   remaining?: string[];
+  remainingEfforts?: ReturnType<typeof captureWorkspaceEffort>[];
 };
 type UserContent = Parameters<typeof parseUserEntryContent>[0];
 const isUserSub = (t: string) => t === "input" || t === "write";
@@ -166,31 +168,44 @@ export class HubChatPipeline {
   async #configureWorkspace(tx: D.Tx, st: S.KuloDurableState, t: P.TopicSummary, author: P.WorkspaceAuthor, assistant: P.TopicAssistant, project: string | null, busy: boolean) {
     const previous = st.workspaceReplies?.[String(t.conversationId)];
     const current = this.#route(st, t)?.members.find(m => m.id === author.id);
-    if (!current || !DR.sameDeliveryValue(workspaceAuthor(current), author) || !DR.sameDeliveryValue(current.assistant, assistant)) throw assistantConflict();
-    const changed = previous?.author.id !== author.id || !DR.sameDeliveryValue(t.assistant, assistant);
+    if (!current) throw assistantConflict();
+    const pinned = workspaceAtEffort(current, { ...author, thinkingLevel: assistant.thinkingLevel });
+    if (!DR.sameDeliveryValue(workspaceAuthor(pinned), author) || !DR.sameDeliveryValue(pinned.assistant, assistant)) throw assistantConflict();
+    const switched = previous?.author.id !== author.id || !t.assistant || !DR.sameDeliveryValue(withEffort(t.assistant, assistant.thinkingLevel), assistant);
+    const changed = switched || previous?.author.thinkingLevelOverride !== author.thinkingLevelOverride || !DR.sameDeliveryValue(t.assistant, assistant);
     if (t.collaboration?.directories?.length) workspaceDirectories(t.collaboration.directories, await tx.doc(KuloProjectsDoc));
     if (busy && (changed || previous?.remaining.length)) fail(409, "workspace_busy", "请等待当前成员回复结束，再切换回复成员。");
     let handover;
     if (!busy && !assistant.mainBrain) {
       if (!this.#d.resolveWorkspaceAgent) throw assistantConflict();
-      if (changed && t.id !== "root") handover = await prepareWorkspaceHandover(tx, t.conversationId as ConvId, project);
+      if (switched && t.id !== "root") handover = await prepareWorkspaceHandover(tx, t.conversationId as ConvId, project);
       await D.configure(tx, t.conversationId as ConvId, this.#d.resolveWorkspaceAgent(assistant));
     }
     t.assistant = assistant;
     return handover;
   }
-  // Restore the original speaker before admitting a late group result. An
+  // Restore the original speaker before admitting a late result. An
   // intervening chat belongs to its own model until its whole batch is idle.
   async prepareMemberRelay(tx: D.Tx, ticket: Readonly<P.TicketRecord>) {
     const m = ticket.memberExecution, cid = ticket.originConversationId;
-    if (!m || !cid || m.scope === "private") return;
+    if (!m || !cid) return;
     const state = await tx.doc(S.KuloStateDoc);
     const topic = state.topics?.[ticket.originTopicId!], batch = state.workspaceReplies?.[String(cid)];
-    if (!topic || !batch || !ticket.relayAssistant) return "withheld" as const;
-    const speaker = this.#route(state, topic)?.members.find(a => a.id === m.authorId);
-    if (!speaker || !DR.sameDeliveryValue(speaker.assistant, ticket.relayAssistant)) return "withheld" as const;
+    // Private ACP relays already use their original owner. For a direct API
+    // model only a changed default needs restoring to the task's effort.
+    const direct = m.scope === "private";
+    if (direct && (!m.sourceEntryId || !ticket.relayAssistant || ticket.relayAssistant.mainBrain ||
+      topic?.collaboration?.kind !== "direct" || topic.assistant?.thinkingLevel === ticket.relayAssistant.thinkingLevel)) return;
+    if (!topic || (!direct && !batch) || !ticket.relayAssistant) return "withheld" as const;
+    const current = this.#route(state, topic)?.members.find(a => a.id === m.authorId);
+    if (!current) return "withheld" as const;
+    const speaker = workspaceAtEffort(current, {
+      id: m.authorId, thinkingLevel: ticket.relayAssistant.thinkingLevel, thinkingLevelOverride: m.authorThinkingLevelOverride,
+      thinkingLevelLabel: m.authorThinkingLevelLabel,
+    });
+    if (!DR.sameDeliveryValue(speaker.assistant, ticket.relayAssistant)) return "withheld" as const;
     if (await this.#isBusyTx(tx, cid)) return "busy" as const;
-    if (batch.remaining.length) {
+    if (batch?.remaining.length) {
       // In an ordered group request the current speaker must be able to
       // publish their own result before the next speaker can take a turn.
       const sent = await tx.submission(batch.sourceSubmissionId as D.SubmissionId);
@@ -198,11 +213,11 @@ export class HubChatPipeline {
       if (!source || !orderedWorkspaceTickets(state, source, batch.cursor, batch.author.id)
         ?.some(t => t.id === ticket.id)) return "busy" as const;
     }
-    if (batch.author.id === m.authorId && DR.sameDeliveryValue(topic.assistant, speaker.assistant)) return;
-    const project = await chatProjectScope(tx, topic, undefined, undefined);
     const author = workspaceAuthor(speaker);
+    if (batch && DR.sameDeliveryValue(batch.author, author) && DR.sameDeliveryValue(topic.assistant, speaker.assistant)) return;
+    const project = await chatProjectScope(tx, topic, undefined, undefined);
     const handover = await this.#configureWorkspace(tx, state, topic, author, speaker.assistant, project, false);
-    batch.author = author;
+    if (batch) batch.author = author;
     return handover;
   }
   async #replyAuthor(tx: D.Tx, cid: ConvId, reply?: Reply) {
@@ -216,7 +231,7 @@ export class HubChatPipeline {
   async #workspaceAnchor(tx: D.Tx, cid: ConvId, before?: D.EntryId) {
     for (let cursor: D.Cursor | undefined; ;) {
       const page = await tx.scanEntries({ conversationId: cid, order: "descending", maxEntryId: before }, 64, cursor);
-      const start = page.items.find(e => KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY || (S.WorkerRelayEntry.is(e) && !!readWorkspaceAuthor(e.data)));
+      const start = page.items.find(workspaceTurnAnchor);
       if (start || !page.next || !page.items.length) return start;
       cursor = page.next;
     }
@@ -376,7 +391,9 @@ export class HubChatPipeline {
       attachmentIds: (o.attachments ?? []).map((a) => a.id),
       assignment, agentDispatchIntent: assignment.intent,
       workspaceAuthor: first && workspaceAuthor(first),
+      workspaceGroup: route && !route.direct && request.mentions.length ? true as const : undefined,
       remaining: selection?.recipients.slice(1).map(m => m.id),
+      remainingEfforts: selection && selection.recipients.length > 1 ? selection.recipients.slice(1).map(captureWorkspaceEffort) : undefined,
       voiceDelegation: o.voiceDelegation, voiceRawText,
       receipt: intent && { key: intent.key, fingerprint: intent.fingerprint, action: intent.action },
     });
@@ -422,6 +439,7 @@ export class HubChatPipeline {
           targetDeviceId: d.targetDeviceId, agentDispatchIntent: { version: 1 as const, targets: [] },
         }), d.replyTo);
         entry.data.workspaceAnswer = { ticketId: q.ticketId, sourceEntryId: q.entryId };
+        if (d.workspaceGroup && d.assignment) entry.data.workspaceMentions = d.assignment.snapshot.mentions;
         submission = await c.conversation.admit(tx, { type: "write", requestId: d.requestId, entry });
         const topic = st.topics![d.topicId]!;
         topic.updatedAt = Date.now();
@@ -526,7 +544,7 @@ export class HubChatPipeline {
       fail(409, "voice_frame_unreadable", "无法读取确认的画面，请重新发送。");
     }
     const cap: Intent = intent ?? { version: 1, targets: [] };
-    const receipt = compact({ ...sh, workspaceAuthor: d.workspaceAuthor, workspaceAssignment: d.assignment?.snapshot });
+    const receipt = compact({ ...sh, workspaceAuthor: d.workspaceAuthor, workspaceAssignment: d.assignment?.snapshot, workspaceGroup: d.workspaceGroup });
     const entry = d.voiceDelegation
       ? {
         kind: "kulo.voice.delegation",
@@ -596,6 +614,7 @@ export class HubChatPipeline {
         st.workspaceReplies ??= {};
         st.workspaceReplies[String(cid)] = {
           author: d.workspaceAuthor, remaining: d.remaining ?? [], revision: d.assistantRevision ?? 0, sourceSubmissionId: Number(subId), cursor: 0,
+          ...(d.remainingEfforts && { remainingEfforts: d.remainingEfforts }),
         };
       }
       await DR.writeDeliveryReceipt(tx, d.receipt, {
@@ -657,8 +676,9 @@ export class HubChatPipeline {
         // An idle transition may be caused by an abort, a failed run, or a write-only
         // ACP submission. Advance only after a completed answer for this exact member.
         if (!await this.#answered(tx, conv.id, source.id, active.cursor, work?.length === 0)) return { interrupted: true } as const;
-        const member = this.#route(st, t)?.members.find(m => m.id === nextId);
-        if (!member) throw assistantConflict();
+        const current = this.#route(st, t)?.members.find(m => m.id === nextId);
+        if (!current) throw assistantConflict();
+        const member = workspaceAtEffort(current, active.remainingEfforts?.[0]);
         const author = workspaceAuthor(member);
         const mb = await this.#validateModel(member.assistant, true);
         const project = await chatProjectScope(tx, t, undefined, typeof source.data.projectScope === "string" ? source.data.projectScope : null);
@@ -682,6 +702,7 @@ export class HubChatPipeline {
         await handover?.();
         active.author = author;
         active.remaining.shift();
+        active.remainingEfforts?.shift();
         active.cursor = cursor;
         return { mb, requestId, promptText, attachmentIds, sentAt, project, inputEntryId: Number(source.id), revision: active.revision };
       }, ctx);
@@ -711,6 +732,7 @@ export class HubChatPipeline {
         || !t || t.conversationId !== cid || t.deletedAt != null || await this.#isBusyTx(tx, cid)) return;
       const names = active.remaining.map(id => id === "kulo" ? this.#d.settingsStore.getAgentName() : st.workspaceAgents?.[id]?.name).filter(Boolean);
       active.remaining = [];
+      delete active.remainingEfforts;
       await tx.appendEntry(cid as ConvId, {
         kind: WORKSPACE_INTERRUPTED,
         data: { text: `本轮回复中断，${names.join("、") || "其他成员"} 尚未回复。请用 @ 重新点名。`, createdAt: Date.now() },
@@ -749,7 +771,7 @@ export class HubChatPipeline {
       const topic = assertTopic(st, tid, { allowArchived: true, expectedCid: expCid, sfx: "旧停止指令已忽略。" });
       await this.#assertTurn(tx, topic, intent);
       const batch = st.workspaceReplies?.[String(cid)];
-      if (batch) batch.remaining = [];
+      if (batch) { batch.remaining = []; delete batch.remainingEfforts; }
       const act = (await tx.doc(D.LiveDoc, conv.id)).run?.taskId;
       st.pausedChats ??= {};
       st.pausedChats[String(cid)] ??= [];
@@ -797,8 +819,12 @@ export class HubChatPipeline {
       if (t.collaboration) {
         if (t.collaboration.directories?.length) workspaceDirectories(t.collaboration.directories, await tx.doc(KuloProjectsDoc));
         const active = st.workspaceReplies?.[String(cid)];
-        const agent = this.#route(st, t)?.members.find(m => m.id === active?.author.id);
-        if (!agent || active?.revision !== (t.assistantRevision ?? 0) || !DR.sameDeliveryValue(t.assistant, agent.assistant)) throw assistantConflict();
+        // Legacy root turns can predate the first direct-chat effort edit.
+        const author = active?.author ?? (t.id === "root" && t.collaboration.kind === "direct" ? { id: "kulo" } : undefined);
+        const current = this.#route(st, t)?.members.find(m => m.id === author?.id);
+        if (!author || !current || !t.assistant || (active && active.revision !== (t.assistantRevision ?? 0))) throw assistantConflict();
+        const agent = workspaceAtEffort(current, { ...author, thinkingLevel: t.assistant.thinkingLevel });
+        if (!DR.sameDeliveryValue(t.assistant, agent.assistant)) throw assistantConflict();
         await this.#validateModel(agent.assistant, true);
       }
       for (let cursor: D.Cursor | undefined; ; ) {

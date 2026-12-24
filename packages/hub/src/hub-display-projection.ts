@@ -5,7 +5,7 @@ import type { KuloActionConfirmations } from "./action-confirmations.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS as RED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { kset, safeInt, vals } from "./capability-helpers.js";
 import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
-import { chatReceiptData, chatRoutingData, queuedChatEntries } from "./chat-submissions.js";
+import { chatReceiptData, chatRoutingData, chatWorkspaceMentions, queuedChatEntries } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubContextGuard } from "./context-compaction.js";
 import { asRecord, compact, isRecord, readNonEmptyString as nonBlank } from "./core/validation.js";
@@ -29,7 +29,7 @@ import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import {
   VoiceCallSummaryEntry, consolidateVoiceCallSummaries, formatVoiceCallSummaryText, type OrderedVoiceTurn,
 } from "./voice-call-projection.js";
-import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnId } from "./workspace-context.js";
+import { readWorkspaceAuthor, WORKSPACE_INTERRUPTED, WORKSPACE_REPLY, workspaceTurnAnchor, workspaceTurnId } from "./workspace-context.js";
 import { voiceBriefFields } from "./voice-brief.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
@@ -272,8 +272,10 @@ export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): M
       const rc = chatReceiptData(e.data);
       if ((!isKu && P.isInternalCoordinatorPromptText(p.text)) || (isKu && !rc.requestId && p.text.trimStart().startsWith("[KULO_WORKER_WATCHDOG]"))) continue;
       srcs.length = sugs.length = mcps.length = 0;
+      const text = formatUiAction(p.text, cmds);
       push("user", {
-        text: formatUiAction(p.text, cmds), sourceDeviceKind: chatRoutingData(e).source?.kind,
+        text, workspaceMentions: isKu && v1 && text === p.text ? chatWorkspaceMentions(e.data, text) : undefined,
+        sourceDeviceKind: chatRoutingData(e).source?.kind,
         replyTo: d.replyTo ? clone(d.replyTo) : undefined, attachments: p.attachments.length ? p.attachments : undefined, ...rc,
       });
     } else if (D.AssistantEntry.is(e)) {
@@ -433,7 +435,7 @@ export class HubMessageProjection {
   projectTopicLiveState(v: View, cid: number, conv?: D.Conversation): Live {
     const entries = this.#proj(cid, v.entries);
     const live = extractLiveState(v, entries);
-    const anchor = entries.findLast(e => KuloUserEntry.is(e) || D.UserEntry.is(e) || e.kind === "kulo.voice.delegation" || e.kind === WORKSPACE_REPLY);
+    const anchor = entries.findLast(workspaceTurnAnchor);
     const author = readWorkspaceAuthor(anchor?.data);
     const overlay = this.#d.getMainBrainLiveOverlay?.(cid);
     if (anchor && author) {

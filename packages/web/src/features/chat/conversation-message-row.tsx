@@ -13,11 +13,12 @@ import { useI18n } from "../../kulo-i18n";
 import { WorkspaceAvatar } from "../settings/workspace-avatar";
 import { conversationDay } from "./conversation-day";
 import type { PreviewableImage } from "./asset-preview";
-import { resolveChatGroupFlags } from "./chat-bubble-layout";
+import { resolveChatGroupFlags, sameResponseAuthor } from "./chat-bubble-layout";
 import { useChatDisplayPreferences } from "./chat-display-preferences";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { conversationTurnId, isConversationTurn } from "./conversation-scene";
 import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
+import { canEditMemberEffort, effortLabel, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
 import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
@@ -43,7 +44,7 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
     if (item.role === "dispatch") continue;
     const prev = merged.at(-1);
     if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" ||
-      prev.responseId !== item.responseId || prev.author?.id !== item.author?.id) {
+      prev.responseId !== item.responseId || !sameResponseAuthor(prev.author, item.author)) {
       merged.push(item);
       continue;
     }
@@ -67,7 +68,7 @@ export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly
 export const liveResponseMessageId = (items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined => {
   const last = items.at(-1);
   return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId
-    && last.author?.id === live.author?.id && hasContent(last) ? last.id : undefined;
+    && sameResponseAuthor(last.author, live.author) && hasContent(last) ? last.id : undefined;
 };
 
 export type ChatToolCallItem = NonNullable<ChatDisplayItem["toolCalls"]>[number];
@@ -217,7 +218,7 @@ export interface ConversationMessageRowProps extends RowSharedProps {
   item: ChatViewItem; motionKey: string; animateEntry: boolean; deliveryStatus?: string;
   backup?: PendingSubmissionBackup; editing: boolean; isLastPaused: boolean;
   resumingPaused: boolean; liveBusy: boolean; isLiveTurn: boolean; activeToolIds?: ReadonlySet<string>; trailingContent?: ReactNode;
-  bubbleMode?: boolean; continued?: boolean; hasNextSame?: boolean;
+  bubbleMode?: boolean; group?: boolean; continued?: boolean; hasNextSame?: boolean;
   agentAvatar?: CatAppearance; agentAnimated?: boolean; userAvatar?: UserAvatarValue; userName?: string;
 }
 
@@ -228,18 +229,29 @@ const isVisibleRow = (item: ChatViewItem, showProcess: boolean): boolean => {
   return Boolean(item.text || item.parts?.length || item.attachments?.length || (showProcess && (item.thinking || item.toolCalls?.length)));
 };
 
-function AssistantRow({ children, author, fallback, name, continued, hasNextSame }: {
+function AssistantRow({ children, author, fallback, name, continued, hasNextSame, group, readOnly }: {
   children: ReactNode; author?: ChatDisplayItem["author"]; fallback: ReactNode;
-  name: string; continued?: boolean; hasNextSame?: boolean;
+  name: string; continued?: boolean; hasNextSame?: boolean; group?: boolean; readOnly?: boolean;
 }) {
   const by = author?.name || name;
+  const efforts = useChatEfforts();
+  const editable = group && !readOnly && efforts.group && author && canEditMemberEffort(efforts.members.find(m => m.id === author.id));
+  const avatar = author && (author.avatar || author.id !== "kulo")
+    ? <WorkspaceAvatar agentId={author.id} avatar={author.avatar} name={by} size={32} /> : fallback;
+  const level = group && author?.thinkingLevelOverride
+    ? author.thinkingLevelLabel?.trim() || effortLabel(author.thinkingLevelOverride) : undefined;
+  const label = level
+    ? <><span className="truncate">{by}</span><span className="kulo-chat-sender-effort"> ({level})</span></>
+    : by;
   return (
     <div className="kulo-chat-row" data-role="assistant" data-bubble="true" data-continued={continued || undefined} data-has-next-same={hasNextSame || undefined}>
-      <SenderAvatar name={by} continued={continued}>
-        {author && (author.avatar || author.id !== "kulo") ? <WorkspaceAvatar agentId={author.id} avatar={author.avatar} name={by} size={32} /> : fallback}
-      </SenderAvatar>
+      {editable && !continued
+        ? <MemberEffortMenu agentId={author.id} className="kulo-chat-row-avatar kulo-chat-member-avatar">{avatar}</MemberEffortMenu>
+        : <SenderAvatar name={by} continued={continued}>{avatar}</SenderAvatar>}
       <div className="kulo-chat-row-body">
-        <span className="kulo-chat-sender" aria-hidden={!continued}>{by}</span>
+        <span className="kulo-chat-sender" aria-hidden={editable || level ? undefined : !continued}>
+          {editable ? <MemberEffortMenu agentId={author.id} className="kulo-chat-member-name">{label}</MemberEffortMenu> : label}
+        </span>
         {children}
       </div>
     </div>
@@ -319,7 +331,7 @@ export const ConversationMessageRow = memo(function ConversationMessageRow(p: Co
       className="kulo-message-target"
     >
       {bubbleMode ? (
-        <AssistantRow author={item.author} name={p.agentName} continued={continued} hasNextSame={hasNextSame}
+        <AssistantRow author={item.author} name={p.agentName} continued={continued} hasNextSame={hasNextSame} group={p.group} readOnly={p.readOnly}
           fallback={<CatAvatar appearance={p.agentAvatar ?? "auto"} animated={Boolean(isLiveTurn && p.agentAnimated)}
             state={isLiveTurn ? "speaking" : "idle"} className="kulo-chat-cat-avatar" />}>
           {article}
@@ -347,7 +359,8 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
   const liveId = !viewingHistory ? liveResponseMessageId(responseMessages, live) : undefined;
   const hasStandaloneLive = !viewingHistory && live.busy && liveId === undefined;
   const toolIds = useMemo(() => new Set(live.activeTools.map((x) => x.callId)), [live.activeTools]);
-  const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live), [responseMessages, pendingMessages, live.responseId, live.author?.id]);
+  const scopes = useMemo(() => responseMotionScopes(responseMessages, pendingMessages, live),
+    [responseMessages, pendingMessages, live.responseId, live.author?.id, live.author?.thinkingLevelOverride, live.author?.thinkingLevelLabel]);
   const pendingMap = useMemo(() => new Map(pendingSubmissions.map((s) => [submissionKey(s), s])), [pendingSubmissions]);
 
   const groupMeta = useMemo(() => {
@@ -384,7 +397,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
         data-continued={groupMeta.liveFlags.continued || undefined}
         className="kulo-message-target"
       >
-        <AssistantRow author={live.author} name={shared.agentName} {...groupMeta.liveFlags}
+        <AssistantRow author={live.author} name={shared.agentName} {...groupMeta.liveFlags} group={group} readOnly={shared.readOnly}
           fallback={<CatAvatar appearance={cat.appearance} animated={cat.animated}
             state={live.streamingText ? "speaking" : "thinking"} className="kulo-chat-cat-avatar" />}>
           {liveInner}
@@ -402,7 +415,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
     const rowKey = sys ? item.id : user ? messageMotionKey(item) : (scopes.messages.get(item.id) ?? messageMotionKey(item));
     const backup = user && item.clientSubmission ? pendingMap.get(item.clientSubmission.key) : undefined;
     const paused = user && item.id === lastPausedMessageId;
-    const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy && item.author?.id === live.author?.id
+    const isLive = Boolean(asst && proc && item.toolCalls?.length && !viewingHistory && live.busy && sameResponseAuthor(item.author, live.author)
       && (item.id === liveId || (live.responseId !== undefined && item.responseId === live.responseId) || item.toolCalls.some((tc) => toolIds.has(tc.id))));
     const g = groupMeta.byKey.get(`${bucket}:${item.id}:${item.requestId ?? ""}`);
     const day = group && isVisibleRow(item, proc) ? conversationDay(item.createdAt) : undefined;
@@ -418,7 +431,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
           resumingPaused={paused && resumingQueuedTopic === tid} liveBusy={paused && live.busy}
           isLiveTurn={isLive} activeToolIds={isLive ? toolIds : undefined}
           trailingContent={asst && item.id === liveId ? liveInner : undefined}
-          bubbleMode={bubbleMode} continued={g?.continued} hasNextSame={g?.hasNextSame}
+          bubbleMode={bubbleMode} group={group} continued={g?.continued} hasNextSame={g?.hasNextSame}
           agentAvatar={cat.appearance} agentAnimated={cat.animated}
           userAvatar={userProfile.userAvatar} userName={userProfile.userName}
         />

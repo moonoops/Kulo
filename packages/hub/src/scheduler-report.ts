@@ -83,8 +83,7 @@ export async function deliverWorkerRelay(
     }
     const batch = await collectAssignmentResults(tx, st, cur);
     if (batch.busy) { busy = true; return; }
-    const handover = cur.memberExecution && cur.memberExecution.scope !== "private"
-      ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
+    const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
     if (handover === "busy") { busy = true; return; }
     if (handover === "withheld") { receipt.state = "withheld"; return; }
     const eventTools = [...new Set([
@@ -133,7 +132,7 @@ export async function deliverWorkerRelay(
       entry: {
         kind: S.WorkerRelayEntry.kind,
         data: compact({
-          ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter) } }),
+          ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
           requestId, ticketId, title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
           question: report.question ?? null, sources: sources.length ? sources : undefined,

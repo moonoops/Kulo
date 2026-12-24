@@ -17,7 +17,7 @@ export const SETTINGS_PAGES = {
   profile: ["general", "identity", "用户偏好", "User preferences", "个人偏好 USER.md", "psychology"],
   assistantProfile: ["ai", "identity", "助理身份", "Assistant identity", "称呼 显示名称 身份约定 协作关系 近期工作", "psychology"],
   memory: ["general", "identity", "数据与记忆", "Data & memory", "备份 恢复 加密 密钥 backup restore key 长期记忆 内置记忆 历史 清除 RawRAG embedding rerank 向量 重排", "memory"],
-  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent AI 应用 Codex Antigravity Claude API 提供商 OAuth 账号", "token"],
+  models: ["ai", "models", "模型 & 订阅", "Models & subscriptions", "API & 订阅 第三方 Agent 客户端 AI 应用 Codex Antigravity agy Pi AI Claude API 提供商 OAuth 账号", "token"],
   roles: ["ai", "workers", "Agents 管理", "Manage Agents", "智能体 Orchestrator Evolver 角色与运行 角色预设 并发 沙箱 运行设置 自动归档 AGENT.md MEMORY.md 个人助理 第三方 Agent 第三方 Personal Agent Personal Bots GPT Dots Grokbot Grok Bot Meta Muse Gemini Agent Spark 个人智能体", "team"],
   capabilities: ["ai", "capabilities", "工具技能", "Tools & skills", "已连接工具 工具参数 自定义技能 Skills 图像 语音 通话 视频通话 Live 搜索 电脑操控", "tools"],
   connections: ["system", "connections", "服务与凭据", "Services & credentials", "授权凭据 应用 飞书 Apple Health SSH MCP Composio", "key"],

@@ -3,7 +3,7 @@ import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { translate as tr } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "./asset-preview";
-import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
+import { sameResponseAuthor, splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import type { ChatViewItem } from "./reliable-outbox";
 import "./chat-bubbles.css";
 import "./chat-ui.css";
@@ -148,7 +148,7 @@ export function responseMotionScopes(items: readonly ChatDisplayItem[], pending:
     rid === undefined ? fb : `${boundary}:response:${rid}${author ? ":" + author : ""}`;
   for (const item of items) {
     if (item.role === "assistant") {
-      if (previous && previous.author?.id !== item.author?.id) boundary = messageMotionKey(previous);
+      if (previous && !sameResponseAuthor(previous.author, item.author)) boundary = messageMotionKey(previous);
       messages.set(item.id, keyOf(item.responseId, messageMotionKey(item), item.author?.id));
       previous = item;
     } else if (item.role !== "dispatch") {
@@ -156,7 +156,7 @@ export function responseMotionScopes(items: readonly ChatDisplayItem[], pending:
       previous = undefined;
     }
   }
-  if (previous && previous.author?.id !== live.author?.id) boundary = messageMotionKey(previous);
+  if (previous && !sameResponseAuthor(previous.author, live.author)) boundary = messageMotionKey(previous);
   if (pending.length && (live.responseId === undefined || items.at(-1)?.responseId !== live.responseId)) boundary = messageMotionKey(pending[0]!);
   return { messages, live: keyOf(live.responseId, `${boundary}:live`, live.author?.id) };
 }

@@ -1,5 +1,5 @@
 import {
-  canUseExternalChat, EXTERNAL_CLIENT_KIND_LABELS, FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId, MAIN_BRAIN_SUPPORTED_KINDS,
+  canUseExternalChat, EXTERNAL_CLIENT_KIND_LABELS, FALLBACK_EXTERNAL_EFFORTS, isMainBrainProviderId, isPiModelId, MAIN_BRAIN_SUPPORTED_KINDS,
   mainBrainProviderId, parseMainBrainProviderId, resolveExternalModelEffortPolicy,
   type EnvNodeDescriptor, type ExternalAgentKind, type ExternalClientConnection, type MainBrainConfig, type MainBrainProviderId,
   type ProviderModelItem, type PublicModelGatewayConfig, type ThinkingEffort,
@@ -51,7 +51,7 @@ function buildMainBrainGroupForKind(
     const siblings = client.models ?? [];
     for (const m of siblings) {
       const id = m.id?.trim();
-      if (!id) continue;
+      if (!id || (kind === "pi" && !isPiModelId(m.id))) continue;
       let acc = byId.get(id);
       if (!acc) { acc = { name: m.name?.trim() || id, efforts: new Set(), caps: new Set() }; byId.set(id, acc); }
       else if (acc.name === id && m.name?.trim()) acc.name = m.name.trim();

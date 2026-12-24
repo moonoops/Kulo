@@ -1,4 +1,4 @@
-import type { WorkspaceAuthor } from "@kulo/protocol";
+import { workspaceMentionSource, type WorkspaceAuthor } from "@kulo/protocol";
 import { unquotedText } from "./agent-routing.js";
 import { ProjectError } from "./projects.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
@@ -19,21 +19,10 @@ export function changedSelection(): never {
   throw new ProjectError(409, "workspace_mention_changed", "成员或点名内容已经改变，请核对后重新点名。");
 }
 
-const blank = (s: string) => s.replace(/[^\n]/g, " ");
-const reports = /(?:他|她|它|对方|别人|同事|老板|有人|据|原文|转述|转发|引用|示例|例如|比如|假如|假设)(?:曾经|刚才|之前)?(?:说|写|提议|建议|要求|表示|希望|的意思是|[:：])|\b(?:he|she|they) (?:said|wrote|suggested)\b|\b(?:forwarded|example|quote):/iu;
-
 // Apply this only to a user's own text. Quoted replies, attachments, UI context,
 // and tool/model output are never part of the command, even for short names.
 function commandSource(raw: string, names: Person[]) {
-  const normalized = raw.normalize("NFKC");
-  const unquoted = normalized
-    .replace(/```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\n]*`/g, blank)
-    .replace(/<(?:code|pre|blockquote)\b[^>]*>[^]*?<\/(?:code|pre|blockquote)>/gi, blank)
-    .replace(/^[ \t]*>[^\n]*|^.*(?:转发消息|以下是原文|Begin forwarded message).*[^]*/gim, blank)
-    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"|(?<![\p{L}\p{N}])'[^'\n]*'(?![\p{L}\p{N}])/gu, blank)
-    .replace(/\b(?:https?|plugin|app):\/\/[^\s<>()]+|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, blank)
-    .replace(/\[[^\]]+\]\([^)]*\)/g, blank)
-    .replace(/[^。！？\n]+/g, s => reports.test(s) ? blank(s) : s);
+  const unquoted = workspaceMentionSource(raw.normalize("NFKC"));
   return /^@[\p{L}\p{N}_-]+$/u.test(unquoted.trim()) ? unquoted :
     unquotedText(unquoted, names.map(m => ({ text: m.name })));
 }
@@ -152,7 +141,13 @@ export function readWorkspaceRequest(raw: string, names: Person[], strict = true
     const offset = [...raw.matchAll(/[@＠]/g)].find(m => raw.slice(0, m.index).normalize("NFKC").length === start)?.index;
     if (offset === undefined) return { id, name, start, end };
     let stop = offset + 1;
-    while (stop < raw.length && raw.slice(offset, stop).normalize("NFKC").length < end - start) stop++;
+    // A final combining mark can change the name without changing its length.
+    const label = text.slice(start, end);
+    while (stop < raw.length) {
+      const prefix = raw.slice(offset, stop).normalize("NFKC");
+      if (prefix === label || prefix.length > label.length) break;
+      stop++;
+    }
     return { id, name, start: offset, end: stop };
   });
   const memoryTarget = isMemberMemoryRequest(text);

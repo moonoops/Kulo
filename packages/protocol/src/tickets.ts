@@ -192,6 +192,11 @@ export interface TicketRecord {
   /** Hub-only. Member identity and authorized context frozen at admission, never a role lookup. */
   memberExecution?: {
     version: 1; memberId: string; name: string; authorId: string; assistant: import("./domain.js").TopicAssistant;
+    /** The executor and the member speaking on delivery can have different group settings. */
+    thinkingLevelOverride?: import("./domain.js").ThinkingEffort;
+    authorThinkingLevelOverride?: import("./domain.js").ThinkingEffort;
+    thinkingLevelLabel?: string;
+    authorThinkingLevelLabel?: string;
     instructions: string; mode: "self" | "delegated"; scope: "private" | "topic" | "item";
     previewOnly?: true;
     sourceEntryId?: number; ruleVersions?: number[]; grantKey: string;

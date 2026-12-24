@@ -15,6 +15,7 @@ import { deviceApi } from "../settings/device-api";
 import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
 import { splitBubbleMarkdownSegments } from "./chat-bubble-layout";
 import { CodeBlock } from "./code-block";
+import { canEditMemberEffort, MemberEffortMenu, useChatEfforts } from "./effort-menu";
 import { MediaMessage } from "./media-message";
 import { MessageActions, MessageReply } from "./message-actions";
 import { MessageSources } from "./message-sources";
@@ -131,8 +132,31 @@ export function stableUserParts(item: Pick<ChatDisplayItem, "role" | "requestId"
   });
 }
 
-export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false }: {
-  item: ChatDisplayItem; onPreviewImage?: (image: PreviewableImage) => void;
+// The Hub records actual addressees. A name in an old quote, URL or code block
+// must never acquire an action from today's roster.
+function MentionedText({ text, mentions }: { text: string; mentions: NonNullable<ChatDisplayItem["workspaceMentions"]> }) {
+  const { group, members } = useChatEfforts();
+  if (!group) return text;
+  const nodes: ReactNode[] = [];
+  let offset = 0;
+  for (const { id, start, end, name } of mentions) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start + 1 || end > text.length ||
+        !canEditMemberEffort(members.find(m => m.id === id))) continue;
+    const token = text.slice(start, end);
+    const label = token.normalize("NFKC").toLowerCase();
+    if (label !== "@" + name.normalize("NFKC").toLowerCase() && !(id === "kulo" && label === "@kulo")) continue;
+    nodes.push(text.slice(offset, start),
+      <MemberEffortMenu key={start} agentId={id} inlineText className="kulo-chat-member-mention">
+        <span className="kulo-chat-mention-label">{token}</span>
+      </MemberEffortMenu>);
+    offset = end;
+  }
+  nodes.push(text.slice(offset));
+  return nodes;
+}
+
+export function MessageContent({ item, readOnly, onPreviewImage, renderUiPart, renderMcpAppPart, renderDeviceInvitation, conversationKey, animateEntry = false, onNavigateReply, bubbleMode = false }: {
+  item: ChatDisplayItem; readOnly?: boolean; onPreviewImage?: (image: PreviewableImage) => void;
   renderUiPart?: (part: Extract<MessagePart, { type: "ui" }>) => ReactNode;
   renderMcpAppPart?: (part: Extract<MessagePart, { type: "mcp-app" }>) => ReactNode;
   renderDeviceInvitation?: (part: Extract<MessagePart, { type: "device-invitation" }>) => ReactNode;
@@ -151,7 +175,12 @@ export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAp
   const renderGroup = (group: ContentGroup) => {
     const part = group.parts[0]!;
     if (part.type === "markdown") {
-      if (item.role === "user") return <div className="mc-user-message kulo-chat-user-text">{part.text}</div>;
+      if (item.role === "user") return (
+        <div className="mc-user-message kulo-chat-user-text">
+          {!readOnly && item.workspaceMentions?.length && part.text === item.text
+            ? <MentionedText text={part.text} mentions={item.workspaceMentions} /> : part.text}
+        </div>
+      );
       if (bubbleMode && item.role === "assistant") {
         const segments = splitBubbleMarkdownSegments(part.text);
         if (!segments.length) return null;
@@ -278,7 +307,7 @@ export function ConnectedMessageContent({ connected = true, readOnly, conversati
 }) {
   const content = (
     <MessageContent
-      {...rest} conversationKey={conversationKey} bubbleMode={bubbleMode}
+      {...rest} readOnly={readOnly} conversationKey={conversationKey} bubbleMode={bubbleMode}
       renderDeviceInvitation={readOnly ? undefined : (p) => <DeviceInvitationCopy key={`${deliveryScope ?? ""}:${conversationKey}:${p.hubId}`} hubId={p.hubId} hubName={p.hubName} partId={p.partId} connected={connected} deliveryScope={deliveryScope} />}
       renderUiPart={(p) => <ConnectedCard part={p} readOnly={readOnly} connected={connected} conversationKey={conversationKey} onPreviewImage={rest.onPreviewImage} onAdjust={onAdjust} />}
       renderMcpAppPart={readOnly ? undefined : (p) => <McpAppFrame key={p.partId} partId={p.partId} mcpApp={p.mcpApp} fallbackText={p.fallbackText} connected={connected} conversationKey={conversationKey} />}

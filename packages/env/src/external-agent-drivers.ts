@@ -68,6 +68,7 @@ export interface ExternalDriverContext {
   registerCleanup?: (cleanup: () => Promise<boolean>) => void;
   noLocalClient?: boolean; requireHttpMcp?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
   onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
+  onAcpSelection?: (sessionOrUpdate: RpcValue) => void;
   warmPool?: WarmSessionPool; prewarmOnly?: boolean; warmPosture?: MainBrainPosture;
   warmIsolationKey?: string; warmEnv?: Record<string, string>; warmPipeFactory?: ExternalAgentPipeFactory;
   /** Re-deliver changed instruction sections on resumed turns when the agent ignores `systemPrompt`. */
@@ -496,7 +497,6 @@ export async function connectAcp(
     launchArgs = ctx.warmPool ? resolveWarmAcpArgs(ctx.binding.kind, baseArgs, true) : baseArgs;
   }
   if (ctx.extraArgs?.length) launchArgs.push(...ctx.extraArgs);
-
   const posture = ctx.warmPosture ?? mainBrainPostureForKind(ctx.binding.kind);
   const warmKey: WarmPoolKey | undefined = ctx.warmPool ? {
     kind: ctx.binding.kind,
@@ -584,6 +584,7 @@ export async function connectAcp(
     } else if (kind === "current_mode_update") {
       route(asStr(u.currentModeId).trim() || asStr(u.modeId).trim() || asStr(u.mode).trim() || undefined, nSid, bufMode, emitMode);
     } else if (kind === "config_option_update" && Array.isArray(u.configOptions)) {
+      if (submitted && nSid === sessionId) ctx.onAcpSelection?.(u);
       route(modeFromCfg(u.configOptions), nSid, bufMode, emitMode);
     } else if (kind === "available_commands_update" && Array.isArray(u.availableCommands) && (!sessionId || nSid === sessionId)) {
       sawCmds = true;
@@ -608,6 +609,7 @@ export async function connectAcp(
         else if (!isMsg && c) ctx.event("thought", c);
       }
     } else if (kind === "token_usage") {
+      if (u.model != null) ctx.onAcpSelection?.(u);
       const reported = acpTokenUsage(u, ctx.modelId);
       if (reported && !settled) ctx.tokenUsage?.(reported, nSid);
     } else if (ACP_ACTIVITY_KINDS.has(kind)) ctx.activity?.("Working...");
@@ -780,14 +782,12 @@ export async function connectAcp(
       lease?.endHandshake();
     }
     ctx.session(sessionId);
-
     const mergeCfg = () => { const b = bufCfg.get(sessionId!) ?? bufCfg.get("__pending__"); if (b && (!Array.isArray(session.configOptions) || !session.configOptions.length)) session = { ...session, configOptions: b }; };
     mergeCfg();
     const initMode = bufMode.get(sessionId) ?? modeFromSession(session); bufMode.clear();
     if (!lastMode && initMode) emitMode(initMode, sessionId);
     const preUsage = bufUsage.get(sessionId); bufUsage.clear();
     if (preUsage) emitUsage(preUsage, sessionId);
-
     let parsed = modelsFromConfig(session);
     if ((probe || Boolean(ctx.modelId || ctx.thinkingLevel)) && !parsed.models.length && !initModels.models.length && (flavor?.modelAdvertisementGraceMs ?? 0) > 0) {
       await waitUntil(waiters, flavor!.modelAdvertisementGraceMs!, () => { mergeCfg(); parsed = modelsFromConfig(session); return parsed.models.length > 0; });
@@ -830,7 +830,8 @@ export async function connectAcp(
       if (effThink) {
         const opt = (Array.isArray(session.configOptions) ? session.configOptions : []).map(asObj).find(isThoughtCfg);
         if (opt && flattenOpts(opt.options).some((v) => v.value === effThink)) {
-          await rpc.call("session/set_config_option", { sessionId, configId: opt.id, value: effThink });
+          const updated = await rpc.call("session/set_config_option", { sessionId, configId: opt.id, value: effThink });
+          if (ctx.onAcpSelection) session = updated;
         } else {
           const baseModel = ctx.modelId || curModel || models.find((m) => m.isDefault)?.id;
           const variantId = baseModel ? effortModelIds?.[baseModel]?.[effThink.toLowerCase()] : undefined;
@@ -847,14 +848,13 @@ export async function connectAcp(
         }
       }
     }
-
     if (!probe && !isResuming && (ctx.waitForAvailableCommandsMs ?? 0) > 0 && !sawCmds) {
       await waitUntil(waiters, ctx.waitForAvailableCommandsMs!, () => sawCmds || closed);
       if (!sawCmds) throw new Error("main_brain_isolation_failed: missing available_commands_update");
     }
-
     if (!probe) {
       submitted = true;
+      ctx.onAcpSelection?.(session);
       ctx.observe?.({ modelId: observed, version: asObj(init.agentInfo).version });
       ctx.submitted();
       settleFn = (reason: string, err?: string) => {

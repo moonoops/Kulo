@@ -4,8 +4,10 @@ import { collaborationApi } from "../../collaboration-api";
 import { translate as t } from "../../kulo-i18n";
 import type { FirstChatSetup } from "../chat/first-chat-ai";
 import type { SidebarSharedProps } from "../projects/project-model";
+import { chatModelPicker } from "../settings/main-brain-provider-options";
 import type { CollaborationContextValue } from "./context";
-import { disabledDirect, followedModel, specialistRole } from "./workspace-agents";
+import { useWorkspaceEfforts } from "./use-workspace-efforts";
+import { disabledDirect, followedModel, specialistClients, specialistRole } from "./workspace-agents";
 
 const TopicEditor = lazy(() => import("../topics/topic-editor").then(m => ({ default: m.TopicEditor })));
 const AgentEditor = lazy(() => import("../settings/agent-editor").then(m => ({ default: m.AgentEditor })));
@@ -30,6 +32,10 @@ export function workspaceComposerSetup(
   if (scope.legacyAssistant || members.some(a => a.assistant)) return {};
   if (members.some(a => specialistRole(a))) {
     if (followedModel(workspace.agents, settings)) return {};
+    if (scope.kind === "direct" && members.length === 1 && settings &&
+        chatModelPicker(settings.blocks.model.value, [], specialistClients(settings)).groups.length) {
+      return { onConfigure: () => workspace.editAgent(members[0].id) };
+    }
     if (openModels) return { onConfigure: openModels };
   }
   const id = scope.adminId ?? (scope.members.length === 1 ? scope.members[0] : undefined);
@@ -63,7 +69,7 @@ export function useWorkspaceCollaboration(p: Props) {
   // Topic broadcasts also carry direct-chat creation, removal and rename across clients.
   const directs = p.topics.filter(x => x.id === "root" || x.collaboration?.kind === "direct");
   const roster = directs.map(x => [x.id, x.title, x.collaboration?.revision, x.collaboration?.enabled,
-    x.collaboration?.avatar, x.assistantRevision].join(":")).sort().join("|");
+    x.collaboration?.avatar, x.assistantRevision, x.effortRevision].join(":")).sort().join("|");
   const disabledId = directs.find(x => x.collaboration?.enabled === false)?.id;
   const agents = useMemo(() => disabledId ? profiles.map(a => a.topicId === disabledId && a.enabled !== false
     ? { ...a, enabled: false } : a) : profiles, [profiles, disabledId]);
@@ -74,14 +80,17 @@ export function useWorkspaceCollaboration(p: Props) {
       request.current?.abort();
       window.removeEventListener("kulo:workspace-agents-changed", reload);
     };
-  }, [reload, roster, p.settings?.blocks.presentation.revision, p.settings?.blocks.model.revision]);
+  }, [reload, roster, p.settings?.blocks.presentation.revision, p.settings?.blocks.model.revision, p.settings?.blocks.roles.revision]);
+  const active = p.topics.find(topic => topic.id === p.activeTopicId);
+  const readonly = disabledDirect(active, agents);
+  const efforts = useWorkspaceEfforts(p.scope, p.connected && !p.settingsMode && !readonly ? active : undefined, p.settings, roster);
   const openTopic = useRef(p.openTopic);
   openTopic.current = p.openTopic;
   const value = useMemo<CollaborationContextValue>(() => ({
-    agents, error, loading: p.connected && loading, available: agents.length > 0,
+    agents, efforts, error, loading: p.connected && loading, available: agents.length > 0,
     reload, openTopic: id => openTopic.current(id), editAgent: id => setEditor({ kind: "agent", id }),
     editTopic: (id, parentId) => setEditor({ kind: "topic", id, parentId }),
-  }), [agents, error, p.connected, loading, reload]);
+  }), [agents, efforts, error, p.connected, loading, reload]);
   const onClose = () => setEditor(undefined);
   const dialogs = editor && <Suspense fallback={null}>
     {editor.kind === "agent" ?
@@ -91,8 +100,7 @@ export function useWorkspaceCollaboration(p: Props) {
         connected={p.connected} activeTopicId={p.activeTopicId} settings={p.settings}
         onProjectsChange={p.onProjectsChange} onTopicsChange={p.onTopicsChange} onClose={onClose} />}
   </Suspense>;
-  const active = p.topics.find(topic => topic.id === p.activeTopicId);
-  const historyOnly = active && disabledDirect(active, agents) ? (
+  const historyOnly = active && readonly ? (
     <p role="status" className="break-words py-3 text-center text-sm text-muted">
       {t(`${active.title} 已关闭，当前会话只读。`, `${active.title} is disabled. This conversation is read-only.`)}
     </p>

@@ -21,7 +21,7 @@ export type AssistantSituationRecord = {
 export type AssistantBackgroundModelPersisted = {
   bindingKey?: string; consent?: "granted" | "declined";
   mode: AssistantBackgroundModelStatus["mode"] | "auto"; // Legacy "auto" is treated as off.
-  engine?: AmbientLocalEngine; modelId?: string; providerId?: string; port?: number; revision: number;
+  engine?: AmbientLocalEngine; modelId?: string; providerId?: string; clientId?: string; port?: number; revision: number;
 };
 export type AssistantDurableState = {
   providerEpochs?: Record<string, number>;

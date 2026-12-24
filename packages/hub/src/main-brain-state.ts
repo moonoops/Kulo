@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
+import { assertSpecialistTurn, type SpecialistTurnScope } from "./main-brain-scope.js";
 
 type Sessions = Record<string, P.MainBrainSessionBinding>;
 type BindingState = { sessions: Sessions; byAssistant?: Sessions } & D.JsonObject;
@@ -51,11 +52,13 @@ export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number,
 const BINDING_KEYS = ["clientId", "envId", "sessionId", "syncedThroughEntryId", "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision"] as const;
 export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
+  turn?: SpecialistTurnScope,
 ) {
   if (prev && BINDING_KEYS.every((k) => prev[k] === next[k])
     && JSON.stringify(prev.assistant) === JSON.stringify(next.assistant)
     && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
   await harness.commit(async (tx) => {
+    if (turn) await assertSpecialistTurn(tx, turn);
     const doc = await tx.doc(MainBrainStateDoc);
     doc.sessions ??= {};
     if (next.assistant) (doc.byAssistant ??= {})[bindingKey(cid, next.assistant)] = next;

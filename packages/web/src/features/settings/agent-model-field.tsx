@@ -3,6 +3,7 @@ import { Button, Header, Label, ListBox, Select } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { SelectField, StatusAlert } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
+import { specialistClients } from "../collaboration/workspace-agents";
 import { chatModelPicker } from "./main-brain-provider-options";
 import { distinctLabels } from "./option-labels";
 import { buildProviderModelGroups, clampModelEffort, modelEffortOptions } from "./settings-helpers";
@@ -32,14 +33,14 @@ export function agentModelSelection(
   }
 }
 
-export function AgentModelField({ settings, envs, value, onChange, disabled, initialChoice, directOnly, following, override }: {
+export function AgentModelField({ settings, envs, value, onChange, disabled, initialChoice, specialist, following, override }: {
   settings: P.KuloSettingsView | null;
   envs: P.EnvNodeDescriptor[];
   value?: P.TopicAssistant | null;
   onChange: (value: P.TopicAssistant | null, override?: P.ThinkingEffort) => void;
   disabled: boolean;
   initialChoice?: boolean;
-  directOnly?: boolean;
+  specialist?: boolean;
   following?: boolean;
   override?: P.ThinkingEffort | null;
 }) {
@@ -49,13 +50,14 @@ export function AgentModelField({ settings, envs, value, onChange, disabled, ini
     if (!settings) return;
     const base = settings.blocks.model.value;
     const model = { ...base, ...value, defaultModel: value?.defaultModel ?? "", mainBrain: value?.mainBrain, defaultProvider: value?.defaultProvider };
-    return chatModelPicker(model, buildProviderModelGroups(model, providers), directOnly ? undefined : settings.externalClients, envs);
-  }, [settings, value, providers, envs, language, directOnly]);
+    return chatModelPicker(model, buildProviderModelGroups(model, providers), specialist ? specialistClients(settings) : settings.externalClients, envs);
+  }, [settings, value, providers, envs, language, specialist]);
   const currentModel = picker?.active.modelId ?? value?.mainBrain?.modelId ?? value?.defaultModel;
   const model = picker?.selected?.models.find((m) => m.id === currentModel);
   const unselected = !value || (initialChoice && settings && !loading && !error && !model);
   const selectedKey = following ? "follow" : unselected ? null : model && picker ? choiceId(picker.providerId, picker.active.modelId) : "missing";
-  const unavailable = [picker?.missing ?? (loading ? t("正在加载", "Loading") : t("不可用", "Unavailable")), currentModel].filter(Boolean).join(" · ");
+  const unavailable = [picker?.missing ?? (value?.mainBrain && settings ? t("型号已失效", "Model unavailable")
+    : loading ? t("正在加载", "Loading") : t("不可用", "Unavailable")), currentModel].filter(Boolean).join(" · ");
   const groups = picker?.groups.filter((group) => group.models.length).map((group) => {
     const labels = distinctLabels(group.models, (m) => m.name || m.id, (m) => m.id);
     return {
@@ -88,9 +90,9 @@ export function AgentModelField({ settings, envs, value, onChange, disabled, ini
   return (
     <>
       <Select variant="secondary" className="kulo-form-field" fullWidth value={selectedKey} placeholder={empty}
-        isDisabled={disabled || (!groups.length && !(directOnly && !following))} onChange={(key) => {
+        isDisabled={disabled || (!groups.length && !(specialist && !following))} onChange={(key) => {
           if (key === selectedKey) return;
-          if (directOnly && key === "follow") return onChange(null);
+          if (specialist && key === "follow") return onChange(null);
           if (!picker || !key) return;
           const next = agentModelSelection(picker, String(key), override ?? picker.active.thinkingLevel);
           if (next) onChange(next);
@@ -102,7 +104,7 @@ export function AgentModelField({ settings, envs, value, onChange, disabled, ini
         </Select.Trigger>
         <Select.Popover>
           <ListBox className="max-h-[min(46dvh,380px)] overflow-y-auto overscroll-contain scrollbar" aria-label={t("模型", "Model")}>
-            {directOnly && <ListBox.Item id="follow" textValue={follow}>{follow}<ListBox.ItemIndicator /></ListBox.Item>}
+            {specialist && <ListBox.Item id="follow" textValue={follow}>{follow}<ListBox.ItemIndicator /></ListBox.Item>}
             {selectedKey === "missing" && (
               <ListBox.Item id="missing" textValue={unavailable} isDisabled>{unavailable}<ListBox.ItemIndicator /></ListBox.Item>
             )}
@@ -120,13 +122,13 @@ export function AgentModelField({ settings, envs, value, onChange, disabled, ini
         </Select.Popover>
       </Select>
       {model && (
-        <SelectField label={t("思考强度", "Thinking effort")} options={options} value={selectedLevel}
+        <SelectField label={t("默认思考强度", "Default thinking effort")} options={options} value={selectedLevel}
           placeholder={t("不可用", "Unavailable")} isDisabled={disabled || !options.some(o => o.value !== selectedLevel)}
           onChange={changeEffort} />
       )}
-      {directOnly && !groups.length && !error && (
+      {specialist && !groups.length && !error && (
         <span role="status" className="kulo-item-description">
-          {loading ? t("加载中…", "Loading…") : t("请在「模型 & 订阅」中连接直连模型。", "Connect a direct model in Models & subscriptions.")}
+          {loading ? t("加载中…", "Loading…") : t("请在「模型 & 订阅」中连接直连模型或 Pi。", "Connect a direct model or Pi in Models & subscriptions.")}
         </span>
       )}
       {error && (

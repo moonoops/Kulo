@@ -75,7 +75,7 @@ export interface AssistantBackgroundModelJob {
 }
 export interface AssistantBackgroundModelStatus {
   mode: "off" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string;
-  providerId?: string; running: boolean; endpoint?: string; error?: string; job?: AssistantBackgroundModelJob; revision: number;
+  providerId?: string; clientId?: string; running: boolean; endpoint?: string; error?: string; job?: AssistantBackgroundModelJob; revision: number;
 }
 export interface SparkConnectorSnapshot {
   enabled: boolean; available: boolean; envId?: string; envName?: string;

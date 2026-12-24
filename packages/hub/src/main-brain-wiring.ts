@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Harness } from "@earendil-works/pi-durable";
+import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import {
   normalizePiVideoMimeType, PI_NATIVE_MEDIA_MAX_FILE_BYTES, PI_NATIVE_MEDIA_MAX_TOTAL_BYTES,
@@ -42,6 +42,9 @@ import {
 import { relationshipForModel, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
 import { KuloStateDoc } from "./state.js";
+import { accessTopic, type EvolverInput } from "./evolver-state.js";
+import { isRealUserEntry } from "./builtin-memory-entries.js";
+import { parseEvolverToolInput } from "./tools-evolver.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
 import { workspaceDispatchOptions, type DispatchTicketModelOutcome, type SteerTicketParams } from "./tools-router.js";
@@ -56,6 +59,7 @@ const ALLOWED_TOOLS = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface MainBrainMcpDispatchDeps {
+  evolve?: (cid: number, sourceEntryId: number, input: EvolverInput) => Promise<unknown>;
   service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
   authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
   dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context): Promise<DispatchTicketModelOutcome>;
@@ -343,8 +347,20 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       }
       case "kulo_service": {
         const source = turn.inputEntryIds.at(-1);
-        if (!source || turn.relayRequestId || !deps.service) fail("workspace_scope_denied", "请在当前用户对话中申请服务。");
+        if (!source || turn.relayRequestId || !turn.scopedTools || turn.topicId === "root" || !deps.service) {
+          fail("workspace_scope_denied", "请在当前用户对话中申请服务。");
+        }
         return clean(await deps.service(turn.conversationId, source, inv.args));
+      }
+      case "kulo_evolve": {
+        const source = turn.inputEntryIds.at(-1);
+        if (!source || turn.relayRequestId || !turn.scopedTools || turn.topicId === "root"
+            || turn.assistant?.mainBrain?.provider !== "acp:pi" || !deps.evolve) {
+          fail("workspace_scope_denied", "请在 Evolver 直聊中发起复盘。");
+        }
+        const result = await deps.evolve(turn.conversationId, source, parseEvolverToolInput(inv.args));
+        await turn.assertScope?.();
+        return clean(result);
       }
       case "kulo_schedule": {
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
@@ -576,6 +592,7 @@ async function materializeImages(
 
 export function createMainBrainWiring(d: {
   service?: MainBrainMcpDispatchDeps["service"];
+  evolve?: MainBrainMcpDispatchDeps["evolve"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: Harness; envManager: EnvManager; getSettings: () => MainBrainSettingsSlice; getIdentityDir: () => string;
   ambientModel: Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
@@ -647,6 +664,18 @@ export function createMainBrainWiring(d: {
     messages: d.messages,
     schedule: d.schedule,
     service: d.service,
+    evolve: d.evolve && (async (cid, source, input) => {
+      const authorized = await d.harness.commit(async tx => {
+        const state = await tx.doc(KuloStateDoc);
+        const topicId = accessTopic(state, cid);
+        const entry = await tx.entry(source as EntryId);
+        return topicId && topicId !== "root" && state.workspaceAgents?.evolver?.assistant?.mainBrain?.provider === "acp:pi"
+          && entry && entry.conversationId === cid && isRealUserEntry(entry)
+          && !(isRecord(entry.data) && typeof entry.data.text === "string" && entry.data.text.startsWith('{"type":"kulo.ui.action"'));
+      }, BACKGROUND_CONTEXT);
+      if (!authorized) fail("workspace_scope_denied", "请在当前用户对话中发起复盘。");
+      return d.evolve!(cid, source, input);
+    }),
     capabilities: d.capabilities,
     assertTaskAccess: async (turn, id) => {
       const ok = await d.harness.commit(async tx =>

@@ -1,14 +1,22 @@
 import { createHash } from "node:crypto";
-import type { LiveState } from "@earendil-works/pi-durable";
+import { UserEntry, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
+import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
-import type { KuloDurableState } from "./state.js";
+import { CoordinatorEventEntry, type KuloDurableState, WorkerRelayEntry } from "./state.js";
 import { sharedWorkspacePreferences, workspacePrivateNotes, workspaceReceiptText, workspaceWorkingMemory } from "./workspace-memory-projection.js";
 import { assertWorkspaceVoiceEnabled, isSystemSpecialist, isWorkspaceAgentEnabled, specialistPrompt } from "./workspace-system-agents.js";
 
 type State = Readonly<KuloDurableState> | undefined;
 export const WORKSPACE_REPLY = "kulo.workspace.reply";
 export const WORKSPACE_INTERRUPTED = "kulo.workspace.interrupted";
+
+// Live display and turn controls must agree on who is speaking after a
+// delayed task returns, even when the relay is a context-only ACP write.
+export function workspaceTurnAnchor(entry: EntryRecord) {
+  return KuloUserEntry.is(entry) || UserEntry.is(entry) || entry.kind === "kulo.voice.delegation" || entry.kind === WORKSPACE_REPLY ||
+    ((WorkerRelayEntry.is(entry) || (CoordinatorEventEntry.is(entry) && entry.data?.sourceEntryKind === WorkerRelayEntry.kind)) && !!readWorkspaceAuthor(entry.data));
+}
 
 // The input marker identifies one member. A new generation or native retry
 // for that same member needs a new target too, including across reconnects.
@@ -34,15 +42,25 @@ export function workspaceMember(st: State, id: string, kuloName = "Kulo"): P.Wor
   return undefined;
 }
 
-// Never spread an Agent record onto a user entry, public view, or routing request.
-export function workspaceAuthor(agent: P.WorkspaceAuthor): P.WorkspaceAuthor {
-  return compact({ id: agent.id, name: agent.name, avatar: agent.avatar });
+// A specialist's private default lives on its Agent record. Only an explicit
+// group choice belongs on an author, including when copying an existing snapshot.
+export function workspaceAuthor(
+  agent: P.WorkspaceAuthor, thinkingLevelOverride = "topicId" in agent ? undefined : agent.thinkingLevelOverride,
+  label = agent.thinkingLevelLabel,
+): P.WorkspaceAuthor {
+  return compact({ id: agent.id, name: agent.name, avatar: agent.avatar, thinkingLevelOverride,
+    thinkingLevelLabel: thinkingLevelOverride ? label : undefined });
 }
 
 export function readWorkspaceAuthor(data: unknown): P.WorkspaceAuthor | undefined {
   const raw = asRecord(asRecord(data)?.workspaceAuthor);
   if (typeof raw?.id !== "string" || typeof raw.name !== "string") return;
-  return workspaceAuthor({ id: raw.id, name: raw.name, avatar: typeof raw.avatar === "string" ? raw.avatar : undefined });
+  const level = raw.thinkingLevelOverride;
+  return workspaceAuthor({
+    id: raw.id, name: raw.name, avatar: typeof raw.avatar === "string" ? raw.avatar : undefined,
+    thinkingLevelOverride: typeof level === "string" && level.trim() ? level : undefined,
+    thinkingLevelLabel: typeof raw.thinkingLevelLabel === "string" ? raw.thinkingLevelLabel : undefined,
+  });
 }
 
 export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surface: "chat" | "voice" = "chat", memoryEnabled = true, query?: string) {
@@ -64,7 +82,8 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
   const group = parent?.collaboration ?? scope;
   if (member) {
     const specialist = isSystemSpecialist(member.id) ? member.id : undefined;
-    if (specialist) add("System role", specialistPrompt(specialist, scope?.kind === "direct"));
+    if (specialist) add("System role", specialistPrompt(specialist, scope?.kind === "direct",
+      surface === "chat" && member.assistant?.mainBrain?.provider === "acp:pi"));
     else add("AGENT.md", member.instructions);
     if (memoryEnabled && t?.id === member.topicId && (scope?.kind === "direct" || root)) {
       if (!specialist) add("MEMORY.md", member.memory);
@@ -131,9 +150,13 @@ type ToolTopic = { id?: string; collaboration?: Pick<P.TopicCollaboration, "kind
 // An external client may represent a regular direct member. A legacy external
 // primary keeps its pre-upgrade surface and never gains service authority.
 export function externalChatTools(names: readonly string[], scoped: boolean, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {
-  return names.filter(name => scoped
-    ? workspaceToolAllowed(name, hasProjects, topic, speakerId) && !(name === "kulo_service" && (topic?.id === "root" || speakerId === "kulo"))
-    : name !== "kulo_service");
+  return names.filter(name => {
+    if (!scoped) return name !== "kulo_service" && name !== "kulo_evolve";
+    if (name === "kulo_evolve" && (speakerId !== "evolver" || topic?.id === "root")) return false;
+    if (name === "kulo_schedule" && speakerId !== "orchestrator") return false;
+    if (name === "kulo_service" && (topic?.id === "root" || speakerId === "kulo")) return false;
+    return workspaceToolAllowed(name, hasProjects, topic, speakerId);
+  });
 }
 
 export function workspaceToolAllowed(name: string, hasProjects: boolean, topic?: ToolTopic, speakerId?: string) {

@@ -97,11 +97,36 @@ function matchExtResp(res: unknown, req: P.ExternalAgentRequest, rawLen: number)
       ((req.operation === "probe" || req.operation === "prewarm") && res.detection.kind === req.binding.kind);
   }
   if (res.type === "quota") return req.operation === "quota" && res.quota.kind === req.binding.kind;
+  if (res.type === "model_completion") return req.operation === "model_complete" && res.modelId === req.modelId;
   if (res.type === "diff" || res.type === "apply") return req.operation === res.type;
   if (res.type !== "run") return false;
   return req.operation === "run"
     ? res.run.id === req.requestId && res.run.taskId === req.taskId && res.run.runEpoch === req.runEpoch && res.run.kind === req.binding.kind
     : "runId" in req && res.run.id === req.runId;
+}
+
+export function sendExternalAgentRequest(
+  channel: BridgeRpcChannels["externalAgent"], id: string, p: RemoteWsPeer & { ws: WebSocket },
+  request: P.ExternalAgentRequest, signal?: AbortSignal,
+) {
+  const needCap = (cap: string, what: string) => {
+    if (!p.descriptor.capabilities.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
+  };
+  needCap("external-agents", "connecting external agents");
+  if (request.operation === "quota") needCap(P.EXTERNAL_AGENT_QUOTA_CAPABILITY, "checking external agent quotas");
+  if (request.operation === "run" && (request.developerInstructions !== undefined || request.attachments !== undefined)) {
+    needCap(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, "using structured external agent dispatch");
+  }
+  const completion = request.operation === "model_complete";
+  if (completion) needCap(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, "running tool-free inference");
+  const detection = request.operation === "probe" || request.operation === "detect" || request.operation === "prewarm";
+  return channel.send(p.ws, "hub.external_agent_request", { request }, {
+    envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
+    timeoutMs: completion ? 95_000 : detection ? 60_000 : 15_000,
+    abortError: completion ? "Inference aborted" : "External agent control request aborted; inspect the existing run before retrying",
+    timeoutError: completion ? "Inference timed out" : "External agent control acknowledgement timed out; inspect the existing run before retrying",
+    onCancel: completion ? e => tryCall(() => sendWsJson(e.ws, { type: "hub.model_completion_cancel", requestId: e.id })) : undefined,
+  });
 }
 
 function oversizedConnAck(raw: string): P.ConnectorBatchAck | undefined {

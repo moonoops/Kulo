@@ -241,6 +241,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       doc.revision += 1;
     });
   const ambientModel = new AmbientModelService({
+    installed: { env: em, clients: () => live().externalClients },
     stateDir: config.stateDir, models, modelConfig: () => live().model, redact: redactAsst,
     defaultModel: async () => {
       // Use the same saved account as a new message in Kulo's current conversation.
@@ -624,6 +625,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       mediaDelivery?.onConversationIdle(cid);
     },
     isMainBrainBusy: (cid) => mainBrain?.runner.isBusy(cid) ?? false,
+    abortMainBrain: cid => mainBrain.runner.abortConversation(cid),
     hasPendingMediaRelay: (cid) => mediaDelivery?.hasPendingRelay(cid) ?? false,
     decorateNotification: (ev, entries, maxId) => {
       const dec = assistantProactiveWake.decorateTopicNotification(ev, entries, maxId);
@@ -793,6 +795,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
     service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
+    evolve: (cid, source, input) => _rt.specialists.evolver.propose(cid, source, input),
     ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,
     onConversationIdle: (tid, cid) => { void chat.resumeWorkspaceReplies(tid, cid); },
     memory: { builtinMemory: bm, getForgottenTerms: (pid, source) => personality.getForgottenTerms(pid, source) },

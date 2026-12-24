@@ -3,9 +3,11 @@ import {
   type ClipboardEvent, type ComponentProps, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject,
 } from "react";
 import { Button, Dropdown, Label, ProgressBar, Spinner, TextArea, Tooltip } from "@heroui/react";
-import { redactSecrets, type ChatAttachment, type ChatReplyReference } from "@kulo/protocol";
+import { parseBtwCommand, redactSecrets, type ChatAttachment, type ChatReplyReference } from "@kulo/protocol";
 import { useFocusRing } from "react-aria";
 import { AssetImageGallery, AssetPreview, formatAssetSize, resolveImageThumbUrl, type PreviewableImage } from "./features/chat/asset-preview";
+import { useComposerMentions } from "./features/chat/composer-mentions";
+import { DirectEffortMenu } from "./features/chat/effort-menu";
 import { FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
 import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
 import { MessageReply } from "./features/chat/message-actions";
@@ -241,6 +243,7 @@ export function useTopicAttachments() {
 }
 
 export interface KuloComposerProps {
+  chatEfforts?: boolean;
   draftText: string; draftRevision?: number; onDraftTextChange: (next: string) => void;
   attachments: readonly DraftAttachment[]; onEnqueueFiles: (files: FileList | File[]) => void;
   onRemoveAttachment: (localId: string) => void; onRetryAttachment?: (localId: string) => void;
@@ -358,6 +361,8 @@ export function KuloComposer(p: KuloComposerProps) {
   useEffect(() => void (voiceActive && voiceBtnRef.current?.focus({ preventScroll: true })), [voiceActive]);
 
   const voiceTimeId = useId();
+  const chatEfforts = !!p.chatEfforts && !voiceActive && !p.deviceJoin && !configure && !parseBtwCommand(shownDraft).matched;
+  const mentions = useComposerMentions(chatEfforts, inputRef, shownDraft, updateDraft, p.conversationKey);
   const discardVoice = () => {
     voice.discard();
     requestAnimationFrame(() => micRef.current?.focus({ preventScroll: true }));
@@ -382,15 +387,15 @@ export function KuloComposer(p: KuloComposerProps) {
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, [shownDraft, chatFontSize, voiceActive, inputRef]);
+  }, [mentions.value, chatFontSize, voiceActive, inputRef]);
 
   const uploading = p.attachments.filter((i) => i.status === "uploading").length;
   const hasPayload = draft.trim().length > 0 || p.attachments.some((i) => i.status === "ready" && i.attachment);
   const canSend = p.deviceJoin
     ? !voiceActive && (p.deviceJoin.phase === "preview" || p.deviceJoin.phase === "retry")
-    : canQueueMessages && !isSendDisabled && !configure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
+    : canQueueMessages && !isSendDisabled && !mentions.saving && !configure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
   const { primary: action, showStop } = p.deviceJoin ? { primary: "send" as const, showStop: false } : resolveComposerActions({
-    busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled, needsConfiguration: Boolean(configure),
+    busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled && !mentions.saving, needsConfiguration: Boolean(configure),
     hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (p.voiceCallTarget || p.onResolveVoiceCallTarget)),
   });
   const [stopLbl, addAttLbl] = [tr("停止生成", "Stop generating"), tr("添加附件", "Add attachment")];
@@ -409,6 +414,7 @@ export function KuloComposer(p: KuloComposerProps) {
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || rt.current.composing || e.keyCode === 229 || joining) return;
+    if (mentions.handleKey(e, composerEnterAction(e, platform))) return;
     handleComposerEnter(e, shownDraft, updateDraft, () => {
       if (canSend) p.onSubmit();
       else if (configure && !voiceActive && !p.deviceJoin && (hasPayload || p.attachments.length > 0)) configure();
@@ -543,15 +549,21 @@ export function KuloComposer(p: KuloComposerProps) {
                 </Dropdown.Popover>
               </Dropdown>
             )}
-            <TextArea
-              ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={p.deviceJoin ? tr("接入邀请", "Device invitation") : placeholder}
-              aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
-              variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={shownDraft} readOnly={joining}
-              onChange={(e) => updateDraft(e.target.value)} onKeyDown={onKeyDown} onPaste={allowAttachments ? onPaste : undefined}
-              onCompositionStart={() => void (rt.current.composing = true)} onCompositionEnd={() => void (rt.current.composing = false)}
-            />
+            <div className={mentions.active ? "kulo-mention-field relative flex min-w-0 flex-1" : "contents"}>
+              <TextArea
+                {...mentions.inputProps}
+                ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={p.deviceJoin ? tr("接入邀请", "Device invitation") : placeholder}
+                aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
+                variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={mentions.value} readOnly={joining}
+                onChange={mentions.onChange} onKeyDown={onKeyDown} onPaste={allowAttachments ? onPaste : undefined}
+                onCompositionStart={() => { rt.current.composing = true; mentions.startComposition(); }}
+                onCompositionEnd={() => { rt.current.composing = false; mentions.endComposition(); }}
+              />
+              {mentions.layer}
+            </div>
             {allowVoice && allowAttachments && !configure && !p.deviceJoin && (
               <div className="kulo-composer-voice-control">
+                {chatEfforts && <DirectEffortMenu />}
                 <CtrlBtn ref={micRef} aria-label={tr("语音输入", "Voice input")} isDisabled={callActive || !p.connected || isSendDisabled || !p.onTranscribeVoice || voice.canRetry} className="kulo-composer-microphone kulo-composer-button kulo-composer-control" onPress={() => void voice.start()}><MicrophoneGlyph /></CtrlBtn>
               </div>
             )}

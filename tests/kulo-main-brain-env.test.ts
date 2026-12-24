@@ -86,7 +86,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const AG = "acp:antigravity" as const;
 const [NEON, CARB, OPUS, FAST] = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "fast-no-think"];
 const [EFF3, EFF4] = [["low", "medium", "high"], ["low", "medium", "high", "xhigh"]];
-const AG_ERR = "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。";
+const AG_ERR = "请先在「模型 & 订阅 → 第三方 Agent 客户端」连接 Antigravity。";
 const WAV_0 = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
 const TS_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), [+-]\d{2}:\d{2}\) \| /m;
 const IPH = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };

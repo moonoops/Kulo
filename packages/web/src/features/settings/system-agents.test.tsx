@@ -1,7 +1,7 @@
-import type { WorkspaceAgent } from "@kulo/protocol";
+import type { ExternalClientConnection, WorkspaceAgent } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness } from "../../../test/helpers/dom-harness";
-import { makeSettings, makeTopic } from "../../../test/helpers/fixtures";
+import { makeEnvNode, makeSettings, makeTopic } from "../../../test/helpers/fixtures";
 import { CollaborationContext } from "../collaboration/context";
 
 const dom = createDomHarness();
@@ -35,6 +35,23 @@ const settings = makeSettings({
   externalClients: { chosen: { id: "chosen", kind: "antigravity", envId: "local", verifiedAt: 1, updatedAt: 1,
     models: [{ id: "G4", name: "External client", efforts: ["medium"], isDefault: true }] } },
 });
+const piModel = "hosted/org/chat";
+const pi = (id: string): ExternalClientConnection => ({
+  id, kind: "pi", envId: id, updatedAt: 1, verifiedAt: 1,
+  models: [{ id: piModel, name: "Pi Chat", efforts: ["off", "medium", "high"], isDefault: true }],
+});
+const piSelection = (clientId: string, thinkingLevel = "medium", modelId = piModel) => ({
+  defaultModel: "", thinkingLevel, mainBrain: { provider: "acp:pi" as const, clientId, modelId, thinkingLevel },
+});
+const withPi = makeSettings({
+  blocks: { roles: { revision: 8 }, model: { value: settings.blocks.model.value } },
+  externalClients: {
+    ...settings.externalClients, local: pi("local"), laptop: { ...pi("laptop"), models: [
+      ...pi("laptop").models, { id: "hosted/fast", name: "Pi Fast", efforts: ["medium"] },
+    ] },
+    expired: { ...pi("expired"), verifiedAt: undefined }, invalid: { ...pi("invalid"), models: [{ id: "missing-provider", name: "Bad model" }] },
+  },
+});
 const profile = { instructions: "内部角色描述", memory: "内部记忆", revision: 5 };
 const kulo: WorkspaceAgent = { ...profile, id: "kulo", name: "Kulo", topicId: "root", assistant: direct, systemRole: "kulo" };
 const planner: WorkspaceAgent = { ...profile, id: "orchestrator", name: "管家", topicId: "plan", avatar: "owl", systemRole: "orchestrator" };
@@ -52,15 +69,28 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
     "GET /api/avatars/catalog": {}, ...routes,
   });
   const close = vi.fn();
-  await mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? agent : a))}>
-    <AgentEditor id={agent.id} connected settings={config} envs={[]} onSettingsUpdated={vi.fn()} onClose={close} />
+  const render = (view: typeof config, current = agent) => mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? current : a))}>
+    <AgentEditor id={agent.id} connected settings={view} envs={[makeEnvNode(), makeEnvNode({ id: "laptop", name: "Laptop" })]}
+      onSettingsUpdated={vi.fn()} onClose={close} />
   </CollaborationContext.Provider>);
-  return { writes: () => calls.filter(c => c.method !== "GET"), close, calls };
+  await render(config);
+  return { writes: () => calls.filter(c => c.method !== "GET"), close, calls, render };
 }
 
 describe("built-in specialist Agents", () => {
+  it("updates the default in a pristine editor when a shortcut finishes saving, and keeps a dirty draft", async () => {
+    const { render } = await open(kulo);
+    await render(settings, { ...kulo, revision: 6, assistant: { ...direct, thinkingLevel: "high" } });
+    expect(find("高", 'button[aria-haspopup="listbox"]')).toBeTruthy();
+    await fill("名称", "New name");
+    await render(settings, { ...kulo, revision: 7, assistant: { ...direct, thinkingLevel: "low" } });
+    expect(dom.field("名称").value).toBe("New name");
+    expect(find("高", 'button[aria-haspopup="listbox"]')).toBeTruthy();
+  });
+
   it.each([kulo, planner, reviewer, ordinary])("saves a change of effort alone for $id without a background prompt", async agent => {
     const { writes } = await open({ ...agent, assistant: direct }, { "GET /api/settings": settings });
+    expect(find("默认思考强度", '[data-slot="label"]')).toBeTruthy();
     await click("中", 'button[aria-haspopup="listbox"]');
     expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["关闭", "低", "中", "高"]);
     await click("高", '[role="option"]');
@@ -182,7 +212,7 @@ describe("built-in specialist Agents", () => {
     expect(writes()).toEqual([]);
   });
 
-  it("offers only direct models and can explicitly restore following Kulo", async () => {
+  it("excludes Antigravity for specialists and can explicitly restore following Kulo", async () => {
     const { writes, calls } = await open({ ...reviewer, assistant: direct });
     await press(q('button[aria-haspopup="listbox"]'));
     expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["跟随 Kulo", "Direct Chat", "Quick Chat"]);
@@ -191,6 +221,124 @@ describe("built-in specialist Agents", () => {
     expect(writes()[0]?.body).toEqual({ id: reviewer.id, revision: 5, name: reviewer.name, avatar: reviewer.avatar, assistant: null,
       expectedModelRevision: settings.blocks.model.revision });
     expect(calls.some(c => c.path === bg)).toBe(false);
+  });
+
+  it.each(["pi", "antigravity"])("offers a verified %s client for Kulo's own conversation", async kind => {
+    const { writes } = await open(kulo, { "GET /api/settings": withPi }, all, withPi);
+    await press(q('button[aria-haspopup="listbox"]'));
+    expect(find("Bad model", '[role="option"]')).toBeUndefined();
+    await click(kind === "pi" ? "Pi Fast" : "External client", '[role="option"]');
+    await click("保存");
+    expect(writes()[0].body).toMatchObject({ id: "kulo", assistant: { mainBrain: kind === "pi"
+      ? { clientId: "laptop", provider: "acp:pi", modelId: "hosted/fast" }
+      : { clientId: "chosen", provider: "acp:antigravity", modelId: "G4" } } });
+  });
+
+  it.each([kulo, planner, reviewer])("keeps a stale Pi model explicit until $id selects a valid model", async agent => {
+    const config = makeSettings({ externalClients: { local: { ...pi("local"),
+      models: [{ id: "legacy", name: "Legacy" }, ...pi("local").models] } } });
+    const { writes } = await open({ ...agent, assistant: piSelection("local", "medium", "legacy") }, {
+      "GET /api/settings": config,
+    }, all, config);
+    expect(document.body.textContent).toContain("型号已失效 · legacy");
+    expect(find("允许后台推理", "button")).toBeUndefined();
+    expect(writes()).toEqual([]);
+    await press(q('button[aria-haspopup="listbox"]'));
+    expect(find("Legacy", '[role="option"]')).toBeUndefined();
+    await click("Pi Chat", '[role="option"]');
+    await click("保存");
+    if (agent === planner) await click("仅用于对话", "button", q('[role="alertdialog"]'));
+    expect(writes()[0].body).toMatchObject({ id: agent.id, assistant: piSelection("local") });
+  });
+
+  it("offers only verified Pi clients alongside direct models and binds Evolver to the selected device", async () => {
+    const { writes } = await open(reviewer, {}, all, withPi);
+    await press(q('button[aria-haspopup="listbox"]'));
+    const items = qa('[role="option"]');
+    expect(items.map(el => el.textContent)).toEqual(["跟随 Kulo", "Direct Chat", "Quick Chat", "Pi Chat", "Pi Chat", "Pi Fast"]);
+    await press(items[4]);
+    await click("中", 'button[aria-haspopup="listbox"]');
+    await click("高", '[role="option"]');
+    await click("保存");
+    expect(writes()[0].body).toMatchObject({ id: reviewer.id, assistant: piSelection("laptop", "high"), expectedRolesRevision: 8 });
+    expect(writes()[0].body).not.toHaveProperty("allowBackgroundInference");
+  });
+
+  it.each([true, false])("requires a new decision when Orchestrator switches Pi devices (allow=%s)", async allow => {
+    const { writes } = await open({ ...planner, assistant: piSelection("local") }, {}, all, withPi);
+    await press(q('button[aria-haspopup="listbox"]'));
+    await press(qa('[role="option"]')[4]);
+    await click("保存");
+    const dialog = q('[role="alertdialog"]');
+    expect(dialog.textContent).toContain("Laptop");
+    expect(dialog.textContent).toContain(piModel);
+    expect(dialog.textContent).toContain("发往云端");
+    const checkbox = q<HTMLInputElement>('input[type="checkbox"]', dialog);
+    expect(checkbox.checked).toBe(false);
+    if (allow) await dom.toggleInput(checkbox);
+    await click(allow ? "保存并允许" : "仅用于对话", "button", dialog);
+    expect(writes()[0].body).toMatchObject({ id: planner.id, assistant: piSelection("laptop"),
+      expectedRolesRevision: 8, expectedModelRevision: 1, allowBackgroundInference: allow });
+  });
+
+  it("confirms a different Pi model on the same device, but keeps existing consent for an effort-only edit", async () => {
+    const pinned = { ...planner, assistant: piSelection("laptop") };
+    const { writes } = await open(pinned, {}, all, withPi);
+    await press(q('button[aria-haspopup="listbox"]'));
+    await click("Pi Fast", '[role="option"]');
+    await click("保存");
+    await click("仅用于对话", "button", q('[role="alertdialog"]'));
+    expect(writes()[0].body).toMatchObject({ assistant: piSelection("laptop", "medium", "hosted/fast"), allowBackgroundInference: false });
+    await dom.cleanup();
+    const edit = await open(pinned, {}, all, withPi);
+    await click("中", 'button[aria-haspopup="listbox"]');
+    await click("高", '[role="option"]');
+    await click("保存");
+    expect(edit.writes()[0].body).toMatchObject({ assistant: piSelection("laptop", "high"), expectedRolesRevision: 8 });
+    expect(edit.writes()[0].body).not.toHaveProperty("allowBackgroundInference");
+  });
+
+  it("allows granting background inference only to the pinned Pi connection", async () => {
+    const { writes } = await open({ ...planner, assistant: piSelection("laptop") }, {}, all, withPi);
+    await click("允许后台推理");
+    const dialog = q('[role="alertdialog"]');
+    expect(dialog.textContent).toContain("Laptop");
+    await click("允许", "button", dialog);
+    expect(writes()[0].body).toMatchObject({ allowBackgroundInference: true, expectedRolesRevision: 8 });
+    expect(writes()[0].body).not.toHaveProperty("assistant");
+    await dom.cleanup();
+    await open({ ...planner, assistant: piSelection("expired") }, {}, all, withPi);
+    expect(document.body.textContent).toContain("连接已失效");
+    expect(find("允许后台推理", "button")).toBeUndefined();
+  });
+
+  it("sends the Pi connection revision seen at confirmation even if the roster changes", async () => {
+    const { writes, render } = await open({ ...planner, assistant: piSelection("laptop") }, {
+      ["POST " + agentsPath]: () => Response.json({ code: "collaboration_changed", error: "Conflict" }, { status: 409 }),
+    }, all, withPi);
+    await click("允许后台推理");
+    await render(makeSettings({ ...withPi, blocks: { ...withPi.blocks, roles: { revision: 9 } } }));
+    await click("允许", "button", q('[role="alertdialog"]'));
+    expect(writes()[0].body).toMatchObject({ allowBackgroundInference: true, expectedRolesRevision: 8 });
+    expect(named("允许后台推理").hasAttribute("disabled")).toBe(true);
+    expect(named("重新加载")).toBeTruthy();
+  });
+
+  it("opens the specialist editor for an existing Pi without inheriting Kulo's external account", async () => {
+    const { workspaceComposerSetup } = await import("../collaboration/workspace");
+    const topic = makeTopic({ id: planner.topicId, collaboration: { kind: "direct", members: [planner.id], revision: 2 } });
+    const team = context([{ ...kulo, assistant: piSelection("local") }, planner]);
+    const config = makeSettings({ externalClients: withPi.externalClients, blocks: { model: {
+      value: { ...withPi.blocks.model.value, defaultModel: "", gatewayDisabled: true },
+    } } });
+    const openModels = vi.fn();
+    workspaceComposerSetup(topic, team, undefined, config, openModels).onConfigure?.();
+    expect(team.editAgent).toHaveBeenCalledWith(planner.id);
+    expect(openModels).not.toHaveBeenCalled();
+    await open(planner, {}, team.agents, config);
+    expect(find("允许后台推理", "button")).toBeUndefined();
+    await press(q('button[aria-haspopup="listbox"]'));
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["跟随 Kulo", "Pi Chat", "Pi Chat", "Pi Fast"]);
   });
 
   it.each([true, false])("requires an explicit background decision (allow=%s) on a model change", async allow => {

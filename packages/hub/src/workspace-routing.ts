@@ -1,7 +1,8 @@
 import type * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import type { KuloDurableState } from "./state.js";
-import { assistantConflict, memberAssistant } from "./topic-assistant.js";
+import type { KuloDurableState, WorkspaceReplyEffort } from "./state.js";
+import { compact } from "./core/validation.js";
+import { assistantConflict, customEffortLabel, memberSelection, withEffort } from "./topic-assistant.js";
 import { workspaceAuthor, workspaceMember } from "./workspace-context.js";
 import { needSelection, readWorkspaceRequest, verifyWorkspaceReferences, type WorkspaceReference } from "./workspace-assignment-intent.js";
 import { assertWorkspaceAgentEnabled, disabledWorkspaceAgent, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
@@ -12,7 +13,21 @@ type Route = {
   members: Candidate[]; adminId?: string; direct: boolean; otherNames: string[]; delegates?: P.WorkspaceAuthor[];
   disabled?: P.WorkspaceAuthor; revision?: number;
 };
-type Config = Parameters<typeof memberAssistant>[3];
+type Config = Parameters<typeof memberSelection>[3];
+
+export function captureWorkspaceEffort({ id, assistant, thinkingLevelOverride, thinkingLevelLabel }: Candidate): WorkspaceReplyEffort {
+  return compact({ id, thinkingLevel: assistant.thinkingLevel, thinkingLevelOverride, thinkingLevelLabel });
+}
+
+// Re-resolve identity, model and grants before dispatch. Only the reasoning
+// choice was frozen when this message (or delegated work) was admitted.
+export function workspaceAtEffort(member: Candidate, saved?: WorkspaceReplyEffort): Candidate {
+  if (!saved) return member;
+  if (saved.id !== member.id || saved.thinkingLevelOverride && saved.thinkingLevelOverride !== saved.thinkingLevel) throw assistantConflict();
+  const { id, name, avatar } = member;
+  return { ...workspaceAuthor({ id, name, avatar }, saved.thinkingLevelOverride, saved.thinkingLevelLabel),
+    assistant: withEffort(member.assistant, saved.thinkingLevel) };
+}
 
 export function workspaceNames(st: Readonly<KuloDurableState>, kuloName: string) {
   return [{ id: "kulo", name: kuloName }, ...Object.values(st.workspaceAgents ?? {})
@@ -33,8 +48,10 @@ export function workspaceRoute(
   const members = scope.members.filter(id => id !== disabled?.id).map(id => {
     const member = workspaceMember(st, id, kuloName);
     if (!member || (scope.kind === "direct" && member.topicId !== t.id)) throw assistantConflict();
-    const author = id === "kulo" ? workspaceAuthor({ ...member, avatar: kuloAvatar }) : workspaceAuthor(member);
-    return { ...author, assistant: memberAssistant(st, scope, id, { model, externalClients: clients }) };
+    const cfg = { model, externalClients: clients };
+    const { assistant, level } = memberSelection(st, scope, id, cfg);
+    const author = workspaceAuthor(id === "kulo" ? { ...member, avatar: kuloAvatar } : member, level, customEffortLabel(cfg, assistant, level));
+    return { ...author, assistant };
   });
   if (!members.length) {
     if (disabled && scope.members.includes(disabled.id)) throw disabledWorkspaceAgent();

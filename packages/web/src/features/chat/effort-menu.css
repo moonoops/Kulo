@@ -1,0 +1,25 @@
+@layer components {
+  .kulo-chat-effort {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--kulo-control-height-compact);
+    max-width: min(9rem, 24vw);
+    flex-shrink: 0;
+  }
+  .kulo-chat-effort-value {
+    display: inline-flex;
+    min-width: 0;
+    align-items: center;
+    gap: var(--kulo-space-1);
+    padding: 2px 6px;
+    background: var(--kulo-control-hover);
+    border-radius: var(--kulo-space-2);
+    font-size: var(--kulo-text-body);
+    line-height: var(--kulo-leading-body);
+    font-weight: 500;
+  }
+  .kulo-chat-effort:is([data-hovered], [aria-expanded="true"]) .kulo-chat-effort-value {
+    background: var(--kulo-control-pressed);
+  }
+  .kulo-chat-effort-value .mc-icon { flex-shrink: 0; opacity: .72; }
+}

@@ -4,7 +4,7 @@ import { asRecord, compact } from "./core/validation.js";
 import { memberFileBoundary } from "./member-preview.js";
 import type { KuloDurableState } from "./state.js";
 import type { DispatchSourceContext, DispatchTicketInput } from "./ticket-dispatch.js";
-import { assistantFromModel } from "./topic-assistant.js";
+import { assistantFromModel, customEffortLabel, groupEffort, withEffort } from "./topic-assistant.js";
 import { memberGrantKey, memberInScope } from "./workspace-binding.js";
 import { workspaceDispatchPolicy } from "./workspace-assignment.js";
 import { workspaceMember, workspaceTopic } from "./workspace-context.js";
@@ -18,7 +18,11 @@ type Settings = {
   model: Pick<P.ModelGatewayConfig, "mainBrain" | "defaultProvider" | "defaultModel"> & Partial<Pick<P.TopicAssistant, "thinkingLevel">>;
   presentation?: { agentName?: string }; externalClients?: Readonly<Record<string, P.ExternalClientConnection>>;
 };
+type ExecutionSettings = Settings & { model: P.TopicAssistant };
 type Member = NonNullable<P.TicketRecord["memberExecution"]>;
+type ExecutionEfforts = Pick<Member, "thinkingLevelOverride" | "authorThinkingLevelOverride"> & {
+  level?: P.ThinkingEffort; relayEffort?: P.ThinkingEffort;
+};
 
 function fail(code: string, msg: string): never {
   throw new KuloHttpError(409, code, msg);
@@ -31,11 +35,36 @@ export function workspaceActor(st: State, cid: number) {
 }
 
 export function workspaceSelection(st: State, cfg: Settings, id: string) {
-  // This selector is used only for general workers and scheduled worker reruns.
+  // The Agent's own selection is also used for scheduled reruns.
   if (isSystemSpecialist(id)) return;
   const stored = st.workspaceAgents?.[id]?.assistant;
   const choice = id === "kulo" ? stored ?? st.topics?.root?.assistant ?? { ...cfg.model, thinkingLevel: cfg.model.thinkingLevel ?? "off" } : stored;
   return choice && assistantFromModel(choice);
+}
+
+/** Only effort is inherited from a live chat or a recovery. Credentials,
+ * model, endpoint and permissions are always checked against current state. */
+function executionEfforts(st: State, cfg: ExecutionSettings, topic: P.TopicSummary, authorId: string, id: string,
+  params: DispatchTicketInput, recovery?: Readonly<P.TicketRecord>): ExecutionEfforts {
+  const prior = recovery?.memberExecution;
+  if (prior) return {
+    level: prior.assistant.thinkingLevel, thinkingLevelOverride: prior.thinkingLevelOverride,
+    relayEffort: recovery.relayAssistant?.thinkingLevel, authorThinkingLevelOverride: prior.authorThinkingLevelOverride,
+  };
+  const scope = topic.collaboration;
+  if (!scope) return {};
+  if (params.executeAt !== undefined) return { relayEffort: workspaceSelection(st, cfg, authorId)?.thinkingLevel };
+  const reply = st.workspaceReplies?.[String(topic.conversationId)];
+  const fromTurn = params.originToolTaskId !== undefined || params.originTurn !== undefined;
+  const active = fromTurn && reply?.author.id === authorId && topic.assistant;
+  const authorThinkingLevelOverride = active ? reply.author.thinkingLevelOverride : groupEffort(st, scope, authorId, cfg);
+  const relayEffort = active ? active.thinkingLevel : authorThinkingLevelOverride;
+  const sender = { relayEffort, authorThinkingLevelOverride };
+  if (id === authorId) return { ...sender, level: relayEffort, thinkingLevelOverride: authorThinkingLevelOverride };
+  const pending = active && reply.remainingEfforts?.find(e => e.id === id);
+  if (pending) return { ...sender, level: pending.thinkingLevel, thinkingLevelOverride: pending.thinkingLevelOverride };
+  const level = groupEffort(st, scope, id, cfg);
+  return { ...sender, level, thinkingLevelOverride: level };
 }
 
 /** Invoked only by the explicit member-discovery tool. Private notes and connection details stay in the Hub. */
@@ -59,7 +88,7 @@ function clientBinding(client: P.ExternalClientConnection): P.ExternalAgentBindi
 }
 
 export function resolveWorkspaceExecutor(
-  st: State, cid: number, cfg: Settings, params: DispatchTicketInput, src: DispatchSourceContext,
+  st: State, cid: number, cfg: ExecutionSettings, params: DispatchTicketInput, src: DispatchSourceContext,
   memoryEnabled: boolean, sourceText = "", recovery?: Readonly<P.TicketRecord>, unverifiedReplica?: boolean,
 ) {
   const authorId = workspaceActor(st, cid);
@@ -91,7 +120,9 @@ export function resolveWorkspaceExecutor(
     fail("member_reconfirmation_required", "这份备份的授权尚未核实，请明确点名本次执行者。");
   }
   const member = workspaceMember(st, id, cfg.presentation?.agentName);
-  const assistant = workspaceSelection(st, cfg, id);
+  const selected = workspaceSelection(st, cfg, id);
+  const { level, thinkingLevelOverride, relayEffort, authorThinkingLevelOverride } = executionEfforts(st, cfg, topic, authorId, id, params, recovery);
+  const assistant = selected && level ? withEffort(selected, level) : selected;
   const grantKey = assistant && memberGrantKey(assistant, cfg.externalClients, cfg.model);
   if (!member || !assistant || !grantKey) fail("member_unavailable", "所选成员的模型或连接不可用，请恢复原连接后重试。");
   if (recovery && grantKey !== recovery.memberExecution?.grantKey) fail("member_binding_conflict", "原任务连接已改变，无法自动替换。");
@@ -113,6 +144,10 @@ export function resolveWorkspaceExecutor(
   ].filter(Boolean).join("\n");
   const memberExecution: Member = compact({
     version: 1 as const, authorId, memberId: id, name: member.name, assistant, grantKey, instructions, memoryGrant: memory.grant,
+    thinkingLevelOverride, authorThinkingLevelOverride,
+    thinkingLevelLabel: recovery ? recovery.memberExecution?.thinkingLevelLabel : customEffortLabel(cfg, assistant, thinkingLevelOverride),
+    authorThinkingLevelLabel: recovery ? recovery.memberExecution?.authorThinkingLevelLabel
+      : authorThinkingLevelOverride && customEffortLabel(cfg, workspaceSelection(st, cfg, authorId), authorThinkingLevelOverride),
     scope: scope === "item" || scope === "topic" ? scope : "private" as const,
     mode: id === authorId ? "self" as const : "delegated" as const,
     previewOnly: previewOnly ? true as const : undefined,
@@ -123,7 +158,7 @@ export function resolveWorkspaceExecutor(
     role: id, source: required.length ? "explicit" as const : params.memberId && params.originTurn === undefined && params.originToolTaskId === undefined ? "manual" as const : "orchestrator" as const,
     requestedName: required.length ? member.name : undefined, taskKind: params.taskKind, readOnly: previewOnly || boundary === "read_only" || params.workspaceMode === "read_only",
   };
-  return { memberExecution, routing, externalBinding: client ? clientBinding(client) : undefined };
+  return { memberExecution, routing, relayEffort, externalBinding: client ? clientBinding(client) : undefined };
 }
 
 export function memberModelProof(client: P.ExternalClientConnection | undefined, mb: P.MainBrainConfig, env: P.EnvNodeDescriptor | undefined) {

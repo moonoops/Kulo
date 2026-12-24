@@ -14,7 +14,7 @@ import {
 } from "./bridge-execution-env.js";
 import {
   abortPeerStreamsIfOffline, attachBridgeRelaySocket, attachEnvWebSocket, BridgeRelayControl, cancelNotifications,
-  dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, isExclusiveCredential, teardownPeer,
+  dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, isExclusiveCredential, sendExternalAgentRequest, teardownPeer,
   type BridgeRpcChannels, type BridgeState, type ConnectorHandlers, type EnvClusterHandlers,
   type NotificationClassifier, type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
@@ -464,10 +464,12 @@ export class EnvManager {
   }
   async requestExternalAgent(id: string, request: P.ExternalAgentRequest, signal?: AbortSignal): Promise<P.ExternalAgentResponse> {
     this.#openPi(id);
-    if (!isExternalAgentRequest(request) || JSON.stringify(request).length > 300_000) {
-      throw new Error("Invalid external agent control request");
+    if (!isExternalAgentRequest(request)) throw new Error("Invalid external agent control request");
+    const completion = request.operation === "model_complete";
+    if ((!completion || !this.isLocalEnv(id)) && JSON.stringify(request).length > 300_000) {
+      throw new Error(completion ? "Remote inference input exceeds the device transfer limit" : "Invalid external agent control request");
     }
-    const bound = request.operation === "run" || request.operation === "probe" || request.operation === "quota" || request.operation === "prewarm";
+    const bound = "binding" in request;
     if (bound && request.binding.envId !== id) throw new Error("External agent binding belongs to another device");
     if (bound && !this.isLocalEnv(id) && !this.#o.workerEnvIds?.includes(id) && !this.#s.deviceTokens.has(id)) {
       throw new Error(`Env '${id}' has not been approved for isolated Worker execution`);
@@ -478,20 +480,7 @@ export class EnvManager {
       return this.#l.externalAgents.request(request, signal);
     }
     const p = this.#onlinePeer(id, `External agent device '${id}' is offline`);
-    const needCap = (cap: string, what: string) => {
-      if (!p.descriptor.capabilities.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
-    };
-    needCap("external-agents", "connecting external agents");
-    if (request.operation === "quota") needCap(P.EXTERNAL_AGENT_QUOTA_CAPABILITY, "checking external agent quotas");
-    if (request.operation === "run" && (request.developerInstructions !== undefined || request.attachments !== undefined)) {
-      needCap(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, "using structured external agent dispatch");
-    }
-    return this.#s.rpc.externalAgent.send(p.ws, "hub.external_agent_request", { request }, {
-      envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
-      timeoutMs: request.operation === "probe" || request.operation === "detect" || request.operation === "prewarm" ? 60_000 : 15_000,
-      abortError: "External agent control request aborted; inspect the existing run before retrying",
-      timeoutError: "External agent control acknowledgement timed out; inspect the existing run before retrying",
-    });
+    return sendExternalAgentRequest(this.#s.rpc.externalAgent, id, p, request, signal);
   }
   #projReq(id: string, request: P.ProjectEnvRequest): Promise<ProjectResultValue> {
     this.#openPi(id);

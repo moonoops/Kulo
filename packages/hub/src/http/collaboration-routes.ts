@@ -5,14 +5,19 @@ import { createHubRouter, type HubHttpRouteContext, noStore, runHubRouter } from
 
 const base = "/api/collaboration";
 const agents = base + "/agents";
+const efforts = base + "/efforts";
 const prefs = base + "/preferences";
 const routes = createHubRouter([
+  ["GET", efforts, c => c.hub.collaboration.getEfforts(c.parsedUrl.searchParams.get("topicId") ?? "")],
+  ["POST", efforts, c => c.hub.collaboration.saveEffort(c.body), {
+    keys: ["topicId", "agentId", "revision", "thinkingLevel"], maxBytes: 4096,
+  }],
   ["GET", agents, c => c.hub.collaboration.listAgents()],
   ["POST", agents, async c => {
     const agent = await c.hub.collaboration.saveAgent(c.body, c.authority.principalId);
     if (agent.id === "kulo") await c.hub.refreshWorkspaceSettings();
     return agent;
-  }, { keys: ["id", "revision", "name", "avatar", "assistant", "thinkingLevelOverride", "instructions", "memory", "enabled", "allowBackgroundInference", "expectedModelRevision"], maxBytes: 512 * 1024 }],
+  }, { keys: ["id", "revision", "name", "avatar", "assistant", "thinkingLevelOverride", "instructions", "memory", "enabled", "allowBackgroundInference", "expectedModelRevision", "expectedRolesRevision"], maxBytes: 512 * 1024 }],
   ["DELETE", agents + "/:id", c => c.hub.collaboration.deleteAgent(c.params.id!, c.body.revision), { keys: ["revision"] }],
   ["GET", prefs, c => c.hub.collaboration.getPreferences()],
   ["PUT", prefs, c => c.hub.collaboration.savePreferences(c.body), { keys: ["text", "revision"], maxBytes: 128 * 1024 }],

@@ -10,8 +10,8 @@ import type { ChatMessageSource } from "./chat-submissions.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { compact } from "./core/validation.js";
 import * as DS from "./main-brain-delta-sync.js";
-import { MainBrainLiveUpdates } from "./main-brain-live.js";
-import { assertMainBrainScopeCurrent, assertPinnedChatClient, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
+import { MainBrainLiveUpdates, isSilentAckPrefix } from "./main-brain-live.js";
+import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
 import { confirmPendingMainTool, mainSkillBundles, pickRunnerFallbackPermissionChoice, verifyCodexRun, prewarmMainClient, routeMainTurn, selectMainClient } from "./main-brain-routing.js";
 import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
@@ -31,10 +31,6 @@ export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-bra
 const assertOngoing = (tx: D.Tx, cid: number, requestId?: string) =>
   assertOngoingWakeCurrent(tx, cid, requestId).catch(() => { throw new ExpiredRelayError(); });
 const memoryChanged = () => new MainBrainScopeError("记忆权限已变更，请重新发送。");
-const isSilentAckPrefix = (text: string) => {
-  const trimmed = text.trim();
-  return trimmed.length >= 2 && P.SILENT_COORDINATOR_REPLY_TOKENS.some((a) => a.startsWith(trimmed));
-};
 export { MainBrainStateDoc };
 export interface MainBrainEnqueueInput {
   expectedProjectScope?: string | null; expectedAssistantRevision?: number; relayRequestId?: string;
@@ -363,7 +359,7 @@ export class MainBrainAcpRunner {
       clientId: client.id, envId: client.envId, sessionId, syncedThroughEntryId: active?.detached ? prev?.syncedThroughEntryId : synced,
       toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope,
     });
-    await saveMainBrainBinding(this.#d.harness, cid, prev, next, active?.detached);
+    await saveMainBrainBinding(this.#d.harness, cid, prev, next, active?.detached, active);
   }
   async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
     const fb = await DS.generateMainBrainFallback({
@@ -388,6 +384,7 @@ export class MainBrainAcpRunner {
     const data = compact({ projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, privateHealth: a.privateHealth || undefined,
       detachedReview: a.detached || undefined, relayRequestIds: a.relayIds.size ? [...a.relayIds] : undefined });
     await this.#d.harness.commit(async (tx) => {
+      await assertSpecialistTurn(tx, a);
       if (await nativeMemoryScopeInTx(tx) !== a.memoryScope) throw memoryChanged();
       await assertRelayAccess(tx, cid, a.relayIds, true);
       await assertOngoing(tx, cid, a.relayRequestId);
@@ -475,6 +472,7 @@ export class MainBrainAcpRunner {
         const cfg = this.#d.getSettings();
         assertPinnedChatClient(route.pinned ? { model: { mainBrain: chosen }, externalClients: cfg.externalClients } : cfg, chosen, client);
         await assertMainBrainScopeCurrent(this.#d, tid, cid, scope, isFederated, () => envMgr.getEnvDescriptor(client.envId), envMgr.localEnvId);
+        await assertSpecialistTurn(harness, a);
         if (await nativeMemoryScope(harness, BG) !== a.memoryScope) throw memoryChanged();
         if (a.relayIds.size || wakeId?.startsWith("kulo:main-checkin:")) await harness.commit(async tx => {
           await assertRelayAccess(tx, cid, a.relayIds, finishing);

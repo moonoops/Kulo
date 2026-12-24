@@ -8,7 +8,7 @@ import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { memberBindingBlock, memberTicketInScope } from "./workspace-binding.js";
-import { assistantFromModel, memberAssistant, resolveConversationAssistant } from "./topic-assistant.js";
+import { assistantFromModel, memberAssistant, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
 import { executorGrantKey } from "./worker-model.js";
 
 type ReadTx = Pick<Tx, "doc">;
@@ -29,11 +29,12 @@ async function ownerKey(tx: ReadTx, t: Ticket) {
   });
 }
 
-export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerprint: string, selected?: P.TopicAssistant) {
+export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerprint: string, selected?: P.TopicAssistant, relayEffort?: P.ThinkingEffort) {
   const [st, cfg] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc)]);
   const cid = t.originConversationId!;
   const current = await resolveConversationAssistant(tx, cid);
-  const a = assistantFromModel(selected ?? current, cfg.externalClients);
+  const owner = selected ?? current;
+  const a = assistantFromModel(relayEffort ? withEffort(owner, relayEffort) : owner, cfg.externalClients);
   const mb = a.mainBrain;
   if (selected && (!mb || mb.provider !== current.mainBrain?.provider || mb.modelId !== current.mainBrain.modelId
     || (current.mainBrain.clientId && mb.clientId !== current.mainBrain.clientId))) {
@@ -74,8 +75,8 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
   t.relayOwnerKey = await ownerKey(tx, t);
 }
 
-/** A changed default can never claim an earlier result. Only a still verified
- * native binding can review independently of the currently selected assistant. */
+/** A changed model cannot claim an earlier result. A member's effort is
+ * frozen for this request, independently of their next conversation. */
 export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
   const a = t.relayAssistant, d = t.delegation, cid = t.originConversationId;
   if (!a || !d || !cid || await ownerKey(tx, t) !== t.relayOwnerKey || d.executor.bindingKey !== executorGrantKey(t)) return;
@@ -96,7 +97,8 @@ export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
     const scope = t.originTopicId && state.topics?.[t.originTopicId]?.collaboration;
     const current = t.memberExecution && scope ? memberAssistant(state, scope, t.memberExecution.authorId, cfg)
       : await resolveConversationAssistant(tx, cid);
-    if (digest(assistantFromModel(current, cfg.externalClients)) !== digest(a)) return;
+    const reviewer = t.memberExecution ? withEffort(current, a.thinkingLevel) : current;
+    if (digest(assistantFromModel(reviewer, cfg.externalClients)) !== digest(a)) return;
   }
   return t.relayOwnerKey;
 }

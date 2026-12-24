@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { isFactoryRoleText } from "@kulo/protocol";
@@ -69,7 +69,7 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
   const [pendingRefresh, setPendingRefresh] = useState(false);
   const action = useKeyedAction(t("操作失败，请重试。", "Action failed. Please retry."));
   const selected = draft.assistant ?? followedModel(agents, settings);
-  const managed = useOrchestratorModel({ enabled: role === "orchestrator", connected, revision: current?.revision, settings, selected });
+  const managed = useOrchestratorModel({ enabled: role === "orchestrator", connected, revision: current?.revision, settings, selected, envs });
   const busy = Boolean(action.busy) || managed.busy;
   useSettingsPending(busy);
   const dirty = JSON.stringify(draft) !== JSON.stringify(base);
@@ -86,8 +86,11 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
   const labels = distinctLabels(choices, role => role.label, role => role.id);
   const needsModel = Boolean(imported && !draft.assistant);
   const editingPermission = confirm === "grant" || confirm === "revoke";
+  const brain = draft.assistant?.mainBrain;
+  const previousBrain = base.assistant?.mainBrain;
   const modelChanged = draft.assistant?.defaultModel !== base.assistant?.defaultModel
-    || draft.assistant?.defaultProvider !== base.assistant?.defaultProvider;
+    || draft.assistant?.defaultProvider !== base.assistant?.defaultProvider
+    || brain?.provider !== previousBrain?.provider || brain?.clientId !== previousBrain?.clientId || brain?.modelId !== previousBrain?.modelId;
   const bindingChanged = modelChanged || draft.assistant?.thinkingLevel !== base.assistant?.thinkingLevel;
   const overrideChanged = !draft.assistant && draft.thinkingLevelOverride !== base.thinkingLevelOverride;
   const needsPermission = role === "orchestrator" && (modelChanged || editingPermission);
@@ -112,6 +115,11 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
     setDraft(input);
     setStale(false);
   }
+  // A chat shortcut can finish saving just as this editor opens. Only advance an untouched form.
+  useEffect(() => {
+    if (!current || dirty || busy || confirm || stale || pendingRefresh || (base.id && current.revision <= (base.revision ?? 0))) return;
+    applySnapshot(current);
+  }, [current, dirty, busy, confirm, stale, pendingRefresh, base.id, base.revision]);
   function failure(message: string, cause: unknown) {
     setConfirm(undefined);
     const code = cause instanceof KuloApiError ? cause.code : undefined;
@@ -140,7 +148,7 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
       throw new Error(t("头像偏好无法保存。", "Unable to save the avatar preference."));
     }
   }
-  function save(allowBackgroundInference?: boolean, expectedModelRevision?: number) {
+  function save(allowBackgroundInference?: boolean, expectedModelRevision?: number, expectedRolesRevision?: number) {
     if (!canSave) return;
     if (role === "orchestrator" && modelChanged && allowBackgroundInference === undefined) return setConfirm("model");
     setConfirm(undefined);
@@ -150,6 +158,7 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
         ...(bindingChanged && { assistant: draft.assistant }),
         ...(overrideChanged && { thinkingLevelOverride: draft.thinkingLevelOverride ?? null }),
         ...((bindingChanged || overrideChanged || allowBackgroundInference) && { expectedModelRevision: expectedModelRevision ?? settings?.blocks.model.revision }),
+        ...(brain && (bindingChanged || allowBackgroundInference) && { expectedRolesRevision: expectedRolesRevision ?? settings?.blocks.roles.revision }),
         ...(allowBackgroundInference !== undefined && { allowBackgroundInference }),
       } : { ...draft, name });
       if (isKulo) {
@@ -191,7 +200,7 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
         errorMessage={duplicate ? t("名称已使用", "This name is already in use")
           : reserved ? t("请更换 Agent 名称", "Choose a different Agent name") : undefined}
         autoFocus={!id} onChange={(name) => update({ name })} />
-      <AgentModelField settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy} directOnly={!!role}
+      <AgentModelField settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy} specialist={!!role}
         following={!!role && !draft.assistant} override={draft.thinkingLevelOverride}
         initialChoice={!id && draft.assistant === base.assistant}
         onChange={(assistant, thinkingLevelOverride) => update({ assistant, thinkingLevelOverride })} />

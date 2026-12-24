@@ -4,6 +4,7 @@ import { apiRequest } from "./kulo-api-rest";
 const base = "/api/collaboration";
 const agents = base + "/agents";
 const prefs = base + "/preferences";
+const efforts = base + "/efforts";
 
 function notifyProfiles() {
   if (typeof window !== "undefined") window.dispatchEvent(new Event("kulo:workspace-agents-changed"));
@@ -11,6 +12,13 @@ function notifyProfiles() {
 
 export const collaborationApi = {
   listAgents: (signal?: AbortSignal) => apiRequest<P.WorkspaceAgent[]>(agents, { signal }),
+  getEfforts: (topicId: string, signal?: AbortSignal) =>
+    apiRequest<P.WorkspaceEffortView>(efforts + "?topicId=" + encodeURIComponent(topicId), { signal }),
+  async saveEffort(input: P.WorkspaceEffortInput) {
+    const view = await apiRequest<P.WorkspaceEffortView>(efforts, { method: "POST", body: input });
+    if (!view.groupId) notifyProfiles();
+    return view;
+  },
   async saveAgent(input: P.WorkspaceAgentInput) {
     const record = await apiRequest<P.WorkspaceAgent>(agents, { method: "POST", body: input });
     notifyProfiles();

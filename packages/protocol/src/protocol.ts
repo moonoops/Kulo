@@ -249,6 +249,7 @@ export type HubToEnvControlMessage =
   | ({ type: "hub.relay_config" } & HubRelayConfigDirective)
   | ({ type: "hub.public_probe" } & HubPublicProbeRequest)
   | { type: "hub.external_agent_request"; requestId: string; request: import("./external-agents.js").ExternalAgentRequest }
+  | { type: "hub.model_completion_cancel"; requestId: string }
   | { type: "hub.external_agent_tool_result"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; conversationId?: number; turnToken?: string; result?: unknown; error?: string }
   | { type: "hub.computer_preview_subscribe"; subscriptionId: string; target: ComputerPreviewTarget }
   | { type: "hub.computer_preview_unsubscribe"; subscriptionId: string }
