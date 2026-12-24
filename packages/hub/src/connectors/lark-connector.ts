@@ -12,10 +12,11 @@ import { planError } from "../ongoing-plan.js";
 import { recurringLarkAccess, type RecurringLarkAccount } from "../recurring-lark.js";
 import {
   buildImConnectorEvent, classifyOrganizationKind, extractCalendarEventsFromData, extractChatDirectoryFromData,
-  extractImMessagesFromData, extractSentMessageId, formatLarkLocalIso, larkErrorDiag, larkImArgs, larkProfileArgs,
-  larkScopeMessage, parseLarkAuthStatus, parseLarkCliEnvelope, parseLarkProfileList, resolveImMessageDisplay,
-  SAFE_CHAT_ID_RE, SAFE_PROFILE_RE, sortLarkChronologically,
-  type LarkChatSummary, type LarkCliParsedError, type LarkExecResult, type ParsedLarkAuthStatus,
+  extractImMessagesFromData, extractSentMessageId, fetchLarkReplyTargetDisplay, formatLarkLocalIso,
+  larkErrorDiag, larkImArgs, larkProfileArgs, larkScopeMessage, parseLarkAuthStatus, parseLarkCliEnvelope,
+  parseLarkProfileList, resolveImMessageDisplay, SAFE_CHAT_ID_RE, SAFE_PROFILE_RE, sortLarkChronologically,
+  verifyNoRecentSelfReplyBeforeSend,
+  type LarkChatSummary, type LarkCliParsedError, type LarkExecResult, type LarkReplyTargetDisplay, type ParsedLarkAuthStatus,
 } from "./lark-cli-parsers.js";
 
 export { classifyOrganizationKind, parseLarkProfileList, type LarkExecResult };
@@ -732,6 +733,18 @@ export class LarkConnectorService {
   }
 
   /** Strictly executed ONLY after explicit L2 user confirmation (`confirm_action`). */
+  async resolveReplyTargetDisplay(params: {
+    profile?: string; chatId: string; threadId?: string; replyToMessageId?: string;
+  }): Promise<LarkReplyTargetDisplay> {
+    const profile = params.profile?.trim() || "default", chatId = params.chatId.trim(), replyTo = params.replyToMessageId?.trim() || undefined;
+    if (this.#closed || !SAFE_PROFILE_RE.test(profile) || !SAFE_CHAT_ID_RE.test(chatId) || !this.#resolveExe()) return {};
+    return fetchLarkReplyTargetDisplay({
+      runCli: (args, ms) => this.#runCli(args, ms),
+      profile, chatId, replyTo: replyTo && SAFE_MESSAGE_ID_RE.test(replyTo) ? replyTo : undefined,
+      cachedChat: this.#directoryCache.get(profile)?.chats.get(chatId), redact: this.#host.redact,
+    });
+  }
+
   async executeConfirmedReply(
     params: {
       profile?: string; chatId: string; text: string; replyToMessageId?: string; threadId?: string;
@@ -791,29 +804,13 @@ export class LarkConnectorService {
         return { ok: false, preDispatch: true, error: "无法核验飞书被回复消息归属目标会话或话题，已拒绝发送" };
       }
     }
-    const recentEnv = await this.#runCli(
-      threadId
-        ? larkImArgs(profile, "+threads-messages-list", ["--thread", threadId, "--order", "asc", "--page-size", "20"])
-        : larkImArgs(profile, "+chat-messages-list", ["--chat-id", chatId, "--order", "desc", "--page-size", "20"]),
-      10_000,
-    );
-    if (!recentEnv.ok) {
-      return { ok: false, preDispatch: true, error: "发送前无法实时核验飞书会话最新消息，为防重复外发已拒绝发送" };
-    }
-    const recentMsgs = extractImMessagesFromData(recentEnv.data, { sourceOrder: threadId ? "asc" : "desc" }).messages
-      .filter((m) => !m.deleted && m.msgType !== "system");
-    const latestInAt = recentMsgs.reduce((mx, m) => (m.senderId && m.senderId !== auth.openId && m.occurredAt ? Math.max(mx, m.occurredAt) : mx), 0);
-    const recentWindowMs = Math.max(this.#pollIntervalMs * 2, 180_000), nowMs = this.#now();
-    if (recentMsgs.some((m) => {
-      if (!m.senderId || m.senderId !== auth.openId || this.#sentMessageIds.has(m.messageId)) return false;
-      if (!replyTo) return m.occurredAt !== undefined && (nowMs - m.occurredAt <= recentWindowMs || (latestInAt > 0 && m.occurredAt >= latestInAt));
-      if (m.messageId === replyTo) return false;
-      return m.replyTo === replyTo || Boolean(threadId && m.threadId === threadId)
-        || (targetMsg?.occurredAt !== undefined && m.occurredAt !== undefined && m.occurredAt >= targetMsg.occurredAt)
-        || Boolean(targetMsg?.messagePosition && m.messagePosition && Number(m.messagePosition) > Number(targetMsg.messagePosition));
-    })) {
-      return { ok: false, preDispatch: true, error: "检测到你刚在飞书目标会话发送了回复，已拦截重复外发" };
-    }
+    const recentCheck = await verifyNoRecentSelfReplyBeforeSend({
+      runCli: (args, ms) => this.#runCli(args, ms),
+      profile, chatId, threadId, replyTo, targetMsg,
+      selfOpenId: auth.openId, sentMessageIds: this.#sentMessageIds,
+      pollIntervalMs: this.#pollIntervalMs, nowMs: this.#now(),
+    });
+    if (!recentCheck.ok) return recentCheck;
 
     const sendArgs = replyTo
       ? larkImArgs(profile, "+messages-reply", ["--message-id", replyTo, "--text", text, ...(threadId ? ["--reply-in-thread"] : [])], false)

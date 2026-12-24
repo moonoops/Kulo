@@ -112,6 +112,7 @@ export function canCoordinatorOperateOnItem(opts: {
   itemSituation?: {
     linkedTopicId?: string;
     matterIdentity?: AssistantMatterIdentity;
+    incomingMessageIds?: readonly string[];
     promisedAt?: number;
     completedAt?: number;
   };
@@ -136,7 +137,76 @@ export function canCoordinatorOperateOnItem(opts: {
   const itemThread = itemMatter?.threadId?.trim();
   const inThread = incomingMatter?.threadId?.trim();
   if (itemThread && inThread && itemThread !== inThread) return false;
+  if (mode === "resolve") {
+    const anchors = (itemSituation?.incomingMessageIds ?? []).filter(Boolean);
+    const inAnchor = incomingMatter?.replyToMessageId?.trim() || incomingMatter?.messageId?.trim();
+    if (!itemThread && anchors.length > 1) {
+      // Multi-matter group card: a single reply/event for one message cannot wipe out all other open matters.
+      return false;
+    }
+    if (!itemThread && anchors.length === 1 && inAnchor && !anchors.includes(inAnchor)) {
+      return false;
+    }
+    const itemMsg = anchors[0] || itemMatter?.replyToMessageId?.trim() || itemMatter?.messageId?.trim();
+    const isGroupMatter = Boolean(itemMatter?.matterKey?.includes(":msg:") || anchors.length > 0);
+    if (!itemThread && isGroupMatter && itemMsg && inAnchor && itemMsg !== inAnchor) {
+      return false;
+    }
+    if (itemMatter?.sourceVersion && incomingMatter?.sourceVersion
+        && itemMsg && inAnchor && itemMsg === inAnchor
+        && itemMatter.sourceVersion !== incomingMatter.sourceVersion) {
+      return false;
+    }
+  }
   return true;
+}
+
+/**
+ * Settles only the specifically replied incoming anchor(s) in an aggregated group situation.
+ * Returns `{ remainingAnchors, settledAll }` so replying to matter A in a group card never
+ * silently resolves an unrelated open matter B aggregated on the same card.
+ */
+export function settleOutgoingAnchorsForSituation(
+  sit: {
+    matterIdentity?: AssistantMatterIdentity;
+    incomingMessageIds?: readonly string[];
+  },
+  outEvent: StoredAssistantEvent,
+): { remainingAnchors: string[] | undefined; settledAll: boolean; matchedAnchor?: string } {
+  const anchors = (sit.incomingMessageIds ?? []).filter(Boolean);
+  const sharedThread = sit.matterIdentity?.threadId?.trim();
+  if (anchors.length <= 1) {
+    const single = anchors[0];
+    const replyTo = outEvent.messageMeta?.replyToMessageId?.trim();
+    if (!sharedThread && single && replyTo && replyTo !== single) {
+      return { remainingAnchors: [single], settledAll: false };
+    }
+    return { remainingAnchors: [], settledAll: true, matchedAnchor: single };
+  }
+  const replyTo = outEvent.messageMeta?.replyToMessageId?.trim();
+  const outThread = outEvent.messageMeta?.threadId?.trim();
+  if (sharedThread && outThread === sharedThread && !replyTo) {
+    return { remainingAnchors: [], settledAll: true };
+  }
+  if (replyTo && anchors.includes(replyTo)) {
+    const remaining = anchors.filter((id) => id !== replyTo);
+    return { remainingAnchors: remaining, settledAll: remaining.length === 0, matchedAnchor: replyTo };
+  }
+  // Without an explicit anchor covering all aggregated group matters, keep remaining anchors open.
+  return { remainingAnchors: [...anchors], settledAll: false };
+}
+
+export function applyOutgoingAnchorSettlement(
+  sit: { matterIdentity?: AssistantMatterIdentity; incomingMessageIds?: string[] },
+  outcome: { remainingAnchors: string[] | undefined; matchedAnchor?: string },
+  item?: { matterIdentity?: AssistantMatterIdentity },
+): void {
+  if (!outcome.remainingAnchors) return;
+  sit.incomingMessageIds = outcome.remainingAnchors.length ? outcome.remainingAnchors : undefined;
+  const nextAnchor = outcome.remainingAnchors[0];
+  if (!nextAnchor || !outcome.matchedAnchor) return;
+  if (sit.matterIdentity?.messageId === outcome.matchedAnchor) sit.matterIdentity = { ...sit.matterIdentity, messageId: nextAnchor };
+  if (item?.matterIdentity?.messageId === outcome.matchedAnchor) item.matterIdentity = { ...item.matterIdentity, messageId: nextAnchor };
 }
 
 const UNFINISHED_OUTGOING_RE =

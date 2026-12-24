@@ -15,7 +15,10 @@ export async function relayIsCurrent(harness: Harness, cid: number, requestId?: 
 }
 
 export function entryProjectScope(entry: EntryRecord) {
-  if (!KuloUserEntry.is(entry) && !AssistantEntry.is(entry) && entry.kind !== "kulo.voice.delegation") return undefined;
+  if (!KuloUserEntry.is(entry) && !AssistantEntry.is(entry)
+      && entry.kind !== "kulo.voice.delegation" && entry.kind !== "kulo.content_publication") {
+    return undefined;
+  }
   const value = asRecord(entry.data)?.projectScope;
   return value === null || typeof value === "string" ? value : undefined;
 }

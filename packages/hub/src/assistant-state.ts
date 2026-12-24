@@ -10,30 +10,30 @@ import {
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig,
 } from "@kulo/protocol";
 import {
-  buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
+  applyOutgoingAnchorSettlement, buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
   canCoordinatorOperateOnItem, classifyOutgoingReplyIntent, collectIncomingMessageIds,
   computePendingActionPayloadHash, computeWatchRuleVersion, COORDINATOR_SYSTEM_PROMPT,
   deriveMatterSituationKey, doesOutgoingMatchMatter, doesWatchRuleStructurallyMatchEvents,
   evaluateOutgoingResolution, fallbackCoordinatorDecision, isCompatibleAssistantAccount,
   isHealthAppId, isLarkAppId, isPassiveDevToolApp, isSameAssistantAppFamily, isSparkAppId,
   LARK_BUNDLES, matchesRuleToken, matchesWatchRuleApp, normalizeSorterDisposition,
-  parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, situationIdFromKey,
-  SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
+  parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, settleOutgoingAnchorsForSituation,
+  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
   type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
 } from "./assistant-matter.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 
 export {
-  buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
+  applyOutgoingAnchorSettlement, buildAssistantMatterIdentity, buildCoordinatorPromptPayload, buildOutgoingSqlFilter, buildSorterSystemPrompt,
   canCoordinatorOperateOnItem, classifyOutgoingReplyIntent, collectIncomingMessageIds,
   computePendingActionPayloadHash, computeWatchRuleVersion, COORDINATOR_SYSTEM_PROMPT,
   deriveMatterSituationKey, doesOutgoingMatchMatter, doesWatchRuleStructurallyMatchEvents,
   evaluateOutgoingResolution, fallbackCoordinatorDecision, isCompatibleAssistantAccount,
   isHealthAppId, isLarkAppId, isPassiveDevToolApp, isSameAssistantAppFamily, isSparkAppId,
   LARK_BUNDLES, matchesRuleToken, matchesWatchRuleApp, normalizeSorterDisposition,
-  parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, situationIdFromKey,
-  SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
+  parseCoordinatorDecision, parseSorterOutput, resolvePendingActionFullBody, settleOutgoingAnchorsForSituation,
+  situationIdFromKey, SORTER_BASELINE, SORTER_SYSTEM_PROMPT,
   type CoordinatorDecision, type OutgoingMatchTarget, type OutgoingResolutionEval, type SorterParsedResult,
 };
 
@@ -237,6 +237,9 @@ export function upsertAssistantCardInDoc(
   const mergedMsgIds = i.incomingMessageIds?.length || curSit?.incomingMessageIds?.length
     ? [...new Set([...(curSit?.incomingMessageIds ?? []), ...(i.incomingMessageIds ?? [])])].slice(-32)
     : undefined;
+  const mergedEventIds = i.eventIds?.length || curSit?.eventIds?.length
+    ? [...new Set([...(curSit?.eventIds ?? []), ...(i.eventIds ?? [])])].slice(-32)
+    : undefined;
   doc.situations[i.situationId] = compact({
     readAt: curSit?.readAt, repliedAt: curSit?.repliedAt, promisedAt: curSit?.promisedAt,
     completedAt: curSit?.completedAt, promiseEventId: curSit?.promiseEventId,
@@ -244,7 +247,7 @@ export function upsertAssistantCardInDoc(
     id: i.situationId, key: i.situationKey, title: i.title.slice(0, 120),
     sourceApp: i.sourceApp, sourceLabel: i.sourceLabel, status: "open" as const,
     matterIdentity, incomingMessageIds: mergedMsgIds,
-    eventIds: i.eventIds ?? curSit?.eventIds, linkedTopicId: i.linkedTopicId ?? curSit?.linkedTopicId,
+    eventIds: mergedEventIds, linkedTopicId: i.linkedTopicId ?? curSit?.linkedTopicId,
     snapshotRef: i.snapshotRef ?? (i.eventIds ? undefined : curSit?.snapshotRef),
     lastEscalatedAt: i.now, lastWokenAt: i.lastWokenAt ?? curSit?.lastWokenAt, updatedAt: i.now,
   });

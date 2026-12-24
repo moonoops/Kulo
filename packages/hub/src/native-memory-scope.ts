@@ -102,7 +102,13 @@ function verifiedApiPairs(entries: readonly EntryRecord[], key: string, project:
 // After revocation, a fresh client can only replay the contiguous suffix with proof of the new scope.
 // Keep the current input for private-turn classification even before there is a first trusted reply.
 export function memoryScopedHistory(entries: readonly EntryRecord[], currentIds: readonly number[], key?: string, project: string | null = null) {
-  if (!key) return entries;
+  if (!key) {
+    return entries.filter((e) => {
+      if (e.kind !== "kulo.content_publication") return true;
+      const d = asRecord(e.data);
+      return Boolean(d && !d.privateContext && !d.excludeFromMemory && (d.projectScope ?? null) === project);
+    });
+  }
   const pairs = verifiedApiPairs(entries, key, project);
   const lastInvalid = entries.findLastIndex((e) => AssistantEntry.is(e) && asRecord(e.data)?.memoryScope !== key);
   const start = entries.findIndex((e, i) => i > lastInvalid && AssistantEntry.is(e) && asRecord(e.data)?.memoryScope === key);

@@ -7,6 +7,7 @@ import type { AssistantLedger, SorterRecipient, StoredAssistantDigest, StoredAss
 import { addRecoveredMatches, admitRules, claimEvents, dispatchRecipients, eventReceiptKeys, sameDispatchRule } from "./assistant-delivery.js";
 import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
+import { cancelProactiveDeliveriesForDeletedEventsInTx } from "./proactive-delivery.js";
 import * as S from "./assistant-state.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -532,13 +533,18 @@ export class AssistantCoordinator {
   async forgetEvents(eventIds: readonly string[]) {
     if (!eventIds.length) return;
     const removed = new Set(eventIds);
-    await this.#commitItems((doc) => {
+    await this.#commitItems(async (doc, ts, tx) => {
       const stale = new Set(Object.values(doc.situations ?? {}).filter((s) =>
         s.eventIds?.some((id) => removed.has(id)) || (s.promiseEventId && removed.has(s.promiseEventId))).map((s) => s.id));
-      if (!stale.size) return null;
-      doc.items = doc.items.filter((item) => !stale.has(item.situationId));
-      for (const id of stale) delete doc.situations[id];
-      doc.assistantRevision++;
+      const cancelledDeliveries = await cancelProactiveDeliveriesForDeletedEventsInTx(tx, {
+        eventIds, situationIds: stale, now: ts,
+      });
+      if (!stale.size && !cancelledDeliveries) return null;
+      if (stale.size) {
+        doc.items = doc.items.filter((item) => !stale.has(item.situationId));
+        for (const id of stale) delete doc.situations[id];
+        doc.assistantRevision++;
+      }
       return true;
     });
   }
@@ -592,8 +598,11 @@ export class AssistantCoordinator {
         const sit = live && doc.situations[live.situationId];
         if (!live || !sit || !S.isAssistantAppActive(doc, live.sourceApp)) continue;
         let changed = false;
+        let allSettled = true;
         for (const ev of out) {
           if (!matchesOutgoing(live, sit, ev) || ev.occurredAt < (sit.repliedAt ?? 0) || ev.id === sit.promiseEventId) continue;
+          const anchorOutcome = S.settleOutgoingAnchorsForSituation(sit, ev);
+          if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
           sit.repliedAt = ev.occurredAt;
           changed = true;
           const intent = S.classifyOutgoingReplyIntent(ev.body);
@@ -605,29 +614,51 @@ export class AssistantCoordinator {
             live.updatedAt = ts;
             live.revision++;
             doc.assistantRevision++;
-          } else if (intent === "complete") sit.completedAt = ev.occurredAt;
+            allSettled = false;
+          } else {
+            if (intent === "complete") sit.completedAt = ev.occurredAt;
+            S.applyOutgoingAnchorSettlement(sit, anchorOutcome, live);
+            if (!anchorOutcome.settledAll) {
+              allSettled = false;
+              live.updatedAt = ts;
+              live.revision++;
+              doc.assistantRevision++;
+            }
+          }
         }
         if (!changed) continue;
-        if (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt) S.resolveAssistantItemInDoc(doc, (i) => i.id === id, ts);
+        if (allSettled && (!sit.incomingMessageIds || sit.incomingMessageIds.length === 0)
+            && (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt)) {
+          S.resolveAssistantItemInDoc(doc, (i) => i.id === id, ts);
+        }
         n++;
       }
       for (const sitId of cardlessSitIds) {
         const sit = doc.situations[sitId];
         if (!sit || sit.status !== "open" || doc.items.some((i) => i.situationId === sitId) || !S.isAssistantAppActive(doc, sit.sourceApp)) continue;
         let changed = false;
+        let allSettled = true;
         for (const ev of out) {
           const syn = { kind: "alert" as const, sourceApp: sit.sourceApp, title: sit.title, updatedAt: sit.updatedAt, matterIdentity: sit.matterIdentity };
           if (!matchesOutgoing(syn, sit, ev) || ev.occurredAt < (sit.repliedAt ?? 0) || ev.id === sit.promiseEventId) continue;
+          const anchorOutcome = S.settleOutgoingAnchorsForSituation(sit, ev);
+          if (!anchorOutcome.settledAll && !anchorOutcome.matchedAnchor) continue;
           sit.repliedAt = ev.occurredAt;
           changed = true;
           const intent = S.classifyOutgoingReplyIntent(ev.body);
           if (intent === "promise") {
             sit.promisedAt = ev.occurredAt;
             sit.promiseEventId = ev.id;
-          } else if (intent === "complete") sit.completedAt = ev.occurredAt;
+            allSettled = false;
+          } else {
+            if (intent === "complete") sit.completedAt = ev.occurredAt;
+            S.applyOutgoingAnchorSettlement(sit, anchorOutcome);
+            if (!anchorOutcome.settledAll) allSettled = false;
+          }
         }
         if (!changed) continue;
-        if (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt) {
+        if (allSettled && (!sit.incomingMessageIds || sit.incomingMessageIds.length === 0)
+            && (!sit.promisedAt || (sit.completedAt ?? 0) >= sit.promisedAt)) {
           sit.status = "resolved";
           sit.updatedAt = ts;
         }

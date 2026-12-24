@@ -262,6 +262,7 @@ export interface ProactiveWakeHost {
   recordSelfNotification?(body: string | undefined): void;
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
   isRelayInFlight?: (convId: number, requestId: string) => boolean;
+  verifySourceEvents?: (ids: readonly string[], versions?: Readonly<Record<string, string>>) => Promise<boolean>;
   now?: () => number; cooldownMs?: number; fallbackTimeoutMs?: number; postDoneGraceMs?: number;
 }
 export interface ExecuteProactiveWakeInput {
@@ -557,13 +558,19 @@ export class AssistantProactiveWakeService {
           const recKey = proactiveDeliveryKey(wakeId, reqTopic, generation);
           const authEpoch = computeProactiveAuthEpoch(doc, state, reqTopic, d.appId);
           const notificationId = `asst-wake-comp:${wakeId}:${generation}`;
+          const validSourceEventIds = input.events.map((e) => e.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+          const sourceEventIds = validSourceEventIds.length ? validSourceEventIds : undefined;
+          const versionPairs = input.events
+            .filter((e) => typeof e.id === "string" && e.id.length > 0 && typeof e.eventVersion === "string" && e.eventVersion.length > 0)
+            .map((e) => [e.id, e.eventVersion] as const);
+          const sourceEventVersions = versionPairs.length ? Object.fromEntries(versionPairs) : undefined;
           if (paused || failedInbox) {
             await settleEventReceipts(tx, input.receiptKeys, ts, ruleIds, wakeId);
             await admitProactiveDeliveryInTx(tx, {
               wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
               sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
               isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-              preExistingOwed, ruleIds, ruleVersions, authEpoch, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
+              preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, receiptKeys: input.receiptKeys, requestId: `kulo:assistant-wake:${wakeId}`,
               reviewOutcome: "blocked", disposition: "deliver",
               deliveryStatus: track === "requested" ? "owed" : "published",
               notificationPending: true, notificationId,
@@ -591,7 +598,7 @@ export class AssistantProactiveWakeService {
             wakeId, target: reqTopic, conversationId: convId, generation, track, situationId: sitId, situationKey: input.situationKey,
             sourceApp: d.appId, sourceLabel: d.appLabel, title: notif.title, summary: notif.summary,
             isCritical: input.isCritical || undefined, privateContext: isPriv || undefined, skipAssistantCard: input.skipAssistantCard || undefined,
-            preExistingOwed, ruleIds, ruleVersions, authEpoch, receiptKeys: input.receiptKeys,
+            preExistingOwed, ruleIds, ruleVersions, authEpoch, sourceEventIds, sourceEventVersions, receiptKeys: input.receiptKeys,
             submissionId: submissionId !== undefined ? Number(submissionId) : undefined,
             requestId: `kulo:assistant-wake:${wakeId}`, contextOnly: contextOnly || undefined,
             ...(submissionId === undefined ? {
@@ -759,7 +766,8 @@ export class AssistantProactiveWakeService {
   ): Promise<void> {
     if (this.#closed) return;
     const res = await commitProactiveWakeFailureOrCompensation(this.#host.harness, {
-      ...p, situationId: p.notif.situationId, title: p.notif.title, summary: p.notif.summary, now: () => this.#now(),
+      ...p, situationId: p.notif.situationId, title: p.notif.title, summary: p.notif.summary,
+      verifySourceEvents: this.#host.verifySourceEvents, now: () => this.#now(),
     }, ctx);
     if (!res.shouldNotify || this.#closed) return;
     if (res.itemsChanged) this.#host.onItemsChanged(res.itemsChanged.revision, res.itemsChanged.items);

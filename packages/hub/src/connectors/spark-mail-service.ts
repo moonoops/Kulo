@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import type {
-  AssistantPendingActionBinding, ConnectorCallRequest, ConnectorCallResult, EnvNodeDescriptor, SparkConnectorSnapshot,
+import {
+  SPARK_VERIFIED_BINDING_CAPABILITY,
+  type AssistantPendingActionBinding, type ConnectorCallRequest, type ConnectorCallResult, type EnvNodeDescriptor, type SparkConnectorSnapshot,
 } from "@kulo/protocol";
 import { asRecord, compact } from "../core/validation.js";
 
 const SPARK_PRE_DISPATCH_CODES = new Set([
   "spark_unavailable", "spark_disabled", "invalid_request", "env_unavailable", "env_offline", "connectors_unsupported",
+  "spark_binding_unsupported",
   "send_failed", "spark_cli_not_installed", "invalid_params", "unsupported_driver", "ENOENT", "EACCES",
   "binding_missing", "binding_mismatch", "account_binding_unverified", "spark_multi_account_ambiguous",
   "thread_not_found", "thread_binding_mismatch", "thread_account_unverified",
@@ -177,6 +179,12 @@ export class SparkMailService {
       return {
         ok: false, code: "env_offline", envId: targetEnvId, preDispatch: true,
         error: `确认卡绑定的目标设备（${targetEnvId}）当前离线，拒绝静默切换到其他在线设备。`,
+      };
+    }
+    if (exactEnv.kind !== "local" && !exactEnv.capabilities?.includes(SPARK_VERIFIED_BINDING_CAPABILITY)) {
+      return {
+        ok: false, code: "spark_binding_unsupported", envId: targetEnvId, preDispatch: true,
+        error: `目标设备（${exactEnv.name}）客户端版本过旧，未声明 Spark 账号与线索强校验能力，已拒绝创建草稿。`,
       };
     }
     const expectedAccountId = binding?.accountId?.trim().toLowerCase();

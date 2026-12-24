@@ -212,25 +212,27 @@ async function resolveOngoingTaskTargetInTx(tx: Pick<Tx, "doc">, taskId: string)
 export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kind: "evolver" | "background" }>, cid: number) {
   if (d.kind === "create" && d.plan.boundConversationId === cid && !d.plan.evolverId) {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);
-    if (expectedEpoch) {
-      await hub.harness.commit(async (tx) => {
-        const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
-        const tp = st.topics?.[d.plan.topicId];
-        if (!tp || tp.conversationId !== cid || tp.deletedAt || tp.archived || tp.archivedFromRoot) {
-          throw planError("原会话已变化。");
+    const verifyCreateInTx = expectedEpoch
+      ? async (tx: Tx) => {
+          const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+          const tp = st.topics?.[d.plan.topicId];
+          if (!tp || tp.conversationId !== cid || tp.deletedAt || tp.archived || tp.archivedFromRoot) {
+            throw planError("原会话已变化。");
+          }
+          const caller = resolveScheduleCallerFromState(st, { conversationId: cid, topicId: d.plan.topicId, isAutomaticTurn: false });
+          if (!isWorkspaceAgentEnabled(st, caller.callerId)) throw planError("发起人授权已变更。");
+          if (computeScheduleTargetAuthEpoch(st, asst, caller, [d.plan.topicId]) !== expectedEpoch) {
+            throw planError("计划所属会话或成员授权代次已变更，请重新发起确认。");
+          }
         }
-        const caller = resolveScheduleCallerFromState(st, { conversationId: cid, topicId: d.plan.topicId, isAutomaticTurn: false });
-        if (!isWorkspaceAgentEnabled(st, caller.callerId)) throw planError("发起人授权已变更。");
-        const liveEpoch = computeScheduleTargetAuthEpoch(st, asst, caller, [d.plan.topicId]);
-        if (liveEpoch !== expectedEpoch) throw planError("计划所属会话或成员授权代次已变更，请重新发起确认。");
-      }, BG);
-    }
-    const saved = await hub.ongoingTasks.createApproved(d.plan, d);
+      : undefined;
+    const saved = await hub.ongoingTasks.createApproved(d.plan, d, verifyCreateInTx);
     return "已登记 " + saved.title;
   }
   if (d.kind === "change") {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);
-    await hub.harness.commit(async (tx) => {
+    let verifiedTitle = d.change.id;
+    await hub.ongoingTasks.act(d.change, async (tx) => {
       const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
       const tp = st.topics?.[d.origin];
       if (st.conversationToTopic?.[String(cid)] !== d.origin || !tp || tp.conversationId !== cid || tp.deletedAt || tp.archived || tp.archivedFromRoot) {
@@ -247,15 +249,19 @@ export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kin
       if (expectedEpoch && computeScheduleTargetAuthEpoch(st, asst, caller, [target.topicId]) !== expectedEpoch) {
         throw planError("目标计划授权代次已变化，请重新查询后再确认。");
       }
-    }, BG);
-    const current = (await hub.ongoingTasks.list()).tasks.find(t => t.id === d.change.id);
-    if (!current) throw planError("无法核实任务授权。");
-    await hub.ongoingTasks.act(d.change);
-    return "已更新 " + current.title;
+      if (d.change.id.startsWith("checkin:")) {
+        verifiedTitle = (await tx.doc(KuloMainCheckinsDoc)).checkins[d.change.id.slice("checkin:".length)]?.title ?? verifiedTitle;
+      } else if (d.change.id.startsWith("watch:")) {
+        verifiedTitle = asst.watchRules?.find((w) => w.id === d.change.id.slice("watch:".length))?.label ?? verifiedTitle;
+      } else if (d.change.id.startsWith("ticket:")) {
+        verifiedTitle = st.tickets[d.change.id.slice("ticket:".length)]?.title ?? verifiedTitle;
+      }
+    });
+    return "已更新 " + verifiedTitle;
   }
   if (d.kind === "pause") {
     const expectedEpoch = readScheduleDecisionAuthEpoch(d);
-    await hub.harness.commit(async (tx) => {
+    await hub.ongoingTasks.pauseUntil(d.changes, d.until, async (tx) => {
       const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
       const direct = d.caller === "kulo" ? "root" : st.workspaceAgents?.[d.caller]?.topicId;
       const tp = st.topics?.[d.origin];
@@ -277,8 +283,7 @@ export async function approveService(hub: HubRuntime, d: Exclude<Decision, { kin
       if (expectedEpoch && computeScheduleTargetAuthEpoch(st, asst, caller, targetTopics) !== expectedEpoch) {
         throw planError("部分计划的会话授权代次已变化，请重新核对。");
       }
-    }, BG);
-    await hub.ongoingTasks.pauseUntil(d.changes, d.until);
+    });
     return `已暂时停用 ${d.changes.length} 项计划`;
   }
   if (d.kind === "feedback") {

@@ -27,6 +27,7 @@ import { captureDelegation } from "./ticket-delegation.js";
 import { bindDispatchedAttachments, isWinPath, pathApiFor, setTicketExecModeInTx, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
 import type { KuloUploadStore } from "./uploads.js";
 import {
+  doesReplyReferenceTicket,
   freezeTicketAcceptance,
   isDeferredReviewReply,
   isTicketDeliverablePublished,
@@ -166,9 +167,11 @@ export function sequentialStageCommandId(
   sourceEntryId: number,
   memberId: string,
   priorRunEpoch = 1,
+  lineageKey?: string,
 ): string {
   const base = `relay-advance:${originConvId}:${sourceEntryId}:${memberId}`;
-  return priorRunEpoch > 1 ? `${base}:e${priorRunEpoch}` : base;
+  const epochPart = priorRunEpoch > 1 ? `:e${priorRunEpoch}` : "";
+  return lineageKey ? `${base}${epochPart}:${lineageKey}` : `${base}${epochPart}`;
 }
 
 export async function inspectNextSequentialStageInTx(
@@ -242,15 +245,61 @@ export async function prepareSequentialAssignmentAdvanceInTx(
     }
 
     const nextMemberId = stepIds[idx + 1]!;
-    const claimId = sequentialStageCommandId(cid, m.sourceEntryId, nextMemberId, current.runEpoch);
-    const staleNextTickets = sameRequest(st, cid, m).filter((t) =>
+    const hasUpstreamChain = Boolean(m.prerequisites?.length);
+    const lineageKey = hasUpstreamChain
+      ? canonicalFingerprint({
+          ticketId: current.id,
+          runEpoch: current.runEpoch,
+          relayKey,
+          prerequisites: (m.prerequisites ?? []).map((p) => ({ ticketId: p.ticketId, runEpoch: p.runEpoch, key: p.key })),
+        }).slice(0, 12)
+      : undefined;
+    const claimId = sequentialStageCommandId(cid, m.sourceEntryId, nextMemberId, current.runEpoch, lineageKey);
+
+    // Collect all downstream stages (idx + 1 .. end) whose prerequisites no longer match the current predecessor lineage.
+    const requestTickets = sameRequest(st, cid, m);
+    const stepIndexOf = (t: Ticket) => (t.memberExecution ? stepIds.indexOf(t.memberExecution.memberId) : -1);
+    const staleIds = new Set<string>();
+    const matchesCurrentStep = (t: Ticket) => {
+      const refs = t.memberExecution?.prerequisites ?? [];
+      const curRef = refs.find((r) => r.ticketId === current.id);
+      if (curRef) return curRef.runEpoch === current.runEpoch && curRef.key === relayKey;
+      // Downstream ticket created from an older ticket of the same stage member (e.g. B1 -> C1 while current is B2)
+      return !refs.some((r) => {
+        const refT = st.tickets[r.ticketId];
+        return refT && refT.memberExecution?.memberId === m.memberId && refT.id !== current.id;
+      });
+    };
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const tk of requestTickets) {
+        if (staleIds.has(tk.id) || stepIndexOf(tk) <= idx) continue;
+        const refs = tk.memberExecution?.prerequisites ?? [];
+        const hasDeadOrStalePrereq = refs.some((r) => staleIds.has(r.ticketId) || st.tickets[r.ticketId]?.status === "closed");
+        const directMismatch = stepIndexOf(tk) === idx + 1 && !matchesCurrentStep(tk);
+        const indirectMismatch = !matchesCurrentStep(tk);
+        if (hasDeadOrStalePrereq || directMismatch || indirectMismatch) {
+          staleIds.add(tk.id);
+          grew = true;
+        }
+      }
+    }
+    const staleNextTickets = requestTickets.filter((t) => staleIds.has(t.id));
+    const activeExisting = requestTickets.find((t) =>
       t.memberExecution?.memberId === nextMemberId
-      && (t.memberExecution.prerequisites?.some((ref) => ref.ticketId === current.id && ref.runEpoch < current.runEpoch) ?? false),
+      && !staleIds.has(t.id)
+      && t.status !== "closed"
+      && (t.memberExecution.prerequisites?.some((ref) =>
+        ref.ticketId === current.id && ref.runEpoch === current.runEpoch && ref.key === relayKey) ?? false),
     );
-    const staleIds = new Set(staleNextTickets.map((t) => t.id));
-    const activeExisting = sameRequest(st, cid, m).find((t) => t.memberExecution?.memberId === nextMemberId && !staleIds.has(t.id));
     const indexedId = st.commandIndex[claimId] ?? st.processedCommands?.[claimId]?.ticketId;
-    const existingId = (indexedId && !staleIds.has(indexedId) ? indexedId : undefined) ?? activeExisting?.id;
+    const indexedTicket = indexedId ? st.tickets[indexedId] : undefined;
+    const validIndexedId = indexedTicket && !staleIds.has(indexedTicket.id) && indexedTicket.status !== "closed"
+      && matchesCurrentStep(indexedTicket)
+      ? indexedTicket.id
+      : undefined;
+    const existingId = validIndexedId ?? activeExisting?.id;
     if (existingId) return { kind: "already_claimed", ticketId: existingId };
 
     if (!isVerificationAcceptedForCurrentTicket(current)) {
@@ -471,13 +520,22 @@ export async function prepareSequentialAssignmentAdvanceInTx(
         const abortedTaskIds: number[] = [];
         for (const stale of staleNextTickets) {
           const liveStale = st.tickets[stale.id];
-          if (!liveStale || liveStale.status === "closed") continue;
+          if (!liveStale) continue;
+          for (const [cmdKey, mappedId] of Object.entries(st.commandIndex)) {
+            if (mappedId === liveStale.id) delete st.commandIndex[cmdKey];
+          }
+          if (st.processedCommands) {
+            for (const [cmdKey, rec] of Object.entries(st.processedCommands)) {
+              if (rec.ticketId === liveStale.id) delete st.processedCommands[cmdKey];
+            }
+          }
+          if (liveStale.status === "closed") continue;
           if (liveStale.activeTaskId !== undefined) {
             abortedTaskIds.push(liveStale.activeTaskId);
             delete liveStale.activeTaskId;
           }
           transitionTicketStatus(liveStale, "closed", now);
-          liveStale.closure = { kind: "obsolete", reason: "前序阶段已返工进入新轮次，旧阶段认领已作废", at: now };
+          liveStale.closure = { kind: "obsolete", reason: "前序阶段已返工进入新轮次，旧下游阶段认领已递归作废", at: now };
           liveStale.updatedAt = now;
         }
         const worker = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -580,17 +638,42 @@ export async function settleConversationTicketDeliveries(
     }
     const page = await tx.scanEntries({ conversationId: conversationId as ConversationId, order: "descending" }, 80);
     const entriesAsc = [...page.items].reverse();
-    const visiblePubs: Array<{ id: number; kind: "assistant" | "publication"; text?: string; relayIds: ReadonlySet<string> }> = [];
+    type VisiblePub = {
+      id: number; kind: "assistant" | "publication"; text?: string;
+      relayIds: ReadonlySet<string>; projectScope?: string | null;
+      turnStartId: number; turnToolTexts: string[];
+    };
+    const visiblePubs: VisiblePub[] = [];
+    let lastFinalAsstId = 0;
+    let curTurnToolTexts: string[] = [];
     for (const e of entriesAsc) {
+      if (ToolResultEntry.is(e)) {
+        curTurnToolTexts.push(JSON.stringify(e.data ?? "") + JSON.stringify(e.model ?? ""));
+        continue;
+      }
       const text = extractVisibleAssistantText(e);
       if (text !== undefined) {
-        const rawIds = asRecord(e.data)?.relayRequestIds;
+        const data = asRecord(e.data);
+        const rawIds = data?.relayRequestIds;
         const relayIds = new Set<string>(Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : []);
-        visiblePubs.push({ id: Number(e.id), kind: "assistant", text, relayIds });
+        const rawProj = data?.projectScope;
+        const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
+        visiblePubs.push({
+          id: Number(e.id), kind: "assistant", text, relayIds, projectScope: pScope,
+          turnStartId: lastFinalAsstId, turnToolTexts: curTurnToolTexts,
+        });
+        lastFinalAsstId = Number(e.id);
+        curTurnToolTexts = [];
       } else if (e.kind === "kulo.content_publication") {
-        const src = asRecord(asRecord(e.data)?.source);
+        const data = asRecord(e.data);
+        const src = asRecord(data?.source);
         if (Number(src?.conversationId) === conversationId && typeof src?.callId === "string" && src.callId.trim()) {
-          visiblePubs.push({ id: Number(e.id), kind: "publication", relayIds: new Set() });
+          const rawProj = data?.projectScope;
+          const pScope = rawProj === null ? null : typeof rawProj === "string" ? rawProj : undefined;
+          visiblePubs.push({
+            id: Number(e.id), kind: "publication", relayIds: new Set(), projectScope: pScope,
+            turnStartId: lastFinalAsstId, turnToolTexts: [...curTurnToolTexts],
+          });
         }
       }
     }
@@ -619,6 +702,9 @@ export async function settleConversationTicketDeliveries(
       const isInline = receipt.state === "inline" && t.deliveryClaim === "claimed_inline";
       if (receipt.state !== "submitted" && !isInline) continue;
 
+      const expectedProjScope = t.originProjectId ?? null;
+      const scopeOk = (p: VisiblePub) => p.projectScope === undefined || p.projectScope === expectedProjScope;
+
       let anchorId: number | undefined;
       if (isInline) {
         for (const e of entriesAsc) {
@@ -639,30 +725,68 @@ export async function settleConversationTicketDeliveries(
         }
       }
 
-      const matchingPub = [...visiblePubs].reverse().find((p) =>
-        p.relayIds.has(reqId) || (anchorId !== undefined && p.id > anchorId),
-      );
-      if (!matchingPub) continue;
-
-      if (matchingPub.kind === "assistant" && matchingPub.text) {
-        if (!isInline) {
-          const prevRev = t.delegation?.review?.runEpoch;
-          const prevVerdict = t.verification?.verdict;
-          await recordAssistantReview(tx, conversationId, reqId, matchingPub.text);
-          if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
-        } else if (t.delegation?.review?.runEpoch !== t.runEpoch) {
-          t.delegation!.review = { runEpoch: t.runEpoch, at: now };
-          changed = true;
-        }
-        if (isDeferredReviewReply(matchingPub.text)) continue;
-      }
-
+      // Already-published tickets must NEVER be re-evaluated or revoked by unrelated later replies!
       if (!isTicketDeliverablePublished(t)) {
-        const pubRef = `entry:${conversationId}:${matchingPub.id}`;
-        const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, pubRef, matchingPub.text);
-        if (rec) {
-          deliveredIds.push(t.id);
-          changed = true;
+        // 1. Direct bound turn (explicit relayRequestIds match, or anchor lies inside THIS turn's window)
+        let matchingPub = [...visiblePubs].reverse().find((p) =>
+          scopeOk(p) && (
+            p.relayIds.has(reqId)
+            || (anchorId !== undefined && p.turnStartId < anchorId && anchorId < p.id)
+          ),
+        );
+        let fromDirectTurn = Boolean(matchingPub);
+
+        // 2. If direct turn was deferred ("稍后再看"), only accept a later turn that explicitly references this ticket & matches projectScope
+        if (!matchingPub || (matchingPub.kind === "assistant" && isDeferredReviewReply(matchingPub.text))) {
+          if (matchingPub?.kind === "assistant" && matchingPub.text && !isInline) {
+            const prevRev = t.delegation?.review?.runEpoch;
+            const prevVerdict = t.verification?.verdict;
+            await recordAssistantReview(tx, conversationId, reqId, matchingPub.text);
+            if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
+          }
+          const followUp = [...visiblePubs].reverse().find((p) =>
+            scopeOk(p)
+            && anchorId !== undefined
+            && p.id > anchorId
+            && p.kind === "assistant"
+            && !isDeferredReviewReply(p.text)
+            && (p.turnToolTexts.some((txt) => txt.includes(t.id)) || doesReplyReferenceTicket(p.text, t)),
+          );
+          if (followUp) {
+            matchingPub = followUp;
+            fromDirectTurn = false;
+          } else if (matchingPub?.kind === "assistant" && isDeferredReviewReply(matchingPub.text)) {
+            matchingPub = undefined;
+          }
+        }
+
+        if (matchingPub) {
+          if (matchingPub.kind === "assistant" && matchingPub.text) {
+            if (!isInline && fromDirectTurn) {
+              const prevRev = t.delegation?.review?.runEpoch;
+              const prevVerdict = t.verification?.verdict;
+              await recordAssistantReview(tx, conversationId, reqId, matchingPub.text);
+              if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
+            } else if (t.delegation?.review?.runEpoch !== t.runEpoch) {
+              t.delegation!.review = { runEpoch: t.runEpoch, at: now };
+              changed = true;
+            }
+            if (!isDeferredReviewReply(matchingPub.text)) {
+              const pubRef = `entry:${conversationId}:${matchingPub.id}`;
+              const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, pubRef, matchingPub.text);
+              if (rec) {
+                deliveredIds.push(t.id);
+                changed = true;
+              }
+            }
+          } else {
+            const pubRef = `entry:${conversationId}:${matchingPub.id}`;
+            const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, pubRef);
+            if (rec) {
+              deliveredIds.push(t.id);
+              changed = true;
+            }
+          }
         }
       }
 

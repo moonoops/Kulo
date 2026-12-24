@@ -174,6 +174,7 @@ export async function commitProactiveWakeFailureOrCompensation(
     receiptKeys?: readonly string[]; ruleIds: readonly string[];
     reviewOutcome: "failed" | "uncertain"; reason: string; wakeEntryId?: number;
     skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
+    verifySourceEvents?: (ids: readonly string[], versions?: Readonly<Record<string, string>>) => Promise<boolean>;
     ensureCardOnRecovery?: { situationKey: string; sourceApp: string; sourceLabel: string };
     now: () => number;
   },
@@ -184,11 +185,33 @@ export async function commitProactiveWakeFailureOrCompensation(
       const ts = p.now();
       await settleProactiveDeliveryInTx(tx, p.recKey, {
         reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: p.reviewOutcome,
-        outcomeReason: p.reason, wakeEntryId: p.wakeEntryId, now: ts,
+        outcomeReason: p.reason, notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
       });
       await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
     }, ctx);
     return { shouldNotify: false };
+  }
+  if (p.verifySourceEvents) {
+    const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
+    if (preRec?.sourceEventIds?.length) {
+      const eventsOk = await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions).catch(() => false);
+      if (!eventsOk) {
+        await harness.commit(async (tx) => {
+          const ts = p.now();
+          const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+          if (cur) {
+            cur.title = "[已删除]";
+            cur.summary = "";
+          }
+          await settleProactiveDeliveryInTx(tx, p.recKey, {
+            reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
+            outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
+          });
+          await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
+        }, ctx);
+        return { shouldNotify: false };
+      }
+    }
   }
   if (p.allowCompensation && !(await p.allowCompensation().catch(() => false))) {
     await harness.commit(async (tx) => {

@@ -36,9 +36,9 @@ export class OngoingTasks {
     return this.host.harness.commit(async (tx) => ({ tasks: (await taskRows(tx, this.host, Date.now())).map((r) => r.view) }), BG);
   }
 
-  async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings) {
+  async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings, verifyInTx?: (tx: Tx) => Promise<void>) {
     if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
-    const id = await this.host.scheduler.createApproved(input, expected);
+    const id = await this.host.scheduler.createApproved(input, expected, BG, verifyInTx);
     const row = await this.host.harness.commit(async tx => (await taskRows(tx, this.host, Date.now(), "checkin:" + id))[0]?.view, BG);
     if (!row) throw missing();
     await this.host.changed();
@@ -74,12 +74,13 @@ export class OngoingTasks {
     }, BG);
   }
 
-  async act(raw: unknown) {
+  async act(raw: unknown, verifyInTx?: (tx: Tx) => Promise<void>) {
     const parsed = OngoingTaskActionInputSchema.safeParse(raw);
     if (!parsed.success) throw new KuloHttpError(400, "invalid_plan_action", "请选择有效的操作、版本和时间。");
     const input = parsed.data;
     const effect = await this.host.harness.commit(async (tx) => {
       if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
+      if (verifyInTx) await verifyInTx(tx);
       const now = Date.now();
       const [row] = await taskRows(tx, this.host, now, input.id);
       if (!row) throw missing();
@@ -94,11 +95,12 @@ export class OngoingTasks {
 
   /** Approve exactly the selected versions together. A stale selection
    * cannot leave a partially paused set of plans. */
-  async pauseUntil(changes: readonly { id: string; version: string }[], until: number) {
+  async pauseUntil(changes: readonly { id: string; version: string }[], until: number, verifyInTx?: (tx: Tx) => Promise<void>) {
     const parsed = OngoingPauseUntilSchema.safeParse({ changes, until });
     if (!parsed.success) throw planError("请选择要暂停的计划及期限。");
     const effects = await this.host.harness.commit(async tx => {
       if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
+      if (verifyInTx) await verifyInTx(tx);
       const now = Date.now();
       if (until <= now) throw planError("请选择未来的恢复时间。");
       const rows = new Map((await taskRows(tx, this.host, now)).map(r => [r.view.id, r]));

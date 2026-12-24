@@ -1,3 +1,5 @@
+import type { Context } from "@earendil-works/chord/context";
+import type * as D from "@earendil-works/pi-durable";
 import type { MainBrainEffectiveCapabilityHints, MainBrainToolHandler } from "@kulo/env";
 import type * as P from "@kulo/protocol";
 import type { ChatMessageSource } from "./chat-submissions.js";
@@ -89,6 +91,120 @@ export function absorbMeta(a: ActiveTurn, s: QueuedTurn): number | undefined {
   return added;
 }
 
+export async function scanMainBrainDeltaEntries(input: {
+  conv: D.Conversation;
+  cid: number;
+  tail: boolean;
+  sameClient: boolean;
+  prev?: Readonly<P.MainBrainSessionBinding>;
+  projectScope: string | undefined;
+  memoryScope: string | undefined;
+  inputEntryIds: readonly number[];
+  consumedPubRefsSet: ReadonlySet<string>;
+  isPublicationEntry: (e: D.EntryRecord) => boolean;
+  applyMemoryScope: (entries: readonly D.EntryRecord[], inputIds: readonly number[], memScope?: string, projScope?: string | null) => readonly D.EntryRecord[];
+  ctx: Context;
+}): Promise<{
+  pageEntries: readonly D.EntryRecord[];
+  scannedThroughEntryId?: number;
+  verifiedNoForegroundThroughId?: number;
+  unscannedForegroundMinId?: number;
+  unscannedPublicationMinId?: number;
+}> {
+  const { conv, cid, tail, sameClient, prev, projectScope, memoryScope, inputEntryIds, consumedPubRefsSet, isPublicationEntry, applyMemoryScope, ctx } = input;
+  const MAX_SCAN_PUBS = 32;
+  const prevPubThrough = sameClient ? (prev?.consumedPublicationThroughEntryId ?? 0) : 0;
+  let scannedThroughEntryId: number | undefined;
+  let verifiedNoForegroundThroughId: number | undefined;
+  let unscannedForegroundMinId: number | undefined;
+  let unscannedPublicationMinId: number | undefined;
+
+  if (tail) {
+    const page = await conv.entries({ order: "descending" }, 16, undefined, ctx);
+    const tailAsc = [...page.items].reverse();
+    const sameProj = !prev || prev.projectScope === projectScope;
+    const unreadMap = new Map<number, D.EntryRecord>();
+    if (sameProj && prev?.syncedThroughEntryId !== undefined) {
+      let uCur: D.Cursor | undefined;
+      let pubsAdded = 0;
+      for (let pIdx = 0; pIdx < 16; pIdx++) {
+        const up = await conv.entries({ minEntryId: (prev.syncedThroughEntryId + 1) as D.EntryId, order: "ascending" }, 64, uCur, ctx);
+        for (const e of up.items) {
+          const eid = Number(e.id);
+          if (isPublicationEntry(e)) {
+            if (pubsAdded < MAX_SCAN_PUBS) { unreadMap.set(eid, e); pubsAdded++; }
+            else unscannedPublicationMinId ??= eid;
+          } else unreadMap.set(eid, e);
+        }
+        if (!up.next) break;
+        uCur = up.next;
+        if (pIdx === 15 && up.items.length) unscannedForegroundMinId = Number(up.items.at(-1)!.id) + 1;
+      }
+    }
+    for (const e of tailAsc) unreadMap.set(Number(e.id), e);
+    const mergedAsc = [...unreadMap.entries()].sort((x, y) => x[0] - y[0]).map(([, e]) => e);
+    const visible = !sameProj ? tailAsc.filter((e) => inputEntryIds.includes(Number(e.id))) : mergedAsc;
+    return {
+      pageEntries: applyMemoryScope(visible, inputEntryIds, memoryScope, projectScope ?? null),
+      scannedThroughEntryId: visible.length ? Number(visible.at(-1)!.id) : undefined,
+      unscannedForegroundMinId,
+      unscannedPublicationMinId,
+    };
+  }
+
+  const fgMinId = prev!.syncedThroughEntryId! + 1;
+  const pubMinId = prevPubThrough + 1;
+  const collectedById = new Map<number, D.EntryRecord>();
+  let collectedPubs = 0;
+  if (pubMinId < fgMinId && (!prev || prev.projectScope === projectScope)) {
+    const pubMax = (fgMinId - 1) as D.EntryId;
+    let pCur: D.Cursor | undefined;
+    for (let pIdx = 0; pIdx < 8; pIdx++) {
+      const p = await conv.entries({ minEntryId: pubMinId as D.EntryId, maxEntryId: pubMax, order: "ascending" }, 64, pCur, ctx);
+      for (const e of p.items) {
+        if (!isPublicationEntry(e)) continue;
+        const eid = Number(e.id);
+        if (consumedPubRefsSet.has(`pub:${cid}:${eid}`)) continue;
+        if (collectedPubs < MAX_SCAN_PUBS) { collectedById.set(eid, e); collectedPubs++; }
+        else { unscannedPublicationMinId ??= eid; break; }
+      }
+      if (unscannedPublicationMinId !== undefined || !p.next) break;
+      pCur = p.next;
+      if (pIdx === 7 && p.items.length) unscannedPublicationMinId ??= Number(p.items.at(-1)!.id) + 1;
+    }
+  }
+  let fCur: D.Cursor | undefined;
+  let hasMoreFg = false;
+  let lastFgId = prev!.syncedThroughEntryId!;
+  let sawAnyFgNonBg = false;
+  for (let pIdx = 0; pIdx < 16; pIdx++) {
+    const p = await conv.entries({ minEntryId: fgMinId as D.EntryId, order: "ascending" }, 64, fCur, ctx);
+    for (const e of p.items) {
+      const eid = Number(e.id);
+      lastFgId = Math.max(lastFgId, eid);
+      if (isPublicationEntry(e)) {
+        if (consumedPubRefsSet.has(`pub:${cid}:${eid}`)) continue;
+        if (collectedPubs < MAX_SCAN_PUBS) { collectedById.set(eid, e); collectedPubs++; }
+        else unscannedPublicationMinId ??= eid;
+      } else {
+        sawAnyFgNonBg = true;
+        collectedById.set(eid, e);
+      }
+    }
+    if (!p.next) break;
+    fCur = p.next;
+    if (pIdx === 15) hasMoreFg = true;
+  }
+  scannedThroughEntryId = lastFgId;
+  if (hasMoreFg) unscannedForegroundMinId = lastFgId + 1;
+  if (!sawAnyFgNonBg && lastFgId > prev!.syncedThroughEntryId!) verifiedNoForegroundThroughId = lastFgId;
+  const combined = [...collectedById.entries()].sort((x, y) => x[0] - y[0]).map(([, e]) => e);
+  const pageEntries = prev && prev.projectScope !== projectScope
+    ? combined.filter((e) => inputEntryIds.includes(Number(e.id)))
+    : combined;
+  return { pageEntries, scannedThroughEntryId, verifiedNoForegroundThroughId, unscannedForegroundMinId, unscannedPublicationMinId };
+}
+
 export function computeNextSyncedEntryId(input: {
   sameClient: boolean;
   isWake?: boolean;
@@ -96,6 +212,7 @@ export function computeNextSyncedEntryId(input: {
   inputEntryIds: readonly number[];
   fallbackInputEntryId?: number;
   highestReplayedEntryId?: number;
+  verifiedNoForegroundThroughId?: number;
   firstSkippedUserId?: number;
 }): number | undefined {
   // Background wake/relay turns must NEVER advance the foreground input cursor.
@@ -105,10 +222,13 @@ export function computeNextSyncedEntryId(input: {
   // Never jump across an unconsumed foreground input hole (`firstSkippedUserId`, MF-11).
   const cap = input.firstSkippedUserId !== undefined ? input.firstSkippedUserId - 1 : Number.POSITIVE_INFINITY;
   const syncedIds = [
-    input.sameClient ? input.prevSyncedThroughEntryId : undefined,
+    input.prevSyncedThroughEntryId !== undefined && input.prevSyncedThroughEntryId <= cap
+      ? (input.sameClient || input.firstSkippedUserId !== undefined ? input.prevSyncedThroughEntryId : undefined)
+      : undefined,
     ...input.inputEntryIds.filter((id) => id <= cap),
     input.fallbackInputEntryId !== undefined && input.fallbackInputEntryId <= cap ? input.fallbackInputEntryId : undefined,
     input.highestReplayedEntryId !== undefined && input.highestReplayedEntryId <= cap ? input.highestReplayedEntryId : undefined,
+    input.verifiedNoForegroundThroughId !== undefined && input.verifiedNoForegroundThroughId <= cap ? input.verifiedNoForegroundThroughId : undefined,
   ].filter((id): id is number => Boolean(id && id > 0));
   return syncedIds.length ? Math.max(...syncedIds) : undefined;
 }

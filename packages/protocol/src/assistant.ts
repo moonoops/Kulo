@@ -2,6 +2,7 @@ import { z } from "zod";
 import { isRecord } from "./zod-common.js";
 
 export const CONNECTORS_CAPABILITY = "connectors-v1" as const;
+export const SPARK_VERIFIED_BINDING_CAPABILITY = "spark-binding-v2" as const;
 export const CONNECTOR_MAX_BATCH_BYTES = 512 * 1024;
 export const CONNECTOR_MAX_BATCH_EVENTS = 100;
 export const CONNECTOR_MAX_TEXT_CHARS = 4_000;
@@ -56,7 +57,8 @@ export interface AssistantMatterIdentity {
 }
 export interface AssistantPendingActionBinding {
   driverId?: ConnectorDriverId; envId?: string; accountId?: string; profile?: string;
-  chatId?: string; threadId?: string; replyToMessageId?: string;
+  chatId?: string; chatName?: string; threadId?: string; replyToMessageId?: string;
+  replyTargetSender?: string; replyTargetPreview?: string;
   recipient?: string; subject?: string; sourceVersion?: string;
   matter?: AssistantMatterIdentity;
 }

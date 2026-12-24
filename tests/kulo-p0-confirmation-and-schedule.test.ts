@@ -7,7 +7,7 @@ import {
   MAIN_BRAIN_MCP_TOOL_NAMES, MAIN_BRAIN_TOOL_SURFACE_VERSION,
   type AssistantItemView, type ConnectorCallRequest, type EnvNodeDescriptor,
 } from "@kulo/protocol";
-import { SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
+import { SparkMailConnector, verifySparkThreadOwnership } from "../packages/env/src/connectors/spark-mail.js";
 import {
   MAIN_BRAIN_MCP_TOOLS, startMainBrainMcp, validateMainBrainToolArguments,
 } from "../packages/env/src/loopback-mcp-server.js";
@@ -20,6 +20,8 @@ import { buildMainBrainStaticPrompt } from "../packages/hub/src/prompts/main-bra
 import { buildPhilosophyPrompt } from "../packages/hub/src/prompts/orchestrator.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { approveService } from "../packages/hub/src/specialist-execution.js";
+import { attachScheduleDecisionAuthEpoch, computeScheduleTargetAuthEpoch } from "../packages/hub/src/schedule-authority.js";
 import { classifyToolAction, finalizeToolActionMeta } from "../packages/hub/src/tool-surface.js";
 import { computePendingActionPayloadHash } from "../packages/hub/src/tools-assistant.js";
 import { externalChatTools } from "../packages/hub/src/workspace-context.js";
@@ -950,5 +952,172 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;
     expect(JSON.stringify(msgTool)).not.toContain("fullBody");
     expect(JSON.stringify(msgTool)).not.toContain("payloadHash");
+  });
+
+  it("Gate 1 closure (MF-01, MF-02, MF-04): rejects Spark empty/error threads & legacy remote Envs, enforces atomic write-tx auth, and uses desc pagination + partial fail-closed on Lark", async () => {
+    // 1. MF-01 Spark: empty object / bare account / error payload MUST NOT pass verifySparkThreadOwnership!
+    expect(verifySparkThreadOwnership({ account: "me@co.com" }, "thr_1", "me@co.com")).toMatchObject({ ok: false, code: "thread_not_found" });
+    expect(verifySparkThreadOwnership({ error: "not found", account: "me@co.com" }, "thr_1", "me@co.com")).toMatchObject({ ok: false, code: "thread_not_found" });
+    expect(verifySparkThreadOwnership({ messages: [{ subject: "Hi", from: "a@co.com", to: ["me@co.com"] }] }, "thr_1", "me@co.com"))
+      .toMatchObject({ ok: false, code: "thread_binding_mismatch" });
+    expect(verifySparkThreadOwnership(
+      { threadId: "thr_1", messages: [{ id: "m1", subject: "Q4", from: "boss@co.com", to: ["me@co.com"] }] },
+      "thr_1", "me@co.com",
+    )).toEqual({ ok: true });
+
+    // 2. MF-01 Spark remote Env without SPARK_VERIFIED_BINDING_CAPABILITY MUST be rejected preDispatch!
+    const oldRemoteEnv = makeEnvDescriptor({
+      id: "env-old-mac", name: "Old Mac", kind: "reverse-ws", platform: "darwin", online: true,
+      capabilities: ["fs", "bash", "connectors-v1"],
+    });
+    const callSpy = vi.fn(async () => ({ ok: true, data: { available: true, accountCount: 1, accountIds: ["me@co.com"] } }));
+    const sparkSvc = new SparkMailService({
+      listOnlineEnvs: () => [oldRemoteEnv],
+      callConnector: callSpy,
+      isEnabled: async () => true,
+      redact: (t) => t,
+    });
+    const legacyReject = await sparkSvc.executeConfirmedDraft(
+      { to: "partner@co.com", subject: "Quote", body: "Full quote body" },
+      "env-old-mac",
+      { driverId: "spark-mail", envId: "env-old-mac", accountId: "me@co.com", recipient: "partner@co.com", subject: "Quote" },
+    );
+    expect(legacyReject).toMatchObject({ ok: false, preDispatch: true, code: "spark_binding_unsupported" });
+    expect(callSpy).not.toHaveBeenCalled();
+
+    // 3. MF-04 Lark: desc reverse pagination catches 21st self-reply in a long thread AND partial response fails closed!
+    const binDir = useTempDir("kulo-lark-mf04-");
+    const fakeLark = makeExecutable(binDir, "lark-cli");
+    const seenOrders: string[] = [];
+    let partialMode = false;
+    const lark = new LarkConnectorService({
+      executablePath: fakeLark,
+      persistedConfig: async () => ({ enabled: true, selectedProfiles: ["default"] }),
+      saveConfig: async () => {},
+      redact: (t) => t,
+      onEvents: async () => ({ inserted: 0, deduplicated: 0 }),
+      runner: async (_exe, args): Promise<LarkExecResult> => {
+        if (args.includes("status")) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                appId: "cli_app",
+                brand: "feishu",
+                dpopKeyStatus: "valid",
+                identities: {
+                  user: {
+                    available: true,
+                    openId: "ou_me",
+                    userName: "Me",
+                    tokenStatus: "valid",
+                    scope: "im:message im:message.send_as_user",
+                  },
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("+chats-list")) {
+          return { ok: true, stdout: JSON.stringify({ ok: true, data: { items: [{ chat_id: "oc_contract", name: "合同评审群", chat_mode: "group" }] } }), stderr: "" };
+        }
+        if (args.includes("+messages-mget")) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                items: [{
+                  message_id: "om_q1", chat_id: "oc_contract", thread_id: "omt_long",
+                  sender: { id: "ou_boss", name: "张总" }, create_time: "1700000000000",
+                  body: { content: JSON.stringify({ text: "明天发最终报价" }) }, msg_type: "text",
+                }],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("+threads-messages-list")) {
+          const orderIdx = args.indexOf("--order");
+          if (orderIdx >= 0) seenOrders.push(args[orderIdx + 1]!);
+          if (partialMode) {
+            return { ok: true, stdout: JSON.stringify({ ok: true, data: { items: [], partial: true, truncated: true } }), stderr: "" };
+          }
+          // Newest page (`desc`) returns the 21st message: a self-reply from mobile AFTER `om_q1`!
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                has_more: false,
+                items: [{
+                  message_id: "om_self_21", chat_id: "oc_contract", thread_id: "omt_long",
+                  sender: { id: "ou_me", name: "Me" }, create_time: "1700000099000",
+                  body: { content: JSON.stringify({ text: "刚用手机回复过了" }) }, msg_type: "text",
+                }],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { ok: true, stdout: JSON.stringify({ ok: true, data: { message_id: "om_sent" } }), stderr: "" };
+      },
+    });
+    registerCleanup(() => lark.close());
+
+    // MF-01 Lark display resolution fetches trusted chat name, sender, and excerpt!
+    const display = await lark.resolveReplyTargetDisplay({ profile: "default", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1" });
+    expect(display).toEqual({ chatName: "合同评审群", replyTargetSender: "张总", replyTargetPreview: "明天发最终报价" });
+
+    // MF-04 desc pagination blocks 21st self-reply!
+    const dupBlock = await lark.executeConfirmedReply({
+      profile: "default", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1", text: "补发回复",
+      expectedBinding: { profile: "default", accountId: "cli_app:ou_me", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1", expectedText: "补发回复" },
+    });
+    expect(dupBlock).toMatchObject({ ok: false, preDispatch: true, error: expect.stringContaining("拦截重复外发") });
+    expect(seenOrders).toEqual(["desc"]);
+
+    // MF-04 partial response fails closed!
+    partialMode = true;
+    const partialBlock = await lark.executeConfirmedReply({
+      profile: "default", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1", text: "补发回复",
+      expectedBinding: { profile: "default", accountId: "cli_app:ou_me", chatId: "oc_contract", threadId: "omt_long", replyToMessageId: "om_q1", expectedText: "补发回复" },
+    });
+    expect(partialBlock).toMatchObject({ ok: false, preDispatch: true, error: expect.stringContaining("不完整") });
+
+    // 4. MF-02 atomic final write-tx auth re-verification: rotating caller bindingRevision inside commit rejects pause!
+    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => textTurn("ok") });
+    const rootCid = Number(hub.rootConversation.id);
+    const createdCheckin = await hub.mainCheckins.create({
+      topicId: "root", boundConversationId: rootCid, domain: "general", title: "早报计划", instruction: "汇总早报",
+      schedule: { kind: "interval", everySeconds: 3600 }, enabled: true,
+    }, BG);
+    const listBefore = await hub.ongoingTasks.list();
+    const row = listBefore.tasks.find((t) => t.id === `checkin:${createdCheckin.id}`)!;
+    const expectedEpoch = await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.workspaceAgents ??= {};
+      st.workspaceAgents.kulo = {
+        id: "kulo", name: "Kulo", topicId: "root", enabled: true, revision: 1, bindingRevision: 1,
+        memory: "", instructions: "", createdAt: 1, updatedAt: 1,
+      };
+      return computeScheduleTargetAuthEpoch(st, undefined, { topicId: "root", callerId: "kulo" }, ["root"]);
+    }, BG);
+    // Rotate caller bindingRevision BEFORE approveService final write-tx executes -> MUST throw & keep plan active!
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).workspaceAgents!.kulo!.bindingRevision = 2;
+    }, BG);
+    await expect(approveService(
+      hub,
+      attachScheduleDecisionAuthEpoch(
+        { kind: "pause", origin: "root", caller: "kulo", changes: [{ id: row.id, version: row.version }], until: Date.now() + 7_200_000 },
+        expectedEpoch,
+      ),
+      rootCid,
+    )).rejects.toThrow(/代次已变化/);
+    const rowAfter = (await hub.ongoingTasks.list()).tasks.find((t) => t.id === row.id)!;
+    expect(rowAfter.status).toBe("active");
   });
 });

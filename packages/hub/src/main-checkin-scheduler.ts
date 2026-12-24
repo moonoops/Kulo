@@ -198,7 +198,10 @@ export class MainCheckinScheduler {
     }, ctx))!;
   }
 
-  async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings, ctx: Context = BACKGROUND_CONTEXT) {
+  async createApproved(
+    input: ApprovedRecurringPlan, expected?: ApprovedBindings,
+    ctx: Context = BACKGROUND_CONTEXT, verifyInTx?: (tx: Tx) => Promise<void>,
+  ) {
     const p = parseApprovedRecurringPlan(input), id = approvedCheckinId(p.requestId);
     const host = this.#host.recurring;
     const duplicate = (doc: Readonly<CheckinsState>) => {
@@ -212,6 +215,7 @@ export class MainCheckinScheduler {
     const grants = await this.#host.harness.commit(async tx => {
       if (!this.#canRun()) throw planError("当前主机暂时不能创建计划。");
       if (duplicate(await tx.doc(KuloMainCheckinsDoc))) return;
+      if (verifyInTx) await verifyInTx(tx);
       await requireBinding(tx, p);
       return requireApproval(tx, host, p, this.#now());
     }, ctx);
@@ -223,6 +227,7 @@ export class MainCheckinScheduler {
     if (expected && expected.account !== account?.fingerprint) throw planError("批准的飞书账号或权限已改变。");
     await this.#commitPlan(async (tx, doc) => {
       if (duplicate(doc)) return null;
+      if (verifyInTx) await verifyInTx(tx);
       const now = this.#now(), firstAt = computeNextMainCheckinRunAt(p.schedule, now);
       if (firstAt <= now || p.expiresAt !== undefined && p.expiresAt <= firstAt) throw planError("请选择授权期内的未来执行时间。");
       const work = { request: p, grants, firstAt, ...(account ? { account } : {}) };

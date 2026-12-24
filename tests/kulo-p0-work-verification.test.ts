@@ -14,13 +14,16 @@ import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { ticketHandoff } from "../packages/hub/src/ticket-handoff.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import {
+  applyReviewObservationToVerification,
   assertAuthorizationCapableSource,
   classifySourceTrustLevel,
   computeDeliverableRevision,
   computeTicketPlanRevision,
   evaluateWorkVerification,
   formatBoundEvidenceRef,
+  freezeTicketAcceptance,
   isVerificationAcceptedForCurrentTicket,
+  readTicketDeliveryReceipt,
   sanitizeUntrustedDeliverableText,
 } from "../packages/hub/src/work-verification.js";
 import {
@@ -1084,5 +1087,215 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     const afterDiscard = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[m2Card.id]!;
     expect(afterDiscard.verification?.verdict).toBe("accepted");
     expect(afterDiscard.verification?.pendingEffects).toEqual([]);
+  });
+
+  it("Gate 1 closure (MF-06, MF-07, MF-08a/b): prioritizes non-zero test failures & domain-matched evidence, blocks unrelated delivery/revocation, persists review rejection across discard, and recursively obsoletes A->B->C", async () => {
+    // 1. MF-06: `125 passed, 2 failed` MUST yield `rework` (never `accepted`), and unrelated `.png` cannot satisfy test/build/comparison!
+    const failedTicket = {
+      id: "T-MF06-FAIL", commandId: "c1", title: "跑测试", goal: "跑单测", scope: "tests/",
+      acceptance: "必须通过全部单元测试并构建成功", role: "coder", status: "ready" as const,
+      envId: "local", workspaceDir: ".", workerConversationId: 10, runEpoch: 1, createdAt: 1, updatedAt: 2,
+      latestReport: { state: "ready" as const, summary: "125 passed, 2 failed", deliverable: "Vitest: 125 passed, 2 failed", at: 2 },
+    } as P.TicketRecord;
+    freezeTicketAcceptance(failedTicket);
+    const failedRec = evaluateWorkVerification({ ticket: failedTicket, authorizationCurrent: true, now: 3 });
+    expect(failedRec.verdict).toBe("rework");
+
+    const photoTicket = {
+      id: "T-MF06-PNG", commandId: "c2", title: "验收证据", goal: "改代码", scope: "src/",
+      acceptance: "必须通过测试、构建通过并提供前后对比报告", role: "coder", status: "ready" as const,
+      envId: "local", workspaceDir: ".", workerConversationId: 11, runEpoch: 1, createdAt: 1, updatedAt: 2,
+      latestReport: {
+        state: "ready" as const, summary: "已完成修改", deliverable: "详见附图。",
+        attachments: [{ id: "att-cat-png", name: "photo.png", mimeType: "image/png", sizeBytes: 120 }],
+        at: 2,
+      },
+    } as P.TicketRecord;
+    freezeTicketAcceptance(photoTicket);
+    const photoRec = evaluateWorkVerification({ ticket: photoTicket, authorizationCurrent: true, now: 3 });
+    expect(photoRec.verdict).toBe("unverifiable");
+    expect(photoRec.criteria.filter((c) => c.id.startsWith("acceptance:")).every((c) => c.result === "unverifiable")).toBe(true);
+
+    // 2. MF-08a: Main-brain review rejection (`rework`) MUST persist when staged workspace is discarded!
+    const rejTicket = {
+      id: "T-MF08A", commandId: "c3", title: "带暂存改动", goal: "修复", scope: "src/",
+      role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".", workerConversationId: 12,
+      runEpoch: 1, createdAt: 1, updatedAt: 2,
+      latestReport: { state: "ready" as const, summary: "已修改完成", deliverable: "已更新核心逻辑并通过校验。", at: 2 },
+    } as P.TicketRecord;
+    rejTicket.verification = evaluateWorkVerification({ ticket: rejTicket, authorizationCurrent: true, hasPendingWorkspaceApply: true, now: 3 });
+    expect(rejTicket.verification.verdict).toBe("partial");
+    applyReviewObservationToVerification(rejTicket, "验收未通过：测试验证失败，需要返工。", 4);
+    expect(rejTicket.verification.verdict).toBe("rework");
+    // Discard staged workspace (`hasPendingWorkspaceApply: false`) -> pending_staged_workspace_apply clears, verdict STAYS `rework`!
+    const afterDiscardRej = evaluateWorkVerification({ ticket: rejTicket, authorizationCurrent: true, hasPendingWorkspaceApply: false, now: 5 });
+    expect(afterDiscardRej.pendingEffects).toEqual([]);
+    expect(afterDiscardRej.verdict).toBe("rework");
+
+    // 3. MF-07: After "稍后再看", unrelated "今天是星期五" MUST NOT deliver ticket; and unrelated cross-project failure reply MUST NOT revoke already-delivered receipt!
+    const fx = await createHubFixture({
+      enableLocalEnv: true,
+      orchestrator: () => "ok",
+      worker: () => reportTurn("done", { deliverable: "arch-v1" }),
+    });
+    const cid = Number(fx.hub.rootConversation.id);
+    const now = Date.now();
+    const tId = "T-MF07-1";
+    const relayReqId = `kulo:relay:${tId}:1`;
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      ensureDefaultRootTopic(st);
+      const ownerKey = await workerRelayOwnerKey(tx, cid);
+      const t = {
+        id: tId, commandId: "cmd-mf07", title: "网关限流审计", goal: "审计限流", scope: "gateway/",
+        role: "coder", status: "ready" as const, envId: "local", workspaceDir: ".", workerConversationId: cid + 55,
+        runEpoch: 1, createdAt: now, updatedAt: now, originTopicId: "root", originConversationId: cid,
+        originProjectId: null, relayOwnerKey: ownerKey,
+        latestReport: { state: "ready" as const, summary: "限流阈值 800 QPS 合规", deliverable: "网关限流模块核查完成，800 QPS 策略合规。", at: now },
+      } as P.TicketRecord;
+      await captureDelegation(tx, t, "fp-mf07");
+      t.verification = evaluateWorkVerification({ ticket: t, authorizationCurrent: true, now });
+      t.finalRelay = { runEpoch: 1, taskId: 1, key: workerRelayKey(t), state: "submitted" };
+      st.tickets[tId] = t;
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: WorkerRelayEntry.kind,
+        data: { ticketId: tId, runEpoch: 1, requestId: relayReqId, at: now },
+      } as never);
+      // Turn 1: deferred review ("稍后再看")
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: null, relayRequestIds: [relayReqId] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "稍后再看" }] }],
+      } as never);
+      // Turn 2: completely unrelated chitchat ("今天是星期五")
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: null },
+        model: [{ role: "assistant", content: [{ type: "text", text: "今天是星期五。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    const afterChitchat = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tId]!;
+    expect(ticketHandoff(afterChitchat)?.stage).toBe("reviewing");
+    expect(readTicketDeliveryReceipt(afterChitchat)).toBeUndefined();
+
+    // Turn 3: genuine follow-up referencing the ticket's deliverable -> settles to `delivered`!
+    await fx.hub.harness.commit(async (tx) => {
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: null },
+        model: [{ role: "assistant", content: [{ type: "text", text: "网关限流审计结论：限流阈值 800 QPS 策略合规。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    const afterRealDeliver = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tId]!;
+    expect(ticketHandoff(afterRealDeliver)?.stage).toBe("delivered");
+    const savedPubRef = readTicketDeliveryReceipt(afterRealDeliver)?.publicationRef;
+    expect(savedPubRef).toBeTruthy();
+
+    // Turn 4: unrelated other-project failure reply MUST NOT revoke existing deliveryReceipt!
+    await fx.hub.harness.commit(async (tx) => {
+      await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: AssistantEntry.kind,
+        data: { projectScope: "proj-other:v1" },
+        model: [{ role: "assistant", content: [{ type: "text", text: "另一个项目构建失败，缺少测试证据。" }] }],
+      } as never);
+    }, BG);
+    await settleConversationTicketDeliveries(fx.hub.harness, cid, BG);
+    const afterOtherProjFail = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tId]!;
+    expect(ticketHandoff(afterOtherProjFail)?.stage).toBe("delivered");
+    expect(readTicketDeliveryReceipt(afterOtherProjFail)?.publicationRef).toBe(savedPubRef);
+
+    // 4. MF-08b: 3-stage chain A -> B -> C: when A reworks to e2 and rebuilds B2, BOTH B1 & C1 are recursively obsoleted and B2 advances cleanly to C2!
+    const aMem = await fx.hub.collaboration.saveAgent({ name: "Arch", memory: "", instructions: "A", assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } });
+    const bMem = await fx.hub.collaboration.saveAgent({ name: "Builder", memory: "", instructions: "B", assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } });
+    const cMem = await fx.hub.collaboration.saveAgent({ name: "Checker", memory: "", instructions: "C", assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } });
+    const srcId = await fx.hub.harness.commit(async (tx) => {
+      const src = await tx.appendEntry(fx.hub.rootConversation.id, {
+        kind: "kulo.user",
+        data: {
+          kuloContentVersion: 1, text: "先 Arch 设计，再 Builder 实现，最后 Checker 验收。", attachments: [], createdAt: now,
+          agentDispatchIntent: {
+            version: 1, sequential: true,
+            targets: [{ agentId: aMem.id, name: "Arch" }, { agentId: bMem.id, name: "Builder" }, { agentId: cMem.id, name: "Checker" }],
+          },
+        },
+      });
+      return Number(src.id);
+    }, BG);
+    await fx.hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).pausedChats = { [String(cid)]: [] };
+    }, BG);
+    const tACard = await fx.hub.dispatchTicket({
+      commandId: "cmd-mf08b-a",
+      title: "Arch",
+      goal: "Arch 设计",
+      scope: "src/",
+      memberId: aMem.id,
+      originConversationId: cid,
+      originTurn: { conversationId: cid, inputEntryIds: [srcId] },
+    });
+    await waitFor(async () => {
+      const tk = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.tickets[tACard.id];
+      return tk?.status === "ready" && tk.activeTaskId === undefined;
+    });
+    await fx.hub.harness.commit(async (tx) => {
+      delete (await tx.doc(KuloStateDoc)).pausedChats;
+    }, BG);
+    const host = {
+      envManager: fx.hub.envManager,
+      spawnNextWorkerTaskInTx: async () => 999,
+    };
+    const settleStage = async (ticketId: string, epoch: number, deliv: string, at: number) => {
+      await fx.hub.harness.commit(async (tx) => {
+        const st = await tx.doc(KuloStateDoc);
+        const live = st.tickets[ticketId]!;
+        live.status = "ready";
+        delete live.activeTaskId;
+        live.runEpoch = epoch;
+        live.latestReport = { state: "ready", summary: deliv, deliverable: deliv, at };
+        live.delegation!.review = { runEpoch: epoch, at };
+        live.verification = evaluateWorkVerification({ ticket: live, authorizationCurrent: true, now: at });
+        live.finalRelay = { runEpoch: epoch, taskId: epoch, key: workerRelayKey(live), state: "submitted" };
+      }, BG);
+    };
+    const advanceFrom = async (ticketId: string, at: number) =>
+      fx.hub.harness.commit(async (tx) => {
+        const st = await tx.doc(KuloStateDoc);
+        const live = st.tickets[ticketId]!;
+        return advanceSequentialAssignmentInTx(tx, st, live, live.finalRelay!.key, host, at);
+      }, BG);
+
+    // Epoch 1 chain: A(e1) -> B1 -> C1
+    await settleStage(tACard.id, 1, "arch-v1", now + 10);
+    const advB1 = await advanceFrom(tACard.id, now + 11);
+    expect(advB1).toEqual(expect.objectContaining({ kind: "advanced" }));
+    const tB1Id = (advB1 as { kind: "advanced"; ticket: P.TicketRecord }).ticket.id;
+    await settleStage(tB1Id, 1, "build-v1", now + 12);
+    const advC1 = await advanceFrom(tB1Id, now + 13);
+    expect(advC1.kind).toBe("advanced");
+    const tC1Id = (advC1 as { kind: "advanced"; ticket: P.TicketRecord }).ticket.id;
+
+    // Now A reworks to runEpoch 2 -> advancing A(e2) MUST create B2 AND recursively obsolete BOTH B1 and C1!
+    await settleStage(tACard.id, 2, "arch-v2", now + 20);
+    const advB2 = await advanceFrom(tACard.id, now + 21);
+    expect(advB2).toEqual(expect.objectContaining({ kind: "advanced" }));
+    const b2Id = (advB2 as { kind: "advanced"; ticket: P.TicketRecord }).ticket.id;
+    const afterB2 = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!;
+    expect(afterB2.tickets[tB1Id]?.status).toBe("closed");
+    expect(afterB2.tickets[tB1Id]?.closure?.kind).toBe("obsolete");
+    expect(afterB2.tickets[tC1Id]?.status).toBe("closed");
+    expect(afterB2.tickets[tC1Id]?.closure?.kind).toBe("obsolete");
+
+    // Finish B2 (epoch 1) and advance -> MUST create C2 cleanly with lineageKey, NEVER hitting old C1's already_claimed!
+    await settleStage(b2Id, 1, "build-v2", now + 30);
+    const advC2 = await advanceFrom(b2Id, now + 31);
+    expect(advC2).toEqual(expect.objectContaining({ kind: "advanced" }));
+    const c2 = (advC2 as { kind: "advanced"; ticket: P.TicketRecord }).ticket;
+    expect(c2.id).not.toBe(tC1Id);
+    expect(c2.memberExecution?.prerequisites).toEqual([
+      expect.objectContaining({ ticketId: tACard.id, runEpoch: 2 }),
+      expect.objectContaining({ ticketId: b2Id, runEpoch: 1 }),
+    ]);
   });
 });

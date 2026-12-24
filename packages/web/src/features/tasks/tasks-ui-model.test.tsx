@@ -546,8 +546,40 @@ describe("background task rail", () => {
     expect(larkReview?.rows).toEqual([
       { label: "设备", value: "本机" },
       { label: "账号", value: "默认个人账号" },
-      { label: "目标会话", value: "当前飞书会话" },
-      { label: "回复目标", value: "话题内指定消息" },
+      { label: "目标会话", value: expect.stringMatching(/^当前飞书会话 \(#[A-Z0-9]{4}\)$/) },
+      { label: "回复目标", value: expect.stringMatching(/^话题内指定消息 \(#[A-Z0-9]{4}\)$/) },
+    ]);
+    // MF-01: Two distinct unnamed chats/anchors must never collapse to identical labels, and trusted chatName/sender/preview must render clearly.
+    const otherRawLark = mkAsst("dec-lark-raw-2", {
+      ...rawLarkItem,
+      pendingAction: {
+        ...rawLarkItem.pendingAction!,
+        targetLabel: "oc_raw_group_id_88",
+        binding: { ...rawLarkItem.pendingAction!.binding!, chatId: "oc_raw_group_id_88", replyToMessageId: "om_msg_other" },
+      },
+    });
+    const otherLarkReview = buildAssistantConfirmationReview(otherRawLark);
+    expect(otherLarkReview?.rows[2]?.value).not.toBe(larkReview?.rows[2]?.value);
+    expect(otherLarkReview?.rows[3]?.value).not.toBe(larkReview?.rows[3]?.value);
+    const namedLarkItem = mkAsst("dec-lark-named", {
+      ...rawLarkItem,
+      pendingAction: {
+        ...rawLarkItem.pendingAction!,
+        targetLabel: "合同评审群",
+        binding: {
+          ...rawLarkItem.pendingAction!.binding!,
+          chatName: "合同评审群",
+          replyTargetSender: "张总",
+          replyTargetPreview: "明天发最终报价",
+        },
+      },
+    });
+    const namedReview = buildAssistantConfirmationReview(namedLarkItem);
+    expect(namedReview?.rows).toEqual([
+      { label: "设备", value: "本机" },
+      { label: "账号", value: "默认个人账号" },
+      { label: "目标会话", value: "合同评审群" },
+      { label: "回复目标", value: "话题内回复 · 张总：「明天发最终报价」" },
     ]);
 
     const longBody = `尊敬的合作伙伴：\n${"这是完整的 5000 字报价条款与核对明细。".repeat(240)}\n此致敬礼`;

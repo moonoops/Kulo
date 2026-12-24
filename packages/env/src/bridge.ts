@@ -274,6 +274,10 @@ export class EnvManager {
     const p = this.#s.peers.get(id);
     if (!p || p.state !== "online" || !p.ws || p.descriptor.executionKind !== "pi-env") return fail("env_offline", `设备 ${id} 当前不在线`);
     if (!p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY)) return fail("connectors_unsupported", `设备 ${p.descriptor.name} 需要更新至新版 Kulo`);
+    if (request.driverId === "spark-mail" && request.action === "create_draft" && request.params?.requireAccountBinding === true
+        && !p.descriptor.capabilities.includes(P.SPARK_VERIFIED_BINDING_CAPABILITY)) {
+      return fail("spark_binding_unsupported", `设备 ${p.descriptor.name} 需要更新至新版 Kulo 以支持 Spark 账号与线索归属核验`);
+    }
     return this.#s.rpc.connector.send(p.ws, "hub.connector_call", { request }, {
       id: `cc-${randomBytes(8).toString("hex")}`, envId: id, meta: undefined, timeoutMs,
       timeoutError: () => codedErr("连接器调用超时", "timeout"),

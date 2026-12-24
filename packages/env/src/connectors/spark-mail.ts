@@ -104,53 +104,87 @@ function matchesExpectedAccountToken(token: string, expectedAccount: string): bo
   return parts.includes(expectedAccount);
 }
 
+const EMAIL_MESSAGE_SIGNAL_KEYS = [
+  "messageId", "message_id", "subject", "from", "body", "text", "html", "snippet", "preview", "date", "sentAt", "sent_at", "receivedAt", "received_at",
+] as const;
+
+function isValidSparkEmailRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  if (rec.error !== undefined || rec.ok === false) return false;
+  return EMAIL_MESSAGE_SIGNAL_KEYS.some((k) => {
+    const v = rec[k];
+    return (typeof v === "string" && v.trim().length > 0) || (typeof v === "number" && Number.isFinite(v)) || (Boolean(v) && typeof v === "object");
+  });
+}
+
 export function verifySparkThreadOwnership(
   parsed: unknown,
   expectedThreadId: string,
   expectedAccount: string,
 ): { ok: true } | { ok: false; code: string; error: string } {
+  const cleanThreadId = expectedThreadId.trim();
+  const cleanAccount = expectedAccount.trim().toLowerCase();
+  if (!cleanThreadId) {
+    return { ok: false, code: "invalid_params", error: "缺少待回复的邮件线索 ID，已拒绝创建草稿。" };
+  }
   if (!parsed || typeof parsed !== "object") {
     return { ok: false, code: "thread_not_found", error: "无法解析目标邮件线索，已拒绝创建草稿。" };
   }
   const obj = !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
-  const msgs = Array.isArray(parsed)
+  if (obj && (obj.error !== undefined || obj.ok === false)) {
+    return { ok: false, code: "thread_not_found", error: "Spark 返回异常邮件线索结果，已拒绝创建草稿。" };
+  }
+  const rawList = Array.isArray(parsed)
     ? parsed
     : Array.isArray(obj?.messages)
       ? obj.messages
       : Array.isArray(obj?.emails)
         ? obj.emails
-        : [];
-  if (Array.isArray(parsed) && parsed.length === 0) {
-    return { ok: false, code: "thread_not_found", error: "目标设备未找到待回复的邮件线索，已拒绝创建草稿。" };
-  }
-  if (obj && !Object.keys(obj).length) {
-    return { ok: false, code: "thread_not_found", error: "目标设备返回的邮件线索为空，已拒绝创建草稿。" };
-  }
-  if (obj && (Array.isArray(obj.messages) || Array.isArray(obj.emails)) && msgs.length === 0) {
+        : Array.isArray(obj?.items)
+          ? obj.items
+          : undefined;
+  if (rawList !== undefined && rawList.length === 0) {
     return { ok: false, code: "thread_not_found", error: "待回复的邮件线索不包含任何有效邮件，已拒绝创建草稿。" };
   }
+  const validMsgs = rawList
+    ? rawList.filter(isValidSparkEmailRecord)
+    : obj && isValidSparkEmailRecord(obj)
+      ? [obj]
+      : [];
+  if (validMsgs.length === 0) {
+    return { ok: false, code: "thread_not_found", error: "目标设备返回的邮件线索缺少有效邮件正文/元数据，已拒绝创建草稿。" };
+  }
+
+  let matchedThreadId = false;
   for (const key of ["threadId", "thread_id", "id"] as const) {
     const val = obj?.[key];
-    if (typeof val === "string" && val.trim() && val.trim() !== expectedThreadId) {
-      return { ok: false, code: "thread_binding_mismatch", error: "待回复的邮件线索 ID 与确认卡绑定不一致，已拒绝创建草稿。" };
+    if (typeof val === "string" && val.trim()) {
+      if (val.trim() !== cleanThreadId) {
+        return { ok: false, code: "thread_binding_mismatch", error: "待回复的邮件线索 ID 与确认卡绑定不一致，已拒绝创建草稿。" };
+      }
+      matchedThreadId = true;
     }
   }
-  for (const item of msgs) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
+  for (const rec of validMsgs) {
     for (const key of ["threadId", "thread_id"] as const) {
       const val = rec[key];
-      if (typeof val === "string" && val.trim() && val.trim() !== expectedThreadId) {
-        return { ok: false, code: "thread_binding_mismatch", error: "邮件线索中的消息归属与确认卡不一致，已拒绝创建草稿。" };
+      if (typeof val === "string" && val.trim()) {
+        if (val.trim() !== cleanThreadId) {
+          return { ok: false, code: "thread_binding_mismatch", error: "邮件线索中的消息归属与确认卡不一致，已拒绝创建草稿。" };
+        }
+        matchedThreadId = true;
       }
     }
   }
-  if (!expectedAccount) return { ok: true };
+  if (!matchedThreadId) {
+    return { ok: false, code: "thread_binding_mismatch", error: "无法核验待回复邮件线索的 threadId 归属，已拒绝创建草稿。" };
+  }
+  if (!cleanAccount) {
+    return { ok: false, code: "account_binding_unverified", error: "缺少已核验的 Spark 账号信息，无法证明邮件线索归属。" };
+  }
 
-  const records = [
-    ...(obj ? [obj] : []),
-    ...msgs.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object" && !Array.isArray(m))),
-  ];
+  const records = [...(obj ? [obj] : []), ...validMsgs];
   const explicitAccounts: string[] = [];
   for (const rec of records) {
     for (const key of ["account", "accountId", "account_id", "accountEmail", "account_email", "mailboxAccount"] as const) {
@@ -158,13 +192,13 @@ export function verifySparkThreadOwnership(
     }
   }
   if (explicitAccounts.length > 0) {
-    const allMatch = explicitAccounts.every((tok) => matchesExpectedAccountToken(tok, expectedAccount));
+    const allMatch = explicitAccounts.every((tok) => matchesExpectedAccountToken(tok, cleanAccount));
     return allMatch
       ? { ok: true }
-      : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${expectedAccount}），已拒绝创建草稿。` };
+      : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${cleanAccount}），已拒绝创建草稿。` };
   }
   const participants: string[] = [];
-  for (const rec of records) {
+  for (const rec of validMsgs) {
     for (const key of ["from", "to", "cc", "bcc", "deliveredTo", "delivered_to", "recipients", "participants"] as const) {
       collectAddressTokens(rec[key], participants);
     }
@@ -172,8 +206,8 @@ export function verifySparkThreadOwnership(
   if (!participants.length) {
     return { ok: false, code: "thread_account_unverified", error: "无法核验待回复邮件线索的归属账号，已拒绝创建草稿。" };
   }
-  if (!participants.some((tok) => matchesExpectedAccountToken(tok, expectedAccount))) {
-    return { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索未关联已确认账号（${expectedAccount}），已拒绝创建草稿。` };
+  if (!participants.some((tok) => matchesExpectedAccountToken(tok, cleanAccount))) {
+    return { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索未关联已确认账号（${cleanAccount}），已拒绝创建草稿。` };
   }
   return { ok: true };
 }

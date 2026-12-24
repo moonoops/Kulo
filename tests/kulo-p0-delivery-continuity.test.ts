@@ -11,9 +11,10 @@ import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import { admitEventReceipts } from "../packages/hub/src/assistant-delivery.js";
+import { admitEventReceipts, commitProactiveWakeFailureOrCompensation } from "../packages/hub/src/assistant-delivery.js";
 import { AssistantCoordinator, AssistantSorter, situationIdFromKey } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { canCoordinatorOperateOnItem } from "../packages/hub/src/assistant-matter.js";
 import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
 import {
   AssistantDoc, buildAssistantMatterIdentity, classifyOutgoingReplyIntent,
@@ -21,12 +22,14 @@ import {
   ensureAssistantState, pruneExpiredAssistantItemsInDoc, setQuietHoursInDoc, upsertAssistantCardInDoc,
 } from "../packages/hub/src/assistant-state.js";
 import { clientDeliveryIntent, DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
-import { computeNextConsumedPublications, computeNextSyncedEntryId } from "../packages/hub/src/main-brain-acp-helpers.js";
+import { computeNextConsumedPublications, computeNextSyncedEntryId, scanMainBrainDeltaEntries } from "../packages/hub/src/main-brain-acp-helpers.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
+import { buildMainBrainDeltaContext } from "../packages/hub/src/main-brain-delta-sync.js";
+import { entryProjectScope } from "../packages/hub/src/main-brain-relay.js";
 import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush.js";
-import { publicationMemoryScopeInTx } from "../packages/hub/src/native-memory-scope.js";
+import { memoryScopedHistory, publicationMemoryScopeInTx } from "../packages/hub/src/native-memory-scope.js";
 import {
-  admitProactiveDeliveryInTx, enqueuePrivateAttachNext, findSafeTurnUserInsertionIndex,
+  admitProactiveDeliveryInTx, consumePrivateAttachNext, enqueuePrivateAttachNext, findSafeTurnUserInsertionIndex,
   inspectWakeTurnOutcome, listRecoverableProactiveDeliveries, ProactiveDeliveryDoc,
   proactiveDeliveryKey, publicationRef, selectPendingAttachNext, settleProactiveDeliveryInTx,
   wakeConsumptionRef,
@@ -1392,5 +1395,188 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     expect(acp.seenPrompts.at(-1)).toContain("并发发布42：网关限流800QPS");
     const bindAfter44 = (await hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions![String(rootCid)]!;
     expect(bindAfter44.consumedPublicationThroughEntryId!).toBeGreaterThanOrEqual(concurrentPub42Id);
+  });
+
+  it("Gate 1 closure (MF-04/05, MF-09, MF-10, MF-11, MF-12 & 雷点 2): per-anchor group settlement, intervening-user wake lookup, deleted-event cancellation, 256-pub scan, empty-memory projectScope & attachNext CAS", async () => {
+    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => txt("ok") });
+    const rootCid = Number(hub.rootConversation.id);
+    const now = Date.now();
+
+    // 1. MF-04/05: Aggregated group card (Quote A + Contract B) -> replying to A leaves B open, and model resolve_item cannot wipe B!
+    await hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      doc.lark = { enabled: true, selectedProfiles: ["work"] };
+      upsertAssistantCardInDoc(doc, {
+        situationId: "sit_grp_ab", situationKey: "lark:work:oc_grp_ab", kind: "alert",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "群内两件事：报价与合同", summary: "报价 A + 合同 B",
+        matterIdentity: { accountKey: "lark:work", chatId: "oc_grp_ab", messageId: "om_quote_A", matterKey: "oc_grp_ab:msg:om_quote_A", sourceVersion: "v1" },
+        incomingMessageIds: ["om_quote_A", "om_contract_B"],
+        now,
+      });
+    }, BG);
+    const outReplyA = makeAssistantEvent({
+      driverId: "lark-cli", appId: "lark:work", appLabel: "飞书", direction: "outgoing",
+      title: "群聊", body: "报价 A 已发", occurredAt: now + 1_000,
+      messageMeta: { chatId: "oc_grp_ab", chatType: "group", messageId: "om_out_A", replyToMessageId: "om_quote_A" },
+    });
+    await hub.assistantCoordinator.resolvePassiveCardsForOutgoingReply([outReplyA], BG);
+    const afterReplyA = (await hub.harness.snapshot(AssistantDoc, BG))!;
+    expect(afterReplyA.items.some((i) => i.situationId === "sit_grp_ab")).toBe(true);
+    expect(afterReplyA.situations.sit_grp_ab?.incomingMessageIds).toEqual(["om_contract_B"]);
+    // Coordinator model cannot resolve a multi-matter card or mismatched anchor!
+    expect(canCoordinatorOperateOnItem({
+      mode: "resolve",
+      item: afterReplyA.items.find((i) => i.situationId === "sit_grp_ab")!,
+      itemSituation: { ...afterReplyA.situations.sit_grp_ab, incomingMessageIds: ["om_quote_A", "om_contract_B"] },
+      incomingApp: "lark:work",
+      incomingMatter: { accountKey: "lark:work", chatId: "oc_grp_ab", messageId: "om_quote_A" },
+    })).toBe(false);
+    expect(canCoordinatorOperateOnItem({
+      mode: "resolve",
+      item: afterReplyA.items.find((i) => i.situationId === "sit_grp_ab")!,
+      itemSituation: afterReplyA.situations.sit_grp_ab,
+      incomingApp: "lark:work",
+      incomingMatter: { accountKey: "lark:work", chatId: "oc_grp_ab", messageId: "om_quote_A" },
+    })).toBe(false);
+
+    // 2. MF-09: External wake (`contextOnly: true`) + intervening user message + bound `[COORDINATOR_OK]` -> `silent_decided` (never `uncertain`)!
+    const wakeReq = "kulo:assistant-wake:wake-mf09-intervening";
+    const wakeEntryId = await hub.harness.commit(async (tx) => {
+      const w = await tx.appendEntry(CoordinatorEventEntry, hub.rootConversation.id, {
+        data: { eventKind: "assistant_proactive_wake", wakeId: "wake-mf09-intervening", requestId: wakeReq },
+        model: [{ role: "user", content: "[KULO_ASSISTANT_WAKE] test", timestamp: now }],
+      });
+      await tx.appendEntry(KuloUserEntry, hub.rootConversation.id, {
+        data: { kuloContentVersion: 1, text: "中途插话问个问题", attachments: [], createdAt: now + 10 },
+        model: [{ role: "user", content: "中途插话问个问题", timestamp: now + 10 }],
+      });
+      await tx.appendEntry(hub.rootConversation.id, {
+        kind: "pi.assistant",
+        data: { wakeRequestId: wakeReq, relayRequestIds: [wakeReq] },
+        model: [{ role: "assistant", content: [{ type: "text", text: "[COORDINATOR_OK]" }] }],
+      } as never);
+      return Number(w.id);
+    }, BG);
+    const mf09Outcome = await inspectWakeTurnOutcome(hub.harness, {
+      wakeId: "wake-mf09-intervening", conversationId: rootCid, requestId: wakeReq,
+      wakeEntryId, contextOnly: true,
+    });
+    expect(mf09Outcome).toMatchObject({ kind: "silent_decided", reason: "coordinator_ok" });
+
+    // 3. MF-10: Deleting source event cancels & scrubs ProactiveDeliveryRecord, and unrequested track clears notificationPending!
+    const ingestRes = await hub.assistantLedger.ingestBatch("hub", makeConnectorBatch({
+      driverId: "lark-cli", streamId: "lark:work",
+      events: [makeConnectorEvent({
+        nativeEventId: "lark:im:om_del_1", eventVersion: "v:0:abc",
+        appId: "lark:work", appLabel: "飞书", title: "敏感群", body: "涉密草稿需要撤回", occurredAt: now + 100,
+      })],
+    }), idFn);
+    const evId = ingestRes.inserted[0]!.id;
+    const delWakeId = "wake-mf10-deleted";
+    await hub.harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: delWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_mf10_del", situationKey: "lark:work:sit_mf10_del", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "敏感摘要", summary: "涉密草稿需要撤回", ruleIds: [], sourceEventIds: [evId], sourceEventVersions: { [evId]: "v:0:abc" },
+        requestId: `kulo:assistant-wake:${delWakeId}`, notificationPending: true, createdAt: now, updatedAt: now,
+      });
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-mf10-unreq", target: "root", conversationId: rootCid, generation: 1, track: "unrequested",
+        situationId: "sit_mf10_unreq", situationKey: "lark:work:sit_mf10_unreq", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "非必达提醒", summary: "普通通知", ruleIds: [],
+        requestId: "kulo:assistant-wake:wake-mf10-unreq", notificationPending: true, createdAt: now, updatedAt: now,
+      });
+    }, BG);
+    await hub.assistantLedger.deleteEvents([evId]);
+    await hub.assistantCoordinator.forgetEvents([evId]);
+    const afterForget = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![proactiveDeliveryKey(delWakeId, "root", 1)]!;
+    expect(afterForget).toMatchObject({ reviewOutcome: "cancelled", deliveryStatus: "none", outcomeReason: "source_event_deleted", summary: "" });
+    expect(Boolean(afterForget.notificationPending)).toBe(false);
+
+    await commitProactiveWakeFailureOrCompensation(hub.harness, {
+      recKey: proactiveDeliveryKey("wake-mf10-unreq", "root", 1),
+      wakeId: "wake-mf10-unreq", topicId: "root", track: "unrequested",
+      situationId: "sit_mf10_unreq", title: "非必达提醒", summary: "普通通知",
+      ruleIds: [], reviewOutcome: "failed", reason: "empty_output", now: () => now + 500,
+    }, BG);
+    const unreqRec = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records![proactiveDeliveryKey("wake-mf10-unreq", "root", 1)]!;
+    expect(Boolean(unreqRec.notificationPending)).toBe(false);
+    expect(listRecoverableProactiveDeliveries((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!).some((r) => r.wakeId === "wake-mf10-unreq")).toBe(false);
+
+    // 4. MF-11: Rebuild (`resetSession: true`) keeps unread `#41` behind 25 long pubs AND 270 consecutive pubs advance foreground scan in 1 pass!
+    const syntheticEntries: import("@earendil-works/pi-durable").EntryRecord[] = [
+      {
+        id: 41 as EntryId, conversationId: rootCid as ConversationId, kind: KuloUserEntry.kind,
+        data: { kuloContentVersion: 1, text: "未读关键指令#41", attachments: [], createdAt: now },
+        model: [{ role: "user", content: "未读关键指令#41", timestamp: now }],
+      },
+      ...Array.from({ length: 25 }, (_, i) => ({
+        id: (42 + i) as EntryId, conversationId: rootCid as ConversationId, kind: ContentPublicationEntry.kind,
+        data: { parts: [{ type: "markdown", partId: `p-${i}`, text: `长后台发布#${i + 1}：${"内容".repeat(300)}` }], fallbackText: `长后台发布#${i + 1}`, createdAt: now + i, projectScope: null },
+      })),
+    ];
+    const rebuildDelta = buildMainBrainDeltaContext({
+      conversationId: rootCid, orderedEntries: syntheticEntries, excludeEntryIds: new Set([67]),
+      queuedInputEntryIds: new Set(), prevSyncedThroughEntryId: 40, resetSession: true,
+      envs: [], redact: idFn, projectScope: null,
+    });
+    expect(rebuildDelta.deltaPrefix).toContain("未读关键指令#41");
+    expect(computeNextSyncedEntryId({
+      sameClient: false, prevSyncedThroughEntryId: 40, inputEntryIds: [67],
+      fallbackInputEntryId: 41, highestReplayedEntryId: 41, firstSkippedUserId: 41,
+    })).toBe(40);
+
+    // 270 consecutive publications in a real conversation MUST advance `verifiedNoForegroundThroughId` past them in 1 turn!
+    const bulkConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const baseEntryId = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, bulkConv.id, {
+        data: { kuloContentVersion: 1, text: "初始消息", attachments: [], createdAt: now },
+        model: [{ role: "user", content: "初始消息", timestamp: now }],
+      });
+      return Number(e.id);
+    }, BG);
+    await hub.harness.commit(async (tx) => {
+      for (let i = 0; i < 270; i++) {
+        await tx.appendEntry(ContentPublicationEntry, bulkConv.id, {
+          data: { parts: [{ type: "markdown", partId: `bulk-${i}`, text: `批量发布 ${i}` }], fallbackText: `批量发布 ${i}`, createdAt: now + i, projectScope: null } as unknown as ContentPublicationData & JsonObject,
+        });
+      }
+    }, BG);
+    const bulkScan = await scanMainBrainDeltaEntries({
+      conv: bulkConv, cid: Number(bulkConv.id), tail: false, sameClient: true,
+      prev: { clientId: "c", envId: "e", sessionId: "s", syncedThroughEntryId: baseEntryId, consumedPublicationThroughEntryId: baseEntryId, projectScope: undefined },
+      projectScope: undefined, memoryScope: undefined, inputEntryIds: [], consumedPubRefsSet: new Set(),
+      isPublicationEntry: (e) => ContentPublicationEntry.is(e), applyMemoryScope: memoryScopedHistory, ctx: BG,
+    });
+    expect(bulkScan.verifiedNoForegroundThroughId).toBeGreaterThanOrEqual(baseEntryId + 270);
+    expect(bulkScan.unscannedPublicationMinId).toBeDefined();
+
+    // 5. MF-12: `entryProjectScope` recognizes `ContentPublicationEntry` & `memoryScopedHistory` isolates rotated `projectScope` even when `memoryScope` is empty!
+    const oldProjPub: import("@earendil-works/pi-durable").EntryRecord = {
+      id: 100 as EntryId, conversationId: rootCid as ConversationId, kind: ContentPublicationEntry.kind,
+      data: { parts: [{ type: "markdown", partId: "old", text: "旧项目报告" }], fallbackText: "旧项目报告", projectScope: "proj-1:rev1" },
+    };
+    const newProjPub: import("@earendil-works/pi-durable").EntryRecord = {
+      id: 101 as EntryId, conversationId: rootCid as ConversationId, kind: ContentPublicationEntry.kind,
+      data: { parts: [{ type: "markdown", partId: "new", text: "新项目报告" }], fallbackText: "新项目报告", projectScope: "proj-1:rev2" },
+    };
+    expect(entryProjectScope(oldProjPub)).toBe("proj-1:rev1");
+    expect(memoryScopedHistory([oldProjPub, newProjPub], [], undefined, "proj-1:rev2").map((e) => Number(e.id))).toEqual([101]);
+
+    // 6. 雷点 2: `attachNext` conditional CAS by immutable revision & projectScope never deletes a newer same-ID version!
+    const v1 = await enqueuePrivateAttachNext(hub.harness, {
+      id: "attach-cas-1", conversationId: rootCid, topicId: "root", summary: "旧版本顺带提醒", projectScope: null,
+    }, BG);
+    const sel1 = selectPendingAttachNext(await hub.harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn);
+    expect(sel1.tokens).toEqual([{ id: "attach-cas-1", revision: v1.revision!, projectScope: null }]);
+    // Newer revision overwrites same ID before old turn finishes!
+    const v2 = await enqueuePrivateAttachNext(hub.harness, {
+      id: "attach-cas-1", conversationId: rootCid, topicId: "root", summary: "新版本顺带提醒", projectScope: null,
+    }, BG);
+    expect(v2.revision!).toBeGreaterThan(v1.revision!);
+    expect(await consumePrivateAttachNext(hub.harness, rootCid, sel1.tokens, BG)).toBe(0);
+    const remaining = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? [];
+    expect(remaining.find((x) => x.id === "attach-cas-1")).toMatchObject({ revision: v2.revision, summary: "新版本顺带提醒" });
   });
 });

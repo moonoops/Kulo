@@ -639,7 +639,10 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           if (threadId && !replyToMessageId) {
             return fail("飞书话题回复必须提供被回复消息 ID（reply_to_message_id），已拒绝退化为全群发送。");
           }
-          const larkSnap = await lark.status();
+          const [larkSnap, targetDisplay] = await Promise.all([
+            lark.status(),
+            lark.resolveReplyTargetDisplay?.({ profile, chatId, threadId, replyToMessageId }).catch(() => undefined),
+          ]);
           const accountId = resolveLarkProfileAccountId(larkSnap, profile);
           const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
           return cardRes(host, api, {
@@ -647,7 +650,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             src: profile === "default" ? "飞书" : `飞书 (${profile})`,
             title: a.title?.trim() || "飞书回复待确认", summary: fullBody.slice(0, 140),
             wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
-            target: chatId, preview: fullBody, fullBody, driver: "lark-cli",
+            target: targetDisplay?.chatName ?? chatId, preview: fullBody, fullBody, driver: "lark-cli",
             op: replyToMessageId ? "im.messages.reply" : "im.messages.send",
             params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
             binding: compact({
@@ -655,9 +658,12 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
               profile,
               accountId,
               chatId,
+              chatName: targetDisplay?.chatName,
               threadId,
               replyToMessageId,
-              recipient: chatId,
+              replyTargetSender: targetDisplay?.replyTargetSender,
+              replyTargetPreview: targetDisplay?.replyTargetPreview,
+              recipient: targetDisplay?.chatName ?? chatId,
               matter: compact({
                 accountKey: accountId ?? `lark:${profile}`,
                 chatId,

@@ -23,6 +23,11 @@ const isFullTextOutboundKind = (kind: string | undefined) => kind === "lark_send
 const RAW_LARK_CHAT_ID_RE = /^oc_[A-Za-z0-9._-]+$/i;
 const RAW_OPAQUE_ENV_ID_RE = /^(?:env[-_]|node[-_]|[0-9a-f]{16,})/i;
 const RAW_OPAQUE_THREAD_ID_RE = /^(?:thr[-_]|thread[-_]|omt[-_]|om[-_]|msg[-_]|[0-9a-f-]{16,})/i;
+const shortDistinguisher = (raw: string): string => {
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i++) h = Math.imul(h ^ raw.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36).padStart(4, "0").slice(-4).toUpperCase();
+};
 
 export function buildAssistantConfirmationReview(
   it: Item,
@@ -45,25 +50,40 @@ export function buildAssistantConfirmationReview(
       : undefined;
   const targetLbl = nonEmpty(pa.targetLabel);
   const rawChat = nonEmpty(b?.chatId) ?? nonEmpty(p.chatId);
+  const trustedChatName = nonEmpty(b?.chatName);
   const recipient = pa.kind === "lark_send_reply"
-    ? (targetLbl && !RAW_LARK_CHAT_ID_RE.test(targetLbl)
-        ? targetLbl
-        : rawChat && !RAW_LARK_CHAT_ID_RE.test(rawChat)
-          ? rawChat
-          : rawChat || targetLbl
-            ? t("当前飞书会话", "Selected Feishu chat")
-            : undefined)
+    ? (trustedChatName && !RAW_LARK_CHAT_ID_RE.test(trustedChatName)
+        ? trustedChatName
+        : targetLbl && !RAW_LARK_CHAT_ID_RE.test(targetLbl)
+          ? targetLbl
+          : rawChat && !RAW_LARK_CHAT_ID_RE.test(rawChat)
+            ? rawChat
+            : rawChat || targetLbl
+              ? t(`当前飞书会话 (#${shortDistinguisher(rawChat ?? targetLbl!)})`, `Feishu chat (#${shortDistinguisher(rawChat ?? targetLbl!)})`)
+              : undefined)
     : (nonEmpty(b?.recipient) ?? nonEmpty(p.to) ?? targetLbl);
   const subject = nonEmpty(b?.subject) ?? nonEmpty(p.subject);
   const rawThread = nonEmpty(b?.threadId) ?? nonEmpty(p.replyToThreadId) ?? nonEmpty(p.threadId);
   const rawReplyMsg = nonEmpty(b?.replyToMessageId) ?? nonEmpty(p.replyToMessageId);
+  const targetSender = nonEmpty(b?.replyTargetSender);
+  const targetPreview = nonEmpty(b?.replyTargetPreview);
+  const larkAnchorDesc = targetSender && targetPreview
+    ? `${targetSender}：「${targetPreview}」`
+    : targetPreview
+      ? `「${targetPreview}」`
+      : targetSender;
+  const larkAnchorFallbackTag = rawReplyMsg || rawThread ? ` (#${shortDistinguisher(`${rawThread ?? ""}:${rawReplyMsg ?? ""}`)})` : "";
   const replyTarget = pa.kind === "lark_send_reply"
     ? (rawThread && rawReplyMsg
-        ? t("话题内指定消息", "Message in thread")
+        ? (larkAnchorDesc
+            ? `${t("话题内回复", "Thread reply")} · ${larkAnchorDesc}`
+            : `${t("话题内指定消息", "Message in thread")}${larkAnchorFallbackTag}`)
         : rawThread
-          ? t("话题回复", "Thread reply")
+          ? (larkAnchorDesc
+              ? `${t("话题回复", "Thread reply")} · ${larkAnchorDesc}`
+              : `${t("话题回复", "Thread reply")}${larkAnchorFallbackTag}`)
           : rawReplyMsg
-            ? t("指定消息", "Specific message")
+            ? (larkAnchorDesc ?? `${t("指定消息", "Specific message")}${larkAnchorFallbackTag}`)
             : undefined)
     : rawThread
       ? (RAW_OPAQUE_THREAD_ID_RE.test(rawThread) ? t("原邮件线索", "Original email thread") : rawThread)

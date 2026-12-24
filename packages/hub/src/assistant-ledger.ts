@@ -472,6 +472,26 @@ export class AssistantLedger {
   eventsAvailable(ids: readonly string[]) {
     return this.#run(() => !this.#exists() || !this.#unavailable(ids).size);
   }
+  verifySourceEvents(ids: readonly string[], versions?: Readonly<Record<string, string>>) {
+    return this.#run(() => {
+      if (!ids.length || !this.#exists()) return true;
+      const hasAnyRow = Boolean(this.#get("SELECT 1 FROM events LIMIT 1"));
+      if (!hasAnyRow) return true;
+      const rows = this.#all(
+        `SELECT id, event_version, deleted_at, body_pruned_at, json_extract(message_meta_json,'$.deleted') AS msg_deleted
+         FROM events WHERE id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(ids),
+      );
+      const byId = new Map(rows.map((r) => [String(r.id), r]));
+      return ids.every((id) => {
+        const row = byId.get(id);
+        if (!row) return false;
+        if (row.deleted_at != null || row.body_pruned_at != null || Number(row.msg_deleted) === 1) return false;
+        if (versions?.[id] && String(row.event_version ?? "") !== versions[id]) return false;
+        return true;
+      });
+    });
+  }
 
   /** Live outgoing reply recheck (pre-classify, pre-deliver, pre-confirm).
    * Distinguishes having replied at all (`replied`) from settling all promised follow-up obligations (`settled`). */

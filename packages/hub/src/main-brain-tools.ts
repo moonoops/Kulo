@@ -38,7 +38,8 @@ export interface MainBrainToolArgHelpers {
 
 export interface MainBrainMessagesDeps {
   ledger: Pick<AssistantLedger, "searchDigests" | "readEventsByIds">;
-  larkConnector: Pick<LarkConnectorService, "status" | "syncNow" | "listChats" | "readChat" | "searchMessages">;
+  larkConnector: Pick<LarkConnectorService, "status" | "syncNow" | "listChats" | "readChat" | "searchMessages">
+    & Partial<Pick<LarkConnectorService, "resolveReplyTargetDisplay">>;
   sparkMail: Pick<SparkMailService, "status" | "invokeRead">;
   proposeDecisionCard: (i: Parameters<AssistantCoordinator["proposeDecisionCard"]>[0]) => Promise<AssistantItemView>;
   isConversationInProactiveWake?: (conversationId: number) => Promise<boolean>;
@@ -220,9 +221,10 @@ export async function dispatchMainBrainMessages(
       );
     }
     const title = h.optText(a.title, "title", 120) ?? "飞书回复待确认";
-    const [suppressAlertNotification, larkSnap] = await Promise.all([
+    const [suppressAlertNotification, larkSnap, targetDisplay] = await Promise.all([
       Promise.resolve(deps.isConversationInProactiveWake?.(turn.conversationId)).then(Boolean),
       deps.larkConnector.status(),
+      deps.larkConnector.resolveReplyTargetDisplay?.({ profile, chatId, threadId, replyToMessageId }).catch(() => undefined),
     ]);
     const accountId = resolveLarkProfileAccountId(larkSnap, profile);
     const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
@@ -234,7 +236,7 @@ export async function dispatchMainBrainMessages(
         title: title.slice(0, 80), summary: fullBody.slice(0, 140), suppressAlertNotification,
         pendingAction: buildBoundPendingAction({
           pfx: "lark-reply", kind: "lark_send_reply",
-          label: "确认发送", targetLabel: chatId, fullBody,
+          label: "确认发送", targetLabel: targetDisplay?.chatName ?? chatId, fullBody,
           driverId: "lark-cli", operation: replyToMessageId ? "im.messages.reply" : "im.messages.send",
           params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
           binding: compact({
@@ -242,9 +244,12 @@ export async function dispatchMainBrainMessages(
             profile,
             accountId,
             chatId,
+            chatName: targetDisplay?.chatName,
             threadId,
             replyToMessageId,
-            recipient: chatId,
+            replyTargetSender: targetDisplay?.replyTargetSender,
+            replyTargetPreview: targetDisplay?.replyTargetPreview,
+            recipient: targetDisplay?.chatName ?? chatId,
             matter: compact({
               accountKey: accountId ?? `lark:${profile}`,
               chatId,

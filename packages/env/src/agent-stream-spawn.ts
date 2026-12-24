@@ -38,7 +38,7 @@ export function buildNodeCapabilities(o: {
   macosCap: string; extra?: readonly string[]; computerCapabilities: readonly string[];
 }): string[] {
   return [...new Set([
-    "fs", "bash", ...(process.platform === "darwin" ? [o.macosCap, P.CONNECTORS_CAPABILITY] : []),
+    "fs", "bash", ...(process.platform === "darwin" ? [o.macosCap, P.CONNECTORS_CAPABILITY, P.SPARK_VERIFIED_BINDING_CAPABILITY] : []),
     P.TRUSTED_HOST_EXECUTION_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
     ...workerIsolationCapabilities(), ...(o.extra ?? []),
     ...o.computerCapabilities,

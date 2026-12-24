@@ -587,6 +587,7 @@ export const buildMainBrainAssistantMessage = (
 export function buildMainBrainDeltaContext(opts: {
   orderedEntries: readonly EntryRecord[]; excludeEntryIds: ReadonlySet<number>; queuedInputEntryIds: ReadonlySet<number>;
   alreadyConsumedEntryIds?: ReadonlySet<number>; unscannedForegroundMinId?: number;
+  prevSyncedThroughEntryId?: number; unscannedPublicationMinId?: number;
   resetSession: boolean; envs: readonly EnvNodeDescriptor[]; uploads?: MainBrainUploadReader; redact: (t: string) => string;
   onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
   conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
@@ -603,7 +604,7 @@ export function buildMainBrainDeltaContext(opts: {
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
   let fallbackInputEntryId: number | undefined, hasPrivateHealth = false;
   let firstSkippedUserId: number | undefined = opts.unscannedForegroundMinId;
-  let firstSkippedPublicationId: number | undefined;
+  let firstSkippedPublicationId: number | undefined = opts.unscannedPublicationMinId;
   const cands: Array<{
     entry: EntryRecord; id: number; line: string; priv: boolean;
     pubRef?: string; isUser: boolean; isPublication: boolean; isBackground: boolean;
@@ -682,47 +683,35 @@ export function buildMainBrainDeltaContext(opts: {
   }
 
   const maxChars = resetSession ? RESET_DELTA_MAX_CHARS : DELTA_MAX_CHARS;
-  let kept: typeof cands;
+  const selectedById = new Map<number, (typeof cands)[number]>();
+  let usedChars = 0;
+  const tryTake = (item: (typeof cands)[number]) => {
+    if (!selectedById.size && item.line.length > maxChars) {
+      selectedById.set(item.id, { ...item, line: item.line.slice(-maxChars) });
+      usedChars = maxChars;
+      return false;
+    }
+    if (usedChars + item.line.length > maxChars) return false;
+    selectedById.set(item.id, item);
+    usedChars += item.line.length;
+    return true;
+  };
   if (resetSession) {
-    const keptRev: typeof cands = [];
-    for (let i = cands.length - 1, chars = 0; i >= 0; i--) {
-      if (keptRev.length >= RESET_DELTA_MAX_ENTRIES) break;
+    // Prioritize unread foreground inputs (id > prevSyncedThroughEntryId) before tail rebuild excerpt (MF-11).
+    const prevSync = opts.prevSyncedThroughEntryId;
+    if (prevSync !== undefined) {
+      for (const item of cands) if (!item.isBackground && item.id > prevSync && !tryTake(item)) break;
+    }
+    for (let i = cands.length - 1; i >= 0 && selectedById.size < RESET_DELTA_MAX_ENTRIES; i--) {
       const item = cands[i]!;
-      if (!keptRev.length && item.line.length > maxChars) { keptRev.push({ ...item, line: item.line.slice(-maxChars) }); break; }
-      if (chars + item.line.length > maxChars) break;
-      keptRev.push(item); chars += item.line.length;
+      if (!selectedById.has(item.id) && !tryTake(item)) break;
     }
-    kept = keptRev.reverse();
   } else {
-    // Incremental delta sync (MF-11):
-    // 1. Prioritize unconsumed foreground entries in contiguous ascending order so long publications can NEVER starve user input `#41`.
-    // 2. Fill remaining budget with background publications/wakes in contiguous ascending order so `consumedPublicationThroughEntryId` advances monotonically without holes.
-    const selectedById = new Map<number, (typeof cands)[number]>();
-    let usedChars = 0;
-    for (const item of cands) {
-      if (item.isBackground) continue;
-      if (!selectedById.size && item.line.length > maxChars) {
-        selectedById.set(item.id, { ...item, line: item.line.slice(-maxChars) });
-        usedChars = maxChars;
-        break;
-      }
-      if (usedChars + item.line.length > maxChars) break;
-      selectedById.set(item.id, item);
-      usedChars += item.line.length;
-    }
-    for (const item of cands) {
-      if (!item.isBackground) continue;
-      if (!selectedById.size && item.line.length > maxChars) {
-        selectedById.set(item.id, { ...item, line: item.line.slice(-maxChars) });
-        usedChars = maxChars;
-        break;
-      }
-      if (usedChars + item.line.length > maxChars) break;
-      selectedById.set(item.id, item);
-      usedChars += item.line.length;
-    }
-    kept = cands.filter((c) => selectedById.has(c.id)).map((c) => selectedById.get(c.id)!);
+    // Incremental sync (MF-11): contiguous foreground inputs first, then contiguous background publications/wakes.
+    for (const item of cands) if (!item.isBackground && !tryTake(item)) break;
+    for (const item of cands) if (item.isBackground && !tryTake(item)) break;
   }
+  const kept = cands.filter((c) => selectedById.has(c.id)).map((c) => selectedById.get(c.id)!);
 
   const keptIds = new Set(kept.map((item) => item.id));
   for (const cand of cands) {

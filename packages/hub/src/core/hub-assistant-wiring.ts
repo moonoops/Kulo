@@ -203,6 +203,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     ...asstShared,
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
     onAcpMainBrainRelay: acpRelay,
+    verifySourceEvents: (ids, versions) => assistantLedger.verifySourceEvents(ids, versions),
   });
   const assistantCoordinator = new AssistantCoordinator({
     ...asstShared, ledger: assistantLedger, ambientModel,

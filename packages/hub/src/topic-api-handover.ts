@@ -114,7 +114,7 @@ export function createTopicHandoverExtension(redact: (t: string) => string) {
         const { deltaPrefix } = buildMainBrainDeltaContext({
           conversationId: Number(api.conversationId),
           orderedEntries: eligible, excludeEntryIds: new Set(), queuedInputEntryIds: new Set(),
-          resetSession: true, handover: true, envs: [], redact,
+          resetSession: true, handover: true, projectScope: current, envs: [], redact,
         });
         if (!deltaPrefix) return;
         return { messages: [{ role: "user" as const, content: deltaPrefix, timestamp: api.now() }, ...messages] };

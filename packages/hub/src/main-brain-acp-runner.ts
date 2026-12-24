@@ -11,11 +11,15 @@ import { compact } from "./core/validation.js";
 import {
   absorbMeta, after, cancelRemoteExternalRun, computeNextConsumedPublications, computeNextSyncedEntryId,
   createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
+  scanMainBrainDeltaEntries,
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
 import * as DS from "./main-brain-delta-sync.js";
-import { consumePrivateAttachNextInTx, ensureProactiveDeliveryState, ProactiveDeliveryDoc, selectPendingAttachNext, wakeConsumptionRef } from "./proactive-delivery.js";
+import {
+  consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
+  selectPendingAttachNext, wakeConsumptionRef, type PrivateAttachConsumeToken,
+} from "./proactive-delivery.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
@@ -316,7 +320,10 @@ export class MainBrainAcpRunner {
       busy: false, responseId: item.turnId, runFailure: compact({ reason: fb.reason, message: fb.message, provider, at: Date.now() }),
     }, true);
   }
-  async #commitAssistant(a: ActiveTurn, text: string, suffix: string, usage: DS.MainBrainReplyUsage, consumeAttachIds?: readonly string[]) {
+  async #commitAssistant(
+    a: ActiveTurn, text: string, suffix: string, usage: DS.MainBrainReplyUsage,
+    consumeAttachTokens?: readonly PrivateAttachConsumeToken[],
+  ) {
     const trimmed = text.trim(), cid = a.conversationId;
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
@@ -325,7 +332,7 @@ export class MainBrainAcpRunner {
       detachedReview: a.detached || undefined, relayRequestIds: a.relayIds.size ? [...a.relayIds] : undefined,
       wakeRequestId: a.relayRequestId,
     });
-    await this.#d.harness.commit(async (tx) => {
+    const admittedSubId = await this.#d.harness.commit(async (tx) => {
       await assertSpecialistTurn(tx, a);
       if (await nativeMemoryScopeInTx(tx) !== a.memoryScope) throw memoryChanged();
       await assertRelayAccess(tx, cid, a.relayIds, true);
@@ -337,12 +344,19 @@ export class MainBrainAcpRunner {
       const entry = { kind: D.AssistantEntry.kind,
         data: compact({ ...data, workspaceAuthor: a.workspaceAuthor, ...usage.data }) as unknown as D.JsonObject,
         model: [DS.buildMainBrainAssistantMessage(trimmed, usage.modelId, Date.now(), usage.provider, usage.tokenUsage)] };
-      if (a.detached) await writeDetachedAnswer(tx, cid, requestId, entry);
-      else {
-        await conv.admit(tx, { type: "write", requestId, entry });
-        if (consumeAttachIds?.length) await consumePrivateAttachNextInTx(tx, cid, consumeAttachIds);
+      if (a.detached) {
+        await writeDetachedAnswer(tx, cid, requestId, entry);
+        return undefined;
       }
+      return conv.admit(tx, { type: "write", requestId, entry });
     }, BG);
+    if (!a.detached && admittedSubId !== undefined && consumeAttachTokens?.length) {
+      const sub = await this.#d.harness.submission(admittedSubId, BG).catch(() => undefined);
+      const st = await sub?.status(BG).catch(() => undefined);
+      if (st?.status === "done" && st.entry !== undefined) {
+        await consumePrivateAttachNext(this.#d.harness, cid, consumeAttachTokens, BG).catch(() => {});
+      }
+    }
     if (!a.detached && trimmed !== "[COORDINATOR_OK]") {
       await settleConversationTicketDeliveries(this.#d.harness, cid, BG).catch(() => {});
     }
@@ -471,6 +485,7 @@ export class MainBrainAcpRunner {
           return {
             deltaPrefix: "", replayedPublicationRefs: [] as string[], hasPrivateHealth: false,
             scannedThroughEntryId: undefined as number | undefined,
+            verifiedNoForegroundThroughId: undefined as number | undefined,
             firstSkippedUserId: undefined as number | undefined,
             firstSkippedPublicationId: undefined as number | undefined,
             fallbackInputEntryId: undefined as number | undefined,
@@ -478,51 +493,23 @@ export class MainBrainAcpRunner {
           };
         }
         const tail = !sameClient || !prev?.syncedThroughEntryId;
-        let pageEntries: readonly D.EntryRecord[];
-        let scannedThroughEntryId: number | undefined;
-        let unscannedForegroundMinId: number | undefined;
-        if (tail) {
-          const page = await conv.entries({ order: "descending" }, 16, undefined, BG);
-          const visible = prev && prev.projectScope !== projectScope
-            ? page.items.filter((e) => a.inputEntryIds.includes(Number(e.id))) : [...page.items].reverse();
-          pageEntries = memoryScopedHistory(visible, a.inputEntryIds, a.memoryScope, projectScope ?? null);
-          scannedThroughEntryId = visible.length ? Number(visible.at(-1)!.id) : undefined;
-        } else {
-          const fgMinId = prev!.syncedThroughEntryId! + 1;
-          const pubMinId = (prev!.consumedPublicationThroughEntryId ?? 0) + 1;
-          const priorPubs: D.EntryRecord[] = [];
-          if (pubMinId < fgMinId && (!prev || prev.projectScope === projectScope)) {
-            const pubMax = (fgMinId - 1) as D.EntryId;
-            let pCur: D.Cursor | undefined;
-            for (let pIdx = 0; pIdx < 4; pIdx++) {
-              const p = await conv.entries({ minEntryId: pubMinId as D.EntryId, maxEntryId: pubMax, order: "ascending" }, 64, pCur, BG);
-              for (const e of p.items) if (ContentPublicationEntry.is(e)) priorPubs.push(e);
-              if (!p.next) break;
-              pCur = p.next;
-            }
-          }
-          const fgItems: D.EntryRecord[] = [];
-          let fCur: D.Cursor | undefined;
-          let hasMoreFg = false;
-          for (let pIdx = 0; pIdx < 4; pIdx++) {
-            const p = await conv.entries({ minEntryId: fgMinId as D.EntryId, order: "ascending" }, 64, fCur, BG);
-            fgItems.push(...p.items);
-            if (!p.next) break;
-            fCur = p.next;
-            if (pIdx === 3) hasMoreFg = true;
-          }
-          const lastFgId = fgItems.length ? Number(fgItems.at(-1)!.id) : prev!.syncedThroughEntryId!;
-          scannedThroughEntryId = lastFgId;
-          if (hasMoreFg) unscannedForegroundMinId = lastFgId + 1;
-          const combined = [...priorPubs, ...fgItems];
-          pageEntries = prev && prev.projectScope !== projectScope
-            ? combined.filter((e) => a.inputEntryIds.includes(Number(e.id))) : combined;
-        }
+        const consumedPubRefsSet = new Set(sameClient ? (prev?.consumedPublicationRefs ?? []) : []);
+        const {
+          pageEntries, scannedThroughEntryId, verifiedNoForegroundThroughId,
+          unscannedForegroundMinId, unscannedPublicationMinId,
+        } = await scanMainBrainDeltaEntries({
+          conv, cid, tail, sameClient, prev, projectScope, memoryScope: a.memoryScope,
+          inputEntryIds: a.inputEntryIds, consumedPubRefsSet,
+          isPublicationEntry: (e) => ContentPublicationEntry.is(e),
+          applyMemoryScope: memoryScopedHistory, ctx: BG,
+        });
         const delta = DS.buildMainBrainDeltaContext({
           conversationId: cid,
-          consumedPublicationRefs: new Set(sameClient ? (prev?.consumedPublicationRefs ?? []) : []),
+          consumedPublicationRefs: consumedPubRefsSet,
           alreadyConsumedEntryIds: prevOooIds.length ? new Set(prevOooIds) : undefined,
+          prevSyncedThroughEntryId: !prev || prev.projectScope === projectScope ? prev?.syncedThroughEntryId : undefined,
           unscannedForegroundMinId,
+          unscannedPublicationMinId,
           handover: profile.scoped || route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
           orderedEntries: await visibleTurnEntries(harness, cid, pageEntries, projectScope), excludeEntryIds: new Set(a.inputEntryIds),
           onReplay: (e) => { for (const id of ticketDependencies(e)) a.relayIds.add(id); },
@@ -531,7 +518,7 @@ export class MainBrainAcpRunner {
         if (!sameClient && route.pending && route.pending.length) {
           delta.deltaPrefix += "\n尚未完成的任务（由原负责人继续处理）：" + route.pending.join("、");
         }
-        return { ...delta, scannedThroughEntryId };
+        return { ...delta, scannedThroughEntryId, verifiedNoForegroundThroughId };
       };
       const query = items.map((s) => DS.stripVoiceDelegationScaffolding(s.promptText)).filter(Boolean).join("\n");
       const [convCtx, prefs, turnContext, ...prepped] = await Promise.all([
@@ -541,7 +528,9 @@ export class MainBrainAcpRunner {
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
       const attachSnap = !a.detached && !a.isWake && !profile.scoped ? deliverySnap : undefined;
-      const pendingAttach = attachSnap ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact) : { ids: [] as string[], block: "" };
+      const pendingAttach = attachSnap
+        ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact)
+        : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
       const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
@@ -676,6 +665,7 @@ export class MainBrainAcpRunner {
       const syncedId = computeNextSyncedEntryId({
         sameClient, isWake: a.isWake, prevSyncedThroughEntryId: prev?.syncedThroughEntryId, inputEntryIds: a.inputEntryIds,
         fallbackInputEntryId: convCtx.fallbackInputEntryId, highestReplayedEntryId: convCtx.highestReplayedEntryId,
+        verifiedNoForegroundThroughId: convCtx.verifiedNoForegroundThroughId,
         firstSkippedUserId: convCtx.firstSkippedUserId,
       });
       const pubWatermarks = computeNextConsumedPublications({
@@ -747,7 +737,7 @@ export class MainBrainAcpRunner {
       }
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
-      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.ids);
+      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens);
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
       await syncOutOfOrderInputs(sessionId);
       if (!profile.scoped && this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
