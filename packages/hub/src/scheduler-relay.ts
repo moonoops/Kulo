@@ -17,7 +17,8 @@ import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
 import {
   applyReviewObservationToVerification, computeDeliverableRevision, containsExactTicketId, detectReviewRejectionGap,
-  isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent, writeTicketDeliveryReceipt,
+  isDeferredReviewReply, isVerificationAcceptedForCurrentTicket, matchesCurrentDeliverableContent,
+  stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
@@ -247,14 +248,18 @@ export async function relayAssistantForRequest(tx: ReadTx, cid: number, requestI
 
 export const WITHHELD_OR_DEFERRED_DELIVERY_RE =
   /(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下|暂不(?:交付|处理|发布|通过|合入|采纳|上线|提交|确认|结清|发|看)?|先不(?:交付|处理|发布|通过|合入|采纳|发|看)|暂缓(?:交付|处理|发布|上线|提交)?|暂未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成)|尚未(?:交付|处理|发布|复核|核实|核对|确认|通过|完成|就绪|看)|还(?:没|未)(?:交付|处理|复核|核实|确认|通过|完成|看)|(?<!无|零|没有)(?:未|不|不能|不可|不予|拒绝|撤回|取消)(?:予|能|可)?(?:正式)?(?:交付|发布|采纳|结清|验收通过)|(?<!无|零|没有)待(?:处理|确认|核实|复核|验收|补充|完善|修复|验证|定|观察|跟进|后续|看)|留待|搁置|挂起|\b(?:check|review|look(?:\s+at(?:\s+it)?)?)\s+later\b|\b(?:do\s+not|don't|cannot|can't|not(?:\s+yet)?(?:\s+ready\s+to)?)\s+(?:deliver(?:ed)?|publish(?:ed)?|approve(?:d)?|accept(?:ed)?|release(?:d)?)\b|\b(?:withheld|deferred?|on\s+hold|hold\s+off|pending(?:\s+(?:review|confirmation|verification|delivery))?|skip(?:ped)?\s+for\s+now)\b)/iu;
+export const MEMBER_REJECTED_OR_FAILED_RE =
+  /(?<!无|零|没有|暂|尚|还)(?:未通过|不通过|未能通过|没有通过|未完成|未就绪|未上线|未合入|未生效|未达标|不合格|有误|有问题|存在问题|存在缺陷|测试失败|构建失败|验证失败|验收失败|复核失败|失败|报错|驳回|退回|打回|需返工|需要返工|待返工|返工)(?!(?:的)?(?:问题|原因|缺陷|根因|bug))|(?<!\b(?:0|no|zero|without)\s+)\b(?:not\s+(?:pass(?:ed|ing)?|ready|done|completed?|approved|accepted|verified)|did\s+not\s+pass|didn't\s+pass|fail(?:ed|ing|ure)?|reject(?:ed)?|needs?\s+rework|rework\s+required)\b/iu;
 const MEMBER_DELIVERY_AFFIRM_RE =
-  /(?:正式)?(?:交付|发布|上线|完成|通过|合入|采纳|就绪|无误|合规|正常|生效|定稿|结清|已修复|已解决|已实现|已输出|已生成|核对无误|核验通过|验证通过|复核通过)|\b(?:deliver(?:ed)?|publish(?:ed)?|shipped|deployed|completed?|pass(?:ed)?|approved|accepted|verified|resolved|fixed|implemented|ready|done|lgtm)\b/iu;
+  /(?<!(?:未|不|没|没有|尚未|暂未|未能|并未|无法|不能|不可|不予|拒绝|撤回|取消|暂不|先不)[ \t]*(?:予|能|可)?[ \t]*(?:正式)?)(?:(?:已|已经|正式|确认|核对|核验|验证|复核)[ \t]*(?:正式)?(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|生效|定稿|结清)|(?:交付|发布|上线|完成|通过|合入|采纳|就绪|合规|正常|生效|定稿|结清|已修复|已解决|已实现|已输出|已生成))|(?<!有|存在)无误|(?<!\b(?:not|never|no|cannot|can't|don't|do\s+not|didn't|did\s+not|hasn't|haven't|isn't|aren't|wasn't|weren't)\s+(?:yet\s+)?)\b(?:deliver(?:ed)?|publish(?:ed)?|shipped|deployed|completed?|pass(?:ed)?|approved|accepted|verified|resolved|fixed|implemented|ready|done|lgtm)\b/iu;
 const BARE_RELAY_ACK_ONLY_RE =
   /^(?:已)?收到[^，,。；;\n]{0,28}?(?:回传|汇报|报告|通知|消息)[!！。.,，\s]*$/iu;
 const COMBINED_ALL_AFFIRM_RE =
   /(?:两\s*(?:单|项|个|边|部分)|三\s*(?:单|项|个)|双(?:方|单|项)|全部(?:任务|工单|子任务|结果|成果)?|所有(?:任务|工单|子任务|结果|成果)?|均已|都已|均通过|都通过|\bboth\b|\ball\s+(?:tasks|tickets|items|results)\b)/iu;
 const COMBINED_CONTRAST_SPLIT_RE =
   /\s*(?=(?:但(?:是)?|不过|然而|而|却|至于|另外|\b(?:but|however|while|whereas)\b))/iu;
+const QUERY_ONLY_TOOL_NAME_RE =
+  /^(?:kulo_(?:status|tasks|list_tickets|ticket_status|history_search|memory_recall)|list_tickets|get_status)$/i;
 
 export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string, TicketRecord> }>, t: TicketRecord): TicketRecord[] {
   const rec = t.finalRelay?.runEpoch === t.runEpoch ? t.finalRelay : undefined;
@@ -318,28 +323,67 @@ function extractDistinctMemberMarkers(m: TicketRecord, group: readonly TicketRec
   });
 }
 
+export function resolveReplyAttributionGroup(
+  st: Readonly<{ tickets: Record<string, TicketRecord> }>,
+  t: TicketRecord,
+  replyText?: string,
+  includeDeliverableMatchedPeers = false,
+): TicketRecord[] {
+  const base = resolveCombinedRelayGroup(st, t);
+  if (!replyText?.trim()) return base;
+  const seen = new Set(base.map((m) => m.id));
+  const out = [...base];
+  for (const o of Object.values(st.tickets)) {
+    if (seen.has(o.id) || o.originConversationId !== t.originConversationId) continue;
+    if (containsExactTicketId(replyText, o.id) || (includeDeliverableMatchedPeers && o.status === "ready" && matchesCurrentDeliverableContent(replyText, o))) {
+      seen.add(o.id);
+      out.push(o);
+    }
+  }
+  return out;
+}
+
 export function extractCombinedMemberReplySlice(
   replyText: string,
   member: TicketRecord,
   group: readonly TicketRecord[],
-  turnToolTexts: readonly string[] = [],
-): { covered: boolean; scopedText?: string; deferred?: boolean; globalAmbiguousRejection?: boolean } {
+  _turnToolTexts: readonly string[] = [],
+): { covered: boolean; scopedText?: string; deferred?: boolean; rejected?: boolean; globalAmbiguousRejection?: boolean } {
   const trimmed = replyText.trim();
   if (!trimmed) return { covered: false };
-  if (group.length <= 1) {
-    if (/\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(trimmed) && !containsExactTicketId(trimmed, member.id)) return { covered: false };
-    const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
-    const rejected = Boolean(detectReviewRejectionGap(trimmed));
-    return { covered: !deferred && !rejected, scopedText: trimmed, deferred };
+  let effGroup = group;
+  if (effGroup.length <= 1) {
+    const mentionedIds = [...new Set((trimmed.match(/\bT-(?:[A-Z0-9]+-)*\d+\b/gi) ?? []).map((s) => s.toUpperCase()))];
+    if (mentionedIds.length > 0 && !containsExactTicketId(trimmed, member.id)) return { covered: false };
+    if (mentionedIds.length >= 2) {
+      effGroup = [
+        member,
+        ...mentionedIds
+          .filter((id) => id !== member.id.toUpperCase())
+          .map((id) => ({ ...member, id, title: "", goal: "", role: "", memberExecution: undefined, agentAssignment: undefined, latestReport: undefined })),
+      ];
+    } else {
+      const scrubbed = stripHistoricalResolvedClauses(trimmed);
+      const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
+      const rejected = Boolean(detectReviewRejectionGap(trimmed)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbed);
+      const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed)
+        && (!containsExactTicketId(trimmed, member.id) || matchesCurrentDeliverableContent(trimmed, member) || MEMBER_DELIVERY_AFFIRM_RE.test(scrubbed));
+      return { covered: !deferred && !rejected && hasPositive, scopedText: trimmed, deferred, rejected };
+    }
   }
+  const useOrdinals = effGroup.length === group.length;
   const markersByMember = new Map<string, { idx: number; tokens: string[]; ordRe?: RegExp }>();
-  group.forEach((m, idx) => {
-    markersByMember.set(m.id, { idx, tokens: extractDistinctMemberMarkers(m, group), ordRe: combinedOrdinalMatcher(idx, group.length) });
+  effGroup.forEach((m, idx) => {
+    markersByMember.set(m.id, {
+      idx,
+      tokens: extractDistinctMemberMarkers(m, effGroup),
+      ordRe: useOrdinals ? combinedOrdinalMatcher(idx, effGroup.length) : undefined,
+    });
   });
   const mentionedIn = (clause: string): Set<string> => {
     const hits = new Set<string>();
     const low = clause.toLowerCase();
-    for (const m of group) {
+    for (const m of effGroup) {
       const info = markersByMember.get(m.id)!;
       if (
         containsExactTicketId(clause, m.id)
@@ -388,27 +432,29 @@ export function extractCombinedMemberReplySlice(
   }
   if (anyExplicit) {
     const scopedText = (perMember.get(member.id) ?? []).join("；").trim() || undefined;
+    const scrubbedScoped = scopedText ? stripHistoricalResolvedClauses(scopedText) : "";
     const deferred = Boolean(scopedText && (isDeferredReviewReply(scopedText) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scopedText)));
-    const rejected = Boolean(scopedText && detectReviewRejectionGap(scopedText));
+    const rejected = Boolean(scopedText && (detectReviewRejectionGap(scopedText) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedScoped)));
     const hasPositive = Boolean(
       scopedText
       && !BARE_RELAY_ACK_ONLY_RE.test(scopedText)
-      && (matchesCurrentDeliverableContent(scopedText, member) || MEMBER_DELIVERY_AFFIRM_RE.test(scopedText)),
+      && (matchesCurrentDeliverableContent(scopedText, member) || MEMBER_DELIVERY_AFFIRM_RE.test(scrubbedScoped)),
     );
     const covered = Boolean(scopedText) && !deferred && !rejected && hasPositive;
-    return { covered, scopedText, deferred };
+    return { covered, scopedText, deferred, rejected };
   }
-  const hasGap = Boolean(detectReviewRejectionGap(trimmed));
+  const scrubbedAll = stripHistoricalResolvedClauses(trimmed);
+  const hasGap = Boolean(detectReviewRejectionGap(trimmed)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrubbedAll);
   const deferred = isDeferredReviewReply(trimmed) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(trimmed);
   if (COMBINED_ALL_AFFIRM_RE.test(trimmed)) {
-    const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed) && MEMBER_DELIVERY_AFFIRM_RE.test(trimmed);
-    return { covered: !hasGap && !deferred && hasPositive, scopedText: trimmed, deferred };
+    const hasPositive = !BARE_RELAY_ACK_ONLY_RE.test(trimmed) && MEMBER_DELIVERY_AFFIRM_RE.test(scrubbedAll);
+    return { covered: !hasGap && !deferred && hasPositive, scopedText: trimmed, deferred, rejected: hasGap };
   }
   if (deferred) {
     return { covered: false, scopedText: trimmed, deferred: true };
   }
   if (hasGap) {
-    return { covered: false, globalAmbiguousRejection: true };
+    return { covered: false, rejected: true, globalAmbiguousRejection: true };
   }
   return { covered: false };
 }
@@ -484,13 +530,13 @@ export async function recordTicketDeliveryInTx(
   if (t.delegation.review?.runEpoch !== t.runEpoch) {
     t.delegation.review = { runEpoch: t.runEpoch, at: now };
   }
-  const group = resolveCombinedRelayGroup(st, t);
+  const group = resolveReplyAttributionGroup(st, t, replyText, true);
   if (replyText !== undefined) {
     const slice = extractCombinedMemberReplySlice(replyText, t, group, turnToolTexts);
     if (slice.scopedText) {
       applyReviewObservationToVerification(t, slice.scopedText, now);
     }
-    if (!slice.covered || slice.deferred) return undefined;
+    if (!slice.covered || slice.deferred || slice.rejected) return undefined;
   } else if (group.length >= 2) {
     const matchedInPubCall = Boolean(turnToolTexts?.some((txt) => containsExactTicketId(txt, t.id)));
     if (!matchedInPubCall) return undefined;
@@ -565,6 +611,7 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
   let curTurnToolTexts: string[] = [];
   let curTurnRelayTicketIds = new Set<string>();
   let callTextsByCallId = new Map<string, string[]>();
+  let toolNameByCallId = new Map<string, string>();
   const recordCallText = (cid: unknown, payload: string) => {
     if (typeof cid !== "string" || !cid.trim()) return;
     const key = cid.trim(), list = callTextsByCallId.get(key) ?? [];
@@ -584,9 +631,14 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
       continue;
     }
     if (ToolResultEntry.is(e)) {
-      const serialized = JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? "");
-      curTurnToolTexts.push(serialized);
       const d = asRecord(e.data);
+      const rawCid = typeof (d?.toolCallId ?? d?.callId) === "string" ? String(d?.toolCallId ?? d?.callId).trim() : "";
+      const tName = (typeof (d?.toolName ?? d?.name) === "string" ? String(d?.toolName ?? d?.name).trim() : "")
+        || (rawCid ? (toolNameByCallId.get(rawCid) ?? "") : "");
+      if (QUERY_ONLY_TOOL_NAME_RE.test(tName)) continue;
+      const serialized = JSON.stringify(e.data ?? "") + " " + JSON.stringify(e.model ?? "");
+      const distinctIds = new Set((serialized.match(/\bT-(?:[A-Z0-9]+-)*\d+\b/gi) ?? []).map((s) => s.toUpperCase()));
+      if (distinctIds.size <= 1) curTurnToolTexts.push(serialized);
       recordCallText(d?.toolCallId ?? d?.callId, serialized);
       for (const m of e.model ?? []) {
         const mr = asRecord(m);
@@ -598,7 +650,11 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
       for (const m of e.model ?? []) {
         if (m.role === "assistant" && Array.isArray(m.content)) {
           for (const p of m.content) {
-            if (p.type === "toolCall" && typeof p.id === "string") recordCallText(p.id, JSON.stringify(p.arguments ?? ""));
+            if (p.type === "toolCall" && typeof p.id === "string") {
+              const tName = typeof p.name === "string" ? p.name.trim() : "";
+              if (tName) toolNameByCallId.set(p.id.trim(), tName);
+              if (!QUERY_ONLY_TOOL_NAME_RE.test(tName)) recordCallText(p.id, JSON.stringify(p.arguments ?? ""));
+            }
           }
         }
       }
@@ -618,6 +674,7 @@ export function collectVisibleSettlementPubs(entriesAsc: readonly EntryRecord[],
       curTurnToolTexts = [];
       curTurnRelayTicketIds = new Set();
       callTextsByCallId = new Map();
+      toolNameByCallId = new Map();
     } else if (e.kind === "kulo.content_publication") {
       const data = asRecord(e.data), src = asRecord(data?.source);
       if (Number(src?.conversationId) === conversationId && typeof src?.callId === "string" && src.callId.trim()) {

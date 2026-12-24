@@ -12,8 +12,8 @@ import { sourceProof } from "./recurring-lark.js";
 import { selectedSteps, type ApprovedWork, type RecurringRun } from "./recurring-plan.js";
 import {
   collectVisibleSettlementPubs, extractCombinedMemberReplySlice, isWorkerRelayOriginCurrent, recordAssistantReview,
-  recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope, resolveTicketSettlementAnchor,
-  WITHHELD_OR_DEFERRED_DELIVERY_RE, workerRelayKey, type VisibleSettlementPub,
+  recordTicketDeliveryInTx, resolveCombinedRelayGroup, resolveExpectedTicketProjectScope, resolveReplyAttributionGroup,
+  resolveTicketSettlementAnchor, workerRelayKey, type VisibleSettlementPub,
 } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -693,58 +693,87 @@ export async function settleConversationTicketDeliveries(
       // Already-published tickets must NEVER be re-evaluated or revoked by unrelated later replies!
       if (!isTicketDeliverablePublished(t)) {
         const hasBoundRelayId = (p: VisibleSettlementPub) => [...boundReqIds].some((rid) => p.relayIds.has(rid));
-        let matchingPub = [...visiblePubs].reverse().find((p) =>
+        const allConvTickets = Object.values(st.tickets).filter((o) => o.originConversationId === conversationId);
+        const evalPubForTicket = (p: VisibleSettlementPub, fromDirect: boolean): {
+          status: "covered" | "blocked" | "unmentioned";
+          globalAmbiguousRejection?: boolean;
+        } => {
+          if (p.text !== undefined) {
+            if (isDeferredReviewReply(p.text)) return { status: "blocked" };
+            const peerGroup = resolveReplyAttributionGroup(st, t, p.text, !fromDirect);
+            const slice = extractCombinedMemberReplySlice(p.text, t, peerGroup, p.turnToolTexts);
+            if (slice.deferred || slice.rejected || slice.globalAmbiguousRejection) {
+              return { status: "blocked", globalAmbiguousRejection: slice.globalAmbiguousRejection || slice.rejected };
+            }
+            if (!slice.covered) return { status: "unmentioned" };
+            if (!fromDirect) {
+              const targetText = slice.scopedText ?? p.text;
+              const attributed = doesReplyReferenceTicket(targetText, t)
+                || (combGroup.length >= 2 && Boolean(slice.scopedText) && t.title.trim().length >= 4 && slice.scopedText!.includes(t.title.trim()));
+              if (!attributed) return { status: "unmentioned" };
+              const stolenByOther = !containsExactTicketId(targetText, t.id) && allConvTickets.some((other) =>
+                other.id !== t.id
+                && resolveExpectedTicketProjectScope(other, projectsDoc) === expectedProjScope
+                && matchesCurrentDeliverableContent(targetText, other)
+                && !matchesCurrentDeliverableContent(targetText, t),
+              );
+              if (stolenByOther) return { status: "unmentioned" };
+            }
+            return { status: "covered" };
+          }
+          if (p.kind === "publication") {
+            const matchedInPubCall = p.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id));
+            if (fromDirect && combGroup.length <= 1) return { status: "covered" };
+            return matchedInPubCall ? { status: "covered" } : { status: "unmentioned" };
+          }
+          return { status: "unmentioned" };
+        };
+
+        const directTurnPubs = visiblePubs.filter((p) =>
           scopeOk(p) && (hasBoundRelayId(p) || (anchorId !== undefined && p.turnStartId < anchorId && anchorId < p.id)),
         );
-        let fromDirectTurn = Boolean(matchingPub);
-        const directSlice = matchingPub?.text
-          ? extractCombinedMemberReplySlice(matchingPub.text, t, combGroup, matchingPub.turnToolTexts)
-          : undefined;
-        if (directSlice?.globalAmbiguousRejection) blockedByAmbiguousCombinedRejection = true;
-        const directNeedsFollowUp = !matchingPub
-          || (matchingPub.text !== undefined && (
-            isDeferredReviewReply(matchingPub.text)
-            || Boolean(directSlice && (!directSlice.covered || directSlice.deferred))
-          ))
-          || (matchingPub.kind === "publication" && !matchingPub.text && combGroup.length >= 2
-            && !matchingPub.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id)));
+        let matchingPub: VisibleSettlementPub | undefined;
+        let fromDirectTurn = false;
+        let directNeedsFollowUp = directTurnPubs.length === 0;
+        for (const p of [...directTurnPubs].reverse()) {
+          const ev = evalPubForTicket(p, true);
+          if (ev.status === "covered") { matchingPub = p; fromDirectTurn = true; break; }
+          if (ev.status === "blocked") {
+            if (ev.globalAmbiguousRejection) blockedByAmbiguousCombinedRejection = true;
+            directNeedsFollowUp = true;
+            break;
+          }
+        }
+        if (!matchingPub) directNeedsFollowUp = true;
 
-        if (directNeedsFollowUp) {
-          if (matchingPub?.text && !isInline) {
+        if (!isInline && directTurnPubs.length > 0) {
+          for (const dp of directTurnPubs) {
+            if (!dp.text) continue;
             const prevRev = t.delegation?.review?.runEpoch, prevVerdict = t.verification?.verdict;
-            await recordAssistantReview(tx, conversationId, effReqId, matchingPub.text);
+            await recordAssistantReview(tx, conversationId, effReqId, dp.text);
             if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
           }
-          const minFollowId = matchingPub?.id ?? anchorId;
-          const allConvTickets = Object.values(st.tickets).filter((o) => o.originConversationId === conversationId);
-          const followUp = [...visiblePubs].reverse().find((p) => {
-            if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId || !p.text
-                || isDeferredReviewReply(p.text) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(p.text)) {
-              return false;
-            }
-            if (p.turnToolTexts.some((txt) => containsExactTicketId(txt, t.id)) || containsExactTicketId(p.text, t.id)) {
-              return (p.relayIds.size === 0 || hasBoundRelayId(p));
-            }
-            if (p.relayIds.size > 0 || (p.relayTurnTicketIds.size > 0 && !p.relayTurnTicketIds.has(t.id))) return false;
-            if (p.turnToolTexts.some((txt) => /\bT-(?:[A-Z0-9]+-)*\d+\b/i.test(txt))) return false;
-            if (!doesReplyReferenceTicket(p.text, t)) return false;
-            return !allConvTickets.some((other) =>
-              other.id !== t.id
-              && resolveExpectedTicketProjectScope(other, projectsDoc) === expectedProjScope
-              && matchesCurrentDeliverableContent(p.text, other),
-            );
-          });
+        }
+
+        if (directNeedsFollowUp) {
+          const minFollowId = directTurnPubs.at(-1)?.id ?? anchorId;
+          let followUp: VisibleSettlementPub | undefined;
+          for (const p of [...visiblePubs].reverse()) {
+            if (!scopeOk(p) || minFollowId === undefined || p.id <= minFollowId) continue;
+            // Enforce turn ownership exclusivity FIRST (`#95` Row 6): another ticket's relay turn can never claim `t`.
+            if (p.relayIds.size > 0 && !hasBoundRelayId(p)) continue;
+            if (p.relayTurnTicketIds.size > 0 && !p.relayTurnTicketIds.has(t.id)) continue;
+            const ev = evalPubForTicket(p, false);
+            if (ev.status === "covered") { followUp = p; break; }
+            if (ev.status === "blocked") break;
+          }
           if (followUp) { matchingPub = followUp; fromDirectTurn = false; blockedByAmbiguousCombinedRejection = false; }
           else matchingPub = undefined;
         }
 
         if (matchingPub) {
           if (matchingPub.text) {
-            if (!isInline && fromDirectTurn) {
-              const prevRev = t.delegation?.review?.runEpoch, prevVerdict = t.verification?.verdict;
-              await recordAssistantReview(tx, conversationId, effReqId, matchingPub.text);
-              if (t.delegation?.review?.runEpoch !== prevRev || t.verification?.verdict !== prevVerdict) changed = true;
-            } else if (t.delegation?.review?.runEpoch !== t.runEpoch) {
+            if (!fromDirectTurn && t.delegation?.review?.runEpoch !== t.runEpoch) {
               t.delegation!.review = { runEpoch: t.runEpoch, at: now };
               changed = true;
             }
@@ -753,6 +782,10 @@ export async function settleConversationTicketDeliveries(
               if (rec) { deliveredIds.push(t.id); changed = true; }
             }
           } else {
+            if (t.delegation?.review?.runEpoch !== t.runEpoch) {
+              t.delegation!.review = { runEpoch: t.runEpoch, at: now };
+              changed = true;
+            }
             const rec = await recordTicketDeliveryInTx(tx, conversationId, t.id, `entry:${conversationId}:${matchingPub.id}`, undefined, matchingPub.turnToolTexts);
             if (rec) { deliveredIds.push(t.id); changed = true; }
           }
