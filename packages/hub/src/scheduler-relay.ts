@@ -289,7 +289,7 @@ export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string,
 function combinedOrdinalMatcher(idx: number, groupLen: number): RegExp | undefined {
   // Strictly require ticket-referential context so ordinary technical phrases like "首个请求超时" never match (`#109` Row 6b).
   if (idx === 0) {
-    return /第\s*(?:1|一)\s*单|(?<!(?:修复|处理|解决|优化|重构|支持|校验|排查|兼容|覆盖|拦截)[了过]?[ \t]*)首单(?!优惠|折扣|立减|奖励|礼|用户|免费|返现|补贴|满减|专享|特惠|支付|下单|订单|交易|充值|购买|消费)|(?:第\s*(?:1|一)|首)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:first|1st)\s+(?:task|ticket|subtask|assignment)\b/iu;
+    return /第\s*(?:1|一)\s*单|(?<!(?:修复|处理|解决|优化|重构|支持|校验|排查|兼容|覆盖|拦截)[了过]?[ \t]*)首单(?!优惠|折扣|立减|奖励|礼|用户|免费|返现|补贴|满减|专享|特惠|支付|下单|订单|交易|充值|购买|消费|退款|退货|核销|履约|结算|分账|风控|权益|接口|服务|模块|[\p{Script=Han}]{1,4}(?:接口|服务|模块|的(?:联调|开发|对接|改造)))|(?:第\s*(?:1|一)|首)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:first|1st)\s+(?:task|ticket|subtask|assignment)\b/iu;
   }
   if (idx === 1) {
     return groupLen === 2
