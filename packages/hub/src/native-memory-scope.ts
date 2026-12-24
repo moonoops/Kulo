@@ -53,6 +53,29 @@ export async function apiAdmissionScope(tx: Pick<Tx, "doc">) {
   return version(memory, (await tx.doc(PersonalityDoc)).forgottenTerms);
 }
 
+/** Stamps formal publications with the current memory scope epoch unless replica quarantine is active. */
+export async function publicationMemoryScopeInTx(tx: Pick<Tx, "doc">) {
+  const memory = await tx.doc(BuiltinMemoryDoc);
+  if (memory.unverifiedReplica) return undefined;
+  return version(memory, (await tx.doc(PersonalityDoc)).forgottenTerms);
+}
+
+function isVerifiedScopedPublication(entry: EntryRecord, key: string, project: string | null): boolean {
+  if (entry.kind !== "kulo.content_publication") return false;
+  const d = asRecord(entry.data);
+  if (!d || d.privateContext || d.excludeFromMemory) return false;
+  return d.memoryScope === key && (d.projectScope ?? null) === project;
+}
+
+function hasMismatchedPublicationScope(entry: EntryRecord, key: string, project: string | null): boolean {
+  if (entry.kind !== "kulo.content_publication") return false;
+  const d = asRecord(entry.data);
+  if (!d) return false;
+  if (d.memoryScope !== undefined && d.memoryScope !== key) return true;
+  if (d.projectScope !== undefined && d.projectScope !== project) return true;
+  return false;
+}
+
 // pi-durable writes API answers without metadata. Only the host's stamp at
 // admission can vouch for them: the scope at completion would bless a late
 // response after a clear. Never infer ownership for a truncated or mixed turn.
@@ -83,5 +106,11 @@ export function memoryScopedHistory(entries: readonly EntryRecord[], currentIds:
   const pairs = verifiedApiPairs(entries, key, project);
   const lastInvalid = entries.findLastIndex((e) => AssistantEntry.is(e) && asRecord(e.data)?.memoryScope !== key);
   const start = entries.findIndex((e, i) => i > lastInvalid && AssistantEntry.is(e) && asRecord(e.data)?.memoryScope === key);
-  return entries.filter((e, i) => (start >= 0 && i >= start) || pairs.has(Number(e.id)) || currentIds.includes(Number(e.id)));
+  return entries.filter((e, i) => {
+    if (hasMismatchedPublicationScope(e, key, project)) return false;
+    return (start >= 0 && i >= start)
+      || pairs.has(Number(e.id))
+      || isVerifiedScopedPublication(e, key, project)
+      || currentIds.includes(Number(e.id));
+  });
 }

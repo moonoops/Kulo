@@ -96,16 +96,19 @@ export function computeNextSyncedEntryId(input: {
   inputEntryIds: readonly number[];
   fallbackInputEntryId?: number;
   highestReplayedEntryId?: number;
+  firstSkippedUserId?: number;
 }): number | undefined {
   // Background wake/relay turns must NEVER advance the foreground input cursor.
   if (input.isWake) {
     return input.sameClient ? input.prevSyncedThroughEntryId : undefined;
   }
+  // Never jump across an unconsumed foreground input hole (`firstSkippedUserId`, MF-11).
+  const cap = input.firstSkippedUserId !== undefined ? input.firstSkippedUserId - 1 : Number.POSITIVE_INFINITY;
   const syncedIds = [
     input.sameClient ? input.prevSyncedThroughEntryId : undefined,
-    ...input.inputEntryIds,
-    input.fallbackInputEntryId,
-    input.highestReplayedEntryId,
+    ...input.inputEntryIds.filter((id) => id <= cap),
+    input.fallbackInputEntryId !== undefined && input.fallbackInputEntryId <= cap ? input.fallbackInputEntryId : undefined,
+    input.highestReplayedEntryId !== undefined && input.highestReplayedEntryId <= cap ? input.highestReplayedEntryId : undefined,
   ].filter((id): id is number => Boolean(id && id > 0));
   return syncedIds.length ? Math.max(...syncedIds) : undefined;
 }
@@ -120,6 +123,8 @@ export function computeNextConsumedPublications(input: {
   prevRefs?: readonly string[];
   prevThroughEntryId?: number;
   replayedRefs?: readonly string[];
+  scannedThroughEntryId?: number;
+  firstSkippedPublicationId?: number;
   wakeRefFn: (conversationId: number, entryId: number) => string;
 }): { consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number } {
   const base = input.sameClient && Array.isArray(input.prevRefs) ? input.prevRefs : [];
@@ -127,16 +132,25 @@ export function computeNextConsumedPublications(input: {
     ? input.inputEntryIds.filter((id) => id > 0).map((id) => input.wakeRefFn(input.conversationId, id))
     : [];
   const merged = [...new Set([...base, ...(input.replayedRefs ?? []), ...wakeRefs])].slice(-MAX_CONSUMED_PUB_REFS);
-  let maxPubId = input.sameClient ? input.prevThroughEntryId : undefined;
-  const pubPrefix = `pub:${input.conversationId}:`;
-  for (const ref of merged) {
-    if (!ref.startsWith(pubPrefix)) continue;
-    const n = Number(ref.slice(pubPrefix.length));
-    if (Number.isSafeInteger(n) && n > 0) maxPubId = Math.max(maxPubId ?? 0, n);
+  let nextThrough = input.sameClient ? input.prevThroughEntryId : undefined;
+  if (!input.isWake) {
+    const cap = input.firstSkippedPublicationId !== undefined
+      ? input.firstSkippedPublicationId - 1
+      : Number.POSITIVE_INFINITY;
+    if (input.scannedThroughEntryId !== undefined && input.scannedThroughEntryId > 0) {
+      const contiguousScan = Math.min(input.scannedThroughEntryId, cap);
+      if (contiguousScan > 0) nextThrough = Math.max(nextThrough ?? 0, contiguousScan);
+    }
+    const pubPrefix = `pub:${input.conversationId}:`;
+    for (const ref of input.replayedRefs ?? []) {
+      if (!ref.startsWith(pubPrefix)) continue;
+      const n = Number(ref.slice(pubPrefix.length));
+      if (Number.isSafeInteger(n) && n > 0 && n <= cap) nextThrough = Math.max(nextThrough ?? 0, n);
+    }
   }
   return {
     ...(merged.length ? { consumedPublicationRefs: merged } : {}),
-    ...(maxPubId !== undefined ? { consumedPublicationThroughEntryId: maxPubId } : {}),
+    ...(nextThrough !== undefined ? { consumedPublicationThroughEntryId: nextThrough } : {}),
   };
 }
 

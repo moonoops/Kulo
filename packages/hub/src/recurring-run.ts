@@ -1,9 +1,11 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { ConversationId, JsonObject, RunningTask, TaskRuntime, Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, JsonObject, RunningTask, TaskRuntime, Tx } from "@earendil-works/pi-durable";
 import type { MainCheckinPausedReason, OngoingTaskActionInput } from "@kulo/protocol";
+import { chatProjectScope } from "./chat-project-scope.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import type { SchedulerHost } from "./main-checkin-scheduler.js";
+import { publicationMemoryScopeInTx } from "./native-memory-scope.js";
 import { planError, planVersion, reasonText, revisePlan } from "./ongoing-plan.js";
 import {
   approvedResumeAt, computeNextMainCheckinRunAt, followingOccurrence, KuloMainCheckinsDoc,
@@ -16,7 +18,7 @@ import {
 } from "./recurring-plan.js";
 import { applyTopicPreview, summarizeTopicPreview } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
-import { ContentPublicationEntry, type ContentPublicationData } from "./ui-cards.js";
+import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "./ui-cards.js";
 import { recurringInput } from "./workspace-workflow.js";
 
 type Checkin = StoredCheckin & { work: ApprovedWork };
@@ -117,9 +119,23 @@ export async function controlApproved(tx: Tx, host: RecurringHost | undefined, r
 async function publish(tx: Tx, r: Checkin, run: RecurringRun, text: string, at: number) {
   const topic = await checkApprovedOrigin(tx, r.work.request);
   if (!topic || !text.trim() || run.notificationEntryId) return false;
+  let projectScope: string | null = null;
+  if (topic.projectId != null) {
+    try {
+      projectScope = await chatProjectScope(tx, topic);
+    } catch {
+      const src = await tx.entry(r.work.request.sourceEntryId as EntryId);
+      const saved = src && KuloUserEntry.is(src) && typeof src.data.projectScope === "string" ? src.data.projectScope : null;
+      if (!saved) return false;
+      projectScope = saved;
+    }
+  }
+  const memoryScope = await publicationMemoryScopeInTx(tx);
   const entry = await tx.appendEntry(ContentPublicationEntry, r.boundConversationId as ConversationId, {
-    data: { parts: [{ type: "markdown", partId: "scheduled-" + run.id, text }],
-      fallbackText: text, createdAt: at } as unknown as ContentPublicationData & JsonObject,
+    data: compact({
+      parts: [{ type: "markdown", partId: "scheduled-" + run.id, text }],
+      fallbackText: text, createdAt: at, projectScope, memoryScope,
+    }) as unknown as ContentPublicationData & JsonObject,
   });
   applyTopicPreview(topic, summarizeTopicPreview([{ role: "assistant", text, createdAt: at }]), at);
   run.notificationEntryId = Number(entry.id);
