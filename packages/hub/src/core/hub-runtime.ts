@@ -533,8 +533,10 @@ export class HubRuntime {
     };
     const { inserted, deduplicatedCount } = await this.#recordEvents(this.envManager.localEnvId, batch);
     if (inserted.length) {
+      if (inserted.some((ev) => ev.direction === "outgoing")) {
+        await this.assistantCoordinator.resolvePassiveCardsForOutgoingReply(inserted).catch(() => {});
+      }
       this.assistantSorter.enqueue(inserted);
-      if (inserted.some((ev) => ev.direction === "outgoing")) void this.assistantCoordinator.resolvePassiveCardsForOutgoingReply(inserted).catch(() => {});
       await this._refreshAssistantActiveFlag(BG);
     }
     return { inserted: inserted.length, deduplicated: deduplicatedCount };

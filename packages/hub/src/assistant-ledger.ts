@@ -3,12 +3,15 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
-  isOneTimeCodeText, type AssistantMessageDirection, type AssistantMessageMeta, type AssistantWatchRule,
-  type ConnectorEventBatch, type RawConnectorEvent,
+  isOneTimeCodeText, type AssistantMatterIdentity, type AssistantMessageDirection, type AssistantMessageMeta,
+  type AssistantWatchRule, type ConnectorEventBatch, type RawConnectorEvent,
 } from "@kulo/protocol";
 import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-connector.js";
 import { HaSnapshotArchive, isHaSnapshotRef, type HaImageMime } from "./connectors/ha-snapshot-archive.js";
-import { LARK_BUNDLES, isLarkAppId } from "./assistant-state.js";
+import {
+  buildAssistantMatterIdentity, classifyOutgoingReplyIntent, deriveMatterSituationKey,
+  doesOutgoingMatchMatter, LARK_BUNDLES, isLarkAppId, type OutgoingMatchTarget,
+} from "./assistant-state.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
@@ -54,6 +57,13 @@ export type SorterHistoryEntry = {
 export type SorterHistoryQuery = {
   sinceMs?: number; limit?: number; appIds?: readonly string[]; eventIds?: readonly string[]; digestIds?: readonly string[];
 };
+export interface OutgoingResolutionCheck {
+  replied: boolean;
+  settled: boolean;
+  latestReply?: StoredAssistantEvent;
+  promiseEvent?: StoredAssistantEvent;
+  completedAt?: number;
+}
 
 type Foldable = Pick<StoredAssistantDigest, "createdAt" | "appId" | "appLabel" | "threadHint" | "driverId" | "digest" | "situationKey">;
 type Row = Record<string, unknown>;
@@ -461,6 +471,97 @@ export class AssistantLedger {
   }
   eventsAvailable(ids: readonly string[]) {
     return this.#run(() => !this.#exists() || !this.#unavailable(ids).size);
+  }
+
+  /** Live outgoing reply recheck (pre-classify, pre-deliver, pre-confirm).
+   * Distinguishes having replied at all (`replied`) from settling all promised follow-up obligations (`settled`). */
+  inspectOutgoingResolution(
+    input: {
+      events?: readonly StoredAssistantEvent[];
+      eventIds?: readonly string[];
+      sourceApp?: string;
+      situationKey?: string;
+      title?: string;
+      matter?: AssistantMatterIdentity;
+      minOccurredAt?: number;
+      minReceivedAt?: number;
+    },
+  ): Promise<OutgoingResolutionCheck> {
+    return this.#run(() => {
+      if (!this.#exists()) return { replied: false, settled: false };
+      let incoming = input.events ? [...input.events] : [];
+      if (!incoming.length && input.eventIds?.length) {
+        const ids = [...new Set(input.eventIds.filter(Boolean))].slice(0, 20);
+        if (ids.length) {
+          incoming = this.#all(
+            `SELECT * FROM events WHERE deleted_at IS NULL AND id IN (${ids.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`,
+            ...ids,
+          ).map((r) => mapEvent(r, (v) => v));
+        }
+      }
+      const inOnly = incoming.filter((e) => e.direction !== "outgoing");
+      const sample = inOnly.at(-1) ?? incoming.at(-1);
+      const sourceApp = input.sourceApp ?? sample?.appId;
+      if (!sourceApp || sourceApp === "home-assistant") return { replied: false, settled: false };
+      const matter = input.matter ?? (inOnly.length ? buildAssistantMatterIdentity(inOnly) : undefined);
+      const situationKey = input.situationKey ?? (sample && inOnly.length ? deriveMatterSituationKey(sample, inOnly) : undefined);
+      const minOccurredAt = input.minOccurredAt ?? (inOnly.length ? Math.min(...inOnly.map((e) => e.occurredAt)) : undefined);
+      let minMessagePosition: number | undefined;
+      if (inOnly.length && minOccurredAt !== undefined) {
+        const positions = inOnly
+          .filter((e) => e.occurredAt === minOccurredAt && e.messageMeta?.messagePosition && /^\d+$/.test(e.messageMeta.messagePosition))
+          .map((e) => Number(e.messageMeta!.messagePosition!));
+        if (positions.length) minMessagePosition = Math.max(...positions);
+      }
+      const incomingMessageIds = new Set<string>();
+      for (const e of inOnly) {
+        if (e.messageMeta?.messageId) incomingMessageIds.add(e.messageMeta.messageId);
+      }
+      const sinceAt = minOccurredAt !== undefined ? minOccurredAt - 60_000 : (Date.now() - 24 * 3_600_000);
+      const rows = this.#all(
+        `SELECT * FROM events WHERE direction='outgoing' AND deleted_at IS NULL
+          AND coalesce(json_extract(message_meta_json,'$.deleted'),0)!=1
+          AND coalesce(json_extract(message_meta_json,'$.backfill'),0)!=1
+          AND occurred_at>=? ${input.minReceivedAt !== undefined ? "AND received_at>=?" : ""}
+          ORDER BY ${EVENT_ORDER_SQL} LIMIT 200`,
+        sinceAt,
+        ...(input.minReceivedAt !== undefined ? [input.minReceivedAt] : []),
+      );
+      if (!rows.length) return { replied: false, settled: false };
+      const target: OutgoingMatchTarget = compact({
+        sourceApp,
+        situationKey,
+        title: input.title ?? sample?.title,
+        minOccurredAt,
+        minMessagePosition,
+        matter,
+        incomingMessageIds: incomingMessageIds.size ? incomingMessageIds : undefined,
+      });
+      let latestReply: StoredAssistantEvent | undefined;
+      let promiseEvent: StoredAssistantEvent | undefined;
+      let completedAt: number | undefined;
+      for (const row of rows) {
+        const ev = mapEvent(row, (v) => v);
+        if (!doesOutgoingMatchMatter(target, ev)) continue;
+        latestReply = ev;
+        const intent = classifyOutgoingReplyIntent(ev.body);
+        if (intent === "promise") {
+          promiseEvent = ev;
+          completedAt = undefined;
+        } else if (intent === "complete") {
+          completedAt = ev.occurredAt;
+        }
+      }
+      if (!latestReply) return { replied: false, settled: false };
+      const hasUnfinishedPromise = Boolean(promiseEvent && (completedAt === undefined || completedAt < promiseEvent.occurredAt));
+      return compact({
+        replied: true,
+        settled: !hasUnfinishedPromise,
+        latestReply,
+        promiseEvent: hasUnfinishedPromise ? promiseEvent : undefined,
+        completedAt,
+      });
+    });
   }
 
   recordDigest(i: Omit<StoredAssistantDigest, "id">, redact: (v: string) => string, decision?: AssistantDispatch): Promise<StoredAssistantDigest> {

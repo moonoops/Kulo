@@ -9,12 +9,13 @@ import type { AmbientModelService } from "./ambient-model-service.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { compact } from "./core/validation.js";
 import {
-  absorbMeta, after, cancelRemoteExternalRun, computeNextSyncedEntryId, createExternalRunStreamController,
-  deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
+  absorbMeta, after, cancelRemoteExternalRun, computeNextConsumedPublications, computeNextSyncedEntryId,
+  createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
 import * as DS from "./main-brain-delta-sync.js";
+import { consumePrivateAttachNext, ProactiveDeliveryDoc, selectPendingAttachNext, wakeConsumptionRef } from "./proactive-delivery.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
@@ -285,12 +286,15 @@ export class MainBrainAcpRunner {
     cid: number, client: P.ExternalClientConnection, posture: P.MainBrainPosture,
     sessionId?: string, synced?: number, prev?: P.MainBrainSessionBinding,
     instructionState?: P.MainBrainInstructionDeliveryState, projectScope?: string, memoryScope?: string,
+    pubWatermarks?: { consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number },
   ) {
     if (!sessionId) return;
     const active = this.#active.get(cid);
     const next: P.MainBrainSessionBinding = compact({
       assistant: active?.assistant, fingerprint: active?.fingerprint, assistantRevision: active?.detached ? prev?.assistantRevision : active?.assistantRevision,
       clientId: client.id, envId: client.envId, sessionId, syncedThroughEntryId: active?.detached ? prev?.syncedThroughEntryId : synced,
+      consumedPublicationRefs: active?.detached ? prev?.consumedPublicationRefs : pubWatermarks?.consumedPublicationRefs,
+      consumedPublicationThroughEntryId: active?.detached ? prev?.consumedPublicationThroughEntryId : pubWatermarks?.consumedPublicationThroughEntryId,
       toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope,
     });
     await saveMainBrainBinding(this.#d.harness, cid, prev, next, active?.detached, active);
@@ -450,13 +454,15 @@ export class MainBrainAcpRunner {
       const envs = envMgr.listEnvs(), queuedIds = new Set<number>((this.#queues.get(cid) ?? []).flatMap((q) => (q.inputEntryId !== undefined ? [q.inputEntryId] : [])));
       const loadDelta = async () => {
         const conv = await this.#conv(cid);
-        if (!conv || a.detached) return { deltaPrefix: "", hasPrivateHealth: false };
+        if (!conv || a.detached) return { deltaPrefix: "", replayedPublicationRefs: [] as string[], hasPrivateHealth: false };
         const tail = !sameClient || !prev?.syncedThroughEntryId;
         const page = await conv.entries(tail ? { order: "descending" } : { minEntryId: (prev!.syncedThroughEntryId! + 1) as D.EntryId, order: "descending" }, tail ? 16 : 40, undefined, BG);
         const visible = prev && prev.projectScope !== projectScope
           ? page.items.filter((e) => a.inputEntryIds.includes(Number(e.id))) : [...page.items].reverse();
         const pageEntries = tail ? memoryScopedHistory(visible, a.inputEntryIds, a.memoryScope, projectScope ?? null) : visible;
         const delta = DS.buildMainBrainDeltaContext({
+          conversationId: cid,
+          consumedPublicationRefs: new Set(sameClient ? (prev?.consumedPublicationRefs ?? []) : []),
           handover: profile.scoped || route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
           orderedEntries: await visibleTurnEntries(harness, cid, pageEntries, projectScope), excludeEntryIds: new Set(a.inputEntryIds),
           onReplay: (e) => { for (const id of ticketDependencies(e)) a.relayIds.add(id); },
@@ -468,12 +474,14 @@ export class MainBrainAcpRunner {
         return delta;
       };
       const query = items.map((s) => DS.stripVoiceDelegationScaffolding(s.promptText)).filter(Boolean).join("\n");
-      const [convCtx, prefs, turnContext, ...prepped] = await Promise.all([
+      const [convCtx, prefs, turnContext, attachSnap, ...prepped] = await Promise.all([
         loadDelta(),
         !a.detached && !profile.scoped ? this.#d.getPreferences?.(topicMeta?.projectId, query) : undefined,
         !a.detached && !profile.scoped ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
+        !a.detached && !a.isWake && !profile.scoped ? harness.snapshot(ProactiveDeliveryDoc, BG).catch(() => undefined) : undefined,
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
+      const pendingAttach = attachSnap ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact) : { ids: [] as string[], block: "" };
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
       const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
@@ -517,7 +525,7 @@ export class MainBrainAcpRunner {
       a.runEpoch = this.#nextEpoch(cid);
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
-        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
+        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
@@ -606,8 +614,13 @@ export class MainBrainAcpRunner {
       let sp: Promise<void> | undefined;
       while (a.steerChain !== sp) await (sp = a.steerChain);
       const syncedId = computeNextSyncedEntryId({
-        sameClient, prevSyncedThroughEntryId: prev?.syncedThroughEntryId, inputEntryIds: a.inputEntryIds,
+        sameClient, isWake: a.isWake, prevSyncedThroughEntryId: prev?.syncedThroughEntryId, inputEntryIds: a.inputEntryIds,
         fallbackInputEntryId: convCtx.fallbackInputEntryId, highestReplayedEntryId: convCtx.highestReplayedEntryId,
+      });
+      const pubWatermarks = computeNextConsumedPublications({
+        sameClient, conversationId: cid, isWake: a.isWake, inputEntryIds: a.inputEntryIds,
+        prevRefs: prev?.consumedPublicationRefs, prevThroughEntryId: prev?.consumedPublicationThroughEntryId,
+        replayedRefs: convCtx.replayedPublicationRefs, wakeRefFn: wakeConsumptionRef,
       });
       const nextInstrState = (crSnap?: P.ExternalAgentRun) => DS.advanceMainBrainInstructionState({
         prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, preferencesHash,
@@ -618,7 +631,7 @@ export class MainBrainAcpRunner {
         if (a.cancelling) await a.cancelling.catch(() => {});
         const cr = a.cancelSnapshot ?? run;
         if (submitted || DS.wasMainBrainRunSubmitted(cr)) {
-          await this.#persistBinding(cid, client, posture, cr.sessionId || run.sessionId || prevSessionId, syncedId, prev, nextInstrState(cr), projectScope, a.memoryScope).catch(() => {});
+          await this.#persistBinding(cid, client, posture, cr.sessionId || run.sessionId || prevSessionId, syncedId, prev, nextInstrState(cr), projectScope, a.memoryScope, pubWatermarks).catch(() => {});
         }
         if (!a.cancelled && !this.#closed && a.deferredSteers.length) {
           this.#queue(cid, a.deferredSteers.splice(0), true);
@@ -637,7 +650,7 @@ export class MainBrainAcpRunner {
       const usage = DS.mainBrainReplyUsage(client, envMgr.getEnvDescriptor(client.envId)?.name, mb.modelId,
         run.id === a.runId && run.runEpoch === a.runEpoch && run.taskId === `main-brain-conv-${cid}` ? run.tokenUsage : undefined, item.carriedUsage);
       if (a.deferredSteers.length) {
-        await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope);
+        await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
         const [first, ...rest] = a.deferredSteers.splice(0);
         const q = this.#queue(cid, [compact({
           ...first!, carriedText: combined, carriedUsage: usage, carriedInputEntryIds: [...a.inputEntryIds],
@@ -650,7 +663,8 @@ export class MainBrainAcpRunner {
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
       await this.#commitAssistant(a, combined, item.turnId, usage);
-      await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope);
+      await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
+      if (pendingAttach.ids.length) await consumePrivateAttachNext(harness, cid, pendingAttach.ids).catch(() => {});
       if (!profile.scoped && this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].map(DS.stripVoiceDelegationScaffolding).filter(Boolean).join("\n");
         void this.#d.updateLivingSummary({

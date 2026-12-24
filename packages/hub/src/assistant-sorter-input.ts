@@ -2,7 +2,10 @@ import { safeJsonForXmlTag, type AssistantWatchRule } from "@kulo/protocol";
 import type { StoredAssistantEvent } from "./assistant-ledger.js";
 import { evaluateWatchRulesForEvents, formatWatchRulesForPrompt } from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
-import { buildSorterSystemPrompt, normalizeSorterDisposition, parseSorterOutput, type SorterParsedResult } from "./assistant-state.js";
+import {
+  buildSorterSystemPrompt, deriveMatterSituationKey, normalizeSorterDisposition,
+  parseSorterOutput, type SorterParsedResult,
+} from "./assistant-state.js";
 import { compact } from "./core/validation.js";
 
 export const MAX_SORTER_PROMPT_EVENTS = 12;
@@ -69,7 +72,7 @@ export function prepareSorter(
     mandatory: () => normalize({
       digest: sourceDigest(sample),
       category: sample.appId === "home-assistant" ? "security" : "general", disposition: "notify_brain", urgency: "high",
-      situationKey: `${sample.appId}:${sample.threadHint || sample.sender || sample.title || "general"}`.slice(0, 120),
+      situationKey: deriveMatterSituationKey(sample, events),
       title: (sample.title || sample.appLabel).slice(0, 80),
     }),
   };

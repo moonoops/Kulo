@@ -34,6 +34,7 @@ import { createNativeMediaScopeExtension } from "../model-native-media.js";
 import { resolveModelThinkingSelection } from "../models.js";
 import { createOrchestratorCodingGuardExtension } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
+import { createProactiveDeliveryExtension } from "../proactive-delivery.js";
 import { ProjectError } from "../projects.js";
 import { findProviderConnection } from "../provider-connections.js";
 import { createOrchestratorSections } from "../prompts/orchestrator.js";
@@ -660,6 +661,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onCompactionDeclined: (cid, reason) => gh()?._rt.contextGuard.recordCompactionDeclined(cid, reason),
   });
   const nativeMediaScopeExt = createNativeMediaScopeExtension();
+  const proactiveDeliveryExt = createProactiveDeliveryExtension({ getHarness: () => gh()?.harness, redact });
 
   const customizationExtensions = customizationExt ? [customizationExt] : [];
   const orchestratorParts: OrchestratorExtensionParts = {
@@ -667,7 +669,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
-    healthOrchestratorExts: [...healthWiring.orchestratorExtensions, servicesExt, createEvolverExtension(() => hr().specialists.evolver)],
+    healthOrchestratorExts: [...healthWiring.orchestratorExtensions, servicesExt, createEvolverExtension(() => hr().specialists.evolver), proactiveDeliveryExt],
     runHealthExt: runHealth.extension,
     mediaExt, voiceExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,
