@@ -6,6 +6,7 @@ import type { KuloDurableState } from "./state.js";
 import { changedSelection, greetingOnly, memberName, readWorkspaceRequest, type WorkspaceDirective, type WorkspaceMention, type WorkspaceRequest } from "./workspace-assignment-intent.js";
 import { workspaceTopic } from "./workspace-context.js";
 import { assertWorkspaceAgentEnabled, isSystemSpecialist } from "./workspace-system-agents.js";
+import { isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
 
 type State = Readonly<KuloDurableState>;
 type Origin = { cid: number; submissionId: number };
@@ -306,8 +307,9 @@ export function assertWorkspaceDispatchOrder(
     const prior = tickets.find(t => t.memberExecution!.memberId === previousId);
     const report = prior?.latestReport;
     if (prior?.status !== "ready" || report?.state !== "ready" || report.readOnlyViolation ||
+      !isVerificationAcceptedForCurrentTicket(prior) ||
       !(report.deliverable?.trim() || report.attachments?.length || report.overflowAsset)) {
-      throw new KuloHttpError(409, "assignment_prerequisite", "上一步尚未交付成果，请等待原成员完成后再继续。");
+      throw new KuloHttpError(409, "assignment_prerequisite", "上一步尚未交付已验收成果，请等待原成员完成后再继续。");
     }
   }
 }

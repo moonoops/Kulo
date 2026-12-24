@@ -1,5 +1,6 @@
 import { HUB_REMOTE_ENV_ID, isHubRemoteAgentBinding, isSupportedExternalAgentKind, type TicketRecord, type TicketHandoffView } from "@kulo/protocol";
 import { compact } from "./core/validation.js";
+import { isVerificationAcceptedForCurrentTicket, isVerificationBoundToCurrentTicket } from "./work-verification.js";
 
 export function hasNonResumableWorker(t: Readonly<TicketRecord>) {
   const b = t.externalExecution?.binding;
@@ -36,7 +37,10 @@ export function ticketHandoff(t: Readonly<TicketRecord>): TicketHandoffView | un
   const d = t.delegation;
   if (!d) return;
   const ext = t.externalExecution;
-  const reviewed = d.review?.runEpoch === t.runEpoch;
+  const relayViewed = d.review?.runEpoch === t.runEpoch;
+  const relaySubmitted = t.finalRelay?.runEpoch === t.runEpoch && t.finalRelay.state === "submitted";
+  const verifiedAccepted = isVerificationAcceptedForCurrentTicket(t);
+  const verificationVerdict = isVerificationBoundToCurrentTicket(t) ? t.verification!.verdict : undefined;
   const permission = Boolean(ext?.pendingPermissions?.length);
   const clarification = Boolean(ext?.pendingClarifications?.length);
   const pending = Boolean((ext?.workspaceMode === "staged" && !ext.stagedAppliedAt && ext.stagedDiff?.hasChanges)
@@ -58,7 +62,7 @@ export function ticketHandoff(t: Readonly<TicketRecord>): TicketHandoffView | un
   const stage: TicketHandoffView["stage"] = stopped ? (t.cleanupPending ? "stopping" : "stopped")
     : permission ? "needs_permission" : clarification ? "needs_input"
     : t.status === "failed" ? "failed" : t.status === "ready"
-      ? pending ? "staged" : applied ? "applied" : reviewed || t.deliveryClaim === "claimed_inline" || (!t.relayAssistant?.mainBrain && t.finalRelay?.state === "submitted") ? "delivered" : "reviewing"
+      ? pending ? "staged" : applied ? "applied" : (verifiedAccepted && relaySubmitted && relayViewed) ? "delivered" : "reviewing"
       : uncertain ? "verifying" : t.status === "running" ? "running"
         : t.status === "queued" || t.waiting?.reason === "time" ? "queued" : "needs_input";
   const actions: TicketHandoffView["actions"] = ["inspect"];
@@ -78,7 +82,12 @@ export function ticketHandoff(t: Readonly<TicketRecord>): TicketHandoffView | un
     owner: d.owner.modelId || d.owner.provider, executor: t.memberExecution?.name ?? ext?.binding.kind ?? t.role,
     confirmedModelId: ext?.confirmedModelId && (!ext.modelRequirement || ext.modelRequirement.modelId === ext.confirmedModelId)
       ? ext.confirmedModelId : undefined,
-    evidence: reviewed ? "reviewed" as const : t.latestReport?.state === "ready" ? "reported" as const : "unverified" as const,
+    verificationVerdict,
+    evidence: verifiedAccepted && relayViewed
+      ? "reviewed" as const
+      : (t.latestReport?.state === "ready" && verificationVerdict !== "unverifiable")
+        ? "reported" as const
+        : "unverified" as const,
   });
 }
 

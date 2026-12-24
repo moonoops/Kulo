@@ -79,7 +79,7 @@ it("deduplicates one Hub admission, pins the grant, redacts internal evidence an
   expect(t.externalExecution!.modelId).toBe("mock-model-default");
   expect(a.externalModelId).toBeUndefined();
   const detail = await f.hub.inspectTicketDetail(a.id);
-  expect(detail.ticket.handoff).toMatchObject({ stage: "delivered", evidence: "reported" });
+  expect(detail.ticket.handoff).toMatchObject({ stage: "reviewing", evidence: "reported", verificationVerdict: "accepted" });
   expect(detail.ticket.handoff?.confirmedModelId).toBeUndefined();
   expect(JSON.stringify([a, detail])).not.toContain(account);
   expect(detail.ticket).not.toHaveProperty("delegation");

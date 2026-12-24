@@ -169,10 +169,13 @@ export class TicketDispatchService {
     const dispatchSource: TD.DispatchSourceContext = modelDispatch
       ? await this.agentDispatchSource(p.originConversationId, p.originToolTaskId, ctx, p.sourceRequestId ? selInput?.id : normTurn ? inputs[0]?.id : undefined, normTurn)
       : { continuing: false };
-    if (dispatchSource.relaySettledReady && !dispatchSource.input && !dispatchSource.intent?.targets?.length
-      && dispatchSource.relayTicketId && st0?.tickets[dispatchSource.relayTicketId]?.delegation?.mode === "standard"
-      && firstIn && S.isAutomaticSystemInputEntry(firstIn)) {
-      fail(409, "rework_same_ticket", "自动返工请在原委托内追加要求，不可新建任务。");
+    const isRelayReviewTurn = !recGuard && !dispatchSource.input && Boolean(
+      dispatchSource.relayRequestId?.startsWith("kulo:relay:")
+      || (firstIn && (S.WorkerRelayEntry.is(firstIn)
+        || (S.CoordinatorEventEntry.is(firstIn) && firstIn.data?.sourceEntryKind === S.WorkerRelayEntry.kind))),
+    );
+    if (modelDispatch && isRelayReviewTurn) {
+      fail(409, "rework_same_ticket", "验收回合禁止模型自行新建派单；如需在原委托内追加要求请使用 steer，后续预授权成员阶段由 Hub 自动推进。");
     }
     const rawSender = chatRoutingData(modelDispatch ? selInput ?? dispatchSource.input : undefined);
     if (modelDispatch && !p.sourceRequestId && inputs.length > 1) {
@@ -745,14 +748,6 @@ export class TicketDispatchService {
     return { text, intent };
   }
 
-  async #readEntryAgentIntent(conv: Awaited<ReturnType<Harness["conversation"]>>, entryId: number, ctx: Context) {
-    if (!conv || !Number.isSafeInteger(entryId) || entryId < 1) return undefined;
-    const entry = (await conv.entries({ minEntryId: entryId as EntryId, maxEntryId: entryId as EntryId }, 1, undefined, ctx)).items.find((i) => Number(i.id) === entryId);
-    if (!entry || S.isLegacyInternalUserEntry(entry)) return undefined;
-    if (S.CoordinatorEventEntry.is(entry)) return undefined;
-    return this.#extractEntryTextAndIntent(entry).intent;
-  }
-
   async agentDispatchSource(
     conversationId: number | undefined, toolTaskId: number | undefined, ctx: Context, selectedInput?: EntryId, originTurn?: TD.ModelOriginTurn,
   ): Promise<TD.DispatchSourceContext> {
@@ -799,19 +794,11 @@ export class TicketDispatchService {
         if (S.CoordinatorEventEntry.is(entry)) {
           const { inheritedAssignment, fileBoundary } = entry.data.ticketId ? await inheritOf(entry.data.ticketId) : {};
           const relayReady = entry.data?.sourceEntryKind === S.WorkerRelayEntry.kind && entry.data.state === "ready";
-          if (relayReady && inheritedAssignment?.source === "explicit" && inheritedAssignment.sourceEntryId !== undefined) {
-            const original = await this.#readEntryAgentIntent(conv, inheritedAssignment.sourceEntryId, ctx);
-            if (original && original.targets.length > 1) return { entryId: inheritedAssignment.sourceEntryId, intent: original, input, continuing, fileBoundary, relaySettledReady: true, relayTicketId: entry.data.ticketId, relayRequestId };
-          }
           return compact({ entryId: eid, input, continuing, fileBoundary, relaySettledReady: relayReady ? true : undefined, relayTicketId: relayReady ? entry.data.ticketId : undefined, relayRequestId, inheritedAssignment });
         }
         if (S.WorkerRelayEntry.is(entry) || S.WorkerRecoveryEntry.is(entry) || S.WorkerWatchdogEntry.is(entry)) {
           const { inheritedAssignment, fileBoundary } = await inheritOf(entry.data.ticketId);
           const relayReady = S.WorkerRelayEntry.is(entry) && entry.data.state === "ready";
-          if (relayReady && inheritedAssignment?.source === "explicit" && inheritedAssignment.sourceEntryId !== undefined) {
-            const originIntent = await this.#readEntryAgentIntent(conv, inheritedAssignment.sourceEntryId, ctx);
-            if (originIntent && originIntent.targets.length > 1) return { entryId: inheritedAssignment.sourceEntryId, intent: originIntent, input, continuing, fileBoundary, relaySettledReady: true, relayTicketId: entry.data.ticketId, relayRequestId };
-          }
           return compact({ entryId: eid, input, continuing, fileBoundary, relaySettledReady: relayReady ? true : undefined, relayTicketId: relayReady ? entry.data.ticketId : undefined, relayRequestId, inheritedAssignment });
         }
         input ??= entry;

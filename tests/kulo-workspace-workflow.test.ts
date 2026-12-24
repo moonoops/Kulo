@@ -74,7 +74,8 @@ describe("delegated work shared by one user message", () => {
     gate.resolve();
     await until(fx, async () => (await messages(fx)).some(m => m.text.includes("实现完成")));
     const tasks = await jobs(fx);
-    expect(tasks.map(t => t.commandId)).toEqual(["design", "code"]);
+    expect(tasks.map(t => t.commandId)).toEqual(["design", expect.stringMatching(/^relay-advance:/)]);
+    expect(JSON.stringify(traces(fx))).toMatch(/验收回合禁止模型自行新建派单|rework_same_ticket/);
     expect(tasks[1]!.memberExecution?.sourceEntryId).toBe(tasks[0]!.memberExecution?.sourceEntryId);
     const ctx = fx.scripted!.calls.find(c => c.modelId === "coder-api" && c.role === "worker")!.ctx;
     expect(allUserText(ctx)).toContain("layout-final-42");

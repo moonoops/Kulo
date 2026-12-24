@@ -113,7 +113,7 @@ it("rejects a new run before consuming rework or overwriting delivery when the w
   expect(after.wakePending).toBeFalsy();
   expect(f.worker.runs.size).toBe(1);
   expect(f.resumed).toEqual([false]);
-  expect((await f.hub.inspectTicketDetail(f.id)).ticket.handoff?.stage).toBe("delivered");
+  expect((await f.hub.inspectTicketDetail(f.id)).ticket.handoff?.stage).toBe("reviewing");
 });
 
 it.each([true, false, undefined])("offers changes before apply only for a reachable staged worker (resume=%s)", async resume => {
