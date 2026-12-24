@@ -52,7 +52,7 @@ const ACCEPTANCE_REQUIRES_TEST_RE =
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
 const POSITIVE_TEST_EVIDENCE_RE =
-  /(?:单元测试|集成测试|回归测试|端到端测试|测试用例|测试|单测|类型检查)(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|类型检查)(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|tests?|specs?)\b(?!\s+(?:files?|suites?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
+  /(?:单元测试|集成测试|回归测试|端到端测试|测试用例|测试|单测|断言|类型检查)(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|断言|类型检查)(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|tests?|specs?)\b(?!\s+(?:files?|suites?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?|assertions?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
 
 const ACCEPTANCE_REQUIRES_BUILD_RE =
   /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|完成|执行|运行)[^，。；\n]{0,10}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|(?:构建|编译|打包)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均)?(?:通过|成功|无报错|正常|完成|证据|结果|日志)|\b(?:pass|run|complete)\s+(?:the\s+)?build\b|\bbuild\s+(?:must\s+|should\s+)?(?:pass(?:ing|ed)?|succeed(?:s|ed)?|complete|clean)\b|\b(?:pnpm|npm|yarn|cargo)\s+(?:run\s+)?build\b)/iu;
@@ -98,9 +98,9 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
 }
 
 const ZERO_TEST_EXECUTION_RE =
-  /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|通过|执行|运行)(?:了)?\s*[:：=]?\s*0(?!\d)\s*(?:个|条|项)?\s*(?:测试|单测|用例)?/iu;
+  /\b0\s+(?:(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed|total)\b|\b(?:pass(?:ed)?|ran|run|executed|total(?:\s+tests?)?)\s*[:=]\s*0\b|\b0\s*\/\s*0\b|(?:^|[^\d])0\s*(?:个|条|项)?\s*(?:测试|单测|用例|断言)?\s*(?:通过|执行|运行)|(?:共(?:计)?|总计|通过|执行|运行)(?:了)?\s*[:：=]?\s*0(?!\d)\s*(?:个|条|项)?\s*(?:测试|单测|用例|断言)?/iu;
 const POSITIVE_TEST_CASE_COUNT_RE =
-  /\b[1-9]\d*\s+(?:(?:(?:unit|integration|regression|e2e)\s+)?(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:tests?|specs?|cases?)\s*[:=]?\s*[1-9]\d*\s+(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)[ \t]*[:=]?[ \t]*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[:：=]?\s*[1-9]\d*(?!\d)(?:\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例)(?!文件|套件))?/iu;
+  /\b[1-9]\d*\s+(?:(?:(?:unit|integration|regression|e2e)\s+)?(?:tests?|specs?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:tests?|specs?|cases?)\s*[:=]?\s*[1-9]\d*\s+(?:pass(?:ed|ing)?|ran|run|executed)\b|\b(?:pass(?:ed)?|ran|run|executed)[ \t]*[:=]?[ \t]*[1-9]\d*\b|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件)[^，,。；;\n]{0,12}?(?:通过|执行|运行)|(?:通过|执行|运行)(?:了)?\s*[:：=]?\s*[1-9]\d*(?!\d)(?:\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件))?/iu;
 const REQUIREMENT_SENTENCE_HEADER_RE =
   /^(?:验收(?:条件|标准|要求)|任务(?:要求|目标|标准)|冻结验收|(?:当前|本次)?(?:要求|目标|标准)|待办(?:事项)?|下一步|后续(?:计划|步骤)|计划|预计|todo|acceptance(?:\s+(?:criteria|requirements?))?)\s*(?:[:：]|是|为|(?:需|需要|必须|应当|应该|务必))/iu;
 

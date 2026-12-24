@@ -23,16 +23,16 @@ export function normalizeWrappedMetricNewlines(text: string): string {
 
 // Consumes each metric in one left-to-right pass so tokens bound to one metric can NEVER be re-bound
 // across adjacent metrics (e.g. "1 test\nfailed 0 skipped 13 total", "case-1 failed 0 skipped 13 total",
-// "1 个用例执行失败 0 个超时", "通过 12 失败 0 跳过 0", "T-0002 测试失败：0，12 个单元测试通过").
+// "1 个用例\n执行失败 0 个超时", "通过 12 失败 0 跳过 0", "passed=0 failed=1", "12 tests passed, 1failed").
 const SINGLE_PASS_METRIC_RE = new RegExp(
   [
     // 0. Named identifier subject failure predicate (e.g. "case-1 failed 0 skipped 13 total")
     "\\b(?<enSubj>[A-Za-z][A-Za-z0-9_./-]*-[A-Za-z0-9_.-]+)[ \\t]+(?<enSubjFail>failed|errored)\\b(?![ \\t]*[:=][ \\t]*0\\b)",
-    // 1. Count-first English (e.g. "12 passed", "1 test failed", "0 skipped", "13 total")
-    "(?<![A-Za-z0-9_.-])(?<enC1>\\d+)(?!%)[ \\t]+(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \\t]+){0,3}(?<enS1>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \\t]*out|timeouts?)\\b",
-    // 2. Count-first Chinese (e.g. "12 个单元测试通过", "1 个用例执行失败", "0 个超时", "0 个失败")
-    "(?<![A-Za-z0-9_.-])(?<zhC1>\\d+)(?!%)[ \\t]*(?:个|条|项|处|次)?[ \\t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过|失败|报错|超时|告警|执行|运行))[\\p{Script=Han}A-Za-z]){0,8}(?:(?:执行|运行|验证|检查|断言)[ \\t]*)?(?<zhS1>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)",
-    // 3. Label-first English (e.g. "failed: 0", "passed 12 failed 0 skipped 0")
+    // 1. Count-first English (e.g. "12 passed", "1 test failed", "1failed", "0 skipped") — never steals a label that owns `=N`/`:N`
+    "(?<![A-Za-z0-9_.-])(?<enC1>\\d+)(?!%)(?:(?:[ \\t]+(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)){1,3}[ \\t]+|[ \\t]*)(?<enS1>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \\t]*out|timeouts?)\\b(?![ \\t]*[:=][ \\t]*\\d)",
+    // 2. Count-first Chinese (e.g. "12 个单元测试通过", "1 个用例 执行失败", "0 个超时", "0 个失败")
+    "(?<![A-Za-z0-9_.-])(?<zhC1>\\d+)(?!%)[ \\t]*(?:个|条|项|处|次)?[ \\t]*(?:(?!(?:无|零|没|非|未|不|通过|成功|跳过|失败|报错|超时|告警|执行|运行))[\\p{Script=Han}A-Za-z]){0,8}[ \\t]*(?:(?:执行|运行|验证|检查|断言)[ \\t]*)?(?<zhS1>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?![ \\t]*[:：=][ \\t]*\\d)",
+    // 3. Label-first English (e.g. "failed=0", "failed: 0", "passed 12 failed 0 skipped 0")
     "\\b(?<enS2>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timeouts?)(?<enSep>[ \\t]*[:=]?[ \\t]*)(?<enC2>\\d+)\\b(?!%)",
     // 4. Label-first Chinese (e.g. "通过 12 失败 0 跳过 0", "失败 1 个", "测试失败：0")
     "(?<zhS2>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)(?<zhSep>[ \\t]*[:：=]?[ \\t]*)(?<zhC2>\\d+)(?!\\d|%)[ \\t]*(?:个|条|项|处|次)?",
@@ -41,15 +41,15 @@ const SINGLE_PASS_METRIC_RE = new RegExp(
 );
 
 const EN_TAIL_RUN_RE =
-  /^[ \t]+(?:(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,2}(?<status>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b|(?<num>\d+)\b(?!%))/iu;
+  /^(?:[ \t]+(?:(?:unit|integration|regression|e2e|tests?|specs?|cases?|assertions?|checks?|build|suites?)[ \t]+){0,2}(?<status>failed|failures?|errors?|passed|passing|succeeded|skipped|warnings?|total|ran|run|executed|pending|todo|timed?[ \t]*out|timeouts?)\b|[ \t]*[:=][ \t]*(?<num>\d+)\b(?!%)|[ \t]+(?<num2>\d+)\b(?!%))/iu;
 const ZH_TAIL_RUN_RE =
   /^[ \t]*(?:(?:个|条|项|处|次)?[ \t]*(?:(?:单元|集成|回归|验收|测试|单测|核心)?(?:测试|单测|用例|套件))?[ \t]*(?:执行|运行)?(?<status>失败|未通过|不通过|报错|错误|异常|问题|缺陷|通过|成功|跳过|超时|告警|执行|运行)|[:：=]?[ \t]*(?<num>\d+)(?!\d|%)[ \t]*(?:个|条|项|处|次)?)/u;
 
 /**
- * Parity check for label-first matches (`failed 0` / `通过 12` / `测试失败：0`):
+ * Parity check for label-first matches (`failed 0` / `passed=12` / `通过 12` / `测试失败：0`):
  * If the contiguous same-clause tail immediately after `<N>` begins with a `<status>` token,
  * `<N>` may bind to the preceding label ONLY IF the trailing run has balanced `(L, N)` pairs
- * (e.g. `skipped 0` -> 1L/1N = balanced; `skipped 13 total` -> 2L/1N = unbalanced; `个通过` -> 1L/0N = unbalanced).
+ * (e.g. `failed=0 skipped=0` -> 2L/2N = balanced; `skipped 13 total` -> 2L/1N = unbalanced; `个通过` -> 1L/0N = unbalanced).
  */
 function isLabelFirstTailBalanced(tail: string, isZh: boolean): boolean {
   const re = isZh ? ZH_TAIL_RUN_RE : EN_TAIL_RUN_RE;
@@ -61,7 +61,7 @@ function isLabelFirstTailBalanced(tail: string, isZh: boolean): boolean {
   let cur: RegExpExecArray | null = first;
   while (cur && cur[0].length > 0) {
     if (cur.groups?.status) labels++;
-    else if (cur.groups?.num !== undefined) nums++;
+    else if (cur.groups?.num !== undefined || cur.groups?.num2 !== undefined) nums++;
     rest = rest.slice(cur[0].length);
     cur = re.exec(rest);
   }
@@ -140,28 +140,35 @@ const FILE_SUMMARY_SUBITEM_RE = /(?:(?:test[ \t]+)?(?:files?|suites?)|测试文�
 const FILE_SUMMARY_START_RE =
   /^(?:(?:\[[^\]\r\n]{1,32}\][ \t]*)*(?:(?:vitest|jest|pytest|mocha|runner|ci|测试结果|测试摘要)[ \t]*[:：][ \t]*)?)(?:[-*•✓✔×✗❯][ \t]*)?(?:(?:(?:test[ \t]+)?(?:files?|suites?)|测试文件|测试套件)(?=[ \t]*[:：=\d])|\d+[ \t]*(?:(?:个|条|项)?[ \t]*(?:测试文件|测试套件)|(?:test[ \t]+)?(?:files?|suites?))\b)/iu;
 const CASE_LEVEL_SUBJECT_RE =
-  /\b(?:tests?|specs?|cases?|assertions?)\b(?![ \t]+(?:files?|suites?)\b)|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|用例|类型检查|typecheck)|测试(?!文件|套件)/iu;
+  /\b(?:tests?|specs?|cases?|assertions?)\b(?![ \t]+(?:files?|suites?)\b)|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|用例|断言|类型检查|typecheck)|测试(?!文件|套件)/iu;
+const PAREN_WITH_COUNT_RE = /([（(])((?:[^()（）\r\n]|[（(]\s*\d+\s*[)）])+)([)）])/gu;
 
 function stripParentheticalFileSummaries(text: string): string {
-  return text.replace(/([（(])([^()（）\r\n]+)([)）])/gu, (full, open: string, inner: string, close: string) => {
-    if (!FILE_SUMMARY_SUBITEM_RE.test(inner)) return full;
-    const kept: string[] = [];
-    let inFile = false;
-    for (const rawSub of inner.split(/[，,；;|/]+/u)) {
-      const s = rawSub.trim();
-      if (!s) continue;
-      if (FILE_SUMMARY_SUBITEM_RE.test(s)) {
-        const inline = /\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)/iu.exec(s);
-        if (inline && inline.index > 0) { inFile = false; kept.push(s.slice(inline.index).trim()); }
-        else inFile = true;
-        continue;
+  let cur = text;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = cur.replace(PAREN_WITH_COUNT_RE, (full, open: string, inner: string, close: string) => {
+      if (!FILE_SUMMARY_SUBITEM_RE.test(inner)) return full;
+      const kept: string[] = [];
+      let inFile = false;
+      for (const rawSub of inner.split(/[，,；;|/]+/u)) {
+        const s = rawSub.trim();
+        if (!s) continue;
+        if (FILE_SUMMARY_SUBITEM_RE.test(s)) {
+          const inline = /\bTests?[ \t]*(?:[:=]|\d)|测试用例[ \t]*(?:[:：]|\d)/iu.exec(s);
+          if (inline && inline.index > 0) { inFile = false; kept.push(s.slice(inline.index).trim()); }
+          else inFile = true;
+          continue;
+        }
+        if (inFile && !CASE_LEVEL_SUBJECT_RE.test(s)) continue;
+        inFile = false;
+        kept.push(s);
       }
-      if (inFile && !CASE_LEVEL_SUBJECT_RE.test(s)) continue;
-      inFile = false;
-      kept.push(s);
-    }
-    return kept.length ? `${open}${kept.join("，")}${close}` : " ";
-  });
+      return kept.length ? `${open}${kept.join("，")}${close}` : " ";
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
 }
 
 /**

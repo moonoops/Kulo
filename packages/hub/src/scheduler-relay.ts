@@ -289,7 +289,7 @@ export function resolveCombinedRelayGroup(st: Readonly<{ tickets: Record<string,
 function combinedOrdinalMatcher(idx: number, groupLen: number): RegExp | undefined {
   // Strictly require ticket-referential context so ordinary technical phrases like "首个请求超时" never match (`#109` Row 6b).
   if (idx === 0) {
-    return /第\s*(?:1|一)\s*单|首单|(?:第\s*(?:1|一)|首)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:first|1st)\s+(?:task|ticket|subtask|assignment)\b/iu;
+    return /第\s*(?:1|一)\s*单|首单(?!优惠|折扣|立减|奖励|礼|用户|免费|返现|补贴|满减|专享|特惠)|(?:第\s*(?:1|一)|首)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\b(?:first|1st)\s+(?:task|ticket|subtask|assignment)\b/iu;
   }
   if (idx === 1) {
     return groupLen === 2
@@ -387,16 +387,18 @@ export function extractCombinedMemberReplySlice(
     });
   });
   const mentionedIn = (clause: string): Set<string> => {
-    const contentHits = new Set<string>();
+    const contentHits = new Set<string>(), sharedContentHits = new Set<string>();
+    const idNeutralClause = clause.replace(/\bT-(?:[A-Z0-9]+-)*\d+\b/gi, " ");
     for (const m of effGroup) {
       if (matchesCurrentDeliverableContent(clause, m)) contentHits.add(m.id);
+      if (matchesCurrentDeliverableContent(idNeutralClause, m)) sharedContentHits.add(m.id);
     }
-    const sharedDeliverableClause = contentHits.size > 1;
-    // Strip matched shared deliverable fragments (punctuation-normalized) before testing ordinals (`#118` Row 6b).
+    const sharedDeliverableClause = sharedContentHits.size > 1;
+    // Strip matched shared deliverable fragments (using ID-neutral detection) before testing ordinals (`#122` Row 6b).
     let nonSharedText = clause;
     if (sharedDeliverableClause) {
       const frags: string[] = [];
-      for (const mid of contentHits) {
+      for (const mid of sharedContentHits) {
         const m = effGroup.find((x) => x.id === mid);
         for (const raw of [m?.latestReport?.deliverable, m?.latestReport?.summary]) {
           if (!raw?.trim()) continue;
@@ -411,26 +413,22 @@ export function extractCombinedMemberReplySlice(
       frags.sort((a, b) => b.length - a.length);
       for (const f of frags) nonSharedText = nonSharedText.split(f).join(" ");
       if (nonSharedText === clause) {
-        const normC = clause.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-        if (frags.some((f) => { const nf = f.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ""); return nf.length >= 6 && normC === nf; })) {
-          nonSharedText = "";
-        }
+        const normC = idNeutralClause.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+        if (frags.some((f) => { const nf = f.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ""); return nf.length >= 6 && normC === nf; })) nonSharedText = "";
       }
     }
-    const explicitHits = new Set<string>();
+    const explicitIdHits = new Set<string>(), explicitHits = new Set<string>();
     const low = clause.toLowerCase();
+    for (const m of effGroup) if (containsExactTicketId(clause, m.id)) explicitIdHits.add(m.id);
     for (const m of effGroup) {
       const info = markersByMember.get(m.id)!;
-      if (
-        containsExactTicketId(clause, m.id)
-        || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
-        || Boolean(info.ordRe?.test(nonSharedText))
-      ) {
+      // Explicit ticket IDs in a clause take priority over fuzzy ordinal inference (`#122` Row 6b).
+      if (explicitIdHits.has(m.id) || info.tokens.some((tok) => low.includes(tok.toLowerCase()))
+          || (explicitIdHits.size === 0 && Boolean(info.ordRe?.test(nonSharedText)))) {
         explicitHits.add(m.id);
       }
     }
     if (explicitHits.size > 0) return explicitHits;
-    // Shared/ambiguous deliverable matching >1 ticket NEVER claims or expands the target set (`#105` / `#109` Row 6b).
     return contentHits.size === 1 ? contentHits : new Set<string>();
   };
   // Preserve single-newline-wrapped metric counts across digits, test nouns & status words (`#118` Row 7a).
