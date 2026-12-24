@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { useEffect, useMemo, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { Button, Card, Dropdown, Label } from "@heroui/react";
 import { compareAssistantItems, isAssistantDecisionItem as isDec, isAssistantItemExpired as isExp } from "@kulo/protocol";
 import type { AssistantItemAction as Act, AssistantItemView as Item } from "@kulo/protocol";
+import { AppModal } from "../../components/ui-primitives";
 import { apiRequest } from "../../kulo-api";
 import { translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -17,6 +18,38 @@ export type AssistantItemActionHandler = (item: Item, action: Act) => Promise<vo
 const TXT = "min-w-0 text-xs font-normal";
 const CLAMP = `line-clamp-2 w-full ${TXT}`;
 const PREV = `${CLAMP} border-s-2 border-border ps-2 text-foreground`;
+const nonEmpty = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+
+export function buildAssistantConfirmationReview(
+  it: Item,
+  t: (zh: string, en: string) => string = translate,
+): { title: string; fullBody: string; rows: Array<{ label: string; value: string }> } | undefined {
+  const pa = it.pendingAction;
+  if (!pa) return undefined;
+  const b = pa.binding;
+  const p = pa.params ?? {};
+  const fullBody = pa.fullBody ?? nonEmpty(p.body) ?? nonEmpty(p.text) ?? pa.previewText;
+  const device = nonEmpty(it.envName) ?? nonEmpty(b?.envId) ?? nonEmpty(pa.envId);
+  const profile = nonEmpty(b?.profile) ?? nonEmpty(p.profile);
+  const accountId = nonEmpty(b?.accountId);
+  const account = profile && accountId ? `${profile} · ${accountId}` : accountId ?? profile;
+  const recipient = pa.kind === "lark_send_reply"
+    ? (nonEmpty(b?.chatId) ?? nonEmpty(p.chatId) ?? nonEmpty(pa.targetLabel))
+    : (nonEmpty(b?.recipient) ?? nonEmpty(p.to) ?? nonEmpty(pa.targetLabel));
+  const subject = nonEmpty(b?.subject) ?? nonEmpty(p.subject);
+  const replyParts = [
+    nonEmpty(b?.threadId) ?? nonEmpty(p.replyToThreadId) ?? nonEmpty(p.threadId),
+    nonEmpty(b?.replyToMessageId) ?? nonEmpty(p.replyToMessageId),
+  ].filter((x): x is string => Boolean(x));
+  const replyTarget = replyParts.length ? [...new Set(replyParts)].join(" · ") : undefined;
+  const rows: Array<{ label: string; value: string }> = [];
+  if (device) rows.push({ label: t("设备", "Device"), value: device });
+  if (account) rows.push({ label: t("账号", "Account"), value: account });
+  if (recipient) rows.push({ label: pa.kind === "lark_send_reply" ? t("目标会话", "Target chat") : t("收件人", "Recipient"), value: recipient });
+  if (subject) rows.push({ label: t("主题", "Subject"), value: subject });
+  if (replyTarget) rows.push({ label: t("回复目标", "Reply target"), value: replyTarget });
+  return { title: it.title, fullBody, rows };
+}
 
 function ageLabel(ts: number, now: number) {
   const m = Math.floor(Math.max(0, now - ts) / 60_000);
@@ -40,6 +73,7 @@ export function useAssistantRailState(xs: readonly Item[], now: number) {
   const [hoveredId, setHoveredId] = useState<string>();
   const [focusedId, setFocusedId] = useState<string>();
   const [openMenuId, setOpenMenuId] = useState<string>();
+  const [reviewId, setReviewId] = useState<string>();
   const [optimisticDismissed, setOptimisticDismissed] = useState<ReadonlyMap<string, number>>(() => new Map());
   useEffect(() => setOptimisticDismissed((cur) => {
     if (!cur.size) return cur;
@@ -47,10 +81,23 @@ export function useAssistantRailState(xs: readonly Item[], now: number) {
     const next = new Map([...cur].filter(([id, rev]) => (live.get(id) ?? Infinity) <= rev));
     return next.size === cur.size ? cur : next;
   }), [xs]);
-  const visibleItems = useMemo(() => visibleAssistantItems(xs, now, M.idSet([hoveredId, focusedId, openMenuId, ...busyIds]), optimisticDismissed), [xs, now, hoveredId, focusedId, openMenuId, busyIds, optimisticDismissed]);
-  return { visibleItems, busyIds, setBusyIds, hoveredId, setHoveredId, focusedId, setFocusedId, openMenuId, setOpenMenuId, optimisticDismissed, setOptimisticDismissed };
+  const visibleItems = useMemo(
+    () => visibleAssistantItems(xs, now, M.idSet([hoveredId, focusedId, openMenuId, reviewId, ...busyIds]), optimisticDismissed),
+    [xs, now, hoveredId, focusedId, openMenuId, reviewId, busyIds, optimisticDismissed],
+  );
+  useEffect(() => {
+    if (reviewId && !visibleItems.some((i) => i.id === reviewId)) setReviewId(undefined);
+  }, [reviewId, visibleItems]);
+  return {
+    visibleItems, busyIds, setBusyIds, hoveredId, setHoveredId, focusedId, setFocusedId,
+    openMenuId, setOpenMenuId, reviewId, setReviewId, optimisticDismissed, setOptimisticDismissed,
+  };
 }
-type RailState = ReturnType<typeof useAssistantRailState>;
+type FullRailState = ReturnType<typeof useAssistantRailState>;
+type RailState = Omit<FullRailState, "reviewId" | "setReviewId"> & {
+  reviewId?: string | undefined;
+  setReviewId?: Dispatch<SetStateAction<string | undefined>>;
+};
 
 export function AssistantRailSection(p: {
   state: RailState; now: number; hasTasks: boolean; connected: boolean;
@@ -61,6 +108,9 @@ export function AssistantRailSection(p: {
   const { t } = useI18n();
   const [exp, setExp] = useState(false);
   const [clr, setClr] = useState(false);
+  const [localReviewId, setLocalReviewId] = useState<string>();
+  const reviewId = st.setReviewId ? st.reviewId : localReviewId;
+  const setReviewId = st.setReviewId ?? setLocalReviewId;
   const { displayed: disp, hiddenCount: hid, overflowCount: over, dismissibleItems: dism } = useMemo(() => partitionAssistantItems(st.visibleItems, exp, st.busyIds), [st.visibleItems, exp, st.busyIds]);
   useEffect(() => {
     if (!over && exp) setExp(false);
@@ -106,6 +156,7 @@ export function AssistantRailSection(p: {
     const aria = (zh: string, en: string) => M.labelFor(zh, en, title);
     const notice = pa?.lastError || (unk ? t("操作已发出但未确认结果，请核对目标应用后再收起。", "Action was sent without confirmation. Verify in the target app before dismissing.") : undefined);
     const nextAct = unk ? "acknowledge" : !sent ? (pa ? "confirm_action" : "promote_to_topic") : null;
+    const canReviewFull = Boolean(pa && (pa.fullBody !== undefined || pa.binding !== undefined || pa.kind === "spark_create_draft" || pa.kind === "lark_send_reply"));
     const menu = [["promote_to_topic", t("在话题中展开", "Open in topic")], ["mute_app", t(`不再提醒「${sLbl}」`, `Mute ${sLbl}`)]] as const;
     const controls = onAct && (
       <div className="kulo-assistant-card-controls">
@@ -136,16 +187,24 @@ export function AssistantRailSection(p: {
         </span>
       </Button>
     );
+    const hasPrimary = Boolean((pa || it.primaryActionLabel) && onAct);
     return (
       <div className="kulo-task-space" key={id} data-assistant-item-id={id} {...M.hoverFocusProps(id, st.setHoveredId, st.setFocusedId)}>
         <Card variant="secondary" className="kulo-task-card kulo-assistant-card" data-kind={kind}>
           <Card.Content className="kulo-task-card-content">
             <div className="kulo-task-card-main">{openBtn}{controls}</div>
-            {(pa || it.primaryActionLabel) && onAct && (
-              <div className="px-4 pb-3">
-                <Button size="sm" variant="secondary" isDisabled={dis} isPending={busy} onPress={() => nextAct && runAct(it, nextAct)}>
-                  {sent ? t("执行中…", "Running…") : unk ? t("已核对，收起", "Verified, dismiss") : pa?.label ?? it.primaryActionLabel}
-                </Button>
+            {(hasPrimary || canReviewFull) && (
+              <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
+                {hasPrimary && (
+                  <Button size="sm" variant="secondary" isDisabled={dis} isPending={busy} onPress={() => nextAct && runAct(it, nextAct)}>
+                    {sent ? t("执行中…", "Running…") : unk ? t("已核对，收起", "Verified, dismiss") : pa?.label ?? it.primaryActionLabel}
+                  </Button>
+                )}
+                {canReviewFull && (
+                  <Button size="sm" variant="ghost" aria-label={aria("查看全文：", "View full text: ")} onPress={() => setReviewId(id)}>
+                    {t("查看全文", "View full text")}
+                  </Button>
+                )}
               </div>
             )}
           </Card.Content>
@@ -154,6 +213,14 @@ export function AssistantRailSection(p: {
     );
   };
   const showAll = Boolean(onAct && dism.length >= 2);
+  const reviewItem = reviewId ? st.visibleItems.find((i) => i.id === reviewId) : undefined;
+  const reviewData = reviewItem ? buildAssistantConfirmationReview(reviewItem, t) : undefined;
+  const rPa = reviewItem?.pendingAction;
+  const rSent = rPa?.executionState === "dispatched";
+  const rUnk = rPa?.executionState === "unknown";
+  const rBusy = Boolean(reviewItem && ((clr && !isDec(reviewItem)) || st.busyIds.has(reviewItem.id) || rSent));
+  const rNext = rUnk ? ("acknowledge" as const) : !rSent ? (rPa ? ("confirm_action" as const) : ("promote_to_topic" as const)) : null;
+
   return (
     <section className="kulo-assistant-rail-section" aria-label={t("待关注事项", "Items to review")} data-has-tasks={p.hasTasks || undefined}>
       {disp.map(card)}
@@ -171,6 +238,56 @@ export function AssistantRailSection(p: {
             </Button>
           )}
         </div>
+      )}
+      {reviewItem && reviewData && (
+        <AppModal
+          open
+          size="lg"
+          title={reviewData.title}
+          busy={rBusy}
+          onClose={() => setReviewId(undefined)}
+          footer={(
+            <>
+              <Button size="sm" variant="ghost" isDisabled={rBusy} onPress={() => setReviewId(undefined)}>
+                {t("关闭", "Close")}
+              </Button>
+              {onAct && (rPa || reviewItem.primaryActionLabel) && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!conn || rBusy}
+                  isPending={rBusy}
+                  onPress={() => {
+                    if (!rNext) return;
+                    setReviewId(undefined);
+                    runAct(reviewItem, rNext);
+                  }}
+                >
+                  {rSent ? t("执行中…", "Running…") : rUnk ? t("已核对，收起", "Verified, dismiss") : rPa?.label ?? reviewItem.primaryActionLabel}
+                </Button>
+              )}
+            </>
+          )}
+        >
+          <div className="flex flex-col gap-3">
+            {reviewData.rows.length > 0 && (
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+                {reviewData.rows.map((r) => (
+                  <div key={r.label} className="contents">
+                    <dt className="text-muted">{r.label}</dt>
+                    <dd className="min-w-0 break-words text-foreground">{r.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            <pre
+              data-assistant-full-body="true"
+              className="scrollbar max-h-[55vh] overflow-y-auto rounded-xl border border-border bg-surface-secondary p-3 font-sans text-sm whitespace-pre-wrap break-words text-foreground"
+            >
+              {reviewData.fullBody}
+            </pre>
+          </div>
+        </AppModal>
       )}
     </section>
   );

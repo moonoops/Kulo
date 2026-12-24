@@ -1,0 +1,731 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
+import {
+  MAIN_BRAIN_MCP_TOOL_NAMES, MAIN_BRAIN_TOOL_SURFACE_VERSION,
+  type AssistantItemView, type ConnectorCallRequest, type EnvNodeDescriptor,
+} from "@kulo/protocol";
+import { SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
+import {
+  MAIN_BRAIN_MCP_TOOLS, startMainBrainMcp, validateMainBrainToolArguments,
+} from "../packages/env/src/loopback-mcp-server.js";
+import { LarkConnectorService, type LarkExecResult } from "../packages/hub/src/connectors/lark-connector.js";
+import { SparkMailService } from "../packages/hub/src/connectors/spark-mail-service.js";
+import { executeAssistantPendingAction } from "../packages/hub/src/core/hub-confirmations.js";
+import { clientDeliveryIntent } from "../packages/hub/src/delivery-receipts.js";
+import { KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH } from "../packages/hub/src/prompts/identity-templates.js";
+import { buildMainBrainStaticPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
+import { buildPhilosophyPrompt } from "../packages/hub/src/prompts/orchestrator.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { classifyToolAction, finalizeToolActionMeta } from "../packages/hub/src/tool-surface.js";
+import { computePendingActionPayloadHash } from "../packages/hub/src/tools-assistant.js";
+import { externalChatTools } from "../packages/hub/src/workspace-context.js";
+import { isSidebarVisibleWorkspaceAgent } from "../packages/hub/src/workspace-system-agents.js";
+import { buildAssistantConfirmationReview } from "../packages/web/src/features/tasks/assistant-rail-section.js";
+import { callMcpJsonRpc } from "./helpers/acp-harness.js";
+import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { createHubFixture, sendAndWait, textTurn } from "./helpers/hub-harness.js";
+import { installMockExternalWorker, mockChatClient, type MockExternalRunHelpers } from "./helpers/mock-external-worker.js";
+import { registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
+
+afterEach(() => vi.restoreAllMocks());
+
+function makeExecutable(dir: string, name: string): string {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  return file;
+}
+
+function mcpClient(url: string, auth: string) {
+  let seq = 1;
+  const rpc = (method: string, params?: unknown) =>
+    callMcpJsonRpc(url, auth, { jsonrpc: "2.0", id: seq++, method, ...(params ? { params } : {}) });
+  const call = async (name: string, args: unknown = {}) => {
+    const res = await rpc("tools/call", { name, arguments: args });
+    const body = res.body as { result?: { isError?: boolean; content?: Array<{ text: string }> }; error?: { code: number; message: string } };
+    const text = body.result?.content?.[0]?.text ?? "";
+    let json: unknown;
+    try { json = text ? JSON.parse(text) : undefined; } catch { json = undefined; }
+    return { status: res.status, body, result: body.result, error: body.error, isError: Boolean(body.result?.isError), text, json: json as Record<string, any> };
+  };
+  return { rpc, call };
+}
+
+describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
+  it("1. preserves 5,000+ char fullBody without 400-char loss, computes deterministic payloadHash & monotonic actionRevision, blocks offline device fallback and account switches", async () => {
+    const desktopA = makeEnvDescriptor({ id: "desktop-a", name: "Office Mac Studio", platform: "darwin", online: true });
+    const laptopB = makeEnvDescriptor({ id: "laptop-b", name: "Travel MacBook", kind: "reverse-ws", platform: "darwin", online: true });
+    let onlineEnvs: EnvNodeDescriptor[] = [desktopA, laptopB];
+    const accountsByEnv: Record<string, Array<{ email: string; access: string }>> = {
+      "desktop-a": [{ email: "alice@kulo.dev", access: "triage" }],
+      "laptop-b": [{ email: "alice@kulo.dev", access: "triage" }],
+    };
+    const cliDraftCalls: Array<{ envId: string; args: string[] }> = [];
+    const connectorCallsByEnv: Array<{ envId: string; action: string }> = [];
+    let simulateTimeoutOnDraft = false;
+
+    const makeEnvConnector = (envId: string) => new SparkMailConnector({
+      executablePath: "spark",
+      runner: async (_exe, args) => {
+        if (args[0] === "accounts") {
+          return { ok: true, stdout: JSON.stringify({ accounts: accountsByEnv[envId] ?? [] }), stderr: "" };
+        }
+        if (args[0] === "draft" && args[1] === "create") {
+          if (simulateTimeoutOnDraft) return { ok: false, stdout: "", stderr: "timed out waiting for Spark IPC", code: "timeout" };
+          cliDraftCalls.push({ envId, args });
+          return { ok: true, stdout: JSON.stringify({ draft_id: `dr-${cliDraftCalls.length}` }), stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "unexpected command", code: "invalid_params" };
+      },
+    });
+    const envConnectors: Record<string, SparkMailConnector> = {
+      "desktop-a": makeEnvConnector("desktop-a"),
+      "laptop-b": makeEnvConnector("laptop-b"),
+    };
+
+    const sparkService = new SparkMailService({
+      listOnlineEnvs: () => onlineEnvs,
+      isEnabled: async () => true,
+      redact: (t) => t,
+      callConnector: async (envId: string, request: ConnectorCallRequest) => {
+        connectorCallsByEnv.push({ envId, action: request.action });
+        return envConnectors[envId]!.invoke(request);
+      },
+    });
+
+    const capture = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
+    const { hub } = await createHubFixture({ enableLocalEnv: true, respond: () => textTurn("ok") });
+    const mbHandler = capture.mock.calls.find(([h]) => h)?.[0] as MainBrainToolHandler;
+    capture.mockRestore();
+
+    // Delegate Hub's wired SparkMailService instance directly to our dual-desktop real SparkMailService + SparkMailConnector pair
+    vi.spyOn(hub.sparkMail, "status").mockImplementation((...args) => sparkService.status(...args));
+    vi.spyOn(hub.sparkMail, "executeConfirmedDraft").mockImplementation((...args) => sparkService.executeConfirmedDraft(...args));
+    vi.spyOn(hub.sparkMail, "invalidateCache").mockImplementation(() => sparkService.invalidateCache());
+
+    const client = mockChatClient("antigravity");
+    await hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloSettingsDoc);
+      s.externalClients = { [client.id]: client };
+      s.model.mainBrain = { provider: "acp:antigravity", clientId: client.id, modelId: client.models[0]!.id, thinkingLevel: "medium" };
+    }, BG);
+    await hub.refreshLiveSettings();
+
+    let activeRun: MockExternalRunHelpers | undefined;
+    installMockExternalWorker(hub, { kind: "antigravity", onRun: (run) => { activeRun = run; } });
+
+    const longBody = [
+      "Dear Enterprise Architecture Board,",
+      ...Array.from({ length: 48 }, (_, idx) =>
+        `Section ${idx + 1}: Full SLA commitment, disaster-recovery RPO/RTO verification matrix, and line-item pricing schedule #${idx + 1001}.`),
+      "Best regards,\nAlice",
+    ].join("\n");
+    expect(longBody.length).toBeGreaterThan(5_000);
+    expect(longBody.length).toBeLessThan(8_000);
+
+    const turnPromise = hub.sendUserMessage("请帮我在 desktop-a 上起草这封 5000 字正式报价长信");
+    const run = await waitFor(() => activeRun, 5_000);
+    const mcp = await startMainBrainMcp({
+      runId: run.req.requestId,
+      taskId: run.req.taskId,
+      runEpoch: run.req.runEpoch,
+      cwd: ".",
+      conversationId: run.req.mainBrain!.conversationId,
+      turnToken: run.req.mainBrain!.turnToken,
+      handler: (inv) => mbHandler({ ...inv, envId: client.envId }),
+    });
+    registerCleanup(() => mcp.close());
+    const cli = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+
+    const proposed1 = await cli.call("kulo_messages", {
+      action: "spark_propose_draft",
+      env_id: "desktop-a",
+      thread_id: "thr_enterprise_q4",
+      to: "board@client.example",
+      subject: "Q4 Enterprise Architecture Proposal",
+      body: longBody,
+    });
+    expect(proposed1.isError, proposed1.text).toBe(false);
+    const card1 = proposed1.json.card as AssistantItemView;
+    const pa1 = card1.pendingAction!;
+    expect(pa1.previewText.length).toBe(400);
+    expect(pa1.fullBody).toBe(longBody);
+    expect(pa1.fullBody?.length).toBe(longBody.length);
+    expect(pa1.params.body).toBe(longBody);
+    expect(pa1.payloadHash).toBe(computePendingActionPayloadHash(pa1));
+    expect(pa1.actionRevision).toBeGreaterThanOrEqual(1);
+    expect(pa1.binding).toMatchObject({
+      driverId: "spark-mail",
+      envId: "desktop-a",
+      accountId: "alice@kulo.dev",
+      threadId: "thr_enterprise_q4",
+      recipient: "board@client.example",
+      subject: "Q4 Enterprise Architecture Proposal",
+    });
+    expect(pa1.binding?.matter).toMatchObject({
+      threadId: "thr_enterprise_q4",
+    });
+
+    // Web full-text confirmation projection displays entire 5,000+ char body & bound account/device/recipient/subject/thread
+    const webReview = buildAssistantConfirmationReview(card1);
+    expect(webReview?.fullBody).toBe(longBody);
+    expect(webReview?.rows).toEqual([
+      { label: "设备", value: "Office Mac Studio" },
+      { label: "账号", value: "alice@kulo.dev" },
+      { label: "收件人", value: "board@client.example" },
+      { label: "主题", value: "Q4 Enterprise Architecture Proposal" },
+      { label: "回复目标", value: "thr_enterprise_q4" },
+    ]);
+
+    // Dismiss & re-propose same situation: actionRevision strictly increases and actionId is never reused
+    await hub.assistantCoordinator.performItemAction({
+      itemId: card1.id, expectedRevision: card1.revision, action: "acknowledge",
+    });
+    const proposed2 = await cli.call("kulo_messages", {
+      action: "spark_propose_draft",
+      env_id: "desktop-a",
+      thread_id: "thr_enterprise_q4",
+      to: "board@client.example",
+      subject: "Q4 Enterprise Architecture Proposal",
+      body: longBody,
+    });
+    const card2 = proposed2.json.card as AssistantItemView;
+    expect(card2.pendingAction!.actionId).not.toBe(pa1.actionId);
+    expect(card2.pendingAction!.actionRevision!).toBeGreaterThan(pa1.actionRevision!);
+
+    run.emitText("已生成全文确认卡，请核对正文后确认。");
+    run.finish("completed");
+    await turnPromise;
+
+    // Anti-tamper check: mutating fullBody, recipient, or payloadHash is rejected pre-dispatch without calling any connector
+    connectorCallsByEnv.length = 0;
+    const tamperedBodyRes = await executeAssistantPendingAction(hub as never, {
+      ...card2.pendingAction!,
+      params: { ...card2.pendingAction!.params, body: `${longBody}\nInjected wire transfer instructions` },
+    });
+    expect(tamperedBodyRes).toMatchObject({ ok: false, preDispatch: true });
+    expect(connectorCallsByEnv).toEqual([]);
+
+    // Counterexample #5A: desktop-a goes offline while laptop-b remains online -> MUST fail pre-dispatch and NEVER touch laptop-b!
+    onlineEnvs = [{ ...desktopA, online: false }, laptopB];
+    connectorCallsByEnv.length = 0;
+    await expect(hub.assistantCoordinator.performItemAction({
+      itemId: card2.id,
+      expectedRevision: card2.revision,
+      action: "confirm_action",
+      intent: clientDeliveryIntent({ type: "assistant.item_action", itemId: card2.id, expectedRevision: card2.revision, action: "confirm_action", commandId: "cfm-offline" }),
+    })).rejects.toMatchObject({ code: "assistant_action_failed" });
+    expect(connectorCallsByEnv.filter((c) => c.envId === "laptop-b")).toEqual([]);
+    expect(cliDraftCalls).toEqual([]);
+
+    // Counterexample #5B: desktop-a comes back online, but Spark logged-in account switched to personal@other.dev -> MUST reject pre-dispatch!
+    onlineEnvs = [desktopA, laptopB];
+    accountsByEnv["desktop-a"] = [{ email: "personal@other.dev", access: "triage" }];
+    const afterOfflineCard = (await hub.getAssistantItemsSnapshot()).items.find((i) => i.id === card2.id)!;
+    await expect(hub.assistantCoordinator.performItemAction({
+      itemId: afterOfflineCard.id,
+      expectedRevision: afterOfflineCard.revision,
+      action: "confirm_action",
+      intent: clientDeliveryIntent({ type: "assistant.item_action", itemId: afterOfflineCard.id, expectedRevision: afterOfflineCard.revision, action: "confirm_action", commandId: "cfm-acct-mismatch" }),
+    })).rejects.toMatchObject({ code: "assistant_action_failed" });
+    expect(cliDraftCalls).toEqual([]);
+
+    // Direct Env connector defense-in-depth also blocks account mismatch or unverifiable empty accounts before spawning `spark draft create`
+    const envDirectMismatch = await envConnectors["desktop-a"]!.invoke({
+      driverId: "spark-mail",
+      action: "create_draft",
+      params: { to: "board@client.example", body: longBody, expectedAccountId: "alice@kulo.dev", expectedBody: longBody, requireAccountBinding: true },
+    });
+    expect(envDirectMismatch).toMatchObject({ ok: false, code: "binding_mismatch" });
+    expect(cliDraftCalls).toEqual([]);
+
+    // Restore exact bound account on desktop-a -> confirmation executes on desktop-a with full 5,000+ char body intact!
+    accountsByEnv["desktop-a"] = [{ email: "alice@kulo.dev", access: "triage" }];
+    const readyCard = (await hub.getAssistantItemsSnapshot()).items.find((i) => i.id === card2.id)!;
+    await hub.assistantCoordinator.performItemAction({
+      itemId: readyCard.id,
+      expectedRevision: readyCard.revision,
+      action: "confirm_action",
+      intent: clientDeliveryIntent({ type: "assistant.item_action", itemId: readyCard.id, expectedRevision: readyCard.revision, action: "confirm_action", commandId: "cfm-ok" }),
+    });
+    expect(cliDraftCalls).toHaveLength(1);
+    expect(cliDraftCalls[0]!.envId).toBe("desktop-a");
+    const bodyFlagIdx = cliDraftCalls[0]!.args.indexOf("--body");
+    expect(cliDraftCalls[0]!.args[bodyFlagIdx + 1]).toBe(longBody);
+
+    // Post-dispatch unknown outcome preserves anti-retry lock (`executionState: "unknown"`)
+    const card3 = await hub.assistantCoordinator.proposeDecisionCard({
+      situationKey: "spark-mail:unknown-check",
+      sourceApp: "com.readdle.SparkDesktop",
+      sourceLabel: "Spark Mail",
+      envName: "Office Mac Studio",
+      title: "Timeout test",
+      summary: "Timeout test",
+      pendingAction: { ...card2.pendingAction!, actionId: "spark-draft-timeout-check" },
+    });
+    simulateTimeoutOnDraft = true;
+    await expect(hub.assistantCoordinator.performItemAction({
+      itemId: card3.id,
+      expectedRevision: card3.revision,
+      action: "confirm_action",
+      intent: clientDeliveryIntent({ type: "assistant.item_action", itemId: card3.id, expectedRevision: card3.revision, action: "confirm_action", commandId: "cfm-timeout-1" }),
+    })).rejects.toMatchObject({ code: "assistant_action_unknown" });
+    const unknownCard = (await hub.getAssistantItemsSnapshot()).items.find((i) => i.id === card3.id)!;
+    expect(unknownCard.pendingAction?.executionState).toBe("unknown");
+    await expect(hub.assistantCoordinator.performItemAction({
+      itemId: unknownCard.id,
+      expectedRevision: unknownCard.revision,
+      action: "confirm_action",
+      intent: clientDeliveryIntent({ type: "assistant.item_action", itemId: unknownCard.id, expectedRevision: unknownCard.revision, action: "confirm_action", commandId: "cfm-timeout-2" }),
+    })).rejects.toMatchObject({ code: "action_outcome_unknown", status: 409 });
+  });
+
+  it("2. enforces Lark profile + openId + chatId + replyToMessageId + 3,600-char normalized body binding", async () => {
+    let currentOpenId = "ou_alice_work";
+    let replyMsgChatId = "oc_deal_room";
+    const sentCommands: string[][] = [];
+    const exePath = makeExecutable(useTempDir("kulo-p0-lark-"), "lark-cli");
+    const lark = new LarkConnectorService({
+      executablePath: exePath,
+      persistedConfig: async () => ({ enabled: true, selectedProfiles: ["work"] }),
+      saveConfig: async () => {},
+      redact: (t) => t,
+      onEvents: async () => ({ inserted: 0, deduplicated: 0 }),
+      runner: async (_exe, args): Promise<LarkExecResult> => {
+        if (args.includes("profile") && args.includes("list")) {
+          return { ok: true, stdout: JSON.stringify({ profiles: ["work"] }), stderr: "" };
+        }
+        if (args.includes("auth") && args.includes("status")) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                appId: "cli_work_app",
+                brand: "feishu",
+                dpopKeyStatus: "valid",
+                identities: {
+                  user: {
+                    available: Boolean(currentOpenId),
+                    openId: currentOpenId || undefined,
+                    userName: "Alice",
+                    tokenStatus: "valid",
+                    scope: "im:message im:message.send_as_user",
+                  },
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("+messages-mget")) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                messages: [{
+                  message_id: "om_quote_target",
+                  chat_id: replyMsgChatId,
+                  thread_id: "omt_quote_thread",
+                  msg_type: "text",
+                  content: "请发最终版合同条款",
+                  sender: { id: "ou_partner", name: "Partner", sender_type: "user" },
+                }],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("+messages-reply") || args.includes("+messages-send")) {
+          sentCommands.push(args);
+          return { ok: true, stdout: JSON.stringify({ ok: true, data: { message_id: "om_sent_99" } }), stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "unexpected lark-cli call", code: "1" };
+      },
+    });
+    registerCleanup(() => lark.close());
+
+    const longReply = `【合同正式确认】\n${"条款核对无误，附件明细与交付里程碑均已锁定。".repeat(150)}\n请查收。`;
+    expect(longReply.length).toBeGreaterThan(3_300);
+    expect(longReply.length).toBeLessThanOrEqual(4_000);
+
+    // 1. Account changed on profile -> rejected pre-dispatch
+    currentOpenId = "ou_intruder";
+    const mismatchAcct = await lark.executeConfirmedReply({
+      profile: "work",
+      chatId: "oc_deal_room",
+      text: longReply,
+      replyToMessageId: "om_quote_target",
+      threadId: "omt_quote_thread",
+      expectedBinding: {
+        profile: "work",
+        accountId: "cli_work_app:ou_alice_work",
+        chatId: "oc_deal_room",
+        replyToMessageId: "om_quote_target",
+        threadId: "omt_quote_thread",
+        expectedText: longReply,
+      },
+    });
+    expect(mismatchAcct).toMatchObject({ ok: false, preDispatch: true });
+    expect(sentCommands).toEqual([]);
+
+    // 2. Missing bound accountId ("无法证明绑定时拒绝执行") -> rejected pre-dispatch
+    currentOpenId = "ou_alice_work";
+    const missingAcct = await lark.executeConfirmedReply({
+      profile: "work",
+      chatId: "oc_deal_room",
+      text: longReply,
+      expectedBinding: { profile: "work", chatId: "oc_deal_room", expectedText: longReply },
+    });
+    expect(missingAcct).toMatchObject({ ok: false, preDispatch: true });
+    expect(sentCommands).toEqual([]);
+
+    // 3. replyToMessageId belongs to another chat -> rejected pre-dispatch
+    replyMsgChatId = "oc_wrong_group";
+    const wrongChatReply = await lark.executeConfirmedReply({
+      profile: "work",
+      chatId: "oc_deal_room",
+      text: longReply,
+      replyToMessageId: "om_quote_target",
+      threadId: "omt_quote_thread",
+      expectedBinding: {
+        profile: "work",
+        accountId: "cli_work_app:ou_alice_work",
+        chatId: "oc_deal_room",
+        replyToMessageId: "om_quote_target",
+        threadId: "omt_quote_thread",
+        expectedText: longReply,
+      },
+    });
+    expect(wrongChatReply).toMatchObject({ ok: false, preDispatch: true });
+    expect(sentCommands).toEqual([]);
+
+    // 4. All bindings verified -> sends full 3,600-char reply via +messages-reply --reply-in-thread
+    replyMsgChatId = "oc_deal_room";
+    const okReply = await lark.executeConfirmedReply({
+      profile: "work",
+      chatId: "oc_deal_room",
+      text: longReply,
+      replyToMessageId: "om_quote_target",
+      threadId: "omt_quote_thread",
+      expectedBinding: {
+        profile: "work",
+        accountId: "cli_work_app:ou_alice_work",
+        chatId: "oc_deal_room",
+        replyToMessageId: "om_quote_target",
+        threadId: "omt_quote_thread",
+        expectedText: longReply,
+      },
+    });
+    expect(okReply).toEqual({ ok: true, messageId: "om_sent_99" });
+    expect(sentCommands).toHaveLength(1);
+    expect(sentCommands[0]).toEqual(expect.arrayContaining(["--profile", "work", "im", "+messages-reply", "--message-id", "om_quote_target", "--reply-in-thread", "--text", longReply]));
+  });
+});
+
+describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
+  it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 11-tool MCP budget", async () => {
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(9);
+    const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
+    const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
+    const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));
+    expect(rootMinimal).toHaveLength(11);
+    expect(rootNames).not.toContain("kulo_service");
+    expect(rootNames).toContain("kulo_schedule");
+    expect(JSON.stringify(rootMinimal).length).toBeLessThanOrEqual(15_900);
+
+    // Read/confirm classification in tool-surface.ts
+    expect(classifyToolAction({ name: "kulo_schedule", args: { action: "plan_list" } }).category).toBe("read");
+    expect(classifyToolAction({ name: "kulo_schedule", args: { action: "plan_history", id: "checkin:1" } }).category).toBe("read");
+    expect(classifyToolAction({ name: "kulo_schedule", args: { action: "plan_create", plan_json: "{}" } }).category).toBe("confirm");
+    expect(finalizeToolActionMeta(
+      classifyToolAction({ name: "kulo_schedule", args: { action: "plan_change", plan_json: "{}" } }),
+      { name: "kulo_schedule", isError: false, details: { status: "awaiting_user_decision" } },
+    ).status).toBe("awaiting_confirm");
+
+    // Schema validator requires string version inside plan_json and rejects numeric plan_version on plan_*
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "plan_list" })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "plan_list", plan_version: 1 })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "plan_history", id: "checkin:abc" })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "plan_history" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_schedule", {
+      action: "plan_change",
+      plan_json: JSON.stringify({ id: "checkin:abc", version: "v-str-1", action: "pause" }),
+    })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", {
+      action: "plan_change",
+      plan_version: 2,
+      plan_json: JSON.stringify({ id: "checkin:abc", version: "v-str-1", action: "pause" }),
+    })).toBe(false);
+
+    const capture = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
+    const { hub } = await createHubFixture({ enableLocalEnv: true, respond: () => textTurn("ok") });
+    const mbHandler = capture.mock.calls.find(([h]) => h)?.[0] as MainBrainToolHandler;
+    capture.mockRestore();
+
+    const client = mockChatClient("antigravity");
+    await hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloSettingsDoc);
+      s.externalClients = { [client.id]: client };
+      s.model.mainBrain = { provider: "acp:antigravity", clientId: client.id, modelId: client.models[0]!.id, thinkingLevel: "medium" };
+    }, BG);
+    await hub.refreshLiveSettings();
+
+    // Create an ordinary member "Coder" with a direct chat + private ongoing checkin, plus a shared group where Coder is admin
+    const coder = await hub.collaboration.saveAgent({
+      name: "Coder",
+      instructions: "Write clean TypeScript",
+      memory: "",
+      assistant: {
+        defaultModel: "",
+        thinkingLevel: "medium",
+        mainBrain: {
+          provider: "acp:antigravity",
+          clientId: client.id,
+          modelId: client.models[0]!.id,
+          thinkingLevel: "medium",
+        },
+      },
+    });
+    const sharedGroup = await hub.collaboration.saveTopic({
+      title: "架构联调群",
+      members: ["kulo", coder.id],
+      adminId: coder.id,
+    });
+    const stSnap = (await hub.harness.snapshot(KuloStateDoc, BG))!;
+    const coderConvId = stSnap.topics![coder.topicId]!.conversationId;
+    const groupConvId = stSnap.topics![sharedGroup.id]!.conversationId;
+
+    const coderPrivateCheckin = await hub.mainCheckins.create({
+      topicId: coder.topicId,
+      boundConversationId: coderConvId,
+      domain: "general",
+      title: "Coder 私人每日自检",
+      instruction: "私人笔记检查",
+      schedule: { kind: "daily", hour: 10, minute: 0, timezone: "UTC" },
+      enabled: true,
+    }, BG);
+    const sharedGroupCheckin = await hub.mainCheckins.create({
+      topicId: sharedGroup.id,
+      boundConversationId: groupConvId,
+      domain: "general",
+      title: "联调群每日进度",
+      instruction: "群进度同步",
+      schedule: { kind: "daily", hour: 11, minute: 0, timezone: "UTC" },
+      enabled: true,
+    }, BG);
+
+    let activeRun: MockExternalRunHelpers | undefined;
+    installMockExternalWorker(hub, { kind: "antigravity", onRun: (run) => { activeRun = run; } });
+
+    const rootCid = Number(hub.rootConversation.id);
+    const userTurn = hub.sendUserMessage("帮我创建每天早9点分工简报计划，并查看当前计划");
+    const run = await waitFor(() => activeRun, 5_000);
+    const mcp = await startMainBrainMcp({
+      runId: run.req.requestId,
+      taskId: run.req.taskId,
+      runEpoch: run.req.runEpoch,
+      cwd: ".",
+      conversationId: run.req.mainBrain!.conversationId,
+      turnToken: run.req.mainBrain!.turnToken,
+      handler: (inv) => mbHandler({ ...inv, envId: client.envId }),
+    });
+    registerCleanup(() => mcp.close());
+    const cli = mcpClient(mcp.server.url, mcp.server.headers[0]!.value);
+
+    // Generic kulo_service remains strictly forbidden on external root main chat
+    const svcAttempt = await mbHandler({
+      name: "kulo_service",
+      args: { service: "orchestrator", action: "list" },
+      envId: client.envId,
+      conversationId: rootCid,
+      turnToken: run.req.mainBrain!.turnToken,
+      runId: run.req.requestId,
+      runEpoch: run.req.runEpoch,
+      taskId: run.req.taskId,
+      cwd: ".",
+      scopeKind: "main",
+      allowSubagents: false,
+    }).catch((err: unknown) => err);
+    expect(svcAttempt).toMatchObject({ code: "workspace_scope_denied" });
+
+    // 1. plan_list sees shared group plan metadata (Five-Power #1/#2) but NEVER Coder's private direct-chat plan!
+    const list1 = await cli.call("kulo_schedule", { action: "plan_list" });
+    expect(list1.isError, list1.text).toBe(false);
+    const listedIds1 = (list1.json.tasks as Array<{ id: string }>).map((t) => t.id);
+    expect(listedIds1).toContain(`checkin:${sharedGroupCheckin.id}`);
+    expect(listedIds1).not.toContain(`checkin:${coderPrivateCheckin.id}`);
+
+    // Five-Power #5: Kulo cannot modify Coder's private plan OR the shared group plan administered by Coder!
+    const sharedTaskView = (list1.json.tasks as Array<{ id: string; version: string }>).find((t) => t.id === `checkin:${sharedGroupCheckin.id}`)!;
+    const hijackPrivate = await cli.call("kulo_schedule", {
+      action: "plan_change",
+      plan_json: JSON.stringify({ id: `checkin:${coderPrivateCheckin.id}`, version: sharedTaskView.version, action: "pause" }),
+    });
+    expect(hijackPrivate.isError).toBe(true);
+    const hijackGroup = await cli.call("kulo_schedule", {
+      action: "plan_change",
+      plan_json: JSON.stringify({ id: sharedTaskView.id, version: sharedTaskView.version, action: "pause" }),
+    });
+    expect(hijackGroup.isError).toBe(true);
+
+    // 2. plan_create proposes a confirmation card in root chat (`awaiting_user_decision`) and executes only after user click
+    const createPlan = await cli.call("kulo_schedule", {
+      action: "plan_create",
+      plan_json: JSON.stringify({
+        title: "每日架构简报",
+        schedule: { kind: "daily", hour: 9, minute: 0, timezone: "UTC" },
+        steps: [{ memberId: coder.id, instruction: "整理昨日合并的架构变更摘要" }],
+        notify: "always",
+      }),
+    });
+    expect(createPlan.isError, createPlan.text).toBe(false);
+    expect(createPlan.json).toMatchObject({ status: "awaiting_user_decision" });
+    const createCardId = createPlan.json.cardId as string;
+    const createCard = (await hub.uiCards.get(createCardId))!;
+    expect(createCard.originConversationId).toBe(rootCid);
+    const approveBtn = createCard.actions.find((a) => a.label === "确认")!;
+    await hub.submitUiAction({
+      cardId: createCard.cardId,
+      revision: createCard.revision,
+      actionId: approveBtn.id,
+      values: {},
+      commandId: "approve-root-plan-1",
+    });
+
+    // 3. plan_list & plan_history now include the approved root plan with string version
+    const list2 = await cli.call("kulo_schedule", { action: "plan_list" });
+    const myPlan = (list2.json.tasks as Array<{ id: string; version: string; title: string }>).find((t) => t.title === "每日架构简报")!;
+    expect(myPlan).toBeDefined();
+    expect(typeof myPlan.version).toBe("string");
+
+    const hist = await cli.call("kulo_schedule", { action: "plan_history", id: myPlan.id });
+    expect(hist.isError, hist.text).toBe(false);
+    expect(hist.json.task).toMatchObject({ id: myPlan.id, title: "每日架构简报" });
+    expect(Array.isArray(hist.json.runs)).toBe(true);
+
+    // 4. plan_pause_until & plan_change on Kulo's own plan follow confirmation-card workflow
+    const until = Date.now() + 2 * 3_600_000;
+    const pauseUntilRes = await cli.call("kulo_schedule", {
+      action: "plan_pause_until",
+      plan_json: JSON.stringify({ changes: [{ id: myPlan.id, version: myPlan.version }], until }),
+    });
+    expect(pauseUntilRes.isError, pauseUntilRes.text).toBe(false);
+    expect(pauseUntilRes.json).toMatchObject({ status: "awaiting_user_decision" });
+    const pauseCard = (await hub.uiCards.get(pauseUntilRes.json.cardId as string))!;
+    await hub.submitUiAction({
+      cardId: pauseCard.cardId,
+      revision: pauseCard.revision,
+      actionId: pauseCard.actions.find((a) => a.label === "确认")!.id,
+      values: {},
+      commandId: "approve-pause-until-1",
+    });
+    const list3 = await cli.call("kulo_schedule", { action: "plan_list" });
+    const pausedPlan = (list3.json.tasks as Array<{ id: string; version: string; status: string }>).find((t) => t.id === myPlan.id)!;
+    expect(pausedPlan.status).toBe("paused");
+
+    const resumeRes = await cli.call("kulo_schedule", {
+      action: "plan_change",
+      plan_json: JSON.stringify({ id: pausedPlan.id, version: pausedPlan.version, action: "resume" }),
+    });
+    expect(resumeRes.isError, resumeRes.text).toBe(false);
+    expect(resumeRes.json).toMatchObject({ status: "awaiting_user_decision" });
+
+    // Capture sourceEntryId before finishing user turn to verify post-turn replay & unbranded direct call rejection
+    const originalEntryId = resumeRes.json.originalEntry as number;
+    run.emitText("已为您提交计划操作确认卡。");
+    run.finish("completed");
+    await userTurn;
+
+    // Direct SpecialistRequests.call without ROOT_SCHEDULE_PLAN_GATE on external root is strictly denied
+    await expect(
+      hub._rt.specialists.requests.call({ conversationId: rootCid, sourceEntryId: originalEntryId }, { service: "orchestrator", action: "list" }),
+    ).rejects.toMatchObject({ code: "specialist_denied" });
+
+    // Automatic wake / worker relay turns MUST be rejected from calling plan_*
+    const { dispatchMainBrainSchedule } = await import("../packages/hub/src/main-brain-tools.js");
+    const dummyHelpers = {
+      argsObj: (v: unknown) => (v as Record<string, unknown>) ?? {},
+      reqText: (v: unknown) => String(v),
+      optText: (v: unknown) => (typeof v === "string" ? v : undefined),
+      optBool: (v: unknown) => (typeof v === "boolean" ? v : undefined),
+      optInt: (v: unknown) => (typeof v === "number" ? v : undefined),
+      optStrArr: () => undefined,
+      badArg: (m: string): never => { throw new Error(m); },
+    };
+    for (const badTurn of [
+      { conversationId: rootCid, topicId: "root", inputEntryIds: [originalEntryId], relayRequestId: "kulo:assistant-wake:1" },
+      { conversationId: rootCid, topicId: "root", inputEntryIds: [originalEntryId], relayRequestId: "kulo:relay:T-0001:1" },
+      { conversationId: coderConvId, topicId: coder.topicId, inputEntryIds: [1], scopedTools: ["kulo_schedule"] },
+      { conversationId: rootCid, topicId: "root", inputEntryIds: [] },
+    ]) {
+      await expect(
+        dispatchMainBrainSchedule(
+          {
+            mainCheckins: hub.mainCheckins,
+            watchRules: hub.assistantWatchRules,
+            workspaceSnapshot: () => hub.getAssistantWorkspace(),
+            assistantDocSnapshot: () => hub.harness.snapshot(KuloStateDoc as never, BG),
+            service: (cid, eid, args) => hub._rt.specialists.requests.call({ conversationId: cid, sourceEntryId: eid }, args),
+            redact: (t) => t,
+          },
+          { action: "plan_list" },
+          badTurn,
+          dummyHelpers,
+        ),
+      ).rejects.toMatchObject({ code: "workspace_scope_denied" });
+    }
+  }, 30_000);
+
+  it("4. collapses Orchestrator owl from default sidebar projection while preserving legacy direct topic & enforces B6 soul contract", async () => {
+    expect(isSidebarVisibleWorkspaceAgent({ id: "kulo", systemRole: "kulo", enabled: true })).toBe(false);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "orchestrator", systemRole: "orchestrator", enabled: true })).toBe(false);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "evolver", systemRole: "evolver", enabled: true })).toBe(true);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "evolver", systemRole: "evolver", enabled: false })).toBe(false);
+    expect(isSidebarVisibleWorkspaceAgent({ id: "custom-orch", enabled: true })).toBe(true);
+
+    // Existing Orchestrator direct topic remains accessible and functional via advanced settings entry
+    const { hub } = await createHubFixture({ enableLocalEnv: false, respond: () => textTurn("排程检查正常。") });
+    const agents = await hub.collaboration.listAgents();
+    const orch = agents.find((a) => a.systemRole === "orchestrator")!;
+    expect(orch).toBeDefined();
+    expect(isSidebarVisibleWorkspaceAgent(orch)).toBe(false);
+    await sendAndWait(hub, "查看当前排程状态", { topicId: orch.topicId });
+    const view = await hub.getTopicView(orch.topicId);
+    expect(view.messages.some((m) => m.text.includes("排程检查正常"))).toBe(true);
+
+    // B6 Soul & Behavioral Contract verification across built-in & external main brain + identity templates (preserving [COORDINATOR_OK] in P0)
+    const builtinPhil = buildPhilosophyPrompt("Kulo", "zh-CN");
+    const extZh = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "antigravity", posture: "isolated_brain" });
+    const extEn = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "antigravity", posture: "isolated_brain" });
+    expect(builtinPhil).toContain("[COORDINATOR_OK]");
+    expect(builtinPhil).toContain("casual sharing");
+    expect(builtinPhil).toContain("verified outcomes rather than process narration");
+    expect(builtinPhil).toContain("durable tool receipts");
+    expect(builtinPhil).toContain("never bluff");
+
+    expect(extZh).toContain("[COORDINATOR_OK]");
+    expect(extZh).toContain("区分闲聊分享与派活");
+    expect(extZh).toContain("交付验证后成果而非过程播报");
+    expect(extZh).toContain("不不懂装懂");
+    expect(extZh).toContain("克制不寒暄");
+
+    expect(extEn).toContain("[COORDINATOR_OK]");
+    expect(extEn).toContain("Sharing != tasks");
+    expect(extEn).toContain("Verified outcomes, not process chatter");
+    expect(extEn).toContain("never bluff");
+    expect(extEn).toContain("tool receipts");
+
+    expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).toContain("克制不寒暄");
+    expect(KULO_IDENTITY_TEMPLATES["identity-agreement.md"]).toContain("Deliver verified results, not process narration");
+    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(15);
+    // Ensure kulo_messages MCP schema stayed 0-char bloated (no full-body / UI fields leaked into MCP schema)
+    const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;
+    expect(JSON.stringify(msgTool)).not.toContain("fullBody");
+    expect(JSON.stringify(msgTool)).not.toContain("payloadHash");
+  });
+});

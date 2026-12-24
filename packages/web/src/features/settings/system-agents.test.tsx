@@ -487,6 +487,22 @@ describe("built-in specialist Agents", () => {
     expect(ctx.editAgent).toHaveBeenCalledWith("evolver");
   });
 
+  it("exposes a restrained advanced entry to open the original Orchestrator conversation", async () => {
+    catalog.setScope("specialist-" + ++scenario);
+    const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["GET " + bg]: off });
+    const ctx = context();
+    await mount(<CollaborationContext.Provider value={ctx}>
+      <AgentsModule settings={settings} connected onSettingsUpdated={vi.fn()} />
+    </CollaborationContext.Provider>);
+    expect(find("运行设置", "button")?.getAttribute("aria-expanded")).toBe("false");
+    await click("运行设置");
+    expect(find("运行设置", "button")?.getAttribute("aria-expanded")).toBe("true");
+    await click("打开 管家 原话题");
+    expect(ctx.openTopic).toHaveBeenCalledExactlyOnceWith("plan");
+    expect(ctx.editAgent).not.toHaveBeenCalled();
+    expect(calls.filter(c => c.method !== "GET")).toEqual([]);
+  });
+
   it("keeps the old switch state after a conflict and requires a reload before retrying", async () => {
     catalog.setScope("specialist-" + ++scenario);
     const calls = mockHttp({

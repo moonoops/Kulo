@@ -32,6 +32,9 @@ import { cloneDurable } from "../ticket-card-view.js";
 import { evaluateInScopeWorkerPermission } from "../ticket-dispatch.js";
 import { admitTicketStopInTx, canDirectStopTicket, finalizeTicketStop, resolveDirectStopCardTarget, type AdmittedTicketStop } from "../ticket-stop.js";
 import { injectEventToolsInTx } from "../tool-surface.js";
+import {
+  computePendingActionPayloadHash, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
+} from "../tools-assistant.js";
 import type { AndroidToolScope } from "../tools-android.js";
 import type { AskUserForTicketParams, BoardToolParams } from "../tools-router.js";
 import { submitNativeInput } from "../native-input-cards.js";
@@ -63,11 +66,33 @@ const runHa = async (work: () => Promise<unknown>, fallbackError: string) => {
 
 export async function executeAssistantPendingAction(rt: HubRuntime, action: P.AssistantPendingAction) {
   const ap = action.params;
+  if (!action.payloadHash || action.payloadHash !== computePendingActionPayloadHash(action)) {
+    return { ok: false, preDispatch: true, error: "待确认动作负载校验失败（payloadHash 不匹配），已拒绝执行。" };
+  }
+  if (!action.binding || (action.binding.driverId && action.binding.driverId !== action.driverId)) {
+    return { ok: false, preDispatch: true, error: "待确认动作缺少有效目标绑定（binding），已拒绝执行。" };
+  }
+  const b = action.binding;
   switch (action.kind) {
     case "spark_create_draft": {
+      const targetEnvId = (b.envId ?? action.envId)?.trim();
+      if (!targetEnvId || (b.envId && action.envId && b.envId.trim() !== action.envId.trim())) {
+        return { ok: false, preDispatch: true, error: "Spark 草稿缺少一致的目标设备绑定，已拒绝执行。" };
+      }
+      const body = normalizeSparkDraftBodyText(str(ap.body));
+      const expectedBody = action.fullBody !== undefined ? normalizeSparkDraftBodyText(action.fullBody) : undefined;
+      if (!body || expectedBody === undefined || body !== expectedBody) {
+        return { ok: false, preDispatch: true, error: "Spark 草稿正文与确认全文不一致，已拒绝执行。" };
+      }
+      const replyToThreadId = normalizeSparkSingleLine(ap.replyToThreadId, 200) || undefined;
+      const to = normalizeSparkSingleLine(ap.to, 320) || undefined;
+      const subject = normalizeSparkSingleLine(ap.subject, 240) || undefined;
+      if ((b.threadId || undefined) !== replyToThreadId || (b.recipient || undefined) !== to || (b.subject || undefined) !== subject) {
+        return { ok: false, preDispatch: true, error: "Spark 草稿收件人、主题或线索与确认卡绑定不一致，已拒绝执行。" };
+      }
       const res = await rt.sparkMail.executeConfirmedDraft(compact({
-        replyToThreadId: str(ap.replyToThreadId), to: str(ap.to), subject: str(ap.subject), body: str(ap.body) ?? "",
-      }), action.envId);
+        replyToThreadId, to, subject, body,
+      }), targetEnvId, b);
       return compact({ ok: res.ok, preDispatch: res.preDispatch, error: res.error || undefined });
     }
     case "ha_call_service":
@@ -86,8 +111,30 @@ export async function executeAssistantPendingAction(rt: HubRuntime, action: P.As
         : runHa(() => rt.homeAssistant.deleteAutomation(configId), "删除 HA 自动化失败。");
     }
     case "lark_send_reply": {
-      const profile = readNonEmptyString(ap.profile) ?? "default", text = str(ap.text) ?? "";
-      const res = await rt.larkConnector.executeConfirmedReply(compact({ profile: str(ap.profile), chatId: str(ap.chatId) ?? "", text }));
+      const profile = readNonEmptyString(ap.profile) ?? "default";
+      const chatId = (str(ap.chatId) ?? "").trim();
+      const threadId = readNonEmptyString(ap.threadId);
+      const replyToMessageId = readNonEmptyString(ap.replyToMessageId);
+      const text = normalizeLarkReplyText(str(ap.text));
+      const expectedBody = action.fullBody !== undefined ? normalizeLarkReplyText(action.fullBody) : undefined;
+      if (!text || expectedBody === undefined || text !== expectedBody) {
+        return { ok: false, preDispatch: true, error: "飞书回复正文与确认全文不一致，已拒绝发送。" };
+      }
+      if ((b.profile?.trim() || "default") !== profile || b.chatId?.trim() !== chatId
+          || (b.threadId?.trim() || undefined) !== threadId || (b.replyToMessageId?.trim() || undefined) !== replyToMessageId) {
+        return { ok: false, preDispatch: true, error: "飞书回复目标会话、账号或回复对象与确认绑定不一致，已拒绝发送。" };
+      }
+      const res = await rt.larkConnector.executeConfirmedReply(compact({
+        profile, chatId, text, threadId, replyToMessageId,
+        expectedBinding: {
+          profile: b.profile ?? profile,
+          accountId: b.accountId,
+          chatId: b.chatId ?? chatId,
+          threadId: b.threadId,
+          replyToMessageId: b.replyToMessageId,
+          expectedText: text,
+        },
+      }));
       if (res.ok) {
         rt.assistantEchoSuppressor.recordOutgoing({
           appId: `lark:${profile}`, body: text, selfSenders: rt.larkConnector.getSelfSenderAliases(profile), requireSenderMatch: true,

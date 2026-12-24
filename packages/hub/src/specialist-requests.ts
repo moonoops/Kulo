@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import type { ConversationId, EntryId, Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
@@ -7,12 +7,13 @@ import { KuloHttpError } from "./core/errors.js";
 import type { HubRuntime } from "./core/hub-runtime.js";
 import { safeJsonParse } from "./core/tool-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
+import { ROOT_SCHEDULE_PLAN_GATE } from "./main-brain-tools.js";
 import { planError } from "./ongoing-plan.js";
 import { parseApprovedRecurringPlan, requireApproval } from "./recurring-plan.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { reviewExpansion, ServiceFeedbackDoc } from "./specialist-execution.js";
 import { agentSelection } from "./specialist-models.js";
-import { isActiveRootConversation, KuloStateDoc } from "./state.js";
+import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { memberBindingBlock, memberTicketInScope } from "./workspace-binding.js";
 import { assertWorkspaceAgentEnabled, isSystemSpecialist, isWorkspaceAgentEnabled } from "./workspace-system-agents.js";
 
@@ -20,22 +21,29 @@ export interface ServiceSource {
   conversationId: number; sourceEntryId?: number;
   ticket?: { id: string; runEpoch: number };
 }
-type Origin = { cid: number; topicId: string; caller: string; entryId: number; worker: boolean; management: boolean; source: ServiceSource };
-type Params = { service: string; action: string; id?: string; plan_json?: string; text?: string };
+type Origin = {
+  cid: number; topicId: string; caller: string; entryId: number;
+  worker: boolean; management: boolean; viaRootSchedule: boolean; source: ServiceSource;
+};
+type Params = { service: string; action: string; id?: string; plan_json?: string; text?: string; viaRootSchedule?: boolean };
+const ROOT_SCHEDULE_ACTIONS = new Set(["list", "history", "create", "change", "pause_until"]);
 const denied = () => new KuloHttpError(403, "specialist_denied", "请从有权办理这件事的原对话发起申请。");
 const malformed = () => new KuloHttpError(400, "invalid_specialist_request", "请核对服务、时间、成员和计划内容。");
 const parse = (v: unknown): Params => {
   if (!isRecord(v) || !Object.hasOwn(v, "service") || !Object.hasOwn(v, "action") ||
       Object.entries(v).some(([k, s]) => !["service", "action", "id", "plan_json", "text"].includes(k) ||
         typeof s !== "string" || !s.trim() || s.length > (k === "plan_json" ? 30_000 : k === "text" ? 4000 : 256))) throw malformed();
-  return v as Params;
+  const viaRootSchedule = (v as Record<symbol, unknown>)[ROOT_SCHEDULE_PLAN_GATE] === true;
+  if (viaRootSchedule && (v.service !== "orchestrator" || !ROOT_SCHEDULE_ACTIONS.has(String(v.action)))) throw denied();
+  return { ...(v as Omit<Params, "viaRootSchedule">), ...(viaRootSchedule ? { viaRootSchedule: true } : {}) };
 };
 
-async function origin(tx: Tx, source: ServiceSource) {
+async function origin(tx: Tx, source: ServiceSource, viaRootSchedule = false): Promise<Origin> {
   const st = await tx.doc(KuloStateDoc), cfg = await tx.doc(KuloSettingsDoc), key = String(source.conversationId);
   let cid = source.conversationId, entryId = source.sourceEntryId, worker: string | undefined;
   if (st.conversationToSubagent?.[key]) throw denied();
   if (source.ticket) {
+    if (viaRootSchedule) throw denied();
     const t = st.tickets[source.ticket.id], m = t?.memberExecution;
     if (!t || !m || t.parentTicketId || t.schedule || t.status !== "running" || t.runEpoch !== source.ticket.runEpoch ||
       !t.originConversationId || t.workerConversationId !== cid || t.waiting || t.cleanupPending ||
@@ -46,19 +54,53 @@ async function origin(tx: Tx, source: ServiceSource) {
   } else if (st.conversationToTicket[key]) throw denied();
   const tid = st.conversationToTopic?.[String(cid)], t = tid && st.topics?.[tid];
   if (!tid || !t || t.conversationId !== cid || t.deletedAt || t.archived || t.archivedFromRoot || !entryId) throw denied();
+  if (viaRootSchedule && tid !== "root") throw denied();
   const direct = t.collaboration?.kind === "direct" && t.collaboration.members.length === 1 ? t.collaboration.members[0] : undefined;
   const caller = worker ?? (isActiveRootConversation(cid, st) ? "kulo" : direct);
   if (!caller || !st.workspaceAgents?.[caller] || !worker && st.workspaceAgents[caller]!.topicId !== tid) throw denied();
   assertWorkspaceAgentEnabled(st, caller);
-  if (tid === "root" && agentSelection(st, cfg, "kulo")?.mainBrain) throw denied();
+  const isExternalRoot = tid === "root" && Boolean(agentSelection(st, cfg, "kulo")?.mainBrain);
+  if (isExternalRoot && !viaRootSchedule) throw denied();
   const e = await tx.entry(entryId as EntryId);
   if (!e || !KuloUserEntry.is(e) || Number(e.conversationId) !== cid || e.data.kuloContentVersion !== 1 ||
       typeof e.data.text !== "string" || e.data.text.startsWith('{"type":"kulo.ui.action"')) throw denied();
   if (!worker) {
     const last = await tx.scanEntries({ conversationId: cid as ConversationId, order: "descending" }, 80);
-    if (last.items.find(x => KuloUserEntry.is(x))?.id !== e.id) throw denied();
+    const latestUser = last.items.find(x => KuloUserEntry.is(x) && !(typeof x.data.text === "string" && x.data.text.startsWith('{"type":"kulo.ui.action"')));
+    if (latestUser?.id !== e.id) throw denied();
+    if (viaRootSchedule && last.items.some(x => x.id > e.id && AssistantEntry.is(x))) throw denied();
   }
-  return { cid, topicId: tid, caller, entryId, worker: !!worker, management: !worker && (caller === "orchestrator" || caller === "kulo"), source };
+  return {
+    cid, topicId: tid, caller, entryId, worker: !!worker,
+    management: !worker && (caller === "orchestrator" || (caller === "kulo" && !viaRootSchedule)),
+    viaRootSchedule, source,
+  };
+}
+
+function canInspectPlan(st: Readonly<KuloDurableState> | undefined, o: Origin, task: P.OngoingTask): boolean {
+  if (o.management) return true;
+  if (!o.viaRootSchedule) return !o.worker && task.topicId === o.topicId;
+  if (!task.topicId || task.topicId === "root") return true;
+  const tp = st?.topics?.[task.topicId];
+  if (!tp || !tp.collaboration) return true;
+  if (tp.collaboration.kind === "direct") {
+    const m = tp.collaboration.members[0];
+    return m === "kulo" || m === "orchestrator";
+  }
+  return tp.collaboration.members.includes("kulo") || tp.collaboration.adminId === "kulo";
+}
+
+function canControlPlan(st: Readonly<KuloDurableState> | undefined, o: Origin, task: P.OngoingTask): boolean {
+  if (o.management) return true;
+  if (!o.viaRootSchedule) return !o.worker && task.topicId === o.topicId;
+  if (!task.topicId || task.topicId === "root") return true;
+  const tp = st?.topics?.[task.topicId];
+  if (!tp || !tp.collaboration) return true;
+  if (tp.collaboration.kind === "direct") {
+    const m = tp.collaboration.members[0];
+    return m === "kulo" || m === "orchestrator";
+  }
+  return tp.collaboration.adminId === "kulo";
 }
 
 export type ServiceHandler = (from: Readonly<Origin>, params: Readonly<Params>) => Promise<unknown>;
@@ -99,15 +141,15 @@ export class SpecialistRequests {
     this.registry.register("orchestrator", {
       list: async o => ({ tasks: await this.#tasks(o) }),
       history: async (o, a) => {
-        const row = await this.#row(o, a.id);
-        if (row.source !== "checkin" || !row.topicId) return { task: row };
+        const { row, canReadHistory } = await this.#row(o, a.id, false);
+        if (!canReadHistory || row.source !== "checkin" || !row.topicId) return { task: row };
         try { return { task: row, runs: await hub.ongoingTasks.approvedHistory(row.id, row.topicId) }; }
         catch (e) { if (e instanceof KuloHttpError && e.code === "ongoing_not_found") return { task: row }; throw e; }
       },
       create: (o, a) => this.#create(o, a),
       change: (o, a) => this.#change(o, a),
       pause_until: (o, a) => this.#pauseUntil(o, a),
-    }, (o, action) => o.caller !== "evolver" && (action === "pause_until" ? o.management :
+    }, (o, action) => o.caller !== "evolver" && (action === "pause_until" ? (o.management || o.viaRootSchedule) :
       !o.worker || action === "create"));
     this.registry.register("evolver", {
       submit: async (o, a) => {
@@ -118,21 +160,21 @@ export class SpecialistRequests {
         const revision = state!.workspaceAgents!.evolver!.bindingRevision;
         return this.#offer(o, () => this.hub._rt.specialists.cards.show(o.cid,
           { kind: "feedback", topicId: o.topicId, sourceEntryId: o.entryId, memberId: o.caller, text, revision: revision ?? 1 },
-          "将这条案例交给 Evolver？", text + "\n只提交上述文字，不附带原私聊或启动试验。"));
+          "将这条案例交给 Evolver？", text + "\n只提交上述文字，不附带原私聊或启动试验。", ["approve", "reject"], this.#validator(o)));
       },
       cases: async o => {
-        if (o.worker || !["kulo", "evolver"].includes(o.caller)) throw denied();
+        if (o.worker || o.viaRootSchedule || !["kulo", "evolver"].includes(o.caller)) throw denied();
         const doc = await hub.harness.snapshot(ServiceFeedbackDoc, BG);
         return { cases: Object.values(doc?.cases ?? {}).sort((a, b) => b.recordedAt - a.recordedAt).slice(0, 10)
           .map(c => ({ id: c.id, text: c.text, recordedAt: c.recordedAt })) };
       },
-    }, (o, action) => action === "cases" ? !o.worker && ["kulo", "evolver"].includes(o.caller) : !isSystemSpecialist(o.caller));
+    }, (o, action) => !o.viaRootSchedule && (action === "cases" ? !o.worker && ["kulo", "evolver"].includes(o.caller) : !isSystemSpecialist(o.caller)));
   }
 
   async call(source: ServiceSource, raw: unknown) {
     const a = parse(raw);
     const o = await this.hub.harness.commit(async tx => {
-      const from = await origin(tx, source);
+      const from = await origin(tx, source, Boolean(a.viaRootSchedule));
       const st = await tx.doc(KuloStateDoc);
       if (a.service === "directory" && a.action === "list") return {
         services: this.registry.directory(from, id => isWorkspaceAgentEnabled(st, id)),
@@ -144,19 +186,32 @@ export class SpecialistRequests {
     return this.registry.invoke(o, a);
   }
 
-  async #tasks(o: Origin) {
-    const { tasks } = await this.hub.ongoingTasks.list();
-    return tasks.filter(t => o.management || !o.worker && t.topicId === o.topicId).map(t => {
+  #validator(o: Origin) {
+    return async (tx: Tx) => {
+      const from = await origin(tx, o.source, o.viaRootSchedule);
+      if (from.entryId !== o.entryId || from.caller !== o.caller || from.topicId !== o.topicId) throw denied();
+    };
+  }
+
+  async #tasksWithState(o: Origin) {
+    const [{ tasks }, st] = await Promise.all([this.hub.ongoingTasks.list(), this.hub.harness.snapshot(KuloStateDoc, BG)]);
+    const visible = tasks.filter(t => canInspectPlan(st, o, t)).map(t => {
       if (t.topicId === o.topicId) return t;
-      // Global management may inspect execution metadata, never another private thread's content.
+      // Global management / root query may inspect execution metadata, never another private thread's content.
       const { lastResult, ...safe } = t;
       return safe;
     });
+    return { tasks: visible, st };
   }
-  async #row(o: Origin, id?: string) {
-    const t = (await this.#tasks(o)).find(t => t.id === id);
-    if (!t) throw denied();
-    return t;
+  async #tasks(o: Origin) {
+    return (await this.#tasksWithState(o)).tasks;
+  }
+  async #row(o: Origin, id: string | undefined, requireControl: boolean) {
+    const { tasks, st } = await this.#tasksWithState(o);
+    const row = tasks.find(t => t.id === id);
+    if (!row || (requireControl && !canControlPlan(st, o, row))) throw denied();
+    const canReadHistory = o.management || row.topicId === o.topicId || canControlPlan(st, o, row);
+    return { row, canReadHistory };
   }
   #data(a: Params) {
     if (!a.plan_json || this.redact(P.redactSensitiveText(a.plan_json)) !== a.plan_json) throw malformed();
@@ -175,28 +230,34 @@ export class SpecialistRequests {
     const parsed = P.OngoingTaskActionInputSchema.safeParse(this.#data(a));
     if (!parsed.success) throw malformed();
     const change = parsed.data;
-    const t = await this.#row(o, change.id);
+    const { row: t } = await this.#row(o, change.id, true);
     if (t.version !== change.version || !t.actions.includes(change.action)) throw planError("计划版本或授权已变化，请重新查询。");
     const when = change.at ? new Date(change.at).toLocaleString("zh-CN") : change.time ?? "";
+    const validate = this.#validator(o);
     return this.#offer(o, () => this.hub._rt.specialists.cards.show(o.cid,
-      { kind: "change", change, origin: o.topicId, caller: o.caller }, verbs[change.action] + "计划？", [t.title, t.trigger, when].filter(Boolean).join("\n")));
+      { kind: "change", change, origin: o.topicId, caller: o.caller }, verbs[change.action] + "计划？",
+      [t.title, t.trigger, when].filter(Boolean).join("\n"), ["approve", "reject"], validate));
   }
   async #pauseUntil(o: Origin, a: Params) {
-    if (!o.management) throw denied();
+    if (!o.management && !o.viaRootSchedule) throw denied();
     const parsed = P.OngoingPauseUntilSchema.safeParse(this.#data(a));
     if (!parsed.success || parsed.data.until <= Date.now()) throw malformed();
     const { changes, until } = parsed.data;
-    const rows = await this.#tasks(o);
+    const { tasks: rows, st } = await this.#tasksWithState(o);
     const selected = changes.map(change => {
-      const row = rows.find(t => t.id === change.id && t.version === change.version);
-      if (!row || row.status !== "active" || !row.actions.includes("pause")) throw planError("部分计划已变化，需重新核对。");
+      const row = rows.find(t => t.id === change.id);
+      if (!row || !canControlPlan(st, o, row)) throw denied();
+      if (row.version !== change.version || row.status !== "active" || !row.actions.includes("pause")) {
+        throw planError("部分计划已变化，需重新核对。");
+      }
       return row;
     });
     const summary = [`暂停至 ${new Date(until).toLocaleString("zh-CN")}，仅恢复期间未变更且授权仍有效的计划。`,
       ...selected.map(t => t.title + " · " + t.trigger)].join("\n");
+    const validate = this.#validator(o);
     return this.#offer(o, () => this.hub._rt.specialists.cards.show(o.cid,
       { kind: "pause", changes: selected.map(({ id, version }) => ({ id, version })), until, origin: o.topicId, caller: o.caller },
-      `暂时停用 ${selected.length} 项计划？`, summary));
+      `暂时停用 ${selected.length} 项计划？`, summary, ["approve", "reject"], validate));
   }
   async #create(o: Origin, a: Params) {
     const body = this.#data(a);
@@ -225,10 +286,7 @@ export class SpecialistRequests {
     const cards = hub._rt.specialists.cards;
     const existing = await cards.planCard(requestId, o.cid);
     if (existing) return this.#offer(o, async () => existing);
-    const validate = async (tx: Tx) => {
-      const from = await origin(tx, o.source);
-      if (from.entryId !== o.entryId || from.caller !== o.caller || from.topicId !== o.topicId) throw denied();
-    };
+    const validate = this.#validator(o);
     const review = expansion && o.worker && o.topicId === "root"
       ? await reviewExpansion(hub, plan, o.caller, validate) : undefined;
     const summary = [describeSchedule(plan.schedule), review ?? (expansion && "新增参与者需你授权，未向其他私聊转发原话。"),

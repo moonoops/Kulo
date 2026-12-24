@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { defineExtension, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
-  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS, type AssistantItemView, type AssistantPendingAction,
+  CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS,
+  type AssistantItemView, type AssistantPendingAction, type AssistantPendingActionBinding,
   type AssistantQuietHours, type AssistantWatchRule, type AssistantWorkspaceSnapshot,
   type HomeAssistantAnnounceConfig, type HomeAssistantSentinelConfig, type HomeAssistantSnapshot,
   type LarkConnectorSnapshot, type MainCheckinScheduleSpec, type SparkConnectorSnapshot,
@@ -13,8 +14,8 @@ import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { assertSafeHaServiceCallDeep, sanitizeServiceData, type HomeAssistantService } from "./connectors/home-assistant.js";
-import type { LarkConnectorService } from "./connectors/lark-connector.js";
-import type { SparkMailService } from "./connectors/spark-mail-service.js";
+import { normalizeLarkReplyText, type LarkConnectorService } from "./connectors/lark-connector.js";
+import type { SparkMailService, SparkStatusSnapshot } from "./connectors/spark-mail-service.js";
 import {
   defineJsonTool, optBool as b, optEnum as e, optNum as n, optStr as s, optStrArr as sa,
   rawToolResult, strEnum, toolErrorResult, toolObj,
@@ -23,6 +24,95 @@ import { compact } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
+
+export { normalizeLarkReplyText };
+
+export const normalizeSparkDraftBodyText = (raw: unknown): string =>
+  typeof raw === "string" ? raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, 8_000) : "";
+
+export const normalizeSparkSingleLine = (raw: unknown, max: number): string =>
+  typeof raw === "string" ? raw.replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f]/gu, "").trim().slice(0, max) : "";
+
+let pendingActionRevisionSeq = 0;
+export const nextPendingActionRevision = (): number => ++pendingActionRevisionSeq;
+
+function canonicalizeForPayloadHash(value: unknown): unknown {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeForPayloadHash(item));
+  const rec = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort()) {
+    if (rec[key] !== undefined) out[key] = canonicalizeForPayloadHash(rec[key]);
+  }
+  return out;
+}
+
+export function computePendingActionPayloadHash(
+  action: Pick<AssistantPendingAction, "kind" | "driverId" | "operation" | "envId" | "fullBody" | "binding" | "params">,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizeForPayloadHash({
+      kind: action.kind,
+      driverId: action.driverId,
+      operation: action.operation,
+      envId: action.binding?.envId ?? action.envId ?? null,
+      fullBody: action.fullBody ?? null,
+      binding: action.binding ?? null,
+      params: action.params ?? {},
+    })))
+    .digest("hex");
+}
+
+export function resolveLarkProfileAccountId(snap: LarkConnectorSnapshot | undefined, profile: string): string | undefined {
+  const pv = snap?.profiles?.find((p) => p.name === profile);
+  const openId = pv?.openId?.trim();
+  if (!openId) return undefined;
+  return `${pv?.appId?.trim() || profile}:${openId}`;
+}
+
+export function buildBoundPendingAction(input: {
+  pfx: string;
+  kind: AssistantPendingAction["kind"];
+  label: string;
+  targetLabel: string;
+  fullBody: string;
+  previewText?: string;
+  driverId: AssistantPendingAction["driverId"];
+  envId?: string;
+  operation: string;
+  params: Record<string, unknown>;
+  binding: AssistantPendingActionBinding;
+}): AssistantPendingAction {
+  const binding = compact({ ...input.binding, driverId: input.binding.driverId ?? input.driverId });
+  const envId = binding.envId ?? input.envId;
+  const fullBody = input.fullBody;
+  const previewText = (input.previewText ?? fullBody).slice(0, 400);
+  const payloadHash = computePendingActionPayloadHash({
+    kind: input.kind,
+    driverId: input.driverId,
+    operation: input.operation,
+    envId,
+    fullBody,
+    binding,
+    params: input.params,
+  });
+  return compact({
+    actionId: `${input.pfx}-${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+    kind: input.kind,
+    label: input.label,
+    targetLabel: input.targetLabel.slice(0, 120),
+    previewText,
+    fullBody,
+    payloadHash,
+    actionRevision: nextPendingActionRevision(),
+    binding,
+    driverId: input.driverId,
+    envId,
+    operation: input.operation,
+    params: input.params,
+  }) as AssistantPendingAction;
+}
 
 type WatchPatch = Partial<Pick<AssistantWatchRule, "label" | "mode" | "status" | "apps" | "senders" | "keywords" | "chatIds" | "condition" | "targetTopicId" | "expiresAt">>;
 
@@ -72,23 +162,30 @@ const redactCatch = (get: () => { redact(t: string): string }, fb: string) =>
 type CardOpts = {
   key: string; app: string; src: string; envName?: string; title: string; summary: string;
   wake?: boolean; pfx: string; kind: AssistantPendingAction["kind"]; label: string;
-  target: string; preview: string; driver: AssistantPendingAction["driverId"];
-  envId?: string; op: string; params: Record<string, unknown>;
+  target: string; preview: string; fullBody?: string; binding?: AssistantPendingActionBinding;
+  driver: AssistantPendingAction["driverId"]; envId?: string; op: string; params: Record<string, unknown>;
 };
 
 const cardRes = async (host: AssistantToolsHost, api: ToolExecutionApi, o: CardOpts, extra: Record<string, unknown> = {}) => {
   const suppressAlertNotification = o.wake
     ? Boolean(await host.isConversationInProactiveWake?.(Number(api.conversationId))) : undefined;
+  const fullBody = o.fullBody ?? o.preview;
+  const binding = o.binding ?? compact({
+    driverId: o.driver,
+    envId: o.envId,
+    recipient: o.target.slice(0, 120),
+    matter: compact({ accountKey: o.app, matterKey: o.key }),
+  });
   return {
     proposed: true, ...extra,
     card: await host.proposeDecisionCard(compact({
       situationKey: o.key, sourceApp: o.app, sourceLabel: o.src, envName: o.envName,
       title: o.title.slice(0, 80), summary: o.summary.slice(0, 300), suppressAlertNotification,
-      pendingAction: compact({
-        actionId: `${o.pfx}-${randomUUID().slice(0, 8)}`, kind: o.kind, label: o.label,
-        targetLabel: o.target.slice(0, 120), previewText: o.preview.slice(0, 400),
-        driverId: o.driver, envId: o.envId, operation: o.op, params: o.params,
-      }) as AssistantPendingAction,
+      pendingAction: buildBoundPendingAction({
+        pfx: o.pfx, kind: o.kind, label: o.label, targetLabel: o.target,
+        fullBody, previewText: o.preview, driverId: o.driver, envId: o.envId,
+        operation: o.op, params: o.params, binding,
+      }),
     })),
   };
 };
@@ -311,17 +408,40 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           if (a.action === "status") return host.sparkMail.status(compact({ force: true, envId: a.env_id }));
           if (a.action === "configure") return host.configureSpark({ enabled: a.enabled !== false });
           if (a.action === "propose_draft") {
-            const body = req(a.body, "需要 body。"), st = await host.sparkMail.status(compact({ envId: a.env_id }));
-            const to = a.to?.trim(), subj = a.subject?.trim();
+            const fullBody = normalizeSparkDraftBodyText(host.redact(req(a.body, "需要 body。")));
+            if (!fullBody) return fail("草稿正文不能为空。");
+            const reqEnvId = normalizeSparkSingleLine(a.env_id, 120) || undefined;
+            const st = (await host.sparkMail.status(compact({ force: true, envId: reqEnvId }))) as SparkStatusSnapshot;
+            const to = normalizeSparkSingleLine(a.to, 320) || undefined;
+            const subj = normalizeSparkSingleLine(a.subject, 240) || undefined;
+            const threadId = normalizeSparkSingleLine(a.thread_id, 200) || undefined;
+            const boundEnvId = st.envId ?? reqEnvId;
             const rcpt = to ? (subj ? `${to} · ${subj}` : to) : (subj || "Spark 草稿箱");
+            const situationKey = `spark-mail:${threadId || to || subj || randomUUID()}`;
             return cardRes(host, api, {
-              key: `spark-mail:${a.thread_id || to || subj || randomUUID()}`,
+              key: situationKey,
               app: "com.readdle.SparkDesktop", src: "Spark Mail", envName: st.envName,
               title: a.title?.trim() || subj || "邮件回复草稿待确认",
               summary: `已预拟草稿（${rcpt.slice(0, 80)}），确认后存至 Spark 草稿箱。`,
               wake: true, pfx: "spark-draft", kind: "spark_create_draft", label: "确认存为草稿",
-              target: rcpt, preview: body, driver: "spark-mail", envId: st.envId,
-              op: "create_draft", params: compact({ replyToThreadId: a.thread_id, to: a.to, subject: a.subject, body: body.slice(0, 8_000) }),
+              target: rcpt, preview: fullBody, fullBody, driver: "spark-mail", envId: boundEnvId,
+              op: "create_draft",
+              params: compact({ replyToThreadId: threadId, to, subject: subj, body: fullBody }),
+              binding: compact({
+                driverId: "spark-mail" as const,
+                envId: boundEnvId,
+                accountId: st.accountId,
+                threadId,
+                recipient: to,
+                subject: subj,
+                sourceVersion: st.accountFingerprint,
+                matter: compact({
+                  accountKey: st.accountId ? `spark-mail:${boundEnvId ?? ""}:${st.accountId}` : boundEnvId ? `spark-mail:${boundEnvId}` : "spark-mail",
+                  threadId,
+                  matterKey: situationKey,
+                  sourceVersion: st.accountFingerprint,
+                }),
+              }),
             });
           }
           const op = ({ emails: "list_emails", thread: "read_thread", events: "list_events", search: "search" } as const)[a.action];
@@ -414,7 +534,8 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         description: "Feishu/Lark IM query or L2 reply.",
         parameters: toolObj({
           action: strEnum(["status", "sync_now", "configure", "list_chats", "read_chat", "search_messages", "propose_reply"]),
-          enabled: b(), profiles: sa(), profile: s(), chat_id: s("oc_xxx"), query: s(), hours: n(), limit: n("1-50"), text: s(), title: s(),
+          enabled: b(), profiles: sa(), profile: s(), chat_id: s("oc_xxx"), thread_id: s("omt_xxx"), reply_to_message_id: s("om_xxx"),
+          query: s(), hours: n(), limit: n("1-50"), text: s(), title: s(),
         }),
         replay: "safe", outputLimits: LIMITS, catchError: redactCatch(get, "飞书桥接失败。"),
         execute: async (a, api, ctx) => {
@@ -429,14 +550,38 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           if (a.action === "list_chats") return lark.listChats(q);
           if (a.action === "read_chat") return lark.readChat({ ...q, chatId: req(a.chat_id, "需要 chat_id。") });
           if (a.action === "search_messages") return lark.searchMessages(compact({ ...q, chatId: a.chat_id?.trim() || undefined }));
-          const chatId = req(a.chat_id, "需要 chat_id 与 text。"), text = req(a.text, "需要 chat_id 与 text。"), profile = a.profile?.trim() || "default";
+          const chatId = req(a.chat_id, "需要 chat_id 与 text。");
+          const fullBody = normalizeLarkReplyText(host.redact(req(a.text, "需要 chat_id 与 text。")));
+          if (!fullBody) return fail("回复内容不能为空。");
+          const profile = a.profile?.trim() || "default";
+          const threadId = a.thread_id?.trim() || undefined;
+          const replyToMessageId = a.reply_to_message_id?.trim() || undefined;
+          const larkSnap = await lark.status();
+          const accountId = resolveLarkProfileAccountId(larkSnap, profile);
+          const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
           return cardRes(host, api, {
-            key: `lark:${profile}:${chatId}`, app: `lark:${profile}`,
+            key: situationKey, app: `lark:${profile}`,
             src: profile === "default" ? "飞书" : `飞书 (${profile})`,
-            title: a.title?.trim() || "飞书回复待确认", summary: text.slice(0, 140),
+            title: a.title?.trim() || "飞书回复待确认", summary: fullBody.slice(0, 140),
             wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
-            target: chatId, preview: text, driver: "lark-cli", op: "im.messages.send",
-            params: { profile, chatId, text: text.slice(0, 4_000) },
+            target: chatId, preview: fullBody, fullBody, driver: "lark-cli", op: "im.messages.send",
+            params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
+            binding: compact({
+              driverId: "lark-cli" as const,
+              profile,
+              accountId,
+              chatId,
+              threadId,
+              replyToMessageId,
+              recipient: chatId,
+              matter: compact({
+                accountKey: accountId ?? `lark:${profile}`,
+                chatId,
+                threadId,
+                replyToMessageId,
+                matterKey: situationKey,
+              }),
+            }),
           });
         },
       }),

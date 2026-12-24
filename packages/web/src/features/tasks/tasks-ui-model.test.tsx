@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as P from "@kulo/protocol";
+import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { asyncNoop, eq, is, len, makeProvider, makeProviderModel, makeTicket, makeTopic, mo, noop, rej } from "../../../test/helpers/fixtures";
 import { btn, has, ord, ssr } from "../../../test/helpers/ssr-harness";
 import { KuloTaskProjection, KuloTaskReview, TaskStatus, TaskSubagents } from "../../kulo-tasks";
-import { partitionAssistantItems, visibleAssistantItems } from "./assistant-rail-section";
+import { AssistantRailSection, buildAssistantConfirmationReview, partitionAssistantItems, visibleAssistantItems } from "./assistant-rail-section";
 import { QuotaResumePopover, TaskFailureActions, TaskQuotaActions, buildSameEngineResumeOptions } from "./quota-resume-popover";
 import * as tm from "./task-model";
 import { HandoffStage, StagedReview } from "./staged-review";
@@ -513,9 +514,36 @@ describe("background task rail", () => {
     };
     const rDec = (pendingAction: P.AssistantItemView["pendingAction"]) =>
       rail({ assistantItems: [{ ...alert, kind: "decision", primaryActionLabel: undefined, pendingAction }], onAssistantItemAction: asyncNoop });
-    has(rDec(baseAction), ["会议改期通知", "确认发送"]);
-    has(rDec({ ...baseAction, executionState: "dispatched", dispatchedAt: now }), ["执行中…"], [">确认发送<"]);
-    has(rDec({ ...baseAction, executionState: "unknown", lastError: "连接超时" }), ["连接超时", "已核对，收起"]);
+    has(rDec(baseAction), ["会议改期通知", "确认发送", "查看全文"]);
+    has(rDec({ ...baseAction, executionState: "dispatched", dispatchedAt: now }), ["执行中…", "查看全文"], [">确认发送<"]);
+    has(rDec({ ...baseAction, executionState: "unknown", lastError: "连接超时" }), ["连接超时", "已核对，收起", "查看全文"]);
+
+    const longBody = `尊敬的合作伙伴：\n${"这是完整的 5000 字报价条款与核对明细。".repeat(240)}\n此致敬礼`;
+    expect(longBody.length).toBeGreaterThan(5_000);
+    const fullDraftItem = mkAsst("dec-full", {
+      kind: "decision", sourceApp: "com.readdle.SparkDesktop", sourceLabel: "Spark Mail", envName: "Studio Mac",
+      title: "Q4 报价草稿待确认",
+      pendingAction: {
+        actionId: "spark-draft-full", kind: "spark_create_draft", label: "确认存为草稿",
+        targetLabel: "partner@example.com · Q4 报价方案", previewText: longBody.slice(0, 400),
+        fullBody: longBody, payloadHash: "h".repeat(64), actionRevision: 3,
+        binding: {
+          driverId: "spark-mail", envId: "studio-mac", accountId: "founder@kulo.dev",
+          threadId: "thr_q4_01", recipient: "partner@example.com", subject: "Q4 报价方案",
+        },
+        driverId: "spark-mail", envId: "studio-mac", operation: "create_draft",
+        params: { replyToThreadId: "thr_q4_01", to: "partner@example.com", subject: "Q4 报价方案", body: longBody },
+      },
+    });
+    const review = buildAssistantConfirmationReview(fullDraftItem);
+    expect(review?.fullBody).toBe(longBody);
+    expect(review?.rows).toEqual([
+      { label: "设备", value: "Studio Mac" },
+      { label: "账号", value: "founder@kulo.dev" },
+      { label: "收件人", value: "partner@example.com" },
+      { label: "主题", value: "Q4 报价方案" },
+      { label: "回复目标", value: "thr_q4_01" },
+    ]);
 
     const items: P.AssistantItemView[] = [
       ...[1, 2, 3, 4].map((n) => mkAsst(`fyi-${n}`, { updatedAt: now - n * 10_000 })),
@@ -572,5 +600,62 @@ describe("background task rail", () => {
         cp("b", { status: "ready", subagentSummary: { running: 0, total: 3, revision: 2 } }),
       ],
     }), ["2 队友运行中"], ["0 队友运行中"]);
+  });
+
+  it("opens full-text confirmation modal independently without breaking title promote_to_topic click", async () => {
+    const dom = createDomHarness();
+    await dom.setup();
+    try {
+      const longBody = `尊敬的合作伙伴：\n${"这是完整的 5000 字报价条款与核对明细。".repeat(240)}\n【末尾全文锚点：FULL-5000-TAIL】`;
+      const item: P.AssistantItemView = {
+        id: "dec-dom-1", revision: 2, situationId: "sit-dom-1", kind: "decision",
+        sourceApp: "com.readdle.SparkDesktop", sourceLabel: "Spark Mail", envName: "Studio Mac",
+        title: "Q4 报价草稿待确认", summary: "确认后存至草稿箱", createdAt: 1, updatedAt: 2,
+        pendingAction: {
+          actionId: "spark-dom-1", kind: "spark_create_draft", label: "确认存为草稿",
+          targetLabel: "partner@example.com · Q4 报价方案", previewText: longBody.slice(0, 400),
+          fullBody: longBody, payloadHash: "a".repeat(64), actionRevision: 2,
+          binding: {
+            driverId: "spark-mail", envId: "studio-mac", accountId: "founder@kulo.dev",
+            threadId: "thr_q4_01", recipient: "partner@example.com", subject: "Q4 报价方案",
+          },
+          driverId: "spark-mail", envId: "studio-mac", operation: "create_draft",
+          params: { replyToThreadId: "thr_q4_01", to: "partner@example.com", subject: "Q4 报价方案", body: longBody },
+        },
+      };
+      const onAction = vi.fn(async () => {});
+      await dom.mount(
+        <AssistantRailSection
+          state={{
+            visibleItems: [item], busyIds: new Set(), setBusyIds: vi.fn(),
+            hoveredId: undefined, setHoveredId: vi.fn(), focusedId: undefined, setFocusedId: vi.fn(),
+            openMenuId: undefined, setOpenMenuId: vi.fn(),
+            optimisticDismissed: new Map(), setOptimisticDismissed: vi.fn(),
+          }}
+          now={10_000}
+          connected
+          hasTasks={false}
+          scrollRef={{ current: null }}
+          listRef={{ current: null }}
+          onAssistantItemAction={onAction}
+          onActionError={vi.fn()}
+        />,
+      );
+      expect(document.body.textContent).not.toContain("【末尾全文锚点：FULL-5000-TAIL】");
+      await dom.click("查看全文");
+      expect(onAction).not.toHaveBeenCalled();
+      const dialog = dom.q('[role="dialog"]');
+      expect(dialog.textContent).toContain("【末尾全文锚点：FULL-5000-TAIL】");
+      expect(dialog.textContent).toContain("founder@kulo.dev");
+      expect(dialog.textContent).toContain("partner@example.com");
+      expect(dialog.textContent).toContain("Q4 报价方案");
+      expect(dialog.textContent).toContain("thr_q4_01");
+      await dom.click("关闭", "button", dialog);
+      await dom.press(dom.q('[data-assistant-open="true"]'));
+      expect(onAction).toHaveBeenCalledExactlyOnceWith(item, "promote_to_topic");
+    } finally {
+      await dom.cleanup();
+      dom.teardown();
+    }
   });
 });

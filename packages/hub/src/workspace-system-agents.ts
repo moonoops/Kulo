@@ -23,6 +23,11 @@ export function isWorkspaceAgentEnabled(st: State, id: string | undefined) {
   return member?.id === id && (id !== "evolver" || member.enabled !== false);
 }
 
+/** Decision 1-A: collapse system Orchestrator from the daily sidebar while keeping ordinary namesakes and enabled specialists. */
+export function isSidebarVisibleWorkspaceAgent(agent: Pick<P.WorkspaceAgent, "id" | "systemRole" | "enabled">): boolean {
+  return agent.id !== "kulo" && agent.systemRole !== "orchestrator" && agent.enabled !== false;
+}
+
 export function disabledWorkspaceAgent() {
   return new KuloHttpError(409, "workspace_agent_disabled", "Evolver 已关闭。请在 Agent 设置中重新开启。");
 }

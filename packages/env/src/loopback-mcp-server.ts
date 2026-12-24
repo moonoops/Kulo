@@ -466,11 +466,13 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Manage check-ins, watch rules, quiet hours. skip/move: plan_version, expected_at, next_at(ms). sources=connectors; delivery=always|lark_changes; preference_ids=dependencies.", O({
+  kulo_schedule: T("kulo_schedule", "Manage check-ins, watch rules, quiet hours, and ongoing plans. skip/move: plan_version, expected_at, next_at(ms). plan_list/plan_history(id); plan_create/plan_change({id,version,action,at?|time?})/plan_pause_until({changes:[{id,version}],until}): plan_json.", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
+      "plan_list", "plan_history", "plan_create", "plan_change", "plan_pause_until",
     ]),
+    id: S(256), plan_json: S(30_000),
     plan_version: I(1, Number.MAX_SAFE_INTEGER), expected_at: I(1, Number.MAX_SAFE_INTEGER), next_at: I(1, Number.MAX_SAFE_INTEGER),
     checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(), delivery: E(["always", "lark_changes"]),
     sources: A(E(["lark", "spark", "home-assistant", "macos-notifications"]), 4), preference_ids: A(S(128), 16),
@@ -664,6 +666,14 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   }
   if (name === "kulo_schedule") {
     const act = value.action;
+    if (typeof act === "string" && act.startsWith("plan_")) {
+      if (value.plan_version !== undefined || value.checkin_id !== undefined || value.rule_id !== undefined) return false;
+      if (act === "plan_list") return value.id === undefined && value.plan_json === undefined;
+      if (act === "plan_history") return nonBlank(value.id) && value.plan_json === undefined;
+      return (act === "plan_create" || act === "plan_change" || act === "plan_pause_until")
+        && value.id === undefined && isJsonObjectString(value.plan_json);
+    }
+    if (value.id !== undefined || value.plan_json !== undefined) return false;
     if (act === "checkin_create") return nonBlank(value.title) && nonBlank(value.instruction) && nonBlank(value.schedule_kind);
     if (act === "checkin_skip" || act === "checkin_move") return nonBlank(value.checkin_id) && value.plan_version !== undefined &&
       value.expected_at !== undefined && (act === "checkin_move") === (value.next_at !== undefined);
