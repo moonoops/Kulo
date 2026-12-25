@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { EXTERNAL_AGENT_KINDS } from "@kulo/protocol";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
+import {
+  buildThreePlaneTurnPrompt,
+  usesOutOfBandStaticSoulChannel as envUsesOutOfBandStaticSoulChannel,
+} from "../packages/env/src/main-brain-turn-context.js";
 import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, KuloIdentityFiles,
   isUneditedIdentityPlaceholder, readIdentityContext,
@@ -13,7 +18,8 @@ import {
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainStaticSystemPrompt,
-  buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
+  buildMainBrainSystemPromptAppend, estimateMainBrainSkillIndexChars,
+  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName, usesOutOfBandStaticSoulChannel,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { externalChatTools } from "../packages/hub/src/workspace-context.js";
@@ -620,6 +626,111 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             reanchor: true,
           });
           expect(planEditedDynamic.staticHash).toBe(planWithSummary.staticHash);
+        }
+      }
+    }
+  });
+
+  it("Gate 2 R5 MF-14: shares usesOutOfBandStaticSoulChannel across Hub/Env (hermes isolated_brain only) and caps real Env Turn-1 assembled payloads <= 2200 ZH / <= 3800 EN for codex, antigravity, pi, and claude-code", () => {
+    for (const kind of EXTERNAL_AGENT_KINDS) {
+      expect(usesOutOfBandStaticSoulChannel(kind)).toBe(kind === "hermes");
+      expect(envUsesOutOfBandStaticSoulChannel(kind)).toBe(kind === "hermes");
+      for (const posture of ["isolated_brain", "federated_os"] as const) {
+        const expected = kind === "hermes" && posture === "isolated_brain";
+        expect(usesOutOfBandStaticSoulChannel(kind, posture)).toBe(expected);
+        expect(envUsesOutOfBandStaticSoulChannel(kind, posture)).toBe(expected);
+      }
+    }
+
+    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+    const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
+    const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
+    const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+    const skillBundles = ["/tmp/skills/kulo-deploy", "/tmp/skills/kulo-research"];
+    const skillLine = "Available Kulo Skills: kulo-deploy, kulo-research (read via kulo_skill)";
+    const skillChars = estimateMainBrainSkillIndexChars(skillBundles);
+    expect(skillChars).toBe(skillLine.length);
+
+    const userPrompt = "请汇报当前项目状态";
+    for (const withSkills of [false, true] as const) {
+      for (const posture of ["isolated_brain", "federated_os"] as const) {
+        for (const kind of ["codex", "antigravity", "pi", "claude-code", "hermes"] as const) {
+          if (usesOutOfBandStaticSoulChannel(kind, posture)) continue;
+          for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+            ["zh", idZh120, relZh1150, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+            ["en", idEn120, relEn1150, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+          ]) {
+            const promptCtx = {
+              agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+              localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: relDoc },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            };
+            // Simulate exact MainBrainAcpRunner call (even if a caller erroneously passes separateStaticChannel: true for codex!)
+            for (const passedSeparate of [usesOutOfBandStaticSoulChannel(kind, posture), true]) {
+              const plan = planMainBrainTurnInstructions({
+                promptCtx, reanchor: true, livingSummary: livingSummary1600,
+                separateStaticChannel: passedSeparate,
+                extraInlineChars: withSkills ? skillChars : 0,
+              });
+              const staticBody = [plan.staticPrompt.trim(), withSkills ? skillLine : undefined].filter(Boolean).join("\n\n");
+              const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code";
+              const assembledUserPrompt = buildThreePlaneTurnPrompt({
+                nativeSystemDelivered, reanchor: true, kind, posture,
+                staticPrompt: staticBody, sessionSeed: plan.sessionSeed, prompt: userPrompt,
+              });
+              const inlinePrefix = assembledUserPrompt === userPrompt
+                ? ""
+                : assembledUserPrompt.slice(0, assembledUserPrompt.length - userPrompt.length - 2);
+              const totalDeliveredChars = nativeSystemDelivered
+                ? staticBody.length + (inlinePrefix ? 2 + inlinePrefix.length : 0)
+                : inlinePrefix.length;
+
+              expect(
+                totalDeliveredChars,
+                `Env Turn-1 payload ${kind} ${posture} ${lang} skills=${withSkills} sep=${passedSeparate} (${totalDeliveredChars} > ${combinedMax})`,
+              ).toBeLessThanOrEqual(combinedMax);
+
+              if (!nativeSystemDelivered) {
+                expect(inlinePrefix.startsWith("<kulo_instructions>\n")).toBe(true);
+                expect(inlinePrefix.endsWith("\n</kulo_instructions>")).toBe(true);
+                expect(inlinePrefix).toContain("Alex");
+                expect(inlinePrefix).toContain("## identity-agreement.md");
+                if (withSkills) expect(inlinePrefix).toContain(skillLine);
+              } else {
+                expect(staticBody).toContain("Alex");
+                expect(staticBody).toContain("## identity-agreement.md");
+                if (withSkills) expect(staticBody).toContain(skillLine);
+                if (inlinePrefix) {
+                  expect(inlinePrefix.startsWith("<kulo_session_context>\n")).toBe(true);
+                  expect(inlinePrefix.endsWith("\n</kulo_session_context>")).toBe(true);
+                }
+              }
+            }
+          }
         }
       }
     }

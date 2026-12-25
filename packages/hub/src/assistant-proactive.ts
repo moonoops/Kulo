@@ -1,19 +1,19 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { InboxDoc, LiveDoc, type Conversation, type ConversationHandle, type ConversationId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import { InboxDoc, LiveDoc, type CommitObservation, type Conversation, type ConversationHandle, type ConversationId, type EntryRecord, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
 import { escapeUntrustedText, isAssistantDecisionItem, isMainBrainProviderId, MAX_ASSISTANT_WATCH_RULES, PlanPreferenceIdsSchema, safeJsonForXmlTag, type AssistantItemView, type AssistantMatterIdentity, type AssistantQuietHours, type AssistantWatchRule, type AssistantWatchRuleMode, type MainSessionNotificationEvent, type TopicSummary } from "@kulo/protocol";
 import { extractMatchTokens, hasSharedContentSubstring, normalizeDigestText, type StoredAssistantDigest, type StoredAssistantEvent } from "./assistant-ledger.js";
 import { collectIncomingMessageIds, computeWatchRuleVersion, doesWatchRuleStructurallyMatchEvents, hasOpenSituationPromise, matchesRuleToken, matchesWatchRuleApp } from "./assistant-matter.js";
 import { findActiveProactiveWakeInDescending, findReplyWakeAttribution, isNonToolCallAssistantEntry, readOnlyToolsForWakeSource, setBounded } from "./assistant-proactive-guard.js";
 import { AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, ensureAssistantState, isAssistantAppActive, isSameAssistantAppFamily, mergeOutgoingResolutionIntoSituationInDoc, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, selectActiveAssistantItems, upsertAssistantCardInDoc, type AssistantDurableState, type OutgoingResolutionEval } from "./assistant-state.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
-import { admitEventReceipts, admitRules, claimEvents, claimProactiveNotificationSend, commitProactiveWakeDirectOutcome, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified, createCoordinatorQuietTimer, flushResumedQuietHoursObligations, hasAuthorizedWakeWatchRule, mergeRecordedWatchRulesForAfterCheckInTx, reconcilePendingProactiveDeliveries, releaseProactiveNotificationSendLease, settleEventReceipts, type ProactiveNotificationIdentity, type VerifyProactiveSourceEventsFn } from "./assistant-delivery.js";
+import { admitEventReceipts, admitRules, claimEvents, claimProactiveNotificationSend, commitProactiveWakeDirectOutcome, commitProactiveWakeFailureOrCompensation, committedHealthRules, confirmProactiveCompensationNotified, createCoordinatorQuietTimer, flushResumedQuietHoursObligations, hasAuthorizedWakeWatchRule, healthWakeId, inspectProactiveSendLeaseWakeSchedule, mergeRecordedWatchRulesForAfterCheckInTx, mergeWakeSchedules, readCommittedHealthWatchRuleIds, reconcilePendingProactiveDeliveries, releaseProactiveNotificationSendLease, settleEventReceipts, type ProactiveNotificationIdentity, type VerifyProactiveSourceEventsFn } from "./assistant-delivery.js";
 import { onGlobalProactivePreferencesChanged } from "./identity-files.js";
 import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainBrainRelayTurnHandle } from "./chat-control.js";
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
-import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, inspectWakeTurnOutcome, ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, inspectWakeTurnOutcome, ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { ProjectError } from "./projects.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState } from "./state.js";
@@ -21,7 +21,7 @@ import { injectEventToolsInTx } from "./tool-surface.js";
 import { createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import { computeQuietHoursEndAfter, deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx, evaluateAssistantProactiveAdmission, hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx, isWithinQuietHours, WorkContinuityDoc } from "./work-continuity.js";
 
-export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, computeQuietHoursEndAfter, createCoordinatorQuietTimer, doesWatchRuleStructurallyMatchEvents, flushResumedQuietHoursObligations, isWithinQuietHours, matchesRuleToken, matchesWatchRuleApp };
+export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, computeQuietHoursEndAfter, createCoordinatorQuietTimer, doesWatchRuleStructurallyMatchEvents, flushResumedQuietHoursObligations, isWithinQuietHours, matchesRuleToken, matchesWatchRuleApp, readCommittedHealthWatchRuleIds };
 
 // --- Shared ACP Wake-Gate Submit ---
 
@@ -197,34 +197,16 @@ type CardNotif = {
 };
 interface RecentWake { exact?: string; fuzzy?: ReturnType<typeof fuzzyFp>; at: number; }
 
-const healthWakeId = (k: string) => `wake-health-${createHash("sha256").update(k).digest("hex")}`;
 const topicLive = (t?: TopicSummary): t is TopicSummary => Boolean(t && t.deletedAt === undefined && !t.archivedFromRoot);
 const dismissedSince = (doc: AssistantDurableState, i: ExecuteProactiveWakeInput) => {
   const s = doc.situations[i.situationId];
   return s?.status === "dismissed" && (i.priorStatus !== "dismissed" || s.updatedAt > i.priorUpdatedAt);
 };
 
-async function committedHealthRules(tx: Tx, convId: ConversationId, wakeId: string): Promise<string[] | undefined> {
-  const prior = await tx.submissionByRequest(convId, `kulo:assistant-wake:${wakeId}`);
-  if (!prior) return undefined;
-  if (prior.type !== "input" && prior.type !== "write") throw new Error("Health wake request ID conflict");
-  const entry = prior.entry !== undefined
-    ? await tx.entry(prior.entry) : (await tx.doc(InboxDoc, convId)).items.find((x) => x.id === prior.id)?.entry;
-  const d = entry?.data as { wakeId?: unknown; eventKind?: unknown; privateContext?: unknown; healthWatchRuleIds?: unknown } | undefined;
-  if (entry?.kind !== CoordinatorEventEntry.kind || d?.eventKind !== "assistant_proactive_wake" || d.wakeId !== wakeId ||
-      d.privateContext !== true || !Array.isArray(d.healthWatchRuleIds) || !d.healthWatchRuleIds.every((id) => typeof id === "string")) {
-    throw new Error("Health wake entry mismatch");
-  }
-  return d.healthWatchRuleIds;
-}
-export const readCommittedHealthWatchRuleIds = (harness: Pick<Harness, "commit">, convId: ConversationId, key: string) =>
-  harness.commit((tx) => committedHealthRules(tx, convId, healthWakeId(key)), BACKGROUND_CONTEXT);
-
 function fuzzyFp(i: ExecuteProactiveWakeInput) {
   const ev = i.events.at(-1);
   return {
-    appId: i.digest.appId,
-    thread: (i.digest.threadHint ?? ev?.messageMeta?.chatId ?? "").trim().toLowerCase(),
+    appId: i.digest.appId, thread: (i.digest.threadHint ?? ev?.messageMeta?.chatId ?? "").trim().toLowerCase(),
     text: normalizeDigestText(`${i.title} ${i.summary} ${i.digest.digest} ${ev?.body ?? ""}`),
     senders: extractMatchTokens([ev?.sender, ev?.title, i.digest.threadHint].filter(Boolean).join(" ")),
   };
@@ -266,17 +248,43 @@ export class AssistantProactiveWakeService {
   readonly #abort = new AbortController();
   readonly #quietTimer: QuietResumeScheduler;
   readonly #unsubPrefs: () => void;
+  readonly #commitObs: CommitObservation | undefined;
+  #cachedAsstDoc: AssistantDurableState | undefined;
+  #cachedDeliveryDoc: { records?: Record<string, ProactiveDeliveryRecord> } | undefined;
   #cachedQuietHours: AssistantQuietHours | undefined;
   #cachedWatchRules: readonly AssistantWatchRule[] | undefined;
   #cachedPrefsText: string | undefined;
-  #closed = false;
+  #sawAsstCommit = false; #sawDelivCommit = false; #closed = false;
 
   constructor(host: ProactiveWakeHost) {
     this.#host = host;
-    this.#unsubPrefs = onGlobalProactivePreferencesChanged(() => {
-      this.#cachedPrefsText = undefined;
-      void this.#resolvePrefsText().catch(() => {});
+    this.#commitObs = host.harness.observeCommits?.({
+      advance: (pub) => {
+        for (const ch of pub.changes) {
+          if (ch.type !== "document" || ch.conversationId !== undefined) continue;
+          if (ch.record.kind === AssistantDoc.definition.kind) {
+            this.#sawAsstCommit = true; this.#cacheAsst(ch.kind === "change" ? (ch.value as unknown as AssistantDurableState) : undefined);
+          } else if (ch.record.kind === ProactiveDeliveryDoc.definition.kind) {
+            this.#sawDelivCommit = true; this.#cachedDeliveryDoc = ch.kind === "change" ? (ch.value as unknown as { records?: Record<string, ProactiveDeliveryRecord> }) : undefined;
+          } else if (ch.record.kind === WorkContinuityDoc.definition.kind && ch.kind === "change") {
+            const snap = (ch.value as { proactivePreferencesSnapshot?: unknown }).proactivePreferencesSnapshot;
+            if (typeof snap === "string") this.#cachedPrefsText = snap;
+          }
+        }
+      },
+      end: () => {},
     });
+    void Promise.all([
+      host.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT),
+      host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
+      host.harness.snapshot(WorkContinuityDoc, BACKGROUND_CONTEXT),
+    ]).then(([a, d, c]) => {
+      if (this.#closed) return;
+      if (!this.#sawAsstCommit && a) this.#cacheAsst(a);
+      if (!this.#sawDelivCommit && d) this.#cachedDeliveryDoc = d;
+      if (this.#cachedPrefsText === undefined && typeof c?.proactivePreferencesSnapshot === "string") this.#cachedPrefsText = c.proactivePreferencesSnapshot;
+    }).catch(() => {});
+    this.#unsubPrefs = onGlobalProactivePreferencesChanged(() => { this.#cachedPrefsText = undefined; void this.#resolvePrefsText().catch(() => {}); });
     this.#quietTimer = createQuietResumeScheduler({
       now: () => this.#now(), isBlocked: () => Boolean(this.#gate()),
       setTimer: host.setTimer, clearTimer: host.clearTimer,
@@ -286,19 +294,28 @@ export class AssistantProactiveWakeService {
           this.#host.harness.snapshot(WorkContinuityDoc, BACKGROUND_CONTEXT),
           this.#host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
         ]);
-        this.#cacheAsst(asstSnap);
-        if (!hasDeferredQuietObligations(contSnap, delivSnap)) return { hasDue: false, nextWakeAt: null };
+        this.#cacheAsst(asstSnap); this.#cachedDeliveryDoc = delivSnap;
+        const leaseSched = inspectProactiveSendLeaseWakeSchedule(delivSnap, nowMs);
+        if (!hasDeferredQuietObligations(contSnap, delivSnap)) return leaseSched;
         const proactivePreferencesText = await this.#resolvePrefsText().catch(() => undefined);
         return this.#host.harness.commit(async (tx) => {
           this.#cacheAsst(await tx.doc(AssistantDoc));
-          return inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: this.#host.ledgerDbPath });
+          const liveDeliv = await tx.doc(ProactiveDeliveryDoc);
+          this.#cachedDeliveryDoc = liveDeliv;
+          const q = await inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: this.#host.ledgerDbPath });
+          return mergeWakeSchedules(q, inspectProactiveSendLeaseWakeSchedule(liveDeliv, nowMs));
         }, BACKGROUND_CONTEXT);
       },
       onWakeDue: () => this.reconcilePendingDeliveries(BACKGROUND_CONTEXT).then(() => {}),
     });
   }
   syncQuietResumeTimer(forceFlush = false): Promise<number | null> { return this.#quietTimer.sync(forceFlush); }
-  #cacheAsst(doc?: Pick<AssistantDurableState, "quietHours" | "watchRules">) {
+  invalidateRuleCache(): void {
+    this.#cacheAsst(undefined);
+    void this.#host.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT).then((a) => { if (!this.#closed && a) this.#cacheAsst(a); }).catch(() => {});
+  }
+  #cacheAsst(doc?: AssistantDurableState) {
+    this.#cachedAsstDoc = doc;
     this.#cachedQuietHours = doc?.quietHours ? { ...doc.quietHours } : undefined;
     this.#cachedWatchRules = doc?.watchRules ? doc.watchRules.map((r) => ({ ...r, plan: r.plan ? { ...r.plan } : undefined })) : undefined;
   }
@@ -369,7 +386,9 @@ export class AssistantProactiveWakeService {
       if (!attr.hasNewerUserInput && (d.suppressReplyNotification || (d.wakeId && this.isWakeNotified(d.wakeId)))) return null;
       const isCrit = d.wakeUrgency === "critical";
       if (!attr.hasNewerUserInput && !isCrit) {
-        const isWatchRule = hasAuthorizedWakeWatchRule(this.#cachedWatchRules, d, nowMs);
+        const isWatchRule = hasAuthorizedWakeWatchRule(this.#cachedWatchRules, d, nowMs, {
+          topicId: event.topicId || "root", asstDoc: this.#cachedAsstDoc, deliveryDoc: this.#cachedDeliveryDoc,
+        });
         if (evaluateEffectiveQuietWindow({ nowMs, quietHours: this.#cachedQuietHours, proactivePreferencesText: this.#syncPrefsText(), isCritical: false, isWatchRule, timezone: this.#cachedQuietHours?.timezone }).quiet) return null;
       }
       if (d.wakeId) this.markWakeNotified(d.wakeId);
@@ -378,11 +397,7 @@ export class AssistantProactiveWakeService {
       if (!sched || out.urgency !== "normal") out.soundOverride = true; else delete out.soundOverride;
       if (d.situationId) out.dedupeKey = `situation:${d.situationId}`;
     }
-    if (priv) {
-      out.privateContext = true;
-      out.summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH;
-      delete out.topicTitle;
-    }
+    if (priv) { out.privateContext = true; out.summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH; delete out.topicTitle; }
     this.#host.recordSelfNotification?.(out.summary);
     return out;
   }
@@ -470,15 +485,9 @@ export class AssistantProactiveWakeService {
     } : undefined;
 
     const track = classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
-    const ruleVersions = input.matchedRules.length
-      ? Object.fromEntries(input.matchedRules.map((r) => [r.id, computeWatchRuleVersion(r)]))
-      : undefined;
-
+    const ruleVersions = input.matchedRules.length ? Object.fromEntries(input.matchedRules.map((r) => [r.id, computeWatchRuleVersion(r)])) : undefined;
     const stableWakeId = isPriv && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;
-    const replay = (wakeId: string, deliveredRuleIds: readonly string[]) => {
-      this.#recordRecent(input, this.#now());
-      return { status: "woken" as const, topicId: candTopic, wakeId, deliveredRuleIds };
-    };
+    const replay = (wakeId: string, deliveredRuleIds: readonly string[]) => (this.#recordRecent(input, this.#now()), { status: "woken" as const, topicId: candTopic, wakeId, deliveredRuleIds });
     if (stableWakeId && bound && !isDup) {
       const prior = await h.harness.commit((tx) => committedHealthRules(tx, bound.conversationId as ConversationId, stableWakeId), BACKGROUND_CONTEXT);
       if (prior) return replay(stableWakeId, prior);
@@ -576,7 +585,7 @@ export class AssistantProactiveWakeService {
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",
             suppressReplyNotification: input.isCritical, triggerChatId, triggerSourceApp: d.appId,
-            matchedRuleIds: ruleIds.length ? ruleIds : undefined,
+            matchedRuleIds: ruleIds.length ? ruleIds : undefined, matchedRuleVersions: ruleVersions,
             privateContext: isPriv ? true : undefined, healthWatchRuleIds: stableWakeId ? ruleIds : undefined, createdAt: ts,
           }) as unknown as JsonObject;
           const { submissionId, contextOnly, acpRelay } = await submitWakeOrContextOnly(tx, watched.conversation, state, {
@@ -627,15 +636,16 @@ export class AssistantProactiveWakeService {
             getPreferencesText: h.getProactivePreferencesText, ledgerDbPath: h.ledgerDbPath, now: () => this.#now(),
           }, BACKGROUND_CONTEXT);
           if (claimed.deferredToQuiet) { void this.#quietTimer.sync(false); return { status: "fallback_notified", topicId: reqTopic, reason: "quiet_hours_deferred" } as const; }
-          if (!claimed.allowed) return { status: "skipped" } as const;
-          let ok = false;
+          if (!claimed.allowed) { void this.#quietTimer.sync(false); return { status: "skipped" } as const; }
+          let confirmed = false;
           try {
-            ok = this.#notifyCard({ ...notif, title: claimed.title ?? notif.title, summary: claimed.summary ?? notif.summary, notificationId: committed.notificationId }, reqTopic, undefined, committed.identity);
+            if (this.#closed) return { status: "skipped" } as const;
+            const ok = this.#notifyCard({ ...notif, title: claimed.title ?? notif.title, summary: claimed.summary ?? notif.summary, notificationId: committed.notificationId }, reqTopic, undefined, committed.identity);
+            if (ok) confirmed = await confirmProactiveCompensationNotified(h.harness, committed.recKey, () => this.#now(), BACKGROUND_CONTEXT, committed.identity, claimed.sendToken);
           } finally {
-            if (!ok) await releaseProactiveNotificationSendLease(h.harness, committed.recKey, claimed.sendToken, BACKGROUND_CONTEXT).catch(() => {});
+            if (!confirmed) await releaseProactiveNotificationSendLease(h.harness, committed.recKey, claimed.sendToken, BACKGROUND_CONTEXT).catch(() => {});
           }
-          if (ok) await confirmProactiveCompensationNotified(h.harness, committed.recKey, () => this.#now(), BACKGROUND_CONTEXT, committed.identity, claimed.sendToken);
-          return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
+          return confirmed ? ({ status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const) : ({ status: "skipped" } as const);
         }
         const allowCompensation = validatePriv
           ? () => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), "after")), BACKGROUND_CONTEXT)
@@ -665,6 +675,7 @@ export class AssistantProactiveWakeService {
 
   async close() {
     this.#closed = true;
+    this.#commitObs?.detach();
     this.#unsubPrefs();
     this.#quietTimer.close();
     this.#abort.abort();
@@ -808,19 +819,20 @@ export class AssistantProactiveWakeService {
       now: () => this.#now(),
     }, ctx);
     if (claimed.deferredToQuiet) { if (!skipQuietSync) void this.#quietTimer.sync(false); return; }
-    if (!claimed.allowed || this.#closed) return;
-    if (res.itemsChanged && claimed.liveItemsSnap) this.#host.onItemsChanged(claimed.liveItemsSnap.revision, claimed.liveItemsSnap.items);
-    let delivered = false;
+    if (!claimed.allowed) { if (!skipQuietSync) void this.#quietTimer.sync(false); return; }
+    let confirmed = false;
     try {
-      delivered = this.#isDeliveryNotified(res.identity)
+      if (this.#closed) return;
+      if (res.itemsChanged && claimed.liveItemsSnap) this.#host.onItemsChanged(claimed.liveItemsSnap.revision, claimed.liveItemsSnap.items);
+      const delivered = this.#isDeliveryNotified(res.identity)
         || this.#notifyCard({
           ...p.notif, title: claimed.title ?? p.notif.title, summary: claimed.summary ?? p.notif.summary,
           privateContext: claimed.privateContext ?? p.notif.privateContext, isCritical: false, notificationId: res.identity.notificationId,
         }, p.topicId, undefined, res.identity);
+      if (delivered) confirmed = await confirmProactiveCompensationNotified(this.#host.harness, p.recKey, () => this.#now(), ctx, res.identity, claimed.sendToken);
     } finally {
-      if (!delivered) await releaseProactiveNotificationSendLease(this.#host.harness, p.recKey, claimed.sendToken, ctx).catch(() => {});
+      if (!confirmed) await releaseProactiveNotificationSendLease(this.#host.harness, p.recKey, claimed.sendToken, ctx).catch(() => {});
     }
-    if (delivered) await confirmProactiveCompensationNotified(this.#host.harness, p.recKey, () => this.#now(), ctx, res.identity, claimed.sendToken);
   }
 
   #watchWakeSettlement(p: {

@@ -23,7 +23,13 @@ export {
 };
 export const IDENTITY_AGREEMENT_FILE = "identity-agreement.md" as const;
 export const PROACTIVE_PREFERENCES_FILE = "proactive-preferences.md" as const;
+export const PROACTIVE_PREFERENCES_PENDING_FILE = ".proactive-preferences.pending.json" as const;
 export const MANAGED_IDENTITY_DIRECTORY_KEY = "managed:identity";
+
+export interface ProactivePreferencesPendingRecord {
+  operation: "save" | "rollback"; opSummary: string; targetSha256: string | null; backupId: string;
+  directoryRevision: number; preferencesRevision: number; at: number; savedAt: string; restoredMissing: boolean;
+}
 
 export class IdentityFilesError extends KuloHttpError {
   declare readonly status: 400 | 409 | 413 | 503;
@@ -81,28 +87,20 @@ function parseMutationBase(value: unknown, kind: "write" | "rollback", directFil
     file = directFile;
   } else {
     if (!isIdentityFile(value.file)) throw invalid();
-    if (value.dualSignConfirmed !== true) {
-      throw invalid(`必须完成双重确认勾选（dualSignConfirmed: true）后才能${kind === "write" ? "写入" : "回滚"}身份文档。`);
-    }
+    if (value.dualSignConfirmed !== true) throw invalid(`必须完成双重确认勾选（dualSignConfirmed: true）后才能${kind === "write" ? "写入" : "回滚"}身份文档。`);
     file = value.file;
   }
   const v = value.expected;
-  let parsedSha: string | null = null;
-  let embeddedPrefsRev: number | undefined;
-  if (isRecord(v)) {
-    if (v.sha256 === null) {
-      parsedSha = null;
-    } else if (typeof v.sha256 === "string") {
-      const m = /^([a-f0-9]{64}|missing|null)(?:[@:](\d+))?$/.exec(v.sha256.trim());
-      if (!m) throw invalid();
-      parsedSha = m[1] === "missing" || m[1] === "null" ? null : m[1]!;
-      if (m[2] !== undefined) embeddedPrefsRev = Number(m[2]);
-    } else {
-      throw invalid();
-    }
-  }
-  if (!isRecord(v) || typeof v.directoryRevision !== "number" || !Number.isSafeInteger(v.directoryRevision) || v.directoryRevision < 0) throw invalid();
-  const rawExpPrefsRev = value.expectedPreferencesRevision ?? (isRecord(v) ? v.preferencesRevision : undefined) ?? embeddedPrefsRev;
+  let parsedSha: string | null = null, embeddedPrefsRev: number | undefined;
+  if (isRecord(v) && v.sha256 === null) parsedSha = null;
+  else if (isRecord(v) && typeof v.sha256 === "string") {
+    const m = /^([a-f0-9]{64}|missing|null)(?:[@:](\d+))?$/.exec(v.sha256.trim());
+    if (!m) throw invalid();
+    parsedSha = m[1] === "missing" || m[1] === "null" ? null : m[1]!;
+    if (m[2] !== undefined) embeddedPrefsRev = Number(m[2]);
+  } else throw invalid();
+  if (typeof v.directoryRevision !== "number" || !Number.isSafeInteger(v.directoryRevision) || v.directoryRevision < 0) throw invalid();
+  const rawExpPrefsRev = value.expectedPreferencesRevision ?? v.preferencesRevision ?? embeddedPrefsRev;
   if (rawExpPrefsRev !== undefined && (typeof rawExpPrefsRev !== "number" || !Number.isSafeInteger(rawExpPrefsRev) || rawExpPrefsRev < 0)) {
     throw invalid("无效的主动提醒偏好版本号（expectedPreferencesRevision）。");
   }
@@ -127,8 +125,10 @@ function parseBackupRecord(r: unknown): BackupRecord {
 const locks = new Map<string, Promise<void>>();
 let lastBackupTime = 0;
 const lastActivePrefsByDir = new Map<string, { revision: number; content: string }>();
+const pendingCommitByDir = new Map<string, NonNullable<ProactivePreferencesLockHooks["commitInLock"]>>();
 const observedPrefsRevisionByVersion = new WeakMap<IdentityVersion, number>();
 const globalProactivePrefsListeners = new Set<() => void>();
+const isBusinessRejection = (e: unknown): boolean => e instanceof KuloHttpError && e.status >= 400 && e.status < 500;
 
 export const onGlobalProactivePreferencesChanged = (fn: () => void): (() => void) =>
   (globalProactivePrefsListeners.add(fn), () => { globalProactivePrefsListeners.delete(fn); });
@@ -145,10 +145,7 @@ export interface ProactivePreferencesLockHooks {
 
 export function getLatestProactivePreferencesDirectorySnapshot(directory?: string): { revision: number; content: string } | undefined {
   if (directory) {
-    try {
-      const resolved = realpathSync(resolve(directory));
-      if (lastActivePrefsByDir.has(resolved)) return lastActivePrefsByDir.get(resolved);
-    } catch { /* ignore */ }
+    try { const r = realpathSync(resolve(directory)); if (lastActivePrefsByDir.has(r)) return lastActivePrefsByDir.get(r); } catch { /* ignore */ }
     return lastActivePrefsByDir.get(resolve(directory));
   }
   let best: { revision: number; content: string } | undefined;
@@ -171,6 +168,7 @@ export class KuloIdentityFiles {
   #proactivePrefsRevision = 0;
   #readPrefsRevisionFloor?: () => number | Promise<number>;
   #onProactivePreferencesChange?: (info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>;
+  #reconcilePendingPrefs?: (p: ProactivePreferencesPendingRecord & { content: string }) => Promise<number | undefined> | number | undefined;
 
   constructor(getDirectoryState: () => IdentityDirectoryState, options: KuloIdentityFilesOptions = {}) {
     this.#getDir = getDirectoryState; this.#o = options;
@@ -186,16 +184,12 @@ export class KuloIdentityFiles {
     if (Number.isSafeInteger(rev) && rev > this.#proactivePrefsRevision) this.#proactivePrefsRevision = rev;
   }
   setProactivePreferencesRevisionReader(fn: (() => number | Promise<number>) | undefined): void { this.#readPrefsRevisionFloor = fn; }
-  setOnProactivePreferencesChange(
-    hook: ((info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>) | undefined,
-  ): void {
-    this.#onProactivePreferencesChange = hook;
-  }
+  setProactivePreferencesPendingReconciler(fn: ((p: ProactivePreferencesPendingRecord & { content: string }) => Promise<number | undefined> | number | undefined) | undefined): void { this.#reconcilePendingPrefs = fn; }
+  setOnProactivePreferencesChange(hook: ((info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>) | undefined): void { this.#onProactivePreferencesChange = hook; }
 
   #isManagedRoot(root: Root): boolean {
-    const managed = this.#o.managedDirectory;
-    if (!managed) return false;
-    const resolved = resolve(managed);
+    if (!this.#o.managedDirectory) return false;
+    const resolved = resolve(this.#o.managedDirectory);
     if (resolve(root.state.directory) === resolved || resolve(root.path) === resolved) return true;
     try { return realpathSync(resolved) === root.path; } catch { return false; }
   }
@@ -213,9 +207,8 @@ export class KuloIdentityFiles {
     if (cur.directory !== state.directory || cur.directoryRevision !== state.directoryRevision) throw conflict();
   }
   async #safe<T>(action: () => Promise<T>): Promise<T> {
-    try { return await action(); } catch (err) { if (err instanceof IdentityFilesError) throw err; throw unavailable(); }
+    try { return await action(); } catch (err) { if (err instanceof KuloHttpError) throw err; throw unavailable(); }
   }
-
   async #openRoot(state: IdentityDirectoryState): Promise<Root> {
     if (!state.directory) throw mkErr(503, "identityNotConfigured", "请先配置有效的身份目录。");
     const absolute = resolve(state.directory);
@@ -223,8 +216,7 @@ export class KuloIdentityFiles {
       const st = await fs.lstat(part);
       if (st.isSymbolicLink() ? !systemAlias(part) : !st.isDirectory()) throw unavailable();
     }
-    const resolvedPath = await fs.realpath(absolute), stat = await fs.lstat(resolvedPath);
-    const handle = await fs.open(resolvedPath, OPEN_DIR);
+    const resolvedPath = await fs.realpath(absolute), stat = await fs.lstat(resolvedPath), handle = await fs.open(resolvedPath, OPEN_DIR);
     try {
       if (!stat.isDirectory() || !sameObject(stat, await handle.stat())) throw unavailable();
       const root: Root = { path: resolvedPath, stat, state, handle };
@@ -232,14 +224,12 @@ export class KuloIdentityFiles {
       return root;
     } catch (err) { await handle.close(); throw err; }
   }
-
   async #assertRoot(root: Root): Promise<void> {
     this.#assertState(root.state);
     const stat = await fs.lstat(root.path);
     if (!stat.isDirectory() || !sameObject(root.stat, stat) || (await fs.realpath(root.state.directory)) !== root.path) throw unavailable();
     this.#assertState(root.state);
   }
-
   async #withRoot<T>(state: IdentityDirectoryState, fn: (root: Root) => Promise<T>): Promise<T> {
     const root = await this.#openRoot(state);
     try { return await serial(root.path, () => fn(root)); } finally { await root.handle.close(); }
@@ -271,7 +261,6 @@ export class KuloIdentityFiles {
     await this.#assertRoot(root);
     return { bytes: bytes ?? Buffer.alloc(0), exists: bytes !== null, sha256: bytes === null ? null : digest(bytes) };
   }
-
   async #checked(root: Root, file: IdentityFile, expected: IdentityVersion): Promise<Snapshot> {
     this.#assertState(root.state);
     if (expected.directoryRevision !== root.state.directoryRevision) throw conflict();
@@ -279,11 +268,9 @@ export class KuloIdentityFiles {
     if (cur.sha256 !== expected.sha256) throw conflict();
     return cur;
   }
-
   async #ensureSubdir(dirPath: string, create: boolean): Promise<boolean> {
     let stat: Stats;
-    try { stat = await fs.lstat(dirPath); }
-    catch (err) {
+    try { stat = await fs.lstat(dirPath); } catch (err) {
       if (errCode(err) !== "ENOENT") throw err;
       if (!create) return false;
       try { await fs.mkdir(dirPath, { mode: 0o700 }); } catch (e) { if (errCode(e) !== "EEXIST") throw e; }
@@ -297,7 +284,6 @@ export class KuloIdentityFiles {
     } finally { await handle.close(); }
     return true;
   }
-
   async #backupDir(root: Root, create: boolean): Promise<string | null> {
     await this.#assertRoot(root);
     const parent = join(root.path, "backups"), target = join(parent, "identity");
@@ -306,40 +292,34 @@ export class KuloIdentityFiles {
     if (create) { await this.#syncDir(parent); await this.#syncDir(root.path); }
     return target;
   }
-
   async #syncDir(dirPath: string): Promise<void> {
     const handle = await fs.open(dirPath, OPEN_DIR);
     try {
-      try { await handle.sync(); }
-      catch (err) { if (!["EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes(errCode(err) ?? "")) throw err; }
+      try { await handle.sync(); } catch (err) { if (!["EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes(errCode(err) ?? "")) throw err; }
     } finally { await handle.close(); }
   }
-
   async #verifyBackupMeta(root: Root, dir: string, name: string, expectedFile?: IdentityFile): Promise<BackupRecord | null> {
     const match = BACKUP_RE.exec(name);
     if (!match || (expectedFile && `${match[1]}.md` !== expectedFile)) return null;
     const raw = await this.#readBytes(join(dir, `${name}.json`), META_LIMIT);
     if (!raw) return null;
-    let record: BackupRecord;
-    try { record = parseBackupRecord(JSON.parse(decodeUtf8(raw))); }
-    catch (err) {
+    try {
+      const record = parseBackupRecord(JSON.parse(decodeUtf8(raw)));
+      return record.backupId === name && record.file === `${match[1]}.md` && this.#matchesDirId(root, record.directoryIdentity)
+        && record.sha256 === match[3] && record.createdAt.replace(/[-:.]/g, "") === match[2] ? record : null;
+    } catch (err) {
       if (err instanceof InvalidBackup || err instanceof SyntaxError || (err instanceof IdentityFilesError && err.code === "identityUnavailable")) return null;
       throw err;
     }
-    return record.backupId === name && record.file === `${match[1]}.md` && this.#matchesDirId(root, record.directoryIdentity)
-      && record.sha256 === match[3] && record.createdAt.replace(/[-:.]/g, "") === match[2] ? record : null;
   }
-
   async #loadBackup(root: Root, file: IdentityFile, backupId: string): Promise<{ record: BackupRecord; bytes: Buffer }> {
-    const dir = await this.#backupDir(root, false);
-    const record = dir ? await this.#verifyBackupMeta(root, dir, backupId, file) : null;
+    const dir = await this.#backupDir(root, false), record = dir ? await this.#verifyBackupMeta(root, dir, backupId, file) : null;
     if (!dir || !record) throw new InvalidBackup();
     const bytes = await this.#readBytes(join(dir, backupId), LIMIT);
     if (!bytes || digest(bytes) !== record.sha256 || (record.previouslyMissing && bytes.length !== 0)) throw new InvalidBackup();
     decodeUtf8(bytes);
     return { record, bytes };
   }
-
   async #lastBackup(root: Root, file: IdentityFile): Promise<IdentityBackup | null> {
     const dir = await this.#backupDir(root, false);
     if (!dir) return null;
@@ -351,16 +331,12 @@ export class KuloIdentityFiles {
     valid.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.backupId.localeCompare(a.backupId));
     return valid[0] ?? null;
   }
-
   async #writeExclusive(filePath: string, bytes: Buffer, created: string[]): Promise<void> {
     const handle = await fs.open(filePath, OPEN_EXCL, 0o600);
     created.push(filePath);
-    try {
-      if (process.platform !== "win32") await handle.chmod(0o600);
-      await handle.writeFile(bytes); await handle.sync();
-    } finally { await handle.close(); }
+    try { if (process.platform !== "win32") await handle.chmod(0o600); await handle.writeFile(bytes); await handle.sync(); }
+    finally { await handle.close(); }
   }
-
   async #cleanup(paths: string[]): Promise<void> {
     let failed = false;
     for (const p of paths) { try { await fs.unlink(p); } catch (err) { if (errCode(err) !== "ENOENT") failed = true; } }
@@ -419,6 +395,70 @@ export class KuloIdentityFiles {
     if (deleted) await this.#syncDir(dir);
   }
 
+  #recordActivePrefs(rootPath: string, operation: "save" | "rollback", rev: number, text: string, strictHook = false): Promise<void> {
+    lastActivePrefsByDir.set(rootPath, { revision: rev, content: text });
+    if (lastActivePrefsByDir.size > 128) lastActivePrefsByDir.delete(lastActivePrefsByDir.keys().next().value!);
+    const p = Promise.resolve(this.#onProactivePreferencesChange?.({ operation, revision: rev, content: text }));
+    return (strictHook ? p : p.catch(() => {})).then(() => { for (const l of globalProactivePrefsListeners) { try { l(); } catch { /* ignore */ } } });
+  }
+  async #unlinkPending(root: Root): Promise<void> {
+    pendingCommitByDir.delete(root.path);
+    await fs.unlink(join(root.path, PROACTIVE_PREFERENCES_PENDING_FILE)).catch((e) => { if (errCode(e) !== "ENOENT") throw e; });
+    await this.#syncDir(root.path);
+  }
+  async #restorePrefsBackupInLock(root: Root, backupId: string): Promise<void> {
+    const { record, bytes } = await this.#loadBackup(root, PROACTIVE_PREFERENCES_FILE, backupId);
+    const targetPath = join(root.path, PROACTIVE_PREFERENCES_FILE);
+    if (record.previouslyMissing) await fs.unlink(targetPath).catch((e) => { if (errCode(e) !== "ENOENT") throw e; });
+    else {
+      const created: string[] = [], tmp = join(root.path, `.proactive-preferences.rb.${randomUUID()}.tmp`);
+      try { await this.#writeExclusive(tmp, bytes, created); await fs.rename(tmp, targetPath); created.length = 0; }
+      catch (e) { await this.#cleanup(created); throw e; }
+    }
+    await this.#unlinkPending(root);
+  }
+  async #reconcilePendingPrefsInLock(
+    root: Root, callerTargetSha?: string | null, callerHooks?: ProactivePreferencesLockHooks,
+  ): Promise<(IdentitySaved & { proactivePreferencesRevision: number; prevSha256?: string | null }) | undefined> {
+    const raw = await this.#readBytes(join(root.path, PROACTIVE_PREFERENCES_PENDING_FILE), META_LIMIT);
+    if (!raw) return undefined;
+    let p: ProactivePreferencesPendingRecord | undefined;
+    try {
+      const j = JSON.parse(decodeUtf8(raw));
+      if (isRecord(j) && (j.operation === "save" || j.operation === "rollback") && typeof j.opSummary === "string"
+        && (j.targetSha256 === null || isValidHash(j.targetSha256)) && isValidBackupId(PROACTIVE_PREFERENCES_FILE, j.backupId)
+        && Number.isSafeInteger(j.directoryRevision) && Number.isSafeInteger(j.preferencesRevision) && typeof j.at === "number") {
+        p = {
+          operation: j.operation, opSummary: j.opSummary, targetSha256: j.targetSha256, backupId: j.backupId,
+          directoryRevision: Number(j.directoryRevision), preferencesRevision: Number(j.preferencesRevision), at: j.at,
+          savedAt: typeof j.savedAt === "string" ? j.savedAt : new Date(j.at).toISOString(), restoredMissing: Boolean(j.restoredMissing),
+        };
+      }
+    } catch { /* treat invalid pending JSON as stale */ }
+    if (!p) { await this.#unlinkPending(root); return undefined; }
+    const cur = await this.#snapshot(root, PROACTIVE_PREFERENCES_FILE);
+    if (cur.sha256 !== p.targetSha256) { await this.#unlinkPending(root); return undefined; }
+    const text = cur.exists ? decodeUtf8(cur.bytes) : "", bRec = (await this.#loadBackup(root, PROACTIVE_PREFERENCES_FILE, p.backupId).catch(() => undefined))?.record;
+    const ver: IdentityVersion = { directoryRevision: p.directoryRevision, sha256: p.targetSha256 };
+    const metadata = { operation: p.operation, summary: p.opSummary, savedAt: p.savedAt, restoredMissing: p.restoredMissing };
+    const callerCommit = callerTargetSha !== undefined && callerTargetSha === p.targetSha256 ? callerHooks?.commitInLock : undefined;
+    const savedCommit = !callerCommit && !this.#reconcilePendingPrefs ? pendingCommitByDir.get(root.path) : undefined;
+    const commitFn = callerCommit ?? savedCommit;
+    try {
+      const r1 = commitFn
+        ? await commitFn({ operation: p.operation, unchanged: false, nextContent: text, nextVersion: ver, backupId: p.backupId, proposedRevision: p.preferencesRevision, metadata })
+        : (this.#reconcilePendingPrefs ? await this.#reconcilePendingPrefs({ ...p, content: text }) : undefined);
+      const rev = Math.max(this.#proactivePrefsRevision, p.preferencesRevision, r1 ?? 0);
+      this.#proactivePrefsRevision = rev; ver.preferencesRevision = rev; observedPrefsRevisionByVersion.set(ver, rev);
+      await this.#recordActivePrefs(root.path, p.operation, rev, text, !commitFn && !this.#reconcilePendingPrefs);
+      await this.#unlinkPending(root);
+      return { file: PROACTIVE_PREFERENCES_FILE, version: ver, backupId: p.backupId, unchanged: false, metadata, proactivePreferencesRevision: rev, prevSha256: bRec ? (bRec.previouslyMissing ? null : bRec.sha256) : undefined };
+    } catch (err) {
+      if (isBusinessRejection(err)) { await this.#restorePrefsBackupInLock(root, p.backupId); return undefined; }
+      throw mkErr(503, "identityDurabilityFailed", "待提交的主动提醒偏好对账尚未完成，请稍后重试。", true);
+    }
+  }
+
   async read(value: unknown, options?: { language?: KuloLanguage; readRevisionFloor?: () => number | Promise<number> }): Promise<IdentityRead> {
     if (!isIdentityFile(value)) throw invalid();
     const lang = options?.language ?? this.#o.getLanguage?.() ?? "en";
@@ -443,6 +483,7 @@ export class KuloIdentityFiles {
       }
       return this.#withRoot(state, async (root) => {
         if (value === PROACTIVE_PREFERENCES_FILE) {
+          await this.#reconcilePendingPrefsInLock(root);
           const [f1, f2] = await Promise.all([this.#readPrefsRevisionFloor?.() ?? 0, options?.readRevisionFloor?.() ?? 0]);
           this.syncProactivePreferencesRevisionFloor(Math.max(lastActivePrefsByDir.get(root.path)?.revision ?? 0, f1, f2));
         }
@@ -482,31 +523,24 @@ export class KuloIdentityFiles {
 
   save = (value: unknown) => this.#saveInternal(value);
   saveRelationship = (value: unknown) => this.#saveInternal(value, "relationship.md");
-  saveProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) =>
-    this.#saveInternal(value, "proactive-preferences.md", lockHooks);
+  saveProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) => this.#saveInternal(value, "proactive-preferences.md", lockHooks);
   rollback = (value: unknown) => this.#rollbackInternal(value);
   rollbackRelationship = (value: unknown) => this.#rollbackInternal(value, "relationship.md");
-  rollbackProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) =>
-    this.#rollbackInternal(value, "proactive-preferences.md", lockHooks);
+  rollbackProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) => this.#rollbackInternal(value, "proactive-preferences.md", lockHooks);
 
   async #saveInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
     const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "write", directFile);
     if (typeof obj.content !== "string" || !wellFormedUtf8(obj.content)) throw invalid();
     const bytes = Buffer.from(obj.content, "utf8");
     if (bytes.length > LIMIT) throw mkErr(413, "identityTooLarge", "单份文档大小不能超过 64 KiB。");
-    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE
-      ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision }
-      : undefined;
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
     return this.#change({ file, expected, content: obj.content, summary, dualSignConfirmed: true }, "save", async () => ({ bytes, exists: true }), mergedHooks);
   }
-
   async #rollbackInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
     const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "rollback", directFile);
     if (!isValidBackupId(file, obj.backupId)) throw invalid();
     const backupId = obj.backupId;
-    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE
-      ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision }
-      : undefined;
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
     return this.#change({ file, expected, backupId, summary, dualSignConfirmed: true }, "rollback", async (root) => {
       try { const { record, bytes } = await this.#loadBackup(root, file, backupId); return { bytes, exists: !record.previouslyMissing }; }
       catch (err) { if (err instanceof InvalidBackup) throw mkErr(400, "invalidIdentityBackup", "所选文档备份无效或已不存在。"); throw err; }
@@ -525,6 +559,19 @@ export class KuloIdentityFiles {
       let committed = false;
       try {
         return await serial(root.path, async () => {
+          let reconciled: (IdentitySaved & { proactivePreferencesRevision: number; prevSha256?: string | null }) | undefined;
+          if (input.file === PROACTIVE_PREFERENCES_FILE) {
+            const candTarget = await target(root).catch(() => undefined);
+            const candSha = candTarget ? (candTarget.exists ? digest(candTarget.bytes) : null) : undefined;
+            reconciled = await this.#reconcilePendingPrefsInLock(root, candSha, lockHooks);
+            const expRev = lockHooks?.expectedPreferencesRevision ?? input.expected.preferencesRevision;
+            if (reconciled && !lockHooks?.beforeCommitInLock && candSha === reconciled.version.sha256
+                && reconciled.prevSha256 !== undefined && input.expected.sha256 === reconciled.prevSha256
+                && (expRev === undefined || expRev === reconciled.proactivePreferencesRevision - 1)) {
+              const { prevSha256: _prev, ...savedRec } = reconciled;
+              return savedRec;
+            }
+          }
           const floorRev = input.file === PROACTIVE_PREFERENCES_FILE ? ((await this.#readPrefsRevisionFloor?.()) ?? 0) : 0;
           this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision, lastActivePrefsByDir.get(root.path)?.revision ?? 0, floorRev);
           if (input.file === PROACTIVE_PREFERENCES_FILE && lockHooks?.beforeCommitInLock) {
@@ -567,43 +614,54 @@ export class KuloIdentityFiles {
           }
           const backupId = await this.#createBackup(root, input.file, old, input.summary);
           const created: string[] = [], temp = join(root.path, `.${input.file}.${randomUUID()}.tmp`);
+          const targetSha256 = next.exists ? digest(next.bytes) : null;
+          const proposed = this.#proactivePrefsRevision + 1;
           try {
             if (next.exists) await this.#writeExclusive(temp, next.bytes, created);
             await this.#checked(root, input.file, input.expected);
             this.#assertState(state);
+            if (input.file === PROACTIVE_PREFERENCES_FILE) {
+              const pTmp = join(root.path, `.proactive-preferences.pending.${randomUUID()}.tmp`), pCreated: string[] = [];
+              const pRec: ProactivePreferencesPendingRecord = {
+                operation, opSummary: input.summary, targetSha256, backupId,
+                directoryRevision: state.directoryRevision, preferencesRevision: proposed,
+                at: Date.now(), savedAt: metadata.savedAt, restoredMissing: !next.exists,
+              };
+              try {
+                await this.#writeExclusive(pTmp, Buffer.from(JSON.stringify(pRec), "utf8"), pCreated);
+                await fs.rename(pTmp, join(root.path, PROACTIVE_PREFERENCES_PENDING_FILE));
+              } catch (e) { await this.#cleanup(pCreated); throw e; }
+              if (lockHooks?.commitInLock) pendingCommitByDir.set(root.path, lockHooks.commitInLock);
+              await this.#syncDir(root.path);
+            }
             if (next.exists) { await fs.rename(temp, join(root.path, input.file)); created.length = 0; }
             else await fs.unlink(join(root.path, input.file));
             committed = true;
             await this.#syncDir(root.path);
-            const nextVersion: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: next.exists ? digest(next.bytes) : null };
+            const nextVersion: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: targetSha256 };
             let proactivePreferencesRevision: number | undefined;
             if (input.file === PROACTIVE_PREFERENCES_FILE) {
-              const proposed = this.#proactivePrefsRevision + 1;
               const nextText = next.exists ? decodeUtf8(next.bytes) : "";
-              const committedRev = await lockHooks?.commitInLock?.({
-                operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed, metadata,
-              });
+              let committedRev: number | undefined;
+              try {
+                committedRev = await lockHooks?.commitInLock?.({
+                  operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed, metadata,
+                });
+              } catch (commitErr) {
+                if (isBusinessRejection(commitErr)) { await this.#restorePrefsBackupInLock(root, backupId); committed = false; }
+                throw commitErr;
+              }
               this.#proactivePrefsRevision = Math.max(proposed, committedRev ?? 0);
               proactivePreferencesRevision = this.#proactivePrefsRevision;
               nextVersion.preferencesRevision = proactivePreferencesRevision;
               observedPrefsRevisionByVersion.set(nextVersion, proactivePreferencesRevision);
-              lastActivePrefsByDir.set(root.path, { revision: proactivePreferencesRevision, content: nextText });
-              if (lastActivePrefsByDir.size > 128) lastActivePrefsByDir.delete(lastActivePrefsByDir.keys().next().value!);
-              await Promise.resolve(this.#onProactivePreferencesChange?.({
-                operation, revision: proactivePreferencesRevision, content: nextText,
-              })).catch(() => {});
-              for (const listener of globalProactivePrefsListeners) {
-                try { listener(); } catch { /* ignore */ }
-              }
+              await this.#recordActivePrefs(root.path, operation, proactivePreferencesRevision, nextText);
+              await this.#unlinkPending(root);
             }
             this.#onWrite?.();
             try { await this.#pruneBackups(root, [backupId, ...(operation === "rollback" ? [(input as IdentityRollbackRequest).backupId] : [])]); }
             catch { throw mkErr(503, "identityHistoryCleanupFailed", "文档已保存，但历史备份清理未完成，请稍后重试。", true); }
-            return {
-              file: input.file, backupId, unchanged: false, metadata,
-              ...(proactivePreferencesRevision !== undefined ? { proactivePreferencesRevision } : {}),
-              version: nextVersion,
-            };
+            return { file: input.file, backupId, unchanged: false, metadata, ...(proactivePreferencesRevision !== undefined ? { proactivePreferencesRevision } : {}), version: nextVersion };
           } catch (err) {
             await this.#cleanup(created);
             if (err instanceof IdentityFilesError && err.committed) throw err;
@@ -612,8 +670,7 @@ export class KuloIdentityFiles {
           }
         });
       } finally {
-        try { await root.handle.close(); }
-        catch {
+        try { await root.handle.close(); } catch {
           if (committed) throw mkErr(503, "identityDurabilityFailed", "文档已保存，但句柄关闭异常，请刷新后再操作。", true);
           throw unavailable();
         }
@@ -658,56 +715,31 @@ export function readIdentityContext(directory: string): Array<{ file: IdentityFi
 }
 
 export interface ProactivePreferenceCandidate {
-  track?: "requested" | "unrequested";
-  isCritical?: boolean;
+  track?: "requested" | "unrequested"; isCritical?: boolean;
   kind?: "morning_brief" | "reminder" | "opportunity" | "decision_revision" | "watch_hit" | string;
-  topicId?: string;
-  topicTitle?: string;
-  sourceApp?: string;
-  sender?: string;
-  keywords?: readonly string[];
-  title?: string;
-  summary?: string;
-  nowMs?: number;
-  timezone?: string;
+  topicId?: string; topicTitle?: string; sourceApp?: string; sender?: string;
+  keywords?: readonly string[]; title?: string; summary?: string; nowMs?: number; timezone?: string;
   /** Transient single-card UI ignore/dismiss flags — NEVER treated as a durable unsubscribe (§3.3). */
-  dismissedOnce?: boolean;
-  dismissCount?: number;
+  dismissedOnce?: boolean; dismissCount?: number;
 }
-
 export interface ProactivePreferenceEvaluation {
   allowed: boolean;
   action: "allow" | "defer_quiet_hours" | "suppress_muted_topic" | "suppress_morning_brief" | "suppress_proactive";
-  reason?: string;
-  matchedDirective?: string;
-  quietWindow?: { start: string; end: string };
-  morningBriefDisabled: boolean;
-  mutedTopics: string[];
+  reason?: string; matchedDirective?: string; quietWindow?: { start: string; end: string };
+  morningBriefDisabled: boolean; mutedTopics: string[];
 }
 
 /** Single-card `dismiss` / `snooze` / `resolve` actions NEVER auto-write `proactive-preferences.md` (§3.3). */
-export function shouldPersistProactivePreferenceForCardAction(
-  action: "dismiss" | "snooze" | "resolve" | "explicit_unsubscribe",
-): boolean {
-  return action === "explicit_unsubscribe";
-}
+export const shouldPersistProactivePreferenceForCardAction = (action: "dismiss" | "snooze" | "resolve" | "explicit_unsubscribe") =>
+  action === "explicit_unsubscribe";
 
-/**
- * Verifies whether a live user message explicitly instructs Kulo to set, update, mute/unsubscribe,
- * or roll back durable proactive reminder / quiet-hours preferences (`MF-13`).
- */
+/** Verifies whether a live user message explicitly instructs Kulo to set, update, mute/unsubscribe, or roll back durable proactive preferences (`MF-13`). */
 export function hasExplicitProactivePreferenceIntent(rawText: string, _action: "write" | "rollback" = "write"): boolean {
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.startsWith('{"type":"kulo.ui.action"') || /^\[KULO_[A-Z0-9_]+\]/.test(trimmed)) return false;
-  const clean = trimmed
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/(?:^|\n)\s*>[^\n]*/g, " ")
-    .trim();
+  const clean = trimmed.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").trim();
   if (!clean) return false;
-  if (/(?:不要|别|不用|无需|禁止|\b(?:do not|don't|never)\b)\s*(?:改|修改|更新|动|调整|写入|回滚|\b(?:change|update|modify|edit|write|touch)\b).{0,12}(?:偏好|免打扰|静默|勿扰|提醒设置|preferences?|quiet\s+hours?|\bdnd\b)/iu.test(clean)) {
-    return false;
-  }
+  if (/(?:不要|别|不用|无需|禁止|\b(?:do not|don't|never)\b)\s*(?:改|修改|更新|动|调整|写入|回滚|\b(?:change|update|modify|edit|write|touch)\b).{0,12}(?:偏好|免打扰|静默|勿扰|提醒设置|preferences?|quiet\s+hours?|\bdnd\b)/iu.test(clean)) return false;
   return (
     /(?:免打扰|静默时段|静默免打扰|安静时段|勿扰|退订|打扰偏好|提醒偏好|主动提醒偏好|打扰边界)/iu.test(clean)
     || /(?:别(?:再)?|不要(?:再)?|不用(?:再)?|不再|停止|取消|关闭|暂停|恢复|开启|打开|加上|加入|设为|设置|改成|修改|调整|记录|记住|更新).{0,20}(?:主动)?(?:提醒|打扰|通知|推送|早报|晨报|静音|免打扰|静默|偏好)/iu.test(clean)
@@ -719,23 +751,17 @@ export function hasExplicitProactivePreferenceIntent(rawText: string, _action: "
   );
 }
 
-const STOP_TOPIC_WORDS = new Set([
-  "这种", "这类", "这些", "那个", "这个", "以后", "之后", "再也", "所有", "全部", "主动", "提醒",
-  "this", "that", "these", "those", "all", "any", "future", "proactive", "reminders", "reminder",
-]);
+const STOP_TOPIC_WORDS = new Set(["这种", "这类", "这些", "那个", "这个", "以后", "之后", "再也", "所有", "全部", "主动", "提醒", "this", "that", "these", "those", "all", "any", "future", "proactive", "reminders", "reminder"]);
 const PROACTIVE_BOILERPLATE_LINES = new Set<string>(
   [KULO_IDENTITY_TEMPLATES[PROACTIVE_PREFERENCES_FILE], KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE]]
     .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
 );
 
 function cleanMutedTerm(raw: string): string | undefined {
-  const c = raw
-    .replace(/^[「『"“'`(\[（【\s]+|[」』"”'`)\]）】\s]+$/g, "")
+  const c = raw.replace(/^[「『"“'`(\[（【\s]+|[」』"”'`)\]）】\s]+$/g, "")
     .replace(/^(?:关于|有关|针对|for|about|topic)\s*/i, "")
-    .replace(/\s*(?:的(?:消息|事情|事项|话题|通知|提醒|邮件)|(?:话题|类消息|相关|事项))$/i, "")
-    .trim();
-  if ([...c].length < 2 || STOP_TOPIC_WORDS.has(c.toLowerCase())) return undefined;
-  return c;
+    .replace(/\s*(?:的(?:消息|事情|事项|话题|通知|提醒|邮件)|(?:话题|类消息|相关|事项))$/i, "").trim();
+  return [...c].length < 2 || STOP_TOPIC_WORDS.has(c.toLowerCase()) ? undefined : c;
 }
 
 function parseQuietWindowFromLine(line: string): { startMin: number; endMin: number; start: string; end: string } | undefined {
@@ -834,44 +860,19 @@ export function evaluateProactivePreferencesText(
   }
 
   const mutedTopics = mutedEntries.map((e) => e.term);
-  if (candidate.isCritical) {
-    return { allowed: true, action: "allow", morningBriefDisabled, mutedTopics };
-  }
+  if (candidate.isCritical) return { allowed: true, action: "allow", morningBriefDisabled, mutedTopics };
   if (typeof candidate.nowMs === "number" && Number.isFinite(candidate.nowMs)) {
-    for (const w of quietWindows) {
-      if (isTimestampInWindow(candidate.nowMs, w.startMin, w.endMin, candidate.timezone)) {
-        return {
-          allowed: false, action: "defer_quiet_hours", reason: "proactive_preferences_quiet_hours",
-          matchedDirective: w.line, quietWindow: { start: w.start, end: w.end }, morningBriefDisabled, mutedTopics,
-        };
-      }
+    for (const w of quietWindows) if (isTimestampInWindow(candidate.nowMs, w.startMin, w.endMin, candidate.timezone)) {
+      return { allowed: false, action: "defer_quiet_hours", reason: "proactive_preferences_quiet_hours", matchedDirective: w.line, quietWindow: { start: w.start, end: w.end }, morningBriefDisabled, mutedTopics };
     }
   }
   if (candidate.track !== "requested") {
-    if (morningBriefDisabled && candidate.kind === "morning_brief") {
-      return {
-        allowed: false, action: "suppress_morning_brief", reason: "morning_brief_disabled",
-        matchedDirective: morningLine, morningBriefDisabled, mutedTopics,
-      };
-    }
-    if (globalMuted) {
-      return {
-        allowed: false, action: "suppress_proactive", reason: "proactive_globally_muted",
-        matchedDirective: globalLine, morningBriefDisabled, mutedTopics,
-      };
-    }
-    const haystacks = [
-      candidate.topicId, candidate.topicTitle, candidate.sourceApp, candidate.sender,
-      candidate.title, candidate.summary, ...(candidate.keywords ?? []),
-    ].filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.toLowerCase());
-    for (const entry of mutedEntries) {
-      const needle = entry.term.toLowerCase();
-      if (haystacks.some((h) => h.includes(needle))) {
-        return {
-          allowed: false, action: "suppress_muted_topic", reason: `muted_topic:${entry.term}`,
-          matchedDirective: entry.line, morningBriefDisabled, mutedTopics,
-        };
-      }
+    if (morningBriefDisabled && candidate.kind === "morning_brief") return { allowed: false, action: "suppress_morning_brief", reason: "morning_brief_disabled", matchedDirective: morningLine, morningBriefDisabled, mutedTopics };
+    if (globalMuted) return { allowed: false, action: "suppress_proactive", reason: "proactive_globally_muted", matchedDirective: globalLine, morningBriefDisabled, mutedTopics };
+    const haystacks = [candidate.topicId, candidate.topicTitle, candidate.sourceApp, candidate.sender, candidate.title, candidate.summary, ...(candidate.keywords ?? [])]
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.toLowerCase());
+    for (const entry of mutedEntries) if (haystacks.some((h) => h.includes(entry.term.toLowerCase()))) {
+      return { allowed: false, action: "suppress_muted_topic", reason: `muted_topic:${entry.term}`, matchedDirective: entry.line, morningBriefDisabled, mutedTopics };
     }
   }
   return { allowed: true, action: "allow", morningBriefDisabled, mutedTopics };

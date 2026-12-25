@@ -17,9 +17,11 @@ import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat
 import { compact, isRecord } from "./core/validation.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
-  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, formatMainBrainMessageHeader,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, estimateMainBrainSkillIndexChars,
+  formatMainBrainMessageHeader, usesOutOfBandStaticSoulChannel,
   type MainBrainPromptContext,
 } from "./prompts/main-brain-acp.js";
+export { estimateMainBrainSkillIndexChars, usesOutOfBandStaticSoulChannel };
 import { CoordinatorEventEntry } from "./state.js";
 import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.js";
@@ -780,6 +782,7 @@ export function planMainBrainTurnInstructions(opts: {
   preferencesHash?: string;
   livingSummary?: string;
   separateStaticChannel?: boolean;
+  extraInlineChars?: number;
 }): {
   staticPrompt: string;
   staticHash: string;
@@ -789,7 +792,7 @@ export function planMainBrainTurnInstructions(opts: {
   contextDelta?: string;
 } {
   const { promptCtx, reanchor, prev, preferences, preferencesHash, livingSummary } = opts;
-  const staticPrompt = buildMainBrainStaticPrompt(promptCtx);
+  const staticPrompt = buildMainBrainStaticPrompt(promptCtx, opts.extraInlineChars ? { extraInlineChars: opts.extraInlineChars } : undefined);
   const staticHash = shortPromptHash(staticPrompt);
   const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
   const identityDelta = buildMainBrainIdentityDelta(
@@ -797,7 +800,16 @@ export function planMainBrainTurnInstructions(opts: {
     { emitClearedWhenEmpty: true },
   );
   const identityHash = shortPromptHash(identityDelta);
-  const sessionSeed = reanchor ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }, opts.separateStaticChannel ? undefined : { staticPromptLength: staticPrompt.length }) || undefined) : undefined;
+  const effectiveSeparateStatic = Boolean(opts.separateStaticChannel)
+    && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);
+  const sessionSeed = reanchor
+    ? (buildMainBrainSessionSeed(
+        { ...promptCtx, livingSummary },
+        effectiveSeparateStatic
+          ? undefined
+          : { staticPromptLength: staticPrompt.length, extraInlineChars: opts.extraInlineChars, includeWrapperOverhead: true },
+      ) || undefined)
+    : undefined;
   const deltaParts: string[] = [];
   if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
   if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) {

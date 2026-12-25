@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Harness, Tx } from "@earendil-works/pi-durable";
+import { InboxDoc, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { AssistantItemView, AssistantQuietHours, AssistantWatchRule } from "@kulo/protocol";
-import { computeWatchRuleVersion } from "./assistant-matter.js";
+import { computeWatchRuleVersion, matchesWatchRuleApp } from "./assistant-matter.js";
+import { isRecord } from "./core/validation.js";
 import {
   AssistantDoc, ensureAssistantState, isAssistantAppActive, selectActiveAssistantItems,
   upsertAssistantCardInDoc, type AssistantDurableState,
@@ -15,7 +16,7 @@ import {
   type ProactiveDeliveryRecord, type ProactiveDeliveryTrack,
 } from "./proactive-delivery.js";
 import { computeQuietHoursEndAfter, evaluateEffectiveQuietWindow } from "./quiet-window.js";
-import { KuloStateDoc } from "./state.js";
+import { CoordinatorEventEntry, KuloStateDoc } from "./state.js";
 import { deferProactiveDeliveryForQuietWindowInTx, WorkContinuityDoc } from "./work-continuity.js";
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
@@ -47,6 +48,24 @@ export function normalizeSourceEventsStatus(v: ProactiveSourceEventsVerification
 }
 
 export const ruleVersion = (r: AssistantWatchRule) => computeWatchRuleVersion(r, r.plan?.revision ?? 1);
+export const healthWakeId = (k: string) => `wake-health-${createHash("sha256").update(k).digest("hex")}`;
+
+export async function committedHealthRules(tx: Tx, convId: ConversationId, wakeId: string): Promise<string[] | undefined> {
+  const prior = await tx.submissionByRequest(convId, `kulo:assistant-wake:${wakeId}`);
+  if (!prior) return undefined;
+  if (prior.type !== "input" && prior.type !== "write") throw new Error("Health wake request ID conflict");
+  const entry = prior.entry !== undefined
+    ? await tx.entry(prior.entry) : (await tx.doc(InboxDoc, convId)).items.find((x) => x.id === prior.id)?.entry;
+  const d = entry?.data as { wakeId?: unknown; eventKind?: unknown; privateContext?: unknown; healthWatchRuleIds?: unknown } | undefined;
+  if (entry?.kind !== CoordinatorEventEntry.kind || d?.eventKind !== "assistant_proactive_wake" || d.wakeId !== wakeId ||
+      d.privateContext !== true || !Array.isArray(d.healthWatchRuleIds) || !d.healthWatchRuleIds.every((id) => typeof id === "string")) {
+    throw new Error("Health wake entry mismatch");
+  }
+  return d.healthWatchRuleIds;
+}
+
+export const readCommittedHealthWatchRuleIds = (harness: Pick<Harness, "commit">, convId: ConversationId, key: string) =>
+  harness.commit((tx) => committedHealthRules(tx, convId, healthWakeId(key)), BACKGROUND_CONTEXT);
 
 export async function settleEventReceipts(
   tx: Tx,
@@ -113,6 +132,40 @@ export function clearProactiveSendLease(rec: ProactiveDeliveryRecord | undefined
   const leased = rec as LeasedProactiveDeliveryRecord;
   delete leased.activeSendToken;
   delete leased.sendingLeaseUntil;
+}
+
+export function inspectProactiveSendLeaseWakeSchedule(
+  delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
+  nowMs: number,
+): { hasDue: boolean; nextWakeAt: number | null } {
+  let hasDue = false;
+  let nextWakeAt: number | null = null;
+  for (const raw of Object.values(delivSnap?.records ?? {})) {
+    const r = raw as LeasedProactiveDeliveryRecord;
+    if (r.reviewOutcome === "cancelled" || r.supersededAt !== undefined || r.supersededByKey !== undefined
+        || r.disposition === "wake_owner" || r.notificationPending !== true || r.notifiedAt !== undefined
+        || r.title === "[已删除]") {
+      continue;
+    }
+    if (typeof r.activeSendToken === "string" && r.activeSendToken.length > 0 && typeof r.sendingLeaseUntil === "number") {
+      if (r.sendingLeaseUntil <= nowMs) {
+        hasDue = true;
+      } else {
+        nextWakeAt = nextWakeAt === null ? r.sendingLeaseUntil : Math.min(nextWakeAt, r.sendingLeaseUntil);
+      }
+    }
+  }
+  return { hasDue, nextWakeAt };
+}
+
+export function mergeWakeSchedules(
+  a: { hasDue: boolean; nextWakeAt: number | null },
+  b: { hasDue: boolean; nextWakeAt: number | null },
+): { hasDue: boolean; nextWakeAt: number | null } {
+  const nextWakeAt = a.nextWakeAt !== null && b.nextWakeAt !== null
+    ? Math.min(a.nextWakeAt, b.nextWakeAt)
+    : (a.nextWakeAt ?? b.nextWakeAt);
+  return { hasDue: a.hasDue || b.hasDue, nextWakeAt };
 }
 
 function hasActiveSendLeaseOrNotified(
@@ -344,23 +397,71 @@ export async function releaseProactiveNotificationSendLease(
   }, ctx);
 }
 
+export interface WakeWatchRuleAuthCheckOptions {
+  topicId?: string;
+  asstDoc?: Readonly<AssistantDurableState>;
+  deliveryDoc?: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }>;
+}
+
+const isHealthSourceId = (appId: string): boolean => {
+  const n = appId.trim().toLowerCase();
+  return n === "apple-health" || n === "com.apple.health" || n.startsWith("health:");
+};
+
 export function hasAuthorizedWakeWatchRule(
   cachedRules: readonly AssistantWatchRule[] | undefined,
   wakeData: unknown,
   nowMs: number,
+  opts?: WakeWatchRuleAuthCheckOptions,
 ): boolean {
-  const d = wakeData as { matchedRuleIds?: unknown; healthWatchRuleIds?: unknown } | undefined;
-  const raw = d?.matchedRuleIds ?? d?.healthWatchRuleIds;
-  const rids = Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
-  if (!rids.length) return false;
-  if (!cachedRules) return true;
-  return rids.some((id) => {
-    const r = cachedRules.find((x) => x.id === id);
-    return Boolean(
-      r && !r.plan?.cancelledAt && !r.plan?.pauseReason
-      && ((r.status === "active" && (r.expiresAt == null || r.expiresAt > nowMs))
-        || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null))),
+  const d = wakeData as {
+    wakeId?: unknown;
+    matchedRuleIds?: unknown;
+    matchedRuleVersions?: unknown;
+    healthWatchRuleIds?: unknown;
+    triggerSourceApp?: unknown;
+    privateContext?: unknown;
+  } | undefined;
+  if (!d || d.privateContext === true) return false;
+  if (Array.isArray(d.healthWatchRuleIds) && d.healthWatchRuleIds.length > 0) return false;
+  if (typeof d.triggerSourceApp === "string" && d.triggerSourceApp.trim()) {
+    if (isHealthSourceId(d.triggerSourceApp)) return false;
+    if (opts?.asstDoc && !isAssistantAppActive(opts.asstDoc, d.triggerSourceApp)) return false;
+  }
+  const rules = opts?.asstDoc?.watchRules ?? cachedRules;
+  if (!rules?.length) return false;
+
+  const targetTopic = opts?.topicId && opts.topicId.trim() ? opts.topicId.trim() : "root";
+  let liveRec: ProactiveDeliveryRecord | undefined;
+  if (typeof d.wakeId === "string" && d.wakeId && opts?.deliveryDoc?.records) {
+    const candidates = Object.values(opts.deliveryDoc.records).filter(
+      (r) => r.wakeId === d.wakeId && r.target === targetTopic,
     );
+    if (candidates.length > 0) {
+      liveRec = candidates
+        .filter((r) => r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined)
+        .sort((a, b) => b.generation - a.generation)[0];
+      if (!liveRec) return false;
+    }
+  }
+
+  const rawIds = liveRec ? liveRec.ruleIds : d.matchedRuleIds;
+  const rids = Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+  if (!rids.length) return false;
+  const ruleVersions: Readonly<Record<string, unknown>> | undefined = liveRec?.ruleVersions
+    ?? (isRecord(d.matchedRuleVersions) ? d.matchedRuleVersions : undefined);
+
+  return rids.some((id) => {
+    const r = rules.find((x) => x.id === id);
+    if (!r || (r.targetTopicId ?? "root") !== targetTopic) return false;
+    if (r.apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health"))) return false;
+    if (r.plan?.cancelledAt || r.plan?.pauseReason || r.status === "paused") return false;
+    if (r.expiresAt != null && r.expiresAt <= nowMs) return false;
+    const statusOk = r.status === "active" || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null));
+    if (!statusOk) return false;
+    const expVer = ruleVersions?.[id];
+    if (typeof expVer === "string" && expVer.length > 0 && ruleVersion(r) !== expVer) return false;
+    return true;
   });
 }
 
@@ -512,11 +613,16 @@ export async function commitProactiveWakeFailureOrCompensation(
       || Object.values(deliveryDoc.records ?? {}).some((o) => o.wakeId === curRec.wakeId && resolveDeliveryObligationId(o) !== obligationId);
     const notificationId = curRec.notificationId ?? `asst-wake-comp:${hasWakeCollision ? obligationId : curRec.wakeId}:${curRec.generation}`;
     const identity: ProactiveNotificationIdentity = { obligationId, generation: curRec.generation, notificationId };
-    await settleProactiveDeliveryInTx(tx, p.recKey, {
-      reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: "owed",
-      outcomeReason: p.reason, compensatedAt: curRec.compensatedAt ?? ts,
-      notificationPending: true, notificationId, wakeEntryId: p.wakeEntryId, now: ts,
-    });
+    if (curRec.deliveryStatus === "published" && curRec.notificationPending === true) {
+      curRec.notificationId = notificationId;
+      curRec.updatedAt = Math.max(curRec.updatedAt, ts);
+    } else {
+      await settleProactiveDeliveryInTx(tx, p.recKey, {
+        reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: "owed",
+        outcomeReason: p.reason, compensatedAt: curRec.compensatedAt ?? ts,
+        notificationPending: true, notificationId, wakeEntryId: p.wakeEntryId, now: ts,
+      });
+    }
     await settleEventReceipts(tx, p.receiptKeys, ts, curRec.ruleIds.length ? curRec.ruleIds : p.ruleIds, p.wakeId);
     return { shouldNotify: true, notificationId, identity, itemsChanged };
   }, ctx);

@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   redactSensitiveText,
   type EnvNodeDescriptor, type ExecutionTrustMode, type ExternalAgentKind, type IdentityFile,
@@ -39,8 +40,50 @@ const MAX_SEED_WITH_SUMMARY_CHARS = 2_600;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
 const MAX_COMBINED_ZH_CHARS = 2_200;
 const MAX_COMBINED_EN_CHARS = 3_800;
-const MIN_STATIC_SEED_HEADROOM_CHARS = 150;
+const MIN_STATIC_SEED_HEADROOM_CHARS = 210;
+const MIN_SEED_FLOOR_CHARS = 96;
 const MAX_TOTAL_APPEND_CHARS = 32_000;
+export const INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS = "<kulo_instructions>\n\n</kulo_instructions>".length;
+export const INLINE_SESSION_CONTEXT_WRAPPER_CHARS = "<kulo_session_context>\n\n</kulo_session_context>".length;
+
+/**
+ * Returns true ONLY when the driver delivers Plane-1 static instructions via an out-of-band
+ * disk channel (`SOUL.md` in isolated `HERMES_HOME`) rather than an inline prompt or system-prompt
+ * payload that shares the turn's combined static+seed character budget.
+ */
+export function usesOutOfBandStaticSoulChannel(
+  kind?: ExternalAgentKind,
+  posture: MainBrainPosture = "isolated_brain",
+): boolean {
+  return kind === "hermes" && posture === "isolated_brain";
+}
+
+export function inlineTurnWrapperOverheadChars(
+  kind?: ExternalAgentKind,
+  posture?: MainBrainPosture,
+): number {
+  const effPosture = posture ?? (kind ? resolveEffectiveMainBrainPosture(kind) : "isolated_brain");
+  if (usesOutOfBandStaticSoulChannel(kind, effPosture)) return 0;
+  return kind === "antigravity" || kind === "pi" || kind === "claude-code"
+    ? INLINE_SESSION_CONTEXT_WRAPPER_CHARS
+    : INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS;
+}
+
+export function estimateMainBrainSkillIndexChars(
+  skillBundlePaths: readonly string[] | undefined,
+  enabledMcpTools?: readonly string[],
+): number {
+  if (!skillBundlePaths?.length) return 0;
+  const slugs = [...new Set(skillBundlePaths
+    .map((raw) => path.basename(raw.trim()))
+    .filter((b) => Boolean(b && b !== "skills" && b !== ".agents")))].sort();
+  if (!slugs.length) return 0;
+  const hasSkillTool = enabledMcpTools === undefined || enabledMcpTools.includes("kulo_skill");
+  const line = hasSkillTool
+    ? `Available Kulo Skills: ${slugs.join(", ")} (read via kulo_skill)`
+    : `Available Kulo Skills:\n${slugs.map((s) => `- ${s}`).join("\n")}`;
+  return line.length;
+}
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
 const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set(["relationship.md", "proactive-preferences.md"]);
@@ -218,7 +261,10 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
 }
 
 /** Builds Plane 1 (immutable, cache-stable) static instructions + identity documents. */
-export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string {
+export function buildMainBrainStaticPrompt(
+  ctx: MainBrainPromptContext,
+  opts?: { extraInlineChars?: number },
+): string {
   const agentName = ctx.agentName?.trim() || "Kulo";
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
@@ -281,7 +327,15 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
   const staticIdentityDocs = ctx.identityDocuments?.filter((d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file));
   const baseJoined = sections.join("\n\n");
   const combinedCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
-  const maxIdentityChars = Math.max(0, combinedCap - MIN_STATIC_SEED_HEADROOM_CHARS - baseJoined.length - 2);
+  const effPosture = ctx.posture ?? (ctx.kind ? resolveEffectiveMainBrainPosture(ctx.kind) : "isolated_brain");
+  const extraInline = !usesOutOfBandStaticSoulChannel(ctx.kind, effPosture) && (opts?.extraInlineChars ?? 0) > 0
+    ? (opts!.extraInlineChars! + 2)
+    : 0;
+  const wrapperCost = inlineTurnWrapperOverheadChars(ctx.kind, effPosture);
+  const headroom = Math.max(MIN_STATIC_SEED_HEADROOM_CHARS, MIN_SEED_FLOOR_CHARS + wrapperCost + 2 + extraInline);
+  const rawIdentityCap = combinedCap - headroom - baseJoined.length - 2;
+  const minIdentityFloor = staticIdentityDocs?.length || ctx.userName?.trim() ? Math.min(96, Math.max(0, combinedCap - baseJoined.length - 2 - wrapperCost - extraInline - 60)) : 0;
+  const maxIdentityChars = Math.max(minIdentityFloor, Math.max(0, rawIdentityCap));
   const identitySection = buildMainBrainIdentityDelta(
     { ...ctx, identityDocuments: staticIdentityDocs },
     { maxChars: maxIdentityChars },
@@ -392,11 +446,21 @@ export function buildMainBrainBindingDelta(
   return `${isEn ? "# Topic Binding Updated" : "# 话题绑定已更新"}\n${lines.join("\n")}`;
 }
 
-function computeRemainingCombinedSeedBudget(ctx: MainBrainPromptContext, staticPromptLength: number): number {
+function computeRemainingCombinedSeedBudget(
+  ctx: MainBrainPromptContext,
+  staticPromptLength: number,
+  opts?: { extraInlineChars?: number; includeWrapperOverhead?: boolean },
+): number {
   const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
   const combinedCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
   const sepLen = staticPromptLength > 0 ? 2 : 0;
-  return Math.max(0, combinedCap - staticPromptLength - sepLen);
+  const skillCost = (opts?.extraInlineChars ?? 0) > 0
+    ? (staticPromptLength > 0 ? 2 + opts!.extraInlineChars! : opts!.extraInlineChars!)
+    : 0;
+  const wrapperLen = opts?.includeWrapperOverhead
+    ? (inlineTurnWrapperOverheadChars(ctx.kind, ctx.posture) || INLINE_SESSION_CONTEXT_WRAPPER_CHARS)
+    : 0;
+  return Math.max(0, combinedCap - staticPromptLength - skillCost - wrapperLen - sepLen);
 }
 
 function buildSessionSeedWithBudget(
@@ -489,10 +553,10 @@ function buildSessionSeedWithBudget(
 /** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
 export function buildMainBrainSessionSeed(
   ctx: MainBrainPromptContext & { livingSummary?: string },
-  opts?: { staticPromptLength?: number },
+  opts?: { staticPromptLength?: number; extraInlineChars?: number; includeWrapperOverhead?: boolean },
 ): string {
   if (opts?.staticPromptLength !== undefined) {
-    const rem = computeRemainingCombinedSeedBudget(ctx, opts.staticPromptLength);
+    const rem = computeRemainingCombinedSeedBudget(ctx, opts.staticPromptLength, opts);
     return buildSessionSeedWithBudget(ctx, { maxSeedChars: rem, maxDynamicAndContextChars: rem });
   }
   return buildSessionSeedWithBudget(ctx);

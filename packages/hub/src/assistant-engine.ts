@@ -339,7 +339,12 @@ export class AssistantCoordinator {
           syncQuietTimer: () => this.#quietTimer.sync(false), onCardAlertNotification: (ev) => h.onCardAlertNotification?.(ev),
           now: () => this.#now(),
         });
+        if (res === "rejected") {
+          if (recipient) { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
+          return false;
+        }
         if (res === "delivered") this.#surface(sitId, "alert", d, pTitle, pSummary);
+        else if (recipient && res === "deferred") recipient.reason = "quiet_card";
       }
       return true;
     }

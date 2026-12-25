@@ -21,8 +21,8 @@ import {
   selectMainBrainPermissionChoice,
 } from "./main-brain-permission-policy.js";
 import {
-  buildThreePlaneTurnPrompt, mainBrainInstructionTracker, type InstructionDeltaTracker,
-  type ThreePlaneTurnPromptOptions,
+  buildThreePlaneTurnPrompt, mainBrainInstructionTracker, usesOutOfBandStaticSoulChannel,
+  type InstructionDeltaTracker, type ThreePlaneTurnPromptOptions,
 } from "./main-brain-turn-context.js";
 import type { WarmSessionPool } from "./warm-session-pool.js";
 import { prepareAgentSkillLaunch, resolveSkillSlugFromDir } from "./skill-projector.js";
@@ -41,7 +41,7 @@ export {
 } from "./main-brain-permission-policy.js";
 export {
   buildThreePlaneTurnPrompt, FULL_REFRESH_EVERY, InstructionDeltaTracker, isAcpCompactionNotification,
-  KULO_PINNED_SECTION_MARKER, mainBrainInstructionTracker, splitInstructionSections,
+  KULO_PINNED_SECTION_MARKER, mainBrainInstructionTracker, splitInstructionSections, usesOutOfBandStaticSoulChannel,
   type ThreePlaneTurnPromptOptions,
 } from "./main-brain-turn-context.js";
 
@@ -399,7 +399,7 @@ export async function launchMainBrainAcpTurn(
     : prep.skillIndexPrompt;
   const livingSummary = mb.livingSummary?.trim() || req.livingSummary?.trim();
   const staticBody = [mb.staticPrompt?.trim(), skillIndexLine].filter(Boolean).join("\n\n") || undefined;
-  const hermesNativeSoul = usesThreePlane && kind === "hermes" && prep.posture === "isolated_brain" && Boolean(staticBody);
+  const hermesNativeSoul = usesThreePlane && usesOutOfBandStaticSoulChannel(kind, prep.posture) && Boolean(staticBody);
   if (hermesNativeSoul) {
     ensureHermesIsolationConfig({ stateDir, homeDir, soulMarkdown: staticBody });
   }
@@ -428,14 +428,15 @@ export async function launchMainBrainAcpTurn(
   const reanchor = mb.reanchorInstructions ?? !sessionId;
   const effectivePrompt = usesThreePlane && kind === "claude-code"
     ? buildThreePlaneTurnPrompt({
-        nativeSystemDelivered: true, reanchor,
-        sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
+        nativeSystemDelivered: true, reanchor, kind, posture: prep.posture,
+        staticPrompt: staticBody, sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
       })
     : prompt;
   const threePlaneTurn: ThreePlaneTurnPromptOptions | undefined = usesThreePlane && kind !== "claude-code"
     ? {
         nativeSystemDelivered: kind === "antigravity" || kind === "pi" || hermesNativeSoul,
-        reanchor, staticPrompt: staticBody, sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
+        reanchor, kind, posture: prep.posture,
+        staticPrompt: staticBody, sessionSeed: mb.sessionSeed, contextDelta: mb.contextDelta, prompt,
       }
     : undefined;
   const hermesHome = prep.warmEnv?.HERMES_HOME ?? (process.env.HERMES_HOME?.trim() || path.join(homeDir ?? os.homedir(), ".hermes"));

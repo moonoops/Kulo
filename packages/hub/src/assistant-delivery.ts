@@ -12,10 +12,13 @@ import {
   recordWatchRulesTriggeredInDoc, type AssistantDurableState, type AssistantSituationRecord,
 } from "./assistant-state.js";
 import {
-  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
-  hasAuthorizedWakeWatchRule, isSingleRecordedRuleStillAuthorized, mergeRecordedWatchRulesForAfterCheckInTx,
-  normalizeSourceEventsStatus, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
+  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
+  confirmProactiveCompensationNotified, hasAuthorizedWakeWatchRule, healthWakeId,
+  inspectProactiveSendLeaseWakeSchedule, isSingleRecordedRuleStillAuthorized,
+  mergeRecordedWatchRulesForAfterCheckInTx, mergeWakeSchedules, normalizeSourceEventsStatus,
+  readCommittedHealthWatchRuleIds, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
   type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn,
+  type WakeWatchRuleAuthCheckOptions,
 } from "./assistant-send-lease.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -37,10 +40,12 @@ import {
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
 export {
-  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
-  hasAuthorizedWakeWatchRule, mergeRecordedWatchRulesForAfterCheckInTx, releaseProactiveNotificationSendLease,
-  ruleVersion, settleEventReceipts,
+  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
+  confirmProactiveCompensationNotified, hasAuthorizedWakeWatchRule, healthWakeId,
+  inspectProactiveSendLeaseWakeSchedule, mergeRecordedWatchRulesForAfterCheckInTx,
+  mergeWakeSchedules, readCommittedHealthWatchRuleIds, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
   type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn,
+  type WakeWatchRuleAuthCheckOptions,
 };
 
 const version = (r: AssistantWatchRule, revision?: number) => computeWatchRuleVersion(r, revision);
@@ -416,47 +421,44 @@ export async function deliverOrDeferCardAlert(
   },
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<CardAlertDeliveryResult> {
-  if (p.kind === "alert" && p.pendingDeliveries.length && p.onCardAlertNotification) {
-    const allowed: Array<{ pd: PendingCardRuleDelivery; sendToken: string }> = [];
-    let liveTitle = p.title, liveSummary = p.summary, anyDeferred = false;
-    for (const pd of p.pendingDeliveries) {
-      const claimed = await claimProactiveNotificationSend(harness, {
-        recKey: pd.recKey, expected: pd.identity, verifySourceEvents: p.verifySourceEvents,
-        getPreferencesText: p.getPreferencesText, ledgerDbPath: p.ledgerDbPath, now: p.now,
-      }, ctx);
-      if (claimed.deferredToQuiet) anyDeferred = true;
-      if (claimed.allowed && claimed.sendToken) {
-        allowed.push({ pd, sendToken: claimed.sendToken });
-        if (claimed.title) liveTitle = claimed.title;
-        if (claimed.summary) liveSummary = claimed.summary;
-      }
-    }
-    if (!allowed.length) {
-      if (anyDeferred) {
-        await p.syncQuietTimer();
-        return "deferred";
-      }
-      return "rejected";
-    }
-    let sent = false;
+  if (p.kind === "alert" && p.pendingDeliveries.length) {
+    if (!p.onCardAlertNotification) return "rejected";
+    const allowed: Array<{ pd: PendingCardRuleDelivery; sendToken: string; confirmed?: boolean }> = [];
+    let liveTitle = p.title, liveSummary = p.summary, anyDeferred = false, sent = false;
     try {
+      for (const pd of p.pendingDeliveries) {
+        const claimed = await claimProactiveNotificationSend(harness, {
+          recKey: pd.recKey, expected: pd.identity, verifySourceEvents: p.verifySourceEvents,
+          getPreferencesText: p.getPreferencesText, ledgerDbPath: p.ledgerDbPath, now: p.now,
+        }, ctx);
+        if (claimed.deferredToQuiet) anyDeferred = true;
+        if (claimed.allowed && claimed.sendToken) {
+          allowed.push({ pd, sendToken: claimed.sendToken });
+          if (claimed.title) liveTitle = claimed.title;
+          if (claimed.summary) liveSummary = claimed.summary;
+        }
+      }
+      if (!allowed.length) {
+        await p.syncQuietTimer();
+        return anyDeferred ? "deferred" : "rejected";
+      }
       sent = p.onCardAlertNotification(compact({
         situationId: p.sitId, topicId: p.topicId, title: liveTitle, summary: liveSummary,
         isCritical: p.isCritical, notificationId: allowed[0]!.pd.identity.notificationId,
       })) !== false;
+      if (sent) {
+        for (const item of allowed) {
+          item.confirmed = await confirmProactiveCompensationNotified(harness, item.pd.recKey, p.now, ctx, item.pd.identity, item.sendToken);
+        }
+      }
     } finally {
-      if (!sent) {
-        for (const { pd, sendToken } of allowed) {
-          await releaseProactiveNotificationSendLease(harness, pd.recKey, sendToken, ctx).catch(() => {});
+      for (const item of allowed) {
+        if (!item.confirmed) {
+          await releaseProactiveNotificationSendLease(harness, item.pd.recKey, item.sendToken, ctx).catch(() => {});
         }
       }
     }
-    if (sent) {
-      for (const { pd, sendToken } of allowed) {
-        await confirmProactiveCompensationNotified(harness, pd.recKey, p.now, ctx, pd.identity, sendToken);
-      }
-    }
-    return "delivered";
+    return sent && allowed.every((x) => x.confirmed === true) ? "delivered" : "rejected";
   }
 
   if (p.verifySourceEvents && p.eventIds?.length) {
@@ -542,7 +544,8 @@ export async function deliverOrDeferCardAlert(
   }
   if (finalCheck === "deferred") return "deferred";
   if (p.kind === "alert" && p.onCardAlertNotification) {
-    p.onCardAlertNotification(compact({ situationId: p.sitId, topicId: p.topicId, title: p.title, summary: p.summary, isCritical: p.isCritical }));
+    const ok = p.onCardAlertNotification(compact({ situationId: p.sitId, topicId: p.topicId, title: p.title, summary: p.summary, isCritical: p.isCritical }));
+    if (ok === false) return "rejected";
   }
   return "delivered";
 }
@@ -633,9 +636,14 @@ export function createCoordinatorQuietTimer(
         host.harness.snapshot(WorkContinuityDoc, BACKGROUND_CONTEXT),
         host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
       ]);
-      if (!hasDeferredQuietObligations(contSnap, delivSnap)) return { hasDue: false, nextWakeAt: null };
+      const leaseSched = inspectProactiveSendLeaseWakeSchedule(delivSnap, nowMs);
+      if (!hasDeferredQuietObligations(contSnap, delivSnap)) return leaseSched;
       const proactivePreferencesText = await host.getProactivePreferencesText?.();
-      return host.harness.commit((tx) => inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath }), BACKGROUND_CONTEXT);
+      return host.harness.commit(async (tx) => {
+        const liveLease = inspectProactiveSendLeaseWakeSchedule(await tx.doc(ProactiveDeliveryDoc), nowMs);
+        const quietSched = await inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath });
+        return mergeWakeSchedules(quietSched, liveLease);
+      }, BACKGROUND_CONTEXT);
     },
     onWakeDue: async () => {
       if (host.reconcileProactiveDeliveries) { await host.reconcileProactiveDeliveries(BACKGROUND_CONTEXT); return; }
@@ -683,24 +691,24 @@ export async function flushResumedQuietHoursObligations(
       ledgerDbPath: opts?.ledgerDbPath, now: nowFn,
     }, ctx);
     if (!claimed.allowed) continue;
-    if (comp.itemsChanged && claimed.liveItemsSnap) opts?.onItemsChanged?.(claimed.liveItemsSnap.revision, claimed.liveItemsSnap.items);
-    compensated += 1;
-    const liveTitle = claimed.title ?? d.title, liveSummary = claimed.summary ?? d.summary;
-    const summary = (claimed.privateContext ?? d.privateContext) ? NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH : `${liveTitle}：${liveSummary}`.slice(0, 120);
-    let emitted = false;
+    let confirmed = false;
     try {
-      emitted = Boolean(opts?.emitNotification && opts.emitNotification(compact({
+      if (comp.itemsChanged && claimed.liveItemsSnap) opts?.onItemsChanged?.(claimed.liveItemsSnap.revision, claimed.liveItemsSnap.items);
+      compensated += 1;
+      const liveTitle = claimed.title ?? d.title, liveSummary = claimed.summary ?? d.summary;
+      const summary = (claimed.privateContext ?? d.privateContext) ? NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH : `${liveTitle}：${liveSummary}`.slice(0, 120);
+      const emitted = Boolean(opts?.emitNotification && opts.emitNotification(compact({
         id: comp.identity.notificationId, kind: "assistant_alert" as const, topicId: d.target !== "root" ? d.target : "root",
         summary, privateContext: (claimed.privateContext ?? d.privateContext) ? true : undefined, urgency: "high" as const, soundOverride: true,
         dedupeKey: comp.identity.notificationId, createdAt: nowFn(),
       })) !== false);
+      if (emitted) {
+        confirmed = await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity, claimed.sendToken);
+      }
     } finally {
-      if (!emitted) await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx).catch(() => {});
+      if (!confirmed) await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx).catch(() => {});
     }
-    if (emitted) {
-      await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity, claimed.sendToken);
-      notified += 1;
-    }
+    if (confirmed) notified += 1;
   }
   return { ...res, compensated, notified };
 }
@@ -742,7 +750,8 @@ export async function reconcilePendingProactiveDeliveries(
   let recovered = 0;
   for (const rec of pending) {
     if (hooks.isClosed()) break;
-    if (rec.notificationPending && rec.compensatedAt !== undefined && rec.notifiedAt === undefined) {
+    if (rec.notificationPending && rec.notifiedAt === undefined
+        && (rec.compensatedAt !== undefined || rec.reviewOutcome === "prepared" || rec.reviewOutcome === "blocked" || rec.deliveryStatus === "published")) {
       const kind = rec.reviewOutcome === "uncertain" ? "uncertain" : "failed";
       await hooks.onFailedOrUncertain(rec, kind, rec.outcomeReason ?? "recovered_pending_notification", rec.wakeEntryId, ctx);
       recovered++;

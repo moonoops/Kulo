@@ -7,6 +7,7 @@ import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
+import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
   absorbMeta, after, cancelRemoteExternalRun, computeNextConsumedPublications, computeNextSyncedEntryId,
@@ -37,7 +38,7 @@ import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer } from "./main-brain-state.js";
 import { memoryScopedHistory, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { assertQueuedProject, assertRelayAccess, entryProjectScope, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, unverifiedLegacyRelay, visibleTurnEntries } from "./main-brain-relay.js";
-import { formatMainBrainUserPrompt } from "./prompts/main-brain-acp.js";
+import { formatMainBrainUserPrompt, usesOutOfBandStaticSoulChannel } from "./prompts/main-brain-acp.js";
 import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 
@@ -575,7 +576,10 @@ export class MainBrainAcpRunner {
         ? await harness.commit((tx) => prepareMainBrainNaturalTurnInTx(tx, {
             cid, inputEntryIds: a.inputEntryIds, projectScope: projectScope ?? null,
             scoped: profile.scoped, authorId: profile.author?.id || "kulo", redact: this.#redact,
-          }), BG).catch(() => undefined)
+          }), BG).catch((err) => {
+            if (err instanceof KuloHttpError) throw err;
+            return undefined;
+          })
         : undefined;
       const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
@@ -600,7 +604,8 @@ export class MainBrainAcpRunner {
       };
       const { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta } = DS.planMainBrainTurnInstructions({
         promptCtx, reanchor, prev: prev?.instructionState, preferences, preferencesHash, livingSummary: cleanLivingSummary,
-        separateStaticChannel: client.kind !== "antigravity" && client.kind !== "pi",
+        separateStaticChannel: usesOutOfBandStaticSoulChannel(client.kind, posture),
+        extraInlineChars: DS.estimateMainBrainSkillIndexChars(safeSkillBundles, enabledMcpTools),
       });
       await a.assertScope();
       a.runEpoch = this.#nextEpoch(cid);
@@ -786,14 +791,14 @@ export class MainBrainAcpRunner {
       else this.#overlay(tid, cid, { busy: true, responseId: nextQ.turnId, queuedCount: Math.max(0, this.#qLen(cid) - 1) }, true);
     } catch (error) {
       if (!stopped()) {
-        if (error instanceof MainBrainScopeError) {
+        if (error instanceof MainBrainScopeError || error instanceof KuloHttpError) {
           if (a.dispatched && !a.cancelling) a.cancelling = this.#cancelRemote(a.envId, a.runId, a);
           if (a.deferredSteers.length) this.#queue(cid, a.deferredSteers.splice(0), true);
           if (a.dispatched && prevSessionId) await harness.commit(async (tx) => {
             await forgetMainBrainSession(tx, cid, prevSessionId!);
           }, BG).catch(() => console.warn("Unable to invalidate an expired session."));
           if (error instanceof ExpiredRelayError && item.relayRequestId) return this.#clearOverlay(tid, cid);
-          return this.#overlay(tid, cid, { busy: false, responseId: item.turnId, runFailure: { message: error.message, at: Date.now() } }, true);
+          return this.#overlay(tid, cid, { busy: false, responseId: item.turnId, runFailure: { message: this.#redact(error.message), at: Date.now() } }, true);
         }
         if (!item.forceNewSession && prevSessionId && !submitted && !hadRunText && DS.isStaleMainBrainSessionError(error)) {
           const rawErr = this.#redact(error instanceof Error ? error.message : String(error ?? "unknown error")).replace(/\s+/g, " ").trim().slice(0, 200);
