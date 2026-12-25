@@ -21,7 +21,7 @@ import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
 import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
+import { getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { createGoalInTx, recordWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
 import { WorkContinuityDoc } from "../packages/hub/src/work-continuity-doc.js";
@@ -425,11 +425,21 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         expect(noConsent.errorCode).toBe("backstage_subscription_consent_required");
         expect(noConsent.llmCalls).toBe(0);
 
-        // 2) Grant explicit consent + pin bindingKey -> succeeds via purpose: "backstage_review"
+        // 2) Grant explicit consent + pin bindingKey: still blocked in shadow mode until active mode is explicitly enabled!
         const grant = await fx.hub.harness.commit((tx) => grantBackstageSubscriptionInTx(tx, { consent: "granted" }), BG);
         expect(grant.consent).toBe("granted");
         expect(grant.bindingKey).toBeTruthy();
 
+        const shadowBlocked = await runBackstageReview(host, {
+          candidateKey: `sub-shadow-${client.kind}`,
+          title: "迁移报告更新",
+          summary: "v3 已出",
+        });
+        expect(shadowBlocked.outcome).toBe("blocked");
+        expect(shadowBlocked.errorCode).toBe("backstage_shadow_mode");
+        expect(shadowBlocked.llmCalls).toBe(0);
+
+        await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
         const allowed = await runBackstageReview(host, {
           candidateKey: `sub-granted-${client.kind}`,
           title: "迁移报告更新",
@@ -455,8 +465,11 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         expect(drifted.llmCalls).toBe(0);
         expect(calls).toHaveLength(beforeDriftCalls);
 
-        // Reset grant to declined before next provider iteration so next provider tests consent_required cleanly
-        await fx.hub.harness.commit((tx) => grantBackstageSubscriptionInTx(tx, { consent: "declined" }), BG);
+        // Reset mode & grant before next provider iteration so next provider tests consent_required cleanly
+        await fx.hub.harness.commit(async (tx) => {
+          await setSubconsciousRuntimeModeInTx(tx, "shadow");
+          await grantBackstageSubscriptionInTx(tx, { consent: "declined" });
+        }, BG);
       }
     });
   });
@@ -1283,6 +1296,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       fgBusy = false;
       vi.spyOn(host.ambient, "completeBoundText").mockImplementationOnce(async (_p, _m, inp) => {
         await inp.beforeSend?.();
+        await inp.onWireSend?.();
         throw Object.assign(new Error("429 quota exhausted"), { status: 429 });
       });
       const failed429 = await runBackstageReview(host, {
@@ -1438,6 +1452,8 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         await setSubconsciousRuntimeModeInTx(tx, "shadow");
         await grantBackstageSubscriptionInTx(tx, { consent: "granted" });
       }, BG);
+      expect(await isBackstageInferenceAuthorized(host)).toBe(false);
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
       expect(await isBackstageInferenceAuthorized(host)).toBe(true);
 
       // Verify `beforeSend` on `completeInstalled` ALSO re-verifies live grant and aborts with 0 underlying IPC calls if revoked right before send!
@@ -1466,7 +1482,10 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(externalCompleteCalls).toBe(0);
 
       // Re-grant Pi subscription, then switch Kulo back to direct API model ("openai" / "test-model") while keeping `subscriptionGrant` (acp:pi) and `shadow` mode!
-      await fx.hub.harness.commit((tx) => grantBackstageSubscriptionInTx(tx, { consent: "granted" }), BG);
+      await fx.hub.harness.commit(async (tx) => {
+        await setSubconsciousRuntimeModeInTx(tx, "shadow");
+        await grantBackstageSubscriptionInTx(tx, { consent: "granted" });
+      }, BG);
       const kulo1 = (await fx.hub.collaboration.listAgents()).find((a) => a.id === "kulo")!;
       const rev1 = fx.hub.getSettingsView().blocks;
       await fx.hub.collaboration.saveAgent({
@@ -1799,6 +1818,257 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         summary: "通知 Coder 处理失败构建",
       });
       expect(thirdWakeSkip).toMatchObject({ outcome: "silent_decided", outcomeReason: "unchanged_fingerprint", llmCalls: 0 });
+    });
+
+    it("R7 Astra P2-01/P2-02/P2-03(#2) regressions: shadow mode post-grant block, 23:59:59->00:00:02 SDK onPayload wire-send daily cap, omitted-sourceApps [a,b]->[a]->[a,b] restamped-epoch block, relationship.md-only forgottenTerm before onPayload, and usedEvidenceSources propagation", async () => {
+      let wireCalls = 0;
+      const seenSysPrompts: string[] = [];
+      const seenUsrPayloads: string[] = [];
+      let passNum = 0;
+      let queryWithoutSourceApps = true;
+
+      const fx = await createHubFixture({
+        ambient: (ctx) => {
+          wireCalls++;
+          passNum++;
+          seenSysPrompts.push(extractSystemText(ctx));
+          const last = ctx.messages.at(-1);
+          seenUsrPayloads.push(typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? ""));
+          if (passNum === 1 && queryWithoutSourceApps) {
+            return JSON.stringify({
+              outcome: "needs_evidence",
+              whyEvidence: "需核对跨渠道补充记录",
+              whyDelivery: "确认后再通知",
+              evidenceQuery: { query: "季度评审" }, // OMITTED sourceApps!
+            });
+          }
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: "季度评审材料已对齐，下午可按计划推进。",
+            whyEvidence: "多渠道证据一致",
+            whyDelivery: "影响下午评审准备",
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      await fx.hub.harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        asst.lark = { enabled: true, selectedProfiles: ["a", "b"] };
+        asst.spark = { enabled: true };
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", providerId: "openai", modelId: "test-model" });
+      }, BG);
+
+      let clockNow = Date.parse("2026-12-25T23:59:50Z");
+      let beforeOnPayloadHook: (() => Promise<void>) | undefined;
+      const underlyingModels = fx.scripted!.models;
+      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
+      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
+        if (options?.onPayload) {
+          try {
+            if (beforeOnPayloadHook) {
+              const fn = beforeOnPayloadHook;
+              beforeOnPayloadHook = undefined;
+              await fn();
+            }
+            await options.onPayload(context, model);
+          } catch (err) {
+            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
+      }) as typeof underlyingModels.completeSimple);
+
+      const host = makeReviewHost(fx, { now: () => clockNow, timezone: () => "UTC" });
+
+      // (1) P2-01 #2: Switching back to `shadow` AFTER cost grant (`directApiGrant: granted` + `backgroundModel: kulo-provider`) MUST block with 0 wire calls!
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "shadow"), BG);
+      expect(await isBackstageInferenceAuthorized(host)).toBe(false);
+      const shadowAfterGrant = await runBackstageReview(host, {
+        candidateKey: "r7-p201-shadow-after-grant",
+        track: "requested",
+        requested: true,
+        title: "费用已授权但切回影子模式",
+        summary: "shadow 模式下绝不可调用一次模型",
+      });
+      expect(shadowAfterGrant).toMatchObject({
+        outcome: "blocked",
+        outcomeReason: "backstage_shadow_mode",
+        errorCode: "backstage_shadow_mode",
+        llmCalls: 0,
+      });
+      expect(wireCalls).toBe(0);
+
+      // Flipping `active -> shadow` AFTER entry `beforeSend` right before SDK `onPayload` ALSO aborts with 0 wire sends!
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+      beforeOnPayloadHook = async () => {
+        await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "shadow"), BG);
+      };
+      const midPayloadShadow = await runBackstageReview(host, {
+        candidateKey: "r7-p201-shadow-at-onpayload",
+        track: "requested",
+        requested: true,
+        title: "SDK 发送瞬间切回 shadow",
+        summary: "onPayload 必须实时拦截",
+      });
+      expect(midPayloadShadow).toMatchObject({
+        outcome: "blocked",
+        outcomeReason: "backstage_shadow_mode",
+        errorCode: "backstage_shadow_mode",
+        llmCalls: 0,
+      });
+      expect(wireCalls).toBe(0);
+
+      // (2) P2-01 #3: Entry `beforeSend` at 23:59:59, SDK `onPayload` at 00:00:02 next day -> charges next day (1/4), capping next day at 4 actual sends (NEVER 5)!
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+      queryWithoutSourceApps = false;
+      for (let i = 1; i <= 3; i++) {
+        passNum = 0;
+        const r = await runBackstageReview(host, {
+          candidateKey: `r7-day1-${i}`,
+          track: "unrequested",
+          title: `Day1 #${i}`,
+          summary: `Day1 summary #${i}`,
+        });
+        expect(r.outcome).toBe("publish_requested");
+      }
+      expect(wireCalls).toBe(3);
+
+      // 4th call: `completeBoundText`'s first `beforeSend` runs at `23:59:59`, then clock crosses midnight to `00:00:02` right before `onPayload`!
+      clockNow = Date.parse("2026-12-25T23:59:59Z");
+      beforeOnPayloadHook = async () => {
+        clockNow = Date.parse("2026-12-26T00:00:02Z");
+      };
+      passNum = 0;
+      const straddle = await runBackstageReview(host, {
+        candidateKey: "r7-straddle-235959-000002",
+        track: "unrequested",
+        title: "跨午夜 onPayload 调用",
+        summary: "beforeSend 在 23:59:59，SDK onPayload 在 00:00:02",
+      });
+      expect(straddle.outcome).toBe("publish_requested");
+      expect(wireCalls).toBe(4);
+
+      const day2Results: string[] = [];
+      for (let i = 1; i <= 4; i++) {
+        clockNow = Date.parse("2026-12-26T09:00:00Z") + i * 60_000;
+        passNum = 0;
+        const r = await runBackstageReview(host, {
+          candidateKey: `r7-day2-${i}`,
+          track: "unrequested",
+          title: `Day2 #${i}`,
+          summary: `Day2 summary #${i}`,
+        });
+        day2Results.push(r.outcome);
+      }
+      expect(day2Results).toEqual(["publish_requested", "publish_requested", "publish_requested", "blocked"]);
+      expect(wireCalls).toBe(7); // 3 on 2026-12-25 + 4 on 2026-12-26 (5th blocked!)
+      const bSnap = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(bSnap.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
+      expect(bSnap.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+
+      // (3) P2-02 #1: Omitted `sourceApps` in `needs_evidence` + `[a,b] -> [a] -> [a,b]` rotation during `fetchAuthorizedEvidence`
+      //     EVEN WHEN callback stamps latest post-rotation `authEpoch` and `observedEpoch` onto old `lark:b` item!
+      queryWithoutSourceApps = true;
+      passNum = 0;
+      const callsBeforeOsc = wireCalls;
+      const hostOmittedSrcOsc = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        fetchAuthorizedEvidence: async () => {
+          await fx.hub.harness.commit(async (tx) => {
+            (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a"] };
+          }, BG);
+          await fx.hub.harness.commit(async (tx) => {
+            (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
+          }, BG);
+          const postAsst = await fx.hub.harness.snapshot(AssistantDoc, BG);
+          const latestObs = getObservedConnectorEpoch(fx.hub.harness, postAsst, "lark:b");
+          return {
+            authorized: true,
+            items: [{
+              id: "restamped-lark-b",
+              sourceApp: "lark:b",
+              observedEpoch: latestObs, // Deliberately re-stamped with post-oscillation epoch!
+              summary: "绝不可流入第二轮模型的旧账户 b 证据",
+            }],
+          };
+        },
+      });
+      const oscBlocked = await runBackstageReview(hostOmittedSrcOsc, {
+        candidateKey: "r7-p202-omitted-sourceapps-osc",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "未指定 sourceApps 的补证振荡",
+        summary: "主来源 kulo:backstage",
+      });
+      expect(oscBlocked.outcome).toBe("blocked");
+      expect(oscBlocked.outcomeReason).toBe("evidence_source_revoked");
+      expect(oscBlocked.llmCalls).toBe(1);
+      expect(wireCalls).toBe(callsBeforeOsc + 1); // Pass 2 NEVER ran!
+      expect(seenUsrPayloads.join("\n")).not.toContain("绝不可流入第二轮模型的旧账户 b 证据");
+
+      // (4) P2-02 #2: Phrase present ONLY in `relationship.md` added to `forgottenTerms` right before SDK `onPayload` -> 0 wire sends containing phrase!
+      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveRelationship({
+        expected: rel0.version,
+        summary: "rel secret",
+        content: "# 协作关系\n- 汇报节奏保持简洁\n- 专属绝密短语青松暗语99\n",
+      });
+      queryWithoutSourceApps = false;
+      passNum = 0;
+      const callsBeforeRelTomb = wireCalls;
+      beforeOnPayloadHook = async () => {
+        await fx.hub.harness.commit(async (tx) => {
+          const p = await tx.doc(PersonalityDoc);
+          p.forgottenTerms = [{ term: "青松暗语99", normalized: "青松暗语99", addedAt: clockNow }];
+          p.revision++;
+        }, BG);
+      };
+      const relTombCancelled = await runBackstageReview(host, {
+        candidateKey: "r7-p202-rel-only-forgotten-before-onpayload",
+        track: "requested",
+        requested: true,
+        title: "完全不含遗忘词的用户载荷",
+        summary: "遗忘词仅存在于 relationship.md 系统提示词中",
+      });
+      expect(relTombCancelled).toMatchObject({
+        outcome: "cancelled",
+        outcomeReason: "forgotten_term_revoked",
+        llmCalls: 0,
+      });
+      expect(wireCalls).toBe(callsBeforeRelTomb); // 0 wire calls dispatched!
+      expect(seenSysPrompts.join("\n")).not.toContain("青松暗语99");
+
+      // (5) P2-03 (#2): `usedEvidenceSources` exports all bound + supplementary external sources with their verified `authEpoch` and `observedEpoch`!
+      queryWithoutSourceApps = true;
+      passNum = 0;
+      const hostWithSparkSupp = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        fetchAuthorizedEvidence: async () => ({
+          authorized: true,
+          items: [{ id: "spark-supp-1", sourceApp: "spark", summary: "Spark 补充确认邮件正文" }],
+        }),
+      });
+      const wakeWithSupp = await evaluateWakeViaBackstageReview(hostWithSparkSupp, {
+        candidateKey: "r7-p203-used-evidence-sources",
+        wakeId: "wake-used-ev-1",
+        track: "requested",
+        requested: true,
+        sourceApp: "lark:a",
+        title: "主事件飞书 + 补证 Spark",
+        summary: "验证 usedEvidenceSources 透传",
+        events: [{ id: "bound-lark-a", sourceApp: "lark", accountId: "a", summary: "飞书主事件" }],
+      });
+      expect(wakeWithSupp.reviewOutcome).toBe("publish_requested");
+      expect(wakeWithSupp.usedEvidenceSources).toEqual([
+        { sourceApp: "lark:a", authEpoch: expect.any(String), observedEpoch: expect.stringMatching(/^p\d+:o\d+$/) },
+        { sourceApp: "spark", authEpoch: expect.any(String), observedEpoch: expect.stringMatching(/^p\d+:o\d+$/) },
+      ]);
+      // And previously forgotten "青松暗语99" in relationship.md is ALSO stripped cleanly on fresh systemPrompt build!
+      expect(seenSysPrompts.at(-1)).not.toContain("青松暗语99");
     });
   });
 });

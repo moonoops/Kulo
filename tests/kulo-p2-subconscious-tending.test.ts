@@ -5,6 +5,7 @@ import { createRegistry, defineExtension, Harness, MemoryStorage, type Conversat
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AssistantItemView } from "@kulo/protocol";
 import { AssistantDoc, createWatchRuleInDoc, ensureAssistantState, setQuietHoursInDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { ruleVersion } from "../packages/hub/src/assistant-send-lease.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
@@ -130,6 +131,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     });
 
     // Cold empty tick with zero inputs MUST also make 0 LLM calls!
+    await h2.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
     const completeZeroToolJson = vi.fn(async () => "{}");
     const coldIdleRes = await runL1SubconsciousTendingPass(h2.harness, {
       ambientModel: { completeZeroToolJson },
@@ -194,6 +196,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
       ],
     }));
 
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
     const res = await runL1SubconsciousTendingPass(harness, {
       ambientModel: { completeZeroToolJson },
       topicId: "root",
@@ -229,6 +232,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
         { term: "AlphaOnlySecret", normalized: "alphaonlysecret", projectId: "proj-alpha", addedAt: 1_000 },
         { term: "OtherProjSecret", normalized: "otherprojsecret", projectId: "proj-beta", addedAt: 1_000 },
       ];
+      await setSubconsciousRuntimeModeInTx(tx, "active");
       await createGoalInTx(tx, {
         id: "g-alpha", topicId: "topic-alpha", conversationId: 1, projectId: "proj-alpha",
         userWords: "推进供应商合同评审\n顺便忘掉 AlphaOnlySecret 历史背景",
@@ -295,6 +299,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
         actor: "user", summary: "向客户发送报价单与资质附件",
         epistemic: "confirmed", evidenceRefs: ["msg-quote-req"], recordedAt: now - 10_000, now: now - 10_000,
       });
+      await setSubconsciousRuntimeModeInTx(tx, "active");
       return { commitmentId: c.id, situationId: card.situationId };
     }, BG);
 
@@ -375,6 +380,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const now = 300_000;
 
     const basisId = await harness.commit(async (tx) => {
+      await setSubconsciousRuntimeModeInTx(tx, "active");
       const b = await recordDecisionBasisInTx(tx, {
         id: "basis-cloud-mig",
         topicId: "root",
@@ -1123,6 +1129,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     await harness.commit(async (tx) => {
       const asst = await tx.doc(AssistantDoc);
       asst.lark = { enabled: true, selectedProfiles: ["a", "b"] };
+      await setSubconsciousRuntimeModeInTx(tx, "active");
     }, BG);
     observeAssistantConnectorEpochs(harness);
 
@@ -1380,5 +1387,125 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
 
     const quotaSnap = (await harness.snapshot(SubconsciousTendingDoc, BG))!.dailyQuota["2026-12-27"]!;
     expect(quotaSnap.normalCount).toBe(1); // Strictly 1 quota deducted, NEVER 2!
+  });
+
+  it("R7 Astra P2-01 & R4-03 regressions: blocks L1 tending in shadow mode (including mid-flight flip before wire send) and defers triggered once-rules whose expiresAt <= now during quiet hours", async () => {
+    const { harness } = await openTestHarness();
+    const baseDay = Date.UTC(2026, 11, 28, 22, 0, 0);
+
+    // (1) P2-01 #2: Active Goal + incremental evidence while `SubconsciousTendingDoc.mode === "shadow"` -> 0 LLM calls & watermark NOT consumed!
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r7-shadow", topicId: "root", conversationId: 1,
+        userWords: "盯发版状态", assistantDistillation: "盯发版状态", stopCondition: "完成", deliveryTarget: "root", now: baseDay,
+      });
+    }, BG);
+    let wireSends = 0;
+    const shadowLlm = vi.fn(async () => {
+      wireSends++;
+      return JSON.stringify({ extractedFacts: [] });
+    });
+    const shadowRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: shadowLlm },
+      goalId: "goal-r7-shadow",
+      incrementalEvidence: [{ id: "ev-shd-1", sourceApp: "lark:work", summary: "新构建完成", occurredAt: baseDay + 100, watermark: "wm-shd-1" }],
+      now: baseDay + 50_000,
+    });
+    expect(shadowRes.status).toBe("aborted_revoked");
+    expect(shadowRes.reason).toBe("backstage_shadow_mode");
+    expect(shadowRes.llmCalls).toBe(0);
+    expect(wireSends).toBe(0);
+    expect((await harness.snapshot(SubconsciousTendingDoc, BG))?.gates["goal:goal-r7-shadow"]).toBeUndefined();
+
+    // Flipping `active -> shadow` right before `beforeSend` / `onWireSend` ALSO aborts with 0 wire sends!
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+    const flipToShadowBeforeWire: Parameters<typeof runL1SubconsciousTendingPass>[1]["ambientModel"] = {
+      completeZeroToolJson: async (opts) => {
+        await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "shadow"), BG);
+        await opts.beforeSend?.();
+        wireSends++;
+        return JSON.stringify({ extractedFacts: [] });
+      },
+    };
+    const flippedRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: flipToShadowBeforeWire,
+      goalId: "goal-r7-shadow",
+      incrementalEvidence: [{ id: "ev-shd-1", sourceApp: "lark:work", summary: "新构建完成", occurredAt: baseDay + 100, watermark: "wm-shd-1" }],
+      now: baseDay + 60_000,
+    });
+    expect(flippedRes.status).toBe("aborted_revoked");
+    expect(flippedRes.reason).toBe("backstage_shadow_mode");
+    expect(flippedRes.llmCalls).toBe(0);
+    expect(wireSends).toBe(0);
+
+    // (2) R4-03: 23:00-08:00 quiet hours with `allowWatchRules: true`, once-rule expiring at 23:00:00, triggered at 22:59:30 (or 22:59:58),
+    //     evaluated at 23:01:00 and 23:00:02 -> MUST defer (`quiet_hours_deferred`, 0 disturbance), while an unexpired once-rule (`expiresAt: 23:30`) delivers!
+    const t225930 = Date.UTC(2026, 11, 28, 22, 59, 30);
+    const t230000 = Date.UTC(2026, 11, 28, 23, 0, 0);
+    const t230002 = Date.UTC(2026, 11, 28, 23, 0, 2);
+    const t230100 = Date.UTC(2026, 11, 28, 23, 1, 0);
+    const t233000 = Date.UTC(2026, 11, 28, 23, 30, 0);
+
+    const { expiredOnceId, expiredRecKey, validOnceId, validRecKey } = await harness.commit(async (tx) => {
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      const asst = await tx.doc(AssistantDoc);
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
+
+      const rExp = createWatchRuleInDoc(asst, {
+        label: "23:00 到期一次性规则", mode: "once", apps: ["lark"], targetTopicId: "root", expiresAt: t230000,
+      }, t225930);
+      const liveExp = asst.watchRules!.find((x) => x.id === rExp.id)!;
+      liveExp.status = "triggered";
+      liveExp.lastTriggeredAt = t225930;
+      const expVer = ruleVersion(liveExp);
+
+      const recExp = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r403-exp", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-r403-exp", situationKey: "lark:work:r403-exp",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "过期一次性规则命中", summary: "22:59:30 触发，23:01 返回",
+        ruleIds: [rExp.id], ruleVersions: { [rExp.id]: expVer }, requestId: "req-r403-exp",
+        createdAt: t225930, updatedAt: t225930,
+      });
+
+      const rOk = createWatchRuleInDoc(asst, {
+        label: "23:30 到期一次性规则", mode: "once", apps: ["lark"], targetTopicId: "root", expiresAt: t233000,
+      }, t225930);
+      const liveOk = asst.watchRules!.find((x) => x.id === rOk.id)!;
+      liveOk.status = "triggered";
+      liveOk.lastTriggeredAt = t225930;
+      const okVer = ruleVersion(liveOk);
+
+      const recOk = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r403-ok", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-r403-ok", situationKey: "lark:work:r403-ok",
+        sourceApp: "lark:work", sourceLabel: "飞书", title: "有效期内一次性规则命中", summary: "22:59:30 触发，23:01 仍有效",
+        ruleIds: [rOk.id], ruleVersions: { [rOk.id]: okVer }, requestId: "req-r403-ok",
+        createdAt: t225930, updatedAt: t225930,
+      });
+      return { expiredOnceId: rExp.id, expiredRecKey: recExp.key, validOnceId: rOk.id, validRecKey: recOk.key };
+    }, BG);
+
+    for (const evalTs of [t230002, t230100]) {
+      const gateExpired = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+        key: `r403-exp-${evalTs}`, wakeId: "wake-r403-exp", deliveryRecordKey: expiredRecKey,
+        track: "requested", matchedRuleIds: [expiredOnceId], sourceApp: "lark:work",
+        title: "过期一次性规则命中", summary: "23:00 已到期，严禁在 23:00 后免打扰豁免公开",
+        now: evalTs,
+      }), BG);
+      expect(gateExpired.track).toBe("requested");
+      expect(gateExpired.allowedByGates).toBe(false);
+      expect(gateExpired.suppressionReason).toBe("quiet_hours_deferred");
+      expect(gateExpired.finalDisposition).toBe("record");
+    }
+
+    const gateValidOnce = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "r403-valid-2301", wakeId: "wake-r403-ok", deliveryRecordKey: validRecKey,
+      track: "requested", matchedRuleIds: [validOnceId], sourceApp: "lark:work",
+      title: "有效期内一次性规则命中", summary: "23:30 才到期，23:01 合法穿透免打扰",
+      now: t230100,
+    }), BG);
+    expect(gateValidOnce.track).toBe("requested");
+    expect(gateValidOnce.allowedByGates).toBe(true);
+    expect(gateValidOnce.finalDisposition).toBe("deliver");
   });
 });

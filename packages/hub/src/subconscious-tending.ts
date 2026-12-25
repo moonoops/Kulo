@@ -3,6 +3,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { defineDoc, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
+import { hasAuthorizedQuietExemptRecordedRule, isLiveWatchRuleQuietExemptAuthorized, ruleVersion } from "./assistant-send-lease.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, isSparkAppId, type AssistantDurableState } from "./assistant-state.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext } from "./identity-files.js";
@@ -403,6 +404,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   const pre = await harness.commit(async (tx) => {
     const { stateDoc, asstDoc, continuityDoc, tendingDoc } = await loadTendingDocsInTx(tx);
     observeAssistantConnectorEpochs(harness, asstDoc);
+    if (tendingDoc.mode !== "active" || input.mode === "shadow") return { kind: "revoked" as const, reason: "backstage_shadow_mode" };
     if (input.goalId && (!continuityDoc.goals[input.goalId] || continuityDoc.goals[input.goalId]!.status === "cancelled")) return { kind: "revoked" as const, reason: "goal_cancelled" };
     const workPack = await assembleBoundedWorkPackInTx(tx, { ...input, now: startNow }, harness), preExistedGate = Boolean(tendingDoc.gates[workPack.gateKey]);
     const authOk = checkAuthLive(workPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
@@ -431,10 +433,11 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
     const doc = await tx.doc(SubconsciousTendingDoc); ensureSubconsciousTendingState(doc); cleanupGateStageInDoc(doc, clearStaged);
   }, ctx).catch(() => {});
   const refreshed = await harness.commit(async (tx) => {
-    const { stateDoc, asstDoc, continuityDoc, personalDoc } = await loadTendingDocsInTx(tx);
+    const { stateDoc, asstDoc, continuityDoc, personalDoc, tendingDoc } = await loadTendingDocsInTx(tx);
+    if (tendingDoc.mode !== "active" || input.mode === "shadow") return { kind: "revoked" as const, reason: "backstage_shadow_mode" };
     const preSendAuth = checkAuthLive(pre.workPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
     if (!preSendAuth.ok) return { kind: "revoked" as const, reason: preSendAuth.reason };
-    const termsNow = forgottenForScope(personalDoc, pre.workPack.projectId, "relationship");
+    const termsNow = [...forgottenForScope(personalDoc, pre.workPack.projectId, "relationship"), ...forgottenForScope(personalDoc, pre.workPack.projectId)];
     if (pre.workPack.incrementalEvidence.some((ev) => hasForgotten(`${ev.title ?? ""}\n${ev.sender ?? ""}\n${ev.sourceLabel ?? ""}\n${ev.summary}`, termsNow))) return { kind: "revoked" as const, reason: "forgotten_term_revoked" };
     const freshPack = await assembleBoundedWorkPackInTx(tx, { ...input, incrementalEvidence: pre.workPack.incrementalEvidence, now: startNow }, harness);
     const freshAuth = checkAuthLive(freshPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
@@ -448,19 +451,18 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   const beforeSend = async () => {
     if (input.signal?.aborted) { beforeSendAbortedReason = "signal_aborted"; throw new Error("signal_aborted"); }
     if (input.isForegroundBusy?.()) { beforeSendAbortedReason = "foreground_busy"; throw new Error("foreground_busy"); }
-    const [bState, bAsst, bCont, bPersonal] = await Promise.all([harness.snapshot(KuloStateDoc, ctx), harness.snapshot(AssistantDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(PersonalityDoc, ctx)]);
-    if (bState && bAsst && bCont) {
-      for (const snap of [pre.workPack.authSnapshot, activeWorkPack.authSnapshot]) {
-        const liveAuth = checkAuthLive(snap, bState, bAsst, bCont, harness);
-        if (!liveAuth.ok) { beforeSendAbortedReason = liveAuth.reason; throw new Error(liveAuth.reason); }
-      }
+    const [bState, bAsst, bCont, bPersonal, bTending] = await Promise.all([harness.snapshot(KuloStateDoc, ctx), harness.snapshot(AssistantDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(PersonalityDoc, ctx), harness.snapshot(SubconsciousTendingDoc, ctx)]);
+    if (bTending?.mode !== "active" || input.mode === "shadow") { beforeSendAbortedReason = "backstage_shadow_mode"; throw new Error("backstage_shadow_mode"); }
+    if (bState && bAsst && bCont) for (const snap of [pre.workPack.authSnapshot, activeWorkPack.authSnapshot]) {
+      const liveAuth = checkAuthLive(snap, bState, bAsst, bCont, harness);
+      if (!liveAuth.ok) { beforeSendAbortedReason = liveAuth.reason; throw new Error(liveAuth.reason); }
     }
-    const liveTerms = forgottenForScope(bPersonal, activeWorkPack.projectId, "relationship");
-    if (liveTerms.length && hasForgotten(serializedPayload, liveTerms)) { beforeSendAbortedReason = "forgotten_term_revoked"; throw new Error("forgotten_term_revoked"); }
+    const liveTerms = [...forgottenForScope(bPersonal, activeWorkPack.projectId, "relationship"), ...forgottenForScope(bPersonal, activeWorkPack.projectId)];
+    if (liveTerms.length && (hasForgotten(L1_PROMPT, liveTerms) || hasForgotten(serializedPayload, liveTerms))) { beforeSendAbortedReason = "forgotten_term_revoked"; throw new Error("forgotten_term_revoked"); }
   };
   try {
     rawText = await input.ambientModel.completeZeroToolJson({
-      systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend, userContent: serializedPayload,
+      systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend, onWireSend: beforeSend, userContent: serializedPayload,
       onModelResolved: (v) => { modelId = v; }, onUsage: (tok, cost) => { totalTokens = tok; costUSD = cost; },
     });
   } catch (err) {
@@ -525,6 +527,7 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   const rawCandidates = Array.isArray(parsed.candidates) ? parsed.candidates : [];
   return harness.commit(async (tx) => {
     const { stateDoc, asstDoc, continuityDoc, tendingDoc, personalDoc } = await loadTendingDocsInTx(tx), settleNow = input.now ?? Date.now();
+    if (tendingDoc.mode !== "active" || input.mode === "shadow") { cleanupGateStageInDoc(tendingDoc, true); return empty("aborted_revoked", { reason: "backstage_shadow_mode", llmCalls: 1, discardedInFlight: true }); }
     const postAuth = input.signal?.aborted
       ? { ok: false as const, reason: "signal_aborted" }
       : checkAuthLive(pre.workPack.authSnapshot, stateDoc, asstDoc, continuityDoc, harness);
@@ -584,9 +587,6 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
     for (let i = 0; i < candidateQueue.length; i++) {
       evaluatedCandidates.push(await evaluateUnrequestedDeliveryGateInTx(tx, { ...candidateQueue[i]!, mode: input.mode, executeHandoff: input.executeHandoff, proactivePreferencesText: input.proactivePreferencesText, identityDir: input.identityDir, timezone: input.timezone, redact: input.redact, now: settleNow, telemetry: i === 0 ? { backend: input.backendLabel ?? "ambient-l1", modelId, coldStart: input.coldStart, latencyMs, totalTokens, costUSD } : undefined }));
     }
-    if (!candidateQueue.length && (input.mode ?? tendingDoc.mode) === "shadow") {
-      pushShadowLog(tendingDoc, { candidateKey: `quiet-pass:${wp.gateKey}`, backend: input.backendLabel ?? "ambient-l1", modelId, coldStart: input.coldStart, latencyMs, totalTokens, costUSD, track: "unrequested", wouldDeliver: false, wouldDisposition: "record", suppressionReason: "no_proactive_candidate", at: settleNow });
-    }
     tendingDoc.revision++;
     return { status: "completed" as const, llmCalls: 1, gateInputsFingerprint: pre.staged.gateInputsFingerprint, stageId: pre.staged.stageId, watermarkCommitted, coverage: wp.coverage, coverageGapNote: wp.coverageGapNote, workPack: wp, extractedFacts: safeFacts, partialProposals: safeProposals, challengedDecisionBases, evaluatedCandidates, rejectedItems };
   }, ctx);
@@ -598,10 +598,9 @@ function pushShadowLog(doc: SubconsciousTendingDurableState, entry: Omit<Subcons
 }
 function isLiveWatchRuleValid(asstDoc: Readonly<AssistantDurableState>, rid: string, topicId: string, now: number): boolean {
   const r = asstDoc.watchRules?.find((x) => x.id === rid);
-  if (!r || r.plan?.cancelledAt || r.plan?.pauseReason) return false;
-  if (r.targetTopicId && r.targetTopicId !== topicId) return false;
-  if (r.status === "triggered" && r.lastTriggeredAt !== undefined && (r.expiresAt === undefined || r.lastTriggeredAt <= r.expiresAt)) return true;
-  return r.status === "active" && (r.expiresAt === undefined || now <= r.expiresAt);
+  if (!r || (r.targetTopicId ?? "root") !== topicId || r.plan?.cancelledAt || r.plan?.pauseReason || r.status === "paused") return false;
+  if (r.status === "triggered") return (r.mode === "once" || r.expiresAt !== undefined) && !(r.expiresAt !== undefined && r.mode === "once" && (r.lastTriggeredAt ?? 0) > r.expiresAt) && (r.mode === "once" || r.expiresAt === undefined || r.expiresAt > now);
+  return r.status === "active" && (r.expiresAt === undefined || r.expiresAt > now);
 }
 function parseValidPubRef(pubRef: string | undefined, expectedConvId?: number): { cid: number; eid: number; normalized: string } | null {
   const m = typeof pubRef === "string" ? /^pub:(\d+):(\d+)$/.exec(pubRef.trim()) : null;
@@ -789,7 +788,9 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
     }
   } else {
     quotaSnapshot = { dayKey, timeSensitive: Boolean(candidate.timeSensitive), usedBefore: 0, limit: 0, exempt: true };
-    const allowWatchBypass = asstDoc.quietHours?.allowWatchRules === true && explicitMatchedRuleIds.length > 0;
+    const allowWatchBypass = asstDoc.quietHours?.allowWatchRules === true && explicitMatchedRuleIds.length > 0 && (linkedDelivery
+      ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linkedDelivery, topicId, now) && explicitMatchedRuleIds.some((rid) => isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, { ruleId: rid, topicId, now, recordedVersion: linkedDelivery.ruleVersions?.[rid] }))
+      : !candidate.privateHealth && !candidate.privateContext && !(candidate.sourceApp && isHealthAppId(candidate.sourceApp)) && explicitMatchedRuleIds.some((rid) => { const r = asstDoc.watchRules?.find((x) => x.id === rid); return Boolean(r && isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, { ruleId: rid, topicId, now, recordedVersion: ruleVersion(r) })); }));
     const ok = !srcOff && prefEval.allowed && !(inQuietHours && !allowWatchBypass);
     const detail = srcOff ? `connector_disabled:${candidate.sourceApp}` : !prefEval.allowed ? (prefEval.reason ?? prefEval.action) : ok ? "requested_exempt_quota" : "quiet_hours_deferred";
     gates.push({ gate: "proactive_preferences", passed: ok, detail });
