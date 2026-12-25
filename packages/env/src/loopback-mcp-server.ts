@@ -466,7 +466,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Check-ins, watches, quiet hours, ongoing plans & root proactive prefs. skip/move: plan_version,expected_at,next_at(ms). plan_*: id|plan_json. prefs_read/prefs_write(content|backup_id,summary,directory_revision,expected_sha256).", O({
+  kulo_schedule: T("kulo_schedule", "Check-ins, watches, quiet hours, ongoing plans & root prefs. skip/move: plan_version,expected_at,next_at(ms). plan_*: id|plan_json. prefs_read/prefs_write(content|backup_id,summary,directory_revision,expected_sha256).", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
@@ -474,6 +474,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     ]),
     id: S(256), plan_json: S(30_000),
     content: S(16_000, 0), summary: S(256), directory_revision: I(0, Number.MAX_SAFE_INTEGER), expected_sha256: S(128), backup_id: S(256),
+    expected_preferences_revision: I(0, Number.MAX_SAFE_INTEGER),
     plan_version: I(1, Number.MAX_SAFE_INTEGER), expected_at: I(1, Number.MAX_SAFE_INTEGER), next_at: I(1, Number.MAX_SAFE_INTEGER),
     checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(), delivery: E(["always", "lark_changes"]),
     sources: A(E(["lark", "spark", "home-assistant", "macos-notifications"]), 4), preference_ids: A(S(128), 16),
@@ -685,7 +686,7 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
     }
     if (
       value.content !== undefined || value.summary !== undefined || value.directory_revision !== undefined
-      || value.expected_sha256 !== undefined || value.backup_id !== undefined
+      || value.expected_sha256 !== undefined || value.backup_id !== undefined || value.expected_preferences_revision !== undefined
     ) {
       return false;
     }

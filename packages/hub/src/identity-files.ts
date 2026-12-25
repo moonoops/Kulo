@@ -688,6 +688,9 @@ export function hasExplicitProactivePreferenceIntent(rawText: string, _action: "
     .replace(/(?:^|\n)\s*>[^\n]*/g, " ")
     .trim();
   if (!clean) return false;
+  if (/(?:不要|别|不用|无需|禁止|\b(?:do not|don't|never)\b)\s*(?:改|修改|更新|动|调整|写入|回滚|\b(?:change|update|modify|edit|write|touch)\b).{0,12}(?:偏好|免打扰|静默|勿扰|提醒设置|preferences?|quiet\s+hours?|\bdnd\b)/iu.test(clean)) {
+    return false;
+  }
   return (
     /(?:免打扰|静默时段|静默免打扰|安静时段|勿扰|退订|打扰偏好|提醒偏好|主动提醒偏好|打扰边界)/iu.test(clean)
     || /(?:别(?:再)?|不要(?:再)?|不用(?:再)?|不再|停止|取消|关闭|暂停|恢复|开启|打开|加上|加入|设为|设置|改成|修改|调整|记录|记住|更新).{0,20}(?:主动)?(?:提醒|打扰|通知|推送|早报|晨报|静音|免打扰|静默|偏好)/iu.test(clean)

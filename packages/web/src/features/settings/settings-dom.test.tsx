@@ -595,7 +595,7 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
 
       await mount(<IdentityModule settings={settings} onSettingsUpdated={vi.fn()} />);
       const tabs = qa('[role="tab"]');
-      expect(tabs.map((el) => el.textContent?.trim())).toEqual(["身份约定", "协作关系", "长期记忆", "近期工作"]);
+      expect(tabs.map((el) => el.textContent?.trim())).toEqual(["身份约定", "协作关系", "主动提醒偏好", "长期记忆", "近期工作"]);
 
       await click("长期记忆", '[role="tab"]');
       expect(named("长期记忆", '[role="tab"]').getAttribute("aria-selected")).toBe("true");

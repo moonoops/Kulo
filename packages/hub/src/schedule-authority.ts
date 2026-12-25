@@ -388,6 +388,7 @@ export function hasExplicitProactivePreferenceWriteIntent(rawText: string): bool
   }
   return /(?:免打扰|勿扰|静默(?:时段|期|偏好|设置|时间)?|安静时段|主动提醒偏好|提醒偏好|通知偏好|打扰偏好|proactive[- ]preferences(?:\.md)?|(?:proactive|reminder|notification)\s+preferences?|quiet\s+hours?|do\s+not\s+disturb|\bdnd\b)/iu.test(clean)
     || /(?:以后|之后|今后|再也|从现在起)?\s*(?:别(?:再)?|不要(?:再)?|不再|暂停|关闭|取消|停止|开启|打开|恢复|退订|屏蔽).{0,18}(?:主动|自发)?(?:提醒|打扰|推送|通知|早报|晨报)/iu.test(clean)
+    || /(?:\d{1,2}\s*(?:[:：]\d{2}|点|时)).{0,20}(?:别打扰|不要打扰|别提醒|不要提醒|免打扰|静默|勿扰|留到早)/iu.test(clean)
     || /(?:早报|晨报|morning\s+brief(?:ing)?s?).{0,12}(?:关闭|取消|不要|停止|别发|暂停|开启|恢复|disable|enable|turn\s+off|turn\s+on|stop|pause)/iu.test(clean)
     || /(?:回滚|恢复|撤回|还原).{0,16}(?:偏好|免打扰|静默|提醒|设置)|(?:roll\s*back|restore|revert).{0,24}(?:preferences?|quiet\s+hours?|reminders?)/iu.test(clean)
     || /\b(?:mute|unsubscribe|stop\s+reminding|don't\s+remind|do\s+not\s+remind|no\s+(?:more\s+)?(?:proactive\s+)?reminders?|disable\s+(?:all\s+)?(?:proactive|unrequested|morning))\b/iu.test(clean);
@@ -563,7 +564,7 @@ export function resolveValidAttachNextTopic(
 }
 
 export function verifyAttributedPublicationPayload(opts: {
-  data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number;
+  data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number; baselineEntryId?: number;
   expKey?: string; expObl?: string; expWake?: string; expReq?: string; commitmentId?: string; floorAt: number;
 }): boolean {
   const meta = asRecord(opts.data);
@@ -583,8 +584,9 @@ export function verifyAttributedPublicationPayload(opts: {
   );
   if (!explicitMatch) {
     if (opts.wakeEntryId !== undefined && opts.entryId <= opts.wakeEntryId) return false;
+    if (opts.baselineEntryId !== undefined && opts.entryId <= opts.baselineEntryId) return false;
     const pubAt = typeof opts.data.createdAt === "number" && Number.isFinite(opts.data.createdAt) ? opts.data.createdAt : undefined;
-    if (opts.floorAt > 0 && (pubAt === undefined || pubAt < opts.floorAt)) return false;
+    if (opts.floorAt > 0 && (pubAt !== undefined ? pubAt < opts.floorAt : opts.baselineEntryId === undefined)) return false;
   }
   return true;
 }

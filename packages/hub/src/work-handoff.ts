@@ -409,13 +409,16 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
         ? proactiveDeliveryKey(logicalWakeId, targetTopicId, input.generation) : undefined);
 
   const existingDelivery = reusableKey ? deliveryDoc.records[reusableKey] : undefined;
-  const floorAt = Math.max(existingDelivery?.createdAt ?? 0, ...scopedCommitments.map((c) => c.recordedAt || 0));
+  const floorCands = [existingDelivery?.createdAt, ...scopedCommitments.map((c) => c.recordedAt)].filter((v): v is number => typeof v === "number" && v > 0);
+  const baseCands = [existingDelivery?.baselineEntryId, ...scopedCommitments.map((c) => c.baselineEntryId)].filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+  const minCreatedAt = floorCands.length ? Math.min(...floorCands) : undefined;
+  const baselineEntryId = baseCands.length ? Math.min(...baseCands) : undefined;
   const isRealPublished = await verifyRealPublicationOrReceiptInTx(tx, {
     conversationId, targetTopicId, publicationRef: pubRef, deliveryRecord: existingDelivery,
     deliveryKey: existingDelivery?.key ?? input.deliveryKey, obligationId: input.obligationId ?? existingDelivery?.obligationId,
     wakeId: logicalWakeId, requestId: input.requestId ?? existingDelivery?.requestId,
     commitmentId: input.commitmentId ?? (scopedCommitments.length === 1 ? scopedCommitments[0]!.id : undefined),
-    minCreatedAt: floorAt > 0 ? floorAt : undefined, claim: true,
+    minCreatedAt, baselineEntryId, claim: true,
   });
   if (!isRealPublished && track === "unrequested" && !effectivePreExistingOwed) {
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
@@ -442,7 +445,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   let deliveryRecord = reusableKey ? deliveryDoc.records[reusableKey]! : await admitProactiveDeliveryInTx(tx, {
     wakeId: logicalWakeId, target: targetTopicId, conversationId,
     generation: input.generation ?? await allocateProactiveGenerationInTx(tx, logicalWakeId, targetTopicId),
-    obligationId: input.obligationId, sourceEventIds: input.sourceEventIds,
+    obligationId: input.obligationId, baselineEntryId, sourceEventIds: input.sourceEventIds,
     track, situationId: input.situationId ?? input.key, situationKey: input.situationKey ?? input.key,
     sourceApp: input.sourceApp ?? "kulo:handoff", sourceLabel: input.sourceLabel ?? "Kulo",
     title: sanitizeText(input.title ?? input.key, 160, input.redact), summary: safeSummary,

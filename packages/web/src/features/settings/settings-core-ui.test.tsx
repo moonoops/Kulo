@@ -132,7 +132,8 @@ describe("settings controls and layout accessibility", () => {
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
     expect(identity).toContain("启用记忆");
-    cnt(identity, /data-inert="true"/g, 3);
+    expect(identity).toContain("主动提醒偏好");
+    cnt(identity, /data-inert="true"/g, 4);
 
     for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 3], [true, 14, 3], [false, 30, 2]] as const) {
       const s = makeSettings({

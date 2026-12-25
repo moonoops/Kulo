@@ -719,7 +719,9 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         };
       },
       writeProactivePreferences: async (req) => {
-        const saved = await mutateProactivePreferencesWithRevision(harness, identityFiles, req, BG);
+        const saved = await mutateProactivePreferencesWithRevision(
+          harness, identityFiles, { ...req, userEntryId: req.sourceEntryId }, BG,
+        );
         return {
           file: saved.file,
           version: saved.version,

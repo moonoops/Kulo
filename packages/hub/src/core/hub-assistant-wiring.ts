@@ -223,6 +223,21 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   };
   const getProactivePreferencesText = () =>
     p.identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""), () => undefined);
+  p.identityFiles.setOnProactivePreferencesChange(async (info) => {
+    if (_rt.closed) return;
+    await harness.commit(async (tx) => {
+      const cont = await tx.doc(WorkContinuityDoc);
+      ensureWorkContinuityState(cont);
+      if (info.revision > (cont.proactivePreferencesRevision ?? 0)) {
+        cont.proactivePreferencesRevision = info.revision;
+        cont.proactivePreferencesSnapshot = info.content;
+        cont.revision++;
+      } else if (cont.proactivePreferencesSnapshot !== info.content) {
+        cont.proactivePreferencesSnapshot = info.content;
+        cont.revision++;
+      }
+    }, BG).catch(() => {});
+  });
   let verifyHealthSourceEvents: ((
     ids: readonly string[],
     versions?: Readonly<Record<string, string>>,

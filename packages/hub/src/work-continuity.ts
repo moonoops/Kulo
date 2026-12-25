@@ -10,17 +10,15 @@ import { evaluateProactivePreferencesText, getObservedProactivePreferencesRevisi
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
-import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord } from "./proactive-delivery.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, verifyRealPublicationOrReceiptInTx, type ProactiveDeliveryRecord } from "./proactive-delivery.js";
 import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
 import { KuloMainCheckinsDoc } from "./recurring-calendar.js";
 import { computeWorkTargetAuthEpoch, detectAutomaticTurnFromDescendingEntries, extractUserEntryPlainText, isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState, scheduleAuthorityDenied, type ScheduleCaller, type WorkAuthorityGrant } from "./schedule-authority.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
-import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
+import { KuloUserEntry } from "./ui-cards.js";
 import { appendGoalCheckpointInDoc, applyGoalAuthorityGrantInDoc, authorizeControlCheckBackInDocs, authorizeCreateGoalInDocs, authorizeScheduleCheckBackInDocs, buildAuthorizedAgendaFromDocs, bumpProactivePreferencesRevisionInDoc, claimCheckBackInDoc, cloneContinuity as clone, completeCheckBackInDoc, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState, isCommitmentOwed, notifyCheckBackScheduleChanged, recordDecisionBasisInDoc, recordWorkCommitmentInDoc, recoverCheckBacksInDoc, reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc, scheduleCheckBackInDoc, updateGoalStatusInDoc, WorkContinuityDoc, type AuthorizedAgendaView, type CheckBackClaimant, type CheckBackRecord, type CheckBackScheduleListener, type ClaimCheckBackResult, type CreateGoalInput, type DecisionBasisRecord, type GoalRecord, type GoalStatus, type QueryAuthorizedAgendaOptions, type RecordDecisionBasisInput, type RecordWorkCommitmentInput, type ScheduleCheckBackInput, type WorkCommitmentRecord, type WorkCommitmentStatus } from "./work-continuity-doc.js";
 import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, resolveProactivePreferencesTextInTx, WorkHandoffDoc } from "./work-handoff.js";
 export * from "./work-continuity-doc.js";
-
-const PUB_REF_RE = /^pub:([1-9]\d*):([1-9]\d*)$/;
 
 export const createGoalInTx = async (tx: Tx, input: CreateGoalInput): Promise<GoalRecord> =>
   createGoalInDoc(await tx.doc(WorkContinuityDoc), await tx.doc(KuloStateDoc), await tx.doc(AssistantDoc), input);
@@ -56,14 +54,12 @@ export const reviewDecisionBasisInTx = async (
 ): Promise<{ previous: DecisionBasisRecord; replacement?: DecisionBasisRecord }> =>
   reviewDecisionBasisInDoc(await tx.doc(WorkContinuityDoc), input);
 
-export const recordWorkCommitmentInTx = async (tx: Tx, input: RecordWorkCommitmentInput): Promise<WorkCommitmentRecord> =>
-  recordWorkCommitmentInDoc(await tx.doc(WorkContinuityDoc), input);
-
-async function isVerifiedPublicationRefInTx(tx: Tx, conversationId: number, ref: string | undefined): Promise<boolean> {
-  const m = ref ? PUB_REF_RE.exec(ref.trim()) : null;
-  if (!m || Number(m[1]) !== conversationId) return false;
-  const entry = await tx.entry(Number(m[2]) as EntryId);
-  return Boolean(entry && Number(entry.conversationId) === conversationId && ContentPublicationEntry.is(entry));
+export async function recordWorkCommitmentInTx(tx: Tx, input: RecordWorkCommitmentInput): Promise<WorkCommitmentRecord> {
+  let baselineEntryId = input.baselineEntryId;
+  if (baselineEntryId === undefined && typeof tx.latestEntryId === "function" && input.conversationId > 0) {
+    try { baselineEntryId = Number((await tx.latestEntryId(input.conversationId as ConversationId)) ?? 0); } catch { baselineEntryId = undefined; }
+  }
+  return recordWorkCommitmentInDoc(await tx.doc(WorkContinuityDoc), { ...input, baselineEntryId });
 }
 
 export async function settleWorkCommitmentInTx(
@@ -75,7 +71,12 @@ export async function settleWorkCommitmentInTx(
   if (!rec) throw new KuloHttpError(404, "commitment_not_found", "承诺记录不存在。");
   const linked = rec.deliveryRecordKey ? deliveryDoc.records[rec.deliveryRecordKey] : undefined;
   if (rec.actor === "kulo" && input.status === "fulfilled") {
-    const pubOk = await isVerifiedPublicationRefInTx(tx, rec.conversationId, input.publicationRef ?? linked?.publicationRef);
+    const pubRef = input.publicationRef ?? linked?.publicationRef;
+    const pubOk = pubRef !== undefined && await verifyRealPublicationOrReceiptInTx(tx, {
+      conversationId: rec.conversationId, targetTopicId: rec.topicId, publicationRef: pubRef,
+      deliveryRecord: linked, deliveryKey: rec.deliveryRecordKey, commitmentId: rec.id,
+      minCreatedAt: rec.recordedAt, baselineEntryId: rec.baselineEntryId, claim: true, outcomeReason: input.outcomeReason,
+    });
     const notifOk = input.publicationRef === undefined && Boolean(
       linked && linked.conversationId === rec.conversationId && linked.reviewOutcome !== "cancelled"
       && !linked.notificationPending && typeof linked.notifiedAt === "number" && Number.isFinite(linked.notifiedAt) && linked.notifiedAt > 0,
@@ -376,7 +377,7 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
   }
   for (const rec of Object.values(deliveryDoc.records)) {
-    if (rec.deliveryStatus !== "deferred" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key)) continue;
+    if (rec.deliveryStatus !== "deferred" || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key)) continue;
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
@@ -455,7 +456,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
     dirty = true;
   }
   for (const rec of Object.values(deliveryDoc.records)) {
-    if (rec.deliveryStatus !== "deferred" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key) || (input.topicId && rec.target !== input.topicId)) continue;
+    if (rec.deliveryStatus !== "deferred" || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key) || (input.topicId && rec.target !== input.topicId)) continue;
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });

@@ -44,7 +44,7 @@ export interface ProactiveDeliveryRecord {
   isCritical?: boolean; privateContext?: boolean; skipAssistantCard?: boolean; preExistingOwed?: boolean;
   ruleIds: string[]; ruleVersions?: Record<string, string>; authEpoch?: string;
   sourceEventIds?: string[]; sourceEventVersions?: Record<string, string>; sourceEpochs?: Record<string, string>;
-  receiptKeys?: string[]; submissionId?: number; wakeEntryId?: number;
+  receiptKeys?: string[]; submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
   requestId: string; contextOnly?: boolean;
   reviewOutcome: BackstageReviewOutcome; disposition: HandoffDisposition; deliveryStatus: ProactiveDeliveryStatus;
   outcomeReason?: string; whyEvidence?: string; publicationRef?: string; compensatedAt?: number;
@@ -178,18 +178,25 @@ export async function admitProactiveDeliveryInTx(
     const out = m ? Object.fromEntries(Object.entries(m).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)) : undefined;
     return out && Object.keys(out).length ? out : undefined;
   };
+  const supersededRecords = Object.values(doc.records)
+    .filter((p) => p.key !== key && p.supersededAt === undefined && resolveDeliveryObligationId(p) === obligationId
+      && (p.generation < input.generation || p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain"));
+  const supersededKeys = new Set(supersededRecords.map((p) => p.key));
+  let curLatestEid: number | undefined;
+  if (typeof tx.latestEntryId === "function" && input.conversationId > 0) {
+    try { curLatestEid = Number((await tx.latestEntryId(input.conversationId as ConversationId)) ?? 0); } catch { curLatestEid = undefined; }
+  }
+  const baseEids = [input.baselineEntryId, curLatestEid, ...supersededRecords.map((p) => p.baselineEntryId)]
+    .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
   const authEpoch = input.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.target, input.sourceApp);
   const record: ProactiveDeliveryRecord = compact({
     ...input, key, obligationId, ruleVersions, authEpoch,
+    baselineEntryId: baseEids.length ? Math.min(...baseEids) : undefined,
     sourceEventIds: cleanEventIds?.length ? cleanEventIds : undefined,
     sourceEventVersions: cleanMap(input.sourceEventVersions), sourceEpochs: cleanMap(input.sourceEpochs),
     reviewOutcome: input.reviewOutcome ?? "pending", disposition: input.disposition ?? "deliver",
     deliveryStatus: input.deliveryStatus ?? (input.track === "requested" ? "owed" : "none"),
   });
-  const supersededKeys = new Set(Object.values(doc.records)
-    .filter((p) => p.key !== key && p.supersededAt === undefined && resolveDeliveryObligationId(p) === obligationId
-      && (p.generation < input.generation || p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain"))
-    .map((p) => p.key));
   doc.records[key] = record;
   if (record.deliveryStatus === "published" && record.publicationRef) {
     (doc.claimedPublications ??= {})[record.publicationRef] = obligationId;
@@ -222,7 +229,7 @@ export async function verifyRealPublicationOrReceiptInTx(
   opts: {
     conversationId: number; targetTopicId?: string; publicationRef?: string;
     deliveryRecord?: Readonly<ProactiveDeliveryRecord>; deliveryKey?: string; obligationId?: string;
-    wakeId?: string; requestId?: string; commitmentId?: string; minCreatedAt?: number; claim?: boolean;
+    wakeId?: string; requestId?: string; commitmentId?: string; minCreatedAt?: number; baselineEntryId?: number; claim?: boolean;
     outcomeReason?: string; wakeEntryId?: number; notifiedAt?: number;
   },
 ): Promise<boolean> {
@@ -251,12 +258,14 @@ export async function verifyRealPublicationOrReceiptInTx(
     const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
     if (ContentPublicationEntry.is(entry)) {
       if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
-      const linkedFloor = Object.values(continuityDoc.commitments)
-        .filter((c) => (opts.commitmentId && c.id === opts.commitmentId) || (expKey && c.deliveryRecordKey === expKey))
-        .reduce((mx, c) => Math.max(mx, c.recordedAt || 0), 0);
+      const linked = Object.values(continuityDoc.commitments)
+        .filter((c) => (opts.commitmentId && c.id === opts.commitmentId) || (expKey && c.deliveryRecordKey === expKey));
+      const floorCands = [opts.minCreatedAt, rec?.createdAt, ...linked.map((c) => c.recordedAt)].filter((v): v is number => typeof v === "number" && v > 0);
+      const baseCands = [opts.baselineEntryId, rec?.baselineEntryId, ...linked.map((c) => c.baselineEntryId)].filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
       return verifyAttributedPublicationPayload({
         data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid,
-        expKey, expObl, expWake, expReq, commitmentId: opts.commitmentId, floorAt: Math.max(opts.minCreatedAt ?? 0, rec?.createdAt ?? 0, linkedFloor),
+        baselineEntryId: baseCands.length ? Math.min(...baseCands) : undefined,
+        expKey, expObl, expWake, expReq, commitmentId: opts.commitmentId, floorAt: floorCands.length ? Math.min(...floorCands) : 0,
       }) ? claimPub() : false;
     }
     return (opts.outcomeReason ?? rec?.outcomeReason) === "assistant_replied"

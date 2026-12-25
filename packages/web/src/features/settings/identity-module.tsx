@@ -14,8 +14,8 @@ import { SettingsList } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
 import { actionBtn } from "./settings-shared-utils";
 
-type View = "identity" | "relationship" | "memory" | "recent";
-type ChildKey = "identity" | "relationship" | "memory";
+type View = "identity" | "relationship" | "preferences" | "memory" | "recent";
+type ChildKey = "identity" | "relationship" | "preferences" | "memory";
 const conflictMsg = () => t("显示名称已被其他会话更新，本地修改已保留。", "The display name changed in another window. Your draft is preserved.");
 
 export function IdentityModule({
@@ -54,7 +54,7 @@ export function IdentityModule({
   const [flags, setFlags] = useState<{ d: Partial<Record<ChildKey, boolean>>; b: Partial<Record<ChildKey, boolean>> }>({ d: {}, b: {} });
   const handlers = useMemo(() => {
     const mk = (g: "d" | "b") => Object.fromEntries(
-      (["identity", "relationship", "memory"] as const).map((k) => [
+      (["identity", "relationship", "preferences", "memory"] as const).map((k) => [
         k, (v: boolean) => setFlags((c) => (Boolean(c[g][k]) === v ? c : { ...c, [g]: { ...c[g], [k]: v } })),
       ]),
     ) as Record<ChildKey, (v: boolean) => void>;
@@ -150,6 +150,14 @@ export function IdentityModule({
           directoryRevision={idBlock.directoryRevision} file="relationship.md" directSave onSaved={onSaved}
           refreshKey={p.snapshot?.relationshipStatus.lastUpdatedAt ?? undefined}
           onDirtyChange={handlers.dirty.relationship} onBusyChange={handlers.busy.relationship}
+        />
+      </div>
+    )],
+    ["preferences", t("主动提醒偏好", "Proactive preferences"), (
+      <div className="kulo-settings-form gap-7">
+        <IdentityDocumentEditor
+          directoryRevision={idBlock.directoryRevision} file="proactive-preferences.md" onSaved={onSaved}
+          onDirtyChange={handlers.dirty.preferences} onBusyChange={handlers.busy.preferences}
         />
       </div>
     )],

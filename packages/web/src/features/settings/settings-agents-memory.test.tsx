@@ -440,8 +440,8 @@ describe("built-in memory settings and IdentityModule", () => {
     has(panelHtml, ["记忆选项", "启用记忆", "清除记忆"], ["长期偏好", "还没有保存的偏好", "Hindsight"]);
 
     const idHtml = ssr(<IdentityModule settings={makeSettings()} onSettingsUpdated={noop} />);
-    has(idHtml, ["身份约定", "协作关系", "长期记忆", "近期工作", "记忆选项"], ["工作台名称", "Hindsight"]);
-    cnt(idHtml, /data-inert="true"/g, 3);
+    has(idHtml, ["身份约定", "协作关系", "主动提醒偏好", "长期记忆", "近期工作", "记忆选项"], ["工作台名称", "Hindsight"]);
+    cnt(idHtml, /data-inert="true"/g, 4);
     has(idHtml, [], ["自动更新协作关系", "更新间隔"]);
   });
 });

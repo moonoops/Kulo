@@ -47,7 +47,7 @@ export type WorkCommitmentStatus = "owed" | "deferred" | "fulfilled" | "cancelle
 export interface WorkCommitmentRecord {
   id: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
   actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
-  evidenceRefs: string[]; recordedAt: number; dueAt?: number;
+  evidenceRefs: string[]; recordedAt: number; baselineEntryId?: number; dueAt?: number;
   status: WorkCommitmentStatus; deliveryRecordKey?: string; updatedAt: number;
 }
 
@@ -91,7 +91,7 @@ export interface RecordDecisionBasisInput {
 export interface RecordWorkCommitmentInput {
   id?: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
   actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
-  evidenceRefs?: readonly string[]; recordedAt?: number; dueAt?: number; status?: WorkCommitmentStatus; deliveryRecordKey?: string; now?: number;
+  evidenceRefs?: readonly string[]; recordedAt?: number; baselineEntryId?: number; dueAt?: number; status?: WorkCommitmentStatus; deliveryRecordKey?: string; now?: number;
 }
 export interface ScheduleCheckBackInput {
   id?: string; goalId: string; ticketId?: string; topicId: string; conversationId: number;
@@ -477,7 +477,7 @@ export function recordWorkCommitmentInDoc(doc: WorkContinuityDurableState, input
     id, goalId: input.goalId?.trim() || undefined, topicId: reqContinuityText(input.topicId, "topicId", 128),
     conversationId: input.conversationId, ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     actor: input.actor, summary: reqContinuityText(input.summary, "summary", 1_000), epistemic: input.epistemic,
-    evidenceRefs, recordedAt, dueAt: input.dueAt, status: input.status ?? "owed", deliveryRecordKey: input.deliveryRecordKey?.trim() || undefined, updatedAt: now,
+    evidenceRefs, recordedAt, baselineEntryId: input.baselineEntryId, dueAt: input.dueAt, status: input.status ?? "owed", deliveryRecordKey: input.deliveryRecordKey?.trim() || undefined, updatedAt: now,
   });
   doc.commitments[id] = record; doc.revision++;
   pruneContinuityTerminalMap(doc.commitments, (c) => c.status === "fulfilled" || c.status === "cancelled");

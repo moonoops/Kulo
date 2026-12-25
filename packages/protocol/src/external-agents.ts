@@ -130,7 +130,7 @@ export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_connections", "kulo_web", "kulo_present",
 ] as const;
 // Rebuild old native sessions for scoped memory, schedule plan actions, and revised tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 9;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 10;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
