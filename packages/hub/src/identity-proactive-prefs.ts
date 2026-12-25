@@ -7,6 +7,17 @@ export const PROACTIVE_PREFERENCES_FILE = "proactive-preferences.md" as const;
 export const PROACTIVE_PREFERENCES_PENDING_FILE = ".proactive-preferences.pending.json" as const;
 export const MANAGED_IDENTITY_DIRECTORY_KEY = "managed:identity";
 
+export function buildPendingRecoveryReceiptKey(p: {
+  operation: "save" | "rollback";
+  directoryRevision: number;
+  expectedPreferencesRevision: number;
+  expectedSha256: string | null;
+  targetSha256: string | null;
+  opDigest: string;
+}): string {
+  return `pending-rec:${p.operation}:${p.directoryRevision}:${p.expectedPreferencesRevision}:${p.expectedSha256 ?? "null"}:${p.targetSha256 ?? "null"}:${p.opDigest}`;
+}
+
 export interface ProactivePreferenceCandidate {
   track?: "requested" | "unrequested"; isCritical?: boolean;
   kind?: "morning_brief" | "reminder" | "opportunity" | "decision_revision" | "watch_hit" | string;

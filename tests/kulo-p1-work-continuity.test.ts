@@ -48,7 +48,7 @@ import {
   verifyClaimedCheckBackBeforeDispatchInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import { createGuardedMainBrainScheduleDeps } from "../packages/hub/src/main-brain-tools.js";
-import { createIdentitySaveReview } from "../packages/web/src/identity-document-editor.tsx";
+import { createIdentitySaveReview, resolveStableIdentityCommandId } from "../packages/web/src/identity-document-editor.tsx";
 import {
   executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx, isOwnerWakeBackupFrozenInDocs,
   transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
@@ -3591,5 +3591,36 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     const partialCont = (await harness.snapshot(WorkContinuityDoc, BG))!;
     expect(isGoalBackupFrozen(partialCont, partialCont.goals["goal-p304"])).toBe(false);
     expect(isGoalBackupFrozen(partialCont, partialCont.goals["goal-p304-peer"])).toBe(true);
+  });
+
+  it("Gate 2-4 R8 MF-13: Web IdentityDocumentEditor caches a stable commandId across post-503 retries for the same (file, expectedVersion, draft) and rotates only on draft/target edit or completion", () => {
+    const cache: { current: { key: string; commandId: string } | null } = { current: null };
+    const expectedV0: P.IdentityVersion = { directoryRevision: 1, sha256: "a".repeat(64), preferencesRevision: 0 };
+    const draftA = "# 主动提醒偏好\n- 23:00-08:00 免打扰\n";
+    const draftB = "# 主动提醒偏好\n- 22:00-08:00 免打扰\n";
+
+    const cmd1 = resolveStableIdentityCommandId(cache, {
+      kind: "save", file: "proactive-preferences.md", expected: expectedV0, target: draftA,
+    });
+    expect(cmd1).toMatch(/^[0-9a-f-]{8,}|^web-/i);
+
+    // Retry after 503 with identical (file, expected, target) reuses the EXACT same commandId!
+    const cmdRetry = resolveStableIdentityCommandId(cache, {
+      kind: "save", file: "proactive-preferences.md", expected: { ...expectedV0 }, target: draftA,
+    });
+    expect(cmdRetry).toBe(cmd1);
+
+    // Editing draft content rotates to a new commandId!
+    const cmdEdited = resolveStableIdentityCommandId(cache, {
+      kind: "save", file: "proactive-preferences.md", expected: expectedV0, target: draftB,
+    });
+    expect(cmdEdited).not.toBe(cmd1);
+
+    // Clearing ref after successful save rotates even if same content is later saved again on a new version!
+    cache.current = null;
+    const cmdAfterSuccess = resolveStableIdentityCommandId(cache, {
+      kind: "save", file: "proactive-preferences.md", expected: { ...expectedV0, preferencesRevision: 1 }, target: draftB,
+    });
+    expect(cmdAfterSuccess).not.toBe(cmdEdited);
   });
 });
