@@ -25,7 +25,7 @@ import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
-import { readIdentityContext } from "./identity-files.js";
+import { isUneditedIdentityPlaceholder, readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice, type MainBrainToolScope } from "./main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { voiceFactContext } from "./voice-facts.js";
@@ -656,9 +656,13 @@ export function createMainBrainWiring(d: {
     listProjects: () => d.projects.list(BACKGROUND_CONTEXT),
     getIdentityDocuments: async projectId => {
       const docs = readIdentityContext(d.getIdentityDir());
-      const relationship = docs.find(doc => doc.file === "relationship.md");
-      if (relationship) relationship.text = relationshipForModel(relationship.text, await d.memory.getForgottenTerms(projectId, "relationship"));
-      return docs;
+      if (!docs.some(doc => doc.file === "relationship.md" || doc.file === "proactive-preferences.md")) return docs;
+      const terms = await d.memory.getForgottenTerms(projectId, "relationship");
+      return docs.flatMap(doc => {
+        if (doc.file !== "relationship.md" && doc.file !== "proactive-preferences.md") return [doc];
+        const filtered = relationshipForModel(doc.text, terms).trim();
+        return !filtered || isUneditedIdentityPlaceholder(doc.file, filtered) ? [] : [{ ...doc, text: filtered }];
+      });
     },
     getTopicMeta: async (tid) => (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[tid],
     materializeImageAttachments: (e, c, ids, ep, check, caps) => materializeImages(d.envManager, d.uploads, e, c, ids, ep, check, caps),

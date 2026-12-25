@@ -458,9 +458,10 @@ export function createOrchestratorToolsExtension(
       const topicId = state?.conversationToTopic?.[String(api.conversationId)];
       const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
       // Backup summaries can contain text since forgotten, even when listing documents.
+      const isPersonalDoc = !("files" in data) && (data.file === "relationship.md" || data.file === "proactive-preferences.md");
       const current = "files" in data
         ? { ...data, files: data.files.map(file => ({ ...file, lastBackup: null })) }
-        : { ...data, lastBackup: null, content: data.file !== "relationship.md" ? data.content
+        : { ...data, lastBackup: null, content: !isPersonalDoc ? data.content
           : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "" };
       const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose"]);
       return pretty(current, addTools.length ? { control: { addTools } } : undefined);

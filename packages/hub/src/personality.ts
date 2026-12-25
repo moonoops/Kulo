@@ -9,7 +9,7 @@ import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./memory-helpers.js";
-import { IDENTITY_AGREEMENT_FILE, type KuloIdentityFiles } from "./identity-files.js";
+import { IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 import { KuloStateDoc } from "./state.js";
 import { purgeWorkspaceMemory } from "./workspace-memory-state.js";
@@ -230,13 +230,20 @@ export class KuloPersonality {
   readIdentity(options?: { language?: KuloLanguage }): Promise<IdentityRead> {
     return this.#o.identityFiles.read(IDENTITY_AGREEMENT_FILE, options);
   }
-  async context(projectId?: string): Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }> {
-    const [identity, relationship] = await Promise.all([this.readIdentity(), this.#o.identityFiles.read("relationship.md")]);
-    const state = await this.#state();
-    return {
-      identityAgreement: identity.content, relationship: relationshipForModel(relationship.content, forgottenForScope(state, projectId, "relationship")),
+  async context(projectId?: string): Promise<{ identityAgreement: string; relationship: string; proactivePreferences?: string; recentWorkEnabled: boolean }> {
+    const [identity, relationship, proactivePrefs] = await Promise.all([
+      this.readIdentity(), this.#o.identityFiles.read("relationship.md"), this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE),
+    ]);
+    const state = await this.#state(), terms = forgottenForScope(state, projectId, "relationship");
+    const filteredPrefs = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, proactivePrefs.content)
+      ? "" : relationshipForModel(proactivePrefs.content, terms);
+    const cleanPrefs = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, filteredPrefs) ? "" : filteredPrefs.trim();
+    return compact({
+      identityAgreement: identity.content,
+      relationship: relationshipForModel(relationship.content, terms),
+      proactivePreferences: cleanPrefs || undefined,
       recentWorkEnabled: state.settings.recentWorkEnabled,
-    };
+    });
   }
   async proposeIdentity(content: string, summary: string): Promise<IdentityProposal> {
     content = validateText(content, "身份约定", 65_536);
@@ -291,7 +298,10 @@ export class KuloPersonality {
   async forgetFromRelationship(term: string, reason?: string): Promise<{ removedLines: number }> {
     // The tombstone masks current and future reads, even after a user rollback or a directory change.
     await this.addForgottenTerm(term, reason);
-    const current = await this.#o.identityFiles.read("relationship.md");
-    return { removedLines: current.exists ? stripForgottenLinesFromMarkdown(current.content, term).removedLines : 0 };
+    const [rel, prefs] = await Promise.all([this.#o.identityFiles.read("relationship.md"), this.#o.identityFiles.read(PROACTIVE_PREFERENCES_FILE)]);
+    return {
+      removedLines: (rel.exists ? stripForgottenLinesFromMarkdown(rel.content, term).removedLines : 0)
+        + (prefs.exists ? stripForgottenLinesFromMarkdown(prefs.content, term).removedLines : 0),
+    };
   }
 }

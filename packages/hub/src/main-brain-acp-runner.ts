@@ -550,13 +550,14 @@ export class MainBrainAcpRunner {
         !a.detached && !profile.scoped ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
-      const attachSnap = !a.detached && !a.isWake && !profile.scoped ? deliverySnap : undefined;
+      const isUiActionTurn = items.some((s) => s.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
+      const attachSnap = !a.detached && !a.isWake && !isUiActionTurn && !profile.scoped ? deliverySnap : undefined;
       const pendingAttach = attachSnap
         ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact)
         : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
-      const handoffSnap = !a.detached && !a.isWake ? await harness.snapshot(WorkHandoffDoc, BG).catch(() => undefined) : undefined;
+      const handoffSnap = !a.detached && !a.isWake && !isUiActionTurn ? await harness.snapshot(WorkHandoffDoc, BG).catch(() => undefined) : undefined;
       const pendingMailbox = handoffSnap
-        ? selectPendingDeferredMailbox(handoffSnap, cid, projectScope ?? null, this.#redact, profile.author?.id)
+        ? selectPendingDeferredMailbox(handoffSnap, cid, projectScope ?? null, this.#redact, profile.author?.id || "kulo")
         : { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));

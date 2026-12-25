@@ -1,12 +1,17 @@
+import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY, type ExternalAgentRunSnapshot } from "@kulo/protocol";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+  commitProactiveWakeFailureOrCompensation, reconcilePendingProactiveDeliveries,
+} from "../packages/hub/src/assistant-delivery.js";
 import { evaluateWatchRulesForEvents } from "../packages/hub/src/assistant-proactive.js";
 import {
-  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, setQuietHoursInDoc, upsertAssistantCardInDoc,
+  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, isAssistantSourceEnabled, setQuietHoursInDoc, upsertAssistantCardInDoc,
 } from "../packages/hub/src/assistant-state.js";
 import {
   evaluateProactivePreferencesText, IDENTITY_FILES, isUneditedIdentityPlaceholder,
@@ -15,9 +20,15 @@ import {
 } from "../packages/hub/src/identity-files.js";
 import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
 import { OngoingTasks } from "../packages/hub/src/ongoing-tasks.js";
-import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, proactiveDeliveryKey, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
+import { KuloPersonality } from "../packages/hub/src/personality.js";
+import {
+  admitProactiveDeliveryInTx, confirmProactiveNotificationInTx, ProactiveDeliveryDoc,
+  proactiveDeliveryKey, settleProactiveDeliveryInTx,
+} from "../packages/hub/src/proactive-delivery.js";
 import { buildMainBrainIdentityDelta, buildMainBrainSystemPromptAppend } from "../packages/hub/src/prompts/main-brain-acp.js";
+import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   appendGoalCheckpointInTx, claimCheckBack, claimCheckBackInTx, collectDueCheckBacksInTx,
@@ -31,8 +42,16 @@ import {
   executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx,
   transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
 } from "../packages/hub/src/work-handoff.js";
-import { makeAssistantEvent } from "./helpers/domain-fixtures.js";
-import { autoCleanup, registerCleanup, useTempDir, writeTree } from "./helpers/temp-env.js";
+import { makeAssistantEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { allToolResults, collectContextTools, createHubFixture, sendAndWait, textTurn, toolResultText, toolTurn } from "./helpers/hub-harness.js";
+import { autoCleanup, registerCleanup, stubEnv, useTempDir, waitFor, writeTree } from "./helpers/temp-env.js";
+
+beforeEach(() => {
+  const ex = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_ENV_TOKENS: "" });
+});
+afterEach(() => vi.restoreAllMocks());
 
 async function openHarness(dbPath?: string) {
   const storage = dbPath ? await openNodeSqliteStorage(dbPath) : new MemoryStorage();
@@ -47,9 +66,9 @@ function createOngoingHarness(harness: Harness, clock: { now: number }) {
     resolveConversation: async () => 1 as ConversationId,
     wakeCheckin: async () => ({ outcome: "silent_ok" }),
   });
-  registerCleanup(() => scheduler.stop());
+  registerCleanup(() => scheduler.close());
   const ongoing = new OngoingTasks({
-    harness, scheduler, canMutate: () => true, changed: async () => {},
+    harness, scheduler, now: () => clock.now, canMutate: () => true, changed: async () => {},
     redact: (t) => t, isRelayPending: () => false,
     workerTask: undefined as never,
     stopDeps: () => { throw new Error("unexpected ticket stop"); },
@@ -800,7 +819,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       owner: ownerGrant.ownerId, supervisors: ownerGrant.supervisors,
       generation: ownerGrant.generation, authEpoch: ownerGrant.authEpoch,
     });
-    // Explicit helper `syncGoalAuthorityFromGrantInTx` remains idempotently aligned with `WorkHandoffDoc.grants`.
+    // Explicit helper `syncGoalAuthorityFromGrantInTx` remains idempotently aligned with `WorkHandoffDoc.grants`,
+    // and monotonic generation CAS strictly rejects rolling back generation 2 -> generation 1 via a stale `supGrant`!
+    const staleRollback = await harness.commit((tx) => syncGoalAuthorityFromGrantInTx(tx, { grant: supGrant, now: now + 205 }), BG);
+    expect(staleRollback).toBeNull();
     const explicitResync = await harness.commit((tx) => syncGoalAuthorityFromGrantInTx(tx, { goalId: "goal-sync-1", now: now + 210 }), BG);
     expect(explicitResync).toMatchObject({
       owner: "kulo", supervisors: [], generation: 2, authEpoch: ownerGrant.authEpoch,
@@ -926,5 +948,230 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(finalCont.commitments["commit-by-dkey"]!.status).toBe("fulfilled");
     expect(finalDeliv.records[admittedDeliver.deliveryRecord!.key]!.deliveryStatus).toBe("published");
     expect(finalDeliv.records[sharedDeliveryKey]!.deliveryStatus).toBe("published");
+
+    // Subsequent `record` on an already-`published` delivery MUST NEVER regress `published` back to `owed`!
+    await executeWorkHandoff(harness, {
+      disposition: "record", key: "post-pub-maint", deliveryKey: sharedDeliveryKey,
+      summary: "发布后归档日志不应回滚终态", now: now + 700,
+    }, BG);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[sharedDeliveryKey]!.deliveryStatus).toBe("published");
+  });
+
+  it("Gate 2 MF-1 & SF-1: protects Quiet Hours deferred finite-watch & unpublished deliver obligations from pruning and wake-reconcile cancellation, and filters archived/rotated check_backs", async () => {
+    const { harness } = await openHarness();
+    const quietHitTs = Date.UTC(2026, 11, 25, 1, 30, 0);
+    const awakeTs = Date.UTC(2026, 11, 25, 8, 10, 0);
+
+    // macOS notifications (`asst.enabled`) are OFF while Lark & Spark connectors are ON!
+    const { onceId, windowId } = await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      st.activeRootConversationId = 1;
+      st.topics = {
+        root: { id: "root", conversationId: 1, title: "主对话", createdAt: quietHitTs, updatedAt: quietHitTs },
+        "topic-watch": { id: "topic-watch", conversationId: 15, title: "监控话题", createdAt: quietHitTs, updatedAt: quietHitTs },
+      };
+      st.conversationToTopic = { "1": "root", "15": "topic-watch" };
+      asst.enabled = false;
+      asst.lark = { enabled: true, selectedProfiles: [] };
+      asst.spark = { enabled: true };
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      const onceRule = createWatchRuleInDoc(asst, {
+        label: "夜间审批通过提醒", mode: "once", apps: ["lark"], keywords: ["approved"],
+        targetTopicId: "topic-watch", expiresAt: Date.UTC(2026, 11, 25, 4, 0, 0),
+      }, quietHitTs - 60_000);
+      const windowRule = createWatchRuleInDoc(asst, {
+        label: "邮件窗口截止提醒", mode: "continuous", apps: ["spark"], keywords: ["invoice"],
+        targetTopicId: "topic-watch", expiresAt: quietHitTs,
+      }, quietHitTs - 60_000);
+      return { onceId: onceRule.id, windowId: windowRule.id };
+    }, BG);
+
+    const asstSnap0 = await harness.snapshot(AssistantDoc, BG);
+    expect(isAssistantSourceEnabled(asstSnap0, "lark")).toBe(true);
+    expect(isAssistantSourceEnabled(asstSnap0, "spark")).toBe(true);
+    expect(isAssistantSourceEnabled(asstSnap0, "assistant")).toBe(true);
+    expect(isAssistantSourceEnabled(asstSnap0, "kulo:handoff")).toBe(true);
+
+    const hitOnce = await harness.commit((tx) => settleFiniteWatchHitInTx(tx, {
+      ruleId: onceId, now: quietHitTs, topicId: "topic-watch", conversationId: 15,
+      sourceApp: "lark", sourceLabel: "飞书", title: "审批单已在 01:30 通过", summary: "夜间命中，待清晨补发",
+    }), BG);
+    const hitWindow = await harness.commit((tx) => settleFiniteWatchHitInTx(tx, {
+      ruleId: windowId, now: quietHitTs, topicId: "topic-watch", conversationId: 15,
+      sourceApp: "spark", sourceLabel: "Spark", title: "账单窗口到期命中", summary: "Spark 邮件窗口命中",
+    }), BG);
+    if (!hitOnce.settled || !hitWindow.settled) throw new Error("expected settled finite watches");
+
+    const handoffCommit = await harness.commit((tx) => recordWorkCommitmentInTx(tx, {
+      id: "commit-crash-deliver", topicId: "root", conversationId: 1,
+      actor: "kulo", summary: "待发布的交接结论", epistemic: "confirmed",
+      evidenceRefs: ["chat:1:1"], recordedAt: quietHitTs, status: "owed", now: quietHitTs,
+    }), BG);
+    const unpublishedDeliver = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "crash-safe-deliver-1", commitmentId: handoffCommit.id,
+      title: "交接结论待发", summary: "尚未落库 ContentPublicationEntry", now: quietHitTs + 10,
+    }, BG);
+    const handoffDelivKey = unpublishedDeliver.deliveryRecord!.key;
+
+    // Flood 180 already-settled unrequested records to trigger `pruneDeliveryRecords`:
+    // Neither Quiet Hours `deferred` records nor unpublished `owed` deliver records may be evicted!
+    await harness.commit(async (tx) => {
+      for (let i = 0; i < 180; i++) {
+        await admitProactiveDeliveryInTx(tx, {
+          wakeId: `noise-${i}`, target: "root", conversationId: 1, generation: 1,
+          track: "unrequested", situationId: `s-${i}`, situationKey: `sk-${i}`,
+          sourceApp: "assistant", sourceLabel: "Kulo", title: `n-${i}`, summary: "done",
+          ruleIds: [], requestId: `r-${i}`, reviewOutcome: "silent_decided",
+          disposition: "record", deliveryStatus: "none", createdAt: quietHitTs + 100 + i, updatedAt: quietHitTs + 100 + i,
+        });
+      }
+    }, BG);
+    const afterFlood = (await harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(afterFlood.records[hitOnce.delivery.key]?.deliveryStatus).toBe("deferred");
+    expect(afterFlood.records[hitWindow.delivery.key]?.deliveryStatus).toBe("deferred");
+    expect(afterFlood.records[handoffDelivKey]?.deliveryStatus).toBe("owed");
+
+    // Awake at 08:10 UTC (past `onceRule.expiresAt` 04:00 UTC!) -> drain promotes both to `owed`,
+    // and `reconcilePendingProactiveDeliveries` compensates ALL 3 without cancelling any commitment!
+    const drained = await harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, { now: awakeTs }), BG);
+    expect(drained.drained).toHaveLength(2);
+    expect(drained.cancelledIds).toEqual([]);
+
+    const compensatedKeys: string[] = [];
+    const recoveredCount = await reconcilePendingProactiveDeliveries(harness, {
+      isClosed: () => false,
+      now: () => awakeTs + 1_000,
+      onInFlight: () => {},
+      onFailedOrUncertain: async (rec, kind, reason) => {
+        const comp = await commitProactiveWakeFailureOrCompensation(harness, {
+          recKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, track: rec.track,
+          situationId: rec.situationId, title: rec.title, summary: rec.summary,
+          ruleIds: rec.ruleIds, reviewOutcome: kind, reason, now: () => awakeTs + 1_000,
+        }, BG);
+        if (comp.shouldNotify) compensatedKeys.push(rec.key);
+      },
+    }, BG);
+    expect(recoveredCount).toBe(3);
+    expect(compensatedKeys.sort()).toEqual([hitOnce.delivery.key, hitWindow.delivery.key, handoffDelivKey].sort());
+
+    const contMid = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contMid.commitments[hitOnce.commitment.id]!.status).toBe("owed");
+    expect(contMid.commitments[hitWindow.commitment.id]!.status).toBe("owed");
+    expect(contMid.commitments[handoffCommit.id]!.status).toBe("owed");
+
+    // Confirming two-phase notification delivery fulfills all 3 commitments cleanly!
+    await harness.commit(async (tx) => {
+      for (const k of compensatedKeys) await confirmProactiveNotificationInTx(tx, k, awakeTs + 2_000);
+    }, BG);
+    const contDone = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contDone.commitments[hitOnce.commitment.id]!.status).toBe("fulfilled");
+    expect(contDone.commitments[hitWindow.commitment.id]!.status).toBe("fulfilled");
+    expect(contDone.commitments[handoffCommit.id]!.status).toBe("fulfilled");
+
+    // SF-1: `claimCheckBackInTx` & `recoverCheckBacksInTx` reject archived topics and rotated conversationIds!
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics!["topic-archived"] = { id: "topic-archived", conversationId: 31, title: "已归档", archived: true, createdAt: awakeTs, updatedAt: awakeTs };
+      st.topics!["topic-rotated"] = { id: "topic-rotated", conversationId: 999, title: "已轮换", createdAt: awakeTs, updatedAt: awakeTs };
+      const g = await createGoalInTx(tx, {
+        id: "g-sf1", topicId: "root", conversationId: 1, userWords: "核对", assistantDistillation: "核对",
+        stopCondition: "done", deliveryTarget: "root", now: awakeTs,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-arch", goalId: g.id, topicId: "topic-archived", conversationId: 31,
+        title: "归档话题复查", dueAt: awakeTs - 1_000, stopCondition: "done", deliveryTarget: "topic-archived", now: awakeTs - 5_000,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-rot", goalId: g.id, topicId: "topic-rotated", conversationId: 32,
+        title: "轮换会话复查", dueAt: awakeTs - 1_000, stopCondition: "done", deliveryTarget: "topic-rotated", now: awakeTs - 5_000,
+      });
+    }, BG);
+    const recoveredSf1 = await harness.commit((tx) => recoverCheckBacksInTx(tx, awakeTs), BG);
+    expect(recoveredSf1.due).toEqual([]);
+    expect(recoveredSf1.upcoming).toEqual([]);
+    expect(await claimCheckBack(harness, { id: "cb-arch", expectedGeneration: 1, claimant: "timer", now: awakeTs }))
+      .toMatchObject({ claimed: false, reason: "cancelled" });
+    expect(await claimCheckBack(harness, { id: "cb-rot", expectedGeneration: 1, claimant: "timer", now: awakeTs }))
+      .toMatchObject({ claimed: false, reason: "cancelled" });
+  });
+
+  it("Gate 2 MF-2: filters forgottenTerms tombstones from proactive-preferences.md across built-in pi-durable, external ACP identity delta, and kulo_identity_read", async () => {
+    const seenSystems: string[] = [];
+    let toolReadOutput = "";
+    let step = 0;
+    const fx = await createHubFixture({
+      prefix: "kulo-p1-mf2-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: (req) => {
+        const sysText = req.messages.filter((m) => m.role === "system")
+          .map((m) => [m.instructions ?? "", ...Object.values(m.sections ?? {})].join("\n")).join("\n");
+        seenSystems.push(sysText);
+        if (step === 1) {
+          const hit = allToolResults(req, "kulo_identity_read").at(-1);
+          if (hit) {
+            toolReadOutput = toolResultText(hit);
+            step = 0;
+            return textTurn("收到");
+          }
+          return collectContextTools(req).has("kulo_identity_read")
+            ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
+            : toolTurn("tool_search", { query: "kulo_identity_read", limit: 3 });
+        }
+        return textTurn("收到");
+      },
+    });
+
+    // 1. Default unedited `proactive-preferences.md` injects strictly 0 chars into built-in `pi-durable`!
+    await sendAndWait(fx.hub, "你好");
+    expect(seenSystems.at(-1)).not.toContain("proactive-preferences.md");
+
+    // 2. Edit `proactive-preferences.md` with both an active rule and a topic that will later be forgotten.
+    const current = await fx.hub.identityFiles.read("proactive-preferences.md");
+    await fx.hub.identityFiles.saveProactivePreferences({
+      expected: current.version,
+      content: "# 主动提醒与打扰偏好\n- 每天 22:30 到 08:00 静默免打扰\n- 关于「秘密代号朱雀」以后别主动提醒\n",
+      summary: "写入主动提醒偏好",
+    });
+
+    seenSystems.length = 0;
+    await sendAndWait(fx.hub, "查看当前设置");
+    expect(seenSystems.at(-1)).toContain("## proactive-preferences.md");
+    expect(seenSystems.at(-1)).toContain("22:30 到 08:00");
+    expect(seenSystems.at(-1)).toContain("秘密代号朱雀");
+
+    // 3. Forget `"秘密代号朱雀"` -> tombstone MUST scrub it from built-in `pi-durable`, `kulo_identity_read`, AND `personality.context`!
+    const forgetRes = await fx.hub.personality.forgetFromRelationship("秘密代号朱雀", "用户要求彻底遗忘");
+    expect(forgetRes.removedLines).toBeGreaterThanOrEqual(1);
+
+    seenSystems.length = 0;
+    step = 1;
+    await sendAndWait(fx.hub, "读取身份文档");
+    expect(seenSystems.at(-1)).toContain("22:30 到 08:00");
+    expect(seenSystems.at(-1)).not.toContain("秘密代号朱雀");
+    expect(toolReadOutput).toContain("22:30 到 08:00");
+    expect(toolReadOutput).not.toContain("秘密代号朱雀");
+
+    // Also verify standalone `KuloPersonality` + `createOrchestratorSections` suppresses back to 0 chars if all custom lines are forgotten!
+    const dir2 = useTempDir("kulo-mf2-all-forgotten-");
+    writeTree(dir2, {
+      "identity-agreement.md": KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"],
+      "relationship.md": KULO_IDENTITY_TEMPLATES_ZH["relationship.md"],
+      "proactive-preferences.md": KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"],
+    });
+    const idFiles2 = new KuloIdentityFiles(() => ({ directory: dir2, directoryRevision: 1 }), { getLanguage: () => "zh-CN" });
+    const init2 = await idFiles2.read(PROACTIVE_PREFERENCES_FILE);
+    await idFiles2.saveProactivePreferences({
+      expected: init2.version,
+      content: `${KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE]}\n- 关于「单行遗忘目标」别提醒\n`,
+      summary: "仅追加单条将被遗忘的规则",
+    });
+    const { harness: h2 } = await openHarness();
+    const pers2 = new KuloPersonality({ harness: h2, identityFiles: idFiles2 });
+    await pers2.forgetFromRelationship("单行遗忘目标");
+    const ctxAfterForgetAll = await pers2.context();
+    expect(ctxAfterForgetAll.proactivePreferences).toBeUndefined();
+    const secs = createOrchestratorSections({
+      getIdentityDir: () => dir2, getEnvs: () => [], getPersonalityContext: (pid) => pers2.context(pid),
+    });
+    expect(secs).toBeDefined();
   });
 });

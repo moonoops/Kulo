@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
-  createRegistry, Harness, MemoryStorage,
+  AssistantEntry, createRegistry, Harness, MemoryStorage,
   type EntryId,
 } from "@earendil-works/pi-durable";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
@@ -144,7 +144,11 @@ async function openTriEngineHub(opts: {
   }));
   let piSessSeq = 0;
   const piRuns = new Map<string, P.ExternalAgentRunSnapshot>();
+  const seenMainBrainPayloads: string[] = [];
   vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req, sig) => {
+    if (req.operation === "run" && req.mainBrain) {
+      seenMainBrainPayloads.push(JSON.stringify(req.mainBrain));
+    }
     if (req.operation === "probe" && (req.binding.kind === "antigravity" || req.binding.kind === "pi")) {
       return {
         type: "detection",
@@ -193,7 +197,7 @@ async function openTriEngineHub(opts: {
         : undefined,
     }, BG);
   };
-  return { fx, hub, acp, seenApiRequests, setBrainProvider };
+  return { fx, hub, acp, seenApiRequests, seenMainBrainPayloads, setBrainProvider };
 }
 
 describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailbox Continuity", () => {
@@ -344,7 +348,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
 
   it("2. Tri-engine safe deferredMailbox foreground injection: built-in pi-durable preserves toolCall->toolResult adjacency & CAS, external agy/pi preserves syncedThroughEntryId & 64 consumedPublicationRefs", async () => {
     let toolSteps = 0;
-    const { hub, acp, seenApiRequests, setBrainProvider } = await openTriEngineHub({
+    const { hub, acp, seenApiRequests, seenMainBrainPayloads, setBrainProvider } = await openTriEngineHub({
       onApiTurn: (req) => {
         if (collectContextTools(req).size === 0) return txt('{"title":"状态检查"}');
         // Trigger a real 2-step toolCall -> toolResult loop inside built-in `pi-durable`!
@@ -470,6 +474,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       expect((await hub.harness.snapshot(MainBrainStateDoc, BG))?.watermarks?.[String(rootCid)]?.syncedThroughEntryId).toBe(preBaselineWatermark);
 
       const promptsBefore = acp.seenPrompts.length;
+      const payloadsBefore = seenMainBrainPayloads.length;
       await sendAndWait(hub, `继续推进工作 (${provider})`, { topicId: "root" });
       await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
 
@@ -502,6 +507,24 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       await hub.harness.commit(async (tx) => {
         delete (await tx.doc(WorkHandoffDoc)).deferredMailbox[String(rootCid)];
       }, BG);
+    }
+
+    // --- Part C (Gate 2 MF-2): External ACP (`acp:antigravity` & `acp:pi`) strips `forgottenTerms` tombstones from `proactive-preferences.md`! ---
+    const curPrefs = await hub.identityFiles.read("proactive-preferences.md");
+    await hub.identityFiles.saveProactivePreferences({
+      expected: curPrefs.version,
+      content: "# 主动提醒偏好\n- 22:30 到 08:00 静默免打扰\n- 关于「秘密代号朱雀」以后别提醒\n",
+      summary: "写入主动偏好",
+    });
+    await hub.personality.forgetFromRelationship("秘密代号朱雀", "用户要求遗忘");
+    for (const provider of ["acp:antigravity", "acp:pi"] as const) {
+      await setBrainProvider(provider);
+      const beforeIdx = seenMainBrainPayloads.length;
+      await sendAndWait(hub, `核对主动偏好墓碑过滤 (${provider})`, { topicId: "root" });
+      await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+      const payload = seenMainBrainPayloads.slice(beforeIdx).join("\n");
+      expect(payload).toContain("22:30 到 08:00");
+      expect(payload).not.toContain("秘密代号朱雀");
     }
   });
 
@@ -733,5 +756,181 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       disposition: "wake_owner", key: "stale-epoch-op", ownerId: "kulo", targetKey: "ticket:T-sup-des",
       expectedAuthEpoch: oldEpoch, caller: coderAsCallerOnDes, priority: true, summary: "旧代次在途操作",
     }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+  });
+
+  it("4. Gate 2 MF-3: enforces authEpoch & runEpoch on named status queries, blocks horizontal cross-DM authority hijacking & invalid grantedByEntryId, and eliminates empty-speakerId group mailbox wildcarding", async () => {
+    const { harness, rootConv, coderConv, rootCid, coderCid, designerCid } = await openBareHarness();
+    const now = 1_760_500_000_000;
+    const groupConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const writerConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const groupCid = Number(groupConv.id), writerCid = Number(writerConv.id);
+
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.workspaceAgents!.writer = {
+        id: "writer", name: "Writer", enabled: true, topicId: "t-writer", instructions: "", memory: "", revision: 1,
+        assistant: { defaultProvider: "openai", defaultModel: "hub-model", thinkingLevel: "medium" },
+      };
+      st.topics!["t-writer"] = {
+        id: "t-writer", title: "Writer 私聊", conversationId: writerCid, createdAt: now, updatedAt: now,
+        collaboration: { kind: "direct", members: ["writer"], revision: 1 },
+      };
+      st.topics!["t-group"] = {
+        id: "t-group", title: "多人项目群", conversationId: groupCid, createdAt: now, updatedAt: now,
+        collaboration: { kind: "topic", members: ["kulo", "coder", "designer"], revision: 1 },
+      };
+      st.conversationToTopic![String(writerCid)] = "t-writer";
+      st.conversationToTopic![String(groupCid)] = "t-group";
+
+      const baseTicket = {
+        commandId: "cmd", role: "designer", scope: "read", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 190, runEpoch: 1, createdAt: now,
+      };
+      st.tickets["T-des-named"] = {
+        ...baseTicket, id: "T-des-named", title: "品牌海报排版", goal: "排版",
+        status: "ready", updatedAt: now + 10, originTopicId: "t-designer", originConversationId: designerCid,
+        memberExecution: {
+          version: 1, memberId: "designer", name: "Designer", authorId: "designer", mode: "self", scope: "private",
+          instructions: "", grantKey: "gk-des", assistant: st.workspaceAgents!.designer!.assistant!,
+        },
+        latestReport: { state: "ready", summary: "海报初稿已完成", at: now + 10 },
+      };
+      // Reworked ticket on `runEpoch: 2` whose `finalRelay` is still stale from `runEpoch: 1`!
+      st.tickets["T-coder-rework"] = {
+        ...baseTicket, id: "T-coder-rework", role: "coder", title: "协议编解码优化", goal: "优化",
+        status: "running", runEpoch: 2, updatedAt: now + 20, originTopicId: "t-coder", originConversationId: coderCid,
+        delegation: { kind: "member", targetId: "coder", originConversationId: coderCid } as never,
+        memberExecution: {
+          version: 1, memberId: "coder", name: "Coder", authorId: "kulo", mode: "delegated", scope: "topic",
+          instructions: "", grantKey: "gk-cod", assistant: st.workspaceAgents!.coder!.assistant!,
+        },
+        finalRelay: { runEpoch: 1, taskId: 1, key: "stale-relay-ep1", state: "submitted" },
+        latestReport: { state: "progress", summary: "未经验收的返工草稿绝不可按旧代次暴露", at: now + 20 },
+      };
+
+      const rootCaller = resolveScheduleCallerFromState(st, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
+      await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "ticket:T-des-named", kind: "ticket", topicId: "t-designer",
+        initialOwnerId: "designer", mode: "supervisor", targetAgentId: "kulo",
+        userText: "@Kulo 帮我盯一下品牌海报排版", now: now + 15,
+      });
+    }, BG);
+
+    const askInRoot = async (text: string, idx: number) => {
+      const sub = await rootConv.submit({
+        type: "write", requestId: `mf3-q-${idx}`,
+        entry: {
+          kind: KuloUserEntry.kind,
+          data: { kuloContentVersion: 1, text, attachments: [], requestId: `mf3-q-${idx}`, createdAt: now + 100 + idx },
+          model: [{ role: "user", content: text, timestamp: now + 100 + idx }],
+        } as never,
+      }, BG);
+      const eid = Number(((await sub.wait(BG)) as { entry?: EntryId }).entry);
+      return harness.commit((tx) => memberWorkStatus(tx, rootCid, [eid], idFn), BG);
+    };
+
+    // 1a. Named query succeeds while grant `authEpoch` is valid, then immediately blocks once `t-designer` collaboration drifts (`authEpoch` invalid)!
+    expect((await askInRoot("Designer 品牌海报排版做完了吗？", 1))?.map((r) => r.title)).toEqual(["品牌海报排版"]);
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics!["t-designer"]!.collaboration!.revision = 9;
+    }, BG);
+    expect(await askInRoot("Designer 品牌海报排版做完了吗？", 2)).toEqual([]);
+
+    // 1b. Reworked ticket (`ticket.runEpoch === 2` vs `finalRelay.runEpoch === 1`) never exposes unverified summary in generic or named queries!
+    const genericRework = await askInRoot("现在有哪些任务在跑？", 3);
+    expect(JSON.stringify(genericRework)).not.toContain("未经验收的返工草稿");
+    const namedRework = await askInRoot("Coder 协议编解码优化进展怎么样？", 4);
+    expect(JSON.stringify(namedRework)).not.toContain("未经验收的返工草稿");
+
+    // 2a. Horizontal cross-DM hijacking: `writer` in `t-writer` attempting to claim `supervisor` or `owner` over `t-coder`'s work -> 403!
+    const stSnap = (await harness.snapshot(KuloStateDoc, BG))!;
+    const writerCaller = resolveScheduleCallerFromState(stSnap, { conversationId: writerCid, topicId: "t-writer", isAutomaticTurn: false });
+    await expect(transferWorkAuthority(harness, {
+      caller: writerCaller, targetKey: "ticket:T-coder-hijack", kind: "ticket", topicId: "t-coder",
+      initialOwnerId: "coder", mode: "supervisor", targetAgentId: "writer",
+      userText: "@Writer 帮我盯一下这个任务", now: now + 300,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(transferWorkAuthority(harness, {
+      caller: writerCaller, targetKey: "ticket:T-coder-hijack", kind: "ticket", topicId: "t-coder",
+      initialOwnerId: "coder", mode: "owner", targetAgentId: "kulo",
+      userText: "@Kulo 这个任务你来接手", now: now + 301,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // 2b. `grantedByEntryId` strict provenance: nonexistent entry, cross-conversation entry, and AssistantEntry ALL reject with 403!
+    const liveRoot = resolveScheduleCallerFromState(stSnap, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
+    await expect(transferWorkAuthority(harness, {
+      caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下", grantedByEntryId: 999_999,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    const coderUserSub = await coderConv.submit({
+      type: "write", requestId: "cross-conv-user",
+      entry: {
+        kind: KuloUserEntry.kind,
+        data: { kuloContentVersion: 1, text: "@Kulo 帮我盯一下", attachments: [], requestId: "cross-conv-user", createdAt: now + 310 },
+        model: [{ role: "user", content: "@Kulo 帮我盯一下", timestamp: now + 310 }],
+      } as never,
+    }, BG);
+    const crossConvEntryId = Number(((await coderUserSub.wait(BG)) as { entry?: EntryId }).entry);
+    await expect(transferWorkAuthority(harness, {
+      caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下", grantedByEntryId: crossConvEntryId,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    const asstSub = await rootConv.submit({
+      type: "write", requestId: "asst-forged-transfer",
+      entry: {
+        kind: AssistantEntry.kind,
+        data: { turnId: "t-forged" } as never,
+        model: [{ role: "assistant", content: [{ type: "text", text: "你来接手" }], timestamp: now + 320 } as never],
+      } as never,
+    }, BG);
+    const asstEntryId = Number(((await asstSub.wait(BG)) as { entry?: EntryId }).entry);
+    await expect(transferWorkAuthority(harness, {
+      caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下", grantedByEntryId: asstEntryId,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // Real foreground `KuloUserEntry` in `rootConv` succeeds!
+    const validUserSub = await rootConv.submit({
+      type: "write", requestId: "real-root-user-transfer",
+      entry: {
+        kind: KuloUserEntry.kind,
+        data: { kuloContentVersion: 1, text: "@Kulo 帮我盯一下这个任务", attachments: [], requestId: "real-root-user-transfer", createdAt: now + 330 },
+        model: [{ role: "user", content: "@Kulo 帮我盯一下这个任务", timestamp: now + 330 }],
+      } as never,
+    }, BG);
+    const validEntryId = Number(((await validUserSub.wait(BG)) as { entry?: EntryId }).entry);
+    const okGrant = await transferWorkAuthority(harness, {
+      caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下这个任务", grantedByEntryId: validEntryId,
+    }, BG);
+    expect(okGrant.supervisors).toContain("kulo");
+
+    // 3. Group conversation `deferredMailbox`: omitted / `undefined` `targetAgentId` defaults to `"kulo"` (NEVER wildcards across group members)!
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkHandoffDoc);
+      doc.deferredMailbox[String(groupCid)] = [
+        {
+          id: "mbx-group-coder", revision: 1, targetAgentId: "coder", conversationId: groupCid,
+          topicId: "t-group", projectScope: null, fromAgentId: "designer", summary: "仅给 Coder 的接口字段备注", createdAt: now + 400,
+        },
+        {
+          id: "mbx-group-kulo", revision: 2, targetAgentId: "kulo", conversationId: groupCid,
+          topicId: "t-group", projectScope: null, fromAgentId: "designer", summary: "给 Kulo 主脑的群同步", createdAt: now + 401,
+        },
+      ];
+    }, BG);
+    const handoffGroupSnap = await harness.snapshot(WorkHandoffDoc, BG);
+    const defaultSelection = selectPendingDeferredMailbox(handoffGroupSnap, groupCid, null, idFn, undefined);
+    expect(defaultSelection.ids).toEqual(["mbx-group-kulo"]);
+    expect(defaultSelection.block).toContain("给 Kulo 主脑的群同步");
+    expect(defaultSelection.block).not.toContain("仅给 Coder 的接口字段备注");
+
+    // Consuming Kulo's tokens leaves Coder's group mailbox item intact for Coder's own turn!
+    await harness.commit((tx) => consumeDeferredMailboxInTx(tx, groupCid, defaultSelection.tokens), BG);
+    const afterKuloConsume = await harness.snapshot(WorkHandoffDoc, BG);
+    expect(selectPendingDeferredMailbox(afterKuloConsume, groupCid, null, idFn, "coder").ids).toEqual(["mbx-group-coder"]);
   });
 });

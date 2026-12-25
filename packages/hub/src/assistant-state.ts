@@ -140,13 +140,18 @@ export const defaultAppleHealthExtConfig = (): AppleHealthExtConfig => AppleHeal
 
 export function isAssistantSourceEnabled(doc: Readonly<AssistantDurableState> | undefined, appId: string): boolean {
   if (!doc) return false;
-  if (appId === "home-assistant") return Boolean(doc.homeAssistant?.enabled);
-  if (appId.startsWith("lark:")) {
+  const raw = appId.trim(), norm = raw.toLowerCase();
+  if (norm === "assistant" || norm === "kulo:handoff" || norm.startsWith("kulo:")) return true;
+  if (norm === "home-assistant") return Boolean(doc.homeAssistant?.enabled);
+  if (norm === "lark") return Boolean(doc.lark?.enabled);
+  if (norm.startsWith("lark:")) {
     const profiles = doc.lark?.selectedProfiles;
-    return Boolean(doc.lark?.enabled && (!profiles?.length || profiles.includes(appId.slice(5))));
+    return Boolean(doc.lark?.enabled && (!profiles?.length || profiles.includes(raw.slice(5))));
   }
-  if (isHealthAppId(appId)) return Boolean(doc.appleHealth?.enabled && doc.appleHealth?.aiAccessEnabled && doc.appleHealthExt?.sourceState !== "owner_paused");
-  return isSparkAppId(appId) ? Boolean(doc.spark?.enabled || doc.enabled) : Boolean(doc.enabled);
+  if (isLarkAppId(norm)) return Boolean(doc.lark?.enabled || doc.enabled);
+  if (isHealthAppId(norm)) return Boolean(doc.appleHealth?.enabled && doc.appleHealth?.aiAccessEnabled && doc.appleHealthExt?.sourceState !== "owner_paused");
+  if (norm === "spark" || norm === "spark-mail") return Boolean(doc.spark?.enabled);
+  return isSparkAppId(norm) ? Boolean(doc.spark?.enabled || doc.enabled) : Boolean(doc.enabled);
 }
 export const isAssistantAppActive = (doc: Readonly<AssistantDurableState> | undefined, appId: string) =>
   Boolean(doc && isAssistantSourceEnabled(doc, appId) && !doc.mutedApps?.includes(appId));

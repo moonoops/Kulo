@@ -7,37 +7,34 @@ import { computeWatchRuleVersion } from "./assistant-matter.js";
 import { AssistantDoc, ensureAssistantState, isAssistantAppActive } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
-import { planError, reasonText, sourceEnabled, watchSources } from "./ongoing-plan.js";
+import { planError, reasonText, watchSources } from "./ongoing-plan.js";
+import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
+import { findMatchingForgottenTerm } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch,
   ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { KuloMainCheckinsDoc, type StoredCheckin } from "./recurring-calendar.js";
 import {
-  canInspectScheduleTarget, computeScheduleTargetAuthEpoch, evaluateCrossAgentWorkAuthority,
+  canInspectScheduleTarget, computeWorkTargetAuthEpoch, evaluateCrossAgentWorkAuthority,
   type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
 } from "./schedule-authority.js";
 import { isTicketUnfinished, KuloStateDoc, type KuloDurableState } from "./state.js";
 import {
-  applyGoalAuthorityGrantInDoc, assertGoalAuthorityCurrent, cleanContinuityRefs as cleanRefs,
-  continuityUid as uid, ensureWorkContinuityState, isCommitmentOwed, MAX_CHECKPOINTS_PER_GOAL,
-  pruneContinuityTerminalMap as pruneTerminalMap, reqContinuityText as reqText,
-  validateGoalCheckpoint as validateCheckpoint, WorkContinuityDoc,
-  type CheckBackClaimant, type CheckBackRecord, type DecisionBasisRecord, type DecisionBasisStatus,
-  type GoalAcceptanceCriterion, type GoalRecord, type GoalStatus, type WorkCommitmentActor,
-  type WorkCommitmentEpistemic, type WorkCommitmentRecord, type WorkCommitmentStatus,
+  applyGoalAuthorityGrantInDoc, assertGoalAuthorityCurrent, cleanContinuityRefs as cleanRefs, continuityUid as uid,
+  ensureWorkContinuityState, isCommitmentOwed, MAX_CHECKPOINTS_PER_GOAL, projectCrossAgentGoalSummary, projectCrossAgentTicketSummary,
+  pruneContinuityTerminalMap as pruneTerminalMap, reqContinuityText as reqText, validateGoalCheckpoint as validateCheckpoint, WorkContinuityDoc,
+  type CheckBackClaimant, type CheckBackRecord, type DecisionBasisRecord, type DecisionBasisStatus, type GoalAcceptanceCriterion,
+  type GoalRecord, type GoalStatus, type WorkCommitmentActor, type WorkCommitmentEpistemic, type WorkCommitmentRecord, type WorkCommitmentStatus,
 } from "./work-continuity-doc.js";
 import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
 export * from "./work-continuity-doc.js";
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-
 export interface CreateGoalInput {
-  id?: string; topicId: string; conversationId: number; projectId?: string | null;
-  userWords: string; assistantDistillation: string; owner?: string; supervisors?: readonly string[];
-  acceptanceCriteria?: ReadonlyArray<GoalAcceptanceCriterion>; stopCondition: string; deliveryTarget: string;
-  monitoringSignal?: string; researchOutputFingerprint?: string;
-  checkpoints?: ReadonlyArray<{ id?: string; summary: string; assetId?: string; at?: number }>;
-  status?: GoalStatus; authEpoch?: string; now?: number;
+  id?: string; topicId: string; conversationId: number; projectId?: string | null; userWords: string; assistantDistillation: string;
+  owner?: string; supervisors?: readonly string[]; acceptanceCriteria?: ReadonlyArray<GoalAcceptanceCriterion>; stopCondition: string;
+  deliveryTarget: string; monitoringSignal?: string; researchOutputFingerprint?: string;
+  checkpoints?: ReadonlyArray<{ id?: string; summary: string; assetId?: string; at?: number }>; status?: GoalStatus; authEpoch?: string; now?: number;
 }
 
 export async function createGoalInTx(tx: Tx, input: CreateGoalInput): Promise<GoalRecord> {
@@ -46,7 +43,9 @@ export async function createGoalInTx(tx: Tx, input: CreateGoalInput): Promise<Go
   const now = input.now ?? Date.now(), id = input.id?.trim() || uid("goal");
   const topicId = reqText(input.topicId, "topicId", 128), owner = reqText(input.owner ?? "kulo", "owner", 128);
   const checkpoints = (input.checkpoints ?? []).map((cp) => validateCheckpoint({ ...cp, at: cp.at ?? now })).slice(-MAX_CHECKPOINTS_PER_GOAL);
-  const authEpoch = input.authEpoch?.trim() || computeScheduleTargetAuthEpoch(stateDoc, asstDoc, { topicId, callerId: owner }, [topicId]);
+  const authEpoch = input.authEpoch?.trim() || computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
+    targetKey: `goal:${id}`, topicId, projectId: input.projectId, ownerId: owner, generation: 1,
+  });
   const record = compact({
     id, topicId, conversationId: input.conversationId, ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     userWords: reqText(input.userWords, "userWords", 4_000), assistantDistillation: reqText(input.assistantDistillation, "assistantDistillation", 2_000),
@@ -268,8 +267,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
   for (const c of Object.values(doc.commitments)) {
     if (c.status !== "deferred" || c.actor !== "kulo" || (input.topicId && c.topicId !== input.topicId) || (c.dueAt !== undefined && c.dueAt > input.now)) continue;
     const linked = c.deliveryRecordKey ? deliveryDoc.records[c.deliveryRecordKey] : undefined, topic = stateDoc.topics?.[c.topicId];
-    const srcOff = linked && linked.sourceApp !== "assistant"
-      && (linked.sourceApp.includes(":") ? !isAssistantAppActive(asstDoc, linked.sourceApp) : !sourceEnabled(asstDoc, linked.sourceApp));
+    const srcOff = Boolean(linked && !isAssistantAppActive(asstDoc, linked.sourceApp));
     const goalCancelled = Boolean(c.goalId && doc.goals[c.goalId]?.status === "cancelled");
     const revoked = Boolean(
       goalCancelled || (topic && (topic.deletedAt !== undefined || topic.archivedFromRoot || topic.archived || Number(topic.conversationId) !== c.conversationId))
@@ -305,11 +303,11 @@ export async function scheduleCheckBackInTx(tx: Tx, input: ScheduleCheckBackInpu
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const now = input.now ?? Date.now(), id = input.id?.trim() || uid("cb");
   if (typeof input.dueAt !== "number" || !Number.isFinite(input.dueAt) || input.dueAt <= 0) throw planError("请选择有效的复查时间。");
-  const goalId = reqText(input.goalId, "goalId", 128), parentGoal = doc.goals[goalId];
+  const goalId = reqText(input.goalId, "goalId", 128), parentGoal = doc.goals[goalId], nextGen = (doc.checkBacks[id]?.generation ?? 0) + 1;
   const record: CheckBackRecord = compact({
     id, goalId, topicId: reqText(input.topicId, "topicId", 128),
     conversationId: input.conversationId, title: reqText(input.title, "title", 200),
-    revision: 1, generation: 1,
+    revision: (doc.checkBacks[id]?.revision ?? 0) + 1, generation: nextGen,
     goalGeneration: parentGoal?.generation, goalAuthEpoch: parentGoal?.authEpoch,
     dueAt: input.dueAt, stopCondition: reqText(input.stopCondition, "stopCondition", 500),
     deliveryTarget: reqText(input.deliveryTarget, "deliveryTarget", 256), status: "pending" as const, createdAt: now, updatedAt: now,
@@ -369,7 +367,8 @@ export async function claimCheckBackInTx(
   const cb = doc.checkBacks[input.id];
   if (!cb) return { claimed: false, reason: "not_found" };
   const topic = stateDoc.topics?.[cb.topicId], parentGoal = doc.goals[cb.goalId];
-  if (parentGoal?.status === "cancelled" || (topic && (topic.deletedAt !== undefined || topic.archivedFromRoot))) {
+  const topicInvalid = Boolean(topic && (topic.deletedAt !== undefined || topic.archivedFromRoot || topic.archived || Number(topic.conversationId) !== cb.conversationId));
+  if (parentGoal?.status === "cancelled" || topicInvalid) {
     if (cb.status === "pending" || cb.status === "paused") { cb.status = "cancelled"; cb.generation++; cb.revision++; cb.updatedAt = input.now; doc.revision++; }
     return { claimed: false, reason: "cancelled", record: clone(cb) };
   }
@@ -412,7 +411,10 @@ export async function recoverCheckBacksInTx(tx: Tx, now: number): Promise<{ due:
   ensureWorkContinuityState(doc);
   const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0), due: CheckBackRecord[] = [], upcoming: CheckBackRecord[] = [];
   for (const cb of Object.values(doc.checkBacks)) {
-    if (cb.status !== "pending" || (hasTopics && stateDoc.topics?.[cb.topicId]?.deletedAt !== undefined)) continue;
+    if (cb.status !== "pending") continue;
+    const tp = stateDoc.topics?.[cb.topicId], g = doc.goals[cb.goalId];
+    if (hasTopics && (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== cb.conversationId)) continue;
+    if (g && (g.status === "cancelled" || (cb.goalGeneration !== undefined && cb.goalGeneration !== g.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== g.authEpoch))) continue;
     (cb.dueAt <= now ? due : upcoming).push(clone(cb));
   }
   due.sort((a, b) => a.dueAt - b.dueAt); upcoming.sort((a, b) => a.dueAt - b.dueAt);
@@ -444,8 +446,8 @@ export async function queryAuthorizedAgendaInTx(
   const caller = "caller" in callerOrInput ? callerOrInput.caller : callerOrInput;
   const options: QueryAuthorizedAgendaOptions = "caller" in callerOrInput ? callerOrInput : (opts ?? {});
   const includeDone = options.includeCompleted === true;
-  const [continuity, stateDoc, asstDoc, checkinsDoc, handoffDoc] = await Promise.all([
-    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc), tx.doc(WorkHandoffDoc),
+  const [continuity, stateDoc, asstDoc, checkinsDoc, handoffDoc, personal] = await Promise.all([
+    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc), tx.doc(WorkHandoffDoc), tx.doc(PersonalityDoc),
   ]);
   ensureWorkContinuityState(continuity); ensureWorkHandoffState(handoffDoc);
   const resolveValidTopic = (tid: string | undefined, cid?: number): string | null => {
@@ -482,28 +484,34 @@ export async function queryAuthorizedAgendaInTx(
   };
   const matchProj = (pid?: string | null) => options.projectId === undefined || (pid ?? null) === options.projectId;
 
+  const safeCrossText = (raw: string, max: number, pid?: string | null) => {
+    const clean = redactSummary(raw, max);
+    return findMatchingForgottenTerm(clean, forgottenForScope(personal, pid)) ? "" : clean;
+  };
   const goals: GoalRecord[] = [];
   for (const g of Object.values(continuity.goals)) {
     if ((!includeDone && (g.status === "completed" || g.status === "cancelled")) || !matchProj(g.projectId)) continue;
     const direct = canRead(g.topicId, g.conversationId), grant = direct ? null : goalGrantFor(g);
     if (!direct && !grant) continue;
-    const copy = clone(g);
-    if (!direct && grant) {
-      copy.owner = grant.ownerId; copy.supervisors = [...grant.supervisors];
-      copy.assistantDistillation = redactSummary(copy.assistantDistillation, 240);
-      copy.userWords = copy.assistantDistillation;
-      copy.checkpoints = copy.checkpoints.map((cp) => ({ ...cp, summary: redactSummary(cp.summary, 240) }));
-    }
-    goals.push(copy);
+    const projected = !direct && grant ? projectCrossAgentGoalSummary(g, grant, (s, m) => safeCrossText(s, m, g.projectId)) : clone(g);
+    if (projected) goals.push(projected);
   }
   const commitments = Object.values(continuity.commitments).filter((c) =>
     (includeDone || isCommitmentOwed(c)) && matchProj(c.projectId)
     && (canRead(c.topicId, c.conversationId) || Boolean(c.goalId && continuity.goals[c.goalId] && goalGrantFor(continuity.goals[c.goalId]!))),
-  ).map((c) => (canRead(c.topicId, c.conversationId) ? clone(c) : { ...clone(c), summary: redactSummary(c.summary, 240), evidenceRefs: [] }));
+  ).flatMap((c) => {
+    if (canRead(c.topicId, c.conversationId)) return [clone(c)];
+    const sum = safeCrossText(c.summary, 240, c.projectId);
+    return sum ? [{ ...clone(c), summary: sum, evidenceRefs: [] }] : [];
+  });
   const checkBacks = Object.values(continuity.checkBacks).filter((cb) =>
     (includeDone || (cb.status !== "completed" && cb.status !== "cancelled"))
     && (canRead(cb.topicId, cb.conversationId) || Boolean(continuity.goals[cb.goalId] && goalGrantFor(continuity.goals[cb.goalId]!))),
-  ).map((cb) => (canRead(cb.topicId, cb.conversationId) ? clone(cb) : { ...clone(cb), title: redactSummary(cb.title, 200) }));
+  ).flatMap((cb) => {
+    if (canRead(cb.topicId, cb.conversationId)) return [clone(cb)];
+    const title = safeCrossText(cb.title, 200, continuity.goals[cb.goalId]?.projectId);
+    return title ? [{ ...clone(cb), title }] : [];
+  });
   const checkins = Object.values(checkinsDoc.checkins ?? {}).filter((c) => (includeDone || (!c.plan?.cancelledAt && !c.work?.completed)) && canRead(c.topicId, c.boundConversationId)).map((c) => (c.domain === "health" ? { ...clone(c), title: "健康检查" } : clone(c)));
   const watchRules = (asstDoc.watchRules ?? []).filter((w) => (includeDone || (!w.plan?.cancelledAt && (w.status === "active" || w.status === "paused"))) && canRead(w.targetTopicId || "root")).map((w) => (watchSources(w).includes("apple-health") ? { ...clone(w), label: "健康关注" } : clone(w)));
   const tickets: TicketRecord[] = [], ticketGrantOwners = new Map<string, string>();
@@ -511,16 +519,11 @@ export async function queryAuthorizedAgendaInTx(
     if ((!includeDone && !isTicketUnfinished(t) && !Boolean(t.schedule && !t.schedule.deletedAt && !t.schedule.plan?.cancelledAt)) || !matchProj(t.projectId ?? t.originProjectId)) continue;
     const direct = canRead(t.originTopicId, t.originConversationId), grant = direct ? null : ticketGrantFor(t);
     if (!direct && !grant) continue;
-    const copy = clone(t);
     if (!direct && grant) {
-      ticketGrantOwners.set(copy.id, grant.ownerId);
-      copy.title = redactSummary(copy.title, 120); copy.goal = redactSummary(copy.goal, 200);
-      if (copy.userSummary) copy.userSummary = redactSummary(copy.userSummary, 200);
-      if (copy.latestReport) copy.latestReport = { ...copy.latestReport, summary: redactSummary(copy.latestReport.summary, 240) };
-      delete copy.contextSummary; delete copy.assignment; delete copy.memberUpdates; delete copy.inputAttachmentIds;
-      if (copy.memberExecution) copy.memberExecution = { ...copy.memberExecution, instructions: "" };
-    }
-    tickets.push(copy);
+      const pid = t.projectId ?? t.originProjectId, projected = projectCrossAgentTicketSummary(t, (s, m) => safeCrossText(s, m, pid));
+      if (!projected) continue;
+      ticketGrantOwners.set(t.id, grant.ownerId); tickets.push(projected);
+    } else tickets.push(clone(t));
   }
   const items: AgendaSummaryItem[] = [
     ...goals.map((g) => compact({ kind: "goal" as const, id: g.id, topicId: g.topicId, title: g.assistantDistillation, status: g.status, owner: g.owner })),

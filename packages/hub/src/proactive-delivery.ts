@@ -117,18 +117,23 @@ export const classifyProactiveTrack = (opts: { matchedRuleCount: number; isCriti
   opts.matchedRuleCount > 0 || opts.isCritical === true || opts.requested === true ? "requested" : "unrequested";
 
 export function isRecoverableProactiveDelivery(r: Readonly<ProactiveDeliveryRecord>): boolean {
+  if (r.reviewOutcome === "cancelled") return false;
   if (r.notificationPending && r.notifiedAt === undefined) return true;
   if (r.reviewOutcome === "pending" || r.reviewOutcome === "needs_evidence") return true;
+  if (r.reviewOutcome === "publish_requested" && r.deliveryStatus === "owed" && r.compensatedAt === undefined) return true;
   return (r.reviewOutcome === "failed" || r.reviewOutcome === "uncertain")
     && r.track === "requested"
     && r.deliveryStatus === "owed"
     && r.compensatedAt === undefined;
 }
 
+const isProtectedProactiveObligation = (r: Readonly<ProactiveDeliveryRecord>): boolean =>
+  r.reviewOutcome !== "cancelled" && (isRecoverableProactiveDelivery(r) || r.deliveryStatus === "owed" || r.deliveryStatus === "deferred");
+
 function pruneDeliveryRecords(doc: ProactiveDeliveryDurableState): void {
   const all = Object.values(doc.records);
   if (all.length <= MAX_RECORDS) return;
-  all.filter((r) => !isRecoverableProactiveDelivery(r))
+  all.filter((r) => !isProtectedProactiveObligation(r))
     .sort((a, b) => a.updatedAt - b.updatedAt)
     .slice(0, all.length - MAX_RECORDS)
     .forEach((r) => delete doc.records[r.key]);
@@ -237,7 +242,7 @@ export async function settleProactiveDeliveryInTx(
   if (nextDelivery) rec.deliveryStatus = nextDelivery;
   rec.updatedAt = patch.now;
   if (rec.reviewOutcome === "cancelled") {
-    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "cancelled", patch.now);
+    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "cancelled", patch.now, patch.outcomeReason === "source_event_deleted");
   } else if (rec.deliveryStatus === "published" && !rec.notificationPending) {
     await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", patch.now);
   }
@@ -245,7 +250,7 @@ export async function settleProactiveDeliveryInTx(
 }
 
 async function syncLinkedCommitmentsForDeliveryKeyInTx(
-  tx: Tx, deliveryKey: string, targetStatus: "fulfilled" | "cancelled", now: number,
+  tx: Tx, deliveryKey: string, targetStatus: "fulfilled" | "cancelled", now: number, scrubSummary = false,
 ): Promise<void> {
   const continuityDoc = await tx.doc(WorkContinuityDoc);
   ensureWorkContinuityState(continuityDoc);
@@ -258,6 +263,7 @@ async function syncLinkedCommitmentsForDeliveryKeyInTx(
       dirty = true;
     } else if (targetStatus === "cancelled" && c.status !== "fulfilled" && c.status !== "cancelled") {
       c.status = "cancelled";
+      if (scrubSummary) c.summary = "[已删除]";
       c.updatedAt = Math.max(c.updatedAt, now);
       dirty = true;
     }

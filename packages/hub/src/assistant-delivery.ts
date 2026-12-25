@@ -158,8 +158,14 @@ function areRecordedRulesStillAuthorized(
     const cur = doc.watchRules?.find((r) => r.id === id);
     if (!cur || (cur.targetTopicId ?? "root") !== topicId) return false;
     if (cur.plan?.cancelledAt || cur.plan?.pauseReason) return false;
-    if (cur.status !== "active" && !(cur.mode === "once" && cur.status === "triggered")) return false;
-    if (cur.expiresAt !== undefined && cur.expiresAt <= now) return false;
+    if (cur.status === "triggered") {
+      if (cur.mode !== "once" && cur.expiresAt === undefined) return false;
+      if (cur.expiresAt !== undefined && cur.mode === "once" && (cur.lastTriggeredAt ?? rec.createdAt) > cur.expiresAt) return false;
+      if (cur.expiresAt !== undefined && cur.mode !== "once" && !rec.preExistingOwed && (cur.lastTriggeredAt ?? rec.createdAt) > cur.expiresAt) return false;
+    } else {
+      if (cur.status !== "active") return false;
+      if (cur.expiresAt !== undefined && cur.expiresAt <= now) return false;
+    }
     const expectedVersion = rec.ruleVersions?.[id];
     if (expectedVersion && ruleVersion(cur) !== expectedVersion) return false;
   }

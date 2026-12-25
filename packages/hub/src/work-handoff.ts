@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, defineDoc, defineExtension, GenerationTask, hook,
+  AssistantEntry, defineDoc, defineExtension, GenerationTask, hook, UserEntry,
   type EntryId, type Harness, type JsonObject, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
@@ -31,7 +31,8 @@ import {
 export interface WorkMaintenanceLogEntry { id: string; key: string; summary: string; disposition: "record"; at: number }
 export interface DeferredMailboxItem {
   id: string; revision: number; targetAgentId: string; conversationId: number;
-  topicId: string; projectScope: string | null; fromAgentId: string; summary: string; createdAt: number;
+  topicId: string; projectScope: string | null; fromAgentId: string; summary: string;
+  targetKey?: string; authEpoch?: string; createdAt: number;
 }
 export interface DeferredMailboxConsumeToken { id: string; revision: number; projectScope: string | null }
 export interface WorkOwnerWakeReceipt {
@@ -96,8 +97,11 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   ]);
   ensureWorkHandoffState(doc); ensureWorkContinuityState(continuityDoc);
   if (input.grantedByEntryId !== undefined) {
-    const entry = await tx.entry(input.grantedByEntryId as EntryId);
-    if (entry && isAutomaticScheduleTurnEntry(entry)) throw scheduleAuthorityDenied("自动唤醒或内部中继回合严禁移交工作控制权。");
+    const entry = Number.isSafeInteger(input.grantedByEntryId) && input.grantedByEntryId > 0
+      ? await tx.entry(input.grantedByEntryId as EntryId) : undefined;
+    if (!entry || Number(entry.conversationId) !== input.caller.conversationId || !(KuloUserEntry.is(entry) || UserEntry.is(entry)) || isAutomaticScheduleTurnEntry(entry)) {
+      throw scheduleAuthorityDenied("工作移交关联的消息条目不存在、跨会话或并非真实用户消息。");
+    }
   }
   const prevMatch = lookupGrantAlias(doc, input.targetKey, input.kind), prev = prevMatch?.grant;
   const existingGoal = input.kind === "goal" ? resolveGoalInContinuityDoc(continuityDoc, input.targetKey) : undefined;
@@ -172,8 +176,9 @@ async function preserveExistingOwedInTx(
   const keySet = new Set(keys.filter((k): k is string => Boolean(k)));
   for (const rec of Object.values(deliveryDoc.records)) {
     if (!keySet.has(rec.key) && (!situationKey || rec.situationKey !== situationKey)) continue;
-    if (rec.deliveryStatus === "owed" || rec.preExistingOwed) {
-      rec.deliveryStatus = "owed";
+    if (rec.reviewOutcome === "cancelled" || rec.deliveryStatus === "published") continue;
+    if (rec.deliveryStatus === "owed" || rec.deliveryStatus === "deferred" || rec.preExistingOwed) {
+      if (rec.deliveryStatus !== "deferred") rec.deliveryStatus = "owed";
       rec.matterObligationPreserved = true;
       rec.updatedAt = Math.max(rec.updatedAt, now);
       preserved.push(rec.key);
@@ -282,7 +287,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
     const auth = evaluateCrossAgentWorkAuthority(stateDoc, asstDoc, input.caller, targetSpec, grant);
     if (!auth.follow && !auth.control) throw scheduleAuthorityDenied("未持有目标成员任务的监督（supervisor）或负责（owner）权限，禁止唤醒或投递状态。");
 
-    const conversationId = input.conversationId ?? targetTopic.conversationId;
+    const conversationId = targetTopic.conversationId;
     const resolvedScope = input.projectScope !== undefined ? input.projectScope : (targetTopic.projectId ? projectScope(targetTopic, projectsDoc) : null);
 
     if (input.priority === true) {
@@ -301,11 +306,12 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
 
     const nextRevision = (handoffDoc.mailboxSeq ?? 0) + 1;
     handoffDoc.mailboxSeq = nextRevision;
-    const mailboxItem: DeferredMailboxItem = {
+    const mailboxItem: DeferredMailboxItem = compact({
       id: input.id?.trim() || `mbx-${conversationId}-${now}-${Math.random().toString(36).slice(2, 8)}`,
       revision: nextRevision, targetAgentId: effectiveOwnerId, conversationId, topicId: targetTopicId,
-      projectScope: resolvedScope, fromAgentId, summary: safeSummary, createdAt: now,
-    };
+      projectScope: resolvedScope, fromAgentId: fromAgentId, summary: safeSummary,
+      targetKey: grant?.targetKey ?? input.targetKey, authEpoch: auth.authEpoch, createdAt: now,
+    });
     const ck = String(conversationId);
     handoffDoc.deferredMailbox[ck] = [...(handoffDoc.deferredMailbox[ck] ?? []).filter((x) => x.id !== mailboxItem.id), mailboxItem].slice(-MAX_DEFERRED_MAILBOX_PER_CONV);
     const wakeReceipt: WorkOwnerWakeReceipt = {
@@ -319,7 +325,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   const ruleIds = input.ruleIds ?? [];
   const hasOwedCommitment = linkedCommitments.some(isCommitmentOwed);
   const effectivePreExistingOwed = Boolean(input.preExistingOwed || hasOwedCommitment);
-  const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
+  const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: Boolean(input.requested || effectivePreExistingOwed) });
   if (track === "unrequested" && !effectivePreExistingOwed && !input.supersedesDigested && isMaintenanceRecordDigested(handoffDoc, input.key)) {
     return { disposition: "deliver", suppressedAsDigested: true };
   }
@@ -328,7 +334,8 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   const targetTopicId = input.target ?? input.topicId ?? linkedCommitments[0]?.topicId ?? "root";
   const conversationId = input.conversationId ?? stateDoc.topics?.[targetTopicId]?.conversationId ?? linkedCommitments[0]?.conversationId ?? 1;
   const pubRef = input.publicationRef?.trim();
-  const isRealPublished = input.deliveryStatus === "published" && Boolean(pubRef);
+  const pubMatch = pubRef ? /^pub:(\d+):(\d+)$/.exec(pubRef) : null;
+  const isRealPublished = input.deliveryStatus === "published" && Boolean(pubMatch && Number(pubMatch[1]) === conversationId);
   const requestedDeliveryStatus: ProactiveDeliveryStatus = isRealPublished
     ? "published"
     : input.deliveryStatus && input.deliveryStatus !== "published"
@@ -346,8 +353,8 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
     isCritical: input.isCritical, preExistingOwed: effectivePreExistingOwed, ruleIds,
     publicationRef: isRealPublished ? pubRef : undefined,
     requestId: input.requestId ?? `kulo:handoff:${input.wakeId ?? input.key}`,
-    reviewOutcome: input.reviewOutcome ?? "publish_requested", disposition: "deliver",
-    deliveryStatus: requestedDeliveryStatus, createdAt: now, updatedAt: now,
+    reviewOutcome: input.reviewOutcome ?? (!isRealPublished && requestedDeliveryStatus === "owed" ? "pending" : "publish_requested"),
+    disposition: "deliver", deliveryStatus: requestedDeliveryStatus, createdAt: now, updatedAt: now,
   });
   if (isRealPublished && deliveryRecord.deliveryStatus !== "published") {
     deliveryRecord = (await settleProactiveDeliveryInTx(tx, deliveryRecord.key, {
@@ -405,8 +412,14 @@ export function selectPendingDeferredMailbox(
 ): { ids: string[]; tokens: DeferredMailboxConsumeToken[]; items: DeferredMailboxItem[]; block: string } {
   const list = doc?.deferredMailbox?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], items: [], block: "" };
-  const expectedScope = currentProjectScope ?? null;
-  const matching = list.filter((item) => (item.projectScope ?? null) === expectedScope && (!targetAgentId || item.targetAgentId === targetAgentId));
+  const expectedScope = currentProjectScope ?? null, effectiveTarget = targetAgentId?.trim() || "kulo";
+  const matching = list.filter((item) => {
+    if ((item.projectScope ?? null) !== expectedScope || item.targetAgentId !== effectiveTarget) return false;
+    const g = doc && item.targetKey ? lookupGrantAlias(doc, item.targetKey)?.grant : undefined;
+    if (g && (g.ownerId !== effectiveTarget && !g.supervisors.includes(effectiveTarget))) return false;
+    if (g && item.authEpoch && g.authEpoch !== item.authEpoch) return false;
+    return true;
+  });
   if (!matching.length) return { ids: [], tokens: [], items: [], block: "" };
   const lines = matching.map((item) => {
     const sender = P.redactSensitiveText(redact(item.fromAgentId)).trim() || "peer";
@@ -469,9 +482,9 @@ export function createWorkHandoffExtension(deps: { getHarness: () => Harness | u
         if (!isForegroundUserTurn) return undefined;
 
         const currentScope = topic?.projectId ? projectScope(topic, await api.snapshot(KuloProjectsDoc, ctx)) : null;
-        const speakerId = topic?.collaboration?.kind === "direct"
+        const speakerId = (topic?.collaboration?.kind === "direct"
           ? topic.collaboration.members[0]
-          : topic?.collaboration ? state?.workspaceReplies?.[String(cid)]?.author.id : undefined;
+          : topic?.collaboration ? state?.workspaceReplies?.[String(cid)]?.author.id : "kulo") || "kulo";
         const pending = selectPendingDeferredMailbox(handoffDoc, cid, currentScope, deps.redact, speakerId);
         if (!pending.block) return undefined;
 

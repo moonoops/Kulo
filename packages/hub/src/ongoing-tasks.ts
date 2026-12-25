@@ -16,6 +16,7 @@ import { controlCheckBackInTx, WorkContinuityDoc } from "./work-continuity.js";
 
 interface Host extends TaskListHost {
   harness: Harness; scheduler: MainCheckinScheduler; workerTask: ReturnType<typeof createWorkerTicketTask>;
+  now?(): number;
   canMutate(): boolean; changed(): Promise<void>; stopDeps(): FinalizeTicketStopDeps;
   suppressWake(id: string): void;
   abortRelay(cid: number, requestId: string): Promise<boolean>;
@@ -33,14 +34,16 @@ export class OngoingTasks {
     };
   }
 
+  #now = () => this.host.now?.() ?? Date.now();
+
   async list() {
-    return this.host.harness.commit(async (tx) => ({ tasks: (await taskRows(tx, this.host, Date.now())).map((r) => r.view) }), BG);
+    return this.host.harness.commit(async (tx) => ({ tasks: (await taskRows(tx, this.host, this.#now())).map((r) => r.view) }), BG);
   }
 
   async createApproved(input: ApprovedRecurringPlan, expected?: ApprovedBindings, verifyInTx?: (tx: Tx) => Promise<void>) {
     if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
     const id = await this.host.scheduler.createApproved(input, expected, BG, verifyInTx);
-    const row = await this.host.harness.commit(async tx => (await taskRows(tx, this.host, Date.now(), "checkin:" + id))[0]?.view, BG);
+    const row = await this.host.harness.commit(async tx => (await taskRows(tx, this.host, this.#now(), "checkin:" + id))[0]?.view, BG);
     if (!row) throw missing();
     await this.host.changed();
     return row;
@@ -53,7 +56,7 @@ export class OngoingTasks {
       const doc = await tx.doc(KuloMainCheckinsDoc);
       const r = doc.checkins[approvedCheckinId(requestId)];
       if (!r?.work || r.work.request.requestId !== requestId || r.work.revoked || r.work.completed || r.plan?.cancelledAt) return;
-      const timer = await this.host.scheduler.controlInTx(tx, r, { action: "pause" }, Date.now());
+      const timer = await this.host.scheduler.controlInTx(tx, r, { action: "pause" }, this.#now());
       r.work.revoked = true;
       if (!r.work.uncertain) r.plan!.pauseReason = "计划授权已失效，请重新确认。";
       doc.revision++;
@@ -82,7 +85,7 @@ export class OngoingTasks {
     const effect = await this.host.harness.commit(async (tx) => {
       if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
       if (verifyInTx) await verifyInTx(tx);
-      const now = Date.now();
+      const now = this.#now();
       const [row] = await taskRows(tx, this.host, now, input.id);
       if (!row) throw missing();
       if (row.view.version !== input.version) throw planError("计划已变更，请刷新后核对。");
@@ -102,7 +105,7 @@ export class OngoingTasks {
     const effects = await this.host.harness.commit(async tx => {
       if (!this.host.canMutate()) throw planError("请在当前主机恢复运行后重试。");
       if (verifyInTx) await verifyInTx(tx);
-      const now = Date.now();
+      const now = this.#now();
       if (until <= now) throw planError("请选择未来的恢复时间。");
       const rows = new Map((await taskRows(tx, this.host, now)).map(r => [r.view.id, r]));
       const pending: Effect[] = [];
@@ -306,7 +309,7 @@ export class OngoingTasks {
       if (!t || t.runEpoch !== epoch || t.cleanupPending || t.status !== "stopped" || !s?.repeatEverySeconds ||
         s.deletedAt || !s.plan?.stopRequestedAt || s.plan.pauseReason) return false;
       delete s.plan.stopRequestedAt;
-      const now = Date.now();
+      const now = this.#now();
       await this.#scheduleTicket(tx, t, computeNextRepeatRunAt(s, now), now);
       return true;
     }, BG);

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { defineDoc, type JsonObject } from "@earendil-works/pi-durable";
+import type { TicketRecord } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { scheduleAuthorityDenied, type WorkAuthorityGrant } from "./schedule-authority.js";
@@ -149,7 +150,7 @@ export function applyGoalAuthorityGrantInDoc(
   now = grant.updatedAt,
 ): GoalRecord | null {
   const goal = resolveGoalInContinuityDoc(doc, grant.targetKey);
-  if (!goal) return null;
+  if (!goal || grant.generation < goal.generation) return null;
   const generationAdvanced = grant.generation > goal.generation || grant.ownerId !== goal.owner;
   goal.owner = grant.ownerId;
   goal.supervisors = [...grant.supervisors];
@@ -157,19 +158,52 @@ export function applyGoalAuthorityGrantInDoc(
   goal.authEpoch = grant.authEpoch;
   goal.revision++;
   goal.updatedAt = now;
-  if (generationAdvanced) {
-    for (const cb of Object.values(doc.checkBacks)) {
-      if (cb.goalId === goal.id && (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed")) {
-        cb.status = "cancelled";
-        delete cb.pauseReason;
-        delete cb.pausedUntil;
-        cb.lastOutcome = "stale_goal_generation";
-        cb.generation++;
-        cb.revision++;
-        cb.updatedAt = now;
-      }
+  for (const cb of Object.values(doc.checkBacks)) {
+    if (cb.goalId !== goal.id || (cb.status !== "pending" && cb.status !== "paused" && cb.status !== "claimed")) continue;
+    if (generationAdvanced) {
+      cb.status = "cancelled";
+      delete cb.pauseReason;
+      delete cb.pausedUntil;
+      cb.lastOutcome = "stale_goal_generation";
+      cb.generation++;
+      cb.revision++;
+      cb.updatedAt = now;
+    } else if (cb.goalAuthEpoch !== undefined) {
+      cb.goalAuthEpoch = grant.authEpoch;
     }
   }
   doc.revision++;
   return goal;
+}
+
+export function projectCrossAgentGoalSummary(
+  g: Readonly<GoalRecord>, grant: Readonly<WorkAuthorityGrant>, safeText: (raw: string, max: number) => string,
+): GoalRecord | null {
+  const dist = safeText(g.assistantDistillation, 240);
+  if (!dist) return null;
+  return compact({
+    id: g.id, topicId: g.topicId, conversationId: g.conversationId, projectId: g.projectId,
+    userWords: dist, assistantDistillation: dist, owner: grant.ownerId, supervisors: [...grant.supervisors],
+    acceptanceCriteria: g.acceptanceCriteria.map((c) => ({ ...c, description: safeText(c.description, 200) || "已脱敏验收项" })),
+    stopCondition: safeText(g.stopCondition, 200) || "按授权目标执行", deliveryTarget: g.deliveryTarget,
+    checkpoints: g.checkpoints.map((cp) => ({ id: cp.id, summary: safeText(cp.summary, 240), at: cp.at })).filter((cp) => Boolean(cp.summary)),
+    status: g.status, revision: g.revision, generation: grant.generation, authEpoch: grant.authEpoch,
+    consecutiveNoProgress: g.consecutiveNoProgress, createdAt: g.createdAt, updatedAt: g.updatedAt,
+  });
+}
+
+export function projectCrossAgentTicketSummary(
+  t: Readonly<TicketRecord>, safeText: (raw: string, max: number) => string,
+): TicketRecord | null {
+  const title = safeText(t.title, 120);
+  if (!title) return null;
+  const repSum = t.latestReport ? safeText(t.latestReport.summary, 240) : "";
+  return compact({
+    id: t.id, commandId: "", title, goal: safeText(t.goal, 200) || title,
+    userSummary: t.userSummary ? (safeText(t.userSummary, 200) || undefined) : undefined,
+    scope: "summary", role: t.role, status: t.status, envId: "", workspaceDir: "", workerConversationId: 0,
+    runEpoch: t.runEpoch, createdAt: t.createdAt, updatedAt: t.updatedAt,
+    originTopicId: t.originTopicId, originConversationId: t.originConversationId, projectId: t.projectId,
+    latestReport: t.latestReport && repSum ? { state: t.latestReport.state, summary: repSum, at: t.latestReport.at } : undefined,
+  }) as TicketRecord;
 }

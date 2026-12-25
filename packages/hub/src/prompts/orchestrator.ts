@@ -94,7 +94,7 @@ export function createOrchestratorSections(options: {
   getIdentityDir: () => string;
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
-  getPersonalityContext?: (projectId?: string) => Promise<{ identityAgreement: string; relationship: string; recentWorkEnabled: boolean }>;
+  getPersonalityContext?: (projectId?: string) => Promise<{ identityAgreement: string; relationship: string; proactivePreferences?: string; recentWorkEnabled: boolean }>;
   getPreferences?: (conversationId: number) => Promise<string | undefined>;
 }) {
   const personality = async (projectId?: string) => {
@@ -103,7 +103,8 @@ export function createOrchestratorSections(options: {
     const lang = options.getLanguage?.() ?? "en";
     const readDoc = (file: "identity-agreement.md" | "relationship.md") =>
       blocks.find((b) => b.file === file)?.text ?? getIdentityTemplate(file, lang);
-    return { identityAgreement: readDoc("identity-agreement.md"), relationship: readDoc("relationship.md"), recentWorkEnabled: false };
+    const proactivePreferences = blocks.find((b) => b.file === "proactive-preferences.md")?.text ?? "";
+    return { identityAgreement: readDoc("identity-agreement.md"), relationship: readDoc("relationship.md"), proactivePreferences, recentWorkEnabled: false };
   };
 
   type SectionArgs = Parameters<Parameters<typeof section>[1]>;
@@ -160,9 +161,13 @@ export function createOrchestratorSections(options: {
   const relationshipSection = orchSection("kulo_relationship", async ({ input, state }) => {
     if (isScopedWorkspace(state, Number(input.conversationId))) return;
     const topicId = state?.conversationToTopic?.[String(input.conversationId)];
-    const { relationship } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
-    const text = [isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
-      await options.getPreferences?.(Number(input.conversationId))].filter(Boolean).join("\n\n");
+    const { relationship, proactivePreferences } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
+    const cleanPrefs = !proactivePreferences || isUneditedIdentityPlaceholder("proactive-preferences.md", proactivePreferences) ? "" : proactivePreferences.trim();
+    const text = [
+      isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
+      cleanPrefs ? `## proactive-preferences.md\n${cleanPrefs}` : "",
+      await options.getPreferences?.(Number(input.conversationId)),
+    ].filter(Boolean).join("\n\n");
     return text ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${text}` : undefined;
   });
 

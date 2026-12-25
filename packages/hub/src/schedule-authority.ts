@@ -254,7 +254,7 @@ export function evaluateCrossAgentWorkAuthority(
   const grantValid = Boolean(
     grant && (!target.targetKey || grant.targetKey === target.targetKey)
     && (!target.expectedAuthEpoch || grant.authEpoch === target.expectedAuthEpoch)
-    && (!grant.authEpoch.startsWith("wa1:") || grant.authEpoch === computeWorkTargetAuthEpoch(state, assistantDoc, grant)),
+    && grant.authEpoch === computeWorkTargetAuthEpoch(state, assistantDoc, grant),
   );
   if (target.expectedAuthEpoch && !grantValid) return deny(false);
 
@@ -332,10 +332,24 @@ export function validateExplicitWorkTransfer(
     if (mode === "supervisor" && intent !== "supervisor" && intent !== "owner") throw scheduleAuthorityDenied("普通单句 @提及 不构成持续监督（supervisor）移交。");
   }
   const topicId = currentGrant?.topicId || options?.topicId || caller.topicId;
+  const hasTopics = Boolean(state?.topics && Object.keys(state.topics).length > 0);
   const tp = topicId !== "root" ? state?.topics?.[topicId] : state?.topics?.root;
-  if (topicId !== "root" && tp?.deletedAt !== undefined) throw scheduleAuthorityDenied("目标会话已删除，无法移交。");
+  if (topicId !== "root" && ((hasTopics && !tp) || tp?.deletedAt !== undefined || tp?.archived || tp?.archivedFromRoot)) {
+    throw scheduleAuthorityDenied("目标会话不存在、已删除或已归档，无法移交。");
+  }
+  if (topicId === "root" && (tp?.deletedAt !== undefined || tp?.archived)) {
+    throw scheduleAuthorityDenied("主会话已归档，无法移交。");
+  }
   const directOwner = tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined;
   const baseOwner = currentGrant?.ownerId || options?.ownerId || directOwner || "kulo";
+  const isRootKulo = caller.topicId === "root" && caller.callerId === "kulo";
+  const isSameTopicMember = caller.topicId === topicId && (!tp?.collaboration || (tp.collaboration.kind === "direct"
+    ? tp.collaboration.members.length === 1 && tp.collaboration.members[0] === caller.callerId
+    : tp.collaboration.members.includes(caller.callerId)));
+  const isBaseOwnerInOwnTopic = caller.callerId === baseOwner && (caller.topicId === topicId || (baseOwner === "kulo" && caller.topicId === "root"));
+  if (!caller.isManagement && !isRootKulo && !isSameTopicMember && !isBaseOwnerInOwnTopic) {
+    throw scheduleAuthorityDenied("禁止跨私聊或无归属会话越权移交其他成员的工作权限。");
+  }
   const targetKey = currentGrant?.targetKey || options?.targetKey || topicId;
   const kind = currentGrant?.kind ?? options?.kind ?? "topic";
   const projectId = currentGrant?.projectId !== undefined ? currentGrant.projectId : options?.projectId;

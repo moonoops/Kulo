@@ -3,6 +3,7 @@ import * as P from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { compact } from "./core/validation.js";
+import { bindingKey } from "./main-brain-state.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
@@ -14,6 +15,7 @@ import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent } from "./scheduler-
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { pendingTicketResult, ticketResultReview, ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
+import { resolveConversationAssistant } from "./topic-assistant.js";
 import { ensureWorkHandoffState, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
@@ -85,8 +87,8 @@ export async function memberWorkStatus(
   if ((!request.asks && !isGenericAsk) || (!names.size && !isGenericAsk)) return;
   if ((await tx.doc(BuiltinMemoryDoc)).unverifiedReplica) return;
 
-  const [scope, personal, handoffDoc, asstDoc] = await Promise.all([
-    ticketReviewScope(tx), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc), tx.doc(AssistantDoc),
+  const [scope, personal, handoffDoc, asstDoc, actor] = await Promise.all([
+    ticketReviewScope(tx), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc), tx.doc(AssistantDoc), resolveConversationAssistant(tx, cid),
   ]);
   ensureWorkHandoffState(handoffDoc);
   const sharedProjectIds = collectValidKuloSharedProjects(scope);
@@ -103,37 +105,42 @@ export async function memberWorkStatus(
   for (const ticket of candidates) {
     if (ticketResultReview(scope, ticket) || pendingTicketResult(ticket)) continue;
     const grant = findGrantForTicket(handoffDoc, ticket);
+    const memberId = ticket.memberExecution?.memberId;
+    const originTopicId = ticket.originTopicId ?? (ticket.originConversationId !== undefined
+      ? st.conversationToTopic?.[String(ticket.originConversationId)]
+      : undefined) ?? "root";
+    const originTopic = originTopicId !== "root" ? st.topics?.[originTopicId] : st.topics?.root;
+    if (originTopicId !== "root" && originTopic && (originTopic.deletedAt !== undefined || originTopic.archived || originTopic.archivedFromRoot)) continue;
+    const validProjectId = ticket.projectId && matchesWorkerProjectGrant(scope.projects, ticket) ? ticket.projectId : null;
+    const auth = evaluateCrossAgentWorkAuthority(st, asstDoc, caller, {
+      targetKey: grant?.targetKey, kind: "ticket", topicId: originTopicId, projectId: validProjectId,
+      ownerId: memberId ?? "kulo", delegatedById: resolveTicketDelegator(st, cid, ticket),
+      directMemberId: memberId && originTopicId !== "root" && originTopic?.collaboration?.kind === "direct" ? memberId : undefined,
+    }, grant);
+    const relayReady = !ticket.finalRelay
+      || (ticket.finalRelay.runEpoch === ticket.runEpoch && (ticket.finalRelay.state === "submitted" || ticket.finalRelay.state === "inline"));
 
     if (names.size > 0) {
-      if (ticket.memberExecution?.version !== 1 || ticket.originConversationId === cid
-        || !names.has(ticket.memberExecution.memberId)) continue;
+      if (ticket.memberExecution?.version !== 1 || ticket.originConversationId === cid || !names.has(ticket.memberExecution.memberId)) continue;
       const member = st.workspaceAgents[ticket.memberExecution.memberId];
       if (!member || member.enabled === false) continue;
-      const hasKuloGrant = Boolean(grant && (grant.ownerId === "kulo" || grant.supervisors.includes("kulo")));
-      if (!hasKuloGrant) {
+      const hasValidKuloGrant = Boolean(grant && auth.grantValid && (auth.role === "owner" || auth.role === "supervisor") && auth.exists && auth.summary);
+      if (!hasValidKuloGrant) {
+        if (grant && !auth.grantValid) continue;
         if (!ticket.delegation) continue;
-        if (ticket.finalRelay ? !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key)
+        if (ticket.finalRelay
+          ? (ticket.finalRelay.runEpoch !== ticket.runEpoch || !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key))
           : !await isWorkerRelayOriginCurrent(tx, ticket)) continue;
       }
     } else {
-      const memberId = ticket.memberExecution?.memberId;
-      if (memberId && st.workspaceAgents[memberId]?.enabled === false && grant?.ownerId !== "kulo") continue;
-      const validProjectId = ticket.projectId && matchesWorkerProjectGrant(scope.projects, ticket) ? ticket.projectId : null;
-      const originTopicId = ticket.originTopicId ?? (ticket.originConversationId !== undefined
-        ? st.conversationToTopic?.[String(ticket.originConversationId)]
-        : undefined) ?? "root";
-      const auth = evaluateCrossAgentWorkAuthority(st, asstDoc, caller, {
-        targetKey: grant?.targetKey,
-        kind: "ticket",
-        topicId: originTopicId,
-        projectId: validProjectId,
-        ownerId: memberId ?? "kulo",
-        delegatedById: resolveTicketDelegator(st, cid, ticket),
-        directMemberId: memberId && originTopicId !== "root" && st.topics?.[originTopicId]?.collaboration?.kind === "direct"
-          ? memberId : undefined,
-      }, grant);
-      if (!auth.exists || !auth.summary) continue;
-      if (ticket.finalRelay && ticket.finalRelay.state !== "submitted" && ticket.finalRelay.state !== "inline") continue;
+      if (memberId && st.workspaceAgents[memberId]?.enabled === false && !(auth.grantValid && grant?.ownerId === "kulo")) continue;
+      if (!auth.exists || !auth.summary || !relayReady) continue;
+      if (ticket.originConversationId === cid && !(grant && auth.grantValid)) {
+        if (ticket.relayAssistant && bindingKey(cid, actor) !== bindingKey(cid, ticket.relayAssistant)) continue;
+        if ((ticket.relayOwnerKey || ticket.delegation || ticket.relayAssistant) && (ticket.finalRelay
+          ? !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key)
+          : !await isWorkerRelayOriginCurrent(tx, ticket))) continue;
+      }
     }
 
     const forgotten = forgottenForScope(personal, ticket.projectId);
@@ -145,8 +152,7 @@ export async function memberWorkStatus(
     const title = clean(ticket.title, 70);
     if (!title) continue;
     const rawSummary = ticket.latestReport?.summary;
-    const canShowSummary = Boolean(rawSummary && (!ticket.finalRelay || ticket.finalRelay.state === "submitted" || ticket.finalRelay.state === "inline"));
-    const summary = canShowSummary ? clean(rawSummary!, 180) : undefined;
+    const summary = rawSummary && relayReady ? clean(rawSummary, 180) : undefined;
     const memberLabel = ticket.memberExecution
       ? (st.workspaceAgents[ticket.memberExecution.memberId]?.name ?? ticket.memberExecution.name)
       : (st.workspaceAgents.kulo?.name ?? "Kulo");
