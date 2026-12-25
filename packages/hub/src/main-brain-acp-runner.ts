@@ -18,10 +18,10 @@ import {
 import * as DS from "./main-brain-delta-sync.js";
 import {
   consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
-  selectPendingAttachNext, wakeConsumptionRef, type PrivateAttachConsumeToken,
+  wakeConsumptionRef, type PrivateAttachConsumeToken,
 } from "./proactive-delivery.js";
 import {
-  consumeDeferredMailbox, selectPendingDeferredMailbox, WorkHandoffDoc, type DeferredMailboxConsumeToken,
+  consumeDeferredMailbox, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken,
 } from "./work-handoff.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
@@ -46,6 +46,8 @@ export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-bra
 const assertOngoing = (tx: D.Tx, cid: number, requestId?: string) =>
   assertOngoingWakeCurrent(tx, cid, requestId).catch(() => { throw new ExpiredRelayError(); });
 const memoryChanged = () => new MainBrainScopeError("记忆权限已变更，请重新发送。");
+const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "promptText">): boolean =>
+  Boolean(q.relayRequestId || q.requestId?.startsWith("kulo:") || q.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
 export { MainBrainStateDoc };
 type IdentityDocuments = Array<{ file: string; text: string }>;
 export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
@@ -114,8 +116,9 @@ export class MainBrainAcpRunner {
     const { promise: done, resolve: resolveDone } = deferred();
     const item: QueuedTurn = { ...input, receivedAt: input.receivedAt ?? Date.now(), whenBusy: input.whenBusy ?? "steer", turnId, resolveDone };
     const a = this.#active.get(cid);
-    // A wake may be dropped on revocation. Keep user input in a separate turn.
-    if (item.whenBusy !== "followUp" && a && !a.isWake && !a.cancelled && !a.committing) {
+    // Automatic wakes & UI card action turns must never coalesce with natural user turns.
+    if (item.whenBusy !== "followUp" && !isAutoTurnItem(item) && a && !a.isWake && !a.cancelled && !a.committing
+        && !a.turnId.startsWith("kulo:")) {
       if (!a.dispatched) a.preLaunchSteers.push(item);
       else a.steerChain = a.steerChain.then(() => this.#steer(a, item));
       return { turnId, done };
@@ -550,20 +553,6 @@ export class MainBrainAcpRunner {
         !a.detached && !profile.scoped ? this.#d.getTurnContext?.({ conversationId: cid, topicId: tid, inputEntryIds: [...a.inputEntryIds] }).catch(() => undefined) : undefined,
         ...items.map((s) => this.#prep(client.envId, cid, envs, s, a.capabilityHints)),
       ]);
-      const isUiActionTurn = items.some((s) => s.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
-      const attachSnap = !a.detached && !a.isWake && !isUiActionTurn && !profile.scoped ? deliverySnap : undefined;
-      const pendingAttach = attachSnap
-        ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact)
-        : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
-      const handoffSnap = !a.detached && !a.isWake && !isUiActionTurn ? await harness.snapshot(WorkHandoffDoc, BG).catch(() => undefined) : undefined;
-      const pendingMailbox = handoffSnap
-        ? selectPendingDeferredMailbox(handoffSnap, cid, projectScope ?? null, this.#redact, profile.author?.id || "kulo")
-        : { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
-      if (stopped()) return;
-      const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
-      const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
-        ? await getLivingSummaryFn(topicMeta?.projectId, query).catch(() => undefined)
-        : undefined;
       if (stopped()) return;
       if (convCtx.hasPrivateHealth) a.privateHealth = true;
       if (!a.inputEntryIds.length && convCtx.fallbackInputEntryId !== undefined) a.inputEntryIds.push(convCtx.fallbackInputEntryId);
@@ -580,6 +569,20 @@ export class MainBrainAcpRunner {
         attachments.push(...p.atts);
         promptParts.push(p.prompt);
       }
+      if (stopped()) return;
+      const hasAutoTurnMeta = a.detached || a.isWake || [...items, ...absorbedSteers].some(isAutoTurnItem);
+      const turnNatural = !hasAutoTurnMeta && a.inputEntryIds.length > 0
+        ? await harness.commit((tx) => prepareMainBrainNaturalTurnInTx(tx, {
+            cid, inputEntryIds: a.inputEntryIds, projectScope: projectScope ?? null,
+            scoped: profile.scoped, authorId: profile.author?.id || "kulo", redact: this.#redact,
+          }), BG).catch(() => undefined)
+        : undefined;
+      const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
+      const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
+      const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
+      const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
+        ? await getLivingSummaryFn(topicMeta?.projectId, query).catch(() => undefined)
+        : undefined;
       if (stopped()) return;
       const preferences = prefs?.trim() ? this.#redact(prefs.trim()) : undefined;
       const preferencesHash = preferences ? DS.shortPromptHash(preferences) : undefined;
@@ -768,7 +771,7 @@ export class MainBrainAcpRunner {
       await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens);
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
       await syncOutOfOrderInputs(sessionId);
-      if (!profile.scoped && this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
+      if (!profile.scoped && this.#d.updateLivingSummary && turnNatural && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].map(DS.stripVoiceDelegationScaffolding).filter(Boolean).join("\n");
         void this.#d.updateLivingSummary({
           conversationId: cid, inputEntryIds: [...a.inputEntryIds],

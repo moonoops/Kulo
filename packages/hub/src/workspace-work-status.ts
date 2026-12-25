@@ -1,6 +1,7 @@
 import type { EntryId, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
+import { isNativeConversationTicketRelayCurrentInTx } from "./assistant-ticket-access.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { compact } from "./core/validation.js";
 import { bindingKey } from "./main-brain-state.js";
@@ -9,14 +10,15 @@ import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
 import {
   evaluateCrossAgentWorkAuthority, isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState,
-  type WorkAuthorityGrant,
 } from "./schedule-authority.js";
 import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { pendingTicketResult, ticketResultReview, ticketReviewScope, type TicketReviewScope } from "./ticket-review.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
-import { ensureWorkHandoffState, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
+import {
+  ensureWorkHandoffState, findTicketWorkGrant, resolveTicketControlConversationInTx, WorkHandoffDoc,
+} from "./work-handoff-mailbox.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 import { readWorkspaceRequest } from "./workspace-assignment-intent.js";
@@ -25,15 +27,6 @@ const workQuestion = /进度|进展|做到哪|做得|完成|做完|未完成|没
 const genericWorkInquiry = /(?:(?:有哪些|有什么|还有什么|还有哪些|多少|几个).{0,16}(?:任务|工单|工作|事项|活|委托)|(?:任务|工单|工作|大家|各位|各成员|手头|目前|现在|当前).{0,14}(?:在跑|运行中|进行中|未完成|没做完|没完成|待办|做到哪|进展|进度|状态|情况|怎么样|如何)|(?:查|看)(?:一下|下|看)?.{0,12}(?:任务|工单|工作|进度|进展|状态)|\b(?:what|which|any|check|show|list)\b.{0,24}\b(?:tasks?|jobs?|work|tickets?|in progress|running|unfinished|pending)\b|\bhow\b.{0,20}\b(?:everyone|work|tasks?|jobs?|progress)\b)/iu;
 
 type Result = { member: string; title: string; updatedAt: number; status: P.TicketStatus; summary?: string };
-
-function findGrantForTicket(
-  handoffDoc: Readonly<WorkHandoffDurableState>,
-  ticket: Readonly<P.TicketRecord>,
-): WorkAuthorityGrant | undefined {
-  return handoffDoc.grants[ticket.id]
-    ?? handoffDoc.grants[`ticket:${ticket.id}`]
-    ?? (ticket.originTopicId ? (handoffDoc.grants[ticket.originTopicId] ?? handoffDoc.grants[`topic:${ticket.originTopicId}`]) : undefined);
-}
 
 function collectValidKuloSharedProjects(scope: TicketReviewScope): string[] {
   const out = new Set<string>();
@@ -54,10 +47,19 @@ function collectValidKuloSharedProjects(scope: TicketReviewScope): string[] {
 }
 
 function resolveTicketDelegator(st: Readonly<KuloDurableState>, cid: number, ticket: Readonly<P.TicketRecord>): string | undefined {
-  if (ticket.memberExecution?.authorId === "kulo") return "kulo";
-  if (ticket.originTopicId === "root" || ticket.originConversationId === cid) return "kulo";
-  const originTopic = ticket.originTopicId ? st.topics?.[ticket.originTopicId] : undefined;
-  if (ticket.memberExecution?.mode === "delegated" && originTopic?.collaboration?.members.includes("kulo")) return "kulo";
+  const originTopicId = ticket.originTopicId ?? (ticket.originConversationId !== undefined
+    ? st.conversationToTopic?.[String(ticket.originConversationId)]
+    : undefined) ?? "root";
+  if (originTopicId === "root" || ticket.originConversationId === cid) return "kulo";
+  const originTopic = st.topics?.[originTopicId];
+  if (!originTopic || originTopic.deletedAt !== undefined || originTopic.archived || originTopic.archivedFromRoot) return undefined;
+  if (originTopic.collaboration?.kind === "direct") {
+    return originTopic.collaboration.members.length === 1 && originTopic.collaboration.members[0] === "kulo"
+      ? "kulo" : ticket.memberExecution?.authorId;
+  }
+  if (ticket.memberExecution?.authorId === "kulo" && (!originTopic.collaboration || originTopic.collaboration.members.includes("kulo"))) {
+    return "kulo";
+  }
   return ticket.memberExecution?.authorId;
 }
 
@@ -65,7 +67,7 @@ function resolveTicketDelegator(st: Readonly<KuloDurableState>, cid: number, tic
  * control, attachment access or an automatic prompt. Resolve the actual user
  * entry, never a member name or query supplied by a tool. */
 export async function memberWorkStatus(
-  tx: Tx, cid: number, inputs: readonly number[], redact: (s: string) => string, taskId?: string,
+  tx: Tx, cid: number, inputs: readonly number[], redact: (s: string) => string, taskId?: string, assistant?: P.TopicAssistant,
 ): Promise<Result[] | undefined> {
   if (inputs.length !== 1 || !Number.isSafeInteger(inputs[0]) || inputs[0]! < 1) return;
   const st = await tx.doc(KuloStateDoc);
@@ -88,7 +90,8 @@ export async function memberWorkStatus(
   if ((await tx.doc(BuiltinMemoryDoc)).unverifiedReplica) return;
 
   const [scope, personal, handoffDoc, asstDoc, actor] = await Promise.all([
-    ticketReviewScope(tx), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc), tx.doc(AssistantDoc), resolveConversationAssistant(tx, cid),
+    ticketReviewScope(tx), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc), tx.doc(AssistantDoc),
+    assistant ? Promise.resolve(assistant) : resolveConversationAssistant(tx, cid),
   ]);
   ensureWorkHandoffState(handoffDoc);
   const sharedProjectIds = collectValidKuloSharedProjects(scope);
@@ -104,7 +107,8 @@ export async function memberWorkStatus(
   const out: Result[] = [];
   for (const ticket of candidates) {
     if (ticketResultReview(scope, ticket) || pendingTicketResult(ticket)) continue;
-    const grant = findGrantForTicket(handoffDoc, ticket);
+    const grant = findTicketWorkGrant(handoffDoc, ticket);
+    const ctrl = await resolveTicketControlConversationInTx(tx, st, ticket);
     const memberId = ticket.memberExecution?.memberId;
     const originTopicId = ticket.originTopicId ?? (ticket.originConversationId !== undefined
       ? st.conversationToTopic?.[String(ticket.originConversationId)]
@@ -119,28 +123,42 @@ export async function memberWorkStatus(
     }, grant);
     const relayReady = !ticket.finalRelay
       || (ticket.finalRelay.runEpoch === ticket.runEpoch && (ticket.finalRelay.state === "submitted" || ticket.finalRelay.state === "inline"));
+    if (!relayReady) continue;
+
+    // Unified native-conversation check: any same-conversation ticket rejected by `visibleAssistantTickets`
+    // (after mainBrain switch, client binding drift, or uncommitted relay) MUST also be rejected here.
+    if (ticket.originConversationId === cid && !ctrl.transferredOwner) {
+      if (!await isNativeConversationTicketRelayCurrentInTx(tx, cid, ticket, actor, { allowUnconfiguredBareHarness: true })) {
+        continue;
+      }
+    }
 
     if (names.size > 0) {
-      if (ticket.memberExecution?.version !== 1 || ticket.originConversationId === cid || !names.has(ticket.memberExecution.memberId)) continue;
+      if (ticket.memberExecution?.version !== 1 || !names.has(ticket.memberExecution.memberId)) continue;
+      if (ticket.originConversationId === cid && !ctrl.transferredOwner) continue;
       const member = st.workspaceAgents[ticket.memberExecution.memberId];
       if (!member || member.enabled === false) continue;
       const hasValidKuloGrant = Boolean(grant && auth.grantValid && (auth.role === "owner" || auth.role === "supervisor") && auth.exists && auth.summary);
-      if (!hasValidKuloGrant) {
+      if (grant || ticket.projectId || originTopic?.projectId) {
         if (grant && !auth.grantValid) continue;
+        if (!auth.exists || !auth.summary) continue;
+      }
+      if (!hasValidKuloGrant) {
         if (!ticket.delegation) continue;
+        if (ticket.originConversationId !== undefined && ticket.relayAssistant) {
+          const originActor = await resolveConversationAssistant(tx, ticket.originConversationId);
+          if (bindingKey(ticket.originConversationId, originActor) !== bindingKey(ticket.originConversationId, ticket.relayAssistant)) {
+            continue;
+          }
+        }
         if (ticket.finalRelay
-          ? (ticket.finalRelay.runEpoch !== ticket.runEpoch || !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key))
+          ? !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key)
           : !await isWorkerRelayOriginCurrent(tx, ticket)) continue;
       }
     } else {
       if (memberId && st.workspaceAgents[memberId]?.enabled === false && !(auth.grantValid && grant?.ownerId === "kulo")) continue;
-      if (!auth.exists || !auth.summary || !relayReady) continue;
-      if (ticket.originConversationId === cid && !(grant && auth.grantValid)) {
-        if (ticket.relayAssistant && bindingKey(cid, actor) !== bindingKey(cid, ticket.relayAssistant)) continue;
-        if ((ticket.relayOwnerKey || ticket.delegation || ticket.relayAssistant) && (ticket.finalRelay
-          ? !await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay.key)
-          : !await isWorkerRelayOriginCurrent(tx, ticket))) continue;
-      }
+      if (grant && !auth.grantValid) continue;
+      if (!auth.exists || !auth.summary) continue;
     }
 
     const forgotten = forgottenForScope(personal, ticket.projectId);
@@ -152,7 +170,7 @@ export async function memberWorkStatus(
     const title = clean(ticket.title, 70);
     if (!title) continue;
     const rawSummary = ticket.latestReport?.summary;
-    const summary = rawSummary && relayReady ? clean(rawSummary, 180) : undefined;
+    const summary = rawSummary ? clean(rawSummary, 180) : undefined;
     const memberLabel = ticket.memberExecution
       ? (st.workspaceAgents[ticket.memberExecution.memberId]?.name ?? ticket.memberExecution.name)
       : (st.workspaceAgents.kulo?.name ?? "Kulo");

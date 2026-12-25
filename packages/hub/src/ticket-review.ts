@@ -6,6 +6,7 @@ import { matchesWorkerRelayRun, workerRelayKey } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
+import { resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 
 type Ticket = Readonly<P.TicketRecord>;
@@ -83,8 +84,11 @@ export async function assertTicketOperationInTx(
   const t = scope.state.tickets[typeof expected === "string" ? expected : expected.id];
   if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
   if (t.status === "stopped" || t.schedule?.deletedAt !== undefined) throw new ProjectError(409, "ticket_stopped", "任务已停止。");
+  const ctrl = originConversationId !== undefined
+    ? await resolveTicketControlConversationInTx(tx, scope.state, t)
+    : undefined;
   if ((typeof expected !== "string" && (!matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key))
-    || (originConversationId !== undefined && t.originConversationId !== originConversationId)
+    || (originConversationId !== undefined && ctrl?.effectiveConversationId !== originConversationId)
     || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
     throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
   }

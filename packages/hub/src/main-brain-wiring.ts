@@ -16,6 +16,9 @@ import {
 } from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
+import { resolveScheduleCallerFromState, type WorkAuthorityGrant, type WorkTransferMode } from "./schedule-authority.js";
+import { assertTicketOperationInTx } from "./ticket-review.js";
+import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { isStagedDraft } from "./ticket-handoff.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
 import { inferAgentTaskKind } from "./agent-routing.js";
@@ -41,7 +44,7 @@ import {
 } from "./main-brain-tools.js";
 import { relationshipForModel, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
-import { KuloStateDoc } from "./state.js";
+import { isAutomaticSystemInputEntry, isLegacyAutonomousUserEntry, KuloStateDoc, WorkerRecoveryEntry } from "./state.js";
 import { accessTopic, type EvolverInput } from "./evolver-state.js";
 import { isRealUserEntry } from "./builtin-memory-entries.js";
 import { parseEvolverToolInput } from "./tools-evolver.js";
@@ -67,6 +70,8 @@ export interface MainBrainMcpDispatchDeps {
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
   listTickets(convId: number, taskId?: string, assistant?: MainBrainAuthorizedTurn["assistant"]): Promise<unknown>;
   assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<void>;
+  transferTaskAuthority?(turn: MainBrainAuthorizedTurn, input: { taskId: string; targetAgentId: string; mode: WorkTransferMode }): Promise<WorkAuthorityGrant>;
+  prepareControlledTaskMutation?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<{ crossConversationOwner: boolean }>;
   inspectWorker?(convId: number, taskId: string, ctx?: Context): Promise<unknown>;
   inspectStagedDiff?(convId: number, taskId: string, filePath?: string, ctx?: Context): Promise<unknown>;
   applyStagedChanges?(
@@ -244,8 +249,18 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_tasks": {
         const a = argsObj(inv.args, [
           "action", "task_id", "reason", "text", "interrupt", "file_path", "paths", "allow_conflicts",
-          "ask_user", "command_id", "permission_id", "run_epoch", "mode", "choice_id", "request_id", "decision",
+          "ask_user", "command_id", "permission_id", "run_epoch", "mode", "choice_id", "request_id", "decision", "member_id",
         ]);
+        if (a.action === "transfer") {
+          if (turn.detached || turn.relayRequestId) fail("workspace_scope_denied", "仅允许真实前台用户回合发起工作移交。");
+          if (!deps.transferTaskAuthority) fail("main_brain_tool_unavailable", "工作权限移交能力暂不可用。");
+          const taskId = reqText(a.task_id, "任务", 120);
+          const modeRaw = reqText(a.mode, "mode", 20);
+          if (modeRaw !== "supervisor" && modeRaw !== "owner") badArg("mode 仅支持 supervisor 或 owner。");
+          const targetAgentId = optText(a.member_id, "member_id", 120) ?? (turn.topicId === "root" ? "kulo" : "");
+          if (!targetAgentId) badArg("请通过 member_id 指定移交目标成员。");
+          return clean({ grant: await deps.transferTaskAuthority(turn, { taskId, targetAgentId, mode: modeRaw }) });
+        }
         if (a.action === "members") {
           if (!deps.getMembers) fail("main_brain_tool_unavailable", "本次无法查询候选成员。");
           return clean(await deps.getMembers(turn.conversationId, BACKGROUND_CONTEXT));
@@ -295,18 +310,23 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }
         if (a.action === "steer") {
           if (!deps.steerTicket) fail("main_brain_tool_unavailable", "任务推进能力暂不可用。");
+          const ticketId = reqText(a.task_id, "任务", 120);
+          const prep = await deps.prepareControlledTaskMutation?.(turn, ticketId);
+          await turn.assertScope?.();
           return clean({
             ticket: await deps.steerTicket(compact({
               commandId: `main-brain-steer:${turn.conversationId}:${callId()}`,
-              ticketId: reqText(a.task_id, "任务", 120),
+              ticketId,
               text: redact(reqText(a.text, "指令", 8000)),
               interrupt: optBool(a.interrupt, "interrupt"), reviewRequestId: review ? turn.relayRequestId : undefined,
-              originConversationId: turn.conversationId, originTurn,
+              originConversationId: prep?.crossConversationOwner ? undefined : turn.conversationId,
+              originTurn: prep?.crossConversationOwner ? undefined : originTurn,
             }), BACKGROUND_CONTEXT),
           });
         }
         if (a.action === "stop") {
           const id = reqText(a.task_id, "任务", 120), reason = optText(a.reason, "原因", 500) ?? "主脑请求停止任务";
+          await deps.prepareControlledTaskMutation?.(turn, id);
           return clean({
             ticket: await deps.stopTicket(id, reason, BACKGROUND_CONTEXT, { conversationId: turn.conversationId, originTurn }),
           });
@@ -342,7 +362,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
             BACKGROUND_CONTEXT,
           ));
         }
-        fail("main_brain_task_action_denied", "仅支持 status、members、environment、inspect、diff、apply、steer、stop、approve_permission 与 decide_host_action。");
+        fail("main_brain_task_action_denied", "仅支持 status、members、environment、inspect、diff、apply、steer、stop、transfer、approve_permission 与 decide_host_action。");
       }
       case "kulo_messages": {
         if (!deps.messages) fail("main_brain_tool_unavailable", "消息与通知桥接暂不可用。");
@@ -707,12 +727,40 @@ export function createMainBrainWiring(d: {
         (await visibleAssistantTickets(tx, turn.conversationId, id, turn.assistant)).length > 0, BACKGROUND_CONTEXT);
       if (!ok) fail("ticket_scope_denied", "这项任务不属于当前负责人，或权限已变化。");
     },
+    transferTaskAuthority: async (turn, { taskId, targetAgentId, mode }) => {
+      const sourceEntryId = turn.inputEntryIds.at(-1);
+      if (!sourceEntryId || turn.relayRequestId || turn.detached) fail("workspace_scope_denied", "仅允许真实前台用户回合发起工作移交。");
+      return d.harness.commit(async tx => {
+        const st = await tx.doc(KuloStateDoc);
+        const caller = resolveScheduleCallerFromState(st, { conversationId: turn.conversationId, topicId: turn.topicId, isAutomaticTurn: false });
+        const tk = st.tickets?.[taskId];
+        const topicId = tk?.originTopicId ?? (tk?.originConversationId !== undefined ? st.conversationToTopic?.[String(tk.originConversationId)] : undefined) ?? turn.topicId;
+        return transferWorkAuthorityInTx(tx, {
+          caller, targetKey: `ticket:${taskId}`, kind: "ticket", topicId, mode, targetAgentId, grantedByEntryId: sourceEntryId,
+        });
+      }, BACKGROUND_CONTEXT);
+    },
+    prepareControlledTaskMutation: async (turn, id) => d.harness.commit(async tx => {
+      await assertTicketOperationInTx(tx, id, turn.conversationId);
+      const st = await tx.doc(KuloStateDoc);
+      const tk = st.tickets[id]!;
+      const crossConversationOwner = tk.originConversationId !== turn.conversationId;
+      if (crossConversationOwner) {
+        for (const eid of turn.inputEntryIds) {
+          const e = await tx.entry(eid as EntryId);
+          if (e && (WorkerRecoveryEntry.is(e) || isAutomaticSystemInputEntry(e) || isLegacyAutonomousUserEntry(e))) {
+            fail("workspace_scope_denied", "自动后台回合无权跨会话控制移交任务。");
+          }
+        }
+      }
+      return { crossConversationOwner };
+    }, BACKGROUND_CONTEXT),
     listTickets: (cid, id, actor) => d.harness.commit(async tx => {
       const tickets = (await visibleAssistantTickets(tx, cid, id, actor)).map(t => sumTicket(t, d.redact));
       return id && !tickets.length ? { tickets, message: "未找到可查看的任务。" } : { tickets };
     }, BACKGROUND_CONTEXT),
     getMemberWork: (turn, id) => d.harness.commit(tx =>
-      memberWorkStatus(tx, turn.conversationId, turn.inputEntryIds, d.redact, id), BACKGROUND_CONTEXT),
+      memberWorkStatus(tx, turn.conversationId, turn.inputEntryIds, d.redact, id, turn.assistant), BACKGROUND_CONTEXT),
     getMembers: async (cid, ctx = BACKGROUND_CONTEXT) => {
       const options = workspaceDispatchOptions(await d.harness.snapshot(KuloStateDoc, ctx), cid, d.getSettings());
       if (!options) fail("workspace_scope_denied", "仅 Kulo 可以查看分工和候选成员。当前成员请自行办理。");
