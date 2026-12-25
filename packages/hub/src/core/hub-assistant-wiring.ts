@@ -15,6 +15,8 @@ import { BackstageBudgetDoc } from "../backstage-review.js";
 import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../chat-control.js";
 import { CheckBackRuntime } from "../check-back-runtime.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
+import { GoalConvergenceDoc } from "../goal-convergence.js";
+import { IdentityFilesError, type KuloIdentityFiles } from "../identity-files.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
 import { SparkMailService } from "../connectors/spark-mail-service.js";
@@ -35,7 +37,10 @@ import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
-import { ensureWorkContinuityState, reconcileProactivePreferencesPendingRecord, WorkContinuityDoc } from "../work-continuity.js";
+import {
+  commitProactivePreferencesOperationInTx, ensureWorkContinuityState,
+  isCompleteProactivePreferencesReceipt, WorkContinuityDoc,
+} from "../work-continuity.js";
 import {
   ensureWorkHandoffState, executeWorkHandoff, lookupGrantAlias, MAX_MAINTENANCE_LOG,
   reconcilePendingOwnerWakes, validateAndVoidPendingWakeInDocs, WorkHandoffDoc,
@@ -252,9 +257,58 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   };
   const getProactivePreferencesText = () =>
     p.identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""), () => undefined);
-  p.identityFiles.setProactivePreferencesPendingReconciler((rec) =>
-    reconcileProactivePreferencesPendingRecord(harness, rec, BG),
+  const expandPrefsCommandKeys = (cmd?: string, idemp?: string, opId?: string): string[] => {
+    const raw = cmd?.trim();
+    const cmdAliases = raw ? [raw, raw.startsWith("webcmd:") ? raw.slice(7) : `webcmd:${raw}`] : [];
+    return [...new Set([...cmdAliases, ...(idemp?.trim() ? [idemp.trim()] : []), ...(opId?.trim() ? [`op:${opId.trim()}`, opId.trim()] : [])].filter(Boolean))];
+  };
+  p.identityFiles.setProactivePreferencesRevisionReader(() =>
+    harness.snapshot(WorkContinuityDoc, BG).then((s) => s?.proactivePreferencesRevision ?? 0, () => 0),
   );
+  p.identityFiles.setProactivePreferencesPendingReconciler((rec) =>
+    harness.commit(async (tx) => {
+      const committed = await commitProactivePreferencesOperationInTx(tx, { ...rec, unchanged: false });
+      const cont = await tx.doc(WorkContinuityDoc);
+      ensureWorkContinuityState(cont);
+      cont.proactivePreferencesCommands ??= {};
+      cont.proactivePreferencesReceipts ??= {};
+      for (const k of expandPrefsCommandKeys(rec.commandId, rec.idempotencyKey, rec.operationId)) {
+        cont.proactivePreferencesCommands[k] = committed.rev;
+        cont.proactivePreferencesReceipts[k] = JSON.parse(JSON.stringify(committed.receipt)) as typeof committed.receipt;
+        if (rec.opDigest && (k === rec.commandId || k.startsWith("webcmd:") || rec.commandId === `webcmd:${k}`)) {
+          cont.proactivePreferencesCommandDigests ??= {};
+          cont.proactivePreferencesCommandDigests[k] = rec.opDigest;
+        }
+      }
+      return committed.rev;
+    }, BG),
+  );
+  const idfWithLookup = p.identityFiles as KuloIdentityFiles & {
+    setProactivePreferencesCommandLookup?: (
+      fn: (q: string | { commandId?: string; idempotencyKey?: string; operationId?: string; opDigest?: string }) => Promise<unknown>,
+    ) => void;
+  };
+  if (typeof idfWithLookup.setProactivePreferencesCommandLookup === "function") {
+    idfWithLookup.setProactivePreferencesCommandLookup(async (q) => {
+      const snap = await harness.snapshot(WorkContinuityDoc, BG);
+      if (!snap) return undefined;
+      const obj = typeof q === "string" ? { commandId: q, idempotencyKey: q, operationId: q } : (q ?? {});
+      const keys = expandPrefsCommandKeys(obj.commandId, obj.idempotencyKey, obj.operationId);
+      const rawCmd = obj.commandId?.trim();
+      const cmdKeys = rawCmd ? [rawCmd, rawCmd.startsWith("webcmd:") ? rawCmd.slice(7) : `webcmd:${rawCmd}`] : [];
+      const savedDigest = cmdKeys.map((k) => snap.proactivePreferencesCommandDigests?.[k]).find(Boolean);
+      if (obj.opDigest && savedDigest && savedDigest !== obj.opDigest) {
+        throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+      }
+      const receipt = keys.map((k) => snap.proactivePreferencesReceipts?.[k]).find((r) => isCompleteProactivePreferencesReceipt(r));
+      if (!receipt) return undefined;
+      return {
+        ...receipt,
+        version: { ...receipt.version, preferencesRevision: receipt.proactivePreferencesRevision },
+        ...(savedDigest ? { opDigest: savedDigest } : {}),
+      };
+    });
+  }
   p.identityFiles.setOnProactivePreferencesChange(async (info) => {
     if (_rt.closed) return;
     const clean = info.content.trim().slice(0, 16_000);
@@ -498,6 +552,12 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     const entryId = `backstage-wake:${idemp}`;
     const prechecked = await harness.commit(async (tx) => {
       if (!asstShared.canMutateState()) return { ok: false as const };
+      const [handoffDoc, convDoc] = await Promise.all([tx.doc(WorkHandoffDoc), tx.doc(GoalConvergenceDoc)]);
+      ensureWorkHandoffState(handoffDoc);
+      const pw = handoffDoc.pendingWakes?.[idemp] as { backupFrozen?: boolean } | undefined;
+      if ((ev as { backupFrozen?: boolean }).backupFrozen || pw?.backupFrozen || Boolean(convDoc.frozenPendingWakes?.[idemp])) {
+        return { ok: false as const };
+      }
       const liveOk = await validateTargetLiveOrVoidInTx(tx, {
         idempotencyKey: idemp, ownerId: "kulo", wakeKey: ev.key,
         targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
@@ -548,6 +608,11 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       throw scheduleAuthorityDenied("严禁将工作空间成员的高优唤醒投递到主会话 root。");
     }
     const idemp = inst.idempotencyKey ?? `${inst.key ?? "wake"}:${inst.generation ?? 1}`;
+    const [handoffSnap, convSnap] = await Promise.all([harness.snapshot(WorkHandoffDoc, BG), harness.snapshot(GoalConvergenceDoc, BG)]);
+    const pw = handoffSnap?.pendingWakes?.[idemp] as { backupFrozen?: boolean } | undefined;
+    if ((inst as { backupFrozen?: boolean }).backupFrozen || pw?.backupFrozen || Boolean(convSnap?.frozenPendingWakes?.[idemp])) {
+      return false;
+    }
     const digest = createHash("sha256")
       .update(`${idemp}\0${inst.targetAgentId}\0${inst.topicId}\0${inst.authEpoch}`)
       .digest("hex")
@@ -637,16 +702,42 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const closeHealthBridge = healthBridgeBinding.close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
-  const isSourceLive = (source: string): boolean => {
+  const isSourceLive = async (source: string): Promise<boolean> => {
     const clean = source.trim();
+    if (!clean) return false;
     if (/^(?:env|device):/i.test(clean)) {
       const envId = clean.replace(/^(?:env|device):/i, "").trim();
       return Boolean(envId && em.getEnvDescriptor(envId)?.online);
     }
-    if (/^spark(?::|-mail$|$)/i.test(clean)) {
+    const asstSnap = await snapAsst();
+    const low = clean.toLowerCase(), base = low.split(":")[0]!;
+    if (asstSnap?.mutedApps?.some((m) => m.toLowerCase() === low || m.toLowerCase() === base)) return false;
+    if (base === "lark") {
+      if (!asstSnap?.lark?.enabled || !isAssistantAppActive(asstSnap, clean)) return false;
+      const profiles = asstSnap.lark.selectedProfiles;
+      if (Array.isArray(profiles)) {
+        if (clean.length > 5 && clean[4] === ":") return profiles.includes(clean.slice(5));
+        return profiles.length > 0;
+      }
+      return true;
+    }
+    if (base === "spark" || base === "spark-mail") {
+      if (!isAssistantAppActive(asstSnap, "spark")) return false;
       const list = envs();
       return list.length === 0 || list.some((e) => e.online);
     }
+    if (base === "home-assistant" || base === "ha") {
+      if (!isAssistantAppActive(asstSnap, "home-assistant")) return false;
+      const raw = asstSnap?.homeAssistant;
+      if (raw?.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)) {
+        return false;
+      }
+      return true;
+    }
+    if (base === "apple-health" || low === "com.apple.health" || base === "health") {
+      return isAssistantAppActive(asstSnap, "apple-health");
+    }
+    if (/^com\.[a-z0-9._-]+$/i.test(clean)) return isAssistantAppActive(asstSnap, clean);
     return true;
   };
 

@@ -8,7 +8,7 @@ import type { AssistantLedger } from "../assistant-ledger.js";
 import { collectIncomingMessageIds } from "../assistant-matter.js";
 import type { AssistantProactiveWakeService, ExecuteProactiveWakeInput, ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, mergeOutgoingResolutionIntoSituationInDoc, plainJson, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, upsertAssistantCardInDoc, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
-import { filterAuthorizedRecordedRuleIds, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
+import { filterAuthorizedRecordedRuleIds, hasAuthorizedQuietExemptRecordedRule, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
 import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, grantBackstageSubscriptionInTx, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, revokeBackstageSubscriptionInTx, runBackstageReview, settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant, type BackstageEvidenceItem, type BackstageReviewHost, type BackstageSubscriptionGrant } from "../backstage-review.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../delivery-receipts.js";
@@ -25,11 +25,11 @@ import { KuloSettingsDoc, type KuloDurableSettings } from "../settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-doc.js";
 import { agentSelection, safeBackground } from "../specialist-models.js";
 import { isActiveRootConversation, KuloStateDoc } from "../state.js";
-import { aggregateSignalCoverage, assessSourceCoverage, confirmUnrequestedPublicationQuotaInTx, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates, getObservedConnectorEpoch, runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
+import { aggregateSignalCoverage, assessSourceCoverage, confirmUnrequestedPublicationQuotaInTx, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates, getObservedConnectorEpoch, runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, snapshotObservedConnectorEpochs, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
 import { ContentPublicationEntry, type ContentPublicationData } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import { assertGoalAuthorityCurrent, deferProactiveDeliveryForQuietWindowInTx, ensureWorkContinuityState, isCommitmentOwed, registerCheckBackScheduleListener, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
-import { executeWorkHandoffInTx, isMaintenanceRecordDigested, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type KuloBackstageWakeEvent, type ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
+import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type KuloBackstageWakeEvent, type ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import { memberGrantKey } from "../workspace-binding.js";
 import { KuloHttpError } from "./errors.js";
 import { compact } from "./validation.js";
@@ -39,16 +39,24 @@ const BS_REJECT_RE = /^(?:拒绝|不同意|不确认|取消|不要|别改|算了
 const BS_NEGATED_RE = /(?:不(?:要|用|必|同意|确认|开启|启用|打开|允许|授权)|别(?:开|开启|启用)|暂不|先不|先别|算了|取消|拒绝|撤回|\b(?:do\s+not|don't|never|no|not|cancel|reject|decline)\b)/iu;
 const BS_QUESTION_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
 const BS_DOMAIN_RE = /(?:幕后|后台|潜意识|主动整理|静默整理|幕后审议|后台审议|订阅推理|后台模型|幕后模型|\b(?:backstage|subconscious|background\s+(?:model|review)|ambient\s+model)\b)/iu;
-const BS_ENABLE_RE = /(?:开启|启用|打开|激活|同意|授权|允许|配置|设置|切换|\b(?:enable|activate|turn\s+on|grant|allow|configure|set|active)\b)/iu;
-const BS_DISABLE_RE = /(?:关闭|停用|拒绝|撤销|取消|静默|影子|\b(?:disable|turn\s+off|decline|revoke|shadow|off)\b)/iu;
+const BS_ACTIVE_POSITIVE_RE = /(?:主动(?:\s*模式|\s*整理|\s*运行)?|开启|启用|打开|激活|\b(?:active(?:\s+mode)?|enable|activate|turn\s+on|switch\s+on)\b)/iu;
+const BS_GRANT_POSITIVE_RE = /(?:同意|授权|允许|批准|开启|启用|打开|激活|\b(?:grant|agree|consent|allow|approve|authorize|enable|turn\s+on)\b)/iu;
+const BS_SHADOW_OR_DISABLE_RE = /(?:影子(?:\s*模式)?|静默(?:\s*模式)?|关闭|停用|禁用|暂停|下线|\b(?:shadow(?:\s+mode)?|disable|disabled|turn\s+off|switch\s+off|off)\b)/iu;
+const BS_FEE_FORBID_RE = /(?:禁止\s*(?:收费|付费|扣费|计费|花钱|消费|调用|直连|授权|订阅)|不(?:允许|同意|授权|开启|启用|使用|接受|要|用)\s*(?:收费|付费|扣费|计费|花钱|直连|订阅|后台模型|幕后模型)?|拒绝|撤销|撤回|取消授权|零费用|不花钱|免费|\b(?:forbid|prohibit|disallow|no\s+(?:fee|fees|charge|charging|paid|billing|cost|direct)|free\s+only|revoke|decline)\b)/iu;
+const BS_NEUTRAL_SET_RE = /(?:配置|设置|设为|切换|改为|改成|\b(?:configure|set|switch)\b)/iu;
+
+class QuotaConfirmAbortError extends Error { constructor() { super("quota_confirm_rejected"); } }
 
 export function hasExplicitBackstageConfigIntent(
   text: string, opts: { subconsciousMode?: SubconsciousRuntimeMode; subscriptionConsent?: "granted" | "declined" },
 ): boolean {
   const clean = text.trim();
-  if (!clean || BS_QUESTION_RE.test(clean) || !BS_DOMAIN_RE.test(clean)) return false;
-  const wantsEnable = opts.subscriptionConsent === "granted" || (opts.subscriptionConsent !== "declined" && opts.subconsciousMode === "active");
-  return wantsEnable ? (!BS_REJECT_RE.test(clean) && !BS_NEGATED_RE.test(clean) && BS_ENABLE_RE.test(clean)) : (BS_DISABLE_RE.test(clean) || BS_ENABLE_RE.test(clean));
+  if (!clean || BS_QUESTION_RE.test(clean) || !BS_DOMAIN_RE.test(clean) || (!opts.subconsciousMode && !opts.subscriptionConsent)) return false;
+  if (opts.subconsciousMode === "active" && (BS_REJECT_RE.test(clean) || BS_NEGATED_RE.test(clean) || BS_SHADOW_OR_DISABLE_RE.test(clean) || !BS_ACTIVE_POSITIVE_RE.test(clean))) return false;
+  if (opts.subscriptionConsent === "granted" && (BS_REJECT_RE.test(clean) || BS_NEGATED_RE.test(clean) || BS_FEE_FORBID_RE.test(clean) || BS_SHADOW_OR_DISABLE_RE.test(clean) || !BS_GRANT_POSITIVE_RE.test(clean))) return false;
+  if (opts.subconsciousMode === "shadow" && opts.subscriptionConsent !== "granted" && !BS_SHADOW_OR_DISABLE_RE.test(clean) && !BS_NEUTRAL_SET_RE.test(clean)) return false;
+  if (opts.subscriptionConsent === "declined" && opts.subconsciousMode !== "active" && !BS_SHADOW_OR_DISABLE_RE.test(clean) && !BS_FEE_FORBID_RE.test(clean) && !BS_REJECT_RE.test(clean) && !BS_NEGATED_RE.test(clean)) return false;
+  return true;
 }
 
 type BudgetWithDirectGrant = { subscriptionGrant?: BackstageSubscriptionGrant; directApiGrant?: BackstageSubscriptionGrant };
@@ -190,7 +198,7 @@ export interface SuperagentToolInput {
   waveId?: string; stepId?: string; fallbackSource?: string; externalEffectKey?: string; evidenceIds?: readonly string[]; assetIds?: readonly string[];
   resumeCheckBackDueAt?: number; facts?: readonly RelationshipFactInput[]; proposedContent?: string; summary?: string; proposalId?: string; expectedPayloadHash?: string; confirmToken?: string;
 }
-export type ExternalEffectProbe = { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string };
+export type ExternalEffectProbe = { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string; reservationId?: string };
 export interface HubSuperagentWiringDeps {
   stateDir: string; defaultProviderId?: string; harness: Harness; ambientModel: AmbientModelService; assistantLedger: AssistantLedger; identityFiles: KuloIdentityFiles;
   uploads: KuloUploadStore; proactiveWake: AssistantProactiveWakeService; checkBackRuntime: CheckBackRuntime; redactAsst: (text: string) => string;
@@ -250,29 +258,96 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       if (req.sourceApp && isHealthAppId(req.sourceApp)) return { authorized: false, reason: "private_health_excluded" };
       const [asst0, st0] = await Promise.all([harness.snapshot(AssistantDoc, BG), harness.snapshot(KuloStateDoc, BG)]), tp0 = req.topicId === "root" ? st0?.topics?.root : st0?.topics?.[req.topicId];
       if ((req.topicId !== "root" && (!tp0 || tp0.deletedAt !== undefined || tp0.archived)) || computeProactiveAuthEpoch(asst0, st0, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
+      const preObsAtStart = snapshotObservedConnectorEpochs(harness, asst0);
       const reqApps = req.query.sourceApps?.filter(Boolean), allowedApps = reqApps?.filter((a) => !isHealthAppId(a) && isAssistantAppActive(asst0, a));
       if (reqApps?.length && !allowedApps?.length) return { authorized: false, reason: "evidence_source_unauthorized" };
       const found = await assistantLedger.searchDigests({ query: req.query.query, appId: allowedApps?.length === 1 ? allowedApps[0] : undefined, sinceMs: Date.now() - 72 * 3_600_000, limit: Math.min(12, req.maxItems * 2) });
       const [asst, st, personal] = await Promise.all([harness.snapshot(AssistantDoc, BG), harness.snapshot(KuloStateDoc, BG), harness.snapshot(PersonalityDoc, BG)]);
       if (computeProactiveAuthEpoch(asst, st, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
+      const postObsAtEnd = snapshotObservedConnectorEpochs(harness, asst);
       const terms = forgottenForScope(personal, req.projectId, "relationship");
-      const items: BackstageEvidenceItem[] = found.filter((d) => !isHealthAppId(d.appId) && isAssistantAppActive(asst, d.appId) && (!allowedApps?.length || allowedApps.some((a) => d.appId === a || d.appId.startsWith(`${a}:`))) && !findMatchingForgottenTerm(`${d.appLabel}\n${d.category}\n${d.digest}`, terms))
-        .slice(0, req.maxItems).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, sourceLabel: d.appLabel, category: d.category, summary: d.digest, occurredAt: d.createdAt, authEpoch: computeProactiveAuthEpoch(asst, st, req.topicId, d.appId), observedEpoch: getObservedConnectorEpoch(harness, asst, d.appId) }));
+      const items: BackstageEvidenceItem[] = [];
+      for (const d of found) {
+        if (isHealthAppId(d.appId)) continue;
+        if (allowedApps?.length && !allowedApps.some((a) => d.appId === a || d.appId.startsWith(`${a}:`))) continue;
+        if (findMatchingForgottenTerm(`${d.appLabel}\n${d.category}\n${d.digest}`, terms)) continue;
+        const activeBefore = isAssistantAppActive(asst0, d.appId), activeAfter = isAssistantAppActive(asst, d.appId);
+        const preAuth = computeProactiveAuthEpoch(asst0, st0, req.topicId, d.appId), postAuth = computeProactiveAuthEpoch(asst, st, req.topicId, d.appId);
+        const preObs = preObsAtStart(d.appId), postObs = postObsAtEnd(d.appId);
+        if (!activeBefore && !activeAfter && preAuth === postAuth && preObs === postObs) continue;
+        if (!activeBefore || !activeAfter || preAuth !== postAuth || preObs !== postObs) {
+          return { authorized: false, reason: "evidence_source_revoked" };
+        }
+        if (items.length < req.maxItems) {
+          items.push({ id: `digest:${d.id}`, sourceApp: d.appId, sourceLabel: d.appLabel, category: d.category, summary: d.digest, occurredAt: d.createdAt, authEpoch: preAuth, observedEpoch: preObs });
+        }
+      }
       const cov = aggregateSignalCoverage([...new Set([req.sourceApp, ...items.map((i) => i.sourceApp ?? "")].filter(Boolean))].map((s) => assessSourceCoverage({ sourceApp: s }, asst)));
       return { authorized: true, items, signalCoverage: cov.coverage };
     },
   };
 
+  type CapturedEvidenceSource = { sourceApp: string; authEpoch: string; observedEpoch: string; supplementary?: boolean };
+  const makeScopedHost = (captured: CapturedEvidenceSource[]): BackstageReviewHost => ({
+    ...backstageHost,
+    fetchAuthorizedEvidence: async (req) => {
+      const out = await backstageHost.fetchAuthorizedEvidence!(req);
+      for (const it of out.authorized && out.items ? out.items : []) {
+        const s = it.sourceApp?.trim();
+        if (s && !s.toLowerCase().startsWith("kulo:") && it.authEpoch && it.observedEpoch !== undefined) {
+          captured.push({ sourceApp: s, authEpoch: it.authEpoch, observedEpoch: String(it.observedEpoch), supplementary: true });
+        }
+      }
+      return out;
+    },
+  });
+  const mergeUsedEvidenceSources = (res: unknown, captured: readonly CapturedEvidenceSource[], primarySourceApp?: string): CapturedEvidenceSource[] => {
+    const byApp = new Map<string, CapturedEvidenceSource>(captured.map((c) => [`${c.sourceApp}::${c.authEpoch}::${c.observedEpoch}`, c]));
+    const fromRes = (res as { usedEvidenceSources?: ReadonlyArray<{ sourceApp?: string; authEpoch?: string; observedEpoch?: string | number }> } | undefined)?.usedEvidenceSources;
+    for (const raw of fromRes ?? []) {
+      const s = raw.sourceApp?.trim();
+      if (!s || s.toLowerCase().startsWith("kulo:") || !raw.authEpoch || raw.observedEpoch === undefined) continue;
+      const k = `${s}::${raw.authEpoch}::${String(raw.observedEpoch)}`;
+      if (!byApp.has(k)) byApp.set(k, { sourceApp: s, authEpoch: raw.authEpoch, observedEpoch: String(raw.observedEpoch), supplementary: s !== primarySourceApp });
+    }
+    return [...byApp.values()];
+  };
+  const checkUsedSourcesLiveOutsideTx = async (sources: readonly CapturedEvidenceSource[]): Promise<boolean> => {
+    if (!deps.isSourceLive || !sources.length) return true;
+    for (const s of new Set(sources.map((x) => x.sourceApp))) if (!(await deps.isSourceLive(s))) return false;
+    return true;
+  };
+  const areUsedSourcesValidInDocs = (sources: readonly CapturedEvidenceSource[], asstDoc: Readonly<AssistantDurableState>, stateDoc: Readonly<Parameters<typeof computeProactiveAuthEpoch>[1]>, topicId: string): boolean =>
+    sources.every((src) => !isHealthAppId(src.sourceApp) && isAssistantAppActive(asstDoc, src.sourceApp) && !asstDoc.mutedApps?.includes(src.sourceApp) && !asstDoc.mutedApps?.includes(src.sourceApp.split(":")[0]!) && computeProactiveAuthEpoch(asstDoc, stateDoc, topicId, src.sourceApp) === src.authEpoch && String(getObservedConnectorEpoch(harness, asstDoc, src.sourceApp)) === src.observedEpoch);
+
+  const findReusableBackstageDeliveryInDoc = (delivDoc: { records?: Record<string, { key: string; wakeId: string; target: string; conversationId: number; supersededAt?: number; supersededByKey?: string; reviewOutcome?: string; deliveryStatus?: string; publicationRef?: string; updatedAt: number; outcomeReason?: string }> }, wakeId: string, target: string, convId: number) =>
+    Object.values(delivDoc.records ?? {}).find((r) =>
+      r.wakeId === wakeId && r.target === target && r.conversationId === convId
+      && r.supersededAt === undefined && r.supersededByKey === undefined
+      && r.reviewOutcome !== "cancelled" && r.reviewOutcome !== "failed" && r.reviewOutcome !== "uncertain"
+      && r.deliveryStatus !== "published" && !r.publicationRef);
+
   const publishDraftInTx = async (tx: Tx, p: { convId: number; wakeId: string; deliveryKey?: string; text: string; projectScope: string | null; now: number }) => {
-    const [memScope, priorLatestEid] = await Promise.all([
+    const [memScope, priorLatestEid, delivDoc] = await Promise.all([
       publicationMemoryScopeInTx(tx),
       typeof tx.latestEntryId === "function" ? tx.latestEntryId(p.convId as ConversationId) : Promise.resolve(undefined),
+      tx.doc(ProactiveDeliveryDoc),
     ]);
+    const preloadedSubs = new Map<string, unknown>();
+    if (typeof tx.submissionByRequest === "function") {
+      for (const r of Object.values(delivDoc.records ?? {})) {
+        if (r.conversationId !== p.convId || !r.requestId || (r.wakeId !== p.wakeId && r.key !== p.deliveryKey)) continue;
+        for (const qReq of [r.requestId, `acp:${p.convId}:${r.requestId}`]) {
+          if (!preloadedSubs.has(qReq)) preloadedSubs.set(qReq, await tx.submissionByRequest(p.convId as ConversationId, qReq));
+        }
+      }
+    }
     const entry = await tx.appendEntry(ContentPublicationEntry, p.convId as ConversationId, { data: compact({ parts: [{ partId: `superagent:${p.wakeId}`, type: "markdown", text: p.text }], fallbackText: p.text, wakeId: p.wakeId, deliveryKey: p.deliveryKey, projectScope: p.projectScope, memoryScope: memScope, createdAt: p.now }) as unknown as ContentPublicationData & JsonObject });
     const txWithPub = new Proxy(tx, {
       get(target, prop) {
         if (prop === "entry") return (id: EntryId) => (Number(id) === Number(entry.id) ? Promise.resolve(entry) : target.entry(id));
         if (prop === "latestEntryId") return (cid: ConversationId) => (Number(cid) === p.convId ? Promise.resolve(priorLatestEid) : target.latestEntryId(cid));
+        if (prop === "submissionByRequest") return (cid: ConversationId, reqId: string) => Promise.resolve(Number(cid) === p.convId ? preloadedSubs.get(reqId) : undefined);
         const val = Reflect.get(target, prop, target);
         return typeof val === "function" ? val.bind(target) : val;
       },
@@ -280,12 +355,15 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     return { pubRef: publicationRef(p.convId, Number(entry.id)), txWithPub };
   };
   const bindWhyRefsInTx = async (txWithPub: Tx, p: { key: string; taskCandidateKey: string; pubRef: string; delivKey?: string; now: number }) => {
-    await confirmUnrequestedPublicationQuotaInTx(txWithPub, { candidateKey: p.key, publicationRef: p.pubRef, deliveryKey: p.delivKey, now: p.now, skipHistoricalScan: true });
+    const ok = await confirmUnrequestedPublicationQuotaInTx(txWithPub, { candidateKey: p.key, publicationRef: p.pubRef, deliveryKey: p.delivKey, now: p.now, skipHistoricalScan: true });
+    if (!ok) throw new QuotaConfirmAbortError();
     await settleBackstageReviewTaskInTx(txWithPub, { candidateKey: p.taskCandidateKey, publicationRef: p.pubRef, now: p.now });
   };
   const deferRequestedBackstageInTx = async (tx: Tx, p: { idemp: string; entryId: string; topicId: string; convId: number; title: string; summary: string; rawSummary: string; quietEndsAt: number | null; now: number }) => {
-    const rec = await admitProactiveDeliveryInTx(tx, { wakeId: p.idemp, target: p.topicId, conversationId: p.convId, generation: await allocateProactiveGenerationInTx(tx, p.idemp, p.topicId), track: "requested", situationId: p.idemp, situationKey: `backstage:${p.idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title: p.title, summary: p.summary, preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage:${p.idemp}`, createdAt: p.now, updatedAt: p.now });
-    await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: rec.key, now: p.now, quietEndsAt: p.quietEndsAt });
+    const delivDoc = await tx.doc(ProactiveDeliveryDoc);
+    const existing = findReusableBackstageDeliveryInDoc(delivDoc as never, p.idemp, p.topicId, p.convId);
+    const recKey = existing?.key ?? (await admitProactiveDeliveryInTx(tx, { wakeId: p.idemp, target: p.topicId, conversationId: p.convId, generation: await allocateProactiveGenerationInTx(tx, p.idemp, p.topicId), track: "requested", situationId: p.idemp, situationKey: `backstage:${p.idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title: p.title, summary: p.summary, preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage:${p.idemp}`, createdAt: p.now, updatedAt: p.now })).key;
+    await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey, now: p.now, quietEndsAt: p.quietEndsAt });
     await settleBackstageReviewTaskInTx(tx, { candidateKey: p.entryId, now: p.now });
     await executeWorkHandoffInTx(tx, { id: p.entryId, key: p.idemp, disposition: "record", summary: p.rawSummary, redact: redactAsst, now: p.now });
   };
@@ -325,8 +403,10 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     const guard = { idempotencyKey: idemp, ownerId: "kulo", wakeKey: ev.key, targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch };
     const pre = await harness.commit(async (tx) => {
       if (!deps.canMutateState() || !(await deps.validateWakeTargetLiveInTx(tx, guard))) return null;
-      const [st, cont, conv] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc), tx.doc(GoalConvergenceDoc)]);
-      ensureWorkContinuityState(cont);
+      const [st, cont, conv, handoff] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc), tx.doc(GoalConvergenceDoc), tx.doc(WorkHandoffDoc)]);
+      ensureWorkContinuityState(cont); ensureWorkHandoffState(handoff);
+      const pw = handoff.pendingWakes?.[idemp] as { backupFrozen?: boolean } | undefined;
+      if ((ev as { backupFrozen?: boolean }).backupFrozen || pw?.backupFrozen || Boolean(conv.frozenPendingWakes?.[idemp])) return null;
       const goal = ev.targetKey ? resolveGoalInContinuityDoc(cont, ev.targetKey) : undefined;
       const fGoal = goal as FreezableGoalRecord | undefined, fCont = cont as FreezableWorkContinuityState;
       const cbMatch = /^checkback:(.+):([1-9]\d*)$/.exec(ev.key);
@@ -342,30 +422,36 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     if (!pre) return false;
     const requested = Boolean(ev.priority || ev.key.startsWith("checkback:") || pre.goalId), track = requested ? ("requested" as const) : ("unrequested" as const);
     const title = pre.goalTitle ? `目标复查：${pre.goalTitle}` : "幕后唤醒核验";
-    const [authReady, infAuthorized, budgetSnap, tendingSnap, handoffSnap, delivSnap0] = await Promise.all([
-      checkBackstageReadyAndAuthorized({ harness, ambientModel, defaultProviderId: deps.defaultProviderId }),
-      isBackstageInferenceAuthorized(backstageHost),
-      harness.snapshot(BackstageBudgetDoc, BG),
-      harness.snapshot(SubconsciousTendingDoc, BG),
-      harness.snapshot(WorkHandoffDoc, BG),
-      harness.snapshot(ProactiveDeliveryDoc, BG),
-    ]);
-    const backstageActive = tendingSnap?.mode === "active" || budgetSnap?.subscriptionGrant?.consent === "granted" || (budgetSnap as BudgetWithDirectGrant | undefined)?.directApiGrant?.consent === "granted";
-    if (!authReady.ready || !infAuthorized || !backstageActive) {
+    const tendingSnap = await harness.snapshot(SubconsciousTendingDoc, BG);
+    const backstageActive = tendingSnap?.mode === "active";
+    const [authReady, infAuthorized, budgetSnap, handoffSnap] = backstageActive
+      ? await Promise.all([
+          checkBackstageReadyAndAuthorized({ harness, ambientModel, defaultProviderId: deps.defaultProviderId }),
+          isBackstageInferenceAuthorized(backstageHost),
+          harness.snapshot(BackstageBudgetDoc, BG),
+          harness.snapshot(WorkHandoffDoc, BG),
+        ])
+      : [{ ready: false, reason: "backstage_shadow_mode", mode: "shadow" as const }, false, undefined, undefined];
+    if (!backstageActive || !authReady.ready || !infAuthorized) {
       if (requested) {
         await harness.commit(async (tx) => {
-          const now = Date.now();
-          await admitProactiveDeliveryInTx(tx, { wakeId: idemp, target: pre.topicId, conversationId: pre.convId, generation: await allocateProactiveGenerationInTx(tx, idemp, pre.topicId), track: "requested", situationId: idemp, situationKey: `backstage:${idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title, summary: redactAsst(ev.summary).slice(0, 600), preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage-ungranted:${idemp}`, reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "owed", outcomeReason: authReady.reason ?? "backstage_model_ungranted", createdAt: now, updatedAt: now });
+          const now = Date.now(), delivDoc = await tx.doc(ProactiveDeliveryDoc);
+          const existing = findReusableBackstageDeliveryInDoc(delivDoc as never, idemp, pre.topicId, pre.convId);
+          if (existing) {
+            Object.assign(existing, { reviewOutcome: "blocked", deliveryStatus: "owed", outcomeReason: authReady.reason ?? "backstage_model_ungranted", updatedAt: now });
+          } else {
+            await admitProactiveDeliveryInTx(tx, { wakeId: idemp, target: pre.topicId, conversationId: pre.convId, generation: await allocateProactiveGenerationInTx(tx, idemp, pre.topicId), track: "requested", situationId: idemp, situationKey: `backstage:${idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title, summary: redactAsst(ev.summary).slice(0, 600), preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage-ungranted:${idemp}`, reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "owed", outcomeReason: authReady.reason ?? "backstage_model_ungranted", createdAt: now, updatedAt: now });
+          }
         }, BG);
       }
       return false;
     }
     const hadPriorFp = budgetSnap?.lastInputFingerprints?.[entryId];
-    const priorAttachIds = new Set((delivSnap0?.attachNext?.[String(pre.convId)] ?? []).map((x) => x.id));
     const unsettledPriorRun = Boolean(budgetSnap?.reviewTasks?.[entryId] && !isMaintenanceRecordDigested(handoffSnap, idemp));
+    const capturedSupp: CapturedEvidenceSource[] = [];
     let review;
     try {
-      review = await runBackstageReview(backstageHost, {
+      review = await runBackstageReview(makeScopedHost(capturedSupp), {
         candidateKey: entryId, wakeId: idemp, topicId: pre.topicId, conversationId: pre.convId, projectId: pre.projectId, goalId: pre.goalId,
         track, requested, kind: ev.key.startsWith("checkback:") ? "check_back" : "assistant_wake",
         sourceApp: "kulo:backstage", sourceLabel: "Kulo", signalCoverage: "partial", skipIfUnchanged: !unsettledPriorRun, deferTaskSettleToCaller: true,
@@ -379,6 +465,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       if (review.reviewOutcome !== "cancelled") await resetReviewTaskRetryPending(entryId, hadPriorFp, review.outcomeReason ?? review.reviewOutcome);
       return false;
     }
+    const usedSources = mergeUsedEvidenceSources(review, capturedSupp, "kulo:backstage");
+    const usedSourcesLive = await checkUsedSourcesLiveOutsideTx(usedSources);
 
     let stage;
     try {
@@ -386,7 +474,12 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         const liveDiskPrefs = await readLiveDiskPrefs();
         if (!deps.canMutateState() || !(await deps.validateWakeTargetLiveInTx(tx, guard))) return { kind: "blocked" as const };
         const [st, asstDoc, personalDoc, delivDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc), tx.doc(ProactiveDeliveryDoc)]);
+        ensureAssistantState(asstDoc);
         const now = Date.now(), terms = forgottenForScope(personalDoc, pre.projectId);
+        if (!usedSourcesLive || !areUsedSourcesValidInDocs(usedSources, asstDoc, st, pre.topicId)) {
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, outcomeReason: "supplementary_evidence_revoked", now });
+          return { kind: "blocked" as const };
+        }
         const draftHasTombstone = Boolean(review.draftText && findMatchingForgottenTerm(review.draftText, terms));
         const filteredDraft = review.draftText && !draftHasTombstone ? relationshipForModel(review.draftText, terms).trim() : undefined;
         const draftClean = filteredDraft && !findMatchingForgottenTerm(filteredDraft, terms) ? filteredDraft : undefined;
@@ -405,10 +498,12 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
             await deferRequestedBackstageInTx(tx, { idemp, entryId, topicId: pre.topicId, convId: pre.convId, title, summary: draftClean, rawSummary: ev.summary, quietEndsAt, now });
             return { kind: "quiet_deferred" as const };
           }
-          if (gate.finalDisposition === "deliver") {
-            const { pubRef, txWithPub } = await publishDraftInTx(tx, { convId: pre.convId, wakeId: idemp, text: draftClean, projectScope: pre.projectId, now });
-            const handoff = await executeWorkHandoffInTx(txWithPub, { id: entryId, key: idemp, wakeId: idemp, disposition: "deliver", topicId: pre.topicId, conversationId: pre.convId, track, requested, title, summary: draftClean, publicationRef: pubRef, redact: redactAsst, now });
-            await bindWhyRefsInTx(txWithPub, { key: idemp, taskCandidateKey: entryId, pubRef, delivKey: handoff.deliveryRecord?.key, now });
+          if (gate.finalDisposition === "deliver" && !effQuiet.quiet) {
+            const existingRec = findReusableBackstageDeliveryInDoc(delivDoc as never, idemp, pre.topicId, pre.convId);
+            const preRecKey = existingRec?.key ?? (await admitProactiveDeliveryInTx(tx, { wakeId: idemp, target: pre.topicId, conversationId: pre.convId, generation: await allocateProactiveGenerationInTx(tx, idemp, pre.topicId), track, situationId: idemp, situationKey: `backstage:${idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title, summary: draftClean, preExistingOwed: requested || undefined, ruleIds: [], requestId: `kulo:backstage:${idemp}`, createdAt: now, updatedAt: now })).key;
+            const { pubRef, txWithPub } = await publishDraftInTx(tx, { convId: pre.convId, wakeId: idemp, deliveryKey: preRecKey, text: draftClean, projectScope: pre.projectId, now });
+            const handoff = await executeWorkHandoffInTx(txWithPub, { id: entryId, key: idemp, wakeId: idemp, deliveryKey: preRecKey, disposition: "deliver", topicId: pre.topicId, conversationId: pre.convId, track, requested, title, summary: draftClean, publicationRef: pubRef, redact: redactAsst, now });
+            await bindWhyRefsInTx(txWithPub, { key: idemp, taskCandidateKey: entryId, pubRef, delivKey: handoff.deliveryRecord?.key ?? preRecKey, now });
             return { kind: "published" as const };
           }
           if (gate.finalDisposition === "attach_next") {
@@ -426,12 +521,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         }
         if ((review.disposition === "attach_next" || review.disposition === "wake_owner") && body) {
           const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: idemp, wakeId: idemp, situationKey: sitKey, goalId: pre.goalId, topicId: pre.topicId, conversationId: pre.convId, projectId: pre.projectId, track, title, summary: body, worthMentioningReason: review.whyEvidence, changesNextAction: true, timelyNow: true, preferredDisposition: "attach_next", proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
-          const ck = String(pre.convId), curList = delivDoc.attachNext?.[ck] ?? [];
           if (gate.finalDisposition === "attach_next" || gate.finalDisposition === "deliver") {
-            const addedByReview = curList.find((x) => !priorAttachIds.has(x.id));
-            if (!addedByReview) await enqueuePrivateAttachNextInTx(tx, { conversationId: pre.convId, topicId: pre.topicId, projectScope: pre.projectId, summary: body, why: review.whyDelivery, createdAt: now });
-          } else if (curList.some((x) => !priorAttachIds.has(x.id))) {
-            delivDoc.attachNext[ck] = curList.filter((x) => priorAttachIds.has(x.id));
+            await enqueuePrivateAttachNextInTx(tx, { conversationId: pre.convId, topicId: pre.topicId, projectScope: pre.projectId, summary: body, why: review.whyDelivery, createdAt: now });
           }
         }
         await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
@@ -439,8 +530,17 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         return { kind: "done" as const };
       }, BG);
     } catch (err) {
-      await resetReviewTaskRetryPending(entryId, hadPriorFp, "handoff_commit_rolled_back");
-      throw err;
+      if (err instanceof QuotaConfirmAbortError) {
+        await harness.commit(async (tx) => {
+          const now = Date.now();
+          await executeWorkHandoffInTx(tx, { id: entryId, key: idemp, disposition: "record", summary: ev.summary, redact: redactAsst, now });
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: entryId, outcomeReason: "quota_confirm_rejected", now });
+        }, BG);
+        stage = { kind: "done" as const };
+      } else {
+        await resetReviewTaskRetryPending(entryId, hadPriorFp, "handoff_commit_rolled_back");
+        throw err;
+      }
     }
     if (stage.kind === "blocked") {
       await resetReviewTaskRetryPending(entryId, hadPriorFp, "target_blocked_before_commit");
@@ -470,7 +570,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     const ruleIds = input.matchedRules.map((r) => r.id), track = classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
     const wakeId = `wake-bs-${randomUUID().replaceAll("-", "").slice(0, 12)}`, taskCandKey = `wake:assistant_wake:${wakeId}`, now0 = Date.now();
     const admitted = await harness.commit(async (tx) => {
-      const [doc, state] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]); ensureAssistantState(doc);
+      const [doc, state, budgetDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(BackstageBudgetDoc)]);
+      ensureAssistantState(doc); ensureBackstageBudgetState(budgetDoc);
       if (!deps.canMutateState() || !isAssistantAppActive(doc, input.digest.appId)) return { kind: "skipped" as const };
       const sit = doc.situations[input.situationId];
       if (sit?.status === "dismissed" && (input.priorStatus !== "dismissed" || sit.updatedAt > input.priorUpdatedAt)) return { kind: "dismissed" as const };
@@ -489,6 +590,11 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         await settleEventReceipts(tx, input.receiptKeys, now0, ruleIds, rec.wakeId);
         return { kind: "deduplicated" as const };
       }
+      budgetDoc.reviewTasks![taskCandKey] = {
+        candidateKey: taskCandKey, fingerprint: `admit:${wakeId}`, track, status: "in_flight",
+        wakeId, topicId, conversationId: convId, deliveryRecordKey: rec.key, retryable: true, attempts: 0, updatedAt: now0,
+      };
+      budgetDoc.revision++;
       const curCard = doc.items.find((x) => x.situationId === input.situationId);
       if (input.skipAssistantCard || (curCard && P.isAssistantDecisionItem(curCard))) recordSituationWokenInDoc(doc, input.situationId, now0, topicId);
       else upsertAssistantCardInDoc(doc, { situationId: input.situationId, situationKey: input.situationKey, kind: "alert", sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, envName: input.envName, matterIdentity: input.matterIdentity, incomingMessageIds: collectIncomingMessageIds(input.events), title: input.title, summary: input.summary, rulesOnly: input.rulesOnly, eventIds: input.digest.eventIds, linkedTopicId: topicId === "root" ? undefined : topicId, lastWokenAt: now0, now: now0 });
@@ -499,15 +605,15 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     if (admitted.kind !== "admitted") return { status: admitted.kind };
     deps.onItemsChanged(admitted.rev, admitted.items);
 
-    const priorAttachIds = new Set(((await harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(convId)] ?? []).map((x) => x.id));
     const purgeWakeAttachNextInDoc = (delivDoc: { attachNext?: Record<string, Array<{ id: string; deliveryRecordKey?: string }>> }) => {
       const ck = String(convId), list = delivDoc.attachNext?.[ck];
-      if (Array.isArray(list)) delivDoc.attachNext![ck] = list.filter((x) => priorAttachIds.has(x.id) && x.deliveryRecordKey !== admitted.recKey) as never;
+      if (Array.isArray(list)) delivDoc.attachNext![ck] = list.filter((x) => x.deliveryRecordKey !== admitted.recKey) as never;
     };
     const cov = assessSourceCoverage({ sourceApp: input.digest.appId, driverId: input.events.at(-1)?.driverId }, asst);
+    const capturedWakeSupp: CapturedEvidenceSource[] = [];
     let res;
     try {
-      res = await evaluateWakeViaBackstageReview(backstageHost, { candidateKey: taskCandKey, wakeKind: "assistant_wake", wakeId, deliveryRecordKey: admitted.recKey, topicId, conversationId: convId, projectId: tp?.projectId ?? null, track, requested: track === "requested", isCritical: input.isCritical, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: input.summary, matchedRules: input.matchedRules, signalCoverage: cov.coverage, preExistingOwed: admitted.preExistingOwed, events: input.events.map((e) => ({ id: e.id, sourceApp: e.appId, sourceLabel: e.appLabel, sender: e.sender, summary: e.body, occurredAt: e.occurredAt })) });
+      res = await evaluateWakeViaBackstageReview(makeScopedHost(capturedWakeSupp), { candidateKey: taskCandKey, wakeKind: "assistant_wake", wakeId, deliveryRecordKey: admitted.recKey, deferTaskSettleToCaller: true, topicId, conversationId: convId, projectId: tp?.projectId ?? null, track, requested: track === "requested", isCritical: input.isCritical, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: input.summary, matchedRules: input.matchedRules, signalCoverage: cov.coverage, preExistingOwed: admitted.preExistingOwed, events: input.events.map((e) => ({ id: e.id, sourceApp: e.appId, sourceLabel: e.appLabel, sender: e.sender, summary: e.body, occurredAt: e.occurredAt })) });
     } catch {
       res = { reviewOutcome: "failed" as const, disposition: "record" as const, deliveryStatus: (track === "requested" ? "owed" : "failed") as "owed" | "failed", whyEvidence: "inference_error", whyDelivery: "幕后审议异常", outcomeReason: "inference_failed", llmCalls: 0, usedEvidencePass: false };
     }
@@ -523,6 +629,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         }, BG);
         return { status: "skipped" };
       }
+      await resetReviewTaskRetryPending(taskCandKey, undefined, res.outcomeReason ?? res.reviewOutcome);
       const comp = await commitProactiveWakeFailureOrCompensation(harness, { recKey: admitted.recKey, wakeId, topicId, track, situationId: input.situationId, title: input.title, summary: input.summary, receiptKeys: input.receiptKeys, ruleIds, reviewOutcome: res.reviewOutcome === "uncertain" ? "uncertain" : "failed", reason: res.outcomeReason ?? res.reviewOutcome, skipAssistantCard: input.skipAssistantCard, verifySourceEvents: (ids, vers) => assistantLedger.verifySourceEvents(ids, vers), now: () => Date.now() }, BG);
       if (comp.itemsChanged) deps.onItemsChanged(comp.itemsChanged.revision, projectRightRailAssistantItems(comp.itemsChanged.items));
       if (!comp.shouldNotify || !comp.identity) return { status: "skipped" };
@@ -533,124 +640,159 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
 
     const cleanEvIds = input.events.map((e) => e.id).filter(Boolean);
     const verMap = Object.fromEntries(input.events.filter((e) => Boolean(e.id && e.eventVersion)).map((e) => [e.id, e.eventVersion!] as const));
-    const liveReply = !ruleIds.length && !input.isCritical && input.events.length
-      ? await assistantLedger.inspectOutgoingResolution({ events: input.events, situationKey: input.situationKey, matter: input.matterIdentity }).catch(() => undefined)
-      : undefined;
+    const usedWakeSources = mergeUsedEvidenceSources(res, capturedWakeSupp, input.digest.appId);
+    const [liveReply, usedWakeSourcesLive] = await Promise.all([
+      !ruleIds.length && !input.isCritical && input.events.length
+        ? assistantLedger.inspectOutgoingResolution({ events: input.events, situationKey: input.situationKey, matter: input.matterIdentity }).catch(() => undefined)
+        : Promise.resolve(undefined),
+      checkUsedSourcesLiveOutsideTx(usedWakeSources),
+    ]);
 
-    const pubStage = await harness.commit(async (tx) => {
-      const [evAlive, liveDiskPrefs, deliveryDoc, asstDoc, stateDoc, personalDoc] = await Promise.all([
-        cleanEvIds.length ? assistantLedger.verifySourceEvents(cleanEvIds, Object.keys(verMap).length ? verMap : undefined).catch(() => false) : Promise.resolve(true),
-        readLiveDiskPrefs(),
-        tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(PersonalityDoc),
-      ]);
-      ensureAssistantState(asstDoc);
-      const now = Date.now(), curRec = deliveryDoc.records?.[admitted.recKey], liveTp = topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[topicId];
-      let receiptCancelled = false;
-      for (const rk of input.receiptKeys ?? curRec?.receiptKeys ?? []) {
-        const ack = (await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk })).ack as { cancelled?: unknown; wakeId?: unknown } | undefined;
-        if (ack?.cancelled === true || (ack?.wakeId && ack.wakeId !== wakeId)) { receiptCancelled = true; break; }
-      }
-      const sit = asstDoc.situations[input.situationId], wasDismissed = sit?.status === "dismissed" && (input.priorStatus !== "dismissed" || sit.updatedAt > input.priorUpdatedAt);
-      const topicValid = topicId === "root" ? Boolean(!liveTp || (liveTp.deletedAt === undefined && Number(liveTp.conversationId) === convId)) : Boolean(liveTp && liveTp.deletedAt === undefined && !liveTp.archivedFromRoot && Number(liveTp.conversationId) === convId);
-      const survivingRules = curRec && ruleIds.length ? filterAuthorizedRecordedRuleIds(asstDoc, curRec, topicId, now) : [];
-      const revoked = !curRec || curRec.reviewOutcome === "cancelled" || curRec.supersededAt !== undefined || curRec.supersededByKey !== undefined || curRec.title === "[已删除]"
-        || !evAlive || receiptCancelled || wasDismissed || !topicValid || !isAssistantAppActive(asstDoc, input.digest.appId)
-        || computeProactiveAuthEpoch(asstDoc, stateDoc, topicId, input.digest.appId) !== admitted.authEpoch || (ruleIds.length > 0 && survivingRules.length === 0);
-      if (revoked) {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        if (curRec && curRec.reviewOutcome !== "cancelled") {
-          if (!evAlive) { curRec.title = "[已删除]"; curRec.summary = ""; }
-          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: !evAlive ? "source_event_deleted" : "revoked_before_publish", notificationPending: false, now });
+    let pubStage: { kind: "skipped" } | { kind: "quiet_deferred" } | { kind: "published"; text: string; survivingRules: string[]; identity: ProactiveNotificationIdentity };
+    try {
+      pubStage = await harness.commit(async (tx) => {
+        const [evAlive, liveDiskPrefs, deliveryDoc, asstDoc, stateDoc, personalDoc] = await Promise.all([
+          cleanEvIds.length ? assistantLedger.verifySourceEvents(cleanEvIds, Object.keys(verMap).length ? verMap : undefined).catch(() => false) : Promise.resolve(true),
+          readLiveDiskPrefs(),
+          tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(PersonalityDoc),
+        ]);
+        ensureAssistantState(asstDoc);
+        const now = Date.now(), curRec = deliveryDoc.records?.[admitted.recKey], liveTp = topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[topicId];
+        let receiptCancelled = false;
+        for (const rk of input.receiptKeys ?? curRec?.receiptKeys ?? []) {
+          const ack = (await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk })).ack as { cancelled?: unknown; wakeId?: unknown } | undefined;
+          if (ack?.cancelled === true || (ack?.wakeId && ack.wakeId !== wakeId)) { receiptCancelled = true; break; }
         }
-        await settleEventReceipts(tx, input.receiptKeys, now, ruleIds, wakeId); return { kind: "skipped" as const };
-      }
-      if (curRec.wakeId !== wakeId || curRec.deliveryStatus === "published" || Boolean(curRec.publicationRef) || curRec.notifiedAt !== undefined) {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules.length ? survivingRules : ruleIds, curRec.wakeId);
-        return { kind: "skipped" as const };
-      }
-      if (survivingRules.length > 0) pruneSurvivingRecordedRules(curRec, survivingRules);
-      if (liveReply?.replied && liveReply.settled && !survivingRules.length && !input.isCritical) {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: "none", outcomeReason: "already_replied", notificationPending: false, now });
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
-      }
-      const projScope = liveTp?.projectId ?? null, terms = forgottenForScope(personalDoc, projScope);
-      const prefsText = (await resolveProactivePreferencesTextInTx(tx, { explicitText: liveDiskPrefs, ledgerDbPath: assistantLedger.dbPath, projectId: projScope })).text;
-      const effQuiet = input.isCritical ? { quiet: false, nextEffectiveWakeAt: null } : evaluateEffectiveQuietWindow({ nowMs: now, quietHours: asstDoc.quietHours, proactivePreferencesText: prefsText, isCritical: false, isWatchRule: survivingRules.length > 0, timezone: asstDoc.quietHours?.timezone });
-      if (track === "requested" && !input.isCritical && (res.deliveryStatus === "deferred" || res.outcomeReason === "proactive_preferences_quiet_hours" || effQuiet.quiet)) {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: admitted.recKey, now, quietEndsAt: effQuiet.nextEffectiveWakeAt ?? computeQuietHoursEndAfter(asstDoc.quietHours, now) });
-        await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules.length ? survivingRules : ruleIds, wakeId); return { kind: "quiet_deferred" as const };
-      }
-      if (res.reviewOutcome === "cancelled") {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: res.outcomeReason ?? "cancelled", notificationPending: false, now });
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
-      }
-      const attachMeta = compact({
-        deliveryRecordKey: admitted.recKey, sourceApp: input.digest.appId,
-        sourceEventIds: cleanEvIds.length ? cleanEvIds : undefined, authEpoch: admitted.authEpoch,
-      });
-      const persistVerifiedAttachNextInTx = async (summaryText: string) => {
-        const ck = String(convId), curList = deliveryDoc.attachNext?.[ck] ?? [];
-        const preAdded = curList.find((x) => !priorAttachIds.has(x.id));
-        if (preAdded) {
-          Object.assign(preAdded, { summary: summaryText.slice(0, 800), ...attachMeta });
-        } else {
-          const payload = { conversationId: convId, topicId, projectScope: projScope, summary: summaryText, why: res.whyDelivery, createdAt: now, ...attachMeta };
-          const enqueued = await enqueuePrivateAttachNextInTx(tx, payload);
-          Object.assign(enqueued, attachMeta);
-        }
-      };
-      if (res.reviewOutcome === "silent_decided" || res.disposition === "attach_next" || !res.draftText) {
-        if (res.disposition === "attach_next") {
-          const preAdded = (deliveryDoc.attachNext?.[String(convId)] ?? []).find((x) => !priorAttachIds.has(x.id));
-          const rawAttach = res.draftText ?? preAdded?.summary ?? input.summary;
-          const safeAttach = relationshipForModel(rawAttach, terms).trim();
-          if (safeAttach && !findMatchingForgottenTerm(rawAttach, terms) && !findMatchingForgottenTerm(safeAttach, terms) && !findMatchingForgottenTerm(`${input.title}\n${input.summary}`, terms)) {
-            const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: wakeId, wakeId, deliveryRecordKey: admitted.recKey, matchedRuleIds: survivingRules, situationId: input.situationId, situationKey: input.situationKey, topicId, conversationId: convId, projectId: projScope, track, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: safeAttach, worthMentioningReason: res.whyEvidence, coverage: cov.coverage, coverageGapNote: cov.coverageGapNote, changesNextAction: true, timelyNow: true, preferredDisposition: "attach_next", proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
-            if (gate.finalDisposition === "attach_next" || gate.finalDisposition === "deliver") await persistVerifiedAttachNextInTx(safeAttach);
-            else purgeWakeAttachNextInDoc(deliveryDoc as never);
-          } else {
-            purgeWakeAttachNextInDoc(deliveryDoc as never);
-          }
-        } else {
+        const sit = asstDoc.situations[input.situationId], wasDismissed = sit?.status === "dismissed" && (input.priorStatus !== "dismissed" || sit.updatedAt > input.priorUpdatedAt);
+        const topicValid = topicId === "root" ? Boolean(!liveTp || (liveTp.deletedAt === undefined && Number(liveTp.conversationId) === convId)) : Boolean(liveTp && liveTp.deletedAt === undefined && !liveTp.archivedFromRoot && Number(liveTp.conversationId) === convId);
+        const survivingRules = curRec && ruleIds.length ? filterAuthorizedRecordedRuleIds(asstDoc, curRec, topicId, now) : [];
+        const usedSourcesOk = usedWakeSourcesLive && areUsedSourcesValidInDocs(usedWakeSources, asstDoc, stateDoc, topicId);
+        const revoked = !curRec || curRec.reviewOutcome === "cancelled" || curRec.supersededAt !== undefined || curRec.supersededByKey !== undefined || curRec.title === "[已删除]"
+          || !evAlive || receiptCancelled || wasDismissed || !topicValid || !isAssistantAppActive(asstDoc, input.digest.appId)
+          || computeProactiveAuthEpoch(asstDoc, stateDoc, topicId, input.digest.appId) !== admitted.authEpoch
+          || !usedSourcesOk || (ruleIds.length > 0 && survivingRules.length === 0);
+        if (revoked) {
           purgeWakeAttachNextInDoc(deliveryDoc as never);
-          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: curRec.preExistingOwed ? "owed" : "none", outcomeReason: res.outcomeReason ?? "silent_decided", notificationPending: false, now });
+          if (curRec && curRec.reviewOutcome !== "cancelled") {
+            if (!evAlive) { curRec.title = "[已删除]"; curRec.summary = ""; }
+            await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: !evAlive ? "source_event_deleted" : !usedSourcesOk ? "supplementary_evidence_revoked" : "revoked_before_publish", notificationPending: false, now });
+          }
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, ruleIds, wakeId); return { kind: "skipped" as const };
         }
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
-      }
-      const cleanDraft = relationshipForModel(res.draftText, terms).trim();
-      if (!cleanDraft || findMatchingForgottenTerm(res.draftText, terms) || findMatchingForgottenTerm(cleanDraft, terms) || findMatchingForgottenTerm(`${input.title}\n${input.summary}`, terms)) {
-        purgeWakeAttachNextInDoc(deliveryDoc as never);
-        await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: "forgotten_term_revoked", notificationPending: false, now });
-        await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
-      }
-      const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: wakeId, wakeId, deliveryRecordKey: admitted.recKey, matchedRuleIds: survivingRules, situationId: input.situationId, situationKey: input.situationKey, topicId, conversationId: convId, projectId: projScope, track, isCritical: input.isCritical, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: cleanDraft, worthMentioningReason: res.whyEvidence, coverage: cov.coverage, coverageGapNote: cov.coverageGapNote, changesNextAction: true, timelyNow: true, lockScreenSafe: true, proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
-      if (gate.finalDisposition !== "deliver") {
-        if (track === "requested" && !input.isCritical && (gate.suppressionReason === "quiet_hours_deferred" || gate.suppressionReason?.includes("quiet"))) {
+        if (curRec.wakeId !== wakeId || curRec.deliveryStatus === "published" || Boolean(curRec.publicationRef) || curRec.notifiedAt !== undefined) {
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules.length ? survivingRules : ruleIds, curRec.wakeId);
+          return { kind: "skipped" as const };
+        }
+        if (survivingRules.length > 0) pruneSurvivingRecordedRules(curRec, survivingRules);
+        for (const src of usedWakeSources) {
+          if (src.supplementary || src.sourceApp !== input.digest.appId) {
+            curRec.sourceEpochs ??= {};
+            curRec.sourceEpochs[`supp_auth:${src.sourceApp}`] = src.authEpoch;
+            curRec.sourceEpochs[`supp_obs:${src.sourceApp}`] = src.observedEpoch;
+          }
+        }
+        if (liveReply?.replied && liveReply.settled && !survivingRules.length && !input.isCritical) {
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: "none", outcomeReason: "already_replied", notificationPending: false, now });
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
+        }
+        const projScope = liveTp?.projectId ?? null, terms = forgottenForScope(personalDoc, projScope);
+        const prefsText = (await resolveProactivePreferencesTextInTx(tx, { explicitText: liveDiskPrefs, ledgerDbPath: assistantLedger.dbPath, projectId: projScope })).text;
+        const hasQuietExemptRule = Boolean(survivingRules.length > 0 && hasAuthorizedQuietExemptRecordedRule(asstDoc, curRec, topicId, now));
+        const effQuiet = input.isCritical ? { quiet: false, nextEffectiveWakeAt: null } : evaluateEffectiveQuietWindow({ nowMs: now, quietHours: asstDoc.quietHours, proactivePreferencesText: prefsText, isCritical: false, isWatchRule: hasQuietExemptRule, timezone: asstDoc.quietHours?.timezone });
+        if (!input.isCritical && ((track === "requested" && (res.deliveryStatus === "deferred" || res.outcomeReason === "proactive_preferences_quiet_hours" || effQuiet.quiet)) || (effQuiet.quiet && (Boolean(curRec.preExistingOwed) || ruleIds.length > 0)))) {
           purgeWakeAttachNextInDoc(deliveryDoc as never);
           await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: admitted.recKey, now, quietEndsAt: effQuiet.nextEffectiveWakeAt ?? computeQuietHoursEndAfter(asstDoc.quietHours, now) });
           await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
-          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "quiet_deferred" as const };
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules.length ? survivingRules : ruleIds, wakeId); return { kind: "quiet_deferred" as const };
         }
-        if (gate.finalDisposition === "attach_next") await persistVerifiedAttachNextInTx(cleanDraft);
-        else purgeWakeAttachNextInDoc(deliveryDoc as never);
+        if (res.reviewOutcome === "cancelled") {
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: res.outcomeReason ?? "cancelled", notificationPending: false, now });
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
+        }
+        const attachMeta = compact({
+          deliveryRecordKey: admitted.recKey, sourceApp: input.digest.appId, situationId: input.situationId,
+          sourceEventIds: cleanEvIds.length ? cleanEvIds : undefined, authEpoch: admitted.authEpoch,
+        });
+        const persistVerifiedAttachNextInTx = async (summaryText: string) => {
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          const payload = { conversationId: convId, topicId, projectScope: projScope, summary: summaryText.slice(0, 800), why: res.whyDelivery, createdAt: now, ...attachMeta };
+          const enqueued = await enqueuePrivateAttachNextInTx(tx, payload);
+          Object.assign(enqueued, attachMeta);
+        };
+        const gateRuleIds = effQuiet.quiet && !hasQuietExemptRule ? [] : survivingRules;
+        if (res.reviewOutcome === "silent_decided" || res.disposition === "attach_next" || !res.draftText) {
+          if (res.disposition === "attach_next") {
+            const rawAttach = res.draftText ?? input.summary;
+            const safeAttach = relationshipForModel(rawAttach, terms).trim();
+            if (safeAttach && !findMatchingForgottenTerm(rawAttach, terms) && !findMatchingForgottenTerm(safeAttach, terms) && !findMatchingForgottenTerm(`${input.title}\n${input.summary}`, terms)) {
+              const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: wakeId, wakeId, deliveryRecordKey: admitted.recKey, matchedRuleIds: gateRuleIds, situationId: input.situationId, situationKey: input.situationKey, topicId, conversationId: convId, projectId: projScope, track, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: safeAttach, worthMentioningReason: res.whyEvidence, coverage: cov.coverage, coverageGapNote: cov.coverageGapNote, changesNextAction: true, timelyNow: true, preferredDisposition: "attach_next", proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
+              if (gate.finalDisposition === "attach_next" || gate.finalDisposition === "deliver") {
+                await persistVerifiedAttachNextInTx(safeAttach);
+                await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "prepared", disposition: "attach_next", deliveryStatus: curRec.preExistingOwed ? "owed" : "none", outcomeReason: "attach_next_enqueued", notificationPending: false, now });
+              } else {
+                purgeWakeAttachNextInDoc(deliveryDoc as never);
+                await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: curRec.preExistingOwed ? "owed" : "none", outcomeReason: gate.suppressionReason ?? "suppressed", notificationPending: false, now });
+              }
+            } else {
+              purgeWakeAttachNextInDoc(deliveryDoc as never);
+              await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: "forgotten_term_revoked", notificationPending: false, now });
+            }
+          } else {
+            purgeWakeAttachNextInDoc(deliveryDoc as never);
+            await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: curRec.preExistingOwed ? "owed" : "none", outcomeReason: res.outcomeReason ?? "silent_decided", notificationPending: false, now });
+          }
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
+        }
+        const cleanDraft = relationshipForModel(res.draftText, terms).trim();
+        if (!cleanDraft || findMatchingForgottenTerm(res.draftText, terms) || findMatchingForgottenTerm(cleanDraft, terms) || findMatchingForgottenTerm(`${input.title}\n${input.summary}`, terms)) {
+          purgeWakeAttachNextInDoc(deliveryDoc as never);
+          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: "forgotten_term_revoked", notificationPending: false, now });
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "skipped" as const };
+        }
+        const gate = await evaluateUnrequestedDeliveryGateInTx(tx, { key: wakeId, wakeId, deliveryRecordKey: admitted.recKey, matchedRuleIds: gateRuleIds, situationId: input.situationId, situationKey: input.situationKey, topicId, conversationId: convId, projectId: projScope, track, isCritical: input.isCritical, sourceApp: input.digest.appId, sourceLabel: input.digest.appLabel, title: input.title, summary: cleanDraft, worthMentioningReason: res.whyEvidence, coverage: cov.coverage, coverageGapNote: cov.coverageGapNote, changesNextAction: true, timelyNow: true, lockScreenSafe: true, proactivePreferencesText: prefsText, executeHandoff: false, redact: redactAsst, now });
+        if (gate.finalDisposition !== "deliver" || (!input.isCritical && effQuiet.quiet)) {
+          if (!input.isCritical && (track === "requested" || Boolean(curRec.preExistingOwed) || ruleIds.length > 0) && (effQuiet.quiet || gate.suppressionReason === "quiet_hours_deferred" || gate.suppressionReason?.includes("quiet"))) {
+            purgeWakeAttachNextInDoc(deliveryDoc as never);
+            await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: admitted.recKey, now, quietEndsAt: effQuiet.nextEffectiveWakeAt ?? computeQuietHoursEndAfter(asstDoc.quietHours, now) });
+            await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+            await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId); return { kind: "quiet_deferred" as const };
+          }
+          if (gate.finalDisposition === "attach_next") await persistVerifiedAttachNextInTx(cleanDraft);
+          else purgeWakeAttachNextInDoc(deliveryDoc as never);
+          await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, now });
+          await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId);
+          await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: gate.finalDisposition === "attach_next" ? "prepared" : "silent_decided", disposition: gate.finalDisposition === "attach_next" ? "attach_next" : "record", deliveryStatus: track === "requested" ? "owed" : "none", outcomeReason: gate.suppressionReason ?? (effQuiet.quiet ? "quiet_hours" : undefined), notificationPending: false, now });
+          return { kind: "skipped" as const };
+        }
+        purgeWakeAttachNextInDoc(deliveryDoc as never);
         await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId);
-        await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: gate.finalDisposition === "attach_next" ? "prepared" : "silent_decided", disposition: gate.finalDisposition, deliveryStatus: track === "requested" ? "owed" : "none", outcomeReason: gate.suppressionReason, notificationPending: false, now });
+        const { pubRef, txWithPub } = await publishDraftInTx(tx, { convId, wakeId, deliveryKey: admitted.recKey, text: cleanDraft, projectScope: projScope, now });
+        const obligationId = resolveDeliveryObligationId(curRec), notificationId = curRec.notificationId ?? `asst-bs:${obligationId}:${curRec.generation}`;
+        await settleProactiveDeliveryInTx(txWithPub, admitted.recKey, { reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published", publicationRef: pubRef, notificationPending: true, notificationId, now });
+        curRec.notificationPending = true; curRec.notificationId = notificationId;
+        await bindWhyRefsInTx(txWithPub, { key: wakeId, taskCandidateKey: taskCandKey, pubRef, delivKey: admitted.recKey, now });
+        return { kind: "published" as const, text: cleanDraft, survivingRules, identity: { obligationId, generation: curRec.generation, notificationId } };
+      }, BG);
+    } catch (err) {
+      if (!(err instanceof QuotaConfirmAbortError)) throw err;
+      pubStage = await harness.commit(async (tx) => {
+        const now = Date.now(), delivDoc = await tx.doc(ProactiveDeliveryDoc);
+        purgeWakeAttachNextInDoc(delivDoc as never);
+        await settleProactiveDeliveryInTx(tx, admitted.recKey, { reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: "none", outcomeReason: "quota_confirm_rejected", notificationPending: false, now });
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, outcomeReason: "quota_confirm_rejected", now });
+        await settleEventReceipts(tx, input.receiptKeys, now, ruleIds, wakeId);
         return { kind: "skipped" as const };
-      }
-      purgeWakeAttachNextInDoc(deliveryDoc as never);
-      await settleEventReceipts(tx, input.receiptKeys, now, survivingRules, wakeId);
-      const { pubRef, txWithPub } = await publishDraftInTx(tx, { convId, wakeId, deliveryKey: admitted.recKey, text: cleanDraft, projectScope: projScope, now });
-      const obligationId = resolveDeliveryObligationId(curRec), notificationId = curRec.notificationId ?? `asst-bs:${obligationId}:${curRec.generation}`;
-      await settleProactiveDeliveryInTx(txWithPub, admitted.recKey, { reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published", publicationRef: pubRef, notificationPending: true, notificationId, now });
-      curRec.notificationPending = true; curRec.notificationId = notificationId;
-      await bindWhyRefsInTx(txWithPub, { key: wakeId, taskCandidateKey: taskCandKey, pubRef, delivKey: admitted.recKey, now });
-      return { kind: "published" as const, text: cleanDraft, survivingRules, identity: { obligationId, generation: curRec.generation, notificationId } };
-    }, BG);
+      }, BG);
+    }
 
     if (pubStage.kind === "quiet_deferred") { await proactiveWake.syncQuietResumeTimer(false); return { status: "skipped" }; }
     if (pubStage.kind !== "published") return { status: "skipped" };
@@ -661,6 +803,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
 
   const runQuietSubconsciousPass: HubSuperagentAssembly["runQuietSubconsciousPass"] = async (opts = {}, ctx = BG) => {
     if (closed || !deps.canMutateState()) return undefined;
+    if ((await harness.snapshot(SubconsciousTendingDoc, ctx))?.mode !== "active") return undefined;
     const now = opts.now ?? Date.now(), recent = await assistantLedger.recentDigests({ sinceMs: now - 12 * 3_600_000, limit: 12 });
     const incrementalEvidence: WorkPackEvidenceItem[] = recent.items.filter((d) => !isHealthAppId(d.appId)).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, summary: d.digest, occurredAt: d.createdAt, watermark: String(d.id) }));
     return runL1SubconsciousTendingPass(harness, { ambientModel, topicId: opts.topicId, goalId: opts.goalId, incrementalEvidence, identityDir: deps.getIdentityDir(), redact: redactAsst, executeHandoff: true, isForegroundBusy: deps.isForegroundBusy, lastForegroundActivityAt: lastForegroundAt, minQuietGapMs: opts.minQuietGapMs, now }, ctx);
@@ -668,8 +811,8 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
   const maybeScheduleQuietTending = (topicId = "root") => {
     if (closed || quietTimer || !deps.canMutateState()) return;
     void Promise.all([harness.snapshot(SubconsciousTendingDoc, BG), harness.snapshot(WorkContinuityDoc, BG), harness.snapshot(AssistantDoc, BG)]).then(([td, cd, ad]) => {
-      const hasWork = td?.mode === "active" || Object.values(cd?.goals ?? {}).some((g) => g.status === "active") || Object.values(cd?.commitments ?? {}).some(isCommitmentOwed);
-      if (closed || quietTimer || !hasWork || !ad || ad.backgroundModel.mode === "off") return;
+      const hasWork = Object.values(cd?.goals ?? {}).some((g) => g.status === "active") || Object.values(cd?.commitments ?? {}).some(isCommitmentOwed) || td?.mode === "active";
+      if (closed || quietTimer || td?.mode !== "active" || !hasWork || !ad || ad.backgroundModel.mode === "off") return;
       quietTimer = setTimeout(() => { quietTimer = null; void runQuietSubconsciousPass({ topicId }).catch(() => {}); }, QUIET_IDLE_DELAY_MS); quietTimer.unref?.();
     }).catch(() => {});
   };

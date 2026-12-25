@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, UserEntry, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
@@ -83,7 +84,7 @@ export interface ApplyStagedChangesParams {
   commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId?: number;
 }
 export interface AskUserForTicketParams {
-  ticketId: string; question: string; options?: P.TicketWaitOption[]; showCard?: boolean;
+  ticketId: string; question: string; options?: P.TicketWaitOption[]; showCard?: boolean; requestId?: string;
 }
 export interface CloseTicketParams {
   commandId: string; ticketId: string; kind: P.TicketClosureKind; reason: string;
@@ -445,11 +446,22 @@ export function createOrchestratorToolsExtension(
       show_card: optBool("Show interactive card (default true)."),
     },
     ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.",
-    async (a, api, ctx) => H.jsonToolResult(await ctl.askUserForTicket!(compact({
-      ticketId: a.ticket_id, question: a.question,
-      options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined,
-      showCard: a.show_card,
-    }), srcOf(api), ctx)),
+    async (a, api, ctx) => {
+      const waitRequestId = a.show_card === false ? `req-wait-${randomUUID()}` : undefined;
+      const out = await ctl.askUserForTicket!(compact({
+        ticketId: a.ticket_id, question: a.question,
+        options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined,
+        showCard: a.show_card,
+        requestId: waitRequestId,
+      }), srcOf(api), ctx);
+      if (waitRequestId && typeof ctl.harness?.commit === "function") {
+        await ctl.harness.commit(async (tx) => {
+          const live = (await tx.doc(KuloStateDoc)).tickets[a.ticket_id];
+          if (live?.waiting && !live.waiting.requestId) live.waiting.requestId = waitRequestId;
+        }, ctx);
+      }
+      return H.jsonToolResult(waitRequestId && !("requestId" in out && out.requestId) ? { ...out, requestId: waitRequestId } : out);
+    },
   );
 
   const inspectStagedDiffTool = defMain(
