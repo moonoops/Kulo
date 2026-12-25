@@ -97,6 +97,7 @@ const MAX_INLINE_COMBINED_ZH_CHARS = 2_200;
 const MAX_INLINE_COMBINED_EN_CHARS = 3_800;
 const KULO_INSTRUCTIONS_WRAPPER_LEN = "<kulo_instructions>\n\n</kulo_instructions>".length;
 const KULO_SESSION_CONTEXT_WRAPPER_LEN = "<kulo_session_context>\n\n</kulo_session_context>".length;
+const KULO_CONTEXT_DELTA_WRAPPER_LEN = "<kulo_context_delta>\n\n</kulo_context_delta>".length;
 
 /**
  * Shared out-of-band static `SOUL.md` channel check (mirrors Hub `prompts/main-brain-acp.ts`).
@@ -142,13 +143,14 @@ export interface ThreePlaneTurnPromptOptions {
 /** Builds the minimal per-turn user prompt payload across Three-Plane delivery channels. */
 export function buildThreePlaneTurnPrompt(opts: ThreePlaneTurnPromptOptions): string {
   const staticBody = opts.staticPrompt?.trim();
+  const outOfBand = usesOutOfBandStaticSoulChannel(opts.kind, opts.posture);
+  const cap = inferInlineCombinedBudget(staticBody, opts.maxCombinedChars);
   let seed = opts.sessionSeed?.trim();
   if (opts.reanchor) {
-    const outOfBand = usesOutOfBandStaticSoulChannel(opts.kind, opts.posture);
-    const cap = !outOfBand ? inferInlineCombinedBudget(staticBody, opts.maxCombinedChars) : undefined;
     if (opts.nativeSystemDelivered) {
-      if (seed && cap !== undefined && staticBody) {
-        const maxSeed = Math.max(0, cap - staticBody.length - KULO_SESSION_CONTEXT_WRAPPER_LEN - 2);
+      if (seed && cap !== undefined) {
+        const staticCost = !outOfBand && staticBody ? staticBody.length + 2 : 0;
+        const maxSeed = Math.max(0, cap - staticCost - KULO_SESSION_CONTEXT_WRAPPER_LEN);
         seed = clipInline(seed, maxSeed);
       }
       return seed ? `<kulo_session_context>\n${seed}\n</kulo_session_context>\n\n${opts.prompt}` : opts.prompt;
@@ -163,7 +165,13 @@ export function buildThreePlaneTurnPrompt(opts: ThreePlaneTurnPromptOptions): st
     }
     return combined ? prependKuloInstructions(combined, opts.prompt) : opts.prompt;
   }
-  const delta = opts.contextDelta?.trim();
+  let delta = opts.contextDelta?.trim();
+  if (!delta) return opts.prompt;
+  if (cap !== undefined) {
+    const staticCost = !outOfBand && staticBody ? staticBody.length + 2 : 0;
+    const maxDelta = Math.max(0, cap - staticCost - KULO_CONTEXT_DELTA_WRAPPER_LEN);
+    delta = clipInline(delta, maxDelta);
+  }
   return delta ? `<kulo_context_delta>\n${delta}\n</kulo_context_delta>\n\n${opts.prompt}` : opts.prompt;
 }
 

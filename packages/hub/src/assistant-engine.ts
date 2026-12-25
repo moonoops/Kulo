@@ -104,11 +104,17 @@ export class AssistantCoordinator {
     if (this.#gated() || (!urgent && this.host.isForegroundBusy())) return this.#defer(key, input);
     this.#start(key, input);
   }
-  async #isQueuedWithoutListener(pending: readonly { recKey: string }[]): Promise<boolean> {
-    if (!this.host.canEmitNotification || this.host.canEmitNotification()) return false;
-    if (!pending.length) return true;
+  async #isQueuedWithoutListener(pending: readonly { recKey: string; identity: { generation: number; notificationId: string } }[]): Promise<boolean> {
+    if (!pending.length || this.host.canEmitNotification?.() !== false) return false;
     const doc = await this.host.harness.snapshot(ProactiveDeliveryDoc, BG).catch(() => undefined);
-    return pending.every((p) => { const r = doc?.records?.[p.recKey]; return Boolean(r && r.reviewOutcome !== "cancelled" && r.notificationPending === true); });
+    return pending.every((p) => {
+      const r = doc?.records?.[p.recKey];
+      return Boolean(
+        r && r.generation === p.identity.generation && r.notificationId === p.identity.notificationId
+        && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined
+        && r.notificationPending === true && r.notifiedAt === undefined && r.title !== "[已删除]",
+      );
+    });
   }
   async waitIdle() {
     while (this.#inFlight.size || this.#pending.size || this.#pruneInFlight)
@@ -817,6 +823,10 @@ export class AssistantCoordinator {
       if (input.action === "acknowledge" || input.action === "mute_app") {
         const res = S.dismissAssistantItemInDoc(doc, input.itemId, input.expectedRevision, { muteApp: input.action === "mute_app", now });
         if ("conflict" in res) failHttp(409, "assistant_item_conflict", CONFLICT_MSG);
+        if ("mutedApp" in res && res.mutedApp) {
+          doc.providerEpochs ??= {};
+          doc.providerEpochs[res.mutedApp] = (doc.providerEpochs[res.mutedApp] ?? 0) + 1;
+        }
         await writeDeliveryReceipt(tx, input.intent, baseAck, "complete");
         return { ack: baseAck, itemsChanged: snapItems(doc, now), mutedApps: "mutedApp" in res && res.mutedApp ? [...doc.mutedApps] : undefined };
       }

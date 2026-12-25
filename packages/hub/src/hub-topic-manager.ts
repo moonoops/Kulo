@@ -7,6 +7,7 @@ import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { findReplyWakeAttribution, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { hasAuthorizedWakeWatchRule } from "./assistant-send-lease.js";
 import { AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { isErrCode, own, safeInt, sha256, vals } from "./capability-helpers.js";
@@ -691,13 +692,7 @@ export class HubTopicManager {
       const [asst, st, pd] = await Promise.all([tx.doc(AssistantDoc), tx.doc(S.KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
       const { text } = await resolveProactivePreferencesTextInTx(tx, { projectId: st.topics?.[topicId]?.projectId });
       const nowMs = dec.createdAt ? dec.createdAt + Math.max(0, Date.now() - t0) : Date.now();
-      const rec = wake.wakeId ? vals(pd.records).find((r) => r.wakeId === wake.wakeId && r.target === topicId && !r.supersededAt && r.reviewOutcome !== "cancelled") : undefined;
-      const rawIds = rec ? rec.ruleIds : ((wake as { matchedRuleIds?: unknown; healthWatchRuleIds?: unknown }).matchedRuleIds ?? (wake as { healthWatchRuleIds?: unknown }).healthWatchRuleIds);
-      const rids = Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : [];
-      const isWatchRule = rids.some((id) => {
-        const r = asst.watchRules?.find((x) => x.id === id);
-        return Boolean(r && (r.targetTopicId ?? "root") === topicId && !r.plan?.cancelledAt && !r.plan?.pauseReason && ((r.status === "active" && (r.expiresAt == null || r.expiresAt > nowMs)) || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null))));
-      });
+      const isWatchRule = hasAuthorizedWakeWatchRule(asst.watchRules, wake, nowMs, { topicId, asstDoc: asst, deliveryDoc: pd });
       return evaluateEffectiveQuietWindow({ nowMs, quietHours: asst.quietHours, proactivePreferencesText: text, isWatchRule, timezone: asst.quietHours?.timezone });
     }, BG).catch(() => ({ quiet: true }));
     if (!this.#closed() && !quiet) for (const l of this.#d.listeners) l.onNotification?.(dec);

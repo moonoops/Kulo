@@ -1,7 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { EXTERNAL_AGENT_KINDS } from "@kulo/protocol";
+import { EXTERNAL_AGENT_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES } from "@kulo/protocol";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import {
@@ -731,6 +733,178 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               }
             }
           }
+        }
+      }
+    }
+  });
+
+  it("Gate 2-4 R6 MF-14: aligns versioned SHA-256 skill estimation (74 vs 175), preserves Alex + core identity docs under 10 real skills + 13 MCP tools, and enforces <= 2200 ZH / <= 3800 EN across Codex, Hermes out-of-band channel, and Pi Turn-2 single-char identity updates", () => {
+    // 1. Default 2 projectable skills stored under 64-hex SHA-256 versioned directories MUST estimate 74 chars (never 175)!
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const versionedDefaultBundles = [
+      `/var/kulo/skills/packages/genui-cards/${shaA}`,
+      `/var/kulo/skills/packages/interactive-html/${shaB}`,
+    ];
+    const expectedDefaultLine = "Available Kulo Skills: genui-cards, interactive-html (read via kulo_skill)";
+    expect(expectedDefaultLine.length).toBe(74);
+    expect(estimateMainBrainSkillIndexChars(versionedDefaultBundles, MAIN_BRAIN_MCP_TOOL_NAMES)).toBe(74);
+
+    // 2. Load the 10 REAL repository skill directories (`packages/hub/skills/*`) + ALL 13 `MAIN_BRAIN_MCP_TOOL_NAMES`!
+    const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
+    const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => path.join(realSkillsRoot, e.name))
+      .sort();
+    expect(real10SkillDirs).toHaveLength(10);
+    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChat13Tools).toHaveLength(13);
+
+    const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
+    const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
+    const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
+    expect(real10SkillChars).toBe(real10SkillLine.length);
+
+    // Also verify versioned SHA-256 paths for all 10 real skills resolve to the exact same 10 slugs:
+    const real10VersionedPaths = real10Slugs.map((slug, idx) => `/var/kulo/skills/packages/${slug}/${String(idx).repeat(64).slice(0, 64)}`);
+    expect(estimateMainBrainSkillIndexChars(real10VersionedPaths, MAIN_BRAIN_MCP_TOOL_NAMES)).toBe(real10SkillLine.length);
+
+    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+    const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
+    const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
+    const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+    const userPrompt = "请汇报当前项目状态";
+
+    const assertHasNonEmptyDocBody = (haystack: string, docFile: string, label: string) => {
+      const marker = `## ${docFile}\n`;
+      const idx = haystack.indexOf(marker);
+      expect(idx, `${label} missing ${marker}`).toBeGreaterThanOrEqual(0);
+      const after = haystack.slice(idx + marker.length).split("\n\n")[0]?.trim() ?? "";
+      expect(after.length, `${label} empty body for ${docFile}`).toBeGreaterThanOrEqual(12);
+    };
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["codex", "hermes", "pi", "antigravity", "claude-code"] as const) {
+        for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+          ["zh", idZh120, relZh1150, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", idEn120, relEn1150, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const outOfBand = usesOutOfBandStaticSoulChannel(kind, posture);
+          const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
+          const promptCtx = {
+            agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+            enabledMcpTools: mainChat13Tools,
+            localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: relDoc },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+
+          // --- Turn 1 (reanchor = true): covers Codex 10 real skills AND Hermes isolated_brain out-of-band channel! ---
+          const turn1 = planMainBrainTurnInstructions({
+            promptCtx, reanchor: true, livingSummary: livingSummary1600,
+            separateStaticChannel: outOfBand,
+            extraInlineChars: real10SkillChars,
+          });
+          const staticBody = [turn1.staticPrompt.trim(), real10SkillLine].filter(Boolean).join("\n\n");
+          const turn1UserPrompt = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: true, kind, posture,
+            staticPrompt: staticBody, sessionSeed: turn1.sessionSeed, prompt: userPrompt,
+          });
+          const inlinePrefix1 = turn1UserPrompt === userPrompt
+            ? ""
+            : turn1UserPrompt.slice(0, turn1UserPrompt.length - userPrompt.length - 2);
+
+          if (outOfBand) {
+            // Hermes isolated_brain: SOUL.md is out-of-band, while sessionSeed + skillIndex + wrappers MUST stay <= 2200 / 3800 (sealing 2,647!)
+            const hermesDynamicPlusSkill = inlinePrefix1.length + 2 + real10SkillLine.length;
+            expect(
+              hermesDynamicPlusSkill,
+              `Hermes out-of-band Turn-1 dynamic+skill ${lang} (${hermesDynamicPlusSkill} > ${combinedMax})`,
+            ).toBeLessThanOrEqual(combinedMax);
+            expect(staticBody).toContain("Alex");
+            assertHasNonEmptyDocBody(staticBody, "identity-agreement.md", `Hermes SOUL ${lang}`);
+            assertHasNonEmptyDocBody(inlinePrefix1, "relationship.md", `Hermes seed ${lang}`);
+            assertHasNonEmptyDocBody(inlinePrefix1, "proactive-preferences.md", `Hermes seed ${lang}`);
+          } else {
+            const totalTurn1 = nativeSystemDelivered
+              ? staticBody.length + (inlinePrefix1 ? 2 + inlinePrefix1.length : 0)
+              : inlinePrefix1.length;
+            expect(
+              totalTurn1,
+              `Turn-1 10-skills+13-tools ${kind} ${posture} ${lang} (${totalTurn1} > ${combinedMax})`,
+            ).toBeLessThanOrEqual(combinedMax);
+            const allDeliveredTurn1 = nativeSystemDelivered ? `${staticBody}\n\n${inlinePrefix1}` : inlinePrefix1;
+            expect(allDeliveredTurn1).toContain("Alex");
+            assertHasNonEmptyDocBody(allDeliveredTurn1, "identity-agreement.md", `Turn-1 ${kind} ${posture} ${lang}`);
+            assertHasNonEmptyDocBody(allDeliveredTurn1, "relationship.md", `Turn-1 ${kind} ${posture} ${lang}`);
+            assertHasNonEmptyDocBody(allDeliveredTurn1, "proactive-preferences.md", `Turn-1 ${kind} ${posture} ${lang}`);
+          }
+
+          // --- Turn 2 (reanchor = false): 1-char edit to relationship.md (Pi / native system subsequent turn <= 2200 / 3800, sealing 3789 / 5444!) ---
+          const prevState = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+          const editedRel1Char = `${relDoc.slice(0, -1)}!`;
+          const turn2 = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRel1Char },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false,
+            prev: prevState,
+            separateStaticChannel: outOfBand,
+            extraInlineChars: real10SkillChars,
+          });
+          expect(turn2.contextDelta).toBeDefined();
+          const turn2UserPrompt = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: false, kind, posture,
+            staticPrompt: staticBody, contextDelta: turn2.contextDelta, prompt: userPrompt,
+          });
+          const inlinePrefix2 = turn2UserPrompt === userPrompt
+            ? ""
+            : turn2UserPrompt.slice(0, turn2UserPrompt.length - userPrompt.length - 2);
+          expect(inlinePrefix2.startsWith("<kulo_context_delta>\n")).toBe(true);
+          expect(inlinePrefix2.endsWith("\n</kulo_context_delta>")).toBe(true);
+
+          const totalTurn2 = outOfBand
+            ? inlinePrefix2.length + 2 + real10SkillLine.length
+            : staticBody.length + 2 + inlinePrefix2.length;
+          expect(
+            totalTurn2,
+            `Turn-2 1-char identity delta ${kind} ${posture} ${lang} (${totalTurn2} > ${combinedMax})`,
+          ).toBeLessThanOrEqual(combinedMax);
+          expect(inlinePrefix2).toContain("Alex");
+          assertHasNonEmptyDocBody(inlinePrefix2, "identity-agreement.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
+          assertHasNonEmptyDocBody(inlinePrefix2, "relationship.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
+          assertHasNonEmptyDocBody(inlinePrefix2, "proactive-preferences.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
         }
       }
     }

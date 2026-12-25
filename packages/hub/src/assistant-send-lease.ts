@@ -21,6 +21,18 @@ import { deferProactiveDeliveryForQuietWindowInTx, WorkContinuityDoc } from "./w
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
 export const SEND_LEASE_TTL_MS = 30_000;
+export const BACKSTAGE_REVIEW_LEASE_TTL_MS = 60_000;
+export const RECOVERY_RETRY_BACKOFF_MS = 5_000;
+
+export type BackstageReviewTasksSnapshot = Readonly<{
+  reviewTasks?: Readonly<Record<string, {
+    status?: string;
+    deliveryRecordKey?: string;
+    wakeId?: string;
+    topicId?: string;
+    updatedAt?: number;
+  }>>;
+}>;
 
 export type LeasedProactiveDeliveryRecord = ProactiveDeliveryRecord & {
   activeSendToken?: string;
@@ -84,6 +96,99 @@ export async function settleEventReceipts(
     receipt.phase = "complete";
     receipt.ack = { deliveredAt: at, ruleIds: [...ruleIds], ...(wakeId ? { wakeId } : {}) };
   }
+}
+
+const isHealthSourceId = (appId: string): boolean => {
+  const n = appId.trim().toLowerCase();
+  return n === "apple-health" || n === "com.apple.health" || n.startsWith("health:");
+};
+
+const isHealthWatchRule = (r: Readonly<AssistantWatchRule>): boolean =>
+  Boolean(r.apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health")));
+
+/**
+ * Unified real-time persisted watch-rule authorization check for quiet-hours DND exemption (`R4-03`).
+ * Fail-closed when `recordedVersion` is absent or mismatched, when `expiresAt <= now` (including
+ * rules triggered right before quiet hours), when paused/cancelled, target mismatched, or Apple Health.
+ */
+export function isLiveWatchRuleQuietExemptAuthorized(
+  rules: readonly AssistantWatchRule[] | undefined,
+  opts: {
+    ruleId: string;
+    topicId: string;
+    now: number;
+    recordedVersion: unknown;
+  },
+): boolean {
+  if (typeof opts.recordedVersion !== "string" || !opts.recordedVersion) return false;
+  const r = rules?.find((x) => x.id === opts.ruleId);
+  if (!r || (r.targetTopicId ?? "root") !== opts.topicId) return false;
+  if (isHealthWatchRule(r)) return false;
+  if (r.plan?.cancelledAt || r.plan?.pauseReason || r.status === "paused") return false;
+  if (r.expiresAt != null && r.expiresAt <= opts.now) return false;
+  const statusOk = r.status === "active" || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null));
+  if (!statusOk) return false;
+  return ruleVersion(r) === opts.recordedVersion;
+}
+
+export function hasAuthorizedQuietExemptRecordedRule(
+  doc: Readonly<Pick<AssistantDurableState, "watchRules">> | undefined,
+  rec: Readonly<Pick<ProactiveDeliveryRecord, "ruleIds" | "ruleVersions" | "sourceApp" | "privateContext">>,
+  topicId: string,
+  now: number,
+): boolean {
+  if (rec.privateContext === true || (rec.sourceApp && isHealthSourceId(rec.sourceApp))) return false;
+  if (!doc || (rec.sourceApp && !isAssistantAppActive(doc as AssistantDurableState, rec.sourceApp))) return false;
+  return rec.ruleIds.some((ruleId) =>
+    isLiveWatchRuleQuietExemptAuthorized(doc.watchRules, {
+      ruleId,
+      topicId,
+      now,
+      recordedVersion: rec.ruleVersions?.[ruleId],
+    }),
+  );
+}
+
+export function hasActiveInFlightBackstageReview(
+  budgetSnap: BackstageReviewTasksSnapshot | undefined,
+  rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
+  nowMs: number,
+  leaseTtlMs = BACKSTAGE_REVIEW_LEASE_TTL_MS,
+): boolean {
+  for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
+    if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
+    if (nowMs - t.updatedAt >= leaseTtlMs) continue;
+    const matchesKey = Boolean(t.deliveryRecordKey && t.deliveryRecordKey === rec.key);
+    const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
+    if (matchesKey || matchesWake) return true;
+  }
+  return false;
+}
+
+export function inspectActiveBackstageReviewWakeSchedule(
+  delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
+  budgetSnap: BackstageReviewTasksSnapshot | undefined,
+  nowMs: number,
+  leaseTtlMs = BACKSTAGE_REVIEW_LEASE_TTL_MS,
+): { hasDue: boolean; nextWakeAt: number | null } {
+  let nextWakeAt: number | null = null;
+  for (const rec of Object.values(delivSnap?.records ?? {})) {
+    if (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined
+        || rec.notificationPending === true || (rec.reviewOutcome !== "pending" && rec.reviewOutcome !== "needs_evidence")) {
+      continue;
+    }
+    for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
+      if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
+      const matchesKey = Boolean(t.deliveryRecordKey && t.deliveryRecordKey === rec.key);
+      const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
+      if (!matchesKey && !matchesWake) continue;
+      const expiresAt = t.updatedAt + leaseTtlMs;
+      if (expiresAt > nowMs) {
+        nextWakeAt = nextWakeAt === null ? expiresAt : Math.min(nextWakeAt, expiresAt);
+      }
+    }
+  }
+  return { hasDue: false, nextWakeAt };
 }
 
 export function isSingleRecordedRuleStillAuthorized(
@@ -154,6 +259,25 @@ export function inspectProactiveSendLeaseWakeSchedule(
         nextWakeAt = nextWakeAt === null ? r.sendingLeaseUntil : Math.min(nextWakeAt, r.sendingLeaseUntil);
       }
     }
+  }
+  return { hasDue, nextWakeAt };
+}
+
+export function inspectRetryWakeScheduleMap(
+  retryMap: Map<string, number>,
+  delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
+  nowMs: number,
+): { hasDue: boolean; nextWakeAt: number | null } {
+  let hasDue = false;
+  let nextWakeAt: number | null = null;
+  for (const [recKey, dueAt] of retryMap) {
+    const r = delivSnap?.records?.[recKey];
+    if (!r || r.reviewOutcome === "cancelled" || r.supersededAt !== undefined || r.notifiedAt !== undefined) {
+      retryMap.delete(recKey);
+      continue;
+    }
+    if (dueAt <= nowMs) hasDue = true;
+    else nextWakeAt = nextWakeAt === null ? dueAt : Math.min(nextWakeAt, dueAt);
   }
   return { hasDue, nextWakeAt };
 }
@@ -305,7 +429,8 @@ export async function claimProactiveNotificationSend(
 
     if (!curRec.isCritical) {
       const qh = p.quietHours ?? doc.quietHours;
-      const hasAuthorizedWatchRule = survivingRuleIds.length > 0;
+      const hasAuthorizedWatchRule = survivingRuleIds.length > 0
+        && hasAuthorizedQuietExemptRecordedRule(doc, curRec, curRec.target, ts);
       if (!prefsReadFailed) {
         const prefEval = evaluateProactivePreferencesText(resolvedPrefsText, {
           track: curRec.track, isCritical: false, topicId: curRec.target, topicTitle: topic?.title,
@@ -369,16 +494,21 @@ export async function confirmProactiveCompensationNotified(
 ): Promise<boolean> {
   return harness.commit(async (tx) => {
     const rec = (await tx.doc(ProactiveDeliveryDoc)).records?.[recKey] as LeasedProactiveDeliveryRecord | undefined;
-    if (!rec) return false;
+    if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined
+        || rec.supersededByKey !== undefined || rec.title === "[已删除]") {
+      return false;
+    }
     if (expected && (rec.generation !== expected.generation || rec.notificationId !== expected.notificationId
         || resolveDeliveryObligationId(rec) !== expected.obligationId)) {
       return false;
     }
-    if (rec.activeSendToken !== undefined || sendToken !== undefined) {
-      if (!sendToken || rec.activeSendToken !== sendToken) return false;
+    const ts = now();
+    if (!sendToken || rec.activeSendToken !== sendToken
+        || typeof rec.sendingLeaseUntil !== "number" || ts > rec.sendingLeaseUntil) {
+      return false;
     }
     clearProactiveSendLease(rec);
-    return confirmProactiveNotificationInTx(tx, recKey, now());
+    return confirmProactiveNotificationInTx(tx, recKey, ts);
   }, ctx);
 }
 
@@ -402,11 +532,6 @@ export interface WakeWatchRuleAuthCheckOptions {
   asstDoc?: Readonly<AssistantDurableState>;
   deliveryDoc?: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }>;
 }
-
-const isHealthSourceId = (appId: string): boolean => {
-  const n = appId.trim().toLowerCase();
-  return n === "apple-health" || n === "com.apple.health" || n.startsWith("health:");
-};
 
 export function hasAuthorizedWakeWatchRule(
   cachedRules: readonly AssistantWatchRule[] | undefined,
@@ -444,6 +569,9 @@ export function hasAuthorizedWakeWatchRule(
       if (!liveRec) return false;
     }
   }
+  if (liveRec && (liveRec.privateContext === true || (liveRec.sourceApp && (isHealthSourceId(liveRec.sourceApp) || (opts?.asstDoc && !isAssistantAppActive(opts.asstDoc, liveRec.sourceApp)))))) {
+    return false;
+  }
 
   const rawIds = liveRec ? liveRec.ruleIds : d.matchedRuleIds;
   const rids = Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
@@ -451,18 +579,14 @@ export function hasAuthorizedWakeWatchRule(
   const ruleVersions: Readonly<Record<string, unknown>> | undefined = liveRec?.ruleVersions
     ?? (isRecord(d.matchedRuleVersions) ? d.matchedRuleVersions : undefined);
 
-  return rids.some((id) => {
-    const r = rules.find((x) => x.id === id);
-    if (!r || (r.targetTopicId ?? "root") !== targetTopic) return false;
-    if (r.apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health"))) return false;
-    if (r.plan?.cancelledAt || r.plan?.pauseReason || r.status === "paused") return false;
-    if (r.expiresAt != null && r.expiresAt <= nowMs) return false;
-    const statusOk = r.status === "active" || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null));
-    if (!statusOk) return false;
-    const expVer = ruleVersions?.[id];
-    if (typeof expVer === "string" && expVer.length > 0 && ruleVersion(r) !== expVer) return false;
-    return true;
-  });
+  return rids.some((ruleId) =>
+    isLiveWatchRuleQuietExemptAuthorized(rules, {
+      ruleId,
+      topicId: targetTopic,
+      now: nowMs,
+      recordedVersion: ruleVersions?.[ruleId],
+    }),
+  );
 }
 
 export async function mergeRecordedWatchRulesForAfterCheckInTx(

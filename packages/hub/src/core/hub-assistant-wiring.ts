@@ -33,7 +33,7 @@ import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
-import { ensureWorkContinuityState, WorkContinuityDoc } from "../work-continuity.js";
+import { ensureWorkContinuityState, reconcileProactivePreferencesPendingRecord, WorkContinuityDoc } from "../work-continuity.js";
 import {
   ensureWorkHandoffState, executeWorkHandoff, lookupGrantAlias, MAX_MAINTENANCE_LOG,
   reconcilePendingOwnerWakes, validateAndVoidPendingWakeInDocs, WorkHandoffDoc,
@@ -162,6 +162,25 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const larkConnector = new LarkConnectorService({
     persistedConfig: async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] },
     saveConfig: (next) => patchAsst((doc) => {
+      const prev = doc.lark;
+      const prevSet = new Set(prev?.selectedProfiles ?? []), nextSet = new Set(next.selectedProfiles);
+      const enabledChanged = Boolean(prev?.enabled) !== Boolean(next.enabled);
+      const changed = new Set<string>();
+      if (enabledChanged) {
+        for (const prof of prevSet) changed.add(prof);
+        for (const prof of nextSet) changed.add(prof);
+      } else {
+        for (const prof of prevSet) if (!nextSet.has(prof)) changed.add(prof);
+        for (const prof of nextSet) if (!prevSet.has(prof)) changed.add(prof);
+      }
+      if (enabledChanged || changed.size > 0) {
+        doc.providerEpochs ??= {};
+        doc.providerEpochs.lark = (doc.providerEpochs.lark ?? 0) + 1;
+        for (const prof of changed) {
+          const key = `lark:${prof}`;
+          doc.providerEpochs[key] = (doc.providerEpochs[key] ?? 0) + 1;
+        }
+      }
       doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
     }),
     cursorStore: assistantLedger.larkCursorStore(), redact: redactAsst,
@@ -188,6 +207,11 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     saveConfig: (next) => patchAsst((doc) => {
       const hc = _rt.clusterHostContext;
       const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
+      const prev = doc.homeAssistant;
+      if (Boolean(prev?.enabled) !== Boolean(next.enabled) || (prev?.baseUrl || undefined) !== (next.baseUrl || undefined)) {
+        doc.providerEpochs ??= {};
+        doc.providerEpochs["home-assistant"] = (doc.providerEpochs["home-assistant"] ?? 0) + 1;
+      }
       doc.homeAssistant = compact({
         enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
       }) as typeof doc.homeAssistant;
@@ -226,20 +250,26 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   };
   const getProactivePreferencesText = () =>
     p.identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""), () => undefined);
+  p.identityFiles.setProactivePreferencesPendingReconciler((rec) =>
+    reconcileProactivePreferencesPendingRecord(harness, rec, BG),
+  );
   p.identityFiles.setOnProactivePreferencesChange(async (info) => {
     if (_rt.closed) return;
+    const clean = info.content.trim().slice(0, 16_000);
+    const snap = await harness.snapshot(WorkContinuityDoc, BG);
+    if ((snap?.proactivePreferencesRevision ?? 0) >= info.revision && (snap?.proactivePreferencesSnapshot ?? "") === clean) return;
     await harness.commit(async (tx) => {
       const cont = await tx.doc(WorkContinuityDoc);
       ensureWorkContinuityState(cont);
       if (info.revision > (cont.proactivePreferencesRevision ?? 0)) {
         cont.proactivePreferencesRevision = info.revision;
-        cont.proactivePreferencesSnapshot = info.content;
+        if (clean) cont.proactivePreferencesSnapshot = clean; else delete cont.proactivePreferencesSnapshot;
         cont.revision++;
-      } else if (cont.proactivePreferencesSnapshot !== info.content) {
-        cont.proactivePreferencesSnapshot = info.content;
+      } else if ((cont.proactivePreferencesSnapshot ?? "") !== clean) {
+        if (clean) cont.proactivePreferencesSnapshot = clean; else delete cont.proactivePreferencesSnapshot;
         cont.revision++;
       }
-    }, BG).catch(() => {});
+    }, BG);
   });
   let verifyHealthSourceEvents: ((
     ids: readonly string[],

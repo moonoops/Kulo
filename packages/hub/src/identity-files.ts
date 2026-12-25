@@ -27,7 +27,8 @@ export const PROACTIVE_PREFERENCES_PENDING_FILE = ".proactive-preferences.pendin
 export const MANAGED_IDENTITY_DIRECTORY_KEY = "managed:identity";
 
 export interface ProactivePreferencesPendingRecord {
-  operation: "save" | "rollback"; opSummary: string; targetSha256: string | null; backupId: string;
+  operationId: string; operation: "save" | "rollback"; commandId?: string; idempotencyKey: string; opDigest?: string;
+  opSummary: string; expectedSha256: string | null; targetSha256: string | null; backupId: string;
   directoryRevision: number; preferencesRevision: number; at: number; savedAt: string; restoredMissing: boolean;
 }
 
@@ -112,7 +113,8 @@ function parseMutationBase(value: unknown, kind: "write" | "rollback", directFil
     directoryRevision: v.directoryRevision, sha256: parsedSha,
     ...(file === PROACTIVE_PREFERENCES_FILE && expectedPreferencesRevision !== undefined ? { preferencesRevision: expectedPreferencesRevision } : {}),
   };
-  return { obj: value, file, expected, expectedPreferencesRevision, summary };
+  const commandId = typeof value.commandId === "string" && value.commandId.trim() ? value.commandId.trim() : undefined;
+  return { obj: value, file, expected, expectedPreferencesRevision, summary, commandId };
 }
 
 function parseBackupRecord(r: unknown): BackupRecord {
@@ -136,11 +138,12 @@ export const getObservedProactivePreferencesRevision = (v: IdentityVersion | und
   v?.preferencesRevision ?? (v ? observedPrefsRevisionByVersion.get(v) : undefined);
 
 export interface ProactivePreferencesLockHooks {
-  expectedPreferencesRevision?: number;
+  expectedPreferencesRevision?: number; operationId?: string; commandId?: string; idempotencyKey?: string; opDigest?: string;
   beforeCommitInLock?: (i: { currentRevision: number; currentVersion: IdentityVersion; currentContent: string; exists: boolean; lastBackupId: string | null }) =>
     Promise<{ shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void> | { shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void;
-  commitInLock?: (i: { operation: "save" | "rollback"; unchanged: boolean; nextContent: string; nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number; metadata: IdentitySaved["metadata"] }) =>
+  commitInLock?: (i: { operationId?: string; commandId?: string; idempotencyKey?: string; opDigest?: string; expectedSha256?: string | null; operation: "save" | "rollback"; unchanged: boolean; nextContent: string; nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number; metadata: IdentitySaved["metadata"] }) =>
     Promise<number | undefined> | number | undefined;
+  reconcilePendingInLock?: (p: ProactivePreferencesPendingRecord & { content: string }) => Promise<number | undefined> | number | undefined;
 }
 
 export function getLatestProactivePreferencesDirectorySnapshot(directory?: string): { revision: number; content: string } | undefined {
@@ -418,7 +421,7 @@ export class KuloIdentityFiles {
     await this.#unlinkPending(root);
   }
   async #reconcilePendingPrefsInLock(
-    root: Root, callerTargetSha?: string | null, callerHooks?: ProactivePreferencesLockHooks,
+    root: Root, callerTargetSha?: string | null, callerHooks?: ProactivePreferencesLockHooks, callerExpectedSha?: string | null,
   ): Promise<(IdentitySaved & { proactivePreferencesRevision: number; prevSha256?: string | null }) | undefined> {
     const raw = await this.#readBytes(join(root.path, PROACTIVE_PREFERENCES_PENDING_FILE), META_LIMIT);
     if (!raw) return undefined;
@@ -428,8 +431,14 @@ export class KuloIdentityFiles {
       if (isRecord(j) && (j.operation === "save" || j.operation === "rollback") && typeof j.opSummary === "string"
         && (j.targetSha256 === null || isValidHash(j.targetSha256)) && isValidBackupId(PROACTIVE_PREFERENCES_FILE, j.backupId)
         && Number.isSafeInteger(j.directoryRevision) && Number.isSafeInteger(j.preferencesRevision) && typeof j.at === "number") {
+        const expSha = j.expectedSha256 === null || isValidHash(j.expectedSha256) ? j.expectedSha256 : null;
+        const cmdId = typeof j.commandId === "string" && j.commandId.trim() ? j.commandId.trim() : undefined;
+        const idempKey = typeof j.idempotencyKey === "string" && j.idempotencyKey.trim() ? j.idempotencyKey.trim() : `legacy:${j.backupId}:${j.preferencesRevision}`;
+        const opId = typeof j.operationId === "string" && j.operationId.trim() ? j.operationId.trim() : `op-legacy-${j.backupId}`;
         p = {
-          operation: j.operation, opSummary: j.opSummary, targetSha256: j.targetSha256, backupId: j.backupId,
+          operationId: opId, operation: j.operation, ...(cmdId ? { commandId: cmdId } : {}), idempotencyKey: idempKey,
+          ...(typeof j.opDigest === "string" && j.opDigest ? { opDigest: j.opDigest } : {}),
+          opSummary: j.opSummary, expectedSha256: expSha, targetSha256: j.targetSha256, backupId: j.backupId,
           directoryRevision: Number(j.directoryRevision), preferencesRevision: Number(j.preferencesRevision), at: j.at,
           savedAt: typeof j.savedAt === "string" ? j.savedAt : new Date(j.at).toISOString(), restoredMissing: Boolean(j.restoredMissing),
         };
@@ -441,18 +450,22 @@ export class KuloIdentityFiles {
     const text = cur.exists ? decodeUtf8(cur.bytes) : "", bRec = (await this.#loadBackup(root, PROACTIVE_PREFERENCES_FILE, p.backupId).catch(() => undefined))?.record;
     const ver: IdentityVersion = { directoryRevision: p.directoryRevision, sha256: p.targetSha256 };
     const metadata = { operation: p.operation, summary: p.opSummary, savedAt: p.savedAt, restoredMissing: p.restoredMissing };
-    const callerCommit = callerTargetSha !== undefined && callerTargetSha === p.targetSha256 ? callerHooks?.commitInLock : undefined;
-    const savedCommit = !callerCommit && !this.#reconcilePendingPrefs ? pendingCommitByDir.get(root.path) : undefined;
-    const commitFn = callerCommit ?? savedCommit;
+    const reconciler = this.#reconcilePendingPrefs ?? callerHooks?.reconcilePendingInLock;
+    const sameCaller = callerTargetSha !== undefined && callerTargetSha === p.targetSha256
+      && (callerExpectedSha === undefined || callerExpectedSha === p.expectedSha256)
+      && (!callerHooks?.idempotencyKey || p.idempotencyKey === callerHooks.idempotencyKey)
+      && (!callerHooks?.commandId || p.commandId === callerHooks.commandId);
+    const commitFn = !reconciler ? ((sameCaller ? callerHooks?.commitInLock : undefined) ?? pendingCommitByDir.get(root.path)) : undefined;
     try {
-      const r1 = commitFn
-        ? await commitFn({ operation: p.operation, unchanged: false, nextContent: text, nextVersion: ver, backupId: p.backupId, proposedRevision: p.preferencesRevision, metadata })
-        : (this.#reconcilePendingPrefs ? await this.#reconcilePendingPrefs({ ...p, content: text }) : undefined);
-      const rev = Math.max(this.#proactivePrefsRevision, p.preferencesRevision, r1 ?? 0);
+      const r1 = reconciler
+        ? await reconciler({ ...p, content: text })
+        : (commitFn ? await commitFn({ operationId: p.operationId, commandId: p.commandId, idempotencyKey: p.idempotencyKey, opDigest: p.opDigest, expectedSha256: p.expectedSha256, operation: p.operation, unchanged: false, nextContent: text, nextVersion: ver, backupId: p.backupId, proposedRevision: p.preferencesRevision, metadata }) : undefined);
+      const rev = r1 !== undefined ? Math.max(this.#proactivePrefsRevision, r1) : Math.max(this.#proactivePrefsRevision, p.preferencesRevision);
       this.#proactivePrefsRevision = rev; ver.preferencesRevision = rev; observedPrefsRevisionByVersion.set(ver, rev);
-      await this.#recordActivePrefs(root.path, p.operation, rev, text, !commitFn && !this.#reconcilePendingPrefs);
+      await this.#recordActivePrefs(root.path, p.operation, rev, text, !commitFn && !reconciler);
       await this.#unlinkPending(root);
-      return { file: PROACTIVE_PREFERENCES_FILE, version: ver, backupId: p.backupId, unchanged: false, metadata, proactivePreferencesRevision: rev, prevSha256: bRec ? (bRec.previouslyMissing ? null : bRec.sha256) : undefined };
+      const prevSha256 = bRec ? (bRec.previouslyMissing ? null : bRec.sha256) : p.expectedSha256;
+      return { file: PROACTIVE_PREFERENCES_FILE, version: ver, backupId: p.backupId, unchanged: false, metadata, proactivePreferencesRevision: rev, prevSha256 };
     } catch (err) {
       if (isBusinessRejection(err)) { await this.#restorePrefsBackupInLock(root, p.backupId); return undefined; }
       throw mkErr(503, "identityDurabilityFailed", "待提交的主动提醒偏好对账尚未完成，请稍后重试。", true);
@@ -529,18 +542,18 @@ export class KuloIdentityFiles {
   rollbackProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) => this.#rollbackInternal(value, "proactive-preferences.md", lockHooks);
 
   async #saveInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
-    const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "write", directFile);
+    const { obj, file, expected, expectedPreferencesRevision, summary, commandId } = parseMutationBase(value, "write", directFile);
     if (typeof obj.content !== "string" || !wellFormedUtf8(obj.content)) throw invalid();
     const bytes = Buffer.from(obj.content, "utf8");
     if (bytes.length > LIMIT) throw mkErr(413, "identityTooLarge", "单份文档大小不能超过 64 KiB。");
-    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, commandId: lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined), expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
     return this.#change({ file, expected, content: obj.content, summary, dualSignConfirmed: true }, "save", async () => ({ bytes, exists: true }), mergedHooks);
   }
   async #rollbackInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
-    const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "rollback", directFile);
+    const { obj, file, expected, expectedPreferencesRevision, summary, commandId } = parseMutationBase(value, "rollback", directFile);
     if (!isValidBackupId(file, obj.backupId)) throw invalid();
     const backupId = obj.backupId;
-    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? { ...lockHooks, commandId: lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined), expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision } : undefined;
     return this.#change({ file, expected, backupId, summary, dualSignConfirmed: true }, "rollback", async (root) => {
       try { const { record, bytes } = await this.#loadBackup(root, file, backupId); return { bytes, exists: !record.previouslyMissing }; }
       catch (err) { if (err instanceof InvalidBackup) throw mkErr(400, "invalidIdentityBackup", "所选文档备份无效或已不存在。"); throw err; }
@@ -563,7 +576,7 @@ export class KuloIdentityFiles {
           if (input.file === PROACTIVE_PREFERENCES_FILE) {
             const candTarget = await target(root).catch(() => undefined);
             const candSha = candTarget ? (candTarget.exists ? digest(candTarget.bytes) : null) : undefined;
-            reconciled = await this.#reconcilePendingPrefsInLock(root, candSha, lockHooks);
+            reconciled = await this.#reconcilePendingPrefsInLock(root, candSha, lockHooks, input.expected.sha256);
             const expRev = lockHooks?.expectedPreferencesRevision ?? input.expected.preferencesRevision;
             if (reconciled && !lockHooks?.beforeCommitInLock && candSha === reconciled.version.sha256
                 && reconciled.prevSha256 !== undefined && input.expected.sha256 === reconciled.prevSha256
@@ -620,10 +633,16 @@ export class KuloIdentityFiles {
             if (next.exists) await this.#writeExclusive(temp, next.bytes, created);
             await this.#checked(root, input.file, input.expected);
             this.#assertState(state);
+            let pRec: ProactivePreferencesPendingRecord | undefined;
             if (input.file === PROACTIVE_PREFERENCES_FILE) {
               const pTmp = join(root.path, `.proactive-preferences.pending.${randomUUID()}.tmp`), pCreated: string[] = [];
-              const pRec: ProactivePreferencesPendingRecord = {
-                operation, opSummary: input.summary, targetSha256, backupId,
+              const expSha = input.expected.sha256;
+              const opDig = lockHooks?.opDigest ?? digest(Buffer.from(operation === "rollback" ? `rollback:${(input as IdentityRollbackRequest).backupId}` : `write:${(input as IdentityWriteRequest).content}`, "utf8"));
+              const idempKey = lockHooks?.idempotencyKey ?? lockHooks?.commandId ?? `web:${operation}:${state.directoryRevision}:${expSha ?? "null"}:${targetSha256 ?? "null"}:${proposed}:${opDig.slice(0, 24)}`;
+              const opId = lockHooks?.operationId ?? `ppop-${digest(Buffer.from(`${idempKey}:${backupId}:${proposed}`, "utf8")).slice(0, 24)}`;
+              pRec = {
+                operationId: opId, operation, ...(lockHooks?.commandId ? { commandId: lockHooks.commandId } : {}),
+                idempotencyKey: idempKey, opDigest: opDig, opSummary: input.summary, expectedSha256: expSha, targetSha256, backupId,
                 directoryRevision: state.directoryRevision, preferencesRevision: proposed,
                 at: Date.now(), savedAt: metadata.savedAt, restoredMissing: !next.exists,
               };
@@ -640,22 +659,25 @@ export class KuloIdentityFiles {
             await this.#syncDir(root.path);
             const nextVersion: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: targetSha256 };
             let proactivePreferencesRevision: number | undefined;
-            if (input.file === PROACTIVE_PREFERENCES_FILE) {
+            if (input.file === PROACTIVE_PREFERENCES_FILE && pRec) {
               const nextText = next.exists ? decodeUtf8(next.bytes) : "";
               let committedRev: number | undefined;
               try {
-                committedRev = await lockHooks?.commitInLock?.({
-                  operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed, metadata,
-                });
+                committedRev = lockHooks?.commitInLock
+                  ? await lockHooks.commitInLock({
+                      operationId: pRec.operationId, commandId: pRec.commandId, idempotencyKey: pRec.idempotencyKey, opDigest: pRec.opDigest,
+                      expectedSha256: pRec.expectedSha256, operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed, metadata,
+                    })
+                  : (this.#reconcilePendingPrefs ? await this.#reconcilePendingPrefs({ ...pRec, content: nextText }) : undefined);
+                this.#proactivePrefsRevision = committedRev !== undefined ? Math.max(this.#proactivePrefsRevision, committedRev) : Math.max(this.#proactivePrefsRevision, proposed);
+                proactivePreferencesRevision = this.#proactivePrefsRevision;
+                nextVersion.preferencesRevision = proactivePreferencesRevision;
+                observedPrefsRevisionByVersion.set(nextVersion, proactivePreferencesRevision);
+                await this.#recordActivePrefs(root.path, operation, proactivePreferencesRevision, nextText, !lockHooks?.commitInLock);
               } catch (commitErr) {
                 if (isBusinessRejection(commitErr)) { await this.#restorePrefsBackupInLock(root, backupId); committed = false; }
                 throw commitErr;
               }
-              this.#proactivePrefsRevision = Math.max(proposed, committedRev ?? 0);
-              proactivePreferencesRevision = this.#proactivePrefsRevision;
-              nextVersion.preferencesRevision = proactivePreferencesRevision;
-              observedPrefsRevisionByVersion.set(nextVersion, proactivePreferencesRevision);
-              await this.#recordActivePrefs(root.path, operation, proactivePreferencesRevision, nextText);
               await this.#unlinkPending(root);
             }
             this.#onWrite?.();
@@ -770,21 +792,14 @@ function parseQuietWindowFromLine(line: string): { startMin: number; endMin: num
   const hhmm = /(?:^|[^\d])([01]?\d|2[0-3]):([0-5]\d)\s*(?:[-~–—至到]|to)\s*(?:(?:次日|第二天|next\s*day)\s*)?([01]?\d|2[0-3]):([0-5]\d)(?:$|[^\d])/i.exec(line);
   if (hhmm) {
     const [sh, sm, eh, em] = [+hhmm[1]!, +hhmm[2]!, +hhmm[3]!, +hhmm[4]!];
-    if (sh * 60 + sm === eh * 60 + em) return undefined;
-    return { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
+    return sh * 60 + sm === eh * 60 + em ? undefined : { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
   }
   const zh = /(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})(?:\s*(?:点|时)(半|[0-5]?\d分?)?)?\s*(?:[-~–—至到]|to)\s*(?:次日|第二天)?\s*(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})\s*(?:点|时)(半|[0-5]?\d分?)?/.exec(line);
   if (!zh) return undefined;
-  const toHour = (period: string | undefined, rawH: number) => {
-    if (rawH > 23) return null;
-    if (period && /(?:晚上|夜间|夜里|下午)/.test(period) && rawH < 12) return rawH + 12;
-    if (period && /凌晨/.test(period) && rawH === 12) return 0;
-    return rawH;
-  };
-  const toMin = (rawM?: string) => (!rawM ? 0 : rawM === "半" ? 30 : Number.parseInt(rawM, 10) || 0);
+  const toHour = (p: string | undefined, h: number) => h > 23 ? null : p && /(?:晚上|夜间|夜里|下午)/.test(p) && h < 12 ? h + 12 : p && /凌晨/.test(p) && h === 12 ? 0 : h;
+  const toMin = (m?: string) => (!m ? 0 : m === "半" ? 30 : Number.parseInt(m, 10) || 0);
   const sh = toHour(zh[1], +zh[2]!), eh = toHour(zh[4], +zh[5]!), sm = toMin(zh[3]), em = toMin(zh[6]);
-  if (sh === null || eh === null || sh * 60 + sm === eh * 60 + em) return undefined;
-  return { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
+  return sh === null || eh === null || sh * 60 + sm === eh * 60 + em ? undefined : { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
 }
 
 export interface ParsedPreferenceQuietWindow { startMin: number; endMin: number; start: string; end: string; line: string }
@@ -797,36 +812,26 @@ function cleanPreferenceDirectiveLines(prefsText: string): string[] {
 
 export function extractProactivePreferenceQuietWindows(prefsText: string | undefined | null): ParsedPreferenceQuietWindow[] {
   if (!prefsText || isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, prefsText)) return [];
-  return cleanPreferenceDirectiveLines(prefsText).flatMap((line) => {
-    const qw = parseQuietWindowFromLine(line);
-    return qw ? [{ ...qw, line }] : [];
-  });
+  return cleanPreferenceDirectiveLines(prefsText).flatMap((line) => { const qw = parseQuietWindowFromLine(line); return qw ? [{ ...qw, line }] : []; });
 }
 
 function isTimestampInWindow(nowMs: number, startMin: number, endMin: number, timezone?: string): boolean {
   const base: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
   let fmt: Intl.DateTimeFormat;
-  try { fmt = new Intl.DateTimeFormat("en-GB", { ...base, timeZone: timezone?.trim() || undefined }); }
-  catch { fmt = new Intl.DateTimeFormat("en-GB", base); }
-  const parts = fmt.formatToParts(nowMs);
-  const cur = +parts.find((p) => p.type === "hour")!.value * 60 + +parts.find((p) => p.type === "minute")!.value;
+  try { fmt = new Intl.DateTimeFormat("en-GB", { ...base, timeZone: timezone?.trim() || undefined }); } catch { fmt = new Intl.DateTimeFormat("en-GB", base); }
+  const parts = fmt.formatToParts(nowMs), cur = +parts.find((p) => p.type === "hour")!.value * 60 + +parts.find((p) => p.type === "minute")!.value;
   return startMin < endMin ? cur >= startMin && cur < endMin : cur >= startMin || cur < endMin;
 }
 
 /** Pure plain-language evaluator for `proactive-preferences.md` (§3.3). */
-export function evaluateProactivePreferencesText(
-  prefsText: string | undefined | null,
-  candidate: ProactivePreferenceCandidate,
-): ProactivePreferenceEvaluation {
-  if (!prefsText || isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, prefsText)) {
-    return { allowed: true, action: "allow", morningBriefDisabled: false, mutedTopics: [] };
-  }
+export function evaluateProactivePreferencesText(prefsText: string | undefined | null, candidate: ProactivePreferenceCandidate): ProactivePreferenceEvaluation {
+  if (!prefsText || isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, prefsText)) return { allowed: true, action: "allow", morningBriefDisabled: false, mutedTopics: [] };
   let morningBriefDisabled = false, morningLine: string | undefined, globalMuted = false, globalLine: string | undefined;
   const quietWindows: ParsedPreferenceQuietWindow[] = [], mutedEntries: Array<{ term: string; line: string }> = [];
   const addMuted = (raw: string, line: string) => {
     for (const part of raw.split(/[、,，;；/]/)) {
-      const cleaned = cleanMutedTerm(part);
-      if (cleaned && !mutedEntries.some((e) => e.term.toLowerCase() === cleaned.toLowerCase())) mutedEntries.push({ term: cleaned, line });
+      const c = cleanMutedTerm(part);
+      if (c && !mutedEntries.some((e) => e.term.toLowerCase() === c.toLowerCase())) mutedEntries.push({ term: c, line });
     }
   };
   for (const line of cleanPreferenceDirectiveLines(prefsText)) {

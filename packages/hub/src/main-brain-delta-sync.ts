@@ -18,7 +18,7 @@ import { compact, isRecord } from "./core/validation.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, estimateMainBrainSkillIndexChars,
-  formatMainBrainMessageHeader, usesOutOfBandStaticSoulChannel,
+  formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, usesOutOfBandStaticSoulChannel,
   type MainBrainPromptContext,
 } from "./prompts/main-brain-acp.js";
 export { estimateMainBrainSkillIndexChars, usesOutOfBandStaticSoulChannel };
@@ -792,34 +792,39 @@ export function planMainBrainTurnInstructions(opts: {
   contextDelta?: string;
 } {
   const { promptCtx, reanchor, prev, preferences, preferencesHash, livingSummary } = opts;
+  const isEn = isEnLang(promptCtx.language);
+  const combinedCap = isEn ? 3_800 : 2_200;
   const staticPrompt = buildMainBrainStaticPrompt(promptCtx, opts.extraInlineChars ? { extraInlineChars: opts.extraInlineChars } : undefined);
   const staticHash = shortPromptHash(staticPrompt);
   const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
-  const identityDelta = buildMainBrainIdentityDelta(
+  const fullIdentityDelta = buildMainBrainIdentityDelta(
     { language: promptCtx.language, userName: promptCtx.userName, identityDocuments: promptCtx.identityDocuments, redact: promptCtx.redact },
     { emitClearedWhenEmpty: true },
   );
-  const identityHash = shortPromptHash(identityDelta);
-  const effectiveSeparateStatic = Boolean(opts.separateStaticChannel)
-    && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);
+  const identityHash = shortPromptHash(fullIdentityDelta);
+  const effectiveSeparateStatic = Boolean(opts.separateStaticChannel) && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);
   const sessionSeed = reanchor
-    ? (buildMainBrainSessionSeed(
-        { ...promptCtx, livingSummary },
-        effectiveSeparateStatic
-          ? undefined
-          : { staticPromptLength: staticPrompt.length, extraInlineChars: opts.extraInlineChars, includeWrapperOverhead: true },
-      ) || undefined)
+    ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }, {
+        staticPromptLength: effectiveSeparateStatic ? 0 : staticPrompt.length,
+        extraInlineChars: opts.extraInlineChars, includeWrapperOverhead: true,
+      }) || undefined)
     : undefined;
+  const skillCost = (opts.extraInlineChars ?? 0) > 0 ? 2 + opts.extraInlineChars! : 0;
+  const staticDeltaCost = effectiveSeparateStatic ? 0 : staticPrompt.length + 2;
+  const maxDeltaChars = Math.max(0, combinedCap - staticDeltaCost - skillCost - INLINE_CONTEXT_DELTA_WRAPPER_CHARS);
   const deltaParts: string[] = [];
   if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
-  if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) {
-    deltaParts.push(buildMainBrainBindingDelta(promptCtx));
-  }
+  if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) deltaParts.push(buildMainBrainBindingDelta(promptCtx));
   if (!reanchor && prev?.identityHash !== undefined && prev.identityHash !== identityHash) {
-    deltaParts.push(identityDelta);
+    const identityCap = Math.max(1, maxDeltaChars - (deltaParts.length ? deltaParts.join("\n\n").length + 2 : 0));
+    deltaParts.push(fullIdentityDelta.length <= identityCap ? fullIdentityDelta : buildMainBrainIdentityDelta(
+      { language: promptCtx.language, userName: promptCtx.userName, identityDocuments: promptCtx.identityDocuments, redact: promptCtx.redact },
+      { emitClearedWhenEmpty: true, maxChars: identityCap },
+    ));
   }
-  const contextDelta = deltaParts.filter(Boolean).join("\n\n") || undefined;
-  return { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta };
+  let rawDelta = deltaParts.filter(Boolean).join("\n\n");
+  if (rawDelta && rawDelta.length > maxDeltaChars) rawDelta = maxDeltaChars <= 1 ? (maxDeltaChars === 1 ? "…" : "") : `${rawDelta.slice(0, maxDeltaChars - 1).trimEnd()}…`;
+  return { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta: rawDelta || undefined };
 }
 
 export function shouldReanchorMainBrainInstructions(
