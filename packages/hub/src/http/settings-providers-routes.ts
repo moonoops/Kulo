@@ -1,13 +1,17 @@
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
 import { fetchAcpRegistryTemplates } from "../external-agent-quotas.js";
 import { AgentConfigurationError } from "../agent-configuration.js";
 import { BuiltinMemoryError } from "../builtin-memory-service.js";
-import { compact, readNonEmptyString } from "../core/validation.js";
-import { getIdentityTemplate } from "../identity-files.js";
+import { compact, isRecord, readNonEmptyString } from "../core/validation.js";
+import { getIdentityTemplate, PROACTIVE_PREFERENCES_FILE } from "../identity-files.js";
 import { listSummarySources, updateSummarySource } from "../living-summary-history.js";
 import { readPreferences, updatePreferences } from "../memory-preferences.js";
 import { ProjectError } from "../projects.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../providers.js";
+import {
+  commitProactivePreferencesOperationInTx, computeProactivePreferencesOpDigest, lookupProactivePreferencesCommand,
+} from "../work-continuity.js";
 import { handleRawRagRoutes } from "./rawrag-routes.js";
 import {
   assertHttpSameOrigin, createHubRouter, jsonResponse, optBool, optStr, qStr,
@@ -23,7 +27,43 @@ const summaryDeps = (c: HubHttpRouteContext) => ({
   harness: c.hub.harness, memory: bm(c), redact: (text: string) => c.hub.connectionManager.redact(text),
 });
 const pers = (c: HubHttpRouteContext) => c.hub.personality;
-const idf = (c: HubHttpRouteContext) => c.hub.identityFiles;
+const idf = (c: HubHttpRouteContext) => {
+  const files = c.hub.identityFiles;
+  if (!files.hasProactivePreferencesCommandLookup) {
+    files.setProactivePreferencesCommandLookup((q) => lookupProactivePreferencesCommand(c.hub.harness, q, BG));
+  }
+  return files;
+};
+function buildWebPrefsLockHooks(c: HubHttpRouteContext & { body?: unknown }, action: "write" | "rollback") {
+  const b = c.body;
+  if (!isRecord(b) || b.file !== PROACTIVE_PREFERENCES_FILE) return undefined;
+  const rawCmd = readNonEmptyString(b.commandId), idempotencyKey = readNonEmptyString(b.idempotencyKey), operationId = readNonEmptyString(b.operationId);
+  const commandId = rawCmd ? (rawCmd.startsWith("webcmd:") || rawCmd.startsWith("cmd:") ? rawCmd : `webcmd:${rawCmd}`) : undefined;
+  const opDigest = action === "rollback"
+    ? (typeof b.backupId === "string" ? computeProactivePreferencesOpDigest("rollback", { backupId: b.backupId }) : undefined)
+    : (typeof b.content === "string" ? computeProactivePreferencesOpDigest("write", { content: b.content }) : undefined);
+  return {
+    requireDualSign: true, commandId, idempotencyKey, operationId, opDigest,
+    commitInLock: (i: Parameters<NonNullable<import("../identity-files.js").ProactivePreferencesLockHooks["commitInLock"]>>[0]) =>
+      c.hub.harness.commit(async (tx) => (await commitProactivePreferencesOperationInTx(tx, {
+        operationId: i.operationId ?? operationId ?? `ppop-web-${Date.now()}`,
+        operation: i.operation,
+        commandId: i.commandId ?? commandId,
+        idempotencyKey: i.idempotencyKey ?? idempotencyKey ?? commandId ?? `web:${i.operation}:${i.nextVersion.sha256 ?? "null"}:${i.proposedRevision}`,
+        opDigest: i.opDigest ?? opDigest,
+        opSummary: i.metadata.summary,
+        expectedSha256: i.expectedSha256 ?? null,
+        targetSha256: i.nextVersion.sha256,
+        backupId: i.backupId,
+        directoryRevision: i.nextVersion.directoryRevision,
+        preferencesRevision: i.proposedRevision,
+        savedAt: i.metadata.savedAt,
+        restoredMissing: i.metadata.restoredMissing,
+        unchanged: i.unchanged,
+        content: i.nextContent,
+      })).rev, BG),
+  };
+}
 
 function assertBuiltinMemoryOwner(ctx: HubHttpRouteContext, mutation: boolean): void {
   if (mutation) assertHttpSameOrigin(ctx, { code: "builtin_memory_origin_required", message: "请在 Kulo 中修改内置记忆设置。" });
@@ -234,8 +274,14 @@ const router = createHubRouter<HubHttpRouteContext>([
     return idf(c).read(c.parsedUrl.searchParams.get("file") as P.IdentityFile | null, lang ? { language: lang } : undefined);
   }],
   ["GET", "/api/identity/backup", (c) => idf(c).readBackup(c.parsedUrl.searchParams.get("file"), c.parsedUrl.searchParams.get("backupId"))],
-  ["POST", "/api/identity/save", (c) => idf(c).save(c.body), { json: "any" }],
-  ["POST", "/api/identity/rollback", (c) => idf(c).rollback(c.body), { json: "any" }],
+  ["POST", "/api/identity/save", (c) => {
+    const hooks = buildWebPrefsLockHooks(c, "write");
+    return hooks ? idf(c).saveProactivePreferences(c.body, hooks) : idf(c).save(c.body);
+  }, { json: "any" }],
+  ["POST", "/api/identity/rollback", (c) => {
+    const hooks = buildWebPrefsLockHooks(c, "rollback");
+    return hooks ? idf(c).rollbackProactivePreferences(c.body, hooks) : idf(c).rollback(c.body);
+  }, { json: "any" }],
   ["POST", "/api/model/probe", (c) => c.hub.probeModel(c.body as unknown as P.ModelProbeRequest), { json: "any" }],
   ["GET", "/api/providers", async (c) => ({
     providers: await c.hub.listProviders(),

@@ -40,7 +40,8 @@ import {
   appendGoalCheckpointInTx, claimCheckBack, claimCheckBackInTx, collectDueCheckBacksInTx,
   completeCheckBackInTx, controlAuthorizedCheckBack, controlCheckBackInTx, createAuthorizedGoal,
   createGoalInTx, drainDeferredQuietHoursObligationsInTx, evaluateEffectiveQuietWindow,
-  inspectDeferredQuietWakeScheduleInTx, isCommitmentOwed, mutateProactivePreferencesWithRevision,
+  inspectDeferredQuietWakeScheduleInTx, isCheckBackBackupFrozen, isCommitmentOwed, isGoalBackupFrozen,
+  mutateProactivePreferencesWithRevision,
   queryAuthorizedAgendaInTx, recordDecisionBasisInTx, recordWorkCommitmentInTx, recoverCheckBacksInTx,
   rescheduleCheckBackInTx, reviewDecisionBasisInTx, scheduleAuthorizedCheckBack, scheduleCheckBackInTx,
   settleFiniteWatchHitInTx, settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx,
@@ -49,7 +50,7 @@ import {
 import { createGuardedMainBrainScheduleDeps } from "../packages/hub/src/main-brain-tools.js";
 import { createIdentitySaveReview } from "../packages/web/src/identity-document-editor.tsx";
 import {
-  executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx,
+  executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx, isOwnerWakeBackupFrozenInDocs,
   transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
 } from "../packages/hub/src/work-handoff.js";
 import { makeAssistantEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
@@ -3537,5 +3538,58 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       id: cb2.id, expectedGeneration: cb2.generation, now: now + 500_000,
     }), BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.checkBacks[cb2.id]?.status).toBe("claimed");
+
+    // 3) Gate 4 R7 P3-04 Counterexample 2: Reconfirming the sole Goal MUST unblock the Goal, its checkBacks, scheduleCheckBack, and new ordinary wakes even if `doc.backupRestoreFrozen` stays true due to an unrelated non-Goal frozen wake!
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      const g = doc.goals["goal-p304"]!;
+      delete g.backupFrozen;
+      (g as { reconfirmedByEntryId?: number }).reconfirmedByEntryId = 99;
+      g.status = "active";
+      const cb = doc.checkBacks[cb2.id]!;
+      delete cb.backupFrozen;
+      cb.status = "pending";
+      delete cb.pendingExecution;
+      // Global flag stays true because an unrelated non-Goal frozen wake still sits in frozenPendingWakes:
+      doc.backupRestoreFrozen = true;
+      doc.revision++;
+    }, BG);
+
+    const [unfrozenCont, unfrozenSt, unfrozenHo] = await Promise.all([
+      harness.snapshot(WorkContinuityDoc, BG),
+      harness.snapshot(KuloStateDoc, BG),
+      harness.snapshot(WorkHandoffDoc, BG),
+    ]);
+    expect(unfrozenCont!.backupRestoreFrozen).toBe(true);
+    expect(isGoalBackupFrozen(unfrozenCont!, unfrozenCont!.goals["goal-p304"])).toBe(false);
+    expect(isCheckBackBackupFrozen(unfrozenCont!, unfrozenCont!.checkBacks[cb2.id]!, unfrozenCont!.goals["goal-p304"])).toBe(false);
+    expect(isGoalBackupFrozen(unfrozenCont!, undefined)).toBe(false);
+    expect(isOwnerWakeBackupFrozenInDocs(unfrozenCont, unfrozenSt, unfrozenHo, {
+      targetKey: "goal:goal-p304", targetKind: "goal", topicId: "root",
+    })).toBe(false);
+    expect(isOwnerWakeBackupFrozenInDocs(unfrozenCont, unfrozenSt, unfrozenHo, {
+      targetKey: "topic:root", targetKind: "topic", topicId: "root",
+    })).toBe(false);
+
+    // Scheduling a new checkBack on the reconfirmed sole Goal succeeds immediately (no 409 backup_restore_frozen)!
+    const cbAfterReconfirm = await scheduleAuthorizedCheckBack(harness, {
+      conversationId: 1, goalId: "goal-p304", title: "重确认唯一Goal后新建复查",
+      dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "root", now: now + 70,
+    }, BG);
+    expect(cbAfterReconfirm.status).toBe("pending");
+
+    // Meanwhile, if a SECOND Goal is still backupFrozen, that second Goal remains isolated & frozen while the reconfirmed Goal stays unfrozen!
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      const g2 = await createGoalInTx(tx, {
+        id: "goal-p304-peer", topicId: "root", conversationId: 1,
+        userWords: "第二个目标", assistantDistillation: "第二个仍冻结的目标",
+        stopCondition: "完成", deliveryTarget: "root", status: "paused", now: now + 80,
+      });
+      doc.goals[g2.id]!.backupFrozen = true;
+    }, BG);
+    const partialCont = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(isGoalBackupFrozen(partialCont, partialCont.goals["goal-p304"])).toBe(false);
+    expect(isGoalBackupFrozen(partialCont, partialCont.goals["goal-p304-peer"])).toBe(true);
   });
 });

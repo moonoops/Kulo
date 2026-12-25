@@ -767,6 +767,7 @@ export async function reconcilePendingProactiveDeliveries(
     now: () => number;
     isContextOnlyInFlight?: (rec: ProactiveDeliveryRecord) => boolean;
     onInFlight: (rec: ProactiveDeliveryRecord) => void;
+    onPublishedNotificationPending?: (rec: ProactiveDeliveryRecord, ctx?: Context) => Promise<void>;
     onFailedOrUncertain: (rec: ProactiveDeliveryRecord, kind: "failed" | "uncertain", reason: string, wakeEntryId?: number, ctx?: Context) => Promise<void>;
     onRecordAttempt?: (rec: ProactiveDeliveryRecord) => void;
     onRecoveryError?: (rec: ProactiveDeliveryRecord, error: unknown) => void;
@@ -784,8 +785,21 @@ export async function reconcilePendingProactiveDeliveries(
     if (hooks.isClosed()) break;
     try {
       hooks.onRecordAttempt?.(rec);
+      const isAlreadyPublished = rec.deliveryStatus === "published" || Boolean(rec.publicationRef);
+      if (rec.notificationPending && rec.notifiedAt === undefined && isAlreadyPublished && rec.compensatedAt === undefined) {
+        if (hooks.onPublishedNotificationPending) {
+          await hooks.onPublishedNotificationPending(rec, ctx);
+          recovered++;
+        }
+        continue;
+      }
+      if (rec.notificationPending && rec.notifiedAt === undefined && isAlreadyPublished && hooks.onPublishedNotificationPending) {
+        await hooks.onPublishedNotificationPending(rec, ctx);
+        recovered++;
+        continue;
+      }
       if (rec.notificationPending && rec.notifiedAt === undefined
-          && (rec.compensatedAt !== undefined || rec.reviewOutcome === "prepared" || rec.reviewOutcome === "blocked" || rec.deliveryStatus === "published")) {
+          && (rec.compensatedAt !== undefined || rec.reviewOutcome === "prepared" || rec.reviewOutcome === "blocked")) {
         const kind = rec.reviewOutcome === "uncertain" ? "uncertain" : "failed";
         await hooks.onFailedOrUncertain(rec, kind, rec.outcomeReason ?? "recovered_pending_notification", rec.wakeEntryId, ctx);
         recovered++;

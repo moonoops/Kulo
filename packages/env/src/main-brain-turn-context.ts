@@ -128,6 +128,25 @@ const clipInline = (text: string, maxChars: number): string => {
   return maxChars === 1 ? "…" : `${clean.slice(0, maxChars - 1).trimEnd()}…`;
 };
 
+const clipDeltaPreserveTail = (text: string, maxChars: number): string => {
+  const clean = text.trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  const lastHdr = clean.lastIndexOf("\n## ");
+  if (lastHdr >= 0) {
+    const hdrEnd = clean.indexOf("\n", lastHdr + 4);
+    if (hdrEnd > 0 && hdrEnd + 6 <= maxChars) {
+      const prefix = clean.slice(0, hdrEnd + 1);
+      const body = clean.slice(hdrEnd + 1).trim();
+      const avail = maxChars - prefix.length;
+      if (avail >= 4 && body.length > avail) {
+        return `${prefix}…${body.slice(body.length - (avail - 1))}`;
+      }
+    }
+  }
+  return clipInline(clean, maxChars);
+};
+
 export interface ThreePlaneTurnPromptOptions {
   nativeSystemDelivered: boolean;
   reanchor: boolean;
@@ -170,7 +189,7 @@ export function buildThreePlaneTurnPrompt(opts: ThreePlaneTurnPromptOptions): st
   if (cap !== undefined) {
     const staticCost = !outOfBand && staticBody ? staticBody.length + 2 : 0;
     const maxDelta = Math.max(0, cap - staticCost - KULO_CONTEXT_DELTA_WRAPPER_LEN);
-    delta = clipInline(delta, maxDelta);
+    delta = clipDeltaPreserveTail(delta, maxDelta);
   }
   return delta ? `<kulo_context_delta>\n${delta}\n</kulo_context_delta>\n\n${opts.prompt}` : opts.prompt;
 }
