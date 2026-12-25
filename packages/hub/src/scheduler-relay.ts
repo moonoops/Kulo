@@ -21,7 +21,7 @@ import {
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 import { normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
-import { isCoordinatedOrdinalWithId, isPartitiveTicketSubsetClause, matchesFallbackWholeGroupAffirm, resolveCombinedGroupQuantifierTargets } from "./scheduler-relay-attribution.js";
+import { attributeCombinedSubClauses, isCoordinatedOrdinalWithId, matchesFallbackWholeGroupAffirm } from "./scheduler-relay-attribution.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -457,48 +457,22 @@ export function extractCombinedMemberReplySlice(
       subClauses.push({ text: p, sepBefore });
     }
   }
-  const perMember = new Map<string, Array<{ idx: number; text: string; sepBefore: string }>>(), mentionedHistory: string[] = [];
-  const groupIds = effGroup.map((m) => m.id);
-  const partitiveVeto = new Set<string>(), partitivePartial = new Set<string>();
-  let anyExplicit = false, activeTargets: Set<string> | undefined, pendingPartitivePool: Set<string> | undefined;
-  const applyPartitiveEffect = (text: string, pool: Set<string>) => {
-    const scrub = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(text));
-    const veto = Boolean(detectReviewRejectionGap(text)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrub)
-      || isDeferredReviewReply(text) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrub);
-    if (veto) for (const mid of pool) partitiveVeto.add(mid);
-    else if (MEMBER_DELIVERY_AFFIRM_RE.test(scrub)) for (const mid of pool) partitivePartial.add(mid);
-  };
-  subClauses.forEach((sc, idx) => {
-    const rawHits = mentionedIn(sc.text);
-    if (!rawHits.size && isPartitiveTicketSubsetClause(sc.text)) {
-      const pool = activeTargets && activeTargets.size >= 2
-        ? new Set(activeTargets)
-        : new Set(mentionedHistory.length >= 2 ? mentionedHistory : groupIds);
-      applyPartitiveEffect(sc.text, pool);
-      pendingPartitivePool = pool;
-      activeTargets = undefined;
-      return;
-    }
-    const hits = rawHits.size ? rawHits : (resolveCombinedGroupQuantifierTargets(sc.text, groupIds, mentionedHistory, idx ? subClauses[idx - 1]!.text : "") ?? rawHits);
-    if (hits.size) {
-      anyExplicit = true;
-      activeTargets = hits;
-      pendingPartitivePool = undefined;
-      for (const mid of rawHits) { const pi = mentionedHistory.indexOf(mid); if (pi >= 0) mentionedHistory.splice(pi, 1); mentionedHistory.push(mid); }
-      for (const mid of hits) {
-        const list = perMember.get(mid) ?? [];
-        list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
-        perMember.set(mid, list);
-      }
-    } else if (activeTargets?.size) {
-      for (const mid of activeTargets) {
-        const list = perMember.get(mid) ?? [];
-        list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
-        perMember.set(mid, list);
-      }
-    } else if (pendingPartitivePool?.size) {
-      applyPartitiveEffect(sc.text, pendingPartitivePool);
-    }
+  const memberById = new Map(effGroup.map((m) => [m.id, m]));
+  const { anyExplicit, perMember, partitiveVeto, partitivePartial } = attributeCombinedSubClauses({
+    subClauses,
+    groupIds: effGroup.map((m) => m.id),
+    mentionedIn,
+    classifyClause: (text, explicitHits) => {
+      const scrub = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(text));
+      const veto = Boolean(detectReviewRejectionGap(text)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrub)
+        || isDeferredReviewReply(text) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrub);
+      const affirm = MEMBER_DELIVERY_AFFIRM_RE.test(scrub)
+        || Boolean(explicitHits?.size && [...explicitHits].some((id) => {
+          const m = memberById.get(id);
+          return Boolean(m && matchesCurrentDeliverableContent(text, m));
+        }));
+      return { veto, affirm };
+    },
   });
   if (anyExplicit) {
     if (partitiveVeto.has(member.id)) return { covered: false, globalAmbiguousRejection: true };

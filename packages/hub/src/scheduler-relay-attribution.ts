@@ -59,7 +59,7 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
 }
 
 const PARTITIVE_TICKET_SUBSET_RE =
-  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有)[ \t]*(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2))[ \t]+(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
+  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|目前|当前|本批(?:中)?)[ \t]*(?:(?:有|存在|剩(?:下|余)?|含)[ \t]*)?(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \t])(?:有|存在|剩(?:下|余)?)[ \t]*[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2)|(?:one|two|1|2)[ \t]+of[ \t]+(?:the[ \t]+|these[ \t]+)?)[ \t]*(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
   /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
@@ -75,35 +75,46 @@ const DELIVERABLE_ANAPHORA_ALL_RE =
 const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
 const BARE_PLURAL_THREE_RE = /三者/u;
 const NON_TICKET_PLURAL_NP_RE =
-  /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
+  /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|(?:分别是|分别为|包含|包括)[^，,。；;]{1,20}(?:和|与|及|、)|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
+const APPOSITIVE_ID_CLAUSE_RE =
+  /^(?:具体)?(?:分别)?(?:是|为|即|包括|含|指|系)(?![ \t]*(?:已|未|不|没|通过|完成|交付|失败|驳回))/u;
 const UNBOUNDED_ALL_AFFIRM_RE =
   /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
 
 /**
- * Returns true when a clause refers to an unspecified proper subset of tickets (e.g. `其中两单已正式交付`, `部分工单已完成`),
- * distinct from case-level phrases like `两单均因部分用例失败而未通过验收`.
+ * Returns true when a clause refers to an unspecified proper subset of tickets (e.g. `其中两单已正式交付`,
+ * `其中有两单未通过验收`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`.
  */
 export function isPartitiveTicketSubsetClause(clause: string): boolean {
   return PARTITIVE_TICKET_SUBSET_RE.test(clause);
 }
 
-/**
- * Resolves clause-level explicit ticket-group quantifiers, cross-ticket deliverable anaphora
- * (`两项成果` / `所有成果` when >=2 tickets were previously named without a single-ticket plural NP),
- * and plural anaphora (`两单` / `三单` / `两者`), excluding single-ticket objects like `所有阶段`.
- */
-export function resolveCombinedGroupQuantifierTargets(
+type QuantifierResolution =
+  | { kind: "targets"; targets: Set<string> }
+  | { kind: "partitive" }
+  | undefined;
+
+function resolveQuantifierOrPartitive(
   clause: string,
   groupIds: readonly string[],
   mentionedHistory: readonly string[],
-  prevClauseText: string,
-): Set<string> | undefined {
-  if (groupIds.length < 2 || isPartitiveTicketSubsetClause(clause)) return undefined;
-  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return new Set(groupIds);
+  lastExplicitHitCount: number,
+  activeSingleHasInternalPlural: boolean,
+): QuantifierResolution {
+  if (groupIds.length < 2) return undefined;
+  if (isPartitiveTicketSubsetClause(clause)) return { kind: "partitive" };
+  if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return { kind: "targets", targets: new Set(groupIds) };
+  const focusedOn = (k: number): boolean =>
+    mentionedHistory.length === k || lastExplicitHitCount === k;
   const ticketK = WHOLE_GROUP_TWO_RE.test(clause) ? 2 : WHOLE_GROUP_THREE_RE.test(clause) ? 3 : 0;
   if (ticketK > 0) {
-    if (groupIds.length === ticketK) return new Set(groupIds);
-    if (groupIds.length > ticketK && mentionedHistory.length >= ticketK) return new Set(mentionedHistory.slice(-ticketK));
+    if (groupIds.length === ticketK) return { kind: "targets", targets: new Set(groupIds) };
+    if (groupIds.length > ticketK) {
+      if (mentionedHistory.length >= ticketK && focusedOn(ticketK)) {
+        return { kind: "targets", targets: new Set(mentionedHistory.slice(-ticketK)) };
+      }
+      return { kind: "partitive" };
+    }
     return undefined;
   }
   const delivK = DELIVERABLE_ANAPHORA_TWO_RE.test(clause)
@@ -113,14 +124,122 @@ export function resolveCombinedGroupQuantifierTargets(
       : DELIVERABLE_ANAPHORA_ALL_RE.test(clause)
         ? (mentionedHistory.length >= 2 ? mentionedHistory.length : 0)
         : 0;
-  if (delivK >= 2 && mentionedHistory.length >= delivK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
-    return new Set(mentionedHistory.slice(-delivK));
+  if (delivK >= 2 && !activeSingleHasInternalPlural) {
+    if (mentionedHistory.length >= delivK && (groupIds.length === delivK || focusedOn(delivK))) {
+      return { kind: "targets", targets: new Set(mentionedHistory.slice(-delivK)) };
+    }
+    if (groupIds.length > delivK && (mentionedHistory.length > delivK || mentionedHistory.length === 0)) {
+      return { kind: "partitive" };
+    }
   }
   const bareK = BARE_PLURAL_TWO_RE.test(clause) ? 2 : BARE_PLURAL_THREE_RE.test(clause) ? 3 : 0;
-  if (bareK > 0 && mentionedHistory.length >= bareK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
-    return new Set(mentionedHistory.slice(-bareK));
+  if (bareK > 0 && !activeSingleHasInternalPlural && mentionedHistory.length >= bareK) {
+    if (groupIds.length === bareK || focusedOn(bareK)) {
+      return { kind: "targets", targets: new Set(mentionedHistory.slice(-bareK)) };
+    }
+    if (groupIds.length > bareK && mentionedHistory.length > bareK) return { kind: "partitive" };
   }
   return undefined;
+}
+
+export interface AttributedSubClause {
+  idx: number;
+  text: string;
+  sepBefore: string;
+}
+
+export interface ClauseAttributionResult {
+  anyExplicit: boolean;
+  perMember: Map<string, AttributedSubClause[]>;
+  partitiveVeto: Set<string>;
+  partitivePartial: Set<string>;
+}
+
+/**
+ * Attributes combined-relay sub-clauses to individual tickets with persistent single-ticket internal-plural
+ * tracking (`activeTargetHasInternalPlural`), strict cardinality-focused quantifier resolution, and
+ * unlocalized partitive veto/partial locks that lift only when a later clause explicitly states an outcome
+ * for a named ticket (`#190`–`#198` Row 6b).
+ */
+export function attributeCombinedSubClauses(params: {
+  subClauses: ReadonlyArray<{ text: string; sepBefore: string }>;
+  groupIds: readonly string[];
+  mentionedIn: (clause: string) => Set<string>;
+  classifyClause: (clause: string, explicitHits?: ReadonlySet<string>) => { veto: boolean; affirm: boolean };
+}): ClauseAttributionResult {
+  const { subClauses, groupIds, mentionedIn, classifyClause } = params;
+  const perMember = new Map<string, AttributedSubClause[]>();
+  const mentionedHistory: string[] = [];
+  const partitiveVeto = new Set<string>(), partitivePartial = new Set<string>();
+  let anyExplicit = false, activeTargets: Set<string> | undefined, pendingPartitivePool: Set<string> | undefined;
+  let lastExplicitHitCount = 0, activeTargetHasInternalPlural = false;
+
+  const appendTo = (targets: Iterable<string>, idx: number, sc: { text: string; sepBefore: string }) => {
+    for (const mid of targets) {
+      const list = perMember.get(mid) ?? [];
+      list.push({ idx, text: sc.text, sepBefore: sc.sepBefore });
+      perMember.set(mid, list);
+    }
+  };
+  const applyPartitive = (text: string, pool: Set<string>) => {
+    const { veto, affirm } = classifyClause(text);
+    if (veto) for (const mid of pool) partitiveVeto.add(mid);
+    else if (affirm) for (const mid of pool) partitivePartial.add(mid);
+  };
+
+  subClauses.forEach((sc, idx) => {
+    const rawHits = mentionedIn(sc.text);
+    if (rawHits.size) {
+      anyExplicit = true;
+      activeTargets = rawHits;
+      lastExplicitHitCount = rawHits.size;
+      pendingPartitivePool = undefined;
+      activeTargetHasInternalPlural = NON_TICKET_PLURAL_NP_RE.test(sc.text);
+      const { veto, affirm } = classifyClause(sc.text, rawHits);
+      if (!APPOSITIVE_ID_CLAUSE_RE.test(sc.text) && (veto || affirm)) {
+        for (const mid of rawHits) {
+          partitiveVeto.delete(mid);
+          partitivePartial.delete(mid);
+        }
+      }
+      for (const mid of rawHits) {
+        const pi = mentionedHistory.indexOf(mid);
+        if (pi >= 0) mentionedHistory.splice(pi, 1);
+        mentionedHistory.push(mid);
+      }
+      appendTo(rawHits, idx, sc);
+      return;
+    }
+    const activeSingleInternalPlural = activeTargets?.size === 1 && activeTargetHasInternalPlural;
+    const resolved = resolveQuantifierOrPartitive(
+      sc.text, groupIds, mentionedHistory, lastExplicitHitCount, activeSingleInternalPlural,
+    );
+    if (resolved?.kind === "partitive") {
+      const pool = activeTargets && activeTargets.size >= 2
+        ? new Set(activeTargets)
+        : new Set(mentionedHistory.length >= 2 ? mentionedHistory : groupIds);
+      applyPartitive(sc.text, pool);
+      pendingPartitivePool = pool;
+      activeTargets = undefined;
+      activeTargetHasInternalPlural = false;
+      return;
+    }
+    if (resolved?.kind === "targets") {
+      anyExplicit = true;
+      activeTargets = resolved.targets;
+      pendingPartitivePool = undefined;
+      activeTargetHasInternalPlural = false;
+      appendTo(resolved.targets, idx, sc);
+      return;
+    }
+    if (activeTargets?.size) {
+      activeTargetHasInternalPlural = activeTargetHasInternalPlural || NON_TICKET_PLURAL_NP_RE.test(sc.text);
+      appendTo(activeTargets, idx, sc);
+    } else if (pendingPartitivePool?.size) {
+      applyPartitive(sc.text, pendingPartitivePool);
+    }
+  });
+  return { anyExplicit, perMember, partitiveVeto, partitivePartial };
 }
 
 /** Cardinality-aware fallback whole-group affirmation (`!anyExplicit` branch), blocking partial ticket subsets (`其中两单`). */
