@@ -42,7 +42,10 @@ import * as TD from "./ticket-dispatch.js";
 import { validPreferenceIds } from "./memory-preferences.js";
 import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
-import { assertTicketOperationInTx, assertTicketStopAuthorityInTx, pendingTicketResult, safeTicketCard, ticketResultReview, ticketReviewScope } from "./ticket-review.js";
+import {
+  assertTicketOperationInTx, assertTicketStopAuthorityInTx, captureTicketControlSnapshotInTx,
+  pendingTicketResult, safeTicketCard, ticketResultReview, ticketReviewScope, type TicketControlCasSnapshot,
+} from "./ticket-review.js";
 import { ticketInputUpload } from "./ticket-upload-access.js";
 import { resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { checkWorkerModelInTx } from "./worker-model-runtime.js";
@@ -69,9 +72,16 @@ const isPendingConf = (s: string) => s === "pending" || s === "pending_orchestra
 const hasLiveChild = (st: Readonly<S.KuloDurableState>, t: Readonly<P.TicketRecord>) =>
   Object.values(st.tickets).some((o) => o.id !== t.id && !isTicketClosed(o) && sameRecoveryScope(t, o) && o.supersedes?.includes(t.id));
 
-type SteerTicketInput = SteerTicketParams & { originTurn?: TD.ModelOriginTurn; onWorkspaceResponse?(tx: Tx): Promise<void> };
+type SteerTicketInput = SteerTicketParams & {
+  originTurn?: TD.ModelOriginTurn;
+  expectedControl?: TicketControlCasSnapshot;
+  onWorkspaceResponse?(tx: Tx): Promise<void>;
+};
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
-export type StopTicketOrigin = { conversationId: number; toolTaskId: number } | { conversationId?: number; originTurn: TD.ModelOriginTurn };
+export type StopTicketOrigin =
+  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot }
+  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }
+  | { conversationId?: number; expectedControl: TicketControlCasSnapshot };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
@@ -106,6 +116,11 @@ export class TicketControlService {
   #card = (t: Readonly<P.TicketRecord>) => t.status === "stopped" ? safeTicketCard(t, { state: "stopped" })
     : S.toTicketCardView(t, this.#d.liveSettings.get().roles);
   #online = (t: Readonly<P.TicketRecord>) => TD.areTicketDevicesOnline(t, (id) => this.#d.envManager.getEnvDescriptor(id));
+  #captureEntryControl = (ticketId: string, ctx: Context) =>
+    this.#d.harness.commit(async (tx) => {
+      const tk = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
+      return tk ? captureTicketControlSnapshotInTx(tx, tk) : undefined;
+    }, ctx);
   #snap = (ctx: Context) => this.#d.harness.snapshot(S.KuloStateDoc, ctx);
   #ack = (id: string, intent: DR.DeliveryIntent | undefined, ctx: Context) =>
     this.#d.harness.commit((tx) => DR.writeDeliveryReceipt(tx, intent, { ticketId: id }), ctx);
@@ -159,12 +174,14 @@ export class TicketControlService {
 
   async steerTicket(p: SteerTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
     DR.assertValidReplyReference(p.replyTo);
+    const frozenControl = p.expectedControl ?? await this.#captureEntryControl(p.ticketId, ctx);
+    const effInput = frozenControl && !p.expectedControl ? { ...p, expectedControl: frozenControl } : p;
     const intent = supplied ?? DR.clientDeliveryIntent(compact({
       type: "ticket.steer" as const, ticketId: p.ticketId, commandId: p.commandId, text: p.text,
       attachments: p.attachments, replyTo: p.replyTo, decisionOptionId: p.decisionOptionId || undefined,
       resetRecovery: p.resetRecovery ? true : undefined, interrupt: p.interrupt ? true : undefined,
     }), p.principalId);
-    return this.#deliver(p.ticketId, intent, ctx, (r) => this.#steerTicket(p, ctx, intent, r), (r) => this.receiptTicket(r, ctx));
+    return this.#deliver(p.ticketId, intent, ctx, (r) => this.#steerTicket(effInput, ctx, intent, r), (r) => this.receiptTicket(r, ctx));
   }
 
   async #steerTicket(p: SteerTicketInput, ctx: Context, intent?: DR.DeliveryIntent, prior?: Readonly<DR.DeliveryReceipt>): Promise<P.TicketCardView> {
@@ -189,10 +206,10 @@ export class TicketControlService {
     if (prior?.phase === "admitted" && (prior.continuation.mode === "stop" || t.status === "stopped")) {
       const reason = typeof prior.continuation.reason === "string" && prior.continuation.reason.trim() ? prior.continuation.reason : p.text;
       const stopOrigin: StopTicketOrigin | undefined = norm
-        ? { conversationId: originConvId, originTurn: norm }
+        ? compact({ conversationId: originConvId, originTurn: norm, expectedControl: p.expectedControl })
         : originConvId !== undefined && p.originToolTaskId !== undefined
-          ? { conversationId: originConvId, toolTaskId: p.originToolTaskId }
-          : undefined;
+          ? compact({ conversationId: originConvId, toolTaskId: p.originToolTaskId, expectedControl: p.expectedControl })
+          : p.expectedControl ? { expectedControl: p.expectedControl } : undefined;
       return this.#stopTicket(p.ticketId, reason, ctx, cleanCmdId, stopOrigin, intent, prior);
     }
     const memberSource = t.memberExecution && originConvId !== undefined
@@ -201,7 +218,7 @@ export class TicketControlService {
     const authorize = async (tx: Tx) => {
       const state = await tx.doc(S.KuloStateDoc);
       const live = state.tickets[t.id] ?? t;
-      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId);
+      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl);
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
       const member = live.memberExecution;
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
@@ -250,7 +267,10 @@ export class TicketControlService {
       const linked = t.waiting?.requestId ? await conf.getById(t.waiting.requestId, ctx) : undefined;
       const stopReason = TS.resolveSteerDirectStopReason(t, linked, p.decisionOptionId, p.text);
       if (stopReason) {
-        if (TS.canDirectStopTicket(t)) return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, undefined, intent, prior);
+        if (TS.canDirectStopTicket(t)) {
+          const directOrigin = p.expectedControl ? { expectedControl: p.expectedControl } : undefined;
+          return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, directOrigin, intent, prior);
+        }
         if (linked && isPendingConf(linked.status)) {
           await this.#resolveConf(linked.id, "denied", p.decisionOptionId, t.status === "closed" ? "任务已关闭" : "任务已完成", ctx);
         }
@@ -477,8 +497,12 @@ export class TicketControlService {
   async stopTicket(ticketId: string, reason: string | undefined, ctx: Context = BG, cmdOrOrigin?: string | StopTicketOrigin, originArg?: StopTicketOrigin, supplied?: DR.DeliveryIntent) {
     const commandId = typeof cmdOrOrigin === "string" ? cmdOrOrigin : undefined;
     const origin = cmdOrOrigin && typeof cmdOrOrigin === "object" ? cmdOrOrigin : originArg;
+    const frozenControl = origin?.expectedControl ?? (origin ? await this.#captureEntryControl(ticketId, ctx) : undefined);
+    const effOrigin: StopTicketOrigin | undefined = frozenControl && origin && !origin.expectedControl
+      ? { ...origin, expectedControl: frozenControl }
+      : origin;
     const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
-    return this.#deliver(ticketId, intent, ctx, (r) => this.#stopTicket(ticketId, reason, ctx, commandId, origin, intent, r), (r) => this.#replayStop(r, ctx));
+    return this.#deliver(ticketId, intent, ctx, (r) => this.#stopTicket(ticketId, reason, ctx, commandId, effOrigin, intent, r), (r) => this.#replayStop(r, ctx));
   }
 
   stopTicketDirect(ticketId: string, reason: string | undefined, ctx: Context) {
@@ -530,8 +554,9 @@ export class TicketControlService {
     if (ctrlInputs.some((c) => c && (S.isAutomaticSystemInputEntry(c) || S.isLegacyAutonomousUserEntry(c)))) {
       fail(409, "automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
     }
-    const authorizeStopInTx = (tx: Tx, live: Readonly<P.TicketRecord>) =>
-      assertTicketStopAuthorityInTx(tx, live, callerConvId);
+    const expectedControl = origin?.expectedControl;
+    const authorizeStopInTx = (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) =>
+      assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
     const snap = await this.#snap(ctx);
     const t = snap?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
@@ -555,7 +580,7 @@ export class TicketControlService {
     if (prior?.phase === "admitted" && t.runEpoch !== Number(prior.continuation.epoch)) {
       await d.harness.commit(async (tx) => {
         const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
-        if (cur) await authorizeStopInTx(tx, cur);
+        if (cur) await authorizeStopInTx(tx, cur, true);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId });
       }, ctx);
       return this.#card(t);
@@ -564,7 +589,7 @@ export class TicketControlService {
     if (t.status === "stopped" && !t.cleanupPending) {
       await d.harness.commit(async (tx) => {
         const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
-        await authorizeStopInTx(tx, cur);
+        await authorizeStopInTx(tx, cur, prior?.phase === "admitted");
         if (deleteSchedule) removeSched(cur);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId });
       }, ctx);
@@ -573,10 +598,10 @@ export class TicketControlService {
     }
     let epoch: number, previousEpoch: number, activeTaskId: number | undefined, priorWaitingCardId = t.waiting?.cardId;
     if (prior?.phase === "admitted") {
-      if (callerConvId !== undefined) {
+      if (callerConvId !== undefined || expectedControl) {
         await d.harness.commit(async (tx) => {
           const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
-          if (cur) await authorizeStopInTx(tx, cur);
+          if (cur) await authorizeStopInTx(tx, cur, true);
         }, ctx);
       }
       epoch = Number(prior.continuation.epoch);
@@ -587,7 +612,7 @@ export class TicketControlService {
       activeTaskId = t.activeTaskId;
       epoch = await d.harness.commit(async (tx) => {
         const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
-        await authorizeStopInTx(tx, cur);
+        await authorizeStopInTx(tx, cur, true);
         if (deleteSchedule) removeSched(cur);
         await DR.writeDeliveryReceipt(tx, intent, { ticketId }, "admitted", {
           mode: "stop", reason: t.stoppedReason ?? (reason?.trim() || "Stopped by user"), epoch: t.runEpoch, previousEpoch: t.runEpoch - 1,

@@ -1,12 +1,14 @@
 import type { Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
+import { AssistantDoc } from "./assistant-state.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { KuloProjectsDoc, ProjectError, type KuloProjectsState } from "./projects.js";
+import { computeWorkTargetAuthEpoch } from "./schedule-authority.js";
 import { matchesWorkerRelayRun, workerRelayKey } from "./scheduler-relay.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { cloneDurable, ticketResultDelivery } from "./ticket-card-view.js";
-import { resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
+import { directMemberOfTopic, resolveTicketControlConversationInTx } from "./work-handoff-mailbox.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 
 type Ticket = Readonly<P.TicketRecord>;
@@ -77,23 +79,91 @@ export function ticketResultReview(scope: TicketReviewScope, t: Ticket): P.Ticke
 
 export const pendingTicketResult = (t: Ticket) => ticketResultDelivery(t) === "pending";
 
-export async function assertTicketStopAuthorityInTx(
-  tx: Pick<Tx, "doc">, expected: Ticket | string, callerConversationId?: number,
+export interface TicketControlCasSnapshot {
+  expectedOwnerId: string;
+  expectedGrantGeneration: number;
+  expectedGrantRevision: number;
+  expectedAuthEpoch: string;
+  expectedRunEpoch: number;
+}
+
+export async function captureTicketControlSnapshotInTx(
+  tx: Pick<Tx, "doc">, ticket: Ticket,
+): Promise<TicketControlCasSnapshot> {
+  const [state, asstDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+  const ctrl = await resolveTicketControlConversationInTx(tx, state, ticket);
+  const grant = ctrl.grant;
+  const origTid = ticket.originTopicId
+    ?? (ticket.originConversationId !== undefined ? state.conversationToTopic?.[String(ticket.originConversationId)] : undefined)
+    ?? "root";
+  const nativeOwner = origTid === "root"
+    ? "kulo"
+    : directMemberOfTopic(state, origTid) ?? ticket.memberExecution?.authorId ?? "kulo";
+  const expectedOwnerId = grant?.ownerId ?? nativeOwner;
+  const expectedGrantGeneration = grant?.generation ?? 0;
+  const expectedGrantRevision = grant?.revision ?? 0;
+  const expectedAuthEpoch = grant?.authEpoch ?? computeWorkTargetAuthEpoch(state, asstDoc, {
+    targetKey: `ticket:${ticket.id}`,
+    topicId: origTid,
+    projectId: ticket.projectId ?? null,
+    ownerId: expectedOwnerId,
+    generation: 0,
+  });
+  return {
+    expectedOwnerId,
+    expectedGrantGeneration,
+    expectedGrantRevision,
+    expectedAuthEpoch,
+    expectedRunEpoch: ticket.runEpoch,
+  };
+}
+
+export async function assertTicketControlCasInTx(
+  tx: Pick<Tx, "doc">,
+  ticket: Ticket,
+  expectedControl: Readonly<TicketControlCasSnapshot> | undefined,
+  opts?: { ignoreRunEpoch?: boolean },
 ): Promise<void> {
-  if (callerConversationId === undefined) return;
-  const scope = await ticketReviewScope(tx);
-  const t = typeof expected === "string" ? scope.state.tickets[expected] : (scope.state.tickets[expected.id] ?? expected);
-  if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
-  const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
-  if (ctrl.effectiveConversationId !== callerConversationId
-      || (ctrl.transferredOwner && !ctrl.grantValid)
-      || (!ctrl.transferredOwner && originStatus(scope, t) !== "active")) {
-    throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
+  if (!expectedControl) return;
+  const cur = await captureTicketControlSnapshotInTx(tx, ticket);
+  if (
+    cur.expectedOwnerId !== expectedControl.expectedOwnerId
+    || cur.expectedGrantGeneration !== expectedControl.expectedGrantGeneration
+    || cur.expectedGrantRevision !== expectedControl.expectedGrantRevision
+    || cur.expectedAuthEpoch !== expectedControl.expectedAuthEpoch
+    || (!opts?.ignoreRunEpoch && cur.expectedRunEpoch !== expectedControl.expectedRunEpoch)
+  ) {
+    throw new ProjectError(409, "ticket_authority_changed", "任务控制权代次、授权指纹或运行代次已变更，已拒绝旧代次操作。");
   }
 }
 
+export async function assertTicketStopAuthorityInTx(
+  tx: Pick<Tx, "doc">,
+  expected: Ticket | string,
+  callerConversationId?: number,
+  expectedControl?: Readonly<TicketControlCasSnapshot>,
+  opts?: { ignoreRunEpoch?: boolean },
+): Promise<void> {
+  if (callerConversationId === undefined && !expectedControl) return;
+  const scope = await ticketReviewScope(tx);
+  const t = typeof expected === "string" ? scope.state.tickets[expected] : (scope.state.tickets[expected.id] ?? expected);
+  if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
+  if (callerConversationId !== undefined) {
+    const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
+    if (ctrl.effectiveConversationId !== callerConversationId
+        || (ctrl.transferredOwner && !ctrl.grantValid)
+        || (!ctrl.transferredOwner && originStatus(scope, t) !== "active")) {
+      throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
+    }
+  }
+  await assertTicketControlCasInTx(tx, t, expectedControl, opts);
+}
+
 export async function assertTicketOperationInTx(
-  tx: Pick<Tx, "doc">, expected: Ticket | string, originConversationId?: number,
+  tx: Pick<Tx, "doc">,
+  expected: Ticket | string,
+  originConversationId?: number,
+  expectedControl?: Readonly<TicketControlCasSnapshot>,
 ) {
   const scope = await ticketReviewScope(tx);
   const t = scope.state.tickets[typeof expected === "string" ? expected : expected.id];
@@ -108,6 +178,7 @@ export async function assertTicketOperationInTx(
     || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
     throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
   }
+  await assertTicketControlCasInTx(tx, t, expectedControl);
 }
 
 export function canReadTicketFiles(scope: TicketReviewScope, t: Ticket, personal: boolean): boolean {

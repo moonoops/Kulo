@@ -20,7 +20,7 @@ import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import {
   admitProactiveDeliveryInTx, cancelProactiveDeliveriesForDeletedEventsInTx, confirmProactiveNotificationInTx,
-  enqueuePrivateAttachNext, findSafeTurnUserInsertionIndex, listRecoverableProactiveDeliveries,
+  consumePrivateAttachNext, enqueuePrivateAttachNext, findSafeTurnUserInsertionIndex, listRecoverableProactiveDeliveries,
   ProactiveDeliveryDoc, proactiveDeliveryKey, publicationRef, selectPendingAttachNext, settleProactiveDeliveryInTx,
 } from "../packages/hub/src/proactive-delivery.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
@@ -31,11 +31,11 @@ import {
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc } from "../packages/hub/src/state.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
-import { assertTicketOperationInTx } from "../packages/hub/src/ticket-review.js";
+import { assertTicketOperationInTx, captureTicketControlSnapshotInTx } from "../packages/hub/src/ticket-review.js";
 import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "../packages/hub/src/ui-cards.js";
 import {
   createGoalInTx, recordWorkCommitmentInTx, scheduleCheckBackInTx,
-  settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
+  settleQuietHoursMatchedWatchRulesInTx, syncGoalAuthorityFromGrantInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import {
   consumeDeferredMailboxInTx, executeWorkHandoff, executeWorkHandoffInTx,
@@ -71,12 +71,19 @@ async function appendRealUserEntry(conv: Conversation, text: string, reqId: stri
   return Number(((await sub.wait(BG)) as { entry?: EntryId }).entry);
 }
 
-async function appendRealPublicationEntry(conv: Conversation, text: string, partId: string, at = Date.now()): Promise<number> {
+async function appendRealPublicationEntry(
+  conv: Conversation, text: string, partId: string, at = Date.now(), extraData?: Record<string, unknown>,
+): Promise<number> {
   const sub = await conv.submit({
     type: "write", requestId: `pub:${partId}`,
     entry: {
       kind: ContentPublicationEntry.kind,
-      data: { parts: [{ type: "markdown", partId, text }], fallbackText: text, createdAt: at } as unknown as ContentPublicationData & JsonObject,
+      data: {
+        parts: [{ type: "markdown", partId, text }],
+        fallbackText: text,
+        createdAt: at,
+        ...(extraData ?? {}),
+      } as unknown as ContentPublicationData & JsonObject,
     } as never,
   }, BG);
   return Number(((await sub.wait(BG)) as { entry?: EntryId }).entry);
@@ -974,19 +981,19 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下", grantedByEntryId: asstEntryId,
     }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
 
-    // Real foreground `KuloUserEntry` in `rootConv` succeeds!
+    // Real foreground `KuloUserEntry` positively identifying the target in `rootConv` succeeds!
     const validUserSub = await rootConv.submit({
       type: "write", requestId: "real-root-user-transfer",
       entry: {
         kind: KuloUserEntry.kind,
-        data: { kuloContentVersion: 1, text: "@Kulo 帮我盯一下这个任务", attachments: [], requestId: "real-root-user-transfer", createdAt: now + 330 },
-        model: [{ role: "user", content: "@Kulo 帮我盯一下这个任务", timestamp: now + 330 }],
+        data: { kuloContentVersion: 1, text: "@Kulo 帮我盯一下凭据核验工单", attachments: [], requestId: "real-root-user-transfer", createdAt: now + 330 },
+        model: [{ role: "user", content: "@Kulo 帮我盯一下凭据核验工单", timestamp: now + 330 }],
       } as never,
     }, BG);
     const validEntryId = Number(((await validUserSub.wait(BG)) as { entry?: EntryId }).entry);
     const okGrant = await transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-entry-check", kind: "ticket", topicId: "t-coder",
-      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下这个任务", grantedByEntryId: validEntryId,
+      mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯一下凭据核验工单", grantedByEntryId: validEntryId,
     }, BG);
     expect(okGrant.supervisors).toContain("kulo");
 
@@ -1420,8 +1427,11 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(retryGen2.deliveryRecord?.key).toBe(gen2Key);
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-mf08-pub"]?.deliveryRecordKey).toBe(gen2Key);
 
-    // (d) Real `ContentPublicationEntry` in `rootConv` settles `gen2Key` to `published` and fulfills `commit-mf08-pub`!
-    const realRootPubEid = await appendRealPublicationEntry(rootConv, "正式交付的周报核验结论", "root-real-pub", now + 300);
+    // (d) Real attributed `ContentPublicationEntry` in `rootConv` settles `gen2Key` to `published` and fulfills `commit-mf08-pub`!
+    const realRootPubEid = await appendRealPublicationEntry(rootConv, "正式交付的周报核验结论", "root-real-pub", now + 300, {
+      commitmentId: "commit-mf08-pub",
+      deliveryKey: gen2Key,
+    });
     const realPubRef = publicationRef(rootCid, realRootPubEid);
     const okDeliver = await executeWorkHandoff(harness, {
       disposition: "deliver", key: "handoff-mf08-final", wakeId: "wake-mf08", target: "root",
@@ -1918,8 +1928,11 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(fakeRefundByWeather.deliveryRecord?.deliveryStatus).toBe("owed");
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-refund"]?.status).toBe("owed");
 
-    // 2) A real fresh Refund publication settles Refund, and CANNOT be reused to simultaneously settle Flight!
-    const realRefundEid = await appendRealPublicationEntry(rootConv, "退款 299 元已原路退回", "refund-real-pub", now + 150);
+    // 2) A real fresh attributed Refund publication settles Refund, and CANNOT be reused to simultaneously settle Flight!
+    const realRefundEid = await appendRealPublicationEntry(rootConv, "退款 299 元已原路退回", "refund-real-pub", now + 150, {
+      commitmentId: "commit-refund",
+      wakeId: "wake-refund",
+    });
     const realRefundRef = publicationRef(rootCid, realRefundEid);
     const okRefund = await executeWorkHandoff(harness, {
       disposition: "deliver", key: "deliv-refund", wakeId: "wake-refund", target: "root",
@@ -2094,19 +2107,25 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       mode: "owner", targetAgentId: "designer", grantedByEntryId: msgTaToKulo,
     }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
 
-    // Legitimate `T-A -> kulo` succeeds, and even a generic message `msgGenericTakeover` once bound to `T-A` CANNOT be reused for `T-B`!
-    const grantTa = await transferWorkAuthority(harness, {
+    // Unanchored generic message in `root` when BOTH `T-A` and `T-B` are open MUST Fail-Closed reject with 403!
+    await expect(transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-A", kind: "ticket", topicId: "t-coder",
       mode: "owner", targetAgentId: "kulo", grantedByEntryId: msgGenericTakeover,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // Positively bound `msgTaToKulo` ("任务 T-A 你来接手") succeeds for `T-A -> kulo` and CANNOT be reused for `T-B`!
+    const grantTa = await transferWorkAuthority(harness, {
+      caller: liveRoot, targetKey: "ticket:T-A", kind: "ticket", topicId: "t-coder",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: msgTaToKulo,
     }, BG);
     expect(grantTa.ownerId).toBe("kulo");
     await expect(transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-B", kind: "ticket", topicId: "t-designer",
-      mode: "owner", targetAgentId: "kulo", grantedByEntryId: msgGenericTakeover,
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: msgTaToKulo,
     }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
     await expect(transferWorkAuthority(harness, {
       caller: liveRoot, targetKey: "ticket:T-B", kind: "ticket", topicId: "t-designer",
-      mode: "owner", targetAgentId: "designer", grantedByEntryId: msgGenericTakeover,
+      mode: "owner", targetAgentId: "designer", grantedByEntryId: msgTaToKulo,
     }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
 
     // --- Part B: External MCP `kulo_schedule(prefs_write)` weather-turn rejection + A1 -> B2 -> rollback A3 ABA protection ---
@@ -2476,5 +2495,483 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     }, 6_000);
     expect(JSON.stringify(seenApiRequests.map((r) => r.messages))).toContain("访问权限已变更");
     expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[realTid]?.status).toBe("blocked");
+  });
+
+  it("15. Gate 2 R3 (#285 MF-08, MF-03, MF-10a/b, MF-04, MF-05/06, MF-05 ABA CAS & MF-06/07/11): closes all remaining obligation attribution, regressed-clock grant revision, native Goal & contextOnly relay recovery, positive topic/ticket binding, dead-owner resurrection, stop/steer ABA CAS, and attach_next receiverAuthEpoch counterexamples", async () => {
+    const { harness, rootConv, coderConv, designerConv, rootCid, coderCid, designerCid } = await openBareHarness();
+    const now = 1_768_000_000_000;
+
+    // --- 1. #285 MF-08: (a) Post-commitment unattributed weather pub rejected; (b) conflicting obligation selector -> 409; (c) g2 rejects post-g1-failure pre-g2 pub ---
+    await harness.commit(async (tx) => {
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-r3-refund", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "核实退款到账并告知用户", epistemic: "confirmed", evidenceRefs: ["ev:r3-refund"],
+        recordedAt: now + 10, status: "owed", now: now + 10,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-r3-flight", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "确认机票改签出票并告知用户", epistemic: "confirmed", evidenceRefs: ["ev:r3-flight"],
+        recordedAt: now + 12, status: "owed", now: now + 12,
+      });
+    }, BG);
+
+    // (1a) Subsequent unrelated weather publication (created AFTER commitment!) MUST NOT settle refund commitment!
+    const postWeatherEid = await appendRealPublicationEntry(rootConv, "今日上海多云转晴，气温 25 度", "weather-post-commit", now + 50);
+    const postWeatherAttempt = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-refund-deliv", wakeId: "wake-r3-refund", target: "root",
+      commitmentId: "commit-r3-refund", requested: true, deliveryStatus: "published",
+      publicationRef: publicationRef(rootCid, postWeatherEid), summary: "企图用承诺之后发布的天气消息结清退款", now: now + 60,
+    }, BG);
+    expect(postWeatherAttempt.deliveryRecord?.deliveryStatus).toBe("owed");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-r3-refund"]?.status).toBe("owed");
+
+    // Settle refund with genuinely attributed publication:
+    const refundDelivKey = proactiveDeliveryKey("wake-r3-refund", "root", 1);
+    const attrRefundEid = await appendRealPublicationEntry(rootConv, "退款 520 元已到账", "attr-refund-pub", now + 80, {
+      commitmentId: "commit-r3-refund",
+      deliveryKey: refundDelivKey,
+    });
+    const attrRefundRef = publicationRef(rootCid, attrRefundEid);
+    const settledRefund = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-refund-deliv", wakeId: "wake-r3-refund", target: "root",
+      commitmentId: "commit-r3-refund", requested: true, deliveryStatus: "published",
+      publicationRef: attrRefundRef, summary: "退款正式结清", now: now + 90,
+    }, BG);
+    expect(settledRefund.deliveryRecord?.deliveryStatus).toBe("published");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-r3-refund"]?.status).toBe("fulfilled");
+
+    // (1b) Flight commitment passing Refund's `deliveryKey` OR `wakeId` MUST throw 409 `conflicting_obligation_selector`!
+    await expect(executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-flight-steal-key", deliveryKey: refundDelivKey,
+      commitmentId: "commit-r3-flight", requested: true, deliveryStatus: "published",
+      publicationRef: attrRefundRef, summary: "机票承诺企图指定退款 deliveryKey 借用凭据", now: now + 95,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "conflicting_obligation_selector" });
+    await expect(executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-flight-steal-wake", wakeId: "wake-r3-refund", target: "root",
+      commitmentId: "commit-r3-flight", requested: true, deliveryStatus: "published",
+      publicationRef: attrRefundRef, summary: "机票承诺企图指定退款 wakeId 借用凭据", now: now + 96,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "conflicting_obligation_selector" });
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-r3-flight"]?.status).toBe("owed");
+
+    // (1c) Generation watermark (`no Math.min`): g1 fails -> pub written after g1 failure & before g2 creation -> g2 MUST reject it!
+    const g1GenKey = proactiveDeliveryKey("wake-r3-gen", "root", 1);
+    const g2GenKey = proactiveDeliveryKey("wake-r3-gen", "root", 2);
+    await harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r3-gen", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit-r3-gen", situationKey: "sit:r3-gen", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "分代水位测试", summary: "g1", preExistingOwed: true, ruleIds: ["r-gen"],
+        requestId: "kulo:r3-gen:1", deliveryStatus: "owed", createdAt: now + 100, updatedAt: now + 100,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-r3-gen", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "严格校验当前代次因果水位", epistemic: "confirmed", evidenceRefs: ["ev:r3-gen"],
+        recordedAt: now + 100, status: "owed", deliveryRecordKey: g1GenKey, now: now + 100,
+      });
+      await settleProactiveDeliveryInTx(tx, g1GenKey, { reviewOutcome: "failed", outcomeReason: "g1_err", now: now + 110 });
+    }, BG);
+    // Publication written AFTER g1 failed (`now + 120`), BEFORE g2 is created (`now + 150`) — even carrying `wakeId: "wake-r3-gen"`!
+    const betweenPubEid = await appendRealPublicationEntry(rootConv, "g1失败后、g2创建前的旧发布", "between-g1-g2", now + 120, {
+      wakeId: "wake-r3-gen",
+    });
+    const g2Admitted = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-gen-retry", wakeId: "wake-r3-gen", target: "root",
+      commitmentId: "commit-r3-gen", requested: true, summary: "创建 g2", now: now + 150,
+    }, BG);
+    expect(g2Admitted.deliveryRecord?.key).toBe(g2GenKey);
+    expect(g2Admitted.deliveryRecord?.baselineEntryId).toBeGreaterThanOrEqual(betweenPubEid);
+
+    const claimPreG2 = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-gen-claim-stale", wakeId: "wake-r3-gen", target: "root",
+      commitmentId: "commit-r3-gen", deliveryStatus: "published",
+      publicationRef: publicationRef(rootCid, betweenPubEid), summary: "g2 企图认领 g2 创建前的发布", now: now + 160,
+    }, BG);
+    expect(claimPreG2.deliveryRecord?.deliveryStatus).toBe("owed");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-r3-gen"]?.status).toBe("owed");
+
+    const postG2PubEid = await appendRealPublicationEntry(rootConv, "g2 创建后的真实新发布", "after-g2", now + 170, {
+      deliveryKey: g2GenKey,
+      commitmentId: "commit-r3-gen",
+    });
+    const claimPostG2 = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "r3-gen-claim-fresh", wakeId: "wake-r3-gen", target: "root",
+      commitmentId: "commit-r3-gen", deliveryStatus: "published",
+      publicationRef: publicationRef(rootCid, postG2PubEid), summary: "g2 认领当前代次发布", now: now + 180,
+    }, BG);
+    expect(claimPostG2.deliveryRecord?.deliveryStatus).toBe("published");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["commit-r3-gen"]?.status).toBe("fulfilled");
+
+    // --- 2. #285 MF-03: Monotonic `grant.revision` under regressed simulated clock (100 -> 99) + transaction rollback on Goal sync conflict ---
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "G-r3-clock", topicId: "t-coder", conversationId: coderCid, owner: "coder",
+        userWords: "压测时钟回退下授权同步", assistantDistillation: "时钟回退授权同步",
+        stopCondition: "完成同步", deliveryTarget: "t-coder", now: 80,
+      });
+    }, BG);
+    const stForClock = (await harness.snapshot(KuloStateDoc, BG))!;
+    const rootCallerClock = resolveScheduleCallerFromState(stForClock, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
+    const supClockE1 = await appendRealUserEntry(rootConv, "@Kulo 帮我盯着目标 G-r3-clock", "r3-clock-e1", 90);
+    const supClockE2 = await appendRealUserEntry(rootConv, "让 Designer 帮我监督目标 G-r3-clock", "r3-clock-e2", 95);
+
+    const gSup1 = await transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "goal:G-r3-clock", kind: "goal", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "kulo", grantedByEntryId: supClockE1, now: 100,
+    }, BG);
+    // Simulated clock steps BACKWARDS from 100 -> 99 on second supervisor addition in same generation!
+    const gSup2 = await transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "goal:G-r3-clock", kind: "goal", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "designer", grantedByEntryId: supClockE2, now: 99,
+    }, BG);
+    expect(gSup2.revision!).toBeGreaterThan(gSup1.revision!);
+    expect(gSup2.supervisors.sort()).toEqual(["designer", "kulo"]);
+    const goalAfterClockBack = (await harness.snapshot(WorkContinuityDoc, BG))!.goals["G-r3-clock"]!;
+    expect(goalAfterClockBack.supervisors.sort()).toEqual(["designer", "kulo"]);
+    const resynced = await harness.commit((tx) => syncGoalAuthorityFromGrantInTx(tx, {
+      goalId: "G-r3-clock", grant: gSup2, now: 99,
+    }), BG);
+    expect(resynced?.supervisors.sort()).toEqual(["designer", "kulo"]);
+
+    // Force a Goal sync conflict (`goalGenerationHighWater` ahead of grant) -> entire `transferWorkAuthority` tx MUST roll back!
+    await harness.commit(async (tx) => {
+      (await tx.doc(WorkContinuityDoc)).goalGenerationHighWater!["G-r3-clock"] = 99;
+    }, BG);
+    const rollbackEntryId = await appendRealUserEntry(rootConv, "@Kulo 目标 G-r3-clock 你来接手", "r3-clock-rollback", 120);
+    await expect(transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "goal:G-r3-clock", kind: "goal", topicId: "t-coder",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: rollbackEntryId, now: 121,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "goal_authority_sync_failed" });
+    // Grant in `WorkHandoffDoc` MUST NOT have split from `GoalRecord`!
+    expect((await harness.snapshot(WorkHandoffDoc, BG))?.grants["goal:G-r3-clock"]?.ownerId).toBe("coder");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["G-r3-clock"]?.owner).toBe("coder");
+
+    // --- 3. #285 MF-04 & MF-05/06 on Bare Harness: topic:t-coder vs ticket:T-B rejection, child supervisor inherits transferred topic owner, and dead-owner resurrection blocked with 409 ---
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const baseTk = {
+        commandId: "cmd", scope: "read", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 701, runEpoch: 1, status: "running" as const, createdAt: now, updatedAt: now,
+      };
+      st.tickets["T-r3-A"] = { ...baseTk, id: "T-r3-A", title: "Coder子工单A", goal: "A", role: "coder", originTopicId: "t-coder", originConversationId: coderCid };
+      st.tickets["T-r3-B"] = { ...baseTk, id: "T-r3-B", title: "Designer工单B", goal: "B", role: "designer", originTopicId: "t-designer", originConversationId: designerCid };
+    }, BG);
+    const topicTakeoverEid = await appendRealUserEntry(rootConv, "请接手话题 topic:t-coder", "r3-mf04-topic-msg", now + 200);
+    // Requesting Designer's `ticket:T-r3-B` against `"请接手话题 topic:t-coder"` MUST reject with 403!
+    await expect(transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "ticket:T-r3-B", kind: "ticket", topicId: "t-designer",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: topicTakeoverEid, now: now + 201,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // Requesting matching `topic:t-coder` succeeds and gives Kulo control over `t-coder` and its child ticket `T-r3-A`!
+    const topicOwnerGrant = await transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: topicTakeoverEid, now: now + 202,
+    }, BG);
+    expect(topicOwnerGrant.ownerId).toBe("kulo");
+
+    // MF-05/06 ①: Adding `"supervisor"` (`designer`) to child ticket `T-r3-A` under transferred `topic:t-coder` MUST inherit `ownerId: "kulo"` (NEVER revert control to `coder`!)
+    const childSupEid = await appendRealUserEntry(rootConv, "让 Designer 帮我盯一下工单 T-r3-A", "r3-mf05-child-sup", now + 210);
+    const childSupGrant = await transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "ticket:T-r3-A", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "designer", grantedByEntryId: childSupEid, now: now + 211,
+    }, BG);
+    expect(childSupGrant.ownerId).toBe("kulo");
+    expect(childSupGrant.ownerTransferred).toBe(true);
+    expect(childSupGrant.supervisors).toContain("designer");
+    await harness.commit(async (tx) => {
+      await assertTicketOperationInTx(tx, "T-r3-A", rootCid);
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", coderCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", designerCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+    }, BG);
+
+    // MF-05/06 ②: Simulate Kulo MainBrain switch (`Pi -> Antigravity` + `assistantRevision` bump) invalidating `kulo`'s `"owner"` grant -> adding `"supervisor"` MUST throw 409 and NEVER resurrect `kulo`'s dead `"owner"`!
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics!.root!.assistantRevision = (st.topics!.root!.assistantRevision ?? 0) + 1;
+      st.topics!.root!.assistant = {
+        defaultModel: "", thinkingLevel: "medium",
+        mainBrain: { provider: "acp:antigravity", clientId: "antigravity:local", modelId: "gemini-4-neon", thinkingLevel: "medium" },
+      };
+    }, BG);
+    await harness.commit(async (tx) => {
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", rootCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", coderCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+    }, BG);
+    const resurrectAttemptEid = await appendRealUserEntry(designerConv, "帮我盯一下工单 T-r3-A", "r3-no-resurrect", now + 220);
+    const liveDesigner = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: designerCid, topicId: "t-designer", isAutomaticTurn: false,
+    });
+    void coderConv;
+    await expect(transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "ticket:T-r3-A", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "designer", grantedByEntryId: childSupEid, now: now + 221,
+    }, BG)).resolves.toBeDefined(); // same entry idempotent receipt only returns old stale grant
+    const freshResurrectEid = await appendRealUserEntry(rootConv, "让 Coder 帮我监督工单 T-r3-A", "r3-fresh-resurrect", now + 222);
+    await expect(transferWorkAuthority(harness, {
+      caller: rootCallerClock, targetKey: "ticket:T-r3-A", kind: "ticket", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "coder", grantedByEntryId: freshResurrectEid, now: now + 223,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "stale_owner_grant" });
+    void resurrectAttemptEid; void liveDesigner;
+    // Control remains Fail-Closed (neither Kulo nor Coder resurrected)!
+    await harness.commit(async (tx) => {
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", rootCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+      await expect(assertTicketOperationInTx(tx, "T-r3-A", coderCid)).rejects.toMatchObject({ status: 403, code: "ticket_scope_denied" });
+    }, BG);
+
+    // --- 4. Real Hub Integration: MF-10a (native Coder Goal early receipt), MF-10b (external Pi contextOnly relay failure & recovery), MF-04 MCP, MF-05 ABA g1->g2->g3 stop/steer CAS, & MF-06/07/11 attach_next receiverAuthEpoch ---
+    let mcpHook: ((helpers: { invoke: (name: P.MainBrainMcpToolName, args: Record<string, unknown>) => Promise<unknown> }) => Promise<void>) | undefined;
+    let mcpHookErr: unknown;
+    const { hub, acp, setBrainProvider, getMainBrainHandler, getLastMainBrainReq } = await openTriEngineHub({
+      onApiTurn: (_req, idx) => txt(`r3-builtin-member-${idx}`),
+      onAcpTurn: async (turn, idx) => {
+        try {
+          if (mcpHook) {
+            const fn = mcpHook;
+            mcpHook = undefined;
+            const req = getLastMainBrainReq()!;
+            const handler = getMainBrainHandler()!;
+            await fn({
+              invoke: (name, args) => handler({
+                envId: "local", runId: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch,
+                cwd: ".", conversationId: req.mainBrain!.conversationId, turnToken: req.mainBrain!.turnToken,
+                scopeKind: "main", allowSubagents: false, name, args,
+              }),
+            });
+          }
+        } catch (err) {
+          mcpHookErr = err;
+        } finally {
+          turn.emitText(`r3-acp-${idx}`);
+          turn.finish("end_turn");
+        }
+      },
+    });
+    await setBrainProvider("acp:pi");
+    const hubRootCid = Number(hub.rootConversation.id);
+    const coder = await hub.collaboration.saveAgent({
+      name: "Coder", instructions: "", memory: "",
+      assistant: { defaultProvider: "openai", defaultModel: "hub-model", thinkingLevel: "off" },
+    });
+    const designer = await hub.collaboration.saveAgent({
+      name: "Designer", instructions: "", memory: "",
+      assistant: { defaultProvider: "openai", defaultModel: "hub-model", thinkingLevel: "off" },
+    });
+    const stHub0 = (await hub.harness.snapshot(KuloStateDoc, BG))!;
+    const hubCoderCid = stHub0.topics![coder.topicId]!.conversationId;
+    const hubCoderConv = (await hub.harness.conversation(hubCoderCid as never, BG))!;
+
+    // (4a) MF-10a: Coder's own native un-transferred Goal receives early receipt -> wakes Coder cleanly, AND gated/rejected wake NEVER marks check_back `completed`!
+    const tsHub = Date.now();
+    await hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "G-coder-native", topicId: coder.topicId, conversationId: hubCoderCid, owner: coder.id,
+        userWords: "Coder 自建自管目标", assistantDistillation: "Coder 原生未移交目标",
+        stopCondition: "基准达标", deliveryTarget: coder.topicId, now: tsHub,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-coder-native-ok", goalId: "G-coder-native", topicId: coder.topicId, conversationId: hubCoderCid,
+        title: "核对原生目标", dueAt: tsHub + 120_000, stopCondition: "基准达标", deliveryTarget: coder.topicId, now: tsHub,
+      });
+    }, BG);
+
+    const settledNative = await hub._rt.checkBackRuntime.onGoalWorkerSettled({
+      checkBackId: "cb-coder-native-ok", goalId: "G-coder-native", summary: "压测指标提前达标", now: tsHub + 50,
+    }, BG);
+    expect(settledNative.settledIds).toEqual(["cb-coder-native-ok"]);
+    expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-coder-native-ok"]?.status).toBe("completed");
+    await waitFor(async () => {
+      const items = (await hubCoderConv.entries({ order: "ascending" }, 30, undefined, BG)).items;
+      return items.some((e) => CoordinatorEventEntry.is(e) && e.data.eventKind === "work_member_wake");
+    }, 5_000);
+
+    // Claim `cb-coder-native-deny` first, then bump `coder` topic `assistantRevision` so `executeCheckBack -> executeWorkHandoff` throws 403 -> MUST NOT become `completed`!
+    await hub.harness.commit(async (tx) => {
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-coder-native-deny", goalId: "G-coder-native", topicId: coder.topicId, conversationId: hubCoderCid,
+        title: "核对失权防假完成", dueAt: tsHub + 180_000, stopCondition: "基准达标", deliveryTarget: coder.topicId, now: tsHub + 60,
+      });
+      const cont = await tx.doc(WorkContinuityDoc);
+      const cb = cont.checkBacks["cb-coder-native-deny"]!;
+      cb.status = "claimed";
+      cb.claimedBy = "receipt";
+      cb.pendingExecution = { claimant: "receipt", claimedGeneration: cb.generation, claimedAt: tsHub + 70 };
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![coder.topicId]!.assistantRevision = (st.topics![coder.topicId]!.assistantRevision ?? 0) + 1;
+    }, BG);
+    await expect(hub._rt.checkBackRuntime.start(BG)).rejects.toMatchObject({ status: 403 });
+    expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-coder-native-deny"]?.status).toBe("claimed");
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![coder.topicId]!.assistantRevision = Math.max(0, (st.topics![coder.topicId]!.assistantRevision ?? 1) - 1);
+      delete (await tx.doc(WorkContinuityDoc)).checkBacks["cb-coder-native-deny"];
+    }, BG);
+
+    // (4b) MF-10b: External Pi member session (`contextOnly === true`) where relay enqueue fails/returns undefined AFTER `conv.admit(write)` -> stays pending until real relay handle succeeds!
+    const piMember = await hub.collaboration.saveAgent({
+      name: "PiReviewer", instructions: "", memory: "",
+      assistant: {
+        defaultModel: "", thinkingLevel: "medium",
+        mainBrain: { provider: "acp:pi", clientId: "pi:local", modelId: "anthropic/claude-sonnet-4", thinkingLevel: "medium" },
+      },
+    });
+    const piMemCid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![piMember.topicId]!.conversationId;
+    const piMemConv = (await hub.harness.conversation(piMemCid as never, BG))!;
+    await hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "G-pi-ext", topicId: piMember.topicId, conversationId: piMemCid, owner: piMember.id,
+        userWords: "外置 Pi 成员自管目标", assistantDistillation: "Pi 外置 contextOnly 恢复校验",
+        stopCondition: "回执入队确认", deliveryTarget: piMember.topicId, now: tsHub + 100,
+      });
+    }, BG);
+    const enqueueRelaySpy = vi.spyOn(hub._rt.mainBrain!.runner, "enqueueRelay");
+    enqueueRelaySpy.mockResolvedValueOnce(undefined); // Simulate 1st relay enqueue returning `undefined` after contextOnly write!
+
+    const piMemCaller = resolveScheduleCallerFromState((await hub.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: piMemCid, topicId: piMember.topicId, isAutomaticTurn: false,
+    });
+    await executeWorkHandoff(hub.harness, {
+      disposition: "wake_owner", key: "pi-ctx-only-wake", ownerId: piMember.id,
+      targetKey: "goal:G-pi-ext", targetKind: "goal", topicId: piMember.topicId,
+      caller: piMemCaller, priority: true, summary: "外置 Pi 首次 relay 返回 undefined",
+    }, BG);
+    // Drive real Hub `reconcileOwnerWakes` once while `enqueueRelay` returns `undefined`:
+    const firstReconcile = await hub._rt.reconcileOwnerWakes(BG);
+    expect(enqueueRelaySpy).toHaveBeenCalledTimes(1);
+    expect(firstReconcile.dispatched).not.toContain("pi-ctx-only-wake:1");
+    expect(firstReconcile.remaining).toContain("pi-ctx-only-wake:1");
+    expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["pi-ctx-only-wake:1"]?.status).toBe("pending");
+    // Verify contextOnly entry WAS written to conversation on attempt #1:
+    const piEntriesAfter1 = (await piMemConv.entries({ order: "ascending" }, 20, undefined, BG)).items;
+    expect(piEntriesAfter1.filter((e) => CoordinatorEventEntry.is(e) && e.data.idempotencyKey === "pi-ctx-only-wake:1")).toHaveLength(1);
+
+    // Second `reconcileOwnerWakes` with real `enqueueRelay` restored MUST reconstruct `acpRelay` on the existing submission, call `enqueueRelay` a 2nd time, and mark `dispatched`!
+    enqueueRelaySpy.mockRestore();
+    const realRelaySpy = vi.spyOn(hub._rt.mainBrain!.runner, "enqueueRelay");
+    const secondReconcile = await hub._rt.reconcileOwnerWakes(BG);
+    expect(realRelaySpy).toHaveBeenCalledTimes(1);
+    expect(secondReconcile.dispatched).toContain("pi-ctx-only-wake:1");
+    expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["pi-ctx-only-wake:1"]?.status).toBe("dispatched");
+    await waitFor(async () => !(await hub.getTopicView(piMember.topicId, BG)).live.busy, 6_000);
+    realRelaySpy.mockRestore();
+
+    // (4c) MF-04 over real MCP `kulo_tasks(action='transfer')`: user says `"请接手话题 topic:<coder.topicId>"` while tool asks for Designer's ticket -> 403!
+    const desTicketCard = await hub.dispatchTicket({
+      commandId: "cmd-r3-des-tb", title: "Designer视觉稿B", goal: "视觉稿", scope: "只读",
+      envId: "local", originConversationId: (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![designer.topicId]!.conversationId, inlineWaitMs: 0,
+    }, BG);
+    await waitFor(async () => {
+      const tk = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[desTicketCard.id];
+      return Boolean(tk && tk.status !== "running" && tk.status !== "queued");
+    }, 5_000);
+    mcpHook = async ({ invoke }) => {
+      await expect(invoke("kulo_tasks", {
+        action: "transfer", task_id: `ticket:${desTicketCard.id}`, member_id: "kulo", mode: "owner",
+      })).rejects.toMatchObject({ code: "workspace_scope_denied" });
+    };
+    mcpHookErr = undefined;
+    await sendAndWait(hub, `请接手话题 topic:${coder.topicId}`, { topicId: "root" });
+    await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+    if (mcpHookErr) throw mcpHookErr;
+
+    // (4d) MF-05 ABA CAS: Freeze control snapshot at `Kulo g1`, mutate `Kulo g1 -> Designer g2 -> Kulo g3`, and verify stale `g1` `stopTicket` & `steerTicket` BOTH reject with 409 without stopping `g3`!
+    const abaCard = await hub.dispatchTicket({
+      commandId: "cmd-r3-aba-stop", title: "ABA代次并发停单防护", goal: "核对流水", scope: "只读",
+      envId: "local", originConversationId: hubCoderCid, inlineWaitMs: 0,
+    }, BG);
+    const abaTid = abaCard.id;
+    await waitFor(async () => {
+      const tk = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[abaTid];
+      return Boolean(tk && tk.status !== "running" && tk.status !== "queued");
+    }, 5_000);
+    await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[abaTid]!;
+      tk.status = "blocked";
+      delete tk.waiting; delete tk.finalRelay; delete tk.finalRelayPending; delete tk.deliveryClaim;
+    }, BG);
+
+    const eG1 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${abaTid} 你来接手负责`, "r3-aba-g1");
+    const eG2 = await appendRealUserEntry(hub.rootConversation, `把工单 ${abaTid} 转交给 ${designer.name} 负责`, "r3-aba-g2");
+    const eG3 = await appendRealUserEntry(hub.rootConversation, `@Kulo 工单 ${abaTid} 重新由你接手负责`, "r3-aba-g3");
+    const eStopTurn = await appendRealUserEntry(hub.rootConversation, `停止工单 ${abaTid}`, "r3-aba-stop-turn");
+
+    // Step g1: Kulo owns `abaTid` at generation 1, freeze `g1Snapshot`:
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const caller = resolveScheduleCallerFromState(st, { conversationId: hubRootCid, topicId: "root", isAutomaticTurn: false });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: `ticket:${abaTid}`, kind: "ticket", topicId: coder.topicId,
+        mode: "owner", targetAgentId: "kulo", grantedByEntryId: eG1,
+      });
+    }, BG);
+    const g1ControlSnap = await hub.harness.commit(async (tx) => {
+      const tk = (await tx.doc(KuloStateDoc)).tickets[abaTid]!;
+      return captureTicketControlSnapshotInTx(tx, tk);
+    }, BG);
+    expect(g1ControlSnap.expectedOwnerId).toBe("kulo");
+    expect(g1ControlSnap.expectedGrantGeneration).toBe(1);
+
+    // Concurrently transition `Kulo g1 -> Designer g2 -> Kulo g3` (same owner `"kulo"`, generation `3` !== `1`!):
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const caller = resolveScheduleCallerFromState(st, { conversationId: hubRootCid, topicId: "root", isAutomaticTurn: false });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: `ticket:${abaTid}`, kind: "ticket", topicId: coder.topicId,
+        mode: "owner", targetAgentId: designer.id, grantedByEntryId: eG2,
+      });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: `ticket:${abaTid}`, kind: "ticket", topicId: coder.topicId,
+        mode: "owner", targetAgentId: "kulo", grantedByEntryId: eG3,
+      });
+    }, BG);
+
+    await expect(hub.stopTicket(
+      abaTid, "旧 g1 滞后停止请求", BG, "cmd-stale-g1-stop",
+      { conversationId: hubRootCid, originTurn: { conversationId: hubRootCid, inputEntryIds: [eStopTurn] }, expectedControl: g1ControlSnap },
+    )).rejects.toMatchObject({ status: 409, code: "ticket_authority_changed" });
+    await expect(hub.steerTicket({
+      commandId: "cmd-stale-g1-steer", ticketId: abaTid, text: "旧 g1 滞后推进请求",
+      originConversationId: hubRootCid, originTurn: { conversationId: hubRootCid, inputEntryIds: [eStopTurn] },
+      expectedControl: g1ControlSnap,
+    } as never, BG)).rejects.toMatchObject({ status: 409, code: "ticket_authority_changed" });
+    expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[abaTid]?.status).toBe("blocked");
+
+    // (4e) MF-06/07/11: Enqueue `attach_next` under `acp:pi`, keep `conversationId` unchanged, switch to `acp:antigravity` & bump `assistantRevision` -> isolated on selection, natural-turn injection, and CAS consumption!
+    const piSecretSummary = "Pi 专属私有摘要：代号 Crimson-Falcon 绝不可泄漏给 Antigravity";
+    const piAttach = await enqueuePrivateAttachNext(hub.harness, {
+      id: "att-r3-pi-only", conversationId: hubRootCid, topicId: "root",
+      projectScope: null, summary: piSecretSummary,
+    }, BG);
+    expect(piAttach.receiverAuthEpoch).toMatch(/^an1:/);
+    const piStateBefore = await hub.harness.snapshot(KuloStateDoc, BG);
+    const piSettingsBefore = await hub.harness.snapshot(KuloSettingsDoc, BG);
+    const selUnderPi = selectPendingAttachNext(
+      await hub.harness.snapshot(ProactiveDeliveryDoc, BG), hubRootCid, null, idFn, piStateBefore, piSettingsBefore?.model,
+    );
+    expect(selUnderPi.ids).toEqual(["att-r3-pi-only"]);
+    expect(selUnderPi.tokens[0]?.receiverAuthEpoch).toBe(piAttach.receiverAuthEpoch);
+
+    // Switch `root` to `acp:antigravity` and bump `assistantRevision` while keeping `hubRootCid` identical!
+    await setBrainProvider("acp:antigravity");
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      if (st.topics?.root) st.topics.root.assistantRevision = (st.topics.root.assistantRevision ?? 0) + 1;
+    }, BG);
+
+    const agyStateAfter = await hub.harness.snapshot(KuloStateDoc, BG);
+    const agySettingsAfter = await hub.harness.snapshot(KuloSettingsDoc, BG);
+    expect(selectPendingAttachNext(
+      await hub.harness.snapshot(ProactiveDeliveryDoc, BG), hubRootCid, null, idFn, agyStateAfter, agySettingsAfter?.model,
+    )).toEqual({ ids: [], tokens: [], block: "" });
+
+    // Stale `Pi` consume token MUST NOT consume across the switched MainBrain binding!
+    expect(await consumePrivateAttachNext(hub.harness, hubRootCid, selUnderPi.tokens, BG)).toBe(0);
+
+    // Real natural user turn under `acp:antigravity` MUST NOT inject `Crimson-Falcon`!
+    const promptsBeforeAgy = acp.seenPrompts.length;
+    await sendAndWait(hub, "切换到 Antigravity 后的首次自然提问", { topicId: "root" });
+    await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+    const agyNaturalPrompts = acp.seenPrompts.slice(promptsBeforeAgy).join("\n");
+    expect(agyNaturalPrompts).not.toContain("Crimson-Falcon");
+    expect(agyNaturalPrompts).not.toContain("<kulo_attached_notes>");
   });
 });

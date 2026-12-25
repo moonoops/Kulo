@@ -17,7 +17,10 @@ import {
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { resolveScheduleCallerFromState, type WorkAuthorityGrant, type WorkTransferMode } from "./schedule-authority.js";
-import { assertTicketOperationInTx } from "./ticket-review.js";
+import {
+  assertTicketOperationInTx, assertTicketStopAuthorityInTx,
+  captureTicketControlSnapshotInTx, type TicketControlCasSnapshot,
+} from "./ticket-review.js";
 import { resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { isStagedDraft } from "./ticket-handoff.js";
@@ -73,14 +76,16 @@ export interface MainBrainMcpDispatchDeps {
   listTickets(convId: number, taskId?: string, assistant?: MainBrainAuthorizedTurn["assistant"]): Promise<unknown>;
   assertTaskAccess?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<void>;
   transferTaskAuthority?(turn: MainBrainAuthorizedTurn, input: { taskId: string; targetAgentId: string; mode: WorkTransferMode }): Promise<WorkAuthorityGrant>;
-  prepareControlledTaskMutation?(turn: MainBrainAuthorizedTurn, taskId: string): Promise<{ crossConversationOwner: boolean }>;
+  prepareControlledTaskMutation?(
+    turn: MainBrainAuthorizedTurn, taskId: string, action?: "steer" | "stop",
+  ): Promise<{ crossConversationOwner: boolean; expectedControl?: TicketControlCasSnapshot }>;
   inspectWorker?(convId: number, taskId: string, ctx?: Context): Promise<unknown>;
   inspectStagedDiff?(convId: number, taskId: string, filePath?: string, ctx?: Context): Promise<unknown>;
   applyStagedChanges?(
     input: { commandId: string; ticketId: string; paths?: string[]; allowConflicts?: boolean; askUser?: boolean; originConversationId: number; originTurn?: ModelOriginTurn },
     source: { conversationId: number; callId: string }, ctx?: Context,
   ): Promise<unknown>;
-  steerTicket?(params: SteerTicketParams & { originTurn?: ModelOriginTurn }, ctx?: Context): Promise<TicketCardView>;
+  steerTicket?(params: SteerTicketParams & { originTurn?: ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }, ctx?: Context): Promise<TicketCardView>;
   handleExternalAgentPermission?(
     input: { ticketId: string; permissionId: string; choiceId?: string; runEpoch: number; mode: "decide" | "ask_user"; reason?: string },
     source: { conversationId: number; callId: string }, ctx?: Context,
@@ -313,7 +318,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.action === "steer") {
           if (!deps.steerTicket) fail("main_brain_tool_unavailable", "任务推进能力暂不可用。");
           const ticketId = reqText(a.task_id, "任务", 120);
-          await deps.prepareControlledTaskMutation?.(turn, ticketId);
+          const prep = await deps.prepareControlledTaskMutation?.(turn, ticketId, "steer");
           await turn.assertScope?.();
           return clean({
             ticket: await deps.steerTicket(compact({
@@ -323,14 +328,17 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
               interrupt: optBool(a.interrupt, "interrupt"), reviewRequestId: review ? turn.relayRequestId : undefined,
               originConversationId: turn.conversationId,
               originTurn,
+              expectedControl: prep?.expectedControl,
             }), BACKGROUND_CONTEXT),
           });
         }
         if (a.action === "stop") {
           const id = reqText(a.task_id, "任务", 120), reason = optText(a.reason, "原因", 500) ?? "主脑请求停止任务";
-          await deps.prepareControlledTaskMutation?.(turn, id);
+          const prep = await deps.prepareControlledTaskMutation?.(turn, id, "stop");
           return clean({
-            ticket: await deps.stopTicket(id, reason, BACKGROUND_CONTEXT, { conversationId: turn.conversationId, originTurn }),
+            ticket: await deps.stopTicket(id, reason, BACKGROUND_CONTEXT, compact({
+              conversationId: turn.conversationId, originTurn, expectedControl: prep?.expectedControl,
+            })),
           });
         }
         if (a.action === "approve_permission") {
@@ -631,7 +639,7 @@ export function createMainBrainWiring(d: {
   tickets: {
     dispatch: Pick<TicketDispatchService, "dispatchTicketForModel">;
     stop: Pick<TicketControlService, "stopTicket">;
-    steer?: (params: SteerTicketParams & { originTurn?: ModelOriginTurn }, ctx?: Context) => Promise<TicketCardView>;
+    steer?: (params: SteerTicketParams & { originTurn?: ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }, ctx?: Context) => Promise<TicketCardView>;
     inspect?: (convId: number, taskId: string, ctx?: Context) => Promise<unknown>;
     inspectStagedDiff?: NonNullable<MainBrainMcpDispatchDeps["inspectStagedDiff"]>;
     applyStagedChanges?: NonNullable<MainBrainMcpDispatchDeps["applyStagedChanges"]>;
@@ -737,10 +745,21 @@ export function createMainBrainWiring(d: {
         const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
         const caller = resolveScheduleCallerFromState(st, { conversationId: turn.conversationId, topicId: turn.topicId, isAutomaticTurn: false });
         const raw = taskId.trim(), stripped = raw.replace(/^(?:ticket|goal|topic):/, "");
-        const isTopic = raw.startsWith("topic:");
-        const tk = !isTopic && !raw.startsWith("goal:") ? st.tickets?.[stripped] : undefined;
-        const goal = !isTopic && !tk ? resolveGoalInContinuityDoc(cont, raw) : undefined;
-        const kind: "ticket" | "goal" | "topic" = isTopic ? "topic" : goal || raw.startsWith("goal:") ? "goal" : "ticket";
+        let kind: "ticket" | "goal" | "topic";
+        if (raw.startsWith("topic:")) kind = "topic";
+        else if (raw.startsWith("goal:")) kind = "goal";
+        else if (raw.startsWith("ticket:")) kind = "ticket";
+        else {
+          const hits: Array<"ticket" | "goal" | "topic"> = [];
+          if (st.tickets?.[stripped] && st.tickets[stripped]!.status !== "closed") hits.push("ticket");
+          if (resolveGoalInContinuityDoc(cont, stripped)?.status && resolveGoalInContinuityDoc(cont, stripped)!.status !== "cancelled") hits.push("goal");
+          const tp = stripped !== "root" ? st.topics?.[stripped] : undefined;
+          if (tp && tp.deletedAt === undefined && !tp.archived && !tp.archivedFromRoot) hits.push("topic");
+          if (hits.length !== 1) fail("workspace_scope_denied", "无法唯一确定移交目标类型或目标不存在，请使用明确前缀的目标标识。");
+          kind = hits[0]!;
+        }
+        const tk = kind === "ticket" ? st.tickets?.[stripped] : undefined;
+        const goal = kind === "goal" ? resolveGoalInContinuityDoc(cont, raw) : undefined;
         const targetKey = `${kind}:${kind === "goal" && goal ? goal.id : stripped}`;
         const topicId = kind === "topic"
           ? (stripped || turn.topicId)
@@ -752,8 +771,9 @@ export function createMainBrainWiring(d: {
         });
       }, BACKGROUND_CONTEXT);
     },
-    prepareControlledTaskMutation: async (turn, id) => d.harness.commit(async tx => {
-      await assertTicketOperationInTx(tx, id, turn.conversationId);
+    prepareControlledTaskMutation: async (turn, id, action) => d.harness.commit(async tx => {
+      if (action === "stop") await assertTicketStopAuthorityInTx(tx, id, turn.conversationId);
+      else await assertTicketOperationInTx(tx, id, turn.conversationId);
       const st = await tx.doc(KuloStateDoc);
       const tk = st.tickets[id]!;
       const crossConversationOwner = tk.originConversationId !== turn.conversationId;
@@ -765,7 +785,8 @@ export function createMainBrainWiring(d: {
           }
         }
       }
-      return { crossConversationOwner };
+      const expectedControl = await captureTicketControlSnapshotInTx(tx, tk);
+      return { crossConversationOwner, expectedControl };
     }, BACKGROUND_CONTEXT),
     listTickets: (cid, id, actor) => d.harness.commit(async tx => {
       const [visible, personal] = await Promise.all([

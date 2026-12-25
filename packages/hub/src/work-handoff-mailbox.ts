@@ -6,12 +6,13 @@ import {
 import * as P from "@kulo/protocol";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { KuloUserEntry } from "./chat-submissions.js";
+import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import {
   classifyExplicitWorkTransferText, computeWorkTargetAuthEpoch, extractUserEntryPlainText,
   isAutomaticScheduleTurnEntry, isNaturalForegroundUserTurnEntries, resolveScheduleCallerFromState,
   scheduleAuthorityDenied, validateExplicitWorkTransfer,
-  type CrossAgentWorkCaller, type WorkAuthorityGrant, type WorkTransferMode,
+  type CrossAgentWorkCaller, type KnownWorkTransferTarget, type WorkAuthorityGrant, type WorkTransferMode,
 } from "./schedule-authority.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import {
@@ -58,6 +59,7 @@ export interface WorkTransferIdempotencyReceipt {
 }
 export interface WorkHandoffDurableState {
   grants: Record<string, WorkAuthorityGrant>;
+  grantRevisionSeq?: number;
   maintenanceLog: ReadonlyArray<WorkMaintenanceLogEntry>;
   deferredMailbox: Record<string, DeferredMailboxItem[]>;
   mailboxSeq?: number;
@@ -121,9 +123,13 @@ export function lookupGrantAlias(
 export function findTicketWorkGrant(
   doc: Readonly<WorkHandoffDurableState>, ticket: Readonly<P.TicketRecord>,
 ): WorkAuthorityGrant | undefined {
-  return doc.grants[ticket.id]
-    ?? doc.grants[`ticket:${ticket.id}`]
-    ?? (ticket.originTopicId ? (doc.grants[ticket.originTopicId] ?? doc.grants[`topic:${ticket.originTopicId}`]) : undefined);
+  const ticketGrant = doc.grants[ticket.id] ?? doc.grants[`ticket:${ticket.id}`];
+  const topicGrant = ticket.originTopicId ? (doc.grants[ticket.originTopicId] ?? doc.grants[`topic:${ticket.originTopicId}`]) : undefined;
+  if (ticketGrant && topicGrant && !ticketGrant.ownerTransferred && topicGrant.ownerTransferred
+      && (topicGrant.revision ?? 0) > (ticketGrant.revision ?? 0)) {
+    return topicGrant;
+  }
+  return ticketGrant ?? topicGrant;
 }
 
 export function resolveAgentActiveConversation(
@@ -295,7 +301,7 @@ export async function claimPendingOwnerWakeDispatchInTx(
       const liveGoalEpoch = computeWorkTargetAuthEpoch(st, asst, {
         targetKey: g?.targetKey ?? `goal:${goal.id}`, topicId: g?.topicId ?? goal.topicId,
         projectId: g?.projectId ?? goal.projectId, ownerId: g?.ownerId ?? goal.owner,
-        supervisors: g?.supervisors, generation: g?.generation ?? goal.generation,
+        supervisors: g?.supervisors ?? goal.supervisors, generation: g?.generation ?? goal.generation,
       });
       if (goal.status === "cancelled"
           || (goal.owner !== cur.ownerId && !goal.supervisors.includes(cur.ownerId))
@@ -401,7 +407,8 @@ export function selectPendingDeferredMailbox(
         if (item.authEpoch && goal.authEpoch !== item.authEpoch) return false;
         if (live.state && !g) {
           const liveGoalEpoch = computeWorkTargetAuthEpoch(live.state, live.assistantDoc, {
-            targetKey: `goal:${goal.id}`, topicId: goal.topicId, projectId: goal.projectId, ownerId: goal.owner, generation: goal.generation,
+            targetKey: `goal:${goal.id}`, topicId: goal.topicId, projectId: goal.projectId,
+            ownerId: goal.owner, supervisors: goal.supervisors, generation: goal.generation,
           });
           if (goal.authEpoch !== liveGoalEpoch) return false;
         }
@@ -716,17 +723,110 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   }
 
   const prevMatch = lookupGrantAlias(doc, input.targetKey, input.kind), prev = prevMatch?.grant;
-  const seedGrant: Partial<WorkAuthorityGrant> | undefined = prev || existingGoal ? {
-    ...prev, targetKey: input.targetKey, kind: prev?.kind ?? input.kind, topicId: prev?.topicId ?? authTopicId,
-    projectId: prev?.projectId !== undefined ? prev.projectId : authProjectId, ownerId: prev?.ownerId ?? authOwnerId,
-    supervisors: prev?.supervisors ?? (existingGoal ? [...existingGoal.supervisors] : undefined),
-    generation: Math.max(prev?.generation ?? 0, existingGoal?.generation ?? 0) || undefined,
-    ownerTransferred: prev?.ownerTransferred,
+  const parentTopicGrant = input.kind !== "topic" ? lookupGrantAlias(doc, authTopicId, "topic")?.grant : undefined;
+  const parentDirect = authTopicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, authTopicId);
+  const parentOwnerTransferred = Boolean(
+    parentTopicGrant && (parentTopicGrant.ownerTransferred === true
+      || (parentTopicGrant.ownerTransferred === undefined && (parentTopicGrant.generation > 1
+        || (parentDirect !== undefined && parentTopicGrant.ownerId !== parentDirect)
+        || (authTopicId === "root" && parentTopicGrant.ownerId !== "kulo")))),
+  );
+  const isGrantLive = (g: Readonly<WorkAuthorityGrant> | undefined): boolean => Boolean(
+    g && g.authEpoch.startsWith("wa1:") && g.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, g),
+  );
+  const prevValid = isGrantLive(prev);
+  const parentValid = isGrantLive(parentTopicGrant);
+
+  if (input.mode === "supervisor") {
+    if (prev && !prevValid) {
+      throw new KuloHttpError(
+        409,
+        "stale_owner_grant",
+        "当前工作的控制权或监督授权因主脑切换或会话变更已失效，禁止借新增 supervisor 重签复活旧 owner，请先重新确认负责人。",
+      );
+    }
+    if (!prev && parentTopicGrant && parentOwnerTransferred && !parentValid) {
+      throw new KuloHttpError(
+        409,
+        "stale_owner_grant",
+        "父话题已移交负责人的控制权因主脑切换或会话变更已失效，禁止借子任务新增 supervisor 复活或回退控制权，请先重新确认负责人。",
+      );
+    }
+    if (!prev && existingGoal) {
+      const liveGoalEpoch = computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
+        targetKey: `goal:${existingGoal.id}`, topicId: existingGoal.topicId,
+        projectId: existingGoal.projectId, ownerId: existingGoal.owner,
+        supervisors: existingGoal.supervisors, generation: existingGoal.generation,
+      });
+      if (existingGoal.authEpoch !== liveGoalEpoch) {
+        throw new KuloHttpError(
+          409,
+          "stale_owner_grant",
+          "当前 Goal 负责人的授权指纹已失效，禁止借新增 supervisor 复活失效负责人，请先重新确认负责人。",
+        );
+      }
+    }
+  }
+
+  const inheritedParent = !prev && parentTopicGrant && parentValid ? parentTopicGrant : undefined;
+  if (inheritedParent && parentOwnerTransferred) {
+    authOwnerId = inheritedParent.ownerId;
+  }
+  const seedGrant: Partial<WorkAuthorityGrant> | undefined = prev || existingGoal || inheritedParent ? {
+    ...(prev ?? {}),
+    targetKey: prev?.targetKey ?? input.targetKey,
+    kind: prev?.kind ?? input.kind,
+    topicId: prev?.topicId ?? authTopicId,
+    projectId: prev?.projectId !== undefined ? prev.projectId : authProjectId,
+    ownerId: prev?.ownerId ?? (inheritedParent && parentOwnerTransferred ? inheritedParent.ownerId : authOwnerId),
+    supervisors: prev?.supervisors
+      ?? (existingGoal ? [...existingGoal.supervisors] : (inheritedParent ? [...inheritedParent.supervisors] : undefined)),
+    generation: Math.max(prev?.generation ?? 0, existingGoal?.generation ?? 0, inheritedParent?.generation ?? 0) || undefined,
+    revision: prev?.revision,
+    authEpoch: prev?.authEpoch,
+    ownerTransferred: prev?.ownerTransferred ?? (inheritedParent ? parentOwnerTransferred : undefined),
   } : undefined;
+
+  const knownTargets: KnownWorkTransferTarget[] = [
+    ...Object.values(stateDoc.tickets ?? {})
+      .filter((tk): tk is P.TicketRecord => Boolean(tk && tk.status !== "closed"))
+      .map((tk) => {
+        const tid = tk.originTopicId
+          ?? (tk.originConversationId !== undefined ? stateDoc.conversationToTopic?.[String(tk.originConversationId)] : undefined)
+          ?? "root";
+        return {
+          kind: "ticket" as const, id: tk.id, topicId: tid,
+          ownerId: tk.memberExecution?.memberId ?? directMemberOfTopic(stateDoc, tid),
+          title: tk.title, secondaryText: tk.goal,
+        };
+      }),
+    ...Object.values(continuityDoc.goals)
+      .filter((g) => Boolean(g && g.status !== "cancelled"))
+      .map((g) => ({
+        kind: "goal" as const, id: g.id, topicId: g.topicId, ownerId: g.owner,
+        title: g.assistantDistillation, secondaryText: g.userWords,
+      })),
+    ...Object.values(stateDoc.topics ?? {})
+      .filter((tp): tp is P.TopicSummary => Boolean(tp && tp.id !== "root" && tp.deletedAt === undefined && !tp.archived && !tp.archivedFromRoot))
+      .map((tp) => ({
+        kind: "topic" as const, id: tp.id, topicId: tp.id,
+        ownerId: directMemberOfTopic(stateDoc, tp.id), title: tp.title,
+      })),
+  ];
+
+  const nextGrantRevision = Math.max(
+    doc.grantRevisionSeq ?? 0,
+    prev?.revision ?? 0,
+    parentTopicGrant?.revision ?? 0,
+    existingGoal?.lastGrantRevision ?? 0,
+    existingGoal ? (continuityDoc.goalGrantRevisionHighWater?.[existingGoal.id] ?? 0) : 0,
+  ) + 1;
+  doc.grantRevisionSeq = nextGrantRevision;
+
   const next = validateExplicitWorkTransfer(stateDoc, input.caller, seedGrant, input.mode, cleanTarget, {
     userText: entryText, targetKey: input.targetKey, kind: input.kind, topicId: authTopicId, projectId: authProjectId,
-    ownerId: authOwnerId, grantedByEntryId: input.grantedByEntryId, now: input.now, assistantDoc: asstDoc,
-    knownTargetIds: Object.keys(continuityDoc.goals),
+    ownerId: authOwnerId, grantedByEntryId: input.grantedByEntryId, revision: nextGrantRevision,
+    now: input.now, assistantDoc: asstDoc, knownTargetIds: Object.keys(continuityDoc.goals), knownTargets,
   });
   if (prevMatch && prevMatch.key !== next.targetKey) delete doc.grants[prevMatch.key];
   doc.grants[next.targetKey] = next;
@@ -737,60 +837,17 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   };
   pruneTransferReceiptsInDoc(doc);
   purgeRevokedDeferredMailboxInDoc(doc, next);
-  if (next.kind === "goal" || existingGoal) applyGoalAuthorityGrantInDoc(continuityDoc, next, next.updatedAt);
+  if (next.kind === "goal" || existingGoal) {
+    const syncedGoal = applyGoalAuthorityGrantInDoc(continuityDoc, next, next.updatedAt);
+    if (!syncedGoal) {
+      throw new KuloHttpError(409, "goal_authority_sync_failed", "Goal 授权同步失败（代次或修订号冲突），已回滚整个移交事务。");
+    }
+  }
   return next;
 }
 
 export const transferWorkAuthority = (harness: Harness, input: TransferWorkAuthorityInput, ctx: Context = BG): Promise<WorkAuthorityGrant> =>
   harness.commit((tx) => transferWorkAuthorityInTx(tx, input), ctx);
-
-export async function tryApplyExplicitWorkTransferFromTurnInTx(
-  tx: Tx, cid: number, entries: readonly EntryRecord[], now = Date.now(),
-): Promise<WorkAuthorityGrant | undefined> {
-  if (!isNaturalForegroundUserTurnEntries(entries)) return undefined;
-  const userEntry = [...entries].reverse().find((e) => (KuloUserEntry.is(e) || UserEntry.is(e)) && !isAutomaticScheduleTurnEntry(e));
-  if (!userEntry || Number(userEntry.conversationId) !== cid) return undefined;
-  const text = extractUserEntryPlainText(userEntry).trim(), mode = text ? classifyExplicitWorkTransferText(text) : null;
-  if (!mode) return undefined;
-  const [stateDoc, continuityDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
-  ensureWorkContinuityState(continuityDoc);
-  const caller = resolveScheduleCallerFromState(stateDoc, { conversationId: cid, isAutomaticTurn: false });
-  if (caller.isWorker || !caller.topicId) return undefined;
-
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const namedMembers = Object.values(stateDoc.workspaceAgents ?? {}).filter((a) =>
-    Boolean(a && a.id !== "kulo" && a.enabled !== false && new RegExp(`(?:@\\s*(?:${esc(a.name)}|${esc(a.id)})(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*@?\\s*(?:${esc(a.name)}|${esc(a.id)})(?![A-Za-z0-9_-]))`, "iu").test(text)));
-  if (namedMembers.length > 1) return undefined;
-  const targetAgentId = namedMembers.length === 1 ? namedMembers[0]!.id
-    : /(?:@\s*kulo(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\s*@?\s*kulo(?![A-Za-z0-9_-])|\bkulo\b\s*(?:来|全权)?(?:接手|接管|负责))/iu.test(text) ? "kulo"
-    : /(?:(?:你|由你)(?:来)?(?:接手|接管|全权负责|负责)|帮我(?:盯|跟进|监督)|\b(?:you\s+own|take\s+over|keep\s+an\s+eye\s+on|supervise)\b)/iu.test(text)
-      ? (caller.topicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, caller.topicId)) : undefined;
-  if (!targetAgentId) return undefined;
-
-  const matchIds = <T extends { id: string }>(items: readonly T[]): T[] => {
-    const hits = items.filter((it) => it.id.length >= 2 && new RegExp(`(?<![A-Za-z0-9_-])${esc(it.id)}(?![A-Za-z0-9_-])`, "u").test(text));
-    return hits.filter((it) => !hits.some((o) => o !== it && o.id.length > it.id.length && o.id.includes(it.id)));
-  };
-  const openTickets = Object.values(stateDoc.tickets ?? {}).filter((t) => t.status !== "closed");
-  const openGoals = Object.values(continuityDoc.goals).filter((g) => g.status !== "cancelled");
-  const mTickets = matchIds(openTickets), mGoals = !mTickets.length ? matchIds(openGoals) : [];
-  if (mTickets.length > 1 || mGoals.length > 1) return undefined;
-  const mTicket = mTickets[0], mGoal = mGoals[0];
-  const topicOfTicket = (t: P.TicketRecord) => t.originTopicId ?? (t.originConversationId !== undefined ? stateDoc.conversationToTopic?.[String(t.originConversationId)] : undefined) ?? "root";
-  let targetSpec: { targetKey: string; kind: "ticket" | "goal"; topicId: string } | undefined;
-  if (mTicket) targetSpec = { targetKey: `ticket:${mTicket.id}`, kind: "ticket", topicId: topicOfTicket(mTicket) };
-  else if (mGoal) targetSpec = { targetKey: `goal:${mGoal.id}`, kind: "goal", topicId: mGoal.topicId };
-  else if (caller.topicId !== "root") {
-    const topicTickets = openTickets.filter((t) => t.status !== "stopped" && topicOfTicket(t) === caller.topicId);
-    const topicGoals = openGoals.filter((g) => g.status !== "completed" && g.topicId === caller.topicId);
-    if (topicTickets.length === 1) targetSpec = { targetKey: `ticket:${topicTickets[0]!.id}`, kind: "ticket", topicId: caller.topicId };
-    else if (topicGoals.length === 1) targetSpec = { targetKey: `goal:${topicGoals[0]!.id}`, kind: "goal", topicId: caller.topicId };
-  }
-  if (!targetSpec) return undefined;
-  try {
-    return await transferWorkAuthorityInTx(tx, { caller, ...targetSpec, mode, targetAgentId, grantedByEntryId: Number(userEntry.id), now });
-  } catch { return undefined; }
-}
 
 export const consumeDeferredMailbox = (
   harness: Harness, conversationId: number, tokens: readonly DeferredMailboxConsumeToken[], ctx: Context = BG,
