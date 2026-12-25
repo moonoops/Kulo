@@ -11,12 +11,14 @@ import { ExternalAgentService, isExternalAgentRequest } from "../packages/env/sr
 import type { CompletionRequest } from "../packages/env/src/external-model-completion.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { hasActiveInFlightBackstageReview, reconcilePendingProactiveDeliveries } from "../packages/hub/src/assistant-delivery.js";
+import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
   BackstageBudgetDoc, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BACKSTAGE_THINKING_HEADROOM_TOKENS,
-  claimExpiredBackstageDraftForRecoveryInTx, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
+  claimExpiredBackstageDraftForRecoveryInTx, collectScopedForgottenTerms, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
   evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageDirectApiInTx,
   grantBackstageSubscriptionInTx, hasInFlightBackstageReview, inspectBackstageInferenceAuthorization,
+  inspectBackstageWakePolicy, inspectBackstageWakeRestriction,
   isBackstageInferenceAuthorized, revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx,
   runBackstageReview, setBackstageLocalOnlyInTx, settleBackstageReviewTaskInTx, type BackstageReviewHost,
 } from "../packages/hub/src/backstage-review.js";
@@ -24,6 +26,7 @@ import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
 import { admitProactiveDeliveryInTx, isRecoverableProactiveDelivery, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { createGoalInTx, recordWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
@@ -2890,6 +2893,469 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         expect(staleSettleAfterDone).toBe(false);
         expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.reviewTasks?.[candKey]?.outcomeReason).toBe("recovered_persisted_draft");
       }
+    });
+
+    it("R10 Astra P3-01 (#1.2): AssistantLedger.withVerificationBarrier strictly serializes concurrent deleteEvents/pruneExpiredBodies/recall against async MemoryStorage.commit with zero race window", async () => {
+      const fx = await createHubFixture({ fallback: "unused" });
+      const ledgerDir = useTempDir("kulo-r10-ledger-barrier");
+      const ledger = new AssistantLedger({ stateDir: ledgerDir, rawBodyTtlMs: 100 });
+      registerCleanup(() => ledger.close());
+
+      const baseNow = Date.parse("2026-12-30T10:00:00Z");
+      const ingested = await ledger.ingestBatch("env-local", {
+        batchId: "batch-r10-1",
+        driverId: "lark-cli",
+        streamId: "lark:ops",
+        sourceEpoch: "ep-1",
+        events: [
+          { nativeEventId: "msg-r10-1", eventVersion: "v1", appId: "lark:ops", appLabel: "飞书", title: "单测报告 E1", body: "Vitest: 18 passed, 0 failed", occurredAt: baseNow },
+          { nativeEventId: "msg-r10-2", eventVersion: "v1", appId: "lark:ops", appLabel: "飞书", title: "单测报告 E2", body: "Vitest: 12 passed, 0 failed", occurredAt: baseNow + 10 },
+          { nativeEventId: "msg-r10-3", eventVersion: "v1", appId: "lark:ops", appLabel: "飞书", title: "单测报告 E3", body: "Vitest: 6 passed, 0 failed", occurredAt: baseNow + 20 },
+          { nativeEventId: "msg-r10-4", eventVersion: "v1", appId: "lark:ops", appLabel: "飞书", title: "单测报告 E4", body: "Vitest: 4 passed, 0 failed", occurredAt: baseNow + 30 },
+        ],
+      }, (s) => s, baseNow);
+      const [e1, e2, e3, e4] = ingested.inserted.map((e) => e.id) as [string, string, string, string];
+      expect(await ledger.verifySourceEvents([e1, e2])).toBe(true);
+
+      // Case A (Exact Astra R9 P3-01 #1.2 counterexample):
+      // `deleteEvents([E1])` is fired on the exact microtask right after `verifySourceEvents([E1, E2])` returns `true`
+      // and BEFORE `MemoryStorage.commit` completes inside `withVerificationBarrier`!
+      const timeline: string[] = [];
+      let concurrentDeletePromise: Promise<number> | undefined;
+      ledger.setOnWrite(() => { timeline.push("sqlite_on_write"); });
+
+      const commitOutcome = await ledger.withVerificationBarrier(async () => {
+        const alive4 = await ledger.verifySourceEvents([e1, e2], { [e1]: "v1", [e2]: "v1" });
+        expect(alive4).toBe(true);
+        timeline.push("batch4_verified_true");
+
+        // Spawn concurrent `deleteEvents([E1])` right between `verifySourceEvents` and `harness.commit`!
+        concurrentDeletePromise = ledger.deleteEvents([e1]).then((erased) => {
+          timeline.push(`delete_events_resolved_${erased}`);
+          return erased;
+        });
+
+        // Yield across microtasks & macrotasks while `deleteEvents([E1])` is waiting on the barrier!
+        await Promise.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // Nested `withVerificationBarrier` and inner `verifySourceEvents` MUST NOT deadlock and MUST still see `E1` alive!
+        const stillAliveNested = await ledger.withVerificationBarrier(() => ledger.verifySourceEvents([e1, e2]));
+        expect(stillAliveNested).toBe(true);
+
+        return fx.hub.harness.commit(async (tx) => {
+          timeline.push("memory_commit_enter");
+          const aliveAtCommit = await ledger.verifySourceEvents([e1, e2]);
+          expect(aliveAtCommit).toBe(true);
+          const wc = await tx.doc(WorkContinuityDoc);
+          await createGoalInTx(tx, {
+            id: "goal-r10-barrier",
+            topicId: "root",
+            conversationId: 1,
+            userWords: "验证账本删除与持久化提交串行化",
+            assistantDistillation: "验证无删除竞争窗口",
+            stopCondition: "单测通过",
+            deliveryTarget: "root",
+            now: baseNow + 100,
+          });
+          expect(wc.goals["goal-r10-barrier"]).toBeDefined();
+          timeline.push("goal_accepted_committed");
+          return "accepted" as const;
+        }, BG);
+      });
+
+      expect(commitOutcome).toBe("accepted");
+      expect(await concurrentDeletePromise).toBe(1);
+      // SQLite write (`sqlite_on_write`) strictly occurred AFTER `goal_accepted_committed`!
+      expect(timeline).toEqual([
+        "batch4_verified_true",
+        "memory_commit_enter",
+        "goal_accepted_committed",
+        "sqlite_on_write",
+        "delete_events_resolved_1",
+      ]);
+      expect(await ledger.verifySourceEvents([e1, e2])).toBe(false);
+
+      // Case B: `deleteEvents([E2])` starts FIRST -> `withVerificationBarrier` MUST wait until `E2` is deleted in SQLite so `verifySourceEvents` sees `false`!
+      ledger.setOnWrite(undefined);
+      const orderB: string[] = [];
+      ledger.setOnWrite(() => { orderB.push("sqlite_deleted_e2"); });
+      const delFirst = ledger.deleteEvents([e2]);
+      const barrierAfterDelete = await ledger.withVerificationBarrier(async () => {
+        orderB.push("barrier_entered");
+        return ledger.verifySourceEvents([e2]);
+      });
+      expect(await delFirst).toBe(1);
+      expect(barrierAfterDelete).toBe(false);
+      expect(orderB).toEqual(["sqlite_deleted_e2", "barrier_entered"]);
+
+      // Case C: `pruneExpiredBodies` and message-recall `ingestBatch` (`deleted: true`) also respect `withVerificationBarrier`!
+      ledger.setOnWrite(undefined);
+      const orderC: string[] = [];
+      ledger.setOnWrite(() => { orderC.push("sqlite_mutated"); });
+      let pruneP: Promise<number> | undefined;
+      let recallP: Promise<unknown> | undefined;
+      await ledger.withVerificationBarrier(async () => {
+        expect(await ledger.verifySourceEvents([e3, e4])).toBe(true);
+        pruneP = ledger.pruneExpiredBodies(baseNow + 1_000);
+        recallP = ledger.ingestBatch("env-local", {
+          batchId: "batch-r10-recall",
+          driverId: "lark-cli",
+          streamId: "lark:ops",
+          sourceEpoch: "ep-1",
+          events: [{
+            nativeEventId: "msg-r10-4",
+            eventVersion: "v2-del",
+            appId: "lark:ops",
+            appLabel: "飞书",
+            title: "",
+            body: "",
+            messageMeta: { deleted: true },
+            occurredAt: baseNow + 40,
+          }],
+        }, (s) => s, baseNow + 50);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(await ledger.verifySourceEvents([e3, e4])).toBe(true);
+        orderC.push("commit_finished");
+      });
+      await Promise.all([pruneP, recallP]);
+      expect(orderC[0]).toBe("commit_finished");
+      expect(await ledger.verifySourceEvents([e3])).toBe(false);
+      expect(await ledger.verifySourceEvents([e4])).toBe(false);
+    });
+
+    it("R10 Astra P2-01: inspectBackstageWakePolicy returns restrictiveBlock: true when active+localOnly has running=false, in shadow+localOnly, or when baseUrl/grant is drifted/declined/ungranted", async () => {
+      const localSrv = http.createServer((req, res) => {
+        if (req.method === "GET" && req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "qwen3-omlx" }] }));
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: '{"outcome":"silent_decided"}' } }] }));
+        });
+      });
+      await new Promise<void>((resolve) => localSrv.listen(0, "127.0.0.1", () => resolve()));
+      registerCleanup(() => new Promise<void>((resolve) => localSrv.close(() => resolve())));
+      const localPort = (localSrv.address() as { port: number }).port;
+
+      const fx = await createHubFixture({
+        provider: "kulo-gateway",
+        modelId: "paid-main-brain",
+        scripted: { provider: "kulo-gateway", models: [{ id: "paid-main-brain", maxTokens: 8_192 }] },
+      });
+      const host = makeReviewHost(fx, { defaultProviderId: "kulo-gateway" });
+
+      await fx.hub.harness.commit(async (tx) => {
+        const s = await tx.doc(KuloSettingsDoc);
+        s.model.defaultProvider = "kulo-gateway";
+        s.model.defaultModel = "paid-main-brain";
+        s.model.baseUrl = "https://api.vendor-a.example/v1";
+        s.model.gatewayModels = [{ id: "paid-main-brain", name: "Paid Main Brain" }];
+        const asst = await tx.doc(AssistantDoc);
+        asst.enabled = true;
+        asst.backgroundModel = { mode: "local-managed", engine: "omlx", modelId: "qwen3-omlx", port: localPort, revision: 1 };
+      }, BG);
+      await fx.hub.ambientModel.start();
+
+      // 1) Pure unrestricted shadow (`mode = "shadow"`, `localOnly = false`) -> `restrictiveBlock: false`
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "shadow",
+        localOnly: false,
+        authorized: false,
+        restrictiveBlock: false,
+        errorCode: "backstage_shadow_mode",
+      });
+
+      // 2) `shadow + localOnly = true` -> `restrictiveBlock: true` (paid Main-Brain auto-turns forbidden even in shadow!)
+      await fx.hub.harness.commit((tx) => setBackstageLocalOnlyInTx(tx, true), BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "shadow",
+        localOnly: true,
+        authorized: false,
+        restrictiveBlock: true,
+      });
+
+      // 3) `active + localOnly = true` while local oMLX is running -> `authorized: true`, `route: "local_ambient"`, `restrictiveBlock: true`
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "active",
+        localOnly: true,
+        authorized: true,
+        restrictiveBlock: true,
+        route: "local_ambient",
+      });
+
+      // 4) Local ambient model transitions to `running = false` under `active + localOnly = true` -> `authorized: false`, `restrictiveBlock: true`, `errorCode: "backstage_local_only_unavailable"`!
+      const statusSpy = vi.spyOn(fx.hub.ambientModel, "status").mockResolvedValue({
+        mode: "local-managed",
+        engine: "omlx",
+        modelId: "qwen3-omlx",
+        running: false,
+        revision: 1,
+      });
+      expect((await fx.hub.ambientModel.status()).running).toBe(false);
+      const stoppedLocalPolicy = await inspectBackstageWakePolicy(host);
+      expect(stoppedLocalPolicy).toMatchObject({
+        mode: "active",
+        localOnly: true,
+        authorized: false,
+        restrictiveBlock: true,
+        errorCode: "backstage_local_only_unavailable",
+        reason: "backstage_local_only_unavailable",
+      });
+      expect(await inspectBackstageWakeRestriction(host)).toEqual(stoppedLocalPolicy);
+      statusSpy.mockRestore();
+
+      // 5) `active + localOnly = false`: ungranted -> `restrictiveBlock: true`; granted -> `restrictiveBlock: false`; `baseUrl` drifted -> `restrictiveBlock: true` (`backstage_direct_binding_drifted`); declined -> `restrictiveBlock: true` (`backstage_model_declined`)!
+      await fx.hub.harness.commit(async (tx) => {
+        await setBackstageLocalOnlyInTx(tx, false);
+        (await tx.doc(AssistantDoc)).backgroundModel = { mode: "off", revision: 2 };
+      }, BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "active",
+        localOnly: false,
+        authorized: false,
+        restrictiveBlock: true,
+        errorCode: "backstage_model_ungranted",
+      });
+
+      await fx.hub.harness.commit((tx) => grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway" }), BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "active",
+        localOnly: false,
+        authorized: true,
+        restrictiveBlock: false,
+        route: "direct_main_brain",
+      });
+
+      await fx.hub.harness.commit(async (tx) => {
+        (await tx.doc(KuloSettingsDoc)).model.baseUrl = "https://api.drifted-vendor.example/v1";
+      }, BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "active",
+        localOnly: false,
+        authorized: false,
+        restrictiveBlock: true,
+        errorCode: "backstage_direct_binding_drifted",
+        reason: "backstage_direct_binding_drifted",
+      });
+
+      await fx.hub.harness.commit((tx) => revokeBackstageDirectApiInTx(tx), BG);
+      expect(await inspectBackstageWakePolicy(host)).toMatchObject({
+        mode: "active",
+        localOnly: false,
+        authorized: false,
+        restrictiveBlock: true,
+        errorCode: "backstage_model_declined",
+        reason: "backstage_model_declined",
+      });
+    });
+
+    it("R10 Astra P2-03 (#3.2): project-topic review unions personal (projectId = null) relationship forgottenTerms ('通知偏好蓝色海豚') across initial load, pre-wire gates, verdict parsing, and final commit", async () => {
+      const seenSysPrompts: string[] = [];
+      const seenPayloads: string[] = [];
+      let nextDraft = "项目评审已更新，请今天确认。";
+      let nextWhyDelivery = "项目一次性规则触发";
+      let beforeCommitHook: (() => Promise<void>) | undefined;
+
+      const fx = await createHubFixture({
+        ambient: (ctx) => {
+          seenSysPrompts.push(extractSystemText(ctx));
+          const lastMsg = ctx.messages.at(-1);
+          seenPayloads.push(typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? ""));
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: nextDraft,
+            whyEvidence: "项目文档已签批",
+            whyDelivery: nextWhyDelivery,
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+
+      const createdConv = await fx.hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+      const projConvId = Number(createdConv.id);
+      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveRelationship({
+        expected: rel0.version,
+        summary: "seed personal relationship preference",
+        content: "# 协作默契\n- 汇报保持简明扼要\n- 紧急提醒使用通知偏好蓝色海豚暗号\n",
+      });
+
+      const clockNow = Date.parse("2026-12-30T14:00:00Z");
+      await fx.hub.harness.commit(async (tx) => {
+        const [st, p] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(PersonalityDoc)]);
+        st.topics["topic-proj-dolphin"] = {
+          id: "topic-proj-dolphin",
+          conversationId: projConvId,
+          projectId: "proj-dolphin",
+          title: "海豚专项工程",
+          createdAt: clockNow,
+          updatedAt: clockNow,
+        };
+        st.conversationToTopic[String(projConvId)] = "topic-proj-dolphin";
+        p.forgottenTerms = [];
+        p.forgottenPreferences = [
+          { term: "通知偏好蓝色海豚", normalized: "通知偏好蓝色海豚", projectId: null, addedAt: clockNow },
+          { term: "仅限海豚项目机密", normalized: "仅限海豚项目机密", projectId: "proj-dolphin", addedAt: clockNow },
+          { term: "其他项目独立偏好", normalized: "其他项目独立偏好", projectId: "proj-unrelated", addedAt: clockNow },
+        ];
+        p.revision++;
+      }, BG);
+
+      // 1) `collectScopedForgottenTerms` for non-null `projectId` MUST union personal `projectId: null` + matching `proj-dolphin`, while excluding `proj-unrelated`!
+      const pSnap = await fx.hub.harness.snapshot(PersonalityDoc, BG);
+      const scopedTerms = collectScopedForgottenTerms(pSnap, "proj-dolphin").map((t) => t.term);
+      expect(scopedTerms).toContain("通知偏好蓝色海豚");
+      expect(scopedTerms).toContain("仅限海豚项目机密");
+      expect(scopedTerms).not.toContain("其他项目独立偏好");
+
+      let checkSeq = 0;
+      const host = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        isConnectorEnabled: async () => {
+          checkSeq++;
+          if (beforeCommitHook) {
+            const fn = beforeCommitHook;
+            beforeCommitHook = undefined;
+            await fn();
+          }
+          return true;
+        },
+      });
+
+      // 2a) Project topic review (even when `input.projectId` is omitted and resolved from `topic-proj-dolphin`!) immediately cancels with 0 LLM calls when a primary event hits personal (`projectId = null`) `通知偏好蓝色海豚`!
+      const eventHitCancelled = await runBackstageReview(host, {
+        candidateKey: "r10-proj-dolphin-event-hit",
+        topicId: "topic-proj-dolphin",
+        conversationId: projConvId,
+        sourceApp: "lark",
+        track: "requested",
+        requested: true,
+        title: "专项进度更新（事件命中个人墓碑）",
+        summary: "测试主事件命中 projectId=null 墓碑",
+        events: [
+          { id: "ev-d1", sourceApp: "lark", summary: "包含已删除个人偏好：通知偏好蓝色海豚" },
+          { id: "ev-d2", sourceApp: "lark", summary: "法务合同终稿已归档" },
+        ],
+      });
+      expect(eventHitCancelled).toMatchObject({
+        outcome: "cancelled",
+        outcomeReason: "forgotten_term_revoked",
+        llmCalls: 0,
+      });
+      expect(seenSysPrompts).toHaveLength(0);
+
+      // 2b) When primary event is clean, project topic review strips personal `通知偏好蓝色海豚` from `relationship.md` while keeping unrelated `其他项目独立偏好`!
+      const cleanRes = await runBackstageReview(host, {
+        candidateKey: "r10-proj-dolphin-clean",
+        topicId: "topic-proj-dolphin",
+        conversationId: projConvId,
+        sourceApp: "lark",
+        track: "requested",
+        requested: true,
+        title: "专项进度更新",
+        summary: "包含其他项目独立偏好可正常可见",
+        events: [{ id: "ev-d2", sourceApp: "lark", summary: "法务合同终稿已归档" }],
+      });
+      expect(cleanRes.outcome).toBe("publish_requested");
+      expect(seenSysPrompts[0]).not.toContain("通知偏好蓝色海豚");
+      expect(seenPayloads[0]).not.toContain("通知偏好蓝色海豚");
+      expect(seenPayloads[0]).toContain("法务合同终稿已归档");
+      expect(seenPayloads[0]).toContain("其他项目独立偏好");
+
+      // 3) Model outputting personal forgotten term `通知偏好蓝色海豚` in project-topic `draftText` (single-line OR multi-line!) or `whyDelivery` MUST fail with `forgotten_term_violation`!
+      nextDraft = "第一行正常提醒。\n第二行携带已删除个人偏好：通知偏好蓝色海豚。";
+      const multiLineDraftBlocked = await runBackstageReview(host, {
+        candidateKey: "r10-proj-dolphin-draft-hit",
+        topicId: "topic-proj-dolphin",
+        projectId: "proj-dolphin",
+        conversationId: projConvId,
+        sourceApp: "lark",
+        track: "requested",
+        requested: true,
+        title: "专项进度更新 2",
+        summary: "测试多行草稿命中个人遗忘词",
+      });
+      expect(multiLineDraftBlocked).toMatchObject({
+        outcome: "failed",
+        outcomeReason: "forgotten_term_violation",
+      });
+      expect(multiLineDraftBlocked.draftText).toBeUndefined();
+
+      nextDraft = "干净草稿正文";
+      nextWhyDelivery = "依据用户通知偏好蓝色海豚发送";
+      const whyDeliveryBlocked = await runBackstageReview(host, {
+        candidateKey: "r10-proj-dolphin-why-hit",
+        topicId: "topic-proj-dolphin",
+        projectId: "proj-dolphin",
+        conversationId: projConvId,
+        sourceApp: "lark",
+        track: "unrequested",
+        title: "专项进度更新 3",
+        summary: "测试理由字段命中个人遗忘词",
+      });
+      expect(whyDeliveryBlocked).toMatchObject({
+        outcome: "failed",
+        outcomeReason: "forgotten_term_violation",
+      });
+
+      // 4) Personal (`projectId = null`) preference deleted mid-flight right before final commit tx -> intercepted in commit tx with 0 leaked draft!
+      nextDraft = "提醒：按海豚海风暗语99节奏跟进。";
+      nextWhyDelivery = "正常交付理由";
+      let modelFinished = false;
+      const fxMidFlight = await createHubFixture({
+        ambient: () => {
+          modelFinished = true;
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: nextDraft,
+            whyEvidence: "证据充分",
+            whyDelivery: nextWhyDelivery,
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fxMidFlight);
+      const midHost = makeReviewHost(fxMidFlight, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        isConnectorEnabled: async () => {
+          if (modelFinished) {
+            modelFinished = false;
+            await fxMidFlight.hub.harness.commit(async (tx) => {
+              const p = await tx.doc(PersonalityDoc);
+              p.forgottenPreferences = [
+                ...(p.forgottenPreferences ?? []),
+                { term: "海豚海风暗语99", normalized: "海豚海风暗语99", projectId: null, addedAt: clockNow + 10 },
+              ];
+              p.revision++;
+            }, BG);
+          }
+          return true;
+        },
+      });
+      const midFlightBlocked = await runBackstageReview(midHost, {
+        candidateKey: "r10-proj-dolphin-midflight-commit",
+        topicId: "root",
+        projectId: "proj-dolphin",
+        sourceApp: "lark",
+        track: "requested",
+        requested: true,
+        title: "落稿后提交前删除个人偏好",
+        summary: "项目作用域必须拦截新写入的 projectId=null 墓碑",
+      });
+      expect(midFlightBlocked).toMatchObject({
+        outcome: "failed",
+        outcomeReason: "forgotten_term_violation",
+      });
+      expect(midFlightBlocked.draftText).toBeUndefined();
+      expect(checkSeq).toBeGreaterThan(0);
     });
   });
 });
