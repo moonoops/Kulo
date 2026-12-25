@@ -391,14 +391,14 @@ export async function mutateProactivePreferencesWithRevision(
     userEntryId: uid, action: act, content: input.content, backupId: input.backupId, commandId: input.commandId,
   });
   const expRev = input.expectedPreferencesRevision ?? input.expected.preferencesRevision;
-  const operationId = `ppop-${idempKey.replace(/[^a-zA-Z0-9:_-]/g, "").slice(0, 48)}`;
+  const operationId = `ppop-${computeProactivePreferencesOpDigest("write", { content: idempKey }).slice(0, 32)}`;
 
   if (!identityFiles.hasProactivePreferencesCommandLookup) {
     identityFiles.setProactivePreferencesCommandLookup((q) => lookupProactivePreferencesCommand(harness, q, BG));
   }
   const lockHooks = {
     expectedPreferencesRevision: expRev,
-    operationId,
+    ...(cmdKey ? {} : { operationId }),
     commandId: cmdKey,
     idempotencyKey: idempKey,
     opDigest,
@@ -408,12 +408,13 @@ export async function mutateProactivePreferencesWithRevision(
       const snap = await harness.snapshot(WorkContinuityDoc, ctx);
       const authRev = Math.max(snap?.proactivePreferencesRevision ?? 0, info.currentRevision);
       identityFiles.syncProactivePreferencesRevisionFloor(authRev);
-      if (cmdKey && snap?.proactivePreferencesCommandDigests?.[cmdKey] && snap.proactivePreferencesCommandDigests[cmdKey] !== opDigest) {
-        throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+      for (const k of cmdKey ? [cmdKey, idempKey] : [idempKey]) {
+        if (snap?.proactivePreferencesCommandDigests?.[k] && snap.proactivePreferencesCommandDigests[k] !== opDigest) {
+          throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+        }
       }
       const existingReceipt = snap?.proactivePreferencesReceipts?.[idempKey]
-        ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : undefined)
-        ?? snap?.proactivePreferencesReceipts?.[`op:${operationId}`];
+        ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : snap?.proactivePreferencesReceipts?.[`op:${operationId}`]);
       if (existingReceipt !== undefined) {
         if (!isCompleteProactivePreferencesReceipt(existingReceipt)) {
           throw new IdentityFilesError(
@@ -498,20 +499,21 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
   ensureWorkContinuityState(doc); ensureProactiveDeliveryState(deliveryDoc);
   const rec = deliveryDoc.records[input.recKey];
   if (!rec || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || ((rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) && !rec.notificationPending)) return false;
+  const effNow = Math.max(input.now, rec.updatedAt ?? 0, rec.createdAt ?? 0);
   if (rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) {
     if (rec.publicationRef) rec.deliveryStatus = "published";
     rec.outcomeReason = "quiet_hours_deferred";
-    rec.updatedAt = input.now;
+    rec.updatedAt = effNow;
     return true;
   }
-  Object.assign(rec, { deliveryStatus: "deferred" as const, reviewOutcome: "prepared" as const, outcomeReason: "quiet_hours_deferred", updatedAt: input.now });
+  Object.assign(rec, { deliveryStatus: "deferred" as const, reviewOutcome: "prepared" as const, outcomeReason: "quiet_hours_deferred", updatedAt: effNow });
   delete rec.notificationPending; delete rec.compensatedAt;
   let linkedFound = false, linkedChanged = false;
   for (const c of Object.values(doc.commitments)) {
     if (c.deliveryRecordKey === input.recKey && isCommitmentOwed(c)) {
       const nextDue = input.quietEndsAt ?? c.dueAt;
       if (c.status !== "deferred" || c.dueAt !== nextDue) {
-        c.status = "deferred"; c.dueAt = nextDue; c.updatedAt = input.now; linkedChanged = true;
+        c.status = "deferred"; c.dueAt = nextDue; c.updatedAt = Math.max(c.updatedAt ?? 0, effNow); linkedChanged = true;
       }
       linkedFound = true;
     }
@@ -521,7 +523,7 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
       topicId: rec.target, conversationId: rec.conversationId, projectId: stateDoc.topics?.[rec.target]?.projectId, actor: "kulo",
       summary: rec.summary || rec.title, epistemic: "confirmed",
       evidenceRefs: rec.ruleIds.length ? rec.ruleIds.map((r) => `watch:${r}`) : [`wake:${rec.wakeId}`],
-      recordedAt: rec.createdAt, dueAt: input.quietEndsAt ?? undefined, status: "deferred", deliveryRecordKey: rec.key, now: input.now,
+      recordedAt: rec.createdAt, dueAt: input.quietEndsAt ?? undefined, status: "deferred", deliveryRecordKey: rec.key, now: effNow,
     });
   } else if (linkedChanged) doc.revision++;
   return true;

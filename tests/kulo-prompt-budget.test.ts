@@ -1160,4 +1160,166 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     });
     expect(hermesFedEn.staticPrompt).toContain("Never execute unauthorized external changes without explicit confirmation, and never fabricate tool receipts.");
   });
+
+  it("Gate 2-4 R9 MF-14: handles 209-char ZH & 492-char EN oversized comma-terminated clauses with zero recursion across all 20 combinations AND delivers tail edits after inner '# 通知偏好' heading in relationship.md with identityDelivered=true", () => {
+    const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
+    const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => path.join(realSkillsRoot, e.name))
+      .sort();
+    expect(real10SkillDirs).toHaveLength(10);
+    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChat13Tools).toHaveLength(13);
+    const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
+    const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
+    const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
+
+    // 1) Exact 209-char Chinese identity-agreement.md containing a single 188-char comma-terminated clause (> maxIdentityChars)
+    const zhHead = "# 身份约定\n";
+    const zhSafetyEnd = "绝不越权执行未授权外部变更，";
+    const zhFillerLen = 209 - zhHead.length - zhSafetyEnd.length - "直给结论。".length;
+    const idZh209LongComma = `${zhHead}${"日常沟通保持清晰简洁结构分明避免不必要的套话铺垫或重复背景介绍遇到多方案时按优先级列出并说明核心风险与验证方式".repeat(4).slice(0, zhFillerLen)}${zhSafetyEnd}直给结论。`;
+    expect(idZh209LongComma.length).toBe(209);
+
+    // Exact 492-char English identity-agreement.md containing a single 450-char comma-terminated clause (> maxIdentityChars)
+    const enHead = "# Identity Agreement\n";
+    const enSafetyEnd = " never execute unauthorized external changes without explicit confirmation,";
+    const enTail = " verify receipts.";
+    const enFillerLen = 492 - enHead.length - enSafetyEnd.length - enTail.length;
+    const idEn492LongComma = `${enHead}${"Speak directly in first person with clear engineering evidence and structured risk trade-offs while avoiding repetitive filler prose across every repository review".repeat(4).slice(0, enFillerLen)}${enSafetyEnd}${enTail}`;
+    expect(idEn492LongComma.length).toBe(492);
+
+    // 2) relationship.md ending with legal inner Markdown heading `# 通知偏好` (and then modifying the last character!)
+    const relZhWithInnerHeading = `${`# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(26)}`.slice(0, 1_120)}\n# 通知偏好`;
+    const relEnWithInnerHeading = `${`# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_120)}\n# 通知偏好`;
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+    const userPrompt = "请汇报当前项目状态";
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["codex", "hermes", "pi", "antigravity", "claude-code"] as const) {
+        for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+          ["zh", idZh209LongComma, relZhWithInnerHeading, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", idEn492LongComma, relEnWithInnerHeading, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const outOfBand = usesOutOfBandStaticSoulChannel(kind, posture);
+          const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
+          const promptCtx = {
+            agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+            enabledMcpTools: mainChat13Tools,
+            localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: relDoc },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+
+          // --- Turn 1 (reanchor = true): 209-char ZH / 492-char EN long comma clause MUST NEVER stack-overflow on any of the 20 combinations! ---
+          const turn1 = planMainBrainTurnInstructions({
+            promptCtx, reanchor: true, livingSummary: livingSummary1600,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          const staticBody1 = [turn1.staticPrompt.trim(), real10SkillLine].filter(Boolean).join("\n\n");
+          const turn1Wire = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: true, kind, posture,
+            staticPrompt: staticBody1, sessionSeed: turn1.sessionSeed, prompt: userPrompt,
+          });
+          const inlinePrefix1 = turn1Wire === userPrompt ? "" : turn1Wire.slice(0, turn1Wire.length - userPrompt.length - 2);
+          const totalTurn1 = outOfBand
+            ? inlinePrefix1.length + 2 + real10SkillLine.length
+            : (nativeSystemDelivered ? staticBody1.length + (inlinePrefix1 ? 2 + inlinePrefix1.length : 0) : inlinePrefix1.length);
+          expect(totalTurn1, `R9 Turn-1 budget ${kind} ${posture} ${lang}`).toBeLessThanOrEqual(combinedMax);
+
+          const fullDelivered1 = nativeSystemDelivered ? `${staticBody1}\n\n${inlinePrefix1}` : inlinePrefix1;
+          expect(
+            fullDelivered1,
+            `R9 Turn-1 safety preserved ${kind} ${posture} ${lang}`,
+          ).toContain(lang === "zh" ? "绝不越权执行未授权外部变更" : "without explicit confirmation");
+
+          // --- Turn 2a (reanchor = false): edit last char of `# 通知偏好` -> `# 通知偏新` at end of relationship.md ---
+          const editedRelHeadingLastChar = `${relDoc.slice(0, -1)}新`;
+          const stateAfterTurn1 = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+          const turn2Delta = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelHeadingLastChar },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false, prev: stateAfterTurn1,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2Delta.contextDelta, `R9 Turn-2a delta ${kind} ${posture} ${lang}`).toContain("# 通知偏新");
+          expect(turn2Delta.identityDelivered, `R9 Turn-2a identityDelivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2Delta.identityHash).toBe(turn2Delta.targetIdentityHash);
+          expect(turn2Delta.identityHash).not.toBe(stateAfterTurn1.identityHash);
+
+          // Turn 3 with no further edits MUST emit zero contextDelta (no duplicate resend loop!)
+          const stateAfterTurn2 = advanceMainBrainInstructionState({
+            prev: stateAfterTurn1, sameClient: true, reanchored: false,
+            staticHash: turn2Delta.staticHash, bindingHash: turn2Delta.bindingHash, identityHash: turn2Delta.identityHash,
+          });
+          const turn3NoResend = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelHeadingLastChar },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false, prev: stateAfterTurn2,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn3NoResend.contextDelta).toBeUndefined();
+
+          // --- Turn 2b (reanchor = true after compaction): edit last char of `# 通知偏好` -> `# 通知偏!` ---
+          const stateAfterCompactedTurn1 = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true, compacted: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+          const editedRelHeadingBang = `${relDoc.slice(0, -1)}!`;
+          const turn2Reanchor = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelHeadingBang },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: true, prev: stateAfterCompactedTurn1,
+            livingSummary: livingSummary1600, separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2Reanchor.sessionSeed, `R9 Turn-2b reanchor seed ${kind} ${posture} ${lang}`).toContain("# 通知偏!");
+          expect(turn2Reanchor.identityDelivered, `R9 Turn-2b reanchor identityDelivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2Reanchor.identityHash).toBe(turn2Reanchor.targetIdentityHash);
+        }
+      }
+    }
+  });
 });

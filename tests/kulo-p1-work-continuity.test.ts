@@ -3623,4 +3623,146 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     });
     expect(cmdAfterSuccess).not.toBe(cmdEdited);
   });
+
+  it("Gate 2-4 R9 MF-13: prioritizes explicit command_id over turn+content operationId in real kulo_identity_write tool so same-turn cmd-A(X)->cmd-B(Y)->cmd-C(X) advances to rev3(X) and cmd-C(Z) throws 409 digest conflict", async () => {
+    const textX = "# 主动提醒偏好\n- 每天 23:00–08:00 免打扰（版本 X）\n";
+    const textY = "# 主动提醒偏好\n- 每天 22:00–07:30 免打扰（版本 Y）\n";
+    const textZ = "# 主动提醒偏好\n- 暂停全部营销周刊与日报（版本 Z）\n";
+
+    let activeTurn = false;
+    let turnStep = 0;
+    let initVersion: { directoryRevision: number; sha256: string | null; preferencesRevision?: number } = {
+      directoryRevision: 1, sha256: null, preferencesRevision: 0,
+    };
+    const writeResults: Array<{ isError: boolean; text: string }> = [];
+    const fx = await createHubFixture({
+      prefix: "kulo-r9-mf13-explicit-cmd-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: (req) => {
+        if (!activeTurn || !collectContextTools(req).has("kulo_dispatch")) return textTurn("OK");
+        const allWrites = allToolResults(req, "kulo_identity_write");
+        while (writeResults.length < allWrites.length) {
+          const item = allWrites[writeResults.length]!;
+          writeResults.push({ isError: Boolean(item.isError), text: toolResultText(item) });
+        }
+        if (!collectContextTools(req).has("kulo_identity_write")) {
+          return collectContextTools(req).has("kulo_identity_read")
+            ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
+            : toolTurn("tool_search", { query: "kulo_identity_read", limit: 4 });
+        }
+        turnStep += 1;
+        if (turnStep === 1) {
+          return toolTurn("kulo_identity_write", {
+            file: "proactive-preferences.md", action: "write", content: textX,
+            summary: "命令A写X", command_id: "cmd-A",
+            expected_directory_revision: initVersion.directoryRevision,
+            expected_sha256: initVersion.sha256 ?? "missing",
+            expected_preferences_revision: initVersion.preferencesRevision ?? 0,
+          });
+        }
+        if (turnStep === 2) {
+          const resA = JSON.parse(writeResults[0]!.text) as {
+            version: { directoryRevision: number; sha256: string; preferencesRevision: number };
+          };
+          return toolTurn("kulo_identity_write", {
+            file: "proactive-preferences.md", action: "write", content: textY,
+            summary: "命令B写Y", command_id: "cmd-B",
+            expected_directory_revision: resA.version.directoryRevision,
+            expected_sha256: resA.version.sha256,
+            expected_preferences_revision: resA.version.preferencesRevision,
+          });
+        }
+        if (turnStep === 3) {
+          const resB = JSON.parse(writeResults[1]!.text) as {
+            version: { directoryRevision: number; sha256: string; preferencesRevision: number };
+          };
+          return toolTurn("kulo_identity_write", {
+            file: "proactive-preferences.md", action: "write", content: textX,
+            summary: "命令C基于rev2重新写回X", command_id: "cmd-C",
+            expected_directory_revision: resB.version.directoryRevision,
+            expected_sha256: resB.version.sha256,
+            expected_preferences_revision: resB.version.preferencesRevision,
+          });
+        }
+        if (turnStep === 4) {
+          const resC = JSON.parse(writeResults[2]!.text) as {
+            version: { directoryRevision: number; sha256: string; preferencesRevision: number };
+          };
+          return toolTurn("kulo_identity_write", {
+            file: "proactive-preferences.md", action: "write", content: textZ,
+            summary: "复用命令C企图改写Z", command_id: "cmd-C",
+            expected_directory_revision: resC.version.directoryRevision,
+            expected_sha256: resC.version.sha256,
+            expected_preferences_revision: resC.version.preferencesRevision,
+          });
+        }
+        activeTurn = false;
+        return textTurn("已完成同回合四次显式命令核验");
+      },
+    });
+
+    initVersion = (await fx.hub.identityFiles.read("proactive-preferences.md")).version;
+    // Execute ALL FOUR kulo_identity_write calls inside ONE single foreground user turn!
+    activeTurn = true;
+    await sendAndWait(fx.hub, "把每天 23:00 到 08:00 设为免打扰时段并更新主动提醒偏好");
+    expect(writeResults).toHaveLength(4);
+
+    // 1) cmd-A writes X -> rev1
+    expect(writeResults[0]!.isError).toBe(false);
+    const parsedA = JSON.parse(writeResults[0]!.text) as {
+      proactivePreferencesRevision: number; backupId: string; version: { sha256: string; preferencesRevision: number };
+    };
+    expect(parsedA.proactivePreferencesRevision).toBe(1);
+    expect(parsedA.version.preferencesRevision).toBe(1);
+
+    // 2) cmd-B writes Y -> rev2
+    expect(writeResults[1]!.isError).toBe(false);
+    const parsedB = JSON.parse(writeResults[1]!.text) as {
+      proactivePreferencesRevision: number; backupId: string; version: { sha256: string; preferencesRevision: number };
+    };
+    expect(parsedB.proactivePreferencesRevision).toBe(2);
+    expect(parsedB.version.preferencesRevision).toBe(2);
+
+    // 3) cmd-C writes X based on rev2 -> MUST advance to rev3 (NEVER return cmd-A's rev1!) and disk MUST be X!
+    expect(writeResults[2]!.isError).toBe(false);
+    const parsedC = JSON.parse(writeResults[2]!.text) as {
+      proactivePreferencesRevision: number; backupId: string; version: { directoryRevision: number; sha256: string; preferencesRevision: number };
+    };
+    expect(parsedC.proactivePreferencesRevision).toBe(3);
+    expect(parsedC.version.preferencesRevision).toBe(3);
+    expect(parsedC.version.sha256).toBe(parsedA.version.sha256);
+    expect(parsedC.backupId).not.toBe(parsedA.backupId);
+
+    // 4) cmd-C reused to write Z -> MUST reject with 409 digest conflict!
+    expect(writeResults[3]!.isError).toBe(true);
+    expect(writeResults[3]!.text).toMatch(/commandId|proactive_preferences_command_conflict|不同的偏好修改内容/);
+
+    // Disk file remains X at rev3!
+    const finalRead = await fx.hub.identityFiles.read("proactive-preferences.md");
+    expect(finalRead.content).toBe(textX);
+    expect(finalRead.version.preferencesRevision).toBe(3);
+
+    // Also verify direct same-turn replay of cmd-A vs cmd-C and 409 HTTP status on cmd-C(Z) via mutateProactivePreferencesWithRevision:
+    const rootCid = Number(fx.hub.rootConversation.id);
+    const entries = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid = Number(entries.items.find((e) => KuloUserEntry.is(e))!.id);
+
+    const replayA = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: { directoryRevision: 1, sha256: null, preferencesRevision: 0 },
+      content: textX, summary: "重放A", commandId: "cmd-A", conversationId: rootCid, userEntryId: uid,
+    }, BG);
+    expect(replayA.proactivePreferencesRevision).toBe(1);
+    expect(replayA.backupId).toBe(parsedA.backupId);
+
+    const replayC = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: { directoryRevision: 1, sha256: parsedB.version.sha256, preferencesRevision: 2 },
+      content: textX, summary: "重放C", commandId: "cmd-C", conversationId: rootCid, userEntryId: uid,
+    }, BG);
+    expect(replayC.proactivePreferencesRevision).toBe(3);
+    expect(replayC.backupId).toBe(parsedC.backupId);
+
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: parsedC.version, expectedPreferencesRevision: 3,
+      content: textZ, summary: "cmd-C改写Z必须409", commandId: "cmd-C", conversationId: rootCid, userEntryId: uid,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "proactive_preferences_command_conflict" });
+  });
 });

@@ -94,23 +94,57 @@ export function prioritizeIdentityAgreementBody(body: string, maxChars: number, 
   const items: ClauseItem[] = [];
   const seen = new Set<string>();
   let seq = 0;
-  const pushChunk = (rawChunk: string, absStart: number, absEnd: number) => {
-    const raw = rawChunk.trim();
+  const stripBullet = (s: string) => s.replace(/^[-*•]\s*(?:\*\*[^*\n]{1,56}\*\*\s*[:：]\s*)?/, "").trim() || s;
+  const emitPiece = (rawPiece: string, absStart: number, absEnd: number) => {
+    const raw = rawPiece.trim();
     if (!raw || seen.has(raw)) return;
-    const compact = raw.replace(/^[-*•]\s*(?:\*\*[^*\n]{1,56}\*\*\s*[:：]\s*)?/, "").trim() || raw;
-    if (compact.length > maxChars && /[，,、—]/.test(raw)) {
-      for (const sub of raw.matchAll(/[^，,、—]+[，,、—]?/gu)) {
-        const st = sub[0].trim();
-        if (st) pushChunk(st, absStart + (sub.index ?? 0), absStart + (sub.index ?? 0) + sub[0].length);
-      }
-      return;
-    }
     seen.add(raw);
+    const compact = stripBullet(raw);
     const overlapsDiff = Boolean(diff && absEnd > diff.p && absStart < Math.max(diff.p + 1, diff.endNext));
     const tier: 0 | 1 | 2 = overlapsDiff || HIGH_PRIORITY_SAFETY_CLAUSE_RE.test(raw)
       ? 0
       : SECONDARY_CORE_CLAUSE_RE.test(raw) ? 1 : 2;
     items.push({ idx: seq++, raw, compact, tier });
+  };
+  const pushChunk = (rawChunk: string, absStart: number, absEnd: number) => {
+    const trimmed = rawChunk.trim();
+    if (!trimmed) return;
+    if (stripBullet(trimmed).length <= maxChars) {
+      emitPiece(trimmed, absStart, absEnd);
+      return;
+    }
+    for (const clause of rawChunk.matchAll(/[^，,、—]+[，,、—]?/gu)) {
+      const cRaw = clause[0];
+      const cBase = absStart + (clause.index ?? 0);
+      let subPos = 0;
+      while (subPos < cRaw.length) {
+        while (subPos < cRaw.length && /\s/.test(cRaw[subPos]!)) subPos++;
+        if (subPos >= cRaw.length) break;
+        const remTrimmed = cRaw.slice(subPos).trimEnd();
+        if (!remTrimmed) break;
+        if (stripBullet(remTrimmed).length <= maxChars) {
+          emitPiece(remTrimmed, cBase + subPos, cBase + subPos + remTrimmed.length);
+          break;
+        }
+        let cut = Math.min(maxChars, remTrimmed.length - 1);
+        const sm = HIGH_PRIORITY_SAFETY_CLAUSE_RE.exec(remTrimmed);
+        if (sm && sm.index > 0 && sm.index < cut && sm.index + sm[0].length > cut) {
+          cut = sm.index;
+        } else if (diff) {
+          const relDiff = diff.p - (cBase + subPos);
+          if (relDiff > 0 && relDiff < cut && diff.endNext > cBase + subPos + cut) cut = relDiff;
+        }
+        if (cut === Math.min(maxChars, remTrimmed.length - 1)) {
+          const minBreak = Math.max(1, Math.floor(cut * 0.6));
+          for (let k = cut - 1; k >= minBreak; k--) {
+            if (/\s/.test(remTrimmed[k]!)) { cut = k + 1; break; }
+          }
+        }
+        cut = Math.max(1, Math.min(cut, maxChars, remTrimmed.length - 1));
+        emitPiece(remTrimmed.slice(0, cut), cBase + subPos, cBase + subPos + cut);
+        subPos += cut;
+      }
+    }
   };
 
   let searchFrom = heading ? clean.indexOf(heading) + heading.length : 0;
@@ -444,7 +478,44 @@ export function buildMainBrainSurgicalIdentityDelta(
   return { text: assembled, complete: complete && assembled.length <= maxChars };
 }
 
-function extractDocSectionsFromPayload(payload: string, file: string): string[] {
+const OUTER_PROMPT_SECTION_PREFIXES = [
+  "# Dynamic Runtime Context (",
+  "# 动态运行上下文（",
+  "# Safety & Privacy Redlines\n",
+  "# 安全与隐私红线\n",
+  "# Multi-Device Dispatch Ownership (3+1)\n",
+  "# 多设备派单归属原则（3+1）\n",
+  "# Identity & Relationship Agreements\n",
+  "# 身份与关系约定\n",
+  "# Session Context",
+  "# 会话环境索引",
+  "# Living Summary",
+  "# Topic Binding Updated\n",
+  "# 话题绑定已更新\n",
+] as const;
+
+function findNextOuterSectionBoundary(tail: string, knownDocFiles: ReadonlySet<string>): number {
+  let earliest = -1;
+  const noteHit = (idx: number) => { if (idx >= 0 && (earliest < 0 || idx < earliest)) earliest = idx; };
+  for (const hdr of OUTER_PROMPT_SECTION_PREFIXES) {
+    noteHit(tail.indexOf(`\n\n${hdr}`));
+  }
+  for (const docFile of knownDocFiles) {
+    noteHit(tail.indexOf(`\n\n## ${docFile}\n`));
+  }
+  return earliest;
+}
+
+function extractDocSectionsFromPayload(
+  payload: string,
+  file: string,
+  knownDocFiles: ReadonlySet<string>,
+  renderedExcerpts?: ReadonlyMap<string, string>,
+): string[] {
+  const exact = renderedExcerpts?.get(file);
+  if (exact !== undefined && payload.includes(`## ${file}\n${exact}`)) {
+    return [exact.trim()];
+  }
   const marker = `## ${file}\n`;
   const out: string[] = [];
   let from = 0;
@@ -453,11 +524,31 @@ function extractDocSectionsFromPayload(payload: string, file: string): string[] 
     if (idx < 0) break;
     const start = idx + marker.length;
     const tail = payload.slice(start);
-    const nextSec = tail.search(/\n(?:# |## [a-z0-9._-]+\.md\n)/i);
+    const nextSec = findNextOuterSectionBoundary(tail, knownDocFiles);
     out.push((nextSec >= 0 ? tail.slice(0, nextSec) : tail).trim());
     from = start + (nextSec >= 0 ? nextSec : tail.length);
   }
   return out;
+}
+
+export function collectRenderedIdentityExcerpts(
+  sources: ReadonlyArray<string | undefined>,
+  knownDocFiles: Iterable<string>,
+): Map<string, string> {
+  const fileSet = new Set<string>(["identity-agreement.md", "relationship.md", "proactive-preferences.md", ...knownDocFiles]);
+  const map = new Map<string, string>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const file of fileSet) {
+      const marker = `## ${file}\n`;
+      const idx = src.indexOf(marker);
+      if (idx < 0) continue;
+      const tail = src.slice(idx + marker.length);
+      const nextSec = findNextOuterSectionBoundary(tail, fileSet);
+      map.set(file, (nextSec >= 0 ? tail.slice(0, nextSec) : tail).trim());
+    }
+  }
+  return map;
 }
 
 export function verifyMainBrainTurnIdentityDelivery(opts: {
@@ -473,8 +564,13 @@ export function verifyMainBrainTurnIdentityDelivery(opts: {
   surgicalComplete: boolean;
   priorSnap?: IdentityPromptSnapshot;
   curSnap: IdentityPromptSnapshot;
+  renderedExcerpts?: ReadonlyMap<string, string>;
 }): boolean {
   const { reanchor, kind, combinedCap, skillCost, outOfBand, staticPrompt, sessionSeed, contextDelta, priorSnap, curSnap } = opts;
+  const knownDocFiles = new Set<string>([
+    "identity-agreement.md", "relationship.md", "proactive-preferences.md",
+    ...curSnap.docs.keys(), ...(priorSnap ? priorSnap.docs.keys() : []),
+  ]);
   let finalDelivered = "";
   if (reanchor) {
     const nativeSys = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
@@ -498,7 +594,7 @@ export function verifyMainBrainTurnIdentityDelivery(opts: {
   if (!priorSnap) {
     if (curSnap.userName && !finalDelivered.includes(curSnap.userName)) return false;
     for (const [file, body] of curSnap.docs) {
-      if (!extractDocSectionsFromPayload(finalDelivered, file).some((sec) => sec.includes(body))) return false;
+      if (!extractDocSectionsFromPayload(finalDelivered, file, knownDocFiles, opts.renderedExcerpts).some((sec) => sec.includes(body))) return false;
     }
     return true;
   }
@@ -518,7 +614,7 @@ export function verifyMainBrainTurnIdentityDelivery(opts: {
   for (const [file, nextBody] of curSnap.docs) {
     const prevBody = priorSnap.docs.get(file);
     if (prevBody === nextBody) continue;
-    const sections = extractDocSectionsFromPayload(finalDelivered, file);
+    const sections = extractDocSectionsFromPayload(finalDelivered, file, knownDocFiles, opts.renderedExcerpts);
     if (!sections.length) return false;
     if (prevBody === undefined) {
       if (!sections.some((sec) => sec.includes(nextBody))) return false;
@@ -527,16 +623,22 @@ export function verifyMainBrainTurnIdentityDelivery(opts: {
     const { p, endNext } = diffSpanBounds(prevBody, nextBody);
     const changedLen = endNext - p;
     const minAnchor = changedLen >= 8 ? 0 : Math.min(6, Math.max(2, 8 - changedLen));
+    const lineStart = nextBody.lastIndexOf("\n", Math.max(0, p - 1)) + 1;
+    const nlAfter = nextBody.indexOf("\n", endNext);
+    const lineEnd = nlAfter >= 0 ? nlAfter : nextBody.length;
     let aStart = p, aEnd = endNext;
     if (p > 0 && endNext === nextBody.length) {
-      aStart = Math.max(0, p - minAnchor);
+      aStart = Math.max(lineStart, p - minAnchor);
     } else if (p === 0 && endNext < nextBody.length) {
-      aEnd = Math.min(nextBody.length, endNext + minAnchor);
+      aEnd = Math.min(lineEnd, endNext + minAnchor);
     } else {
-      aStart = Math.max(0, p - Math.ceil(minAnchor / 2));
-      aEnd = Math.min(nextBody.length, endNext + Math.floor(minAnchor / 2));
+      aStart = Math.max(Math.min(p, lineStart), p - Math.ceil(minAnchor / 2));
+      aEnd = Math.min(Math.max(endNext, lineEnd), endNext + Math.floor(minAnchor / 2));
     }
-    const snippet = nextBody.slice(aStart, aEnd).trim();
+    let snippet = nextBody.slice(aStart, aEnd).trim();
+    if (!snippet) {
+      snippet = nextBody.slice(Math.max(0, p - minAnchor), Math.min(nextBody.length, endNext + minAnchor)).trim();
+    }
     if (snippet ? !sections.some((sec) => sec.includes(snippet)) : !sections.some((sec) => sec === nextBody)) {
       return false;
     }

@@ -167,7 +167,7 @@ function expandPrefsIdempKeys(keys: { commandId?: string; idempotencyKey?: strin
   const out = new Set<string>(), cmd = keys.commandId?.trim(), ik = keys.idempotencyKey?.trim(), op = keys.operationId?.trim();
   if (cmd) { out.add(cmd); if (cmd.startsWith("webcmd:")) out.add(cmd.slice(7)); else if (!cmd.startsWith("cmd:")) out.add(`webcmd:${cmd}`); }
   if (ik) out.add(ik);
-  if (op) { out.add(op.startsWith("op:") ? op : `op:${op}`); out.add(op); }
+  if (!cmd && !ik && op) { out.add(op.startsWith("op:") ? op : `op:${op}`); out.add(op); }
   return [...out].filter(Boolean);
 }
 
@@ -617,9 +617,11 @@ export class KuloIdentityFiles {
     const bytes = Buffer.from(obj.content, "utf8");
     if (bytes.length > LIMIT) throw mkErr(413, "identityTooLarge", "单份文档大小不能超过 64 KiB。");
     const opDigest = file === PROACTIVE_PREFERENCES_FILE ? (lockHooks?.opDigest ?? digest(Buffer.from(`write:${obj.content}`, "utf8"))) : undefined;
+    const effCmd = lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined);
+    const effIdemp = lockHooks?.idempotencyKey ?? idempotencyKey;
     const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? {
-      ...lockHooks, commandId: lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined),
-      idempotencyKey: lockHooks?.idempotencyKey ?? idempotencyKey, operationId: lockHooks?.operationId ?? operationId,
+      ...lockHooks, commandId: effCmd,
+      idempotencyKey: effIdemp, operationId: (effCmd || effIdemp) ? undefined : (lockHooks?.operationId ?? operationId),
       opDigest, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision,
     } : undefined;
     return this.#change({ file, expected, content: obj.content, summary, dualSignConfirmed: true }, "save", async () => ({ bytes, exists: true }), mergedHooks);
@@ -629,9 +631,11 @@ export class KuloIdentityFiles {
     const { obj, file, expected, expectedPreferencesRevision, summary, commandId, idempotencyKey, operationId } = parseMutationBase(raw, "rollback", directFile);
     if (!isValidBackupId(file, obj.backupId)) throw invalid();
     const backupId = obj.backupId, opDigest = file === PROACTIVE_PREFERENCES_FILE ? (lockHooks?.opDigest ?? digest(Buffer.from(`rollback:${backupId}`, "utf8"))) : undefined;
+    const effCmd = lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined);
+    const effIdemp = lockHooks?.idempotencyKey ?? idempotencyKey;
     const mergedHooks = file === PROACTIVE_PREFERENCES_FILE ? {
-      ...lockHooks, commandId: lockHooks?.commandId ?? (commandId ? `webcmd:${commandId}` : undefined),
-      idempotencyKey: lockHooks?.idempotencyKey ?? idempotencyKey, operationId: lockHooks?.operationId ?? operationId,
+      ...lockHooks, commandId: effCmd,
+      idempotencyKey: effIdemp, operationId: (effCmd || effIdemp) ? undefined : (lockHooks?.operationId ?? operationId),
       opDigest, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision,
     } : undefined;
     return this.#change({ file, expected, backupId, summary, dualSignConfirmed: true }, "rollback", async (root) => {

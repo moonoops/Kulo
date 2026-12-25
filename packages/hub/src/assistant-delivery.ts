@@ -14,7 +14,7 @@ import {
 import {
   BACKSTAGE_REVIEW_LEASE_TTL_MS, claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
   confirmProactiveCompensationNotified, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule,
-  hasAuthorizedWakeWatchRule, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
+  hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
   inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap, isLiveWatchRuleQuietExemptAuthorized, isSingleRecordedRuleStillAuthorized,
   mergeRecordedWatchRulesForAfterCheckInTx, mergeWakeSchedules, normalizeSourceEventsStatus,
   readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
@@ -44,16 +44,15 @@ import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 export {
   BACKSTAGE_REVIEW_LEASE_TTL_MS, claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
   confirmProactiveCompensationNotified, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule,
-  hasAuthorizedWakeWatchRule, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
+  hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
   inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap, isLiveWatchRuleQuietExemptAuthorized, mergeRecordedWatchRulesForAfterCheckInTx,
   mergeWakeSchedules, readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease,
   ruleVersion, settleEventReceipts, type BackstageReviewTasksSnapshot, type ProactiveNotificationIdentity,
   type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn, type WakeWatchRuleAuthCheckOptions,
 };
 
-const version = (r: AssistantWatchRule, revision?: number) => computeWatchRuleVersion(r, revision);
 export const sameDispatchRule = (r: AssistantWatchRule, decision?: AssistantDispatch) =>
-  decision?.ruleVersions?.[r.id] === (decision?.candidateRules ? ruleVersion(r) : version(r, r.plan?.revision));
+  decision?.ruleVersions?.[r.id] === (decision?.candidateRules ? ruleVersion(r) : computeWatchRuleVersion(r, r.plan?.revision));
 
 export function dispatchRecipients(decision: AssistantDispatch, current: readonly AssistantWatchRule[]): SorterRecipient[] {
   const targets = new Map<string, string[]>();
@@ -462,7 +461,7 @@ export async function deliverOrDeferCardAlert(
     } finally {
       for (const item of allowed) {
         if (!item.confirmed) {
-          await releaseProactiveNotificationSendLease(harness, item.pd.recKey, item.sendToken, ctx).catch(() => {});
+          await releaseProactiveNotificationSendLease(harness, item.pd.recKey, item.sendToken, ctx, p.now).catch(() => {});
         }
       }
     }
@@ -760,7 +759,7 @@ export async function flushResumedQuietHoursObligations(
           confirmed = await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity, claimed.sendToken);
         }
       } finally {
-        if (!confirmed) await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx).catch(() => {});
+        if (!confirmed) await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx, nowFn).catch(() => {});
       }
       if (confirmed) notified += 1;
     } catch {
@@ -772,23 +771,25 @@ export async function flushResumedQuietHoursObligations(
 
 export async function commitProactiveWakeDirectOutcome(
   harness: Harness,
-  p: {
-    recKey: string; wakeId: string; kind: "silent_decided" | "published";
-    reason: string; publicationRef?: string; wakeEntryId?: number;
-    receiptKeys?: readonly string[]; ruleIds: readonly string[]; now: () => number;
-  },
+  p: { recKey: string; wakeId: string; kind: "silent_decided" | "published"; reason: string; publicationRef?: string; wakeEntryId?: number; receiptKeys?: readonly string[]; ruleIds: readonly string[]; now: () => number },
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<void> {
   await harness.commit(async (tx) => {
-    const ts = p.now(), cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
-    const keepPending = Boolean(p.kind === "published" && cur?.notificationPending === true && cur.notifiedAt === undefined);
-    await settleProactiveDeliveryInTx(tx, p.recKey, {
+    const rawTs = p.now(), cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+    const ts = cur ? Math.max(rawTs, cur.updatedAt ?? 0, cur.createdAt ?? 0) : rawTs;
+    const keepPending = Boolean((p.kind === "published" || cur?.isCritical === true) && cur?.notificationPending === true && cur.notifiedAt === undefined);
+    const savedNotifId = cur?.notificationId;
+    const settled = await settleProactiveDeliveryInTx(tx, p.recKey, {
       reviewOutcome: p.kind === "silent_decided" ? "silent_decided" : "publish_requested",
-      disposition: p.kind === "silent_decided" ? "record" : "deliver",
-      deliveryStatus: p.kind === "published" ? "published" : undefined,
-      ...(keepPending ? { notificationPending: true } : {}),
+      disposition: p.kind === "silent_decided" ? "record" : "deliver", deliveryStatus: p.kind === "published" ? "published" : undefined,
+      ...(keepPending ? { notificationPending: true, ...(savedNotifId ? { notificationId: savedNotifId } : {}) } : {}),
       outcomeReason: p.reason, publicationRef: p.publicationRef, wakeEntryId: p.wakeEntryId, now: ts,
     });
+    if (keepPending && settled && settled.reviewOutcome !== "cancelled" && settled.notifiedAt === undefined) {
+      settled.notificationPending = true;
+      if (savedNotifId) settled.notificationId ??= savedNotifId;
+      settled.updatedAt = Math.max(settled.updatedAt ?? 0, ts);
+    }
     await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
   }, ctx);
 }
@@ -801,6 +802,7 @@ export async function reconcilePendingProactiveDeliveries(
     isContextOnlyInFlight?: (rec: ProactiveDeliveryRecord) => boolean;
     onInFlight: (rec: ProactiveDeliveryRecord) => void;
     onPublishedNotificationPending?: (rec: ProactiveDeliveryRecord, ctx?: Context) => Promise<void>;
+    onRecoverPersistedBackstageDraft?: (rec: ProactiveDeliveryRecord, now: number) => Promise<boolean>;
     onFailedOrUncertain: (rec: ProactiveDeliveryRecord, kind: "failed" | "uncertain", reason: string, wakeEntryId?: number, ctx?: Context) => Promise<void>;
     onRecordAttempt?: (rec: ProactiveDeliveryRecord) => void;
     onRecoveryError?: (rec: ProactiveDeliveryRecord, error: unknown) => void;
@@ -817,18 +819,19 @@ export async function reconcilePendingProactiveDeliveries(
   for (const rec of pending) {
     if (hooks.isClosed()) break;
     try {
+      const nowMs = hooks.now();
+      const effNow = Math.max(nowMs, rec.updatedAt ?? 0, rec.createdAt ?? 0);
+      if (!rec.isCritical && (rec.outcomeReason === "quiet_hours_deferred" || rec.deliveryStatus === "deferred") && nowMs < (rec.updatedAt ?? 0)) {
+        continue;
+      }
       hooks.onRecordAttempt?.(rec);
       const isAlreadyPublished = rec.deliveryStatus === "published" || Boolean(rec.publicationRef);
-      if (rec.notificationPending && rec.notifiedAt === undefined && isAlreadyPublished && rec.compensatedAt === undefined) {
+      const isCriticalUnconfirmed = rec.isCritical === true && rec.notificationPending === true && rec.notifiedAt === undefined;
+      if (rec.notificationPending && rec.notifiedAt === undefined && (isAlreadyPublished || isCriticalUnconfirmed)) {
         if (hooks.onPublishedNotificationPending) {
           await hooks.onPublishedNotificationPending(rec, ctx);
           recovered++;
         }
-        continue;
-      }
-      if (rec.notificationPending && rec.notifiedAt === undefined && isAlreadyPublished && hooks.onPublishedNotificationPending) {
-        await hooks.onPublishedNotificationPending(rec, ctx);
-        recovered++;
         continue;
       }
       if (rec.notificationPending && rec.notifiedAt === undefined
@@ -838,7 +841,11 @@ export async function reconcilePendingProactiveDeliveries(
         recovered++;
         continue;
       }
-      if (!rec.notificationPending && hasActiveInFlightBackstageReview(budgetSnap, rec, hooks.now())) {
+      if (!rec.notificationPending && hasActiveInFlightBackstageReview(budgetSnap, rec, nowMs)) {
+        continue;
+      }
+      if (!rec.notificationPending && hooks.onRecoverPersistedBackstageDraft && hasPersistedBackstageReviewDecision(budgetSnap, rec)) {
+        if (await hooks.onRecoverPersistedBackstageDraft(rec, effNow)) recovered++;
         continue;
       }
       const outcome = await inspectWakeTurnOutcome(harness, rec, {

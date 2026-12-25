@@ -182,9 +182,9 @@ export function buildProactivePreferencesIdempotencyKeys(input: {
   commandId?: string;
 }): { opDigest: string; idempKey: string; cmdKey?: string } {
   const opDigest = computeProactivePreferencesOpDigest(input.action, input);
-  const idempKey = `pref:${input.userEntryId}:${opDigest}`;
   const cleanCmd = input.commandId?.trim();
   const cmdKey = cleanCmd ? `cmd:${input.userEntryId}:${cleanCmd}` : undefined;
+  const idempKey = cmdKey ?? `pref:${input.userEntryId}:${opDigest}`;
   return { opDigest, idempKey, cmdKey };
 }
 
@@ -205,9 +205,9 @@ export function isCompleteProactivePreferencesReceipt(raw: unknown): raw is Proa
 
 export function expandContinuityPrefCommandKeys(keys: { commandId?: string; idempotencyKey?: string; operationId?: string }): string[] {
   const out = new Set<string>(), op = keys.operationId?.trim(), ik = keys.idempotencyKey?.trim(), cmd = keys.commandId?.trim();
-  if (op) out.add(op.startsWith("op:") ? op : `op:${op}`);
-  if (ik) out.add(ik);
   if (cmd) { out.add(cmd); if (cmd.startsWith("webcmd:")) out.add(cmd.slice(7)); else if (!cmd.startsWith("cmd:")) out.add(`webcmd:${cmd}`); }
+  if (ik) out.add(ik);
+  if (!cmd && !ik && op) out.add(op.startsWith("op:") ? op : `op:${op}`);
   return [...out].filter(Boolean);
 }
 

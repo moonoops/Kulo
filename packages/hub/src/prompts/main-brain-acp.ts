@@ -10,7 +10,7 @@ import { memberPolicy } from "./member-policy.js";
 import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 import {
   buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
-  clipEllipsis, formatDynamicPersonalSections, formatIdentityDocumentBody,
+  clipEllipsis, collectRenderedIdentityExcerpts, formatDynamicPersonalSections, formatIdentityDocumentBody,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
   usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
   type IdentityPromptSnapshot,
@@ -18,6 +18,7 @@ import {
 
 export {
   buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
+  collectRenderedIdentityExcerpts,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
   usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
   type IdentityPromptSnapshot,

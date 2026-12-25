@@ -132,7 +132,9 @@ const clipDeltaPreserveTail = (text: string, maxChars: number): string => {
   const clean = text.trim();
   if (maxChars <= 0) return "";
   if (clean.length <= maxChars) return clean;
-  const lastHdr = clean.lastIndexOf("\n## ");
+  let lastHdr = -1;
+  for (const m of clean.matchAll(/\n## [a-z0-9._-]+\.md\n/gi)) lastHdr = m.index ?? -1;
+  if (lastHdr < 0) lastHdr = clean.lastIndexOf("\n## ");
   if (lastHdr >= 0) {
     const hdrEnd = clean.indexOf("\n", lastHdr + 4);
     if (hdrEnd > 0 && hdrEnd + 6 <= maxChars) {
