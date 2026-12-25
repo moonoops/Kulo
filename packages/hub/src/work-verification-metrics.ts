@@ -26,7 +26,7 @@ const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const COUNT_FIELD_TAIL_SRC = "(?:数|数量|总数|条数|项数|用例数)[ \\t]*[:：=][ \\t]*\\d+(?![ \\t]*%|\\/\\d)";
 const TARGET_RATE_QUALIFIER_RE = new RegExp(
-  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*)?(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)?(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
+  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*)?(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[:：=]|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
   "iu",
 );
 const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
@@ -383,7 +383,7 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         const insideHasOwnOtherMetric =
           ownInnerPol === undefined
           && (OTHER_METRIC_RATE_NOUN_RE.test(localPrefix) || (!isZeroWord && isOtherMetricSuffix(localSuffix)));
-        if (ownInnerPol !== undefined || insideHasOwnOtherMetric) parenHasOwnMetricLabel = true;
+        if (ownInnerPol !== undefined) parenHasOwnMetricLabel = true;
         explicitPolarity = insideHasOwnOtherMetric
           ? undefined
           : (ownInnerPol ?? (!parenHasOwnMetricLabel ? outerPol : undefined));
