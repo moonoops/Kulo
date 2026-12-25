@@ -435,7 +435,9 @@ export class KuloActionConfirmations {
     return this.#commit((doc) => {
       const sk = scopeKey(params.conversationId, params.kind, params.fingerprint);
       const ex = doc.byScopeFingerprint[sk] ? findRecord(doc, doc.byScopeFingerprint[sk]!) : undefined;
-      if (ex && isPending(ex.status) && (!params.callId || !ex.callId || ex.callId === params.callId)) return clone(ex);
+      const tId = "ticketId" in params.payload ? params.payload.ticketId : undefined;
+      const isWait = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "computer_handoff" || params.kind === "host_action"));
+      if (ex && isPending(ex.status) && (!isWait || !params.callId || !ex.callId || ex.callId === params.callId)) return clone(ex);
       const record: PendingActionConfirmation = compact({
         id: makeId(params.conversationId, params.kind, params.fingerprint, params.callId, ex),
         callId: params.callId || undefined, conversationId: params.conversationId, kind: params.kind, fingerprint: params.fingerprint,
@@ -487,7 +489,7 @@ export class KuloActionConfirmations {
       const expEpoch = params.expectedRunEpoch ?? ("runEpoch" in cur.payload && typeof cur.payload.runEpoch === "number" ? cur.payload.runEpoch : undefined);
       const parkedOk = (cur.kind === "computer_handoff" || cur.kind === "host_action") && expEpoch !== undefined && tk?.runEpoch === expEpoch + 1 && tk.waiting?.requestId === existing.id;
       const epochOk = !isTicketWait || expEpoch === undefined || tk?.runEpoch === expEpoch || parkedOk;
-      const callOk = !params.callId || !live?.callId || live.callId === params.callId;
+      const callOk = !isTicketWait || !params.callId || !live?.callId || live.callId === params.callId;
       const waitOk = !isTicketWait || Boolean(tk && (params.requireActiveTicketWait
         ? tk.status === "waiting" && tk.waiting?.requestId === existing.id
         : (!tk.waiting?.requestId || (tk.status === "waiting" && tk.waiting.requestId === existing.id))));
@@ -607,11 +609,11 @@ export class KuloActionConfirmations {
     const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, ctx);
     const liveTk = isTicketWaitKind ? (await this.#harness.snapshot(KuloStateDoc, ctx))?.tickets?.[tId!] : undefined;
     const preWaitReqId = liveTk?.waiting?.requestId;
-    if (existing?.status === "pending" && existing.cardId && (!params.callId || !existing.callId || existing.callId === params.callId)
+    if (existing?.status === "pending" && existing.cardId
         && (!isTicketWaitKind || (Boolean(params.callId && existing.callId === params.callId) && liveTk?.status === "waiting" && preWaitReqId === existing.id && liveTk.waiting?.cardId === existing.cardId))) {
       return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
     }
-    if (existing?.status === "pending_orchestrator" && (!existing.callId || existing.callId === params.callId) && (!isTicketWaitKind || !preWaitReqId || preWaitReqId === existing.id)) {
+    if (existing?.status === "pending_orchestrator" && (!isTicketWaitKind || ((!existing.callId || existing.callId === params.callId) && (!preWaitReqId || preWaitReqId === existing.id)))) {
       return this.attachCardToRequest(existing.id, params, ctx);
     }
     const initialRevision = (isTicketWaitKind ? Math.max(existing?.cardRevisionHighWater ?? 0, existing?.cardRevision ?? 0) : 0) + 1;
@@ -623,10 +625,10 @@ export class KuloActionConfirmations {
       const [doc, stateDoc] = await Promise.all([tx.doc(ActionConfirmationsDoc), tx.doc(KuloStateDoc)]);
       const sk = scopeKey(params.conversationId, params.kind, params.fingerprint);
       const cur = doc.byScopeFingerprint[sk] ? findRecord(doc, doc.byScopeFingerprint[sk]!) : undefined;
-      if (cur?.status === "pending" && cur.cardId && params.callId && cur.callId === params.callId) {
+      if (cur?.status === "pending" && cur.cardId && (!isTicketWaitKind || Boolean(params.callId && cur.callId === params.callId))) {
         reusedInTx = clone(cur); snapshot.status = "cancelled"; snapshot.resultSummary = "已复用同一请求卡片"; return;
       }
-      if (cur && cur.id !== id) snapshot.revision = Math.max(snapshot.revision, Math.max(cur.cardRevisionHighWater ?? 0, cur.cardRevision ?? 0) + 1);
+      if (isTicketWaitKind && cur && cur.id !== id) snapshot.revision = Math.max(snapshot.revision, Math.max(cur.cardRevisionHighWater ?? 0, cur.cardRevision ?? 0) + 1);
       const tk = isTicketWaitKind && tId ? stateDoc.tickets?.[tId] : undefined;
       const expEpoch = "runEpoch" in params.payload && typeof params.payload.runEpoch === "number" ? params.payload.runEpoch : undefined;
       if (isTicketWaitKind && tk && ((expEpoch !== undefined && tk.runEpoch !== expEpoch) || (tk.waiting?.requestId !== preWaitReqId && tk.waiting?.requestId !== id))) {
@@ -638,7 +640,7 @@ export class KuloActionConfirmations {
       };
       if (params.bindInTx) await params.bindInTx(tx, record);
       writeRecord(doc, record); doc.byScopeFingerprint[sk] = record.id;
-      if (tId && !tId.startsWith("chat:")) {
+      if (isTicketWaitKind && tId) {
         (doc.ticketCardRevisionHighWater ??= {})[tId] = Math.max(doc.ticketCardRevisionHighWater[tId] ?? 0, snapshot.revision);
         if ((record.kind === "ticket_decision" || record.kind === "computer_handoff") && tk?.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
           tk.waiting.requestId = record.id; tk.waiting.cardId = snapshot.cardId;

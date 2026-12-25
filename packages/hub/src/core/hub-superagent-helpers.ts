@@ -3,7 +3,14 @@ import type { ConversationId, EntryId, Harness, JsonObject, Tx } from "@earendil
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantDoc, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, plainJson, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
-import { BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, ensureBackstageBudgetState, grantBackstageSubscriptionInTx, revokeBackstageSubscriptionInTx, settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant, type BackstageEvidenceItem, type BackstageReviewHost, type BackstageReviewTaskRecord, type BackstageSubscriptionGrant } from "../backstage-review.js";
+import {
+  BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, claimExpiredBackstageDraftForRecoveryInTx,
+  ensureBackstageBudgetState, grantBackstageDirectApiInTx, grantBackstageSubscriptionInTx,
+  revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx, setBackstageLocalOnlyInTx,
+  settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant,
+  type BackstageBudgetDurableState, type BackstageEvidenceItem, type BackstageReviewHost,
+  type BackstageReviewTaskRecord, type BackstageSubscriptionGrant,
+} from "../backstage-review.js";
 import { verifyForegroundUserEntryInTx } from "../goal-convergence.js";
 import { publicationMemoryScopeInTx } from "../native-memory-scope.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef } from "../proactive-delivery.js";
@@ -54,11 +61,7 @@ export function hasExplicitBackstageConfigIntent(
   return true;
 }
 
-export type BudgetWithDirectGrant = {
-  localOnly?: boolean;
-  subscriptionGrant?: BackstageSubscriptionGrant;
-  directApiGrant?: BackstageSubscriptionGrant;
-};
+export type BudgetWithDirectGrant = Pick<BackstageBudgetDurableState, "localOnly" | "subscriptionGrant" | "directApiGrant">;
 
 export const isLocalAmbientMode = (m: string | undefined): boolean => m === "local-managed" || m === "local";
 
@@ -90,7 +93,7 @@ export function inspectDirectBackstageGrant(
     return { authorized: false, localAmbientConfigured, reason: "backstage_model_declined", providerId, modelId, directKey };
   }
   if (dGrant?.consent === "granted") {
-    const isAcpSubGrant = Boolean(dGrant.clientId || dGrant.providerId?.startsWith("acp:"));
+    const isAcpSubGrant = Boolean(("clientId" in dGrant && dGrant.clientId) || dGrant.providerId?.startsWith("acp:"));
     const grantBindingKey = dGrant.bindingKey ?? (sub?.consent === "granted" && !sub.clientId && !sub.providerId?.startsWith("acp:") ? sub.bindingKey : undefined);
     if (isAcpSubGrant || !modelId || !directKey || (dGrant.providerId && dGrant.providerId !== providerId)
         || (dGrant.modelId && dGrant.modelId !== modelId) || (grantBindingKey && grantBindingKey !== directKey)) {
@@ -118,10 +121,9 @@ export async function checkBackstageReadyAndAuthorized(opts: {
     typeof opts.ambientModel.status === "function" ? opts.ambientModel.status().catch(() => undefined) : Promise.resolve(undefined),
   ]);
   const mode: SubconsciousRuntimeMode = tending?.mode === "active" ? "active" : "shadow";
-  const extBudget = budget as BudgetWithDirectGrant | undefined;
   const choice = st && settings ? agentSelection(st, settings, "kulo") : undefined;
   if (!choice) return { ready: false, reason: "main_model_unconfigured", mode };
-  if (extBudget?.localOnly === true) {
+  if (budget?.localOnly === true) {
     const safeBg = settings ? safeBackground(settings, asst?.backgroundModel) : { mode: "off" as const, revision: 1 };
     const localReady = Boolean(
       isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim()
@@ -141,7 +143,7 @@ export async function checkBackstageReadyAndAuthorized(opts: {
       return { ready: false, reason: typeof code === "string" ? code : "backstage_subscription_consent_required", mode };
     }
   }
-  const direct = inspectDirectBackstageGrant(choice, settings, asst, extBudget, opts.defaultProviderId);
+  const direct = inspectDirectBackstageGrant(choice, settings, asst, budget, opts.defaultProviderId);
   if (!direct.authorized) {
     if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
       return { ready: false, reason: direct.reason, mode };
@@ -181,41 +183,39 @@ export async function configureBackstageInTx(
     throw new KuloHttpError(403, "config_intent_mismatch", "当前用户消息未包含与所请求幕后审议模式或费用授权一致的明确配置意图，拒绝更改配置。");
   }
   const roleId = input.roleId ?? "kulo", choice = agentSelection(st, settings, roleId), now = input.now ?? Date.now();
-  const extBudget = budget as typeof budget & BudgetWithDirectGrant;
   const isLocalOnlyIntent = BS_FEE_OR_LOCAL_ONLY_FORBID_RE.test(verified.text);
   let subscriptionGrant = budget.subscriptionGrant;
   if (isLocalOnlyIntent) {
-    extBudget.localOnly = true;
-    let touched = false;
+    await setBackstageLocalOnlyInTx(tx, true, now);
     if (input.subscriptionConsent === "declined" || budget.subscriptionGrant?.consent === "granted") {
       subscriptionGrant = await revokeBackstageSubscriptionInTx(tx, { roleId, now });
-      touched = true;
     }
-    if (input.subscriptionConsent === "declined" || extBudget.directApiGrant?.consent === "granted") {
-      extBudget.directApiGrant = { consent: "declined", revision: (extBudget.directApiGrant?.revision ?? 0) + 1, updatedAt: now };
-      touched = true;
+    if (input.subscriptionConsent === "declined" || budget.directApiGrant?.consent === "granted") {
+      await revokeBackstageDirectApiInTx(tx, { roleId, now });
     }
-    if (!touched) budget.revision++;
   } else if (input.subscriptionConsent === "declined") {
     subscriptionGrant = await revokeBackstageSubscriptionInTx(tx, { roleId, now });
-    extBudget.directApiGrant = { consent: "declined", revision: (extBudget.directApiGrant?.revision ?? 0) + 1, updatedAt: now };
+    await revokeBackstageDirectApiInTx(tx, { roleId, now });
   } else if (input.subscriptionConsent === "granted") {
-    extBudget.localOnly = false;
+    await setBackstageLocalOnlyInTx(tx, false, now);
     if (choice?.mainBrain) {
       subscriptionGrant = await grantBackstageSubscriptionInTx(tx, { consent: "granted", roleId, now });
     } else if (choice?.defaultModel?.trim()) {
-      const providerId = choice.defaultProvider?.trim() || input.defaultProviderId || "kulo-gateway", modelId = choice.defaultModel.trim();
-      const bindingKey = memberGrantKey({ defaultProvider: providerId, defaultModel: modelId, thinkingLevel: "off" }, settings.externalClients, settings.model);
-      if (!bindingKey) throw new KuloHttpError(409, "backstage_subscription_unavailable", "无法为当前直连模型生成有效的授权绑定指纹。");
-      subscriptionGrant = compact({ consent: "granted" as const, bindingKey, providerId, modelId, revision: (budget.subscriptionGrant?.revision ?? 0) + 1, updatedAt: now });
-      budget.subscriptionGrant = subscriptionGrant; extBudget.directApiGrant = subscriptionGrant; budget.revision++;
+      const directGrant = await grantBackstageDirectApiInTx(tx, {
+        consent: "granted", roleId, defaultProviderId: input.defaultProviderId, now,
+      });
+      if (!directGrant.bindingKey) {
+        throw new KuloHttpError(409, "backstage_subscription_unavailable", "无法为当前直连模型生成有效的授权绑定指纹。");
+      }
+      subscriptionGrant = compact({ ...directGrant, revision: (budget.subscriptionGrant?.revision ?? 0) + 1 });
+      budget.subscriptionGrant = subscriptionGrant;
     } else {
       throw new KuloHttpError(409, "backstage_subscription_unavailable", "请先为 Kulo 配置可用的模型后再授予幕后推理权限。");
     }
   }
   if (input.subconsciousMode === "active") {
     if (!choice) throw new KuloHttpError(409, "backstage_model_ungranted", "未配置可用主脑模型，无法开启潜意识主动模式。");
-    if (extBudget.localOnly === true) {
+    if (budget.localOnly === true) {
       const safeBg = safeBackground(settings, asst?.backgroundModel);
       const localOk = Boolean(isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim() && asst?.backgroundModel.consent !== "declined");
       if (!localOk) throw new KuloHttpError(409, "backstage_model_ungranted", "当前要求仅使用本地模型不计费，但本机后台模型未启用或不可用，无法开启主动模式。");
@@ -225,7 +225,7 @@ export async function configureBackstageInTx(
         throw new KuloHttpError(409, "backstage_model_ungranted", "开启潜意识主动模式前必须先授予当前订阅主脑的幕后推理权限。");
       }
     } else {
-      const direct = inspectDirectBackstageGrant(choice, settings, asst, { localOnly: extBudget.localOnly, subscriptionGrant, directApiGrant: extBudget.directApiGrant }, input.defaultProviderId);
+      const direct = inspectDirectBackstageGrant(choice, settings, asst, { localOnly: budget.localOnly, subscriptionGrant, directApiGrant: budget.directApiGrant }, input.defaultProviderId);
       if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
         throw new KuloHttpError(409, direct.reason, "幕后直连模型端点或授权绑定已变更，请重新完成授权。");
       }
@@ -308,7 +308,7 @@ export const findReusableBackstageDeliveryInDoc = (
 
 export class QuotaConfirmAbortError extends Error { constructor() { super("quota_confirm_rejected"); } }
 export type EvidenceItemWithEvents = BackstageEvidenceItem & { eventIds?: string[] };
-export type LeasedReviewTask = BackstageReviewTaskRecord & { leaseToken?: string };
+export type LeasedReviewTask = BackstageReviewTaskRecord;
 export type RecoverableBackstageDeliveryRec = {
   key: string; wakeId: string; target: string; conversationId: number; situationId: string; situationKey: string;
   sourceApp: string; sourceLabel: string; title: string; summary: string; isCritical?: boolean;
@@ -325,12 +325,12 @@ export async function resolveEffectiveBackstageHostInHarness(
   ]);
   const choice = stSnap && settingsSnap ? agentSelection(stSnap, settingsSnap, "kulo") : undefined;
   if (!choice || choice.mainBrain) return baseHost;
-  const extBudget = budgetSnap as BudgetWithDirectGrant | undefined;
-  const direct = inspectDirectBackstageGrant(choice, settingsSnap, asstSnap, extBudget, defaultProviderId);
-  if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
+  const direct = inspectDirectBackstageGrant(choice, settingsSnap, asstSnap, budgetSnap, defaultProviderId);
+  if (direct.reason === "backstage_subscription_binding_drifted"
+      || (direct.reason === "backstage_direct_binding_drifted" && !direct.directKey && !budgetSnap?.directApiGrant?.bindingKey)) {
     return { ...baseHost, directApiGrant: { consent: "declined" } };
   }
-  if (!direct.authorized && direct.localAmbientConfigured && (extBudget?.localOnly === true || direct.reason === "backstage_model_declined")) {
+  if (!direct.authorized && direct.localAmbientConfigured && (budgetSnap?.localOnly === true || direct.reason === "backstage_model_declined")) {
     return { ...baseHost, directApiGrant: {} };
   }
   return baseHost;
@@ -379,7 +379,7 @@ export async function publishBackstageDraftInTx(
 
 export const settleTaskWithLeaseInTx = (
   tx: Tx, opts: { candidateKey: string; publicationRef?: string; outcomeReason?: string; expectedLeaseToken?: string; now: number },
-) => (settleBackstageReviewTaskInTx as (txArg: Tx, o: typeof opts) => Promise<boolean>)(tx, opts);
+) => settleBackstageReviewTaskInTx(tx, opts);
 
 export async function bindBackstageWhyRefsInTx(
   txWithPub: Tx, p: { key: string; taskCandidateKey: string; pubRef: string; delivKey?: string; expectedLeaseToken?: string; now: number },
@@ -421,7 +421,7 @@ export async function holdBackstageReviewTaskInFlight(
   fallbackLeaseToken?: string,
 ): Promise<string | undefined> {
   const snap = await harness.snapshot(BackstageBudgetDoc, BG);
-  const cur = snap?.reviewTasks?.[candKey] as LeasedReviewTask | undefined;
+  const cur = snap?.reviewTasks?.[candKey];
   if (cur?.status === "in_flight" && cur.deliveryRecordKey === recKey && cur.leaseToken
       && cur.lastOutcome === verdict.reviewOutcome && cur.draftText === verdict.draftText
       && Date.now() - (cur.updatedAt ?? 0) < 30_000) {
@@ -429,7 +429,7 @@ export async function holdBackstageReviewTaskInFlight(
   }
   return harness.commit(async (tx) => {
     const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
-    const t = b.reviewTasks?.[candKey] as LeasedReviewTask | undefined;
+    const t = b.reviewTasks?.[candKey];
     if (!t || t.status === "settled") return t?.leaseToken;
     const leaseToken = t.leaseToken ?? verdict.leaseToken ?? fallbackLeaseToken;
     Object.assign(t, compact({
@@ -453,8 +453,20 @@ export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBac
       || curRec.reviewOutcome === "silent_decided" || (curRec.reviewOutcome === "prepared" && curRec.disposition === "attach_next")) {
     return { kind: "settled" as const };
   }
-  const found = (budgetDoc.reviewTasks?.[`wake:assistant_wake:${rec.wakeId}`] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
-    Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))))) as LeasedReviewTask | undefined;
+  const claimed = await claimExpiredBackstageDraftForRecoveryInTx(tx, {
+    deliveryRecordKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, now,
+  });
+  if (claimed) {
+    return plainJson({
+      kind: "claimed" as const, candidateKey: claimed.task.candidateKey, recoveryLeaseToken: claimed.recoveryLeaseToken,
+      reviewOutcome: claimed.reviewOutcome, disposition: claimed.disposition,
+      draftText: claimed.draftText, whyEvidence: claimed.whyEvidence ?? "recovered_persisted_backstage_review",
+      whyDelivery: claimed.whyDelivery ?? "租约超时后恢复已持久化幕后审议草稿",
+      usedEvidenceSources: claimed.usedEvidenceSources ?? [], usedEvidenceEventIds: claimed.usedEvidenceEventIds ?? [],
+    });
+  }
+  const found = budgetDoc.reviewTasks?.[`wake:assistant_wake:${rec.wakeId}`] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
+    Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))));
   if (!found || (found.lastOutcome !== "publish_requested" && found.lastOutcome !== "prepared" && found.lastOutcome !== "silent_decided")) {
     return { kind: "none" as const };
   }
@@ -462,7 +474,7 @@ export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBac
   if (found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS) {
     return { kind: "active" as const };
   }
-  const recoveryLeaseToken = `recover:${rec.key}:${now}:${++budgetDoc.revision}`;
+  const recoveryLeaseToken = `recover-${now}-${++budgetDoc.revision}`;
   Object.assign(found, { leaseToken: recoveryLeaseToken, status: "in_flight" as const, updatedAt: Math.max(found.updatedAt ?? 0, now) });
   return plainJson({
     kind: "claimed" as const, candidateKey: found.candidateKey, recoveryLeaseToken,

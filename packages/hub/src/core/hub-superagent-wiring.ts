@@ -9,7 +9,7 @@ import { collectIncomingMessageIds } from "../assistant-matter.js";
 import type { AssistantProactiveWakeService, ExecuteProactiveWakeInput, ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, mergeOutgoingResolutionIntoSituationInDoc, plainJson, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, upsertAssistantCardInDoc } from "../assistant-state.js";
 import { filterAuthorizedRecordedRuleIds, hasAuthorizedQuietExemptRecordedRule, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
-import { BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, runBackstageReview, settleBackstageReviewTaskInTx, type BackstageReviewHost, type BackstageReviewTaskRecord } from "../backstage-review.js";
+import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, runBackstageReview, settleBackstageReviewTaskInTx, type BackstageReviewHost, type BackstageReviewTaskRecord } from "../backstage-review.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../delivery-receipts.js";
 import { advanceHubGoalWaveStep, applyConfirmedRelationshipEvolution, BACKUP_RESTORE_PAUSE_REASON, cancelFrozenPendingWakeInTx, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, proposeRelationshipEvolutionInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type RelationshipFactInput, type StepRunnerOutput } from "../goal-convergence.js";
@@ -32,7 +32,7 @@ import {
   findReusableBackstageDeliveryInDoc, hasExplicitBackstageConfigIntent, holdBackstageReviewTaskInFlight,
   inspectDirectBackstageGrant, mergeUsedEvidenceSources, projectRightRailAssistantItems, publishBackstageDraftInTx,
   QuotaConfirmAbortError, resetBackstageReviewTaskInHarness, resolveEffectiveBackstageHostInHarness, settleTaskWithLeaseInTx,
-  type CapturedEvidenceSource, type EvidenceItemWithEvents, type LeasedReviewTask, type RecoverableBackstageDeliveryRec,
+  type CapturedEvidenceSource, type EvidenceItemWithEvents, type RecoverableBackstageDeliveryRec,
 } from "./hub-superagent-helpers.js";
 import { compact } from "./validation.js";
 
@@ -224,7 +224,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
           tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(PersonalityDoc),
         ]);
         ensureBackstageBudgetState(budgetDoc); ensureAssistantState(asstDoc);
-        const curTask = budgetDoc.reviewTasks?.[p.taskCandKey] as LeasedReviewTask | undefined;
+        const curTask = budgetDoc.reviewTasks?.[p.taskCandKey];
         if (p.expectedLeaseToken && (!curTask || curTask.status === "settled" || (curTask.leaseToken && curTask.leaseToken !== p.expectedLeaseToken))) {
           return { kind: "fenced" as const };
         }
@@ -372,7 +372,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       }
       return harness.commit(async (tx) => {
         const now = Math.max(p.evalNow ?? 0, Date.now()), delivDoc = await tx.doc(ProactiveDeliveryDoc), bDoc = await tx.doc(BackstageBudgetDoc);
-        const curTask = bDoc.reviewTasks?.[p.taskCandKey] as LeasedReviewTask | undefined;
+        const curTask = bDoc.reviewTasks?.[p.taskCandKey];
         if (p.expectedLeaseToken && (!curTask || curTask.status === "settled" || (curTask.leaseToken && curTask.leaseToken !== p.expectedLeaseToken))) {
           return { kind: "fenced" as const };
         }
@@ -415,37 +415,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     return true;
   };
 
-  const wakeWithDraftRecovery = proactiveWake as AssistantProactiveWakeService & {
-    setBackstageDraftRecoveryHandler?: (fn: (rec: RecoverableBackstageDeliveryRec, now: number) => Promise<boolean>) => void;
-  };
-  if (typeof wakeWithDraftRecovery.setBackstageDraftRecoveryHandler === "function") {
-    wakeWithDraftRecovery.setBackstageDraftRecoveryHandler(recoverPersistedBackstageDraft);
-  } else {
-    const origReconcile = proactiveWake.reconcilePendingDeliveries.bind(proactiveWake);
-    proactiveWake.reconcilePendingDeliveries = async (ctx = BG) => {
-      let preRecovered = 0;
-      if (!closed && deps.canMutateState()) {
-        const [delivSnap, budgetSnap] = await Promise.all([
-          harness.snapshot(ProactiveDeliveryDoc, ctx),
-          harness.snapshot(BackstageBudgetDoc, ctx).catch(() => undefined),
-        ]);
-        const now = Date.now();
-        for (const r of Object.values(delivSnap?.records ?? {})) {
-          if (!r || r.supersededAt !== undefined || r.supersededByKey !== undefined || r.deliveryStatus === "published" || Boolean(r.publicationRef)
-              || r.reviewOutcome === "cancelled" || r.reviewOutcome === "silent_decided" || (r.reviewOutcome === "prepared" && r.disposition === "attach_next")) {
-            continue;
-          }
-          const task = budgetSnap?.reviewTasks?.[`wake:assistant_wake:${r.wakeId}`]
-            ?? Object.values(budgetSnap?.reviewTasks ?? {}).find((t) => Boolean(t && (t.deliveryRecordKey === r.key || (t.wakeId === r.wakeId && t.topicId === r.target))));
-          if (task && task.status !== "settled" && (typeof task.updatedAt !== "number" || now - task.updatedAt >= BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS)
-              && (task.lastOutcome === "publish_requested" || task.lastOutcome === "prepared" || task.lastOutcome === "silent_decided")) {
-            if (await recoverPersistedBackstageDraft(r as RecoverableBackstageDeliveryRec, now)) preRecovered++;
-          }
-        }
-      }
-      return preRecovered + (await origReconcile(ctx));
-    };
-  }
+  proactiveWake.setBackstageDraftRecoveryHandler(recoverPersistedBackstageDraft);
 
   const handleKuloBackstageWake = async (ev: KuloBackstageWakeEvent): Promise<boolean> => {
     if (!deps.canMutateState()) return false;
@@ -654,7 +624,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
         await settleEventReceipts(tx, input.receiptKeys, now0, ruleIds, rec.wakeId);
         return { kind: "deduplicated" as const };
       }
-      (budgetDoc.reviewTasks as Record<string, LeasedReviewTask>)[taskCandKey] = {
+      (budgetDoc.reviewTasks ??= {})[taskCandKey] = {
         candidateKey: taskCandKey, fingerprint: `admit:${wakeId}`, track, status: "in_flight",
         wakeId, topicId, conversationId: convId, deliveryRecordKey: rec.key, leaseToken: initialLeaseToken, retryable: true, attempts: 0, updatedAt: now0,
       };
@@ -706,7 +676,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     const verMap = Object.fromEntries(input.events.filter((e) => Boolean(e.id && e.eventVersion)).map((e) => [e.id, e.eventVersion!] as const));
     const heldLeaseToken = await holdBackstageReviewTaskInFlight(
       harness, taskCandKey, admitted.recKey,
-      { ...res, usedEvidenceSources: usedWakeSources, usedEvidenceEventIds: [...new Set([...cleanEvIds, ...suppWakeEvs.allIds])], leaseToken: (res as { leaseToken?: string }).leaseToken },
+      { ...res, usedEvidenceSources: usedWakeSources, usedEvidenceEventIds: [...new Set([...cleanEvIds, ...suppWakeEvs.allIds])], leaseToken: res.leaseToken },
       initialLeaseToken,
     );
     const liveReply = !ruleIds.length && !input.isCritical && input.events.length
