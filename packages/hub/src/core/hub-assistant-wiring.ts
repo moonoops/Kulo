@@ -677,7 +677,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       if (Array.isArray(persistedSelected) && persistedSelected.length > 0 && requestedProfile && !persistedSelected.includes(requestedProfile)) {
         return false;
       }
-      return larkConnector.isProfileLive(requestedProfile);
+      return larkConnector.isProfileLive(requestedProfile, { force: true });
     }
     if (base === "spark" || base === "spark-mail") {
       if (!isAssistantAppActive(asstSnap, "spark")) return false;

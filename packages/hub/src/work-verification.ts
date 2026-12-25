@@ -42,11 +42,21 @@ const DEFERRED_REVIEW_REPLY_RE =
   /^(?:稍后再看|晚点再看|待会(?:儿)?再看|回头再看|先放着|先收下(?:[，,\s]*(?:稍后|回头|晚点)再看)?|暂不处理|稍后处理|(?:i(?:'ll|\s+will)\s+)?(?:check|review|look(?:\s+at\s+(?:it|this))?)\s+later|will\s+review\s+later)[!！。.,，\s]*$/iu;
 
 const ACCEPTANCE_REQUIRES_TEST_RE =
-  /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|运行|执行|完成|补齐|新增|提供|附带)[^，。；\n]{0,12}?(?:全部|所有|相关|目标|回归)?(?:测试|单测|单元测试|集成测试|回归测试|端到端测试|typecheck|类型检查)|(?:测试|单测|单元测试|集成测试|回归测试|验收测试|typecheck|类型检查)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均|都)?(?:通过|全绿|成功|无报错|无失败|0\s*失败|报告|结果|输出|证据|用例)|(?:单元测试|集成测试|回归测试|typecheck|类型检查|测试报告|测试证据|测试用例)|\b(?:(?:unit|integration|regression|e2e|all)\s+)?tests?\s+(?:must\s+|should\s+|need\s+to\s+)?(?:pass(?:ing|ed)?|succeed|be\s+green|report|results?|output|evidence)\b|\b(?:pass|run)\s+(?:all\s+)?(?:(?:unit|integration|regression)\s+)?tests?\b|\b(?:pnpm|npm|yarn|vitest|jest|pytest|cargo)\s+test\b|\btypecheck\b)/iu;
+  /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|运行|执行|完成|补齐|新增|提供|附带)[^，。；\n]{0,12}?(?:全部|所有|相关|目标|回归)?(?:测试|单测|单元测试|集成测试|回归测试|端到端测试|typecheck|类型检查|静态检查|代码检查)|(?:测试|单测|单元测试|集成测试|回归测试|验收测试|typecheck|类型检查|静态检查|代码检查)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均|都)?(?:通过|全绿|成功|无报错|无失败|0\s*失败|报告|结果|输出|证据|用例)|(?:单元测试|集成测试|回归测试|typecheck|类型检查|静态检查|代码检查|测试报告|测试证据|测试用例)|\b(?:(?:unit|integration|regression|e2e|all)\s+)?tests?\s+(?:must\s+|should\s+|need\s+to\s+)?(?:pass(?:ing|ed)?|succeed|be\s+green|report|results?|output|evidence)\b|\b(?:pass|run)\s+(?:all\s+)?(?:(?:unit|integration|regression)\s+)?tests?\b|\b(?:pnpm|npm|yarn|vitest|jest|pytest|cargo)\s+test\b|\b(?:typecheck|eslint|biome|lint)\b)/iu;
 const ACCEPTANCE_NEGATED_TEST_RE =
-  /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
-const POSITIVE_TEST_EVIDENCE_RE =
-  /(?:单元测试|集成测试|回归测试|端到端测试|测试用例|测试|单测|断言|类型检查|代码检查|静态检查)(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿|无报错)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|断言|类型检查|代码检查)(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|tsc|eslint|biome|lint|tests?|specs?)\b(?!\s+(?:files?|suites?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded|clean|0\s+errors?|exit(?:\s+code)?\s*[:=]?\s*0)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?|assertions?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
+  /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查|静态检查|代码检查)|\b(?:no|without|skip)\s+(?:unit\s+)?(?:tests?|typecheck|lint)\b/iu;
+const NON_EXECUTION_TEST_APPROVAL_RE =
+  /(?:测试\s*(?:通知|消息|提醒|卡片|邮件|推送|申请|审批|审核|评审|立项|方案|计划|排期|环境|账号|权限|群|频道))|(?:通过|完成)(?:了)?\s*(?:审批|审核|评审|表决|立项|申请)/iu;
+const SPEC_REQUIRES_RUNTIME_TEST_RE =
+  /(?:单元测试|集成测试|回归测试|端到端测试|验收测试|单测|测试用例|测试套件|测试报告|测试证据|测试(?!通知|消息|提醒|申请|审批|审核|评审|环境|账号)|断言|\b(?:unit|integration|regression|e2e)[-_ ]?tests?\b|\b(?:tests?|specs?|assertions?|vitest|jest|pytest|mocha|ava|tap)\b|\b(?:cargo|go|pnpm|npm|yarn)\s+(?:[\w:-]+\s+)?test\b)/iu;
+const SPEC_REQUIRES_TYPECHECK_RE = /(?:类型检查|\b(?:typecheck|type[-_ ]check|tsc)\b)/iu;
+const SPEC_REQUIRES_LINT_RE = /(?:静态检查|代码检查|代码规范检查|\b(?:eslint|biome|prettier|lint(?:er|ing)?)\b)/iu;
+const POSITIVE_RUNTIME_TEST_EVIDENCE_RE =
+  /(?:(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|断言|测试(?!通知|消息|提醒|卡片|邮件|推送|申请|审批|审核|评审|立项|方案|计划|环境|账号|权限|数据|页面|群|频道|文件|套件))(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,24}?(?:通过|全绿|0\s*失败)(?!\s*(?:审批|审核|评审|申请|立项|表决))|(?:通过|跑通)(?:了)?(?!\s*(?:审批|审核|评审|申请))[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试用例|单测|断言|测试(?!通知|消息|提醒|申请|审批|审核|评审|环境|账号|文件|套件))(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|用例|断言)(?!通知|文件|套件)(?:全部|均|都)?通过|\b(?:vitest|jest|pytest|mocha|ava|tap|cargo\s+test|go\s+test|(?:pnpm|npm|yarn)\s+(?:(?:run|exec)\s+)?(?:[\w:-]+\s+)?test|tests?|specs?)\b(?!\s+(?:files?|suites?|notifications?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded|0\s+failed)\b|\b[1-9]\d*\s+(?:(?:unit|integration|regression|e2e)\s+)?(?:(?:tests?|specs?|suites?|assertions?|cases?)\s+)?passed\b|\bpassed,\s*0\s+failed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+)/iu;
+const POSITIVE_TYPECHECK_EVIDENCE_RE =
+  /(?:类型检查[^，。；\n未不没无非尚暂缺少待零]{0,24}?(?:通过|全绿|无报错|0\s*错误)|(?:通过|跑通|完成)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,14}?类型检查|\b(?:typecheck|type[-_ ]check|tsc)\b[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded|clean|0\s+errors?|ok\b|exit(?:\s+code)?\s*[:=]?\s*0)\b)/iu;
+const POSITIVE_LINT_EVIDENCE_RE =
+  /(?:(?:静态检查|代码检查|代码规范检查)[^，。；\n未不没无非尚暂缺少待零]{0,24}?(?:通过|全绿|无报错|0\s*错误)|(?:通过|跑通|完成)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,14}?(?:静态检查|代码检查|代码规范检查)|\b(?:eslint|biome|prettier|lint(?:er|ing)?)\b[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded|clean|0\s+errors?|ok\b|exit(?:\s+code)?\s*[:=]?\s*0)\b)/iu;
 
 const ACCEPTANCE_REQUIRES_BUILD_RE =
   /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|完成|执行|运行)[^，。；\n]{0,10}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|(?:构建|编译|打包)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均)?(?:通过|成功|无报错|正常|完成|证据|结果|日志)|\b(?:pass|run|complete)\s+(?:the\s+)?build\b|\bbuild\s+(?:must\s+|should\s+)?(?:pass(?:ing|ed)?|succeed(?:s|ed)?|complete|clean)\b|\b(?:pnpm|npm|yarn|cargo)\s+(?:run\s+)?build\b)/iu;
@@ -117,13 +127,19 @@ function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: str
 
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
   if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(sanitizeBenignZeroFailureTokens(scrubbed))) return false;
+  const spec = acceptanceRaw?.trim() ?? "";
+  const reqTypecheck = SPEC_REQUIRES_TYPECHECK_RE.test(spec), reqLint = SPEC_REQUIRES_LINT_RE.test(spec);
+  const reqRuntime = !spec || SPEC_REQUIRES_RUNTIME_TEST_RE.test(spec) || (!reqTypecheck && !reqLint);
   const withoutFileHeaders = stripFileAndSuiteSummarySegments(scrubbed);
-  const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
-  if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) {
-    return false;
+  if (reqRuntime) {
+    const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
+    if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) return false;
   }
   const clauses = extractValidEvidenceClauses(withoutFileHeaders, acceptanceRaw);
-  return clauses.some((c) => POSITIVE_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  const okRuntime = !reqRuntime || clauses.some((c) => !NON_EXECUTION_TEST_APPROVAL_RE.test(c) && POSITIVE_RUNTIME_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  const okTypecheck = !reqTypecheck || clauses.some((c) => POSITIVE_TYPECHECK_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  const okLint = !reqLint || clauses.some((c) => POSITIVE_LINT_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  return okRuntime && okTypecheck && okLint;
 }
 
 function hasVerifiedBuildEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
@@ -287,47 +303,25 @@ export function detectReviewRejectionGap(
 }
 
 export function adaptExternalCandidateReport(
-  run: Readonly<P.ExternalAgentRun>,
-  redact: (v: string) => string,
-  now: number,
-):
-  | { kind: "candidate_ready"; report: P.WorkerReportRecord }
-  | { kind: "unverified_blocked"; report: P.WorkerReportRecord; waitingDetail: string } {
+  run: Readonly<P.ExternalAgentRun>, redact: (v: string) => string, now: number,
+): { kind: "candidate_ready"; report: P.WorkerReportRecord } | { kind: "unverified_blocked"; report: P.WorkerReportRecord; waitingDetail: string } {
   const raw = typeof run.text === "string" ? redact(run.text).trim() : "";
   if (!raw || HEARTBEAT_ONLY_RE.test(raw) || run.uncertainReason) {
     const waitingDetail = "客户端已结束执行但未返回有效成果或验收报告，无法确认任务已完成。请先核查已有产物，再决定是否继续或重跑。";
-    return {
-      kind: "unverified_blocked",
-      waitingDetail,
-      report: { state: "blocked", summary: "客户端无显式报告且未返回有效成果文本，结果尚未核实。", question: waitingDetail, at: now },
-    };
+    return { kind: "unverified_blocked", waitingDetail, report: { state: "blocked", summary: "客户端无显式报告且未返回有效成果文本，结果尚未核实。", question: waitingDetail, at: now } };
   }
   if (detectReportVerificationGap(raw)?.status === "unverifiable") {
     const waitingDetail = "客户端返回内容表明无法确认工作已完成。请先核查已有产物，再决定是否继续或重跑。";
-    return {
-      kind: "unverified_blocked",
-      waitingDetail,
-      report: compact({ state: "blocked" as const, summary: raw.slice(0, 1200), deliverable: raw, question: waitingDetail, at: now }),
-    };
+    return { kind: "unverified_blocked", waitingDetail, report: compact({ state: "blocked" as const, summary: raw.slice(0, 1200), deliverable: raw, question: waitingDetail, at: now }) };
   }
-  return {
-    kind: "candidate_ready",
-    report: compact({ state: "ready" as const, summary: raw.slice(0, 1200), deliverable: raw, at: now }),
-  };
+  return { kind: "candidate_ready", report: compact({ state: "ready" as const, summary: raw.slice(0, 1200), deliverable: raw, at: now }) };
 }
 
 export function buildUnverifiedExitReport(
-  latest: Readonly<P.WorkerReportRecord> | undefined,
-  fallbackSummary: string | undefined,
-  now: number,
+  latest: Readonly<P.WorkerReportRecord> | undefined, fallbackSummary: string | undefined, now: number,
 ): { report: P.WorkerReportRecord; waitingDetail: string } {
-  const progressText = latest?.state === "progress" ? latest.summary.trim() : "";
-  const fallbackText = fallbackSummary?.trim() ?? "";
-  const note = progressText
-    ? `最后进度：${progressText.slice(0, 600)}`
-    : fallbackText
-      ? `退出摘要：${fallbackText.slice(0, 600)}`
-      : undefined;
+  const progressText = latest?.state === "progress" ? latest.summary.trim() : "", fallbackText = fallbackSummary?.trim() ?? "";
+  const note = progressText ? `最后进度：${progressText.slice(0, 600)}` : fallbackText ? `退出摘要：${fallbackText.slice(0, 600)}` : undefined;
   const waitingDetail = "后台任务已退出但未提交显式完成报告，无法确认工作已完成。请核查已有产物后再决定继续或重新派单。";
   return {
     waitingDetail,
@@ -335,10 +329,7 @@ export function buildUnverifiedExitReport(
       state: "blocked" as const,
       summary: note ? `执行结束但未提交验收报告（${note}）` : "执行结束但未提交验收报告，结果尚未核实。",
       deliverable: latest?.deliverable ?? (fallbackText || undefined),
-      attachments: latest?.attachments,
-      overflowAsset: latest?.overflowAsset,
-      question: waitingDetail,
-      at: now,
+      attachments: latest?.attachments, overflowAsset: latest?.overflowAsset, question: waitingDetail, at: now,
     }),
   };
 }
@@ -845,10 +836,10 @@ export function verifyCustomCriterionEvidence(
   const rawCorpus = evidenceTexts.map((t) => t.trim()).filter(Boolean).join("\n");
   if (!rawCorpus) return { status: "unverifiable", gap: `必需验收项 ${criterionId} 缺少可读证据文本。` };
   const scrubbed = stripHistoricalResolvedClauses(rawCorpus), spec = `${criterionId} ${criterionDescription ?? ""}`.trim();
-  const isTestSpec = (/\b(?:unit[-_ ]?tests?|e2e[-_ ]?tests?|integration[-_ ]?tests?|regression[-_ ]?tests?|tests?|specs?|vitest|jest|pytest|mocha|typecheck|tsc|eslint|biome|lint)\b|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试|单测|用例|断言|类型检查|代码检查)/iu.test(spec)) && !ACCEPTANCE_NEGATED_TEST_RE.test(spec);
+  const isTestSpec = (SPEC_REQUIRES_RUNTIME_TEST_RE.test(spec) || SPEC_REQUIRES_TYPECHECK_RE.test(spec) || SPEC_REQUIRES_LINT_RE.test(spec)) && !ACCEPTANCE_NEGATED_TEST_RE.test(spec);
   if (isTestSpec) {
     if (hasFailedTestEvidence(scrubbed)) return { status: "failed", gap: `验收项 ${criterionId} 关联证据包含失败测试或错误计数。` };
-    if (!hasVerifiedTestEvidence(scrubbed, criterionDescription || criterionId)) return { status: "unverifiable", gap: `验收项 ${criterionId} 要求测试或代码检查通过，但证据未包含真实通过结果。` };
+    if (!hasVerifiedTestEvidence(scrubbed, spec)) return { status: "unverifiable", gap: `验收项 ${criterionId} 要求测试或静态/类型检查通过，但证据未包含对应类别的真实通过结果。` };
   }
   const isBuildSpec = (/\b(?:build|compile|compilation|bundle)\b|(?:构建|编译|打包)/iu.test(spec)) && !ACCEPTANCE_NEGATED_BUILD_RE.test(spec);
   if (isBuildSpec) {
@@ -862,9 +853,10 @@ export function verifyCustomCriterionEvidence(
     return { status: "unverifiable", gap: `验收项 ${criterionId} 引用的证据内容与任务目标无关。` };
   }
   const ascii = [...new Set((spec.toLowerCase().match(/[a-z][a-z0-9]{2,}/g) ?? []).filter((t) => !CRIT_ID_STOPWORDS.has(t) && !/^p30\d$/.test(t) && !(isTestSpec && CRIT_TEST_TOKENS.has(t)) && !(isBuildSpec && CRIT_BUILD_TOKENS.has(t))))];
-  let cjkClean = spec.replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " ").replace(/(?:必须|需要|应当|应该|确保|务必|可验证|已验证|标准|条件|要求|提供|包含|附带|记录|内容|事项|步骤|波次|全部|所有)/gu, " ");
-  if (isTestSpec) cjkClean = cjkClean.replace(/(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试|单测|用例|断言|类型检查|代码检查)/gu, " ");
-  if (isBuildSpec) cjkClean = cjkClean.replace(/(?:构建|编译|打包)/gu, " ");
+  let cjkClean = spec;
+  if (isTestSpec) cjkClean = cjkClean.replace(/(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试套件|测试用例|测试|单测|用例|断言|类型检查|代码检查|代码规范检查|静态检查|静态分析|语法检查|格式检查)/gu, " ");
+  if (isBuildSpec) cjkClean = cjkClean.replace(/(?:生产构建|项目构建|全量构建|构建|编译|打包)/gu, " ");
+  cjkClean = cjkClean.replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " ").replace(/(?:必须|需要|应当|应该|确保|务必|可验证|已验证|标准|条件|要求|提供|包含|附带|记录|内容|事项|步骤|波次|全部|所有|通过|成功|完成|达成|达标|就绪|正常|无误|合规|干净|全绿|零错误|无错误|零失败)/gu, " ");
   const cjk: string[] = [];
   for (const run of cjkClean.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
     if (run.length <= 3) cjk.push(run);

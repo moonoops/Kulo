@@ -723,7 +723,7 @@ export function createOrchestratorToolsExtension(
       facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
       proposed_content: optStr("Optional full markdown for propose_relationship_evolution."),
       proposal_id: optStr("Proposal ID for confirm_relationship_evolution."),
-      expected_payload_hash: optStr("Required expected payloadHash for confirm_relationship_evolution."),
+      expected_payload_hash: optStr("Required expected payloadHash for confirm_relationship_evolution."), proposed_patch_hash: optStr("Alias of expected_payload_hash."),
       confirm_token: optStr("Required one-time confirmToken for confirm_relationship_evolution."),
     }),
     execute: async (a, api, ctx) => {
@@ -735,10 +735,12 @@ export function createOrchestratorToolsExtension(
         || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
       ) {
         if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
-        if (a.action === "confirm_relationship_evolution" && (!a.proposal_id?.trim() || !a.confirm_token?.trim() || !a.expected_payload_hash?.trim())) {
+        const effPayloadHash = a.expected_payload_hash?.trim() || a.proposed_patch_hash?.trim();
+        if (a.action === "confirm_relationship_evolution" && (!a.proposal_id?.trim() || !a.confirm_token?.trim() || !effPayloadHash)) {
           throw new KuloHttpError(403, "relationship_confirm_credentials_required", "confirm_relationship_evolution 必须提供非空 proposal_id、confirm_token 与 expected_payload_hash。");
         }
-        const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
+        const [turnInfo, stSnap] = await Promise.all([resolveLatestTurnUserEntry(cid, ctx), api.snapshot(KuloStateDoc, ctx)]);
+        const callerTopicId = stSnap?.conversationToTopic?.[String(cid)];
         const parseJsonField = <T>(raw: string | undefined, label: string): T | undefined => {
           if (!raw?.trim()) return undefined;
           try { return JSON.parse(raw) as T; } catch { throw new Error(`${label} JSON 格式无效。`); }
@@ -750,7 +752,7 @@ export function createOrchestratorToolsExtension(
           userEntryId: turnInfo && !turnInfo.automatic ? Number(turnInfo.entry.id) : undefined,
           subconsciousMode: a.subconscious_mode, subscriptionConsent: a.subscription_consent, backstageRole: a.backstage_role,
           candidateKey: a.candidate_key?.trim() || undefined, deliveryKey: a.delivery_key?.trim() || undefined,
-          publicationRef: a.publication_ref?.trim() || undefined, topicId: a.topic_id?.trim() || undefined,
+          publicationRef: a.publication_ref?.trim() || undefined, topicId: a.topic_id?.trim() || callerTopicId,
           projectId: a.project_id === "null" ? null : a.project_id?.trim() || undefined,
           goalId: a.goal_id?.trim() || undefined, ticketId: a.ticket_id?.trim() || undefined,
           wakeKey: a.wake_key?.trim() || undefined, cancel: a.cancel_wake,
@@ -765,7 +767,7 @@ export function createOrchestratorToolsExtension(
           resumeCheckBackDueAt: dueAt,
           facts: parseJsonField<SuperagentToolInput["facts"]>(a.facts_json, "facts_json"),
           proposedContent: a.proposed_content, summary: a.note?.trim() || a.goal?.trim() || undefined,
-          proposalId: a.proposal_id?.trim() || undefined, expectedPayloadHash: a.expected_payload_hash?.trim() || undefined,
+          proposalId: a.proposal_id?.trim() || undefined, expectedPayloadHash: effPayloadHash || undefined,
           confirmToken: a.confirm_token?.trim() || undefined,
         }), ctx);
       }

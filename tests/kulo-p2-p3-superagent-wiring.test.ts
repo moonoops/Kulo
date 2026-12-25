@@ -6,11 +6,12 @@ import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
 import { EXTERNAL_AGENT_NODE_CAPABILITIES } from "../packages/env/src/external-agents.js";
 import * as P from "@kulo/protocol";
 import { ActionConfirmationsDoc } from "../packages/hub/src/action-confirmations.js";
-import { AssistantDoc, createWatchRuleInDoc, setQuietHoursInDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { AssistantDoc, createWatchRuleInDoc, ensureAssistantState, setQuietHoursInDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
 import { BackstageBudgetDoc, observeAssistantConnectorEpochs } from "../packages/hub/src/backstage-review.js";
+import { LarkConnectorService } from "../packages/hub/src/connectors/lark-connector.js";
 import { checkBackstageReadyAndAuthorized, hasExplicitBackstageConfigIntent, inspectDirectBackstageGrant } from "../packages/hub/src/core/hub-superagent-wiring.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
-import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
+import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, proposeRelationshipEvolutionInTx, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
 import { agentSelection } from "../packages/hub/src/specialist-models.js";
@@ -1489,7 +1490,22 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     ambientStatusSpy.mockRestore();
 
     // Switch to authorized `kulo-provider` test model for end-to-end `P2-03 (#2, #1, #4)` wake execution tests:
+    // While `localOnly === true`, switching `ambientModel` to `kulo-provider` WITHOUT explicit user paid consent stays blocked (`backstage_local_only_unavailable`)!
     await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+    expect((await checkBackstageReadyAndAuthorized({ harness: hub.harness, ambientModel: hub.ambientModel, defaultProviderId: "openai" }))).toMatchObject({
+      ready: false, reason: "backstage_local_only_unavailable",
+    });
+    const allowPaidEid = await hub.harness.commit(async (tx) => {
+      const e = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { kuloContentVersion: 1, text: "同意开启后台审议并授权计费模型推理", attachments: [], requestId: "req-r8-grant-paid", createdAt: now + 2 },
+        model: [{ role: "user", content: "同意开启后台审议并授权计费模型推理", timestamp: now + 2 }],
+      });
+      return Number(e.id as EntryId);
+    }, BG);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: allowPaidEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now + 2,
+    });
 
     // --- (2) P2-03 (#2) & P2-03 (#1):
     //   - (#2) `syncQuietResumeTimer(false)` is called immediately after `admitted` commits BEFORE `evaluateWakeViaBackstageReview` model call resolves!
@@ -1676,6 +1692,479 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     await sendAndWait(hub, "取消冻结唤醒 pw-r8-board-cancel:1");
     expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r8-board-cancel:1"]).toBeUndefined();
     expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["pw-r8-board-cancel:1"]).toBeUndefined();
+
+    unsubUi();
+  });
+
+  it("9. R9 Gate 2-4 Astra Counterexamples (P2-01, P2-03, P3-02 #3, P3-04 & P3-06): historical paid grant revoked by local-only active/active+declined + baseUrl drift + plainJson overlay safety, 60,001ms lease expiry draft/attach_next recovery & leaseToken CAS fencing, fresh Lark 20s cache bypass, 3 kulo_task_board wake scope/intent/token isolations, and cross-turn kulo_task_board applying recovery with 2nd proposal", async () => {
+    let paidBackstageCalls = 0;
+    let nextBoardArgs: Record<string, unknown> | null = null;
+    let seenBoardCount = 0;
+    const lastBoardErrors: string[] = [];
+    const wakeReplies = new Map<string, () => Promise<Record<string, unknown>> | Record<string, unknown>>();
+
+    const fx = await createHubFixture({
+      prefix: "kulo-r9-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: async (req) => {
+        const full = JSON.stringify(req);
+        if (full.includes("无会话零工具幕后审议引擎") || full.includes("isolated zero-tool backstage review engine")) {
+          paidBackstageCalls++;
+          for (const [marker, fn] of wakeReplies.entries()) {
+            if (full.includes(marker)) return textTurn(JSON.stringify(await fn()));
+          }
+          return textTurn(JSON.stringify({ outcome: "silent_decided", disposition: "record", whyEvidence: "ok", whyDelivery: "noop" }));
+        }
+        if (nextBoardArgs) {
+          const toolsSet = collectContextTools(req);
+          if (!toolsSet.has("kulo_task_board")) return toolTurn("tool_search", { query: "kulo_task_board", limit: 4 });
+          const results = allToolResults(req, "kulo_task_board").slice(seenBoardCount);
+          if (results.length === 0) {
+            return toolTurn("kulo_task_board", nextBoardArgs);
+          }
+          seenBoardCount += results.length;
+          for (const r of results) {
+            if (r.isError) lastBoardErrors.push(toolResultText(r));
+          }
+          nextBoardArgs = null;
+          return textTurn("已执行任务看板操作");
+        }
+        return textTurn("OK");
+      },
+    });
+
+    const { hub } = fx;
+    vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    let onLarkLiveHook: (() => Promise<void>) | undefined;
+    const larkStatusCalls: Array<{ force?: boolean } | undefined> = [];
+    vi.spyOn(hub.larkConnector, "status").mockImplementation(async (opts) => {
+      larkStatusCalls.push(opts);
+      if (onLarkLiveHook) await onLarkLiveHook();
+      return { enabled: true, cliAvailable: true, profiles: [{ name: "ops", ready: true, default: true }], selectedProfiles: ["ops"] };
+    });
+
+    const rootCid = Number(hub.rootConversation.id), now = Date.now();
+    const emittedNotifs: Array<Record<string, unknown>> = [];
+    const unsubUi = hub.subscribe({ onNotification: (n) => emittedNotifs.push(n as unknown as Record<string, unknown>) });
+
+    const appendUserInConv = async (cid: number, text: string, reqId: string, ts: number) =>
+      hub.harness.commit(async (tx) => {
+        const e = await tx.appendEntry(KuloUserEntry, cid as ConversationId, {
+          data: { kuloContentVersion: 1, text, attachments: [], requestId: reqId, createdAt: ts },
+          model: [{ role: "user", content: text, timestamp: ts }],
+        });
+        return Number(e.id as EntryId);
+      }, BG);
+
+    // --- (1) P3-02 (#3): Real `LarkConnectorService.isProfileLive` bypasses the 20s `#cachedProfiles` cache! ---
+    let fakeLarkClock = 1_000_000;
+    let liveOpsReady = true;
+    const realLark = new LarkConnectorService({
+      executablePath: process.execPath,
+      now: () => fakeLarkClock,
+      persistedConfig: async () => ({ enabled: true, selectedProfiles: ["ops"] }),
+      saveConfig: async () => {},
+      redact: (s) => s,
+      onEvents: async () => {},
+    });
+    vi.spyOn(realLark, "listProfiles").mockImplementation(async () => [{ name: "ops", ready: liveOpsReady, default: true }]);
+    expect((await realLark.status()).profiles[0]?.ready).toBe(true);
+    // Flip CLI readiness 2 seconds later (`< 20_000 ms` cache TTL!): unforced `status()` sees cached `true`, `isProfileLive("ops")` probes fresh `false`!
+    fakeLarkClock += 2_000;
+    liveOpsReady = false;
+    expect((await realLark.status()).profiles[0]?.ready).toBe(true);
+    expect(await realLark.isProfileLive("ops")).toBe(false);
+    realLark.close();
+
+    // --- (2) P2-01: Historical paid grant + `"只使用本地模型，不计费"` (`active` AND `active + declined`) + `plainJson` overlay safety + `0` paid Main-Brain calls + `baseUrl` drift check! ---
+    await hub.harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      ensureAssistantState(asst);
+      asst.lark = { enabled: true, selectedProfiles: ["ops"] };
+      asst.spark = { enabled: true };
+    }, BG);
+
+    // Step 2a: Grant paid direct Main Brain, then switch to `shadow` (preserving historical grant) — verify `JSON.stringify` NEVER throws `Cannot use a settled overlay`!
+    const grantPaidEid1 = await appendUserInConv(rootCid, "同意开启后台审议并授权计费模型推理", "req-r9-grant-1", now + 1);
+    const grantedCfg1 = await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: grantPaidEid1,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now + 1,
+    });
+    expect(() => JSON.stringify(grantedCfg1)).not.toThrow();
+    const shadowEid1 = await appendUserInConv(rootCid, "暂停并切回后台审议影子模式", "req-r9-shadow-1", now + 2);
+    const shadowCfg1 = await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: shadowEid1,
+      subconsciousMode: "shadow", now: now + 2,
+    });
+    expect(() => JSON.stringify(shadowCfg1)).not.toThrow();
+    expect((await hub.harness.snapshot(BackstageBudgetDoc, BG))?.subscriptionGrant?.consent).toBe("granted");
+
+    // Step 2b: Configure running local background model (`local-managed`), user says `"请开启后台审议，只使用本地模型，不计费"` -> BOTH `{ subconsciousMode: "active" }` AND `{ subconsciousMode: "active", subscriptionConsent: "declined" }` succeed, `localOnly === true`, historical grants revoked, and `executeCoordinatorWake` makes `0` paid Main-Brain calls!
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).backgroundModel = {
+        mode: "local-managed", engine: "ollama", modelId: "qwen2.5:3b", consent: "granted", revision: 5,
+      };
+    }, BG);
+    const ambientStatusSpy = vi.spyOn(hub.ambientModel, "status").mockResolvedValue({
+      mode: "local-managed", engine: "ollama", modelId: "qwen2.5:3b", running: true, managed: true,
+    } as never);
+    let localZeroToolCalls = 0;
+    const localJsonSpy = vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockImplementation((async (opts: { beforeSend?: () => Promise<void>; onWireSend?: () => Promise<void> }) => {
+      await opts?.beforeSend?.();
+      await opts?.onWireSend?.();
+      localZeroToolCalls++;
+      return JSON.stringify({
+        outcome: "publish_requested", disposition: "deliver",
+        draftText: "R9 纯本地审议：压测绿灯，零计费通知。",
+        whyEvidence: "本地小模型核实飞书事件", whyDelivery: "命中单次关注规则",
+      });
+    }) as never);
+
+    const localOnlyR9Eid = await appendUserInConv(rootCid, "请开启后台审议，只使用本地模型，不计费", "req-r9-local-only", now + 3);
+    const localActive1 = await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: localOnlyR9Eid,
+      subconsciousMode: "active", now: now + 3,
+    });
+    expect(() => JSON.stringify(localActive1)).not.toThrow();
+    expect(localActive1).toMatchObject({ mode: "active" });
+
+    const localActiveDeclined = await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: localOnlyR9Eid,
+      subconsciousMode: "active", subscriptionConsent: "declined", now: now + 4,
+    });
+    expect(() => JSON.stringify(localActiveDeclined)).not.toThrow();
+    expect(localActiveDeclined).toMatchObject({ mode: "active", subscriptionGrant: expect.objectContaining({ consent: "declined" }) });
+    const budgetAfterLocalOnly = await hub.harness.snapshot(BackstageBudgetDoc, BG) as { localOnly?: boolean; subscriptionGrant?: { consent?: string }; directApiGrant?: { consent?: string } } | undefined;
+    expect(budgetAfterLocalOnly?.localOnly).toBe(true);
+    expect(budgetAfterLocalOnly?.subscriptionGrant?.consent).toBe("declined");
+    expect(budgetAfterLocalOnly?.directApiGrant?.consent).toBe("declined");
+
+    paidBackstageCalls = 0;
+    let localOnceRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      localOnceRule = createWatchRuleInDoc(await tx.doc(AssistantDoc), {
+        label: "R9纯本地告警", mode: "once", apps: ["lark"], keywords: ["R9_LOCAL_ONLY_WAKE"], targetTopicId: "root",
+      }, now + 5);
+    }, BG);
+    const localWakeBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r9-local-wake", streamId: "s-r9", sourceEpoch: "ep-1", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-r9-local-wake", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R9_LOCAL_ONLY_WAKE", body: "R9_LOCAL_ONLY_WAKE 绿灯", occurredAt: now + 5 }],
+    }, (s) => s, now + 5);
+    const localWakeEv = localWakeBatch.inserted[0]!;
+    const outLocalWake = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R9_LOCAL_ONLY_WAKE"), situationKey: "sit:R9_LOCAL_ONLY_WAKE",
+      title: "R9_LOCAL_ONLY_WAKE", summary: "R9_LOCAL_ONLY_WAKE 绿灯",
+      matchedRules: [localOnceRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r9-local"],
+      digest: { id: 91, createdAt: now + 5, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R9_LOCAL_ONLY_WAKE", eventIds: [localWakeEv.id], situationKey: "sit:R9_LOCAL_ONLY_WAKE" },
+      events: [localWakeEv],
+    });
+    expect(outLocalWake.status).toBe("woken");
+    expect(localZeroToolCalls).toBeGreaterThanOrEqual(1);
+    expect(paidBackstageCalls).toBe(0);
+    localJsonSpy.mockRestore();
+
+    // Step 2c: Same-name custom direct provider changing `baseUrl` invalidates `directApiGrant` immediately (`backstage_direct_binding_drifted`), NEVER masked by running local ambient model!
+    let prevRootAsst: P.TopicAssistant | undefined;
+    let prevKuloAgentAsst: P.TopicAssistant | undefined;
+    await hub.harness.commit(async (tx) => {
+      const [settings, st] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc)]);
+      settings.model.customProviders = [
+        { id: "corp-gw", name: "CorpGW", baseUrl: "https://gw-good.example.com/v1", api: "openai-completions", models: [{ id: "corp-gpt", name: "corp-gpt" }] } as never,
+      ];
+      prevRootAsst = st.topics?.root?.assistant;
+      prevKuloAgentAsst = st.workspaceAgents?.kulo?.assistant;
+      const corpAsst: P.TopicAssistant = { defaultProvider: "corp-gw", defaultModel: "corp-gpt", thinkingLevel: "off" };
+      if (st.topics?.root) st.topics.root.assistant = corpAsst;
+      if (st.workspaceAgents?.kulo) st.workspaceAgents.kulo.assistant = corpAsst;
+      settings.roles.kulo = corpAsst;
+    }, BG);
+    const grantCorpEid = await appendUserInConv(rootCid, "同意开启后台审议并授权使用当前直连模型计费推理", "req-r9-grant-corp", now + 6);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: grantCorpEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now + 6,
+    });
+    await hub.harness.commit(async (tx) => {
+      const settings = await tx.doc(KuloSettingsDoc);
+      settings.model.customProviders = [
+        { id: "corp-gw", name: "CorpGW", baseUrl: "https://gw-drifted.example.com/v1", api: "openai-completions", models: [{ id: "corp-gpt", name: "corp-gpt" }] } as never,
+      ];
+    }, BG);
+    const [stDrift, setDrift, asstDrift, budDrift] = await Promise.all([
+      hub.harness.snapshot(KuloStateDoc, BG), hub.harness.snapshot(KuloSettingsDoc, BG),
+      hub.harness.snapshot(AssistantDoc, BG), hub.harness.snapshot(BackstageBudgetDoc, BG),
+    ]);
+    const driftInspect = inspectDirectBackstageGrant(agentSelection(stDrift!, setDrift!, "kulo")!, setDrift, asstDrift, budDrift as never, "openai");
+    expect(driftInspect).toMatchObject({ authorized: false, reason: "backstage_direct_binding_drifted" });
+    expect(await checkBackstageReadyAndAuthorized({ harness: hub.harness, ambientModel: hub.ambientModel, defaultProviderId: "openai" })).toMatchObject({
+      ready: false, reason: "backstage_direct_binding_drifted",
+    });
+    ambientStatusSpy.mockRestore();
+
+    // Restore `openai / test-model` and re-grant paid backstage consent for `P2-03` tests:
+    await hub.harness.commit(async (tx) => {
+      const [settings, st] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc)]);
+      delete settings.roles.kulo;
+      delete settings.model.customProviders;
+      if (st.topics?.root) {
+        if (prevRootAsst) st.topics.root.assistant = prevRootAsst;
+        else delete st.topics.root.assistant;
+      }
+      if (st.workspaceAgents?.kulo) {
+        if (prevKuloAgentAsst) st.workspaceAgents.kulo.assistant = prevKuloAgentAsst;
+        else delete (st.workspaceAgents.kulo as { assistant?: P.TopicAssistant }).assistant;
+      }
+    }, BG);
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+    const restoreGrantEid = await appendUserInConv(rootCid, "同意开启后台审议并授权使用测试模型计费推理", "req-r9-restore-grant", now + 7);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: restoreGrantEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now + 7,
+    });
+
+    // --- (3) P2-03: 60,001ms lease expiry recovers persisted backstage draft (`deliver`) AND `attach_next`, rotating `leaseToken` to fence out the stalled original caller! ---
+    let leaseRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      leaseRule = createWatchRuleInDoc(await tx.doc(AssistantDoc), {
+        label: "R9租约超时恢复告警", mode: "once", apps: ["lark"], keywords: ["R9_LEASE_RECOVER"], targetTopicId: "root",
+      }, now + 10);
+    }, BG);
+    const leaseEvBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r9-lease", streamId: "s-r9", sourceEpoch: "ep-1", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-r9-lease", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R9_LEASE_RECOVER", body: "原始简短摘要", occurredAt: now + 10 }],
+    }, (s) => s, now + 10);
+    const leaseEv = leaseEvBatch.inserted[0]!;
+
+    let nowCursor = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowCursor);
+    wakeReplies.set("R9_LEASE_RECOVER", () => {
+      onLarkLiveHook = async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (!Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.draftText?.includes("R9 租约超时恢复正式草稿"))) return;
+        onLarkLiveHook = undefined;
+        // Advance clock by 60,001 ms while original caller is stalled in post-inference live source check, then run recovery reconciliation!
+        nowCursor += 60_001;
+        await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+      };
+      return {
+        outcome: "publish_requested", disposition: "deliver",
+        draftText: "R9 租约超时恢复正式草稿：金丝雀切流指标已全绿。",
+        whyEvidence: "飞书事件已核实", whyDelivery: "命中单次关注规则立即送达",
+      };
+    });
+
+    const pubsBeforeLease = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    const notifsBeforeLease = emittedNotifs.length;
+    const stalledCallerOut = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R9_LEASE_RECOVER"), situationKey: "sit:R9_LEASE_RECOVER",
+      title: "R9_LEASE_RECOVER", summary: "原始简短摘要",
+      matchedRules: [leaseRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r9-lease"],
+      digest: { id: 92, createdAt: now + 10, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R9_LEASE_RECOVER", eventIds: [leaseEv.id], situationKey: "sit:R9_LEASE_RECOVER" },
+      events: [leaseEv],
+    });
+    // Stalled original caller was fenced out by `leaseToken` CAS (`status: "skipped"`), while recovery handler published EXACTLY 1 `ContentPublicationEntry` & 1 draft notification!
+    expect(stalledCallerOut.status).toBe("skipped");
+    const pubsAfterLease = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is);
+    expect(pubsAfterLease).toHaveLength(pubsBeforeLease + 1);
+    expect(pubsAfterLease.at(-1)?.data.fallbackText).toBe("R9 租约超时恢复正式草稿：金丝雀切流指标已全绿。");
+    const recLease = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:R9_LEASE_RECOVER");
+    expect(recLease?.deliveryStatus).toBe("published");
+    expect(recLease?.outcomeReason).not.toBe("recovered_empty_output");
+    const leaseAlerts = emittedNotifs.slice(notifsBeforeLease).filter((n) => n.kind === "assistant_alert");
+    expect(leaseAlerts).toHaveLength(1);
+    expect(JSON.stringify(leaseAlerts[0])).toContain("R9 租约超时恢复正式草稿");
+
+    // Simulated restart / 60,001ms expiry recovery of `prepared + attach_next` (preserving supplementary Spark `eventIds` + `sourceEpochs`, 0 raw-summary notifications!):
+    const sparkRestartBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r9-sp-restart", streamId: "s-sp", sourceEpoch: "ep-sp", driverId: "spark-mail",
+      events: [{ nativeEventId: "ne-r9-sp-restart", eventVersion: "1", appId: "spark", appLabel: "Spark", title: "税务归档回执", body: "Spark 邮件：Q4 税务归档回执已入库", occurredAt: nowCursor }],
+    }, (s) => s, nowCursor);
+    const sparkRestartEvId = sparkRestartBatch.inserted[0]!.id;
+    await hub.assistantLedger.recordDigest({
+      createdAt: nowCursor, appId: "spark", appLabel: "Spark", category: "work", disposition: "archive", urgency: "low",
+      situationKey: "sit:r9-sp-tax", digest: "Q4 税务归档回执已入库", eventIds: [sparkRestartEvId],
+    }, (s) => s);
+    const larkRestartBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r9-lk-restart", streamId: "s-lk", sourceEpoch: "ep-lk", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-r9-lk-restart", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R9_ATTACH_RESTART", body: "核对 Q4 税务归档", occurredAt: nowCursor }],
+    }, (s) => s, nowCursor);
+    const larkRestartEv = larkRestartBatch.inserted[0]!;
+
+    let passIdxAttach = 0;
+    wakeReplies.set("R9_ATTACH_RESTART", () => {
+      passIdxAttach++;
+      if (passIdxAttach === 1) {
+        return { outcome: "needs_evidence", disposition: "record", whyEvidence: "查 Spark", whyDelivery: "待查", evidenceQuery: { query: "税务归档回执", sourceApps: ["spark"] } };
+      }
+      onLarkLiveHook = async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (!Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.draftText?.includes("R9 重启恢复顺带同步"))) return;
+        onLarkLiveHook = undefined;
+        nowCursor += 60_001;
+        await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+      };
+      return {
+        outcome: "prepared", disposition: "attach_next",
+        draftText: "R9 重启恢复顺带同步：Q4 税务归档回执已入库。",
+        whyEvidence: "Spark 邮件证实", whyDelivery: "下次顺带告知",
+      };
+    });
+    const notifsBeforeAttachRestart = emittedNotifs.length;
+    await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R9_ATTACH_RESTART"), situationKey: "sit:R9_ATTACH_RESTART",
+      title: "R9_ATTACH_RESTART", summary: "核对 Q4 税务归档",
+      matchedRules: [], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r9-attach-restart"],
+      digest: { id: 93, createdAt: nowCursor, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R9_ATTACH_RESTART", eventIds: [larkRestartEv.id], situationKey: "sit:R9_ATTACH_RESTART" },
+      events: [larkRestartEv],
+    });
+    expect(emittedNotifs.slice(notifsBeforeAttachRestart).filter((n) => n.kind === "assistant_alert")).toHaveLength(0);
+    const recoveredAttach = ((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? [])
+      .find((a) => a.summary.includes("R9 重启恢复顺带同步")) as { sourceEventIds?: string[]; sourceEpochs?: Record<string, string> } | undefined;
+    expect(recoveredAttach).toBeDefined();
+    expect(recoveredAttach?.sourceEventIds).toEqual(expect.arrayContaining([larkRestartEv.id, sparkRestartEvId]));
+    expect(recoveredAttach?.sourceEpochs?.["supp_auth:spark"]).toBeTruthy();
+    dateNowSpy.mockRestore();
+
+    //Verify `isSourceLive` queried `hub.larkConnector.status({ force: true })`!
+    larkStatusCalls.length = 0;
+    await hub.harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r9-force-probe", topicId: "root", conversationId: rootCid,
+      userWords: "实时探测飞书", assistantDistillation: "实时探测飞书", stopCondition: "完成", deliveryTarget: "root", now: Date.now(),
+    }), BG);
+    await hub._rt.superagent.handleTool({
+      action: "create_wave_plan", conversationId: rootCid, now: Date.now(), goalId: "goal-r9-force-probe",
+      authorizedSources: ["lark:ops"], waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "飞书", primarySource: "lark:ops" }] }],
+    });
+    expect(larkStatusCalls.some((c) => c?.force === true)).toBe(true);
+
+    // --- (4) P3-04: All 3 `kulo_task_board` execution cases (target-kind isolation + cross-kind single-consumption, non-root topic scope isolation, and question rejection on `cancel_frozen_wake`)! ---
+    const subConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const subTopicId = "topic-r9-sub";
+    const subTopicCid = Number(subConv.id);
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![subTopicId] = { id: subTopicId, conversationId: subTopicCid, title: "子话题测试", createdAt: Date.now(), updatedAt: Date.now() };
+      st.conversationToTopic[String(subTopicCid)] = subTopicId;
+    }, BG);
+
+    await hub.harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r9-freeze-1", topicId: "root", conversationId: rootCid,
+      userWords: "R9备份恢复目标一", assistantDistillation: "R9备份恢复目标一", stopCondition: "完成", deliveryTarget: "root", now: Date.now(),
+    }), BG);
+    await executeWorkHandoff(hub.harness, {
+      disposition: "wake_owner", key: "pw-r9-root-frozen", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "主话题普通冻结提醒", deferCallbacks: true, now: Date.now(),
+    }, BG);
+    await executeWorkHandoff(hub.harness, {
+      disposition: "wake_owner", key: "pw-r9-root-only", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "仅属主话题的冻结提醒", deferCallbacks: true, now: Date.now(),
+    }, BG);
+    await hub.harness.commit((tx) => freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: 25_000, now: Date.now() }), BG);
+
+    // Case 4a: User says `"请恢复全部冻结目标"` -> `kulo_task_board` (`reconfirm_restored_wake`) MUST reject (`confirm_target_kind_mismatch`) and leave `pw-r9-root-frozen:1` frozen!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = { action: "reconfirm_restored_wake", wake_key: "pw-r9-root-frozen:1" };
+    await sendAndWait(hub, "请恢复全部冻结目标");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-root-frozen:1"]).toBeDefined();
+
+    // And cross-kind reuse of a single user entry between `reconfirm_restored_wake` and `reconfirm_restored_goal` is rejected with `403`!
+    const crossConsumeEid = await appendUserInConv(rootCid, "确认恢复唤醒 pw-r9-root-frozen:1", "req-r9-cross-consume", Date.now());
+    await hub._rt.superagent.handleTool({
+      action: "reconfirm_restored_wake", conversationId: rootCid, userEntryId: crossConsumeEid, wakeKey: "pw-r9-root-frozen:1", now: Date.now(),
+    });
+    await expect(hub._rt.superagent.handleTool({
+      action: "reconfirm_restored_goal", conversationId: rootCid, userEntryId: crossConsumeEid, goalId: "goal-r9-freeze-1", now: Date.now(),
+    })).rejects.toMatchObject({ status: 403 });
+
+    // Case 4b: Non-root session (`subTopicId`, `subTopicCid`) saying `"请恢复本话题的冻结提醒"` CANNOT unfreeze `root`'s `pw-r9-root-only:1`!
+    const subTopicWakeEid = await appendUserInConv(subTopicCid, "请恢复本话题的冻结提醒", "req-r9-subtopic-wake", Date.now());
+    await expect(hub._rt.superagent.handleTool({
+      action: "reconfirm_restored_wake", conversationId: subTopicCid, topicId: subTopicId,
+      userEntryId: subTopicWakeEid, wakeKey: "pw-r9-root-only:1", now: Date.now(),
+    })).rejects.toMatchObject({ status: 403, code: "wake_scope_mismatch" });
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-root-only:1"]).toBeDefined();
+
+    // Case 4c: User asks `"今天星期几？"` -> `kulo_task_board` (`cancel_frozen_wake`) rejects with `403` and deletes `0` frozen wakes!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = { action: "cancel_frozen_wake", wake_key: "pw-r9-root-only:1" };
+    await sendAndWait(hub, "今天星期几？");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-root-only:1"]).toBeDefined();
+
+    // Cleanly unfreeze remaining frozen goal/wake before P3-06 tool test
+    const cleanupFreezeEid = await appendUserInConv(rootCid, "请恢复全部冻结目标", "req-r9-unfreeze-goals", Date.now());
+    for (const gid of Object.keys((await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals ?? {})) {
+      const g = (await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals[gid] as { backupFrozen?: boolean; status?: string } | undefined;
+      if (g?.backupFrozen && g.status === "paused") {
+        await hub._rt.superagent.handleTool({ action: "reconfirm_restored_goal", conversationId: rootCid, userEntryId: cleanupFreezeEid, goalId: gid, now: Date.now() });
+      }
+    }
+
+    // --- (5) P3-06: Production `kulo_task_board` (`confirm_relationship_evolution`) rejects `"我并未批准这条协作关系提案。"` (`403`) AND idempotently completes cross-turn `applying` Proposal A even when Proposal B is `pending_confirmation`! ---
+    const relInit = await hub.identityFiles.read("relationship.md");
+    const relBase = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n";
+    const relSaved = await hub.identityFiles.saveRelationship({ expected: relInit.version, content: relBase, summary: "init-r9-wiring" });
+    const propSeedEid = await appendUserInConv(rootCid, "把架构图先行习惯生成协作关系提案", "req-r9-prop-seed", Date.now());
+    const propA = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
+      conversationId: rootCid, proposedByEntryId: propSeedEid, currentContent: relBase,
+      expectedSha256: relSaved.version.sha256, directoryRevision: relSaved.version.directoryRevision,
+      summary: "架构评审先给模块边界图", facts: [{ text: "架构评审统一先给模块边界图再展开实现细节", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
+    }), BG);
+
+    // Negation `"我并未批准这条协作关系提案。"` via real `kulo_task_board` tool MUST reject with `403`!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = {
+      action: "confirm_relationship_evolution", proposal_id: propA.id,
+      confirm_token: propA.confirmToken, expected_payload_hash: propA.payloadHash,
+    };
+    await sendAndWait(hub, "我并未批准这条协作关系提案。");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect(lastBoardErrors[0]).not.toContain("unknown field");
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propA.id]?.status).toBe("pending_confirmation");
+
+    // Turn 1: User approves Proposal A (`E1`), disk `relationship.md` is written, post-disk commit fails leaving `propA.status === "applying"`!
+    const approveAEid = await appendUserInConv(rootCid, "确认同意应用这条协作关系提案", "req-r9-approve-a", Date.now());
+    const origSaveRel = hub.identityFiles.saveRelationship.bind(hub.identityFiles);
+    const origHarnessCommit = hub.harness.commit.bind(hub.harness);
+    let failPostSaveCommit = false;
+    const saveRelSpy = vi.spyOn(hub.identityFiles, "saveRelationship").mockImplementation((async (...a: Parameters<typeof origSaveRel>) => {
+      const s = await origSaveRel(...a);
+      failPostSaveCommit = true;
+      return s;
+    }) as typeof origSaveRel);
+    const commitFailSpy = vi.spyOn(hub.harness, "commit").mockImplementation(((fn: Parameters<typeof origHarnessCommit>[0], ctxArg?: Parameters<typeof origHarnessCommit>[1]) => {
+      if (failPostSaveCommit) {
+        failPostSaveCommit = false;
+        return Promise.reject(new Error("SQLITE_BUSY: post-save commit interrupted"));
+      }
+      return origHarnessCommit(fn, ctxArg);
+    }) as typeof hub.harness.commit);
+    await expect(hub._rt.superagent.handleTool({
+      action: "confirm_relationship_evolution", conversationId: rootCid, userEntryId: approveAEid,
+      proposalId: propA.id, confirmToken: propA.confirmToken, expectedPayloadHash: propA.payloadHash, now: Date.now(),
+    })).rejects.toThrow("SQLITE_BUSY");
+    saveRelSpy.mockRestore();
+    commitFailSpy.mockRestore();
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propA.id]?.status).toBe("applying");
+
+    // Turn 2: Create 2nd pending Proposal B, then user sends a new turn `"请继续完成刚才未完成的写入"` and real `kulo_task_board` (`confirm_relationship_evolution`) retries Proposal A -> settles Proposal A to `"applied"` (`200`) while Proposal B stays `"pending_confirmation"`!
+    const diskAfterA = await hub.identityFiles.read("relationship.md");
+    const propB = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
+      conversationId: rootCid, proposedByEntryId: approveAEid, currentContent: diskAfterA.content,
+      expectedSha256: diskAfterA.version.sha256, directoryRevision: diskAfterA.version.directoryRevision,
+      summary: "周五下午收口阻塞项", facts: [{ text: "每周五下午优先收口跨团队阻塞项", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
+    }), BG);
+    expect(propB.status).toBe("pending_confirmation");
+
+    lastBoardErrors.length = 0;
+    nextBoardArgs = {
+      action: "confirm_relationship_evolution", proposal_id: propA.id,
+      confirm_token: propA.confirmToken, proposed_patch_hash: propA.payloadHash,
+    };
+    await sendAndWait(hub, "请继续完成刚才未完成的写入");
+    expect(lastBoardErrors).toEqual([]);
+    const propsAfterTurn2 = (await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals;
+    expect(propsAfterTurn2?.[propA.id]?.status).toBe("applied");
+    expect(propsAfterTurn2?.[propB.id]?.status).toBe("pending_confirmation");
 
     unsubUi();
   });

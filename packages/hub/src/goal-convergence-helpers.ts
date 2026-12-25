@@ -1,155 +1,37 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import { defineDoc, UserEntry, type ConversationId, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { UserEntry, type EntryId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
-import type { ChatAttachment, IdentitySaved, VerificationReceipt } from "@kulo/protocol";
-import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
+import type { ChatAttachment, VerificationReceipt } from "@kulo/protocol";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { AssistantDoc, isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { DeliveryReceiptDoc, deliveryReceiptKey } from "./delivery-receipts.js";
+import {
+  BACKUP_RESTORE_PAUSE_REASON, CONNECTOR_QUALIFIER_RE, CONTINUITY_DIGEST_VERSION, CONTINUITY_HIGHWATER_FILENAME,
+  GoalConvergenceDoc, normConnectorFamily, parseContinuityTicketRef, REJECT_CONFIRM_RE,
+  type ContinuityHighwaterBeacon, type ExecutedGoalWaveStep, type FreezableCheckBackRecord,
+  type FreezableGoalRecord, type FreezableWorkContinuityState, type GoalConvergenceDurableState,
+  type GoalWave, type GoalWavePlan, type GoalWaveStep, type WaveStepAttemptOutcome,
+} from "./goal-convergence-effects.js";
 import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
 import { computeWorkTargetAuthEpoch, extractUserEntryPlainText, isAutomaticScheduleTurnEntry, scheduleAuthorityDenied } from "./schedule-authority.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
-import { canAgentFollowOrControlTicketInDocs, cloneContinuity as clone, ensureWorkContinuityState, extractReferencedTicketIds, normalizeContinuityTicketId, reqContinuityText, WorkContinuityDoc, type CheckBackRecord, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
-import { directMemberOfTopic, ensureWorkHandoffState, isSelfOwnerTransferredGrant, isWorkGrantLiveInDocs, lookupGrantAlias, WorkHandoffDoc, type PendingOwnerWakeRecord, type WorkHandoffDurableState } from "./work-handoff.js";
-import { computeDeliverableRevision, evaluateWorkVerification, formatBoundEvidenceRef, isReservedBuiltinCriterionId, isVerificationAcceptedForCurrentTicket, verifyCustomCriterionEvidence, type RequiredVerificationCriterionInput, type VerificationContentSourceKind } from "./work-verification.js";
+import { canAgentFollowOrControlTicketInDocs, ensureWorkContinuityState, extractReferencedTicketIds, normalizeContinuityTicketId, reqContinuityText, WorkContinuityDoc, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
+import { directMemberOfTopic, ensureWorkHandoffState, isGoalWorkAuthorityLiveInDocs, isSelfOwnerTransferredGrant, isWorkGrantLiveInDocs, lookupGrantAlias, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
+import { computeDeliverableRevision, evaluateWorkVerification, formatBoundEvidenceRef, isReservedBuiltinCriterionId, isVerificationAcceptedForCurrentTicket, verifyCustomCriterionEvidence, type RequiredVerificationCriterionInput } from "./work-verification.js";
 
-export const CONTINUITY_HIGHWATER_FILENAME = "continuity-highwater.json" as const;
-export const CONTINUITY_DIGEST_VERSION = 2 as const;
-export const BACKUP_RESTORE_PAUSE_REASON = "检测到旧备份恢复，已冻结历史自动任务，请重新确认授权" as const;
-export const MAX_STEP_AUTO_RETRIES = 1, NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD = 2;
-
-export type DispatchPhase = "not_sent" | "dispatch_started";
-export type GoalWaveStepStatus = "pending" | "in_flight" | "rework_pending" | "reconcile_required" | "accepted" | "failed" | "blocked" | "paused";
-export type GoalWaveStatus = "pending" | "running" | "paused" | "blocked" | "completed";
-export type GoalWavePlanStatus = "active" | "paused" | "blocked" | "completed" | "cancelled";
-export type CircuitBreakerTriggerKind = "consecutive_no_progress" | "chain_retry_exhausted" | "auth_expired" | "unknown_external_effect";
-export type ExternalEffectLedgerStatus = "in_flight" | "reconcile_required" | "applied" | "not_applied";
-export type WaveStepAttemptOutcome = "in_flight" | "accepted" | "rework" | "failed" | "circuit_broken" | "reconcile_required" | "interrupted_reset" | "not_sent_reset" | "stale_generation" | "backup_frozen_reset";
-
-export interface WaveStepAttemptRecord { attemptNumber: number; generation: number; reservationId: string; activeSource: string; dispatchPhase?: DispatchPhase; reservedAt: number; settledAt?: number; outcome: WaveStepAttemptOutcome }
-export interface InFlightWaveStep {
-  reservationId: string; reservedGeneration: number; reservedAuthEpoch: string; reservedBreakerEpoch?: number;
-  reservedPlanRevision?: number; activeSource: string; attemptNumber: number; externalEffectKey?: string;
-  expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
-  dispatchPhase?: DispatchPhase; effectVerified?: boolean; reservedAt: number;
-}
-export interface GoalWaveStep {
-  id: string; title: string; required: boolean; primarySource: string; authorizedFallbackSources: string[]; activeSource: string; triedSources: string[];
-  ticketId?: string; ticketRunEpoch?: number; evidenceIds?: string[]; assetIds?: string[]; acceptanceText?: string; requiredCriteriaIds: string[];
-  externalEffectKey?: string; expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
-  status: GoalWaveStepStatus; attemptCount: number; reworkCount: number; recoveryCount: number;
-  attemptHistory?: WaveStepAttemptRecord[]; inFlight?: InFlightWaveStep; latestReceipt?: VerificationReceipt;
-  deliverableRevision?: string; assetId?: string; checkpointSummary?: string; verifiedEvidenceRefs: string[]; lastError?: string;
-}
-export interface GoalWave { id: string; index: number; title: string; dependsOn: string[]; status: GoalWaveStatus; waveSteps: GoalWaveStep[] }
-export interface GoalCircuitBreakerState {
-  triggered: true; triggerKind: CircuitBreakerTriggerKind; reason: string; waveId: string; stepId: string;
-  missingPrerequisite: string; consecutiveNoProgress: number; triggeredAt: number; notifiedOnce: true; blockedDeliveryKey: string;
-}
-export interface GoalProgressSnapshot { passedRequiredCriteria: string[]; verifiedEvidenceKeys: string[]; verifiedDeliverableFingerprints: string[]; activeBlockers: string[] }
-export interface GoalWavePlan {
-  goalId: string; planRevision: number; breakerEpoch?: number; authorizedSources: string[]; pinnedTicketRunEpochs?: Record<string, number>;
-  activeReservations?: Record<string, InFlightWaveStep>;
-  backupFrozen?: boolean; currentWaveIndex: number; waves: GoalWave[]; status: GoalWavePlanStatus; pauseReason?: string;
-  circuitBreakerReason?: string; circuitBreaker?: GoalCircuitBreakerState; progressSnapshot: GoalProgressSnapshot;
-  reconfirmedByEntryId?: number; createdAt: number; updatedAt: number;
-}
-export interface ExternalEffectLedgerRecord {
-  externalEffectKey: string; goalId: string; goalGeneration?: number; goalAuthEpoch?: string; planRevision: number; waveId: string; stepId: string;
-  reservationId: string; reservedGeneration: number; reservedAuthEpoch: string; activeSource?: string; source: string;
-  expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
-  ticketId?: string; ticketRunEpoch?: number; topicId?: string; conversationId?: number; dispatchPhase?: DispatchPhase;
-  status: ExternalEffectLedgerStatus; verifiedSummary?: string; verifiedAssetId?: string; lastReason?: string; createdAt: number; updatedAt: number;
-}
-export interface ReservedGoalWaveStep {
-  goalId: string; waveId: string; stepId: string; planRevision: number; authorizedSources: string[]; authorizedFallbackSources: string[];
-  requiredCriteriaIds: string[]; acceptanceText?: string; stepEvidenceIds?: string[]; stepAssetIds?: string[];
-  stepTicketId?: string; goalTicketId?: string; reservation: InFlightWaveStep;
-}
-export interface StepRunnerOutput {
-  state?: "ready" | "failed" | "blocked"; summary: string; deliverable?: string; sourceUnavailable?: boolean; requestedFallbackSource?: string;
-  effectVerified?: boolean; pendingEffects?: readonly string[];
-  criteria?: ReadonlyArray<{ id: string; result: P.VerificationCriterionStatus; evidenceIds?: readonly string[]; evidenceRefs?: readonly string[]; gap?: string }>;
-}
-export interface ExecutedGoalWaveStep {
-  reserved: ReservedGoalWaveStep; usedSource: string; triedSources: string[]; state: "ready" | "failed" | "blocked";
-  checkpointSummary: string; deliverableText?: string; assetId?: string; effectVerified?: boolean; effectAttempted?: boolean; preRunnerAbort?: boolean; authExpired?: boolean;
-  pendingEffects: string[]; delegationInjectionIgnored: boolean; criteria: Array<RequiredVerificationCriterionInput & { rawEvidenceIds?: string[] }>;
-  logicalEvidenceKeys: string[]; error?: string;
-}
-export interface RelationshipFactInput { id?: string; text: string; epistemic: "confirmed" | "inferred"; sourceKind?: VerificationContentSourceKind; privateHealth?: boolean }
-export interface RelationshipEvolutionProposal {
-  id: string; conversationId: number; topicId: string; status: "pending_confirmation" | "applying" | "applied" | "rejected";
-  proposedByEntryId: number; minConfirmEntryId: number; expectedSha256: string | null; expectedRelationshipSha256: string | null; directoryRevision: number;
-  baseContent: string; proposedContent: string; targetSha256?: string; renderedTargetContent?: string; applyingByEntryId?: number; lastSavedReceipt?: IdentitySaved;
-  unifiedDiff: string; summary: string; confirmedFactRefs: string[]; payloadHash: string;
-  confirmToken?: string; confirmedByEntryId?: number; appliedAt?: number; createdAt: number; updatedAt: number;
-}
-export interface ContinuityHighwaterBeacon { maxEpoch: number; lastStateDigest: string; digestVersion?: number; updatedAt?: number }
-export interface ConsumedGoalReconfirmRecord { goalId?: string; goalIds: string[]; allowBatchAll: boolean; freezeEpoch?: number; restoredGeneration?: number }
-export interface GoalConvergenceDurableState {
-  revision: number; committedEpoch: number; backupFrozen?: boolean; backupFreezeReason?: string; unverifiedReplica?: boolean; lastFrozenReplicaToken?: string;
-  frozenAfterEntryIdByConv?: Record<string, number>; reconfirmedGoalIds?: Record<string, number>;
-  frozenPendingWakes?: Record<string, PendingOwnerWakeRecord & { backupFrozen?: boolean }>;
-  consumedGoalReconfirmEntries?: Record<string, ConsumedGoalReconfirmRecord>;
-  consumedConfirmEntryIds?: Record<string, string>;
-  consumedRelationshipConfirmEntries?: Record<string, string>;
-  plans: Record<string, GoalWavePlan>; externalEffects: Record<string, ExternalEffectLedgerRecord>;
-  relationshipProposals: Record<string, RelationshipEvolutionProposal>;
-}
-export type ExternalEffectVerificationOutcome =
-  | { status: "applied"; summary?: string; deliverable?: string; assetId?: string; criteria?: ReadonlyArray<{ id: string; result: P.VerificationCriterionStatus; evidenceIds?: readonly string[]; evidenceRefs?: readonly string[]; gap?: string }> }
-  | { status: "not_applied" }
-  | { status: "unknown"; reason?: string };
-
-export type FreezableGoalRecord = GoalRecord & {
-  backupFrozen?: boolean; frozenAfterEntryId?: number; frozenAtGeneration?: number;
-  frozenReason?: string; frozenHighwaterEpoch?: number; reconfirmedByEntryId?: number;
-};
-export type FreezableCheckBackRecord = CheckBackRecord & { backupFrozen?: boolean; frozenAfterEntryId?: number };
-export type FreezableWorkContinuityState = WorkContinuityDurableState & { backupRestoreFrozen?: boolean; mutationEpoch?: number };
-
-export const GoalConvergenceDoc = defineDoc<GoalConvergenceDurableState & JsonObject>({
-  kind: "kulo.goal_convergence", version: 1, scope: "session", checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
-  initial: () => ({ revision: 0, committedEpoch: 0, plans: {}, externalEffects: {}, relationshipProposals: {} }) as unknown as GoalConvergenceDurableState & JsonObject,
-});
+export * from "./goal-convergence-effects.js";
 
 export const sha256Hex = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 export const mkStepAttachment = (assetId: string, stepId: string, size = 1): ChatAttachment =>
   ({ id: assetId, name: `${stepId}.md`, mimeType: "text/markdown", size, kind: "file", url: `/api/uploads/${assetId}` });
-
-export const REJECT_CONFIRM_RE = /^(?:拒绝|不同意|不确认|取消|不要|别改|算了|暂不|no\b|reject\b|cancel\b|decline\b)/iu;
-export const NON_EFFECT_DELIVERY_ACTIONS = new Set([
-  "chat.send", "chat.abort", "chat.retry",
-  "assistant.event", "assistant.item_action", "assistant.dismiss", "assistant.snooze", "assistant.acknowledge",
-  "ui.card_submit", "ui.action", "proactive.notification",
-  "ticket.steer", "ticket.retry", "ticket.stop", "ticket.close", "ticket.resume_override",
-  "schedule.stop", "schedule.delete",
-]);
-const CONNECTOR_QUALIFIER_RE = /^(?:lark|spark|spark-mail|home-assistant|ha|apple-health|github|slack|docs|env|device)(?::|$)/i;
-export const normConnectorFamily = (raw: string | undefined): string => {
-  const low = raw?.trim().toLowerCase() ?? "";
-  return low === "spark-mail" ? "spark" : low === "ha" ? "home-assistant" : low;
-};
-
-export function parseContinuityTicketRef(raw: string | undefined): { ticketId: string; declaredRunEpoch?: number } | null {
-  const trimmed = raw?.trim();
-  if (!trimmed) return null;
-  const body = trimmed.replace(/^ticket:/i, "").trim();
-  if (!body) return null;
-  if (!body.includes(":")) return { ticketId: body };
-  const m = /^([^:]+):e([1-9]\d*)$/i.exec(body);
-  return m ? { ticketId: m[1]!.trim(), declaredRunEpoch: Number(m[2]) } : null;
-}
 
 export function isTicketBoundToAnotherStepInPlan(
   plan: Readonly<GoalWavePlan> | undefined, ticketId: string, currentStepId?: string, currentWaveId?: string,
@@ -161,58 +43,124 @@ export function isTicketBoundToAnotherStepInPlan(
   }));
 }
 
+function isModelOrDigestAccountRef(rawVal: string, hasExecutorModelClient: boolean): boolean {
+  const trimmed = rawVal.trim();
+  if (!trimmed) return true;
+  const stripped = trimmed.replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
+  if (CONNECTOR_QUALIFIER_RE.test(stripped)) return false;
+  if (hasExecutorModelClient) return true;
+  return /^[0-9a-f]{16,128}$/i.test(trimmed)
+    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)
+    || /^(?:openai|openai-codex|codex|anthropic|claude|google|gemini|antigravity|opencode|pi|cursor|windsurf|ollama|omlx|vllm|openrouter|deepseek|qwen|xai|mistral|acp|member|ext|del|delegation|sha256|fp|hash|tok|sess|key|sub|uid|usr|org)(?:[:/_-]|$)/i.test(trimmed)
+    || /^acct[_-]/i.test(trimmed)
+    || /[@/\s=]/.test(trimmed);
+}
+
 export function isTicketCompatibleWithStepSource(
-  tk: Readonly<P.TicketRecord>, stepSource: string | undefined, goal: Readonly<GoalRecord>,
+  tk: Readonly<P.TicketRecord>, stepSource: string | undefined, goal?: Readonly<GoalRecord>,
   plan?: Readonly<GoalWavePlan>, currentStepId?: string, currentWaveId?: string,
+  asstDoc?: Readonly<Pick<AssistantDurableState, "lark" | "mutedApps">>,
 ): boolean {
   if (isTicketBoundToAnotherStepInPlan(plan, tk.id, currentStepId, currentWaveId)) return false;
-  if (tk.projectId && goal.projectId && tk.projectId !== goal.projectId) return false;
+  if (tk.projectId && goal?.projectId && tk.projectId !== goal.projectId) return false;
   const srcLow = stepSource?.trim().toLowerCase() ?? "";
   if (!srcLow) return true;
   const [rawFam, ...restParts] = srcLow.split(":");
   const stepFam = normConnectorFamily(rawFam), stepAcct = restParts.join(":").trim() || undefined;
-  const knownPlanAccounts = new Set<string>();
+  const knownStepFamAccounts = new Set<string>(), otherFamAccounts = new Set<string>();
+  let planHasBroadStepFam = false;
   for (const asrc of plan?.authorizedSources ?? []) {
-    const idx = asrc.indexOf(":");
-    if (idx > 0 && idx < asrc.length - 1) knownPlanAccounts.add(asrc.slice(idx + 1).trim().toLowerCase());
+    const low = asrc.trim().toLowerCase(), idx = low.indexOf(":");
+    const fam = normConnectorFamily(idx > 0 ? low.slice(0, idx) : low);
+    const acct = idx > 0 && idx < low.length - 1 ? low.slice(idx + 1).trim() : "";
+    if (fam === stepFam) {
+      if (acct) knownStepFamAccounts.add(acct); else planHasBroadStepFam = true;
+    } else if (acct) otherFamAccounts.add(acct);
   }
-  const matchesQualifier = (rawVal: string, forceAccountField: boolean): boolean | undefined => {
-    const trimmed = rawVal.trim();
-    if (!trimmed || trimmed.toLowerCase() === "local") return undefined;
-    const hasAcctPrefix = /^(?:account|profile|acct):/i.test(trimmed);
-    const body = trimmed.replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
-    if (!body) return undefined;
-    if (CONNECTOR_QUALIFIER_RE.test(body)) {
-      const [qf, ...qr] = body.split(":"), qAcct = qr.join(":").trim();
-      if (normConnectorFamily(qf) !== stepFam) return false;
-      if (stepAcct) return qAcct === stepAcct || qAcct.startsWith(`${stepAcct}:`);
-      return !qAcct || !knownPlanAccounts.has(qAcct) || Boolean(plan?.authorizedSources.includes(`${qf}:${qAcct}`));
-    }
-    if (forceAccountField || hasAcctPrefix || knownPlanAccounts.has(body)) {
-      if (stepAcct) return body === stepAcct || body.startsWith(`${stepAcct}:`);
-      const belongsToOtherFam = (plan?.authorizedSources ?? []).some((a) => {
-        const [af, ...ar] = a.toLowerCase().split(":");
-        return ar.join(":") === body && normConnectorFamily(af) !== stepFam;
-      });
-      return !belongsToOtherFam;
-    }
-    return undefined;
+  const liveLarkProfiles = stepFam === "lark" && Array.isArray(asstDoc?.lark?.selectedProfiles) && asstDoc.lark.selectedProfiles.length > 0
+    ? new Set(asstDoc.lark.selectedProfiles.map((p) => p.trim().toLowerCase()).filter(Boolean))
+    : undefined;
+
+  const constraints: Array<Set<string>> = [];
+  if (stepAcct) constraints.push(new Set([stepAcct]));
+  if (!planHasBroadStepFam && knownStepFamAccounts.size > 0) constraints.push(new Set(knownStepFamAccounts));
+  if (liveLarkProfiles && liveLarkProfiles.size > 0) constraints.push(liveLarkProfiles);
+
+  const parseExplicitConnector = (rawVal: string): { fam: string; acct?: string } | undefined => {
+    const body = rawVal.trim().replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
+    if (!body || !CONNECTOR_QUALIFIER_RE.test(body)) return undefined;
+    const [qf, ...qr] = body.split(":"), qAcct = qr.join(":").trim() || undefined;
+    return { fam: normConnectorFamily(qf), acct: qAcct };
   };
+
   const extTk = tk as Readonly<P.TicketRecord & { sourceApp?: string; accountRef?: string }>;
-  const singleChecks = [
-    [tk.delegation?.executor?.accountRef, true],
-    [extTk.accountRef, true],
-    [extTk.sourceApp, true],
-    [tk.scope, false],
-    [tk.delegation?.executor?.bindingKey, false],
-  ] as const;
-  for (const [val, isAcct] of singleChecks) {
-    if (!val?.trim()) continue;
-    const verdict = matchesQualifier(val, isAcct);
-    if (verdict === false) return false;
+  if (extTk.sourceApp?.trim() && extTk.sourceApp.trim().toLowerCase() !== "local") {
+    const p = parseExplicitConnector(extTk.sourceApp);
+    if (!p || p.fam !== stepFam) return false;
+    if (p.acct) constraints.push(new Set([p.acct]));
   }
-  const connVerdicts = (tk.connectionIds ?? []).map((c) => matchesQualifier(c, false)).filter((v): v is boolean => v !== undefined);
-  if (connVerdicts.length > 0 && !connVerdicts.some(Boolean)) return false;
+  if (tk.connectionIds?.length) {
+    const parsedConns = tk.connectionIds.map(parseExplicitConnector).filter((x): x is { fam: string; acct?: string } => Boolean(x));
+    const sameFam = parsedConns.filter((c) => c.fam === stepFam);
+    if (parsedConns.length > 0 && sameFam.length === 0) return false;
+    if (sameFam.length > 0 && !sameFam.some((c) => !c.acct)) {
+      constraints.push(new Set(sameFam.map((c) => c.acct!)));
+    }
+  }
+  const addAccountConstraint = (rawVal: string | undefined, hasModelClient: boolean): boolean => {
+    const trimmed = rawVal?.trim();
+    if (!trimmed || trimmed.toLowerCase() === "local") return true;
+    const p = parseExplicitConnector(trimmed);
+    if (p) {
+      if (p.fam !== stepFam) return false;
+      if (p.acct) constraints.push(new Set([p.acct]));
+      return true;
+    }
+    if (isModelOrDigestAccountRef(trimmed, hasModelClient)) return true;
+    const body = trimmed.replace(/^(?:account|profile):/i, "").trim().toLowerCase();
+    if (!body) return true;
+    if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return false;
+    constraints.push(new Set([body]));
+    return true;
+  };
+  if (!addAccountConstraint(extTk.accountRef, false)) return false;
+  const hasExecModelClient = Boolean(tk.externalExecution?.clientId || tk.delegation?.executor?.clientId || tk.delegation?.executor?.modelId || tk.memberExecution);
+  if (!addAccountConstraint(tk.delegation?.executor?.accountRef, hasExecModelClient)) return false;
+
+  if (tk.scope?.trim() && tk.scope.trim().toLowerCase() !== "local") {
+    const trimmedScope = tk.scope.trim(), hasAcctPrefix = /^(?:account|profile):/i.test(trimmedScope);
+    const p = parseExplicitConnector(trimmedScope);
+    if (p) {
+      if (p.fam !== stepFam) return false;
+      if (p.acct) constraints.push(new Set([p.acct]));
+    } else {
+      const body = trimmedScope.replace(/^(?:account|profile):/i, "").trim().toLowerCase();
+      if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return false;
+      const isBareConnectorProfile = !tk.workspaceDir && !tk.projectId && !tk.externalExecution && !tk.memberExecution
+        && /^[a-z][a-z0-9._-]{1,31}$/i.test(body)
+        && !["all", "root", "main", "none", "read_only", "staged", "direct"].includes(body);
+      if (body && (hasAcctPrefix || knownStepFamAccounts.has(body) || Boolean(liveLarkProfiles?.has(body)) || isBareConnectorProfile)) {
+        constraints.push(new Set([body]));
+      }
+    }
+  }
+  if (tk.delegation?.executor?.bindingKey?.trim()) {
+    const p = parseExplicitConnector(tk.delegation.executor.bindingKey);
+    if (p) {
+      if (p.fam !== stepFam) return false;
+      if (p.acct) constraints.push(new Set([p.acct]));
+    }
+  }
+
+  if (constraints.length > 0) {
+    const acctMatches = (a: string, b: string) => a === b || a.startsWith(`${b}:`) || b.startsWith(`${a}:`);
+    let inter = [...constraints[0]!];
+    for (let i = 1; i < constraints.length; i++) {
+      const next = [...constraints[i]!];
+      inter = inter.filter((a) => next.some((b) => acctMatches(a, b)));
+      if (inter.length === 0) return false;
+    }
+  }
   return true;
 }
 
@@ -292,12 +240,7 @@ export function evaluateStepAcceptance(opts: {
   };
   const checkCritContent = (cid: string, c?: RequiredVerificationCriterionInput & { rawEvidenceIds?: readonly string[] }) => {
     const backing = opts.evidenceTextById
-      ? [
-          ...resolveRefTexts(c?.rawEvidenceIds ?? []),
-          ...stepRefTexts,
-          ...(opts.assetId ? resolveRefTexts([opts.assetId]) : []),
-          ...(opts.evidenceTexts ?? []),
-        ]
+      ? [...resolveRefTexts(c?.rawEvidenceIds ?? []), ...stepRefTexts, ...(opts.assetId ? resolveRefTexts([opts.assetId]) : []), ...(opts.evidenceTexts ?? [])]
       : [opts.summary, opts.deliverable ?? "", ...(opts.assetId ? [opts.readEvidenceText?.(opts.assetId) ?? ""] : []), ...stepRefTexts];
     return verifyCustomCriterionEvidence(cid, goalDescById.get(cid), backing, {
       stepTitle: opts.step.title, goalSummary: opts.goal.assistantDistillation, usedSource: opts.usedSource,
@@ -409,7 +352,6 @@ export function computeCombinedContinuityEpoch(
   return (convDoc?.committedEpoch ?? 0) + (contDoc?.revision ?? 0) + (fCont?.mutationEpoch ?? 0) + (handoffDoc?.grantRevisionSeq ?? 0);
 }
 
-/** Exact `fedabda` v1 digest formula (without `frozenWakes` / `pendingWakes`) for seamless v1 -> v2 upgrade detection. */
 export function computeCombinedContinuityDigestV1(
   convDoc?: Readonly<GoalConvergenceDurableState>, contDoc?: Readonly<WorkContinuityDurableState>, handoffDoc?: Readonly<WorkHandoffDurableState>,
 ): string {
@@ -536,35 +478,55 @@ export async function inspectLiveGoalAndSourceAuthInTx(
   tx: Tx, goal: Readonly<GoalRecord>,
   opts?: { plan?: Readonly<GoalWavePlan>; waveId?: string; step?: Readonly<Pick<GoalWaveStep, "id" | "ticketId" | "ticketRunEpoch">>; activeSource?: string; isSourceLive?: (source: string) => boolean | Promise<boolean> },
 ): Promise<{ goalValid: boolean; sourceValid: boolean }> {
-  const [stateDoc, asstDoc, handoffDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
-  ensureWorkHandoffState(handoffDoc);
+  const [stateDoc, asstDoc, handoffDoc, continuityDoc] = await Promise.all([
+    tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(WorkContinuityDoc),
+  ]);
+  ensureWorkHandoffState(handoffDoc); ensureWorkContinuityState(continuityDoc);
   if (goal.status === "cancelled") return { goalValid: false, sourceValid: false };
-  const tp = goal.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[goal.topicId];
-  if (tp && (tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== goal.conversationId)) return { goalValid: false, sourceValid: false };
-  if (goal.owner !== "kulo" && stateDoc.workspaceAgents && Object.keys(stateDoc.workspaceAgents).length > 0) {
-    const ag = stateDoc.workspaceAgents[goal.owner], agTp = ag?.topicId ? stateDoc.topics?.[ag.topicId] : undefined;
-    if (!ag || ag.enabled === false || (agTp && (agTp.deletedAt !== undefined || agTp.archived || agTp.archivedFromRoot))) return { goalValid: false, sourceValid: false };
-  }
+  const liveGoalInCont = continuityDoc.goals?.[goal.id];
+  const genHw = continuityDoc.goalGenerationHighWater?.[goal.id];
+  if (genHw !== undefined && goal.generation < genHw) return { goalValid: false, sourceValid: false };
+  const revHw = Math.max(
+    (goal as { lastGrantRevision?: number }).lastGrantRevision ?? 0,
+    (liveGoalInCont as { lastGrantRevision?: number } | undefined)?.lastGrantRevision ?? 0,
+    continuityDoc.goalGrantRevisionHighWater?.[goal.id] ?? 0,
+  );
+  const goalWithRev = revHw > 0 ? ({ ...goal, lastGrantRevision: revHw } as GoalRecord) : goal;
   const grant = lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant;
-  if (grant && (!isWorkGrantLiveInDocs(handoffDoc, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner)) {
+  if (grant && revHw > 0 && (grant.revision === undefined || grant.revision !== revHw)) {
     return { goalValid: false, sourceValid: false };
   }
-  const topicTid = goal.topicId || "root", topicGrant = lookupGrantAlias(handoffDoc, topicTid, "topic")?.grant;
-  const topicDirect = topicTid === "root" ? "kulo" : directMemberOfTopic(stateDoc, topicTid);
-  const topicOwnerTransferred = Boolean(
-    topicGrant && (topicGrant.ownerTransferred === true || (topicGrant.ownerTransferred === undefined
-      && (topicGrant.generation > 1 || (topicDirect !== undefined && topicGrant.ownerId !== topicDirect) || (topicTid === "root" && topicGrant.ownerId !== "kulo")))),
-  );
-  if (topicOwnerTransferred && (!grant || !isSelfOwnerTransferredGrant(grant, handoffDoc))) {
-    if (!isWorkGrantLiveInDocs(handoffDoc, stateDoc, asstDoc, topicGrant) || goal.owner !== topicGrant!.ownerId) return { goalValid: false, sourceValid: false };
-  }
   if (goal.authEpoch.startsWith("wa1:")) {
-    const supervisors = grant?.supervisors ?? goal.supervisors, gens = grant ? [goal.generation] : [...new Set([goal.generation, 1])];
-    const epochMatches = gens.some((gen) => goal.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
-      targetKey: grant?.targetKey ?? `goal:${goal.id}`, topicId: grant?.topicId ?? goal.topicId,
-      projectId: grant?.projectId !== undefined ? grant.projectId : goal.projectId, ownerId: goal.owner, supervisors, generation: gen,
-    }));
-    if (!epochMatches || (grant && grant.authEpoch !== goal.authEpoch)) return { goalValid: false, sourceValid: false };
+    if (!isGoalWorkAuthorityLiveInDocs(handoffDoc, stateDoc, asstDoc, goalWithRev)) {
+      return { goalValid: false, sourceValid: false };
+    }
+  } else {
+    const tp = goal.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[goal.topicId];
+    if (tp && (tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== goal.conversationId)) return { goalValid: false, sourceValid: false };
+    if (goal.owner !== "kulo" && stateDoc.workspaceAgents && Object.keys(stateDoc.workspaceAgents).length > 0) {
+      const ag = stateDoc.workspaceAgents[goal.owner], agTp = ag?.topicId ? stateDoc.topics?.[ag.topicId] : undefined;
+      if (!ag || ag.enabled === false || (agTp && (agTp.deletedAt !== undefined || agTp.archived || agTp.archivedFromRoot))) return { goalValid: false, sourceValid: false };
+    }
+    if (grant && (!isWorkGrantLiveInDocs(handoffDoc, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner)) {
+      return { goalValid: false, sourceValid: false };
+    }
+    const topicTid = goal.topicId || "root", topicGrant = lookupGrantAlias(handoffDoc, topicTid, "topic")?.grant;
+    const topicDirect = topicTid === "root" ? "kulo" : directMemberOfTopic(stateDoc, topicTid);
+    const topicOwnerTransferred = Boolean(
+      topicGrant && (topicGrant.ownerTransferred === true || (topicGrant.ownerTransferred === undefined
+        && (topicGrant.generation > 1 || (topicDirect !== undefined && topicGrant.ownerId !== topicDirect) || (topicTid === "root" && topicGrant.ownerId !== "kulo")))),
+    );
+    if (topicOwnerTransferred && (!grant || !isSelfOwnerTransferredGrant(grant, handoffDoc))) {
+      if (!isWorkGrantLiveInDocs(handoffDoc, stateDoc, asstDoc, topicGrant) || goal.owner !== topicGrant!.ownerId) return { goalValid: false, sourceValid: false };
+    }
+    if (goal.authEpoch) {
+      const supervisors = grant?.supervisors ?? goal.supervisors, gens = grant ? [goal.generation] : [...new Set([goal.generation, 1])];
+      const epochMatches = gens.some((gen) => goal.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
+        targetKey: grant?.targetKey ?? `goal:${goal.id}`, topicId: grant?.topicId ?? goal.topicId,
+        projectId: grant?.projectId !== undefined ? grant.projectId : goal.projectId, ownerId: goal.owner, supervisors, generation: gen,
+      }));
+      if (!epochMatches || (grant && grant.authEpoch !== goal.authEpoch)) return { goalValid: false, sourceValid: false };
+    }
   }
   if (opts?.step?.ticketId && !parseContinuityTicketRef(opts.step.ticketId)) return { goalValid: false, sourceValid: false };
   const parsedGoalTk = parseContinuityTicketRef(goal.ticketId), parsedStepTk = parseContinuityTicketRef(opts?.step?.ticketId);
@@ -591,7 +553,7 @@ export async function inspectLiveGoalAndSourceAuthInTx(
     if (tid === normStepTid) {
       if (opts?.step?.ticketRunEpoch !== undefined && liveTk.runEpoch !== opts.step.ticketRunEpoch) return { goalValid: false, sourceValid: false };
       if (parsedStepTk?.declaredRunEpoch !== undefined && liveTk.runEpoch !== parsedStepTk.declaredRunEpoch) return { goalValid: false, sourceValid: false };
-      if (!isTicketCompatibleWithStepSource(liveTk, opts?.activeSource, goal, opts?.plan, opts?.step?.id, opts?.waveId)) return { goalValid: false, sourceValid: false };
+      if (!isTicketCompatibleWithStepSource(liveTk, opts?.activeSource, goal, opts?.plan, opts?.step?.id, opts?.waveId, asstDoc)) return { goalValid: false, sourceValid: false };
     }
     if (!canAgentFollowOrControlTicketInDocs(stateDoc, asstDoc, handoffDoc.grants, goal.owner, liveTk, goal.topicId, goal.conversationId)) return { goalValid: false, sourceValid: false };
   }
@@ -616,7 +578,7 @@ export async function isLiveGoalAuthValidInTx(
 }
 
 export async function verifyForegroundUserEntryInTx(
-  tx: Tx, conversationId: number | undefined, entryId: number | undefined, actionLabel: string,
+  tx: Tx, conversationId: number | undefined, entryId: number | undefined, actionLabel: string, opts?: { allowCancelVerb?: boolean },
 ): Promise<{ conversationId: number; text: string }> {
   if (!Number.isSafeInteger(entryId) || (entryId ?? 0) <= 0) throw scheduleAuthorityDenied(`${actionLabel}必须绑定真实前台用户消息条目凭据。`);
   const entry = await tx.entry(entryId as EntryId);
@@ -624,7 +586,7 @@ export async function verifyForegroundUserEntryInTx(
     throw scheduleAuthorityDenied(`${actionLabel}关联的消息条目不存在、跨会话或并非真实前台用户消息。`);
   }
   const text = extractUserEntryPlainText(entry).trim();
-  if (!text || REJECT_CONFIRM_RE.test(text)) throw scheduleAuthorityDenied(`${actionLabel}缺少明确的用户前台确认指令。`);
+  if (!text || (!opts?.allowCancelVerb && REJECT_CONFIRM_RE.test(text))) throw scheduleAuthorityDenied(`${actionLabel}缺少明确的用户前台确认指令。`);
   return { conversationId: Number(entry.conversationId), text };
 }
 
@@ -634,12 +596,16 @@ export interface LiveEvidenceVerifierDocs {
 }
 
 export async function buildHubWaveEvidenceVerifier(opts: {
-  harness: Harness; assistantLedger: AssistantLedger; uploads: KuloUploadStore;
+  harness: Harness; assistantLedger?: AssistantLedger; uploads?: KuloUploadStore;
   goalId: string; waveId: string; stepId: string; conversationId: number;
   activeSource?: string; isSourceLive?: (source: string) => boolean | Promise<boolean>;
   candidateIds: readonly string[]; redact: (s: string) => string;
   livePersonalDoc?: Readonly<PersonalityState>; liveDocs?: LiveEvidenceVerifierDocs; ctx?: Context;
-}): Promise<{ isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined; digestTexts: ReadonlyMap<string, string>; evidenceTextById: ReadonlyMap<string, string>; evidenceTexts: readonly string[] }> {
+}): Promise<{
+  isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined;
+  digestTexts: ReadonlyMap<string, string>; evidenceTextById: ReadonlyMap<string, string>; evidenceTexts: readonly string[];
+  verifyBatchAlive: () => Promise<boolean>;
+}> {
   const ctx = opts.ctx ?? BG, ld = opts.liveDocs;
   const [st, asst, cont, conv, handoff, personalSnap] = await Promise.all([
     ld?.st ? Promise.resolve(ld.st) : opts.harness.snapshot(KuloStateDoc, ctx),
@@ -676,6 +642,7 @@ export async function buildHubWaveEvidenceVerifier(opts: {
   };
   const normStepTid = parseContinuityTicketRef(step?.ticketId)?.ticketId, normGoalTid = parseContinuityTicketRef(goal?.ticketId)?.ticketId;
   const checkAsset = (aid: string): boolean => {
+    if (!opts.uploads) return false;
     const loaded = opts.uploads.getUpload(aid);
     if (!loaded || loaded.record.internalOnly) return false;
     const convScopes = [`conversation:${goalCid}`, `conversation:${opts.conversationId}`], tkIds = [normStepTid, normGoalTid].filter((x): x is string => Boolean(x));
@@ -704,7 +671,7 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     if (parsedTk && st?.tickets?.[parsedTk.ticketId]) {
       const tkId = parsedTk.ticketId, tk = st.tickets[tkId]!;
       if ((tkId !== normStepTid && tkId !== normGoalTid) || (normStepTid && tkId !== normStepTid)) continue;
-      if (!goal || !isTicketCompatibleWithStepSource(tk, stepSource, goal, plan, step?.id, opts.waveId)) continue;
+      if (!goal || !isTicketCompatibleWithStepSource(tk, stepSource, goal, plan, step?.id, opts.waveId, asst)) continue;
       const pinnedEpoch = plan?.pinnedTicketRunEpochs?.[tkId];
       const epochOk = (parsedTk.declaredRunEpoch === undefined || tk.runEpoch === parsedTk.declaredRunEpoch)
         && (tkId !== normStepTid || step?.ticketRunEpoch === undefined || tk.runEpoch === step.ticketRunEpoch)
@@ -722,28 +689,44 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     }
     if (!isExplicitTkRef) eventCandidates.push(raw);
   }
-  if (eventCandidates.length) {
-    for (const ev of await opts.assistantLedger.readEventsByIds(eventCandidates, opts.redact).catch(() => [])) {
+
+  const batchEventIds = new Set<string>(), batchEventVersions: Record<string, string> = {};
+  const stagedEvents: Array<{ id: string; text: string; body?: string }> = [];
+  const stagedDigests: Array<{ raw: string; text?: string }> = [];
+  if (opts.assistantLedger && eventCandidates.length) {
+    const loadedEvents = await opts.assistantLedger.readEventsByIds(eventCandidates, opts.redact).catch(() => []);
+    for (const ev of loadedEvents) {
       if (ev.bodyPrunedAt !== undefined || ev.messageMeta?.deleted === true) continue;
       const evTxt = `${ev.title ?? ""}\n${ev.body ?? ""}`.trim();
-      if (findMatchingForgottenTerm(evTxt, terms)) continue;
-      const verArg = ev.eventVersion ? { [ev.id]: ev.eventVersion } : undefined;
-      const [srcOk, evAlive] = await Promise.all([srcMatchesStep(ev.appId), opts.assistantLedger.verifySourceEvents([ev.id], verArg).catch(() => false)]);
-      if (srcOk && evAlive) { markVerified(ev.id, ev.body ?? evTxt); if (ev.body) evidenceTexts.push(ev.body); }
+      if (findMatchingForgottenTerm(evTxt, terms) || !(await srcMatchesStep(ev.appId))) continue;
+      batchEventIds.add(ev.id);
+      if (ev.eventVersion) batchEventVersions[ev.id] = ev.eventVersion;
+      stagedEvents.push({ id: ev.id, text: ev.body ?? evTxt, body: ev.body });
     }
   }
-  if (digestCandidates.length) {
+  if (opts.assistantLedger && digestCandidates.length) {
     const recent = await opts.assistantLedger.recentDigests({ limit: 200, includeNoise: true }).catch(() => ({ items: [] }));
     const byId = new Map(recent.items.map((d) => [String(d.id), d]));
     for (const dc of digestCandidates) {
       let hit = byId.get(dc.id);
       if (!hit) hit = (await opts.assistantLedger.searchDigests({ query: dc.id, limit: 20, foldShadowedNotifications: false }).catch(() => [])).find((d) => String(d.id) === dc.id);
       if (!hit || !(await srcMatchesStep(hit.appId)) || findMatchingForgottenTerm(hit.digest ?? "", terms)) continue;
-      if (hit.eventIds?.length && !(await opts.assistantLedger.verifySourceEvents(hit.eventIds).catch(() => false))) continue;
-      const dTxt = hit.digest?.trim();
-      markVerified(dc.raw, dTxt); if (dTxt) { digestTexts.set(dc.raw, dTxt); evidenceTexts.push(dTxt); }
+      for (const eid of hit.eventIds ?? []) if (eid) batchEventIds.add(eid);
+      stagedDigests.push({ raw: dc.raw, text: hit.digest?.trim() });
     }
   }
+  const allBatchIds = [...batchEventIds];
+  const verArg = Object.keys(batchEventVersions).length ? batchEventVersions : undefined;
+  const verifyBatchAlive = (): Promise<boolean> =>
+    !opts.assistantLedger || !allBatchIds.length
+      ? Promise.resolve(true)
+      : opts.assistantLedger.verifySourceEvents(allBatchIds, verArg).catch(() => false);
+
+  if (await verifyBatchAlive()) {
+    for (const ev of stagedEvents) { markVerified(ev.id, ev.text); if (ev.body) evidenceTexts.push(ev.body); }
+    for (const dg of stagedDigests) { markVerified(dg.raw, dg.text); if (dg.text) { digestTexts.set(dg.raw, dg.text); evidenceTexts.push(dg.text); } }
+  }
+
   const isEvidenceReadable = (idOrRef: string): boolean => {
     if (idOrRef.startsWith("att_")) return verifiedIds.has(idOrRef) || checkAsset(idOrRef);
     const assetBound = /^ev:(?:asset|overflow):.+:e\d+:p\d+:d[0-9a-f]{16}:([^:]+)$/.exec(idOrRef);
@@ -757,118 +740,5 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     }
     return verifiedIds.has(idOrRef);
   };
-  return { isEvidenceReadable, readEvidenceText: (aid) => readableAssets.get(aid), digestTexts, evidenceTextById, evidenceTexts };
-}
-
-const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-function matchesAuthorizedSourceFamily(effectKind: string, canonicalTarget: string, activeSource: string | undefined): boolean {
-  const srcFam = normConnectorFamily(activeSource?.split(":")[0]);
-  if (!srcFam) return true;
-  const kindFam = normConnectorFamily(effectKind.split(/[.:_/]/)[0]);
-  const targetFam = normConnectorFamily(canonicalTarget.split(/[:/]/)[0]);
-  return kindFam === srcFam && (!canonicalTarget.includes(":") && !canonicalTarget.includes("/") || targetFam === srcFam);
-}
-
-export async function verifyExternalEffectInHub(
-  harness: Harness,
-  probe: {
-    goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string;
-    reservationId?: string; expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
-  },
-  ctx: Context = BG,
-): Promise<ExternalEffectVerificationOutcome> {
-  const key = probe.externalEffectKey.trim();
-  if (!key) return { status: "unknown", reason: "externalEffectKey 为空" };
-  const [acDoc, stDoc, contDoc, convDoc] = await Promise.all([
-    harness.snapshot(ActionConfirmationsDoc, ctx), harness.snapshot(KuloStateDoc, ctx),
-    harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(GoalConvergenceDoc, ctx),
-  ]);
-  const led = convDoc?.externalEffects?.[key], goal = contDoc?.goals?.[probe.goalId];
-  const plan = convDoc?.plans?.[probe.goalId], step = plan?.waves.find((w) => w.id === probe.waveId)?.waveSteps.find((s) => s.id === probe.stepId);
-  const actRes = plan?.activeReservations?.[`${probe.waveId}:${probe.stepId}`] ?? step?.inFlight;
-  const expTopicId = led?.topicId ?? goal?.topicId, expConvId = led?.conversationId ?? goal?.conversationId;
-  const expResId = nonEmptyStr(probe.reservationId) ?? nonEmptyStr(actRes?.reservationId) ?? nonEmptyStr(led?.reservationId);
-  const expEffKind = nonEmptyStr(probe.expectedEffectKind) ?? nonEmptyStr(actRes?.expectedEffectKind) ?? nonEmptyStr(led?.expectedEffectKind) ?? nonEmptyStr(step?.expectedEffectKind);
-  const expTarget = nonEmptyStr(probe.expectedCanonicalTarget) ?? nonEmptyStr(actRes?.expectedCanonicalTarget) ?? nonEmptyStr(led?.expectedCanonicalTarget) ?? nonEmptyStr(step?.expectedCanonicalTarget);
-  const expDigest = nonEmptyStr(probe.expectedOperationDigest) ?? nonEmptyStr(actRes?.expectedOperationDigest) ?? nonEmptyStr(led?.expectedOperationDigest) ?? nonEmptyStr(step?.expectedOperationDigest);
-  const expSource = nonEmptyStr(actRes?.activeSource) ?? nonEmptyStr(led?.activeSource) ?? nonEmptyStr(led?.source) ?? nonEmptyStr(step?.activeSource);
-  if (!expResId || !expTarget || !expDigest) {
-    return { status: "unknown", reason: `步骤或预留记录缺少冻结的 reservationId / expectedCanonicalTarget / expectedOperationDigest，拒绝回执验收` };
-  }
-  const expTicketId = parseContinuityTicketRef(led?.ticketId ?? step?.ticketId ?? goal?.ticketId)?.ticketId;
-  const expTicketEpoch = led?.ticketRunEpoch ?? step?.ticketRunEpoch
-    ?? (expTicketId ? ((expTicketId === parseContinuityTicketRef(goal?.ticketId)?.ticketId ? goal?.ticketRunEpoch : undefined) ?? plan?.pinnedTicketRunEpochs?.[expTicketId]) : undefined);
-  const boundTk = expTicketId ? stDoc?.tickets?.[expTicketId] : undefined;
-  const boundTkUnsettledOrDrifted = Boolean(expTicketId && (!boundTk || boundTk.status === "running" || boundTk.status === "pausing" || boundTk.status === "queued" || !boundTk.latestReport || (expTicketEpoch !== undefined && boundTk.runEpoch !== expTicketEpoch)));
-  const stripped = key.startsWith("delivery:") ? key.slice(9).trim() : key;
-  for (const rk of [...new Set([key, deliveryReceiptKey(key), stripped, deliveryReceiptKey(stripped)].filter(Boolean))]) {
-    const dr = await harness.snapshot(DeliveryReceiptDoc, rk, ctx);
-    if (!dr || dr.phase === "empty" || NON_EFFECT_DELIVERY_ACTIONS.has(dr.action) || /^(?:assistant\.item|chat\.|ui\.)/.test(dr.action)) continue;
-    const ack = isRecord(dr.ack) ? dr.ack : {};
-    const effKind = nonEmptyStr(ack.effectKind), canonTarget = nonEmptyStr(ack.canonicalTarget), opDigest = nonEmptyStr(ack.operationDigest), ackResId = nonEmptyStr(ack.reservationId);
-    const hasPositiveAttribution = Boolean(
-      effKind && !NON_EFFECT_DELIVERY_ACTIONS.has(effKind) && dr.action === effKind
-      && (!nonEmptyStr(ack.expectedAction) || dr.action === nonEmptyStr(ack.expectedAction))
-      && (!expEffKind || effKind === expEffKind) && matchesAuthorizedSourceFamily(effKind, canonTarget ?? "", expSource)
-      && canonTarget === expTarget && opDigest === expDigest && ackResId === expResId
-      && nonEmptyStr(ack.goalId) === probe.goalId && nonEmptyStr(ack.waveId) === probe.waveId && nonEmptyStr(ack.stepId) === probe.stepId
-      && typeof ack.goalGeneration === "number" && Number.isSafeInteger(ack.goalGeneration) && ack.goalGeneration === probe.reservedGeneration
-      && (ack.topicId === undefined || expTopicId === undefined || String(ack.topicId) === expTopicId)
-      && (ack.conversationId === undefined || expConvId === undefined || Number(ack.conversationId) === Number(expConvId))
-      && (!expTicketId || (typeof ack.ticketId === "string" && parseContinuityTicketRef(ack.ticketId)?.ticketId === expTicketId && (expTicketEpoch === undefined || ack.ticketRunEpoch === expTicketEpoch))),
-    );
-    if (!hasPositiveAttribution) continue;
-    if (dr.phase === "admitted" || ack.delivery === "queued" || ack.status === "queued" || ack.status === "pending" || ack.pending === true) {
-      return { status: "unknown", reason: `交付回执 ${key} 处于未完成排队/未决态` };
-    }
-    if (dr.phase === "complete") {
-      if (ack.cancelled === true || ack.denied === true || ack.applied === false) return { status: "not_applied" };
-      if (ack.ok === false) return { status: "unknown", reason: `交付回执 ${key} 未确认成功` };
-      if (boundTkUnsettledOrDrifted && !(parseContinuityTicketRef(String(ack.ticketId ?? ""))?.ticketId === expTicketId && ack.ticketRunEpoch === expTicketEpoch)) {
-        return { status: "unknown", reason: `关联工单 '${expTicketId}' 仍在运行无报告或执行代次已变更，拒绝凭非绑定回执确认生效` };
-      }
-      return { status: "applied", summary: `已从 DeliveryReceiptDoc (${dr.action}) 核实外部动作 ${key} 已完成` };
-    }
-  }
-  const matchesRecordAttribution = (attr: Record<string, unknown>, fallbackKind?: string): boolean => {
-    const effKind = nonEmptyStr(attr.effectKind) ?? fallbackKind;
-    return Boolean(
-      nonEmptyStr(attr.reservationId) === expResId && nonEmptyStr(attr.goalId) === probe.goalId
-      && attr.goalGeneration === probe.reservedGeneration && nonEmptyStr(attr.waveId) === probe.waveId && nonEmptyStr(attr.stepId) === probe.stepId
-      && nonEmptyStr(attr.canonicalTarget) === expTarget && nonEmptyStr(attr.operationDigest) === expDigest
-      && (!expEffKind || effKind === expEffKind)
-      && (!expTicketId || (parseContinuityTicketRef(nonEmptyStr(attr.ticketId))?.ticketId === expTicketId && (expTicketEpoch === undefined || attr.ticketRunEpoch === expTicketEpoch))),
-    );
-  };
-  const matchedConf: PendingActionConfirmation | undefined = [...Object.values(acDoc?.byId ?? {}), ...Object.values(acDoc?.byCardId ?? {})].find((r) => {
-    if (!r || (expConvId !== undefined && Number(r.conversationId) !== Number(expConvId))) return false;
-    const keyHit = r.id === key || r.cardId === key || r.fingerprint === key
-      || (r.payload.kind === "staged_apply" && r.payload.commandId === key) || (r.payload.kind === "host_action" && r.payload.requestId === key);
-    if (!keyHit) return false;
-    const rawPayload = isRecord(r.payload) ? r.payload : {};
-    const attr = isRecord((rawPayload as { attribution?: unknown }).attribution) ? (rawPayload as { attribution: Record<string, unknown> }).attribution : rawPayload;
-    return matchesRecordAttribution(attr, r.payload.kind);
-  });
-  if (matchedConf) {
-    const eff = effectiveConfirmationEffect(matchedConf);
-    if (eff === "confirmed" && matchedConf.status === "approved") return { status: "applied", summary: `已从 ActionConfirmationsDoc 核实确认动作 ${matchedConf.id} 已完成` };
-    if (matchedConf.status === "denied" || eff === "failed_pre_dispatch" || ((matchedConf.status === "pending" || matchedConf.status === "pending_orchestrator") && eff === "none")) return { status: "not_applied" };
-    return { status: "unknown", reason: matchedConf.lastError ?? `确认动作 ${matchedConf.id} 处于 ${eff} 未决态` };
-  }
-  if (expTicketId && boundTk && (expTicketEpoch === undefined || boundTk.runEpoch === expTicketEpoch)) {
-    const stg = boundTk.workspaceStaging as (Record<string, unknown> & NonNullable<P.TicketRecord["workspaceStaging"]>) | undefined;
-    if (stg?.appliedAt && (stg.appliedDigest === key || key === `ticket:${boundTk.id}:staged_apply`) && matchesRecordAttribution(stg, "staged_apply")) {
-      return { status: "applied", summary: `已核实工单 ${boundTk.id} 暂存修改已合并落盘` };
-    }
-    const hitAction = boundTk.outwardActions?.find((a) =>
-      (a.label === key || `ticket:${boundTk.id}:${a.kind}:${a.label}` === key || `${boundTk.id}:${a.label}` === key)
-      && matchesRecordAttribution(a as unknown as Record<string, unknown>, a.kind));
-    if (hitAction) {
-      if (boundTk.status === "running" || boundTk.status === "pausing" || boundTk.status === "queued" || !boundTk.latestReport || boundTk.externalExecution?.uncertainReason) {
-        return { status: "unknown", reason: `关联工单 ${boundTk.id} 仍在运行或终态未决` };
-      }
-      return { status: "applied", summary: `已核实工单 ${boundTk.id} 外部动作回执 (${hitAction.kind}:${hitAction.label})` };
-    }
-  }
-  return { status: "unknown", reason: `未找到外部动作 '${key}' 的完整正向归属持久化回执，Fail-Closed 拒绝盲目重放` };
+  return { isEvidenceReadable, readEvidenceText: (aid) => readableAssets.get(aid), digestTexts, evidenceTextById, evidenceTexts, verifyBatchAlive };
 }
