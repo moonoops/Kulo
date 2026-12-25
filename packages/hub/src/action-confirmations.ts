@@ -6,6 +6,7 @@ import type {
   InheritedBrowserSession, TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues,
 } from "@kulo/protocol";
 import { cloneDoc as clone, sha256 } from "./capability-helpers.js";
+import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { KuloStateDoc } from "./state.js";
 import type { TicketControlCasSnapshot } from "./ticket-review.js";
@@ -17,10 +18,7 @@ export const BROWSER_SESSION_TOMBSTONE_TTL_MS = 5 * 60_000;
 export const BROWSER_SESSION_TRANSFERRED_ERROR = "浏览器会话已移交后台任务，请勿继续操作旧页面。";
 export const hashConfirmationValue = (value: unknown): string => sha256(JSON.stringify(value));
 
-const clip = (text: string, max: number) => {
-  const s = text.trim();
-  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
-};
+const clip = (text: string, max: number) => { const s = text.trim(); return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`; };
 const textEl = (text: string) => ({ type: "Text" as const, props: { text } });
 const codeEl = (fileName: string, code: string) => ({ type: "Code" as const, props: { fileName, code } });
 
@@ -132,27 +130,17 @@ export function buildConfirmCard(spec: ConfirmCardSpec): { input: UiCardInput; l
     const buttonIds = spec.buttons.map((b) => {
       const elId = b.elementId ?? b.id;
       elements[elId] = { type: "Button", props: { actionId: b.id, label: b.label, variant: b.variant } };
-      actions.push({ id: b.id, label: b.label, kind: b.kind });
-      logicalIds.push(b.logicalId ?? b.id);
-      return elId;
+      actions.push({ id: b.id, label: b.label, kind: b.kind }); logicalIds.push(b.logicalId ?? b.id); return elId;
     });
     bodyChildren.push("actions");
-    elements.actions = layout === "stack"
-      ? { type: "Stack", props: { gap: "sm" }, children: buttonIds }
-      : { type: "Grid", props: { columns: layout === "grid1" ? 1 : 2 }, children: buttonIds };
+    elements.actions = layout === "stack" ? { type: "Stack", props: { gap: "sm" }, children: buttonIds } : { type: "Grid", props: { columns: layout === "grid1" ? 1 : 2 }, children: buttonIds };
   }
   if (spec.manual !== false) {
     const label = spec.manual ?? "按说明处理";
     bodyChildren.push("manual_input", "btn_manual");
-    elements.manual_input = {
-      type: "TextField",
-      props: { field: "instruction", label: "手动输入", placeholder: "输入补充说明或替代要求…", multiline: false, maxLength: 2000 },
-    };
+    elements.manual_input = { type: "TextField", props: { field: "instruction", label: "手动输入", placeholder: "输入补充说明或替代要求…", multiline: false, maxLength: 2000 } };
     elements.btn_manual = { type: "Button", props: { actionId: "manual", label, variant: "secondary" } };
-    actions.push({
-      id: "manual", label, kind: "submit",
-      fields: [{ name: "instruction", type: "string", label: "手动输入", required: true, maxLength: 2000 }],
-    });
+    actions.push({ id: "manual", label, kind: "submit", fields: [{ name: "instruction", type: "string", label: "手动输入", required: true, maxLength: 2000 }] });
     logicalIds.push("manual");
   }
   return { input: { title: spec.title, fallbackText: spec.fallbackText, spec: { root: "root", elements }, actions }, logicalIds };
@@ -281,14 +269,9 @@ export class ActiveComputerHandoffTracker {
   clear(ticketId: string): ActiveComputerHandoff | undefined {
     const e = this.#byTicket.get(ticketId);
     if (!e) return undefined;
-    clearTimeout(e.timer);
-    this.#byTicket.delete(ticketId);
-    return e;
+    clearTimeout(e.timer); this.#byTicket.delete(ticketId); return e;
   }
-  closeAll(): void {
-    for (const e of this.#byTicket.values()) clearTimeout(e.timer);
-    this.#byTicket.clear();
-  }
+  closeAll(): void { for (const e of this.#byTicket.values()) clearTimeout(e.timer); this.#byTicket.clear(); }
 }
 
 export type ActionConfirmationPayload =
@@ -490,10 +473,14 @@ export class KuloActionConfirmations {
       const parkedOk = (cur.kind === "computer_handoff" || cur.kind === "host_action") && expEpoch !== undefined && tk?.runEpoch === expEpoch + 1 && tk.waiting?.requestId === existing.id;
       const epochOk = !isTicketWait || expEpoch === undefined || tk?.runEpoch === expEpoch || parkedOk;
       const callOk = !isTicketWait || !params.callId || !live?.callId || live.callId === params.callId;
-      const waitOk = !isTicketWait || Boolean(tk && (params.requireActiveTicketWait
-        ? tk.status === "waiting" && tk.waiting?.requestId === existing.id
-        : (!tk.waiting?.requestId || (tk.status === "waiting" && tk.waiting.requestId === existing.id))));
-      if (!live || live.status !== "pending_orchestrator" || !callOk || !epochOk || !waitOk) {
+      const waitOk = !isTicketWait || Boolean(tk && tk.status === "waiting" && (params.requireActiveTicketWait
+        ? tk.waiting?.requestId === existing.id
+        : (!tk.waiting?.requestId || tk.waiting.requestId === existing.id)));
+      if (!live || live.status !== "pending_orchestrator" || live.executed || live.supersededByWait || !callOk || !epochOk || !waitOk) {
+        if (tId && !tId.startsWith("chat:")) {
+          snapshot.revision = Math.max(snapshot.revision, (doc.ticketCardRevisionHighWater?.[tId] ?? 0) + 1);
+          (doc.ticketCardRevisionHighWater ??= {})[tId] = snapshot.revision;
+        }
         if (live && (!live.cardId || isPending(live.status))) {
           Object.assign(live, compact({
             status: "denied" as const, resolvedAt: live.resolvedAt ?? Date.now(), executed: false, effect: "failed_pre_dispatch" as const,
@@ -505,7 +492,8 @@ export class KuloActionConfirmations {
         snapshot.status = "cancelled"; snapshot.resultSummary = "任务已进入新的等待确认请求"; return;
       }
       if (tId && !tId.startsWith("chat:") && params.requireActiveTicketWait) {
-        snapshot.revision = Math.max(snapshot.revision, doc.ticketCardRevisionHighWater?.[tId] ?? 0);
+        const hw = doc.ticketCardRevisionHighWater?.[tId] ?? 0, reserved = (live.cardRevisionHighWater ?? 0) + 1;
+        snapshot.revision = Math.max(snapshot.revision, hw > reserved ? hw + 1 : hw);
       }
       delete live.manualInstruction;
       Object.assign(live, compact({
@@ -523,10 +511,23 @@ export class KuloActionConfirmations {
       }
       committedInTx = true;
     });
-    const updated = await this.getById(existing.id, ctx);
-    if (committedInTx && updated?.cardId === card.cardId) return { confirmation: updated, card };
-    if (card.status === "ready") await this.#uiCards.settle(card.cardId, { status: "cancelled", resultSummary: "请求已被其他操作处理" });
-    return { confirmation: updated ?? existing, card: await this.#uiCards.get(card.cardId) };
+    const post = await this.#commit(async (doc, tx) => {
+      const [uiDoc, stateDoc] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
+      const live = findRecord(doc, existing.id), cur = live ?? existing, liveCard = uiDoc.cards?.[card.cardId] ?? card;
+      const tId = params.ticketId ?? ("ticketId" in cur.payload ? cur.payload.ticketId : undefined);
+      const waitKind = isWaitKind(cur.kind, tId), tk = waitKind && tId ? stateDoc.tickets?.[tId] : undefined;
+      const activeSameReplay = Boolean(
+        live?.status === "pending" && live.cardId === card.cardId && (!params.callId || !live.callId || live.callId === params.callId)
+        && (!waitKind || (tk?.status === "waiting" && tk.waiting?.requestId === live.id && tk.waiting?.cardId === card.cardId)),
+      );
+      if ((committedInTx && live?.cardId === card.cardId) || activeSameReplay) return { confirmation: clone(live!), card: clone(liveCard) };
+      const boundOwner = doc.byCardId?.[card.cardId];
+      const inUse = (live?.status === "pending" && live.cardId === card.cardId) || (boundOwner?.status === "pending" && boundOwner.cardId === card.cardId) || (tk?.status === "waiting" && tk.waiting?.cardId === card.cardId);
+      const settled = !inUse && liveCard.status === "ready" ? await this.#uiCards.settleInTx(tx, card.cardId, { status: "cancelled", resultSummary: "请求已被其他操作处理" }) : undefined;
+      return { confirmation: clone(cur), card: settled ?? clone(liveCard), settled };
+    }, ctx);
+    if (post.settled) await this.#uiCards.notifyCardChanged(post.settled);
+    return { confirmation: post.confirmation, card: post.card };
   }
 
   async supersedePendingForTicketInTx(
@@ -565,26 +566,41 @@ export class KuloActionConfirmations {
   async ensurePendingCard(params: {
     conversationId: number; topicId?: string; ticketId?: string; callId: string; kind: ActionConfirmationKind;
     fingerprint: string; cardInput: UiCardInput; logicalIds: readonly string[]; payload: ActionConfirmationPayload;
-    supersedeTicketWait?: boolean; preBindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
+    supersedeTicketWait?: boolean; expectedRunEpoch?: number; expectedPriorWaitingRequestId?: string; hasExpectedPriorWait?: boolean;
+    preBindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
     bindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
   }, ctx: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const tId = params.ticketId ?? ("ticketId" in params.payload ? params.payload.ticketId : undefined);
     const isTicketWaitKind = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "computer_handoff" || params.kind === "host_action"));
     if (params.supersedeTicketWait && isTicketWaitKind && tId) {
+      const expEpoch = params.expectedRunEpoch ?? ("runEpoch" in params.payload && typeof params.payload.runEpoch === "number" ? params.payload.runEpoch : undefined);
       let supersededCards: UiCardSnapshot[] = [];
       const pre = await this.#commit(async (doc, tx) => {
         const liveTk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
+        if (!liveTk || liveTk.status !== "waiting" || (expEpoch !== undefined && liveTk.runEpoch !== expEpoch)) {
+          throw new KuloHttpError(409, "ticket_epoch_changed", "任务运行代次或等待状态已变更，旧等待确认请求已失效。");
+        }
         const sk = scopeKey(params.conversationId, params.kind, params.fingerprint);
         const ex = doc.byScopeFingerprint[sk] ? findRecord(doc, doc.byScopeFingerprint[sk]!) : undefined;
         if (ex?.status === "pending" && ex.cardId && params.callId && ex.callId === params.callId
-            && liveTk?.status === "waiting" && liveTk.waiting?.requestId === ex.id && liveTk.waiting?.cardId === ex.cardId) {
-          return { reused: true as const, record: clone(ex), runEpoch: liveTk.runEpoch };
+            && liveTk.waiting?.requestId === ex.id && liveTk.waiting?.cardId === ex.cardId) {
+          return { reused: true as const, record: clone(ex), runEpoch: expEpoch ?? liveTk.runEpoch };
         }
         if (ex?.status === "pending_orchestrator" && (!ex.callId || ex.callId === params.callId)
-            && (!liveTk?.waiting?.requestId || liveTk.waiting.requestId === ex.id)) {
-          return { reused: false as const, record: clone(ex), runEpoch: liveTk?.runEpoch };
+            && (!liveTk.waiting?.requestId || liveTk.waiting.requestId === ex.id)) {
+          return { reused: false as const, record: clone(ex), runEpoch: expEpoch ?? liveTk.runEpoch };
         }
         const id = makeId(params.conversationId, params.kind, params.fingerprint, params.callId, ex);
+        if (params.hasExpectedPriorWait && (liveTk.waiting?.requestId ?? undefined) !== params.expectedPriorWaitingRequestId) {
+          const reservedRev = (doc.ticketCardRevisionHighWater?.[tId] ?? 0) + 1;
+          (doc.ticketCardRevisionHighWater ??= {})[tId] = reservedRev;
+          const staleDraft: PendingActionConfirmation = {
+            id, callId: params.callId || undefined, conversationId: params.conversationId, kind: params.kind, fingerprint: params.fingerprint,
+            status: "pending_orchestrator", supersededByWait: true, actionMap: {}, createdAt: Date.now(), cardRevisionHighWater: reservedRev - 1, cardMountSeq: 0, payload: clone(params.payload),
+          };
+          writeRecord(doc, staleDraft);
+          return { reused: false as const, record: clone(staleDraft), runEpoch: expEpoch ?? liveTk.runEpoch };
+        }
         const sup = await this.supersedePendingForTicketInTx(tx, tId, "任务已进入新的等待确认请求", id);
         supersededCards = sup.settledCards;
         const reservedRev = sup.highWaterRevision + 1;
@@ -595,12 +611,12 @@ export class KuloActionConfirmations {
           cardRevisionHighWater: reservedRev - 1, cardMountSeq: 0, payload: clone(params.payload),
         };
         if (params.preBindInTx) await params.preBindInTx(tx, draft);
-        else if (liveTk && (liveTk.status === "waiting" || liveTk.waiting)) {
+        else {
           liveTk.status = "waiting";
           liveTk.waiting = compact({ ...(liveTk.waiting ?? { reason: "user" as const, since: draft.createdAt }), requestId: id, cardId: undefined });
         }
         writeRecord(doc, draft); doc.byScopeFingerprint[sk] = id;
-        return { reused: false as const, record: clone(draft), runEpoch: liveTk?.runEpoch };
+        return { reused: false as const, record: clone(draft), runEpoch: expEpoch ?? liveTk.runEpoch };
       }, ctx);
       for (const sc of supersededCards) await this.#uiCards.notifyCardChanged(sc);
       if (pre.reused && pre.record.cardId) return { confirmation: pre.record, card: await this.#uiCards.get(pre.record.cardId) };
@@ -796,10 +812,7 @@ export class KuloActionConfirmations {
   markDispatched(idOrCardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
     return this.#mutate(idOrCardId, (r) => {
       if (["dispatched", "confirmed", "unknown"].includes(effectiveConfirmationEffect(r))) return false;
-      r.effect = "dispatched";
-      r.dispatchedAt = Date.now();
-      delete r.lastError;
-      return true;
+      r.effect = "dispatched"; r.dispatchedAt = Date.now(); delete r.lastError; return true;
     }, false, ctx);
   }
 

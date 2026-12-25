@@ -292,6 +292,7 @@ export async function askUserForTicket(
   const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[params.ticketId];
   if (!tk || !isTicketUnfinished(tk)) throw new Error(`任务 '${params.ticketId}' 不存在或已结束。`);
   if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== src.conversationId) throw new Error("该任务不属于当前会话。");
+  const entryRunEpoch = tk.runEpoch, entryWaitingRequestId = tk.waiting?.requestId;
   const redact = (t: string) => rt.connectionManager.redact(t), question = redact(params.question.trim());
   if (!question) throw new Error("向用户确认时必须提供清晰的问题描述。");
   const options = (params.options ?? []).slice(0, 11).map((o, i) => compact({
@@ -301,24 +302,25 @@ export async function askUserForTicket(
   const now = Date.now();
   let cardId: string | undefined, requestId: string;
   if (params.showCard !== false) {
-    const fp = AC.ticketDecisionFingerprint({ ticketId: tk.id, runEpoch: tk.runEpoch, question, options });
+    const fp = AC.ticketDecisionFingerprint({ ticketId: tk.id, runEpoch: entryRunEpoch, question, options });
     const c = await rt.actionConfirmations.ensurePendingCard({
       conversationId: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)],
       ticketId: tk.id, callId: src.callId, kind: "ticket_decision", fingerprint: fp,
       ...(() => { const b = AC.buildTicketDecisionCard({ title: tk.title, question, options }); return { cardInput: b.input, logicalIds: b.logicalIds }; })(),
-      payload: compact({ kind: "ticket_decision" as const, ticketId: tk.id, runEpoch: tk.runEpoch, question, options }),
-      supersedeTicketWait: true,
+      payload: compact({ kind: "ticket_decision" as const, ticketId: tk.id, runEpoch: entryRunEpoch, question, options }),
+      supersedeTicketWait: true, expectedRunEpoch: entryRunEpoch, expectedPriorWaitingRequestId: entryWaitingRequestId, hasExpectedPriorWait: true,
       preBindInTx: async (tx, draft) => {
         const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-        if (!live || !isTicketUnfinished(live)) throw new Error(`任务 '${params.ticketId}' 不存在或已结束。`);
+        if (!live || live.status !== "waiting" || live.runEpoch !== entryRunEpoch) {
+          throw new KuloHttpError(409, "ticket_epoch_changed", "任务运行代次或等待状态已变更，旧等待确认请求已失效。");
+        }
         if (draft.payload.kind === "ticket_decision") draft.payload.expectedControl = await captureTicketControlSnapshotInTx(tx, live);
-        live.status = "waiting";
         live.waiting = compact({ reason: "user" as const, since: now, detail: question, options: options.length ? options : undefined, requestId: draft.id });
         live.updatedAt = now;
       },
       bindInTx: async (tx, record) => {
         const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-        if (!live || live.status !== "waiting" || live.waiting?.requestId !== record.id) return;
+        if (!live || live.status !== "waiting" || live.runEpoch !== entryRunEpoch || live.waiting?.requestId !== record.id) return;
         live.waiting = compact({ reason: "user" as const, since: now, detail: question, options: options.length ? options : undefined, cardId: record.cardId, requestId: record.id });
         live.updatedAt = now;
       },
@@ -326,11 +328,16 @@ export async function askUserForTicket(
     cardId = c.confirmation.cardId;
     requestId = c.confirmation.id;
   } else {
-    requestId = `cfm_wait_${AC.hashConfirmationValue([tk.id, tk.runEpoch, src.callId, now, randomUUID()]).slice(0, 24)}`;
+    requestId = `cfm_wait_${AC.hashConfirmationValue([tk.id, entryRunEpoch, src.callId, now, randomUUID()]).slice(0, 24)}`;
     let supersededCards: P.UiCardSnapshot[] = [];
     await rt.harness.commit(async (tx) => {
       const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-      if (!live || !isTicketUnfinished(live)) return;
+      if (!live || live.status !== "waiting" || live.runEpoch !== entryRunEpoch) {
+        throw new KuloHttpError(409, "ticket_epoch_changed", "任务运行代次或等待状态已变更，旧等待确认请求已失效。");
+      }
+      if ((live.waiting?.requestId ?? undefined) !== entryWaitingRequestId) {
+        throw new KuloHttpError(409, "ticket_epoch_changed", "任务已进入新的等待确认请求，旧等待请求已失效。");
+      }
       supersededCards = (await rt.actionConfirmations.supersedePendingForTicketInTx(tx, tk.id, "任务已进入新的等待确认请求")).settledCards;
       live.waiting = compact({ reason: "user" as const, since: now, detail: question, options: options.length ? options : undefined, requestId });
       live.updatedAt = now;
