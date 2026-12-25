@@ -1,20 +1,25 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
+import type { AmbientModelService } from "./ambient-model-service.js";
 import { isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
+import { getObservedConnectorEpoch } from "./connector-epochs.js";
+import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import {
   IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE,
   readIdentityContext, type KuloIdentityFiles,
 } from "./identity-files.js";
+import { installedGrantKey } from "./installed-model.js";
 import { stripJsonFence } from "./memory-helpers.js";
 import { findMatchingForgottenTerm, relationshipForModel } from "./personality.js";
 import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry, type PersonalityState } from "./personality-doc.js";
 import {
   computeProactiveAuthEpoch, type BackstageReviewOutcome, type HandoffDisposition, type ProactiveDeliveryTrack,
 } from "./proactive-delivery.js";
+import { agentSelection, safeBackground } from "./specialist-models.js";
 import type { KuloDurableState } from "./state.js";
-import { getObservedConnectorEpoch } from "./connector-epochs.js";
+import { memberGrantKey } from "./workspace-binding.js";
 
 export const MAX_EVIDENCE_ITEMS = 6, MAX_EVIDENCE_CHARS = 3_200, MAX_DRAFT_CHARS = 2_400;
 const HEALTH_CATEGORY_SET = new Set<string>(P.APPLE_HEALTH_CATEGORIES);
@@ -393,4 +398,127 @@ export function classifyInferenceError(err: unknown, foregroundBusy: boolean): {
   if (/timed?\s*out|deadline/i.test(msg)) return compact({ outcome: "uncertain" as const, reason: "timeout", errorCode: code });
   if (/disconnect|offline|closed|ECONN|socket|env_restart/i.test(msg)) return compact({ outcome: "uncertain" as const, reason: "disconnect", errorCode: code });
   return compact({ outcome: "failed" as const, reason: code || "inference_failed", errorCode: code });
+}
+
+export interface BackstageSubscriptionGrant { consent?: "granted" | "declined"; bindingKey?: string; providerId?: string; modelId?: string; clientId?: string; revision: number; updatedAt: number }
+export interface BackstageDirectApiGrant { consent?: "granted" | "declined"; bindingKey?: string; providerId?: string; modelId?: string; revision: number; updatedAt: number }
+export type BackstageExecutionRoute = "subscription_main_brain" | "direct_main_brain" | "local_ambient" | "kulo_provider_background";
+export interface BackstageAuthInspection {
+  authorized: boolean; route?: BackstageExecutionRoute; bindingKey?: string; errorCode?: string; message?: string;
+  mainBrain?: P.MainBrainConfig; subscriptionKey?: string; defaultProvider?: string; defaultModel?: string;
+  localModelId?: string; thinkingLevel?: P.ThinkingEffort;
+}
+
+export const isLocalBackstageBgMode = (m: unknown): boolean => m === "local-managed" || m === "local";
+
+export function formatBackstageDayKey(nowMs: number, timezone?: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: timezone?.trim() || undefined }).formatToParts(nowMs);
+    const y = parts.find((p) => p.type === "year")?.value, m = parts.find((p) => p.type === "month")?.value, d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch { /* fallback UTC */ }
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function verifyBackstageSubscriptionGrant(opts: {
+  mainBrain: P.MainBrainConfig; externalClients: Readonly<Record<string, P.ExternalClientConnection>> | undefined;
+  grant: Pick<BackstageSubscriptionGrant, "consent" | "bindingKey" | "providerId" | "modelId" | "clientId"> | undefined;
+  ambient: Pick<AmbientModelService, "requireInstalled">;
+}): string {
+  const { mainBrain: mb, externalClients, grant, ambient } = opts;
+  if (mb.provider !== "acp:antigravity" && mb.provider !== "acp:pi") throw new KuloHttpError(409, "backstage_provider_unsupported", "当前外置主脑不支持无会话零工具幕后短推理。");
+  const liveKey = installedGrantKey(externalClients, mb);
+  if (!liveKey) throw new KuloHttpError(409, "assistant_model_unavailable", "所选订阅主脑客户端或型号不可用。");
+  if (!grant || grant.consent !== "granted" || !grant.bindingKey) throw new KuloHttpError(409, "backstage_subscription_consent_required", "调用订阅主脑进行幕后推理前必须完成显式授权。");
+  if (grant.bindingKey !== liveKey || (grant.providerId !== undefined && grant.providerId !== mb.provider)
+      || (grant.clientId !== undefined && grant.clientId !== mb.clientId) || (grant.modelId !== undefined && grant.modelId !== mb.modelId)) {
+    throw new KuloHttpError(409, "backstage_subscription_binding_drifted", "订阅主脑的模型、设备或验证状态已变更，请重新授权。");
+  }
+  if (ambient.requireInstalled(mb, "backstage_review").key !== liveKey) throw new KuloHttpError(409, "backstage_subscription_binding_drifted", "订阅主脑绑定校验不一致，已阻断幕后调用。");
+  return liveKey;
+}
+
+export function evaluateBackstageAuthFromDocs(
+  host: {
+    ambient: Pick<AmbientModelService, "requireInstalled">;
+    defaultProviderId?: string;
+    subscriptionGrant?: Pick<BackstageSubscriptionGrant, "consent" | "bindingKey" | "providerId" | "modelId" | "clientId">;
+    directApiGrant?: Pick<BackstageDirectApiGrant, "consent" | "bindingKey" | "providerId" | "modelId">;
+  },
+  docs: {
+    stateSnap?: Readonly<Parameters<typeof agentSelection>[0]>;
+    settingsSnap?: Readonly<Parameters<typeof agentSelection>[1]>;
+    liveBudget?: Readonly<{ localOnly?: boolean; subscriptionGrant?: BackstageSubscriptionGrant; directApiGrant?: BackstageDirectApiGrant }>;
+    liveTending?: Readonly<{ mode?: "shadow" | "active" }>;
+    asstSnap?: Readonly<AssistantDurableState>;
+  },
+  ambientStatus?: P.AssistantBackgroundModelStatus,
+): { auth: BackstageAuthInspection; directCheck?: { provider: string; model: string } } {
+  const { stateSnap, settingsSnap, liveBudget, liveTending, asstSnap } = docs;
+  const shadowDeny = (): BackstageAuthInspection => ({
+    authorized: false, errorCode: "backstage_shadow_mode",
+    message: "潜意识与幕后审议当前处于影子静默模式（shadow），未开启主动运行（active），禁止发起模型调用。",
+  });
+  const bg = asstSnap?.backgroundModel;
+  if (liveBudget?.localOnly === true) {
+    const localModelId = bg && isLocalBackstageBgMode(bg.mode) ? (bg.modelId?.trim() || ambientStatus?.modelId?.trim()) : undefined;
+    const localReady = Boolean(bg && isLocalBackstageBgMode(bg.mode) && bg.consent !== "declined" && localModelId && ambientStatus && isLocalBackstageBgMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error);
+    if (!localReady) return { auth: { authorized: false, errorCode: "backstage_local_only_unavailable", message: ambientStatus?.error || "当前已锁定仅使用本地模型（不计费），但本机后台模型未就绪或不可用" } };
+    return { auth: liveTending?.mode === "active" ? { authorized: true, route: "local_ambient", localModelId, bindingKey: `local:${bg!.mode}:${bg!.engine ?? ""}:${localModelId}` } : shadowDeny() };
+  }
+  const choice = stateSnap && settingsSnap ? agentSelection(stateSnap, settingsSnap, "kulo") : undefined, mb = choice?.mainBrain;
+  if (mb) {
+    const persistedSub = host.subscriptionGrant ?? liveBudget?.subscriptionGrant ?? (bg?.mode === "kulo-provider" && bg.providerId === mb.provider && bg.consent === "granted" ? bg : undefined);
+    try {
+      const subscriptionKey = verifyBackstageSubscriptionGrant({ mainBrain: mb, externalClients: settingsSnap?.externalClients, grant: persistedSub, ambient: host.ambient });
+      return { auth: liveTending?.mode === "active" ? { authorized: true, route: "subscription_main_brain", bindingKey: subscriptionKey, mainBrain: mb, subscriptionKey } : shadowDeny() };
+    } catch (err) {
+      const code = asRecord(err)?.code;
+      return { auth: { authorized: false, errorCode: typeof code === "string" ? code : "backstage_model_ungranted", message: err instanceof Error ? err.message : "幕后订阅推理未获显式授权" } };
+    }
+  }
+  const subAsDirect = liveBudget?.subscriptionGrant && !liveBudget.subscriptionGrant.clientId && !liveBudget.subscriptionGrant.providerId?.startsWith("acp:") ? liveBudget.subscriptionGrant : undefined;
+  const directGrant = host.directApiGrant ?? liveBudget?.directApiGrant ?? subAsDirect;
+  if (directGrant?.consent === "declined" || bg?.consent === "declined") {
+    return { auth: { authorized: false, errorCode: "backstage_model_declined", message: "后台模型或幕后直连推理授权已被拒绝" } };
+  }
+  const mainModelId = choice?.defaultModel?.trim(), mainProviderId = choice?.defaultProvider?.trim() || host.defaultProviderId || "kulo-gateway";
+  const liveDirectBindingKey = mainModelId ? memberGrantKey({ defaultProvider: mainProviderId, defaultModel: mainModelId, thinkingLevel: "off" }, settingsSnap?.externalClients, settingsSnap?.model) : undefined;
+  if (directGrant?.consent === "granted" && !(directGrant as { clientId?: string }).clientId && !directGrant.providerId?.startsWith("acp:")) {
+    if (!mainModelId || (directGrant.providerId && directGrant.providerId !== mainProviderId) || (directGrant.modelId && directGrant.modelId !== mainModelId) || (directGrant.bindingKey && directGrant.bindingKey !== liveDirectBindingKey)) {
+      return { auth: { authorized: false, errorCode: "backstage_direct_binding_drifted", message: "直连主脑模型的接口地址或授权绑定已变更，请重新授权" } };
+    }
+    return {
+      auth: liveTending?.mode === "active" ? { authorized: true, route: "direct_main_brain", bindingKey: liveDirectBindingKey ?? `direct:${mainProviderId}:${mainModelId}`, defaultProvider: mainProviderId, defaultModel: mainModelId, thinkingLevel: choice?.thinkingLevel } : shadowDeny(),
+      directCheck: { provider: mainProviderId, model: mainModelId },
+    };
+  }
+  if (bg && isLocalBackstageBgMode(bg.mode)) {
+    const localModelId = bg.modelId?.trim() || ambientStatus?.modelId?.trim();
+    const localReady = Boolean(localModelId && ambientStatus && isLocalBackstageBgMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error);
+    if (!localReady) return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus?.error || "本机后台模型未就绪或不可用" } };
+    return { auth: liveTending?.mode === "active" ? { authorized: true, route: "local_ambient", localModelId, bindingKey: `local:${bg.mode}:${bg.engine ?? ""}:${localModelId}` } : shadowDeny() };
+  }
+  if (bg && bg.mode === "kulo-provider") {
+    if (bg.consent !== "granted" || P.isMainBrainProviderId(bg.providerId)) {
+      return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型未完成显式费用授权" } };
+    }
+    const safeBg = settingsSnap ? safeBackground(settingsSnap, bg) : bg;
+    const bgProvider = safeBg.mode === "kulo-provider" ? safeBg.providerId?.trim() : undefined, bgModel = safeBg.mode === "kulo-provider" ? safeBg.modelId?.trim() : undefined;
+    if (!bgProvider || !bgModel) return { auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型授权绑定已变更，请重新确认" } };
+    if (ambientStatus && (ambientStatus.mode !== "kulo-provider" || !ambientStatus.running || Boolean(ambientStatus.error))) {
+      return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: ambientStatus.error || "已选后台模型不可用" } };
+    }
+    const effort = bgProvider === mainProviderId && bgModel === mainModelId ? choice?.thinkingLevel : undefined;
+    const bgKey = safeBg.bindingKey ?? memberGrantKey({ defaultProvider: bgProvider, defaultModel: bgModel, thinkingLevel: "off" }, settingsSnap?.externalClients, settingsSnap?.model) ?? "";
+    return {
+      auth: liveTending?.mode === "active" ? { authorized: true, route: "kulo_provider_background", bindingKey: `bg:${bgProvider}:${bgModel}:${bgKey}`, defaultProvider: bgProvider, defaultModel: bgModel, thinkingLevel: effort } : shadowDeny(),
+      directCheck: { provider: bgProvider, model: bgModel },
+    };
+  }
+  if (!mainModelId) return { auth: { authorized: false, errorCode: "assistant_model_unavailable", message: "未配置可用的模型" } };
+  return {
+    auth: { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型已关闭且未授予当前直连主脑幕后推理费用权限" },
+    directCheck: { provider: mainProviderId, model: mainModelId },
+  };
 }
