@@ -3,12 +3,13 @@ import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-dur
 import type * as P from "@kulo/protocol";
 import type { IdentitySaved, VerificationReceipt } from "@kulo/protocol";
 import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
+import type { AssistantDurableState } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { isRecord } from "./core/validation.js";
 import { DeliveryReceiptDoc, deliveryReceiptKey } from "./delivery-receipts.js";
 import { scheduleAuthorityDenied } from "./schedule-authority.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
-import { WorkContinuityDoc, type CheckBackRecord, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
+import { normalizeContinuityTicketId, WorkContinuityDoc, type CheckBackRecord, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
 import type { PendingOwnerWakeRecord } from "./work-handoff.js";
 import type { RequiredVerificationCriterionInput, VerificationContentSourceKind } from "./work-verification.js";
 
@@ -84,7 +85,13 @@ export interface RelationshipEvolutionProposal {
   unifiedDiff: string; summary: string; confirmedFactRefs: string[]; payloadHash: string;
   confirmToken?: string; confirmedByEntryId?: number; appliedAt?: number; createdAt: number; updatedAt: number;
 }
-export interface ContinuityHighwaterBeacon { maxEpoch: number; lastStateDigest: string; digestVersion?: number; updatedAt?: number }
+export interface PendingDispatchHighwaterEntry {
+  goalId: string; waveId: string; stepId: string; externalEffectKey?: string; at: number;
+}
+export interface ContinuityHighwaterBeacon {
+  maxEpoch: number; lastStateDigest: string; digestVersion?: number; updatedAt?: number;
+  pendingDispatchReservations?: Record<string, PendingDispatchHighwaterEntry>;
+}
 export interface ConsumedGoalReconfirmRecord { goalId?: string; goalIds: string[]; allowBatchAll: boolean; freezeEpoch?: number; restoredGeneration?: number }
 export interface GoalConvergenceDurableState {
   revision: number; committedEpoch: number; backupFrozen?: boolean; backupFreezeReason?: string; unverifiedReplica?: boolean; lastFrozenReplicaToken?: string;
@@ -136,6 +143,151 @@ export function parseContinuityTicketRef(raw: string | undefined): { ticketId: s
   if (!body.includes(":")) return { ticketId: body };
   const m = /^([^:]+):e([1-9]\d*)$/i.exec(body);
   return m ? { ticketId: m[1]!.trim(), declaredRunEpoch: Number(m[2]) } : null;
+}
+
+export function isTicketBoundToAnotherStepInPlan(
+  plan: Readonly<GoalWavePlan> | undefined, ticketId: string, currentStepId?: string, currentWaveId?: string,
+): boolean {
+  if (!plan || !ticketId) return false;
+  return plan.waves.some((w) => w.waveSteps.some((s) => {
+    const isSameStep = currentWaveId !== undefined ? (w.id === currentWaveId && s.id === currentStepId) : s.id === currentStepId;
+    return !isSameStep && (parseContinuityTicketRef(s.ticketId)?.ticketId ?? normalizeContinuityTicketId(s.ticketId)) === ticketId;
+  }));
+}
+
+function isModelOrDigestAccountRef(rawVal: string, hasExecutorModelClient: boolean): boolean {
+  const trimmed = rawVal.trim();
+  if (!trimmed) return true;
+  const stripped = trimmed.replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
+  if (CONNECTOR_QUALIFIER_RE.test(stripped)) return false;
+  if (hasExecutorModelClient) return true;
+  return /^[0-9a-f]{16,128}$/i.test(trimmed)
+    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)
+    || /^(?:openai|openai-codex|codex|anthropic|claude|google|gemini|antigravity|opencode|pi|cursor|windsurf|ollama|omlx|vllm|openrouter|deepseek|qwen|xai|mistral|acp|member|ext|del|delegation|sha256|fp|hash|tok|sess|key|sub|uid|usr|org)(?:[:/_-]|$)/i.test(trimmed)
+    || /^acct[_-]/i.test(trimmed)
+    || /[@/\s=]/.test(trimmed);
+}
+
+export function resolveEffectiveTicketConnectorSources(
+  tk: Readonly<P.TicketRecord>, stepSource: string | undefined, goal?: Readonly<GoalRecord>,
+  plan?: Readonly<GoalWavePlan>, currentStepId?: string, currentWaveId?: string,
+  asstDoc?: Readonly<Pick<AssistantDurableState, "lark" | "mutedApps">>,
+): string[] | null {
+  if (isTicketBoundToAnotherStepInPlan(plan, tk.id, currentStepId, currentWaveId)) return null;
+  if (tk.projectId && goal?.projectId && tk.projectId !== goal.projectId) return null;
+  const srcTrim = stepSource?.trim() ?? "", srcLow = srcTrim.toLowerCase();
+  if (!srcLow) return [];
+  const [rawFam, ...restParts] = srcLow.split(":");
+  const origAcctRaw = srcTrim.includes(":") ? srcTrim.slice(srcTrim.indexOf(":") + 1).trim() : "";
+  const stepFam = normConnectorFamily(rawFam), stepAcct = restParts.join(":").trim() || undefined;
+  const origCaseByLow = new Map<string, string>();
+  const noteCase = (rawAcct: string | undefined) => {
+    const clean = rawAcct?.trim();
+    if (clean && !origCaseByLow.has(clean.toLowerCase())) origCaseByLow.set(clean.toLowerCase(), clean);
+  };
+  if (origAcctRaw) noteCase(origAcctRaw);
+  const knownStepFamAccounts = new Set<string>(), otherFamAccounts = new Set<string>();
+  let planHasBroadStepFam = false;
+  for (const asrc of plan?.authorizedSources ?? []) {
+    const trimA = asrc.trim(), low = trimA.toLowerCase(), idx = low.indexOf(":");
+    const fam = normConnectorFamily(idx > 0 ? low.slice(0, idx) : low);
+    const acct = idx > 0 && idx < low.length - 1 ? low.slice(idx + 1).trim() : "";
+    if (idx > 0 && idx < trimA.length - 1) noteCase(trimA.slice(idx + 1));
+    if (fam === stepFam) {
+      if (acct) knownStepFamAccounts.add(acct); else planHasBroadStepFam = true;
+    } else if (acct) otherFamAccounts.add(acct);
+  }
+  const liveLarkProfiles = stepFam === "lark" && Array.isArray(asstDoc?.lark?.selectedProfiles) && asstDoc.lark.selectedProfiles.length > 0
+    ? new Set(asstDoc.lark.selectedProfiles.map((p) => { noteCase(p); return p.trim().toLowerCase(); }).filter(Boolean))
+    : undefined;
+  const specificConstraints: Array<Set<string>> = [];
+  if (stepAcct) specificConstraints.push(new Set([stepAcct]));
+  if (!planHasBroadStepFam && knownStepFamAccounts.size > 0) specificConstraints.push(new Set(knownStepFamAccounts));
+  const parseExplicitConnector = (rawVal: string): { fam: string; acct?: string } | undefined => {
+    const strippedRaw = rawVal.trim().replace(/^(?:account|profile|acct):/i, "").trim(), body = strippedRaw.toLowerCase();
+    if (!body || !CONNECTOR_QUALIFIER_RE.test(body)) return undefined;
+    const colonIdx = strippedRaw.indexOf(":");
+    if (colonIdx > 0 && colonIdx < strippedRaw.length - 1) noteCase(strippedRaw.slice(colonIdx + 1));
+    const [qf, ...qr] = body.split(":"), qAcct = qr.join(":").trim() || undefined;
+    return { fam: normConnectorFamily(qf), acct: qAcct };
+  };
+  const extTk = tk as Readonly<P.TicketRecord & { sourceApp?: string; accountRef?: string }>;
+  if (extTk.sourceApp?.trim() && extTk.sourceApp.trim().toLowerCase() !== "local") {
+    const p = parseExplicitConnector(extTk.sourceApp);
+    if (!p || p.fam !== stepFam) return null;
+    if (p.acct) specificConstraints.push(new Set([p.acct]));
+  }
+  if (tk.connectionIds?.length) {
+    const parsedConns = tk.connectionIds.map(parseExplicitConnector).filter((x): x is { fam: string; acct?: string } => Boolean(x));
+    const sameFam = parsedConns.filter((c) => c.fam === stepFam);
+    if (parsedConns.length > 0 && sameFam.length === 0) return null;
+    if (sameFam.length > 0 && !sameFam.some((c) => !c.acct)) specificConstraints.push(new Set(sameFam.map((c) => c.acct!)));
+  }
+  const addAccountConstraint = (rawVal: string | undefined, hasModelClient: boolean): boolean => {
+    const trimmed = rawVal?.trim();
+    if (!trimmed || trimmed.toLowerCase() === "local") return true;
+    const p = parseExplicitConnector(trimmed);
+    if (p) {
+      if (p.fam !== stepFam) return false;
+      if (p.acct) specificConstraints.push(new Set([p.acct]));
+      return true;
+    }
+    if (isModelOrDigestAccountRef(trimmed, hasModelClient)) return true;
+    const origBody = trimmed.replace(/^(?:account|profile):/i, "").trim(), body = origBody.toLowerCase();
+    if (!body) return true;
+    if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return false;
+    noteCase(origBody); specificConstraints.push(new Set([body])); return true;
+  };
+  if (!addAccountConstraint(extTk.accountRef, false)) return null;
+  const hasExecModelClient = Boolean(tk.externalExecution?.clientId || tk.delegation?.executor?.clientId || tk.delegation?.executor?.modelId || tk.memberExecution);
+  if (!addAccountConstraint(tk.delegation?.executor?.accountRef, hasExecModelClient)) return null;
+  if (tk.scope?.trim() && tk.scope.trim().toLowerCase() !== "local") {
+    const trimmedScope = tk.scope.trim(), hasAcctPrefix = /^(?:account|profile):/i.test(trimmedScope);
+    const p = parseExplicitConnector(trimmedScope);
+    if (p) {
+      if (p.fam !== stepFam) return null;
+      if (p.acct) specificConstraints.push(new Set([p.acct]));
+    } else {
+      const origBody = trimmedScope.replace(/^(?:account|profile):/i, "").trim(), body = origBody.toLowerCase();
+      if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return null;
+      const isBareConnectorProfile = !tk.workspaceDir && !tk.projectId && !tk.externalExecution && !tk.memberExecution
+        && /^[a-z][a-z0-9._-]{1,31}$/i.test(body) && !["all", "root", "main", "none", "read_only", "staged", "direct"].includes(body);
+      if (body && (hasAcctPrefix || knownStepFamAccounts.has(body) || Boolean(liveLarkProfiles?.has(body)) || isBareConnectorProfile)) {
+        noteCase(origBody); specificConstraints.push(new Set([body]));
+      }
+    }
+  }
+  if (tk.delegation?.executor?.bindingKey?.trim()) {
+    const p = parseExplicitConnector(tk.delegation.executor.bindingKey);
+    if (p) {
+      if (p.fam !== stepFam) return null;
+      if (p.acct) specificConstraints.push(new Set([p.acct]));
+    }
+  }
+  const allConstraints = [...specificConstraints, ...(liveLarkProfiles && liveLarkProfiles.size > 0 ? [liveLarkProfiles] : [])];
+  if (allConstraints.length > 0) {
+    const acctMatches = (a: string, b: string) => a === b || a.startsWith(`${b}:`) || b.startsWith(`${a}:`);
+    let inter = [...allConstraints[0]!];
+    for (let i = 1; i < allConstraints.length; i++) {
+      const next = [...allConstraints[i]!], merged: string[] = [];
+      for (const a of inter) for (const b of next) if (acctMatches(a, b)) {
+        const spec = a.length >= b.length ? a : b;
+        if (!merged.includes(spec)) merged.push(spec);
+      }
+      inter = merged;
+      if (inter.length === 0) return null;
+    }
+    if (specificConstraints.length > 0) return inter.map((acct) => `${stepFam}:${origCaseByLow.get(acct) ?? acct}`);
+  }
+  return [srcTrim];
+}
+
+export function isTicketCompatibleWithStepSource(
+  tk: Readonly<P.TicketRecord>, stepSource: string | undefined, goal?: Readonly<GoalRecord>,
+  plan?: Readonly<GoalWavePlan>, currentStepId?: string, currentWaveId?: string,
+  asstDoc?: Readonly<Pick<AssistantDurableState, "lark" | "mutedApps">>,
+): boolean {
+  return resolveEffectiveTicketConnectorSources(tk, stepSource, goal, plan, currentStepId, currentWaveId, asstDoc) !== null;
 }
 
 export function isLedgerOwnedByStep(
@@ -235,9 +387,11 @@ function verifyReceiptTicketAttribution(
   }
 
   if (expTicketId) {
+    if (expTicketEpoch === undefined || !Number.isSafeInteger(expTicketEpoch) || expTicketEpoch < 1) return false;
     if (!parsedId || parsedId.ticketId !== expTicketId) return false;
+    if (parsedId.declaredRunEpoch === undefined || parsedId.declaredRunEpoch !== expTicketEpoch) return false;
     if (seenIds.some((id) => id !== expTicketId)) return false;
-    if (expTicketEpoch !== undefined && ackEpoch !== expTicketEpoch) return false;
+    if (ackEpoch === undefined || ackEpoch !== expTicketEpoch) return false;
   } else if (ackEpoch !== undefined && suffixEpochs.some((sEp) => sEp !== ackEpoch)) {
     return false;
   }
@@ -262,7 +416,19 @@ export async function verifyExternalEffectInHub(
   const led = isLedgerOwnedByStep(rawLed, { goalId: probe.goalId, waveId: probe.waveId, stepId: probe.stepId }) ? rawLed : undefined;
   const goal = contDoc?.goals?.[probe.goalId];
   const plan = convDoc?.plans?.[probe.goalId], step = plan?.waves.find((w) => w.id === probe.waveId)?.waveSteps.find((s) => s.id === probe.stepId);
-  const actRes = plan?.activeReservations?.[`${probe.waveId}:${probe.stepId}`] ?? step?.inFlight;
+  const perStepRes = plan?.activeReservations?.[`${probe.waveId}:${probe.stepId}`];
+  const actRes = perStepRes ?? step?.inFlight;
+  const distinctExtKeys = new Set([
+    key, nonEmptyStr(step?.externalEffectKey), nonEmptyStr(step?.inFlight?.externalEffectKey),
+    nonEmptyStr(perStepRes?.externalEffectKey), nonEmptyStr(led?.externalEffectKey),
+  ].filter((x): x is string => Boolean(x)));
+  if (distinctExtKeys.size > 1) {
+    return { status: "unknown", reason: "计划步骤冻结的 externalEffectKey 与在途预留、账本或探针键不一致，拒绝验收并隔离对账" };
+  }
+  if (convDoc?.externalEffects && Object.values(convDoc.externalEffects).some((e) =>
+    e && e.externalEffectKey !== key && isLedgerOwnedByStep(e, { goalId: probe.goalId, waveId: probe.waveId, stepId: probe.stepId, reservationId: nonEmptyStr(probe.reservationId) ?? nonEmptyStr(actRes?.reservationId) }))) {
+    return { status: "unknown", reason: "检测到同一步骤预留关联了不同的外部效果账本键，拒绝验收并隔离对账" };
+  }
   const expTopicId = led?.topicId ?? goal?.topicId, expConvId = led?.conversationId ?? goal?.conversationId;
   const expResId = nonEmptyStr(probe.reservationId) ?? nonEmptyStr(actRes?.reservationId) ?? nonEmptyStr(led?.reservationId);
   const durableEffKind = nonEmptyStr(actRes?.expectedEffectKind) ?? nonEmptyStr(led?.expectedEffectKind) ?? nonEmptyStr(step?.expectedEffectKind);
@@ -282,8 +448,10 @@ export async function verifyExternalEffectInHub(
   }
   const expTicketId = parseContinuityTicketRef(led?.ticketId ?? step?.ticketId ?? goal?.ticketId)?.ticketId;
   const expTicketEpoch = led?.ticketRunEpoch ?? step?.ticketRunEpoch
-    ?? (expTicketId ? ((expTicketId === parseContinuityTicketRef(goal?.ticketId)?.ticketId ? goal?.ticketRunEpoch : undefined) ?? plan?.pinnedTicketRunEpochs?.[expTicketId]) : undefined)
-    ?? (expTicketId ? stDoc?.tickets?.[expTicketId]?.runEpoch : undefined);
+    ?? (expTicketId ? ((expTicketId === parseContinuityTicketRef(goal?.ticketId)?.ticketId ? goal?.ticketRunEpoch : undefined) ?? plan?.pinnedTicketRunEpochs?.[expTicketId]) : undefined);
+  if (expTicketId && (typeof expTicketEpoch !== "number" || !Number.isSafeInteger(expTicketEpoch) || expTicketEpoch < 1)) {
+    return { status: "unknown", reason: `绑定工单 '${expTicketId}' 缺少持久化预留代次（ticketRunEpoch），拒绝借用实时工单代次验收` };
+  }
   const boundTk = expTicketId ? stDoc?.tickets?.[expTicketId] : undefined;
   const boundTkUnsettledOrDrifted = Boolean(expTicketId && (!boundTk || boundTk.status === "running" || boundTk.status === "pausing" || boundTk.status === "queued" || !boundTk.latestReport || (expTicketEpoch !== undefined && boundTk.runEpoch !== expTicketEpoch)));
   const stripped = key.startsWith("delivery:") ? key.slice(9).trim() : key;
@@ -291,7 +459,8 @@ export async function verifyExternalEffectInHub(
     const dr = await harness.snapshot(DeliveryReceiptDoc, rk, ctx);
     if (!dr || dr.phase === "empty" || NON_EFFECT_DELIVERY_ACTIONS.has(dr.action) || /^(?:assistant\.item|chat\.|ui\.)/.test(dr.action)) continue;
     const ack = isRecord(dr.ack) ? dr.ack : {};
-    const effKind = nonEmptyStr(ack.effectKind), canonTarget = nonEmptyStr(ack.canonicalTarget), opDigest = nonEmptyStr(ack.operationDigest), ackResId = nonEmptyStr(ack.reservationId);
+    const effKind = nonEmptyStr(ack.effectKind), canonTarget = nonEmptyStr(ack.canonicalTarget), opDigest = nonEmptyStr(ack.operationDigest), ackResId = nonEmptyStr(ack.reservationId), ackExtKey = nonEmptyStr(ack.externalEffectKey);
+    if (ackExtKey && ackExtKey !== key) continue;
     const hasPositiveAttribution = Boolean(
       effKind && !NON_EFFECT_DELIVERY_ACTIONS.has(effKind) && dr.action === effKind
       && (!nonEmptyStr(ack.expectedAction) || dr.action === nonEmptyStr(ack.expectedAction))
@@ -359,7 +528,38 @@ export async function verifyExternalEffectInHub(
 }
 
 export const PSYCH_EVAL_RE = /(?:依恋类型|人格障碍|心理画像|自恋型|讨好型人格|焦虑型依恋|精神分析|neurotic|narcissis|attachment\s+style)/iu;
-export const NEGATED_INTENT_RE = /(?:(?:并未|未曾|尚未|暂未|从未|未予|未经|未|没有|没曾|没|并不|并非|不是|不曾|不会|不能|不可|不得|禁止|拒绝|不同意|不批准|不确认|不接受|无意|无需|不用|不必|不要|别)\s*(?:曾|予|予以|去|再)?\s*(?:同意|确认|批准|授权|采纳|允许|应用|保存|写入|修改|改|更新|恢复|解冻|启用|开启|重启|继续|执行)|不(?:要|用|必|同意|确认|批准|授权|采纳|应用|保存|写入|修改|改|更新|恢复|解冻|启用|开启|重启|继续|执行)|别(?:改|存|保存|写入|应用|更新|恢复|解冻|启用|继续|执行)|暂不|先不|先别|算了|取消|拒绝|撤回|作罢|\b(?:did\s+not|didn't|have\s+not|haven't|has\s+not|hasn't|was\s+not|wasn't|were\s+not|weren't|is\s+not|isn't|are\s+not|aren't|do\s+not|don't|never|no|not|neither|refuse(?:\s+to)?|reject|decline|cancel|forbid|prohibit|hold\s+off|wait)\b)/iu;
+const NEG_WORD_SRC = "(?:并未|未曾|尚未|暂未|从未|未予|未经|还没(?:有)?|没有|没曾|并不|并非|不是|不曾|不会|不能|不可|不得|禁止|拒绝|不同意|不批准|不确认|不接受|不取消|不删除|不恢复|不解冻|不打算|不准备|不想|不愿(?:意)?|无意|无需|不用|不必|不要|切勿|勿|未(?!来)|没(?!问题|关系|事|错)|别|不|\\b(?:not|never|no|neither|without|refuse(?:\\s+to)?|reject|decline|forbid|prohibit|don't|do\\s+not|didn't|did\\s+not|haven't|have\\s+not|hasn't|has\\s+not|won't|will\\s+not|can't|cannot|shouldn't|should\\s+not|wouldn't|would\\s+not)\\b)";
+export const UNDECIDED_OR_CONDITIONAL_RE = /(?:是否|要不要|该不该|应不应该|能不能|可不可以|好不好|行不行|还没决定|尚未决定|未决定|没定下来|没想好|还在考虑|再考虑|考虑一下|待定|不确定|拿不准|犹豫|纠结|\b(?:whether(?:\s+or\s+not)?(?:\s+to)?|undecided|not\s+sure|unsure|haven't\s+decided|have\s+not\s+decided|hasn't\s+decided|still\s+considering|considering\s+whether|let\s+me\s+think)\b)/iu;
+const REL_TARGET_VERBS_SRC = "(?:同意|确认|批准|授权|采纳|允许|接受|应用|保存|写入|修改|改|更新|落地|生效|\\b(?:approve|confirm|agree|adopt|apply|save|write|update|accept|allow)\\b)";
+const RECONFIRM_TARGET_VERBS_SRC = "(?:恢复|解冻|确认|重新确认|重新启用|重启|启用|开启|继续|执行|推进|跟进|运行|派发|同意|批准|\\b(?:reconfirm|unfreeze|resume|restart|continue|enable|confirm|approve)\\b)";
+const WAKE_CANCEL_TARGET_VERBS_SRC = "(?:取消|删除|清除|清理|移除|作废|丢弃|放弃|\\b(?:cancel|delete|remove|clear|drop|discard)\\b)";
+const makeClauseNegRe = (verbsSrc: string) => new RegExp(`${NEG_WORD_SRC}(?:[^，,。；;！!？?\\n\\r]{0,12}|[A-Za-z0-9\\s'-]{0,20})${verbsSrc}`, "iu");
+const REL_CLAUSE_NEG_RE = makeClauseNegRe(REL_TARGET_VERBS_SRC);
+const RECONFIRM_CLAUSE_NEG_RE = makeClauseNegRe(RECONFIRM_TARGET_VERBS_SRC);
+const WAKE_CANCEL_CLAUSE_NEG_RE = makeClauseNegRe(WAKE_CANCEL_TARGET_VERBS_SRC);
+const STANDALONE_NON_CANCEL_ABORT_RE = /(?:暂不|先不|先别|算了|取消|拒绝|撤回|作罢|\b(?:hold\s+off|cancel|reject|decline)\b)/iu;
+const STANDALONE_CANCEL_ABORT_RE = /^(?:拒绝|不同意|不确认|不要|算了|暂不|先不|先别|no\b|reject\b|decline\b)/iu;
+
+export type ConfirmationActionGuardKind = "relationship_approve" | "goal_reconfirm" | "wake_reconfirm" | "wake_cancel";
+
+export function hasNegatedOrUndecidedActionClause(text: string, kind: ConfirmationActionGuardKind): boolean {
+  const clean = text.trim();
+  if (!clean || INTERROGATIVE_RE.test(clean) || UNDECIDED_OR_CONDITIONAL_RE.test(clean)) return true;
+  if (kind === "wake_cancel") {
+    if (STANDALONE_CANCEL_ABORT_RE.test(clean)) return true;
+  } else if (REJECT_CONFIRM_RE.test(clean) || STANDALONE_NON_CANCEL_ABORT_RE.test(clean)) {
+    return true;
+  }
+  const negRe = kind === "relationship_approve" ? REL_CLAUSE_NEG_RE : kind === "wake_cancel" ? WAKE_CANCEL_CLAUSE_NEG_RE : RECONFIRM_CLAUSE_NEG_RE;
+  for (const rawClause of clean.split(/[，,。；;！!？?\n\r]+/u)) {
+    const clause = rawClause.trim().replace(/(?:刚才|之前|上次)?(?:尚未|还未|未|没)完成的/gu, "待续的");
+    if (!clause) continue;
+    if (negRe.test(clause)) return true;
+  }
+  return false;
+}
+
+export const NEGATED_INTENT_RE = REL_CLAUSE_NEG_RE;
 export const INTERROGATIVE_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
 export const REL_RECEIPT_OR_DEFER_RE = /(?:确认\s*收到|已\s*收到|收到[^\n。；;]{0,24}?(?:提案|方案|更新|约定|偏好|草稿)|知悉|知道了|了解了|先收下|稍后|回头|晚点|待会|改天|以后|之后再|再看|先看(?:一下|看)?|先放(?:着|一放)?|暂不|缓一缓|等等再|\b(?:later|noted|got\s+it|received|acknowledge(?:\s+receipt)?|check\s+later|review\s+later|look\s+at\s+(?:it|this)\s+later|hold\s+on)\b)/iu;
 export const REL_ADOPTION_APPROVE_RE = /(?:同意(?:\s*(?:按此|修改|更新|写入|采纳|应用|保存|生效|这条|该|上述|此|提案|方案|协作))?|确认\s*(?:同意|批准|更新|修改|写入|应用|采纳|保存|生效|落地)|批准(?:\s*(?:修改|更新|写入|应用|采纳|保存|关系提案|协作关系|这条|该|提案|方案))?|采纳(?:\s*(?:并|这条|该|提案|方案|更新|修改))?|(?:请|正式|直接|立即)\s*(?:应用|写入|采纳)\s*(?:这条|该|上述)?(?:提案|方案|关系|约定|偏好)|按(?:这个|此|上述)(?:改|更新|修改|保存|写入|应用)|就这么(?:改|更新|定|保存)|\b(?:approve(?:\s+and\s+(?:apply|save))?|confirm\s+(?:and\s+)?(?:apply|update|save|write|adopt)|agree\s+to\s+(?:apply|update|save|adopt)|apply\s+(?:this|the)\s+(?:relationship\s+)?(?:proposal|update))\b)/iu;
@@ -367,10 +567,9 @@ export const REL_NON_PROPOSAL_ARTIFACT_RE = /(?:会议纪要|纪要|周报(?!习
 export const REL_EXPLICIT_TARGET_RE = /(?:relationship\.md|协作关系|关系(?:演进)?提案|关系更新|协作(?:约定|偏好|习惯)|相处(?:习惯|偏好|方式)|(?:长期|汇报|沟通|工作)(?:偏好|习惯)|演进提案|(?:这条|该|上述|当前)(?:提案|习惯|偏好|约定)|\b(?:relationship\s+(?:proposal|document|agreement|update|evolution)|collaboration\s+(?:proposal|agreement|preference|habit))\b)/iu;
 const REL_GENERIC_STOPWORDS_RE = /(?:更新|修改|新增|记录|长期|已确认|用户|协作|项目|工作|沟通|日常|关系|偏好|习惯|约定|提案|方案|格式|方式|常规|请|的|和|与|在|中|把|按|将)/gu;
 const GOAL_RECONFIRM_ACTION_RE = /(?:恢复|解冻|重新确认|重新启用|重启|继续(?:执行|推进|跟进|运行|恢复)|确认(?:恢复|继续|执行|解冻)|\b(?:reconfirm|unfreeze|resume|restart|continue\s+(?:executing|running|the\s+goal|goal|task))\b)/iu;
-const GOAL_RECONFIRM_NOUN_RE = /(?:目标|任务|计划|波次|复查|唤醒|提醒|冻结|备份|\b(?:goal|goals|task|tasks|plan|wave|check[-_ ]?back|wake|wakes|frozen|restored)\b)/iu;
+const GOAL_RECONFIRM_NOUN_RE = /(?:目标|任务|计划|波次|复查|\b(?:goal|goals|task|tasks|plan|plans|wave|waves|check[-_ ]?backs?)\b)/iu;
 const WAKE_TARGET_NOUN_RE = /(?:唤醒|提醒|待派发|消息提醒|复查提醒|冻结提醒|冻结唤醒|历史提醒|历史唤醒|\b(?:wake|wakes|reminder|reminders)\b)/iu;
 const GOAL_ONLY_NOUN_RE = /(?:目标|任务|计划|波次|\b(?:goal|goals|task|tasks|plan|plans|wave|waves)\b)/iu;
-const WAKE_CANCEL_NEGATED_RE = /(?:(?:并未|未曾|尚未|暂未|没有|没|并不|并非|不要|不用|不必|不允许|不同意|不确认|别)\s*(?:曾|去)?\s*(?:取消|删除|清除|清理|移除|作废|丢弃)|暂不(?:取消|删除|清除)|先不(?:取消|删除|清除)|先别(?:取消|删除|清除)|^(?:拒绝|不同意|不确认|算了|暂不|no\b|reject\b|decline\b)|\b(?:did\s+not|didn't|do\s+not|don't|never|not)\s+(?:cancel|delete|remove|clear|drop|discard)\b)/iu;
 const WAKE_CANCEL_ACTION_RE = /(?:取消|删除|清除|清理|移除|作废|丢弃|放弃|不用再提醒|不再提醒|\b(?:cancel|delete|remove|clear|drop|discard)\b)/iu;
 const GOAL_RECONFIRM_JOKE_RE = /(?:讲(?:个|刚才的|一个)?笑话|讲故事|聊(?:天|刚才)|说刚才的话|\btell\s+(?:the\s+|a\s+)?joke\b)/iu;
 export const SINGLE_ONLY_MODIFIER_RE = /(?:^|[\s，,。；;：:])(?:只|仅|单独|唯独|先只)\s*(?:确认|恢复|解冻|启用|继续|取消|删除)|\b(?:only|just)\s+(?:resume|unfreeze|reconfirm|confirm|cancel|delete)\b/iu;
@@ -415,7 +614,7 @@ function containsPhraseTokenBounded(haystack: string, phrase: string): boolean {
 
 export const isBatchReconfirmAllGoalsIntent = (text: string): boolean => {
   const clean = text.trim();
-  if (!clean || SINGLE_ONLY_MODIFIER_RE.test(clean) || NEGATED_INTENT_RE.test(clean)) return false;
+  if (!clean || SINGLE_ONLY_MODIFIER_RE.test(clean) || hasNegatedOrUndecidedActionClause(clean, "goal_reconfirm")) return false;
   return /(?:(?:恢复|解冻|重启|重新确认|继续执行)\s*(?:全部|所有|全量|各项)\s*(?:冻结|历史|恢复)?(?:的)?\s*(?:目标|任务|计划)|(?:全部|所有)\s*(?:冻结)?(?:目标|任务)\s*(?:都|均|全部)?\s*(?:恢复|解冻|继续执行)|\b(?:resume|unfreeze|reconfirm)\s+all\s+(?:frozen\s+|restored\s+)?(?:goals|tasks)\b)/iu.test(clean);
 };
 
@@ -437,9 +636,14 @@ export function doesTextMatchGoalTarget(text: string, goal: Readonly<GoalRecord>
 
 export function hasExplicitGoalReconfirmIntent(text: string, goalId?: string, goal?: Readonly<GoalRecord>): boolean {
   const clean = text.trim();
-  if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || GOAL_RECONFIRM_JOKE_RE.test(clean)) return false;
-  if (goalId && containsExactGoalId(clean, goalId) && (REL_ADOPTION_APPROVE_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
-  return GOAL_RECONFIRM_ACTION_RE.test(clean) && (GOAL_RECONFIRM_NOUN_RE.test(clean) || Boolean(goal && doesTextMatchGoalTarget(clean, goal)));
+  if (!clean || hasNegatedOrUndecidedActionClause(clean, "goal_reconfirm") || GOAL_RECONFIRM_JOKE_RE.test(clean)) return false;
+  const namesExactGoal = Boolean(goalId && containsExactGoalId(clean, goalId));
+  const matchesGoalText = Boolean(goal && doesTextMatchGoalTarget(clean, goal));
+  if (WAKE_TARGET_NOUN_RE.test(clean) && !GOAL_RECONFIRM_NOUN_RE.test(clean) && !namesExactGoal && !matchesGoalText) {
+    throw new KuloHttpError(403, "confirm_target_kind_mismatch", "用户消息仅请求恢复普通提醒或唤醒（Wake），未授权解冻目标（Goal）。");
+  }
+  if (namesExactGoal && (REL_ADOPTION_APPROVE_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
+  return GOAL_RECONFIRM_ACTION_RE.test(clean) && (GOAL_RECONFIRM_NOUN_RE.test(clean) || matchesGoalText);
 }
 
 function resolveWakeTopicIdInState(w: Readonly<PendingOwnerWakeRecord>, stateDoc: Readonly<KuloDurableState>): string {
@@ -465,15 +669,43 @@ export function isWakeAllowedInCallerScope(w: Readonly<PendingOwnerWakeRecord>, 
   return true;
 }
 
+export function parseWakeKeySpec(raw: string): { normalized: string; baseKey: string; generation?: number } {
+  const clean = raw.trim().toLowerCase().replace(/^wake:/, "");
+  const m = /^(.+?):([1-9]\d*)$/.exec(clean);
+  return m ? { normalized: clean, baseKey: m[1]!, generation: Number(m[2]) } : { normalized: clean, baseKey: clean };
+}
+
 export const wakeNeedleMatchesId = (id: string, needle: string): boolean => {
-  const lowId = id.toLowerCase().replace(/^wake:/, ""), lowNeedle = needle.toLowerCase().replace(/^wake:/, "");
-  return lowId === lowNeedle || lowNeedle.startsWith(`${lowId}:`) || lowId.startsWith(`${lowNeedle}:`);
+  const idSpec = parseWakeKeySpec(id), needleSpec = parseWakeKeySpec(needle);
+  if (!idSpec.baseKey || idSpec.baseKey !== needleSpec.baseKey) return false;
+  return idSpec.generation === needleSpec.generation;
 };
+
+export function doesWakeRecordMatchNeedle(
+  wk: string, w: Readonly<PendingOwnerWakeRecord>, needle: string, explicitWakeIdsFromText: readonly string[] = [],
+): boolean {
+  const needleSpec = parseWakeKeySpec(needle);
+  const wkSpec = parseWakeKeySpec(wk), recBase = w.key.trim().toLowerCase().replace(/^wake:/, ""), recGen = w.generation;
+  const targetHit = Boolean(w.targetKey && w.targetKey.trim().toLowerCase() === needle.trim().toLowerCase());
+  const keyHit = needleSpec.generation !== undefined
+    ? ((wkSpec.baseKey === needleSpec.baseKey && wkSpec.generation === needleSpec.generation) || (recBase === needleSpec.baseKey && recGen === needleSpec.generation))
+    : (recBase === needleSpec.baseKey || wk.trim().toLowerCase() === needleSpec.normalized);
+  if (!keyHit && !targetHit) return false;
+  if (explicitWakeIdsFromText.length > 0) {
+    return explicitWakeIdsFromText.some((eid) => {
+      if (w.targetKey && w.targetKey.trim().toLowerCase() === eid.trim().toLowerCase()) return true;
+      const eSpec = parseWakeKeySpec(eid);
+      if (eSpec.baseKey !== recBase && eSpec.baseKey !== wkSpec.baseKey) return false;
+      return eSpec.generation === undefined || eSpec.generation === (wkSpec.generation ?? recGen);
+    });
+  }
+  return true;
+}
 
 export function hasExplicitWakeReconfirmIntent(text: string, wakeKey?: string): boolean {
   const clean = text.trim();
-  if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || GOAL_RECONFIRM_JOKE_RE.test(clean)) return false;
-  const namesExactWake = Boolean(wakeKey && !wakeKey.startsWith("topic:") && !wakeKey.startsWith("goal:") && (containsExactIdentifier(clean, wakeKey) || containsExactIdentifier(clean, wakeKey.replace(/:\d+$/, ""))));
+  if (!clean || hasNegatedOrUndecidedActionClause(clean, "wake_reconfirm") || GOAL_RECONFIRM_JOKE_RE.test(clean)) return false;
+  const namesExactWake = Boolean(wakeKey && !wakeKey.startsWith("topic:") && !wakeKey.startsWith("goal:") && containsExactIdentifier(clean, wakeKey));
   if (!WAKE_TARGET_NOUN_RE.test(clean) && !namesExactWake) {
     if (GOAL_ONLY_NOUN_RE.test(clean)) throw new KuloHttpError(403, "confirm_target_kind_mismatch", "用户消息仅请求恢复目标（Goal），未授权解冻普通唤醒或提醒。");
     return false;
@@ -483,8 +715,8 @@ export function hasExplicitWakeReconfirmIntent(text: string, wakeKey?: string): 
 
 export function hasExplicitWakeCancelIntent(text: string, wakeKey?: string): boolean {
   const clean = text.trim();
-  if (!clean || INTERROGATIVE_RE.test(clean) || WAKE_CANCEL_NEGATED_RE.test(clean) || GOAL_RECONFIRM_JOKE_RE.test(clean) || !WAKE_CANCEL_ACTION_RE.test(clean)) return false;
-  const namesExactWake = Boolean(wakeKey && !wakeKey.startsWith("topic:") && !wakeKey.startsWith("goal:") && (containsExactIdentifier(clean, wakeKey) || containsExactIdentifier(clean, wakeKey.replace(/:\d+$/, ""))));
+  if (!clean || hasNegatedOrUndecidedActionClause(clean, "wake_cancel") || GOAL_RECONFIRM_JOKE_RE.test(clean) || !WAKE_CANCEL_ACTION_RE.test(clean)) return false;
+  const namesExactWake = Boolean(wakeKey && !wakeKey.startsWith("topic:") && !wakeKey.startsWith("goal:") && containsExactIdentifier(clean, wakeKey));
   if (!WAKE_TARGET_NOUN_RE.test(clean) && !namesExactWake) {
     if (GOAL_ONLY_NOUN_RE.test(clean)) throw new KuloHttpError(403, "confirm_target_kind_mismatch", "用户消息针对目标（Goal），未授权取消普通冻结唤醒或提醒。");
     return false;
@@ -514,7 +746,7 @@ export function hasExplicitRelationshipApprovalIntent(
   text: string, proposalId?: string, confirmToken?: string, proposal?: Readonly<RelationshipEvolutionProposal>,
 ): boolean {
   const clean = text.trim();
-  if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || REL_RECEIPT_OR_DEFER_RE.test(clean) || !REL_ADOPTION_APPROVE_RE.test(clean)) return false;
+  if (!clean || hasNegatedOrUndecidedActionClause(clean, "relationship_approve") || REL_RECEIPT_OR_DEFER_RE.test(clean) || !REL_ADOPTION_APPROVE_RE.test(clean)) return false;
   if ((proposalId && containsExactIdentifier(clean, proposalId)) || (confirmToken && containsExactIdentifier(clean, confirmToken))) return true;
   if (REL_NON_PROPOSAL_ARTIFACT_RE.test(clean) && !clean.toLowerCase().includes("relationship.md")) return false;
   return REL_EXPLICIT_TARGET_RE.test(clean) || Boolean(proposal && extractDistinctiveProposalPhrases(proposal).some((ph) => clean.includes(ph)));

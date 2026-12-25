@@ -1563,4 +1563,41 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
     expect(verifyCustomCriterionEvidence("crit-build", "项目构建通过", ["pnpm build 构建成功"]).status).toBe("passed");
     expect(verifyCustomCriterionEvidence("crit-build", "项目构建通过", ["Vitest: 18 passed, 0 failed"]).status).toBe("unverifiable");
   });
+
+  it("R10 P3-01 Astra R9 counterexamples: rejects 'ESLint: 18 passed, 0 failed', '前台测试的审批已通过', and '集成测试已通过' for unit-test criteria", () => {
+    const mkUnitTicket = (id: string, deliverable: string): P.TicketRecord => {
+      const tk = {
+        id, commandId: `cmd-${id}`, title: "单测门禁核验 R10", goal: "修复并跑通单测", scope: "src/",
+        acceptance: "必须通过单元测试", role: "coder", status: "ready" as const,
+        envId: "local", workspaceDir: ".", workerConversationId: 22, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(tk);
+      return tk;
+    };
+
+    for (const [id, text] of [
+      ["T-R10-ESLINT-PASSED", "ESLint: 18 passed, 0 failed"],
+      ["T-R10-APPROVAL-GENITIVE", "前台测试的审批已通过"],
+      ["T-R10-INTEGRATION-ONLY", "集成测试已通过"],
+    ] as const) {
+      const rec = evaluateWorkVerification({ ticket: mkUnitTicket(id, text), authorizationCurrent: true, now: 3 });
+      expect(rec.verdict).toBe("unverifiable");
+      expect(rec.criteria.find((c) => c.id === "acceptance:test_evidence")?.result).toBe("unverifiable");
+      expect(verifyCustomCriterionEvidence("crit-unit-test", "必须通过单元测试", [text]).status).toBe("unverifiable");
+      expect(verifyCustomCriterionEvidence("crit-unit-test", undefined, [text]).status).toBe("unverifiable");
+    }
+
+    // Multi-line evidence mixing ESLint pass count with integration-only prose MUST still reject unit-test requirement,
+    // while multi-line evidence containing a real Vitest unit-test line passes!
+    expect(verifyCustomCriterionEvidence("crit-unit-test", "必须通过单元测试", [
+      "ESLint: 18 passed, 0 failed\n前台测试的审批已通过\n集成测试已通过",
+    ]).status).toBe("unverifiable");
+    expect(verifyCustomCriterionEvidence("crit-unit-test", "必须通过单元测试", [
+      "ESLint: 18 passed, 0 failed\nVitest: 18 passed, 0 failed",
+    ]).status).toBe("passed");
+    expect(verifyCustomCriterionEvidence("crit-unit-test", "必须通过单元测试", [
+      "单元测试全部通过",
+    ]).status).toBe("passed");
+  });
 });

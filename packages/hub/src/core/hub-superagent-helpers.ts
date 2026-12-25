@@ -13,6 +13,7 @@ import {
 } from "../backstage-review.js";
 import { verifyForegroundUserEntryInTx } from "../goal-convergence.js";
 import { publicationMemoryScopeInTx } from "../native-memory-scope.js";
+import { forgottenForScope, type PersonalityState } from "../personality-doc.js";
 import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef } from "../proactive-delivery.js";
 import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import { KuloSettingsDoc, type KuloDurableSettings } from "../settings.js";
@@ -445,42 +446,147 @@ export async function holdBackstageReviewTaskInFlight(
   }, BG).catch(() => verdict.leaseToken ?? fallbackLeaseToken);
 }
 
+export const collectBackstageForgottenTerms = (
+  personalDoc: Readonly<PersonalityState> | undefined,
+  projScope: string | null | undefined,
+) => [...forgottenForScope(personalDoc, projScope ?? null, "relationship"), ...forgottenForScope(personalDoc, null, "relationship")];
+
+export type DeferredBackstageDeliveryFields = {
+  deferredDraftText?: string;
+  deferredDisposition?: "deliver" | "attach_next";
+  deferredReviewOutcome?: "publish_requested" | "prepared";
+  deferredWhyEvidence?: string;
+  deferredWhyDelivery?: string;
+  deferredUsedEvidenceSources?: CapturedEvidenceSource[];
+  deferredSupplementaryEventIds?: string[];
+};
+
+export function clearDeferredBackstageDraftOnRec(rec: unknown): void {
+  if (!rec || typeof rec !== "object") return;
+  const d = rec as DeferredBackstageDeliveryFields;
+  delete d.deferredDraftText;
+  delete d.deferredDisposition;
+  delete d.deferredReviewOutcome;
+  delete d.deferredWhyEvidence;
+  delete d.deferredWhyDelivery;
+  delete d.deferredUsedEvidenceSources;
+  delete d.deferredSupplementaryEventIds;
+}
+
+export async function persistQuietDeferredBackstageDraftInTx(
+  tx: Tx,
+  p: {
+    recKey: string; taskCandKey: string; wakeId: string; topicId: string; convId: number; track: "requested" | "unrequested";
+    disposition: "deliver" | "attach_next"; draftText: string; whyEvidence: string; whyDelivery: string;
+    usedEvidenceSources: readonly CapturedEvidenceSource[]; supplementaryEventIds: readonly string[];
+    quietEndsAt: number | null; now: number;
+  },
+): Promise<void> {
+  const [budgetDoc, delivDoc] = await Promise.all([tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc)]);
+  ensureBackstageBudgetState(budgetDoc);
+  await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: p.now, quietEndsAt: p.quietEndsAt });
+  const curRec = delivDoc.records?.[p.recKey] as (Record<string, unknown> & DeferredBackstageDeliveryFields) | undefined;
+  const revOutcome = p.disposition === "attach_next" ? ("prepared" as const) : ("publish_requested" as const);
+  if (curRec) {
+    Object.assign(curRec, {
+      deliveryStatus: "deferred",
+      outcomeReason: "quiet_hours_deferred",
+      disposition: p.disposition,
+      deferredDraftText: p.draftText,
+      deferredDisposition: p.disposition,
+      deferredReviewOutcome: revOutcome,
+      deferredWhyEvidence: p.whyEvidence,
+      deferredWhyDelivery: p.whyDelivery,
+      deferredUsedEvidenceSources: plainJson([...p.usedEvidenceSources]),
+      deferredSupplementaryEventIds: [...p.supplementaryEventIds],
+    });
+  }
+  const rotatedLease = `quiet-defer-${p.now}-${++budgetDoc.revision}`;
+  const curTask = budgetDoc.reviewTasks?.[p.taskCandKey];
+  (budgetDoc.reviewTasks ??= {})[p.taskCandKey] = compact({
+    candidateKey: p.taskCandKey,
+    fingerprint: curTask?.fingerprint ?? `defer:${p.wakeId}`,
+    track: curTask?.track ?? p.track,
+    status: "retry_pending" as const,
+    leaseToken: rotatedLease,
+    wakeId: p.wakeId,
+    topicId: p.topicId,
+    conversationId: p.convId,
+    deliveryRecordKey: p.recKey,
+    lastOutcome: revOutcome,
+    lastDisposition: p.disposition,
+    outcomeReason: "quiet_hours_deferred",
+    draftText: p.draftText,
+    whyEvidence: p.whyEvidence,
+    whyDelivery: p.whyDelivery,
+    usedEvidenceSources: plainJson([...p.usedEvidenceSources]),
+    usedEvidenceEventIds: [...p.supplementaryEventIds],
+    retryable: true,
+    attempts: curTask?.attempts ?? 1,
+    updatedAt: p.now,
+  });
+}
+
 export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBackstageDeliveryRec, now: number) {
   const [budgetDoc, delivDoc] = await Promise.all([tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc)]);
   ensureBackstageBudgetState(budgetDoc);
-  const curRec = delivDoc.records?.[rec.key];
+  const curRec = delivDoc.records?.[rec.key] as ((typeof delivDoc.records)[string] & DeferredBackstageDeliveryFields) | undefined;
+  const hasDeferredRecDraft = Boolean(curRec && (curRec.deferredDraftText !== undefined || curRec.deferredDisposition !== undefined));
   if (!curRec || curRec.deliveryStatus === "published" || Boolean(curRec.publicationRef) || curRec.reviewOutcome === "cancelled"
-      || curRec.reviewOutcome === "silent_decided" || (curRec.reviewOutcome === "prepared" && curRec.disposition === "attach_next")) {
+      || curRec.reviewOutcome === "silent_decided"
+      || (curRec.reviewOutcome === "prepared" && curRec.disposition === "attach_next" && curRec.deliveryStatus !== "deferred" && !hasDeferredRecDraft)) {
     return { kind: "settled" as const };
   }
   const claimed = await claimExpiredBackstageDraftForRecoveryInTx(tx, {
     deliveryRecordKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, now,
   });
   if (claimed) {
+    const effDisp = (claimed.disposition && claimed.disposition !== "record" ? claimed.disposition : curRec.deferredDisposition) ?? claimed.disposition;
     return plainJson({
       kind: "claimed" as const, candidateKey: claimed.task.candidateKey, recoveryLeaseToken: claimed.recoveryLeaseToken,
-      reviewOutcome: claimed.reviewOutcome, disposition: claimed.disposition,
-      draftText: claimed.draftText, whyEvidence: claimed.whyEvidence ?? "recovered_persisted_backstage_review",
-      whyDelivery: claimed.whyDelivery ?? "租约超时后恢复已持久化幕后审议草稿",
-      usedEvidenceSources: claimed.usedEvidenceSources ?? [], usedEvidenceEventIds: claimed.usedEvidenceEventIds ?? [],
+      reviewOutcome: claimed.reviewOutcome, disposition: effDisp,
+      draftText: claimed.draftText ?? curRec.deferredDraftText,
+      whyEvidence: claimed.whyEvidence ?? curRec.deferredWhyEvidence ?? "recovered_persisted_backstage_review",
+      whyDelivery: claimed.whyDelivery ?? curRec.deferredWhyDelivery ?? "租约超时后恢复已持久化幕后审议草稿",
+      usedEvidenceSources: claimed.usedEvidenceSources?.length ? claimed.usedEvidenceSources : (curRec.deferredUsedEvidenceSources ?? []),
+      usedEvidenceEventIds: claimed.usedEvidenceEventIds?.length ? claimed.usedEvidenceEventIds : (curRec.deferredSupplementaryEventIds ?? []),
     });
   }
-  const found = budgetDoc.reviewTasks?.[`wake:assistant_wake:${rec.wakeId}`] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
+  const fallbackCandKey = `wake:assistant_wake:${rec.wakeId}`;
+  const found = budgetDoc.reviewTasks?.[fallbackCandKey] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
     Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))));
-  if (!found || (found.lastOutcome !== "publish_requested" && found.lastOutcome !== "prepared" && found.lastOutcome !== "silent_decided")) {
-    return { kind: "none" as const };
-  }
-  if (found.status === "settled") return { kind: "settled" as const };
-  if (found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS) {
+  if (found && found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS) {
     return { kind: "active" as const };
   }
+  const canUseFound = Boolean(found && found.status !== "settled" && (found.lastOutcome === "publish_requested" || found.lastOutcome === "prepared" || found.lastOutcome === "silent_decided"));
+  if (!canUseFound && !hasDeferredRecDraft) {
+    return found?.status === "settled" ? { kind: "settled" as const } : { kind: "none" as const };
+  }
   const recoveryLeaseToken = `recover-${now}-${++budgetDoc.revision}`;
-  Object.assign(found, { leaseToken: recoveryLeaseToken, status: "in_flight" as const, updatedAt: Math.max(found.updatedAt ?? 0, now) });
+  const candKey = found?.candidateKey ?? fallbackCandKey;
+  const effDisp = (found && found.status !== "settled" && found.lastDisposition && found.lastDisposition !== "record" ? found.lastDisposition : curRec.deferredDisposition) ?? found?.lastDisposition ?? "deliver";
+  const effOutcome = (found && found.status !== "settled" && found.lastOutcome ? found.lastOutcome : curRec.deferredReviewOutcome)
+    ?? (effDisp === "attach_next" ? ("prepared" as const) : ("publish_requested" as const));
+  const effDraft = (found && found.status !== "settled" ? found.draftText : undefined) ?? curRec.deferredDraftText;
+  const effWhyEv = (found && found.status !== "settled" ? found.whyEvidence : undefined) ?? curRec.deferredWhyEvidence ?? "recovered_persisted_backstage_review";
+  const effWhyDeliv = (found && found.status !== "settled" ? found.whyDelivery : undefined) ?? curRec.deferredWhyDelivery ?? "恢复已保存幕后审议草稿";
+  const effSources = (found && found.status !== "settled" && found.usedEvidenceSources?.length ? found.usedEvidenceSources : undefined) ?? curRec.deferredUsedEvidenceSources ?? [];
+  const effEvIds = (found && found.status !== "settled" && found.usedEvidenceEventIds?.length ? found.usedEvidenceEventIds : undefined) ?? curRec.deferredSupplementaryEventIds ?? [];
+  if (found) {
+    Object.assign(found, { leaseToken: recoveryLeaseToken, status: "in_flight" as const, updatedAt: Math.max(found.updatedAt ?? 0, now) });
+  } else {
+    (budgetDoc.reviewTasks ??= {})[candKey] = compact({
+      candidateKey: candKey, fingerprint: `recover:${rec.wakeId}`, track: rec.track, status: "in_flight" as const,
+      leaseToken: recoveryLeaseToken, wakeId: rec.wakeId, topicId: rec.target, conversationId: rec.conversationId,
+      deliveryRecordKey: rec.key, lastOutcome: effOutcome, lastDisposition: effDisp, draftText: effDraft,
+      whyEvidence: effWhyEv, whyDelivery: effWhyDeliv, usedEvidenceSources: effSources, usedEvidenceEventIds: effEvIds,
+      retryable: true, attempts: 1, updatedAt: now,
+    });
+  }
   return plainJson({
-    kind: "claimed" as const, candidateKey: found.candidateKey, recoveryLeaseToken,
-    reviewOutcome: found.lastOutcome, disposition: found.lastDisposition ?? "record",
-    draftText: found.draftText, whyEvidence: found.whyEvidence ?? "recovered_persisted_backstage_review",
-    whyDelivery: found.whyDelivery ?? "租约超时后恢复已持久化幕后审议草稿",
-    usedEvidenceSources: found.usedEvidenceSources ?? [], usedEvidenceEventIds: found.usedEvidenceEventIds ?? [],
+    kind: "claimed" as const, candidateKey: candKey, recoveryLeaseToken,
+    reviewOutcome: effOutcome, disposition: effDisp,
+    draftText: effDraft, whyEvidence: effWhyEv, whyDelivery: effWhyDeliv,
+    usedEvidenceSources: effSources, usedEvidenceEventIds: effEvIds,
   });
 }

@@ -8,11 +8,11 @@ import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
   assertAuthorizedSource, assertWavePrerequisitesCompleted, BACKUP_RESTORE_PAUSE_REASON, buildHubWaveEvidenceVerifier,
-  bumpEpochInMemory, computePersistedRecoveryCount, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
+  bumpEpochInMemory, clearPendingDispatchInHighwater, computePersistedRecoveryCount, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
   GoalConvergenceDoc, hasPendingGoalExternalEffectInDoc, hasReconcileRequiredGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx,
   isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isTicketBoundToAnotherStepInPlan, isTicketCompatibleWithStepSource,
   locateWaveAndStep, markAttemptHistoryOutcome, MAX_STEP_AUTO_RETRIES, measureRealGoalProgress, mkStepAttachment,
-  NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, parseContinuityTicketRef,
+  NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, parseContinuityTicketRef, recordPendingDispatchInHighwater, runWithLedgerVerificationBarrier,
   syncContinuityHighwaterAfterCommit, validateFrozenEffectExpectation, verifyExternalEffectInHub,
   type CircuitBreakerTriggerKind, type ExecutedGoalWaveStep, type ExternalEffectVerificationOutcome,
   type FreezableGoalRecord, type GoalWave, type GoalWavePlan, type GoalWaveStep, type GoalWaveStepStatus,
@@ -408,7 +408,7 @@ export interface SettleGoalWaveStepInput {
   goalId: string; waveId: string; stepId: string; reservationId: string; executed: Omit<ExecutedGoalWaveStep, "reserved">; authExpired?: boolean;
   isEvidenceReadable?: (idOrRef: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
   evidenceTextById?: ReadonlyMap<string, string>;
-  verifyLiveEvidenceInTx?: (tx: Tx) => Promise<{ isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined; evidenceTextById?: ReadonlyMap<string, string>; evidenceTexts?: readonly string[]; verifyBatchAlive?: () => Promise<boolean> }>;
+  verifyLiveEvidenceInTx?: (tx: Tx) => Promise<{ isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined; evidenceTextById?: ReadonlyMap<string, string>; evidenceTexts?: readonly string[]; verifyBatchAlive?: (checkTainted?: boolean) => Promise<boolean> }>;
   isSourceLive?: (source: string) => boolean | Promise<boolean>; stateDir?: string; now?: number;
 }
 export interface SettleGoalWaveStepResult {
@@ -426,10 +426,22 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
   if (!inFlight || inFlight.reservationId !== input.reservationId || (perStepRes && perStepRes.reservationId !== input.reservationId)) {
     throw new KuloHttpError(409, "stale_step_reservation", "步骤预留凭据不存在或已失效。");
   }
-  const extKey = inFlight.externalEffectKey;
+  const frozenStepExtKey = step.externalEffectKey?.trim() || undefined;
+  const inFlightExtKey = inFlight.externalEffectKey?.trim() || undefined;
+  const perStepExtKey = perStepRes?.externalEffectKey?.trim() || undefined;
+  const extKey = inFlightExtKey ?? frozenStepExtKey;
   if (extKey && doc.externalEffects[extKey] && !isLedgerOwnedByStep(doc.externalEffects[extKey], { goalId: goal.id, waveId: wave.id, stepId: step.id, reservationId: input.reservationId })) {
     throw new KuloHttpError(409, "stale_step_reservation", `外部副作用 '${extKey}' 账本预留凭据或所属目标已变更，拒绝过期预留结算。`);
   }
+  const mismatchedOwnedLedger = Object.values(doc.externalEffects).find((e) =>
+    e && frozenStepExtKey && e.externalEffectKey !== frozenStepExtKey
+    && isLedgerOwnedByStep(e, { goalId: goal.id, waveId: wave.id, stepId: step.id, reservationId: input.reservationId }));
+  const hasExtKeyMismatch = Boolean(
+    (frozenStepExtKey && inFlightExtKey && frozenStepExtKey !== inFlightExtKey)
+    || (frozenStepExtKey && perStepExtKey && frozenStepExtKey !== perStepExtKey)
+    || (inFlightExtKey && perStepExtKey && inFlightExtKey !== perStepExtKey)
+    || mismatchedOwnedLedger,
+  );
   const clearActiveStepReservation = () => {
     delete step.inFlight;
     if (plan.activeReservations) {
@@ -459,6 +471,15 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     plan.updatedAt = now; bumpEpochInMemory(doc);
     return compact({ outcome, madeProgress, waveCompleted: false, goalCompleted: false, receipt, circuitBreakerReason: plan.circuitBreakerReason, blockedDelivery, goal: clone(goal), plan: clone(plan) });
   };
+  if (hasExtKeyMismatch) {
+    for (const k of new Set([frozenStepExtKey, inFlightExtKey, perStepExtKey, mismatchedOwnedLedger?.externalEffectKey].filter((x): x is string => Boolean(x)))) {
+      const l = doc.externalEffects[k];
+      if (isLedgerOwnedByStep(l, { goalId: goal.id, waveId: wave.id, stepId: step.id, reservationId: input.reservationId }) && l.status !== "applied") {
+        Object.assign(l, { status: "reconcile_required" as const, lastReason: "external_effect_key_mismatch", updatedAt: now });
+      }
+    }
+    return settleBreaker("reconcile_required", "unknown_external_effect", `计划步骤冻结副作用键 '${frozenStepExtKey ?? ""}' 与在途预留或账本键 '${inFlightExtKey ?? mismatchedOwnedLedger?.externalEffectKey ?? ""}' 不一致，已隔离待对账`, "reconcile_required", false);
+  }
   if (input.executed.preRunnerAbort && input.executed.effectAttempted === false) {
     if (extKey) {
       updateExtLedger("not_applied", input.executed.error);
@@ -511,7 +532,7 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     if (idx >= 0) receipt.criteria[idx] = patched; else receipt.criteria.push(patched);
     if (receipt.verdict === "accepted") { receipt.verdict = "unverifiable"; receipt.summary = gap; }
   }
-  if (receipt.verdict === "accepted" && liveEv?.verifyBatchAlive && !(await liveEv.verifyBatchAlive())) {
+  if (receipt.verdict === "accepted" && liveEv?.verifyBatchAlive && !(await liveEv.verifyBatchAlive(true))) {
     const gap = "结算提交前最终批量核验发现引用账本事件已被删除或版本变更，拒绝签发验收。";
     const idx = receipt.criteria.findIndex((c) => c.id === "deliverable_evidence");
     const patched: P.VerificationCriterionResult = { id: "deliverable_evidence", result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap };
@@ -624,13 +645,23 @@ export async function advanceHubGoalWaveStep(opts: {
       }, ctx),
       saveAsset: async (art) => ({ assetId: uploads.saveUpload({ name: art.filename, mimeType: art.mimeType, bytes: Buffer.from(art.content, "utf8"), ownerId: `conversation:${inp.conversationId}`, idempotencyKey: `wave:${art.goalId}:${art.waveId}:${art.stepId}:${reserved.reservation.attemptNumber}` }).id }),
       runStep: async (rc) => {
+        let recordedPending = false;
         try {
-          await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
+          recordPendingDispatchInHighwater(stateDir, {
+            reservationId: reserved.reservation.reservationId,
+            goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId,
+            externalEffectKey: rc.externalEffectKey, at: inp.now,
+          });
+          recordedPending = true;
           await harness.commit((tx) => markWaveStepDispatchStartedInTx(tx, {
             goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId,
             reservationId: reserved.reservation.reservationId, activeSource: rc.source, now: inp.now,
           }), ctx);
+          await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
         } catch (preErr) {
+          if (recordedPending) {
+            try { clearPendingDispatchInHighwater(stateDir, reserved.reservation.reservationId, inp.now); } catch { /* disk error preserved */ }
+          }
           throw new PreRunnerDispatchAbortError(preErr);
         }
         runnerInvoked = true;
@@ -674,12 +705,12 @@ export async function advanceHubGoalWaveStep(opts: {
       });
     };
     const evVerifier = await buildEvInTx();
-    const settled = await harness.commit((tx) => settleGoalWaveStepInTx(tx, {
+    const settled = await runWithLedgerVerificationBarrier(assistantLedger, () => harness.commit((tx) => settleGoalWaveStepInTx(tx, {
       goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, reservationId: reserved.reservation.reservationId,
       executed, isEvidenceReadable: evVerifier.isEvidenceReadable, readEvidenceText: evVerifier.readEvidenceText,
       evidenceTextById: evVerifier.evidenceTextById, verifyLiveEvidenceInTx: (liveTx) => buildEvInTx(liveTx),
       isSourceLive: opts.isSourceLive, now: inp.now,
-    }), ctx);
+    }), ctx));
     stepSettled = true;
     await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
     if (settled.outcome === "circuit_broken" || settled.outcome === "reconcile_required" || settled.goalCompleted) await opts.onScheduleChanged?.(ctx);

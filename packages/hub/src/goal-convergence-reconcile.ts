@@ -10,18 +10,18 @@ import {
   assertRelationshipProposalTargetMatches, BACKUP_RESTORE_PAUSE_REASON, BATCH_WAKE_CANCEL_RE, BATCH_WAKE_RECONFIRM_RE,
   buildHubWaveEvidenceVerifier, buildUnifiedMarkdownDiff, bumpEpochInMemory, computeCombinedContinuityDigest,
   computeCombinedContinuityDigestV1, computeCombinedContinuityEpoch, containsExactGoalId, CONTINUITY_DIGEST_VERSION,
-  doesTextMatchGoalTarget, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
+  doesTextMatchGoalTarget, doesWakeRecordMatchNeedle, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
   explicitTokenMatchesGoalId, extractExplicitWorkTargetIds, GoalConvergenceDoc, hasExplicitGoalReconfirmIntent,
-  hasExplicitRelationshipApprovalIntent, hasExplicitWakeCancelIntent, hasExplicitWakeReconfirmIntent,
+  hasExplicitRelationshipApprovalIntent, hasExplicitWakeCancelIntent, hasExplicitWakeReconfirmIntent, hasNegatedOrUndecidedActionClause,
   hasPendingGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx, isBatchReconfirmAllGoalsIntent,
   isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isWakeAllowedInCallerScope, locateWaveAndStep,
-  markAttemptHistoryOutcome, mkStepAttachment, NEGATED_INTENT_RE, parseContinuityTicketRef, PSYCH_EVAL_RE,
-  readContinuityHighwater, REJECT_CONFIRM_RE, resolveCallerWakeTopicScope, sha256Hex, SINGLE_ONLY_MODIFIER_RE,
+  markAttemptHistoryOutcome, mkStepAttachment, parseContinuityTicketRef, PSYCH_EVAL_RE,
+  readContinuityHighwater, resolveCallerWakeTopicScope, runWithLedgerVerificationBarrier, sha256Hex, SINGLE_ONLY_MODIFIER_RE,
   syncContinuityHighwaterAfterCommit, verifyForegroundUserEntryInTx, wakeNeedleMatchesId,
   type CircuitBreakerTriggerKind, type ExternalEffectVerificationOutcome, type FreezableCheckBackRecord,
   type FreezableGoalRecord, type FreezableWorkContinuityState, type GoalConvergenceDurableState,
   type GoalWave, type GoalWavePlan, type GoalWavePlanStatus, type GoalWaveStep, type GoalWaveStepStatus,
-  type RelationshipEvolutionProposal, type RelationshipFactInput,
+  type PendingDispatchHighwaterEntry, type RelationshipEvolutionProposal, type RelationshipFactInput,
 } from "./goal-convergence-helpers.js";
 import { isUneditedIdentityPlaceholder, type KuloIdentityFiles } from "./identity-files.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
@@ -153,13 +153,13 @@ function clearGlobalBackupFreezeIfNoGoalsFrozen(doc: GoalConvergenceDurableState
 }
 
 export async function freezeOnBackupRestoreInTx(
-  tx: Tx, input: { highwaterMaxEpoch?: number; markGlobalFrozen?: boolean; replicaToken?: string; stateDir?: string; now?: number } = {},
+  tx: Tx, input: { highwaterMaxEpoch?: number; markGlobalFrozen?: boolean; replicaToken?: string; pendingDispatchReservations?: Readonly<Record<string, PendingDispatchHighwaterEntry>>; stateDir?: string; now?: number } = {},
 ): Promise<{ frozenGoalIds: string[]; frozenPlanIds: string[]; frozenCheckBackIds: string[] }> {
   const [{ doc, continuityDoc }, handoffDoc, stateDoc, memDoc] = await Promise.all([
     loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(BuiltinMemoryDoc),
   ]);
   ensureWorkHandoffState(handoffDoc);
-  const now = input.now ?? Date.now(), frozenGoalIds: string[] = [], frozenPlanIds: string[] = [];
+  const now = input.now ?? Date.now(), frozenGoalIds: string[] = [], frozenPlanIds: string[] = [], pendingDisp = input.pendingDispatchReservations;
   delete doc.reconfirmedGoalIds; delete doc.consumedGoalReconfirmEntries; delete doc.consumedConfirmEntryIds;
   const effReplica = input.replicaToken ?? (memDoc.unverifiedReplica ? String(memDoc.unverifiedReplica) : undefined);
   if (effReplica) doc.lastFrozenReplicaToken = effReplica;
@@ -171,8 +171,10 @@ export async function freezeOnBackupRestoreInTx(
       for (const s of w.waveSteps) if (s.status !== "accepted" && s.status !== "failed") {
         const extKey = s.inFlight?.externalEffectKey ?? (s.status === "reconcile_required" ? s.externalEffectKey : undefined);
         const ownedLed = extKey && isLedgerOwnedByStep(doc.externalEffects[extKey], { goalId: plan.goalId, waveId: w.id, stepId: s.id, reservationId: s.inFlight?.reservationId }) ? doc.externalEffects[extKey] : undefined;
-        const notSent = s.inFlight?.dispatchPhase === "not_sent" && (!ownedLed || ownedLed.dispatchPhase === "not_sent");
-        if (!notSent && (s.status === "reconcile_required" || (extKey && !s.inFlight?.effectVerified))) {
+        const resId = s.inFlight?.reservationId ?? ownedLed?.reservationId;
+        const crossedBarrier = Boolean((resId && pendingDisp?.[resId]) || (s.externalEffectKey && extKey && s.externalEffectKey !== extKey));
+        const notSent = !crossedBarrier && s.inFlight?.dispatchPhase === "not_sent" && (!ownedLed || ownedLed.dispatchPhase === "not_sent");
+        if (!notSent && (crossedBarrier || s.status === "reconcile_required" || (extKey && !s.inFlight?.effectVerified))) {
           s.status = "reconcile_required"; hasUnknownEffect = true;
           if (ownedLed?.status === "in_flight") { ownedLed.status = "reconcile_required"; ownedLed.updatedAt = now; }
         } else if (!preserveBreaker) {
@@ -261,11 +263,23 @@ export async function reconcileGoalConvergenceOnStartup(
     const liveEpoch = computeCombinedContinuityEpoch(doc, continuityDoc, handoffDoc), liveDigest = computeCombinedContinuityDigest(doc, continuityDoc, handoffDoc);
     const sameEpochDigestMatch = liveDigest === highwater.lastStateDigest
       || ((highwater.digestVersion ?? 1) < CONTINUITY_DIGEST_VERSION && computeCombinedContinuityDigestV1(doc, continuityDoc, handoffDoc) === highwater.lastStateDigest);
-    const rolledBack = highwater.corrupted || liveEpoch < highwater.maxEpoch || (highwater.maxEpoch > 0 && Boolean(highwater.lastStateDigest) && liveEpoch === highwater.maxEpoch && !sameEpochDigestMatch);
+    const hasPendingDispatchRollback = Object.entries(highwater.pendingDispatchReservations ?? {}).some(([rid, meta]) => {
+      const stp = doc.plans[meta.goalId]?.waves.find((w) => w.id === meta.waveId)?.waveSteps.find((s) => s.id === meta.stepId);
+      const led = meta.externalEffectKey ? doc.externalEffects[meta.externalEffectKey] : undefined;
+      return Boolean((stp?.status === "in_flight" && stp.inFlight?.reservationId === rid && stp.inFlight.dispatchPhase === "not_sent")
+        || (led?.status === "in_flight" && led.reservationId === rid && led.dispatchPhase === "not_sent"));
+    });
+    const rolledBack = highwater.corrupted || liveEpoch < highwater.maxEpoch || hasPendingDispatchRollback
+      || (highwater.maxEpoch > 0 && Boolean(highwater.lastStateDigest) && liveEpoch === highwater.maxEpoch && !sameEpochDigestMatch);
     const memRepTok = memDoc.unverifiedReplica ? String(memDoc.unverifiedReplica) : undefined;
     const unhandledReplica = Boolean(options.unverifiedReplica || doc.unverifiedReplica || (memRepTok && !doc.backupFrozen && doc.lastFrozenReplicaToken !== memRepTok));
     if (rolledBack || unhandledReplica) {
-      const frozen = await freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: highwater.corrupted ? liveEpoch : highwater.maxEpoch, replicaToken: memRepTok, now });
+      for (const eff of Object.values(doc.externalEffects)) {
+        if (eff.status === "in_flight" && (eff.dispatchPhase !== "not_sent" || Boolean(highwater.pendingDispatchReservations?.[eff.reservationId]))) {
+          eff.status = "reconcile_required"; eff.updatedAt = now;
+        }
+      }
+      const frozen = await freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: highwater.corrupted ? liveEpoch : highwater.maxEpoch, replicaToken: memRepTok, pendingDispatchReservations: highwater.pendingDispatchReservations, now });
       return { mode: "backup_restore_frozen" as const, ...frozen, probes: [] as Probe[], autoCleaned: [] as ReconcileGoalConvergenceResult["reconciledEffects"] };
     }
     const autoCleaned = autoCleanNotSentReservationsInDoc(doc, now);
@@ -319,20 +333,27 @@ export async function reconcileGoalConvergenceOnStartup(
       try { verified = await options.verifyExternalEffect(p); }
       catch (err) { verified = { status: "unknown", reason: err instanceof Error ? err.message : String(err) }; }
     }
-    const outcome = await harness.commit(async (tx) => {
+    const outcome = await runWithLedgerVerificationBarrier(options.assistantLedger, () => harness.commit(async (tx) => {
       const [{ doc, continuityDoc }, stateDoc, asstDoc, handoffDoc, memDoc, personalDoc] = await Promise.all([
         loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc),
       ]);
       const goal = continuityDoc.goals[p.goalId], plan = doc.plans[p.goalId];
       const rawLed = doc.externalEffects[p.externalEffectKey];
       const led = isLedgerOwnedByStep(rawLed, { goalId: p.goalId, waveId: p.waveId, stepId: p.stepId, reservationId: p.reservationId }) ? rawLed : undefined;
-      const outKind = verified.status === "applied" ? ("applied" as const) : verified.status === "not_applied" ? ("not_applied" as const) : ("unknown_blocked" as const);
+      let wave: GoalWave | undefined, step: GoalWaveStep | undefined;
+      if (plan) { try { ({ wave, step } = locateWaveAndStep(plan, p.waveId, p.stepId)); } catch { /* step absent */ } }
+      const frozenK = step?.externalEffectKey?.trim() || undefined;
+      const inFlightK = step?.inFlight?.externalEffectKey?.trim() || undefined;
+      const actResK = plan?.activeReservations?.[`${p.waveId}:${p.stepId}`]?.externalEffectKey?.trim() || undefined;
+      const keySet = new Set([p.externalEffectKey, frozenK, inFlightK, actResK, led?.externalEffectKey?.trim()].filter((x): x is string => Boolean(x)));
+      const effVerified: ExternalEffectVerificationOutcome = keySet.size > 1
+        ? { status: "unknown", reason: `计划步骤冻结效果键 '${frozenK ?? ""}' 与在途或回执效果键 '${p.externalEffectKey}' 不一致` }
+        : verified;
+      const outKind = effVerified.status === "applied" ? ("applied" as const) : effVerified.status === "not_applied" ? ("not_applied" as const) : ("unknown_blocked" as const);
       if (!goal || !plan) {
-        if (led && led.status !== "applied") { led.status = verified.status === "applied" ? "applied" : verified.status === "not_applied" ? "not_applied" : "reconcile_required"; led.updatedAt = now; bumpEpochInMemory(doc); }
+        if (led && led.status !== "applied") { led.status = effVerified.status === "applied" ? "applied" : effVerified.status === "not_applied" ? "not_applied" : "reconcile_required"; led.updatedAt = now; bumpEpochInMemory(doc); }
         return outKind;
       }
-      let wave: GoalWave | undefined, step: GoalWaveStep | undefined;
-      try { ({ wave, step } = locateWaveAndStep(plan, p.waveId, p.stepId)); } catch { /* step absent */ }
       const clearStepRes = () => {
         if (step && (!p.reservationId || !step.inFlight || step.inFlight.reservationId === p.reservationId)) delete step.inFlight;
         const stepKey = `${p.waveId}:${p.stepId}`;
@@ -342,11 +363,11 @@ export async function reconcileGoalConvergenceOnStartup(
         }
       };
       if (goal.status === "cancelled" || goal.status === "completed") {
-        if (led && (led.status !== "applied" || verified.status === "applied")) {
+        if (led && (led.status !== "applied" || effVerified.status === "applied")) {
           Object.assign(led, {
-            status: verified.status === "applied" ? ("applied" as const) : verified.status === "not_applied" ? ("not_applied" as const) : ("reconcile_required" as const),
-            ...(verified.status === "applied" ? { verifiedSummary: redactContinuitySummary(verified.summary ?? `已结束/已取消目标审计记录外部动作 ${p.externalEffectKey} 已生效`, 300), verifiedAssetId: verified.assetId } : {}),
-            ...(verified.status === "unknown" && verified.reason ? { lastReason: verified.reason } : {}), updatedAt: now,
+            status: effVerified.status === "applied" ? ("applied" as const) : effVerified.status === "not_applied" ? ("not_applied" as const) : ("reconcile_required" as const),
+            ...(effVerified.status === "applied" ? { verifiedSummary: redactContinuitySummary(effVerified.summary ?? `已结束/已取消目标审计记录外部动作 ${p.externalEffectKey} 已生效`, 300), verifiedAssetId: effVerified.assetId } : {}),
+            ...(effVerified.status === "unknown" && effVerified.reason ? { lastReason: effVerified.reason } : {}), updatedAt: now,
           });
         }
         if (step) {
@@ -358,7 +379,7 @@ export async function reconcileGoalConvergenceOnStartup(
         bumpEpochInMemory(doc); return outKind;
       }
       const stillBackupFrozen = Boolean(plan.backupFrozen || (goal as FreezableGoalRecord).backupFrozen || isPlanBackupFrozen(doc, plan, memDoc.unverifiedReplica, goal));
-      if (verified.status === "not_applied") {
+      if (effVerified.status === "not_applied") {
         if (led && led.status !== "applied") { led.status = "not_applied"; delete led.dispatchPhase; led.updatedAt = now; }
         if (step && wave) {
           markAttemptHistoryOutcome(step, step.inFlight?.reservationId, "interrupted_reset", now);
@@ -372,9 +393,9 @@ export async function reconcileGoalConvergenceOnStartup(
         }
         bumpEpochInMemory(doc); return "not_applied" as const;
       }
-      if (verified.status === "applied") {
-        const sum = redactContinuitySummary(verified.summary ?? `崩溃对账确认外部写入 ${p.externalEffectKey} 已生效`, 300);
-        if (led) { Object.assign(led, { status: "applied" as const, verifiedSummary: sum, verifiedAssetId: verified.assetId, updatedAt: now }); delete led.dispatchPhase; }
+      if (effVerified.status === "applied") {
+        const sum = redactContinuitySummary(effVerified.summary ?? `崩溃对账确认外部写入 ${p.externalEffectKey} 已生效`, 300);
+        if (led) { Object.assign(led, { status: "applied" as const, verifiedSummary: sum, verifiedAssetId: effVerified.assetId, updatedAt: now }); delete led.dispatchPhase; }
         if (!step || !wave) { bumpEpochInMemory(doc); return "applied" as const; }
         const srcLive = options.isSourceLive ? Boolean(await options.isSourceLive(step.activeSource)) : true;
         const liveAuth = await inspectLiveGoalAndSourceAuthInTx(tx, goal, { plan, waveId: wave.id, step, activeSource: step.activeSource, isSourceLive: options.isSourceLive });
@@ -394,7 +415,7 @@ export async function reconcileGoalConvergenceOnStartup(
           ? await buildHubWaveEvidenceVerifier({
               harness, assistantLedger: options.assistantLedger, uploads: options.uploads, goalId: p.goalId, waveId: p.waveId, stepId: p.stepId,
               conversationId: goal.conversationId, activeSource: step.activeSource, isSourceLive: options.isSourceLive,
-              candidateIds: [...(verified.assetId ? [verified.assetId] : []), ...(verified.criteria ?? []).flatMap((c) => c.evidenceIds ?? []), ...(step.evidenceIds ?? []), ...(step.assetIds ?? []), ...(boundTid ? [`ticket:${boundTid}`, boundTid] : [])],
+              candidateIds: [...(effVerified.assetId ? [effVerified.assetId] : []), ...(effVerified.criteria ?? []).flatMap((c) => c.evidenceIds ?? []), ...(step.evidenceIds ?? []), ...(step.assetIds ?? []), ...(boundTid ? [`ticket:${boundTid}`, boundTid] : [])],
               redact: options.redact ?? ((s) => s), liveDocs: { st: stateDoc, asst: asstDoc, cont: continuityDoc, conv: doc, handoff: handoffDoc, personal: personalDoc }, ctx,
             })
           : undefined;
@@ -402,36 +423,36 @@ export async function reconcileGoalConvergenceOnStartup(
         const readEvTxt = options.readEvidenceText ?? liveVerifier?.readEvidenceText;
         const priorHardBreaker = Boolean(plan.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect");
         const tid = `${goal.id}:${wave.id}:${step.id}`, ep = Math.max(1, step.attemptCount);
-        const rep: P.WorkerReportRecord = compact({ state: "ready" as const, summary: sum, deliverable: verified.deliverable, attachments: verified.assetId ? [mkStepAttachment(verified.assetId, step.id)] : undefined, at: now });
+        const rep: P.WorkerReportRecord = compact({ state: "ready" as const, summary: sum, deliverable: effVerified.deliverable, attachments: effVerified.assetId ? [mkStepAttachment(effVerified.assetId, step.id)] : undefined, at: now });
         const dRev = computeDeliverableRevision({ id: tid, runEpoch: ep, latestReport: rep }, rep);
-        const explicitCriteria = (verified.criteria ?? []).map((c) => {
+        const explicitCriteria = (effVerified.criteria ?? []).map((c) => {
           const rawEids = [...(c.evidenceIds ?? [])].map((x) => x.trim()).filter(Boolean);
           const bound = rawEids.map((eid) => formatBoundEvidenceRef("criterion", tid, ep, plan.planRevision, dRev, eid));
           return compact({ id: c.id, result: c.result, evidenceRefs: [...bound, ...(c.evidenceRefs ?? [])], rawEvidenceIds: rawEids.length ? rawEids : undefined, trustLevel: "untrusted" as const, gap: c.gap });
         });
         const receipt = evaluateStepAcceptance({
           goal, plan, waveId: wave.id, step, attemptNumber: ep, usedSource: step.activeSource, state: "ready",
-          summary: sum, deliverable: verified.deliverable, assetId: verified.assetId, explicitCriteria, pendingEffects: [],
+          summary: sum, deliverable: effVerified.deliverable, assetId: effVerified.assetId, explicitCriteria, pendingEffects: [],
           isEvidenceReadable: isEvRead, readEvidenceText: readEvTxt, evidenceTextById: liveVerifier?.evidenceTextById, evidenceTexts: liveVerifier?.evidenceTexts, now,
         });
         const forgotten = forgottenForScope(personalDoc, goal.projectId ?? null);
-        const scanTexts = [sum, verified.deliverable, ...(verified.assetId ? [readEvTxt?.(verified.assetId)] : []), ...(liveVerifier?.evidenceTexts ?? [])];
+        const scanTexts = [sum, effVerified.deliverable, ...(effVerified.assetId ? [readEvTxt?.(effVerified.assetId)] : []), ...(liveVerifier?.evidenceTexts ?? [])];
         if (forgotten.length && scanTexts.some((t) => Boolean(t && findMatchingForgottenTerm(t, forgotten)))) {
           receipt.verdict = "unverifiable"; receipt.summary = "启动对账发现证据包含用户已遗忘/撤销的内容，拒绝自动签发验收。";
         }
-        if (receipt.verdict === "accepted" && liveVerifier && !(await liveVerifier.verifyBatchAlive())) {
+        if (receipt.verdict === "accepted" && liveVerifier && !(await liveVerifier.verifyBatchAlive(true))) {
           receipt.verdict = "blocked"; receipt.summary = "启动对账最终批量核验发现引用账本事件已被删除或版本变更，拒绝签发验收。";
         }
         step.latestReceipt = receipt;
         if (!priorHardBreaker && plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
         if (receipt.verdict === "accepted" && !priorHardBreaker) {
           markAttemptHistoryOutcome(step, undefined, "accepted", now);
-          Object.assign(step, { status: "accepted" as const, checkpointSummary: sum, assetId: verified.assetId, deliverableRevision: receipt.deliverableRevision, verifiedEvidenceRefs: receipt.criteria.flatMap((c) => c.evidenceRefs) });
+          Object.assign(step, { status: "accepted" as const, checkpointSummary: sum, assetId: effVerified.assetId, deliverableRevision: receipt.deliverableRevision, verifiedEvidenceRefs: receipt.criteria.flatMap((c) => c.evidenceRefs) });
           delete step.lastError;
           const { waveCompleted, goalCompleted } = evaluateWaveBarrier(plan, wave);
           if (!waveCompleted && wave.status === "blocked" && !plan.circuitBreaker) wave.status = stillBackupFrozen ? "paused" : "running";
           if (!goalCompleted && !plan.circuitBreaker) plan.status = stillBackupFrozen ? "paused" : "active";
-          appendGoalCheckpointInDoc(continuityDoc, { goalId: goal.id, summary: sum, assetId: verified.assetId, madeProgress: true, status: goalCompleted ? "completed" : (stillBackupFrozen ? "paused" : "active"), now });
+          appendGoalCheckpointInDoc(continuityDoc, { goalId: goal.id, summary: sum, assetId: effVerified.assetId, madeProgress: true, status: goalCompleted ? "completed" : (stillBackupFrozen ? "paused" : "active"), now });
         } else {
           markAttemptHistoryOutcome(step, undefined, "circuit_broken", now);
           step.lastError = receipt.summary ?? plan.circuitBreakerReason ?? `外部动作 ${p.externalEffectKey} 已生效，但其余验收条件尚未满足`;
@@ -439,14 +460,15 @@ export async function reconcileGoalConvergenceOnStartup(
         }
         bumpEpochInMemory(doc); return "applied" as const;
       }
-      if (led && led.status !== "applied") Object.assign(led, { status: "reconcile_required" as const, lastReason: verified.reason, updatedAt: now });
+      if (led && led.status !== "applied") Object.assign(led, { status: "reconcile_required" as const, lastReason: effVerified.reason, updatedAt: now });
       if (step && wave) {
+        clearStepRes();
         await tripCircuitBreakerInTx(tx, goal, plan, wave, step, {
-          kind: "unknown_external_effect", missing: `外部动作 ${p.externalEffectKey} 状态不明（${verified.reason ?? "无法核实外部是否已生效"}），已禁止盲目重放`, stepStatus: "reconcile_required", now,
+          kind: "unknown_external_effect", missing: `外部动作 ${p.externalEffectKey} 状态不明（${effVerified.reason ?? "无法核实外部是否已生效"}），已禁止盲目重放`, stepStatus: "reconcile_required", now,
         });
       }
       bumpEpochInMemory(doc); return "unknown_blocked" as const;
-    }, ctx);
+    }, ctx));
     await syncContinuityHighwaterAfterCommit(harness, options.stateDir, now, ctx);
     reconciledEffects.push({ goalId: p.goalId, waveId: p.waveId, stepId: p.stepId, externalEffectKey: p.externalEffectKey, outcome });
   }
@@ -578,9 +600,9 @@ export async function reconfirmRestoredWakeInTx(
   const needle = input.wakeKey.trim();
   if (!needle) throw new KuloHttpError(400, "invalid_wake_key", "wakeKey 不能为空。");
   if (!hasExplicitWakeReconfirmIntent(verifiedEntry.text, needle)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或解冻待派发唤醒意图。");
-  const explicitIds = extractExplicitWorkTargetIds(verifiedEntry.text);
+  const explicitIds = extractExplicitWorkTargetIds(verifiedEntry.text).filter((id) => !/^topic:/i.test(id));
   if (explicitIds.length > 0 && !explicitIds.some((id) => wakeNeedleMatchesId(id, needle))) {
-    throw new KuloHttpError(403, "confirm_target_mismatch", `用户确认消息指定了其他目标（${explicitIds.join(", ")}），与待解冻唤醒 '${needle}' 不匹配。`);
+    throw new KuloHttpError(403, "wake_target_mismatch", `用户确认消息指定了其他目标（${explicitIds.join(", ")}），与待解冻唤醒 '${needle}' 不匹配。`);
   }
   const [{ doc, continuityDoc }, handoffDoc, stateDoc, saDoc] = await Promise.all([
     loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(SettingsAssistantDoc),
@@ -591,24 +613,22 @@ export async function reconfirmRestoredWakeInTx(
   const callerTopicId = resolveCallerWakeTopicScope(stateDoc, verifiedEntry.conversationId, input.topicId);
   const minAfterEid = doc.frozenAfterEntryIdByConv?.[String(verifiedEntry.conversationId)] ?? 0;
   if (input.confirmedByEntryId <= minAfterEid) throw scheduleAuthorityDenied("唤醒恢复重确认必须使用备份冻结之后的新前台用户确认消息。");
+  const isBatchWakeIntent = !SINGLE_ONLY_MODIFIER_RE.test(verifiedEntry.text) && BATCH_WAKE_RECONFIRM_RE.test(verifiedEntry.text);
   const eidKey = String(input.confirmedByEntryId), priorWakeOrGoal = doc.consumedConfirmEntryIds?.[eidKey];
-  if (doc.consumedGoalReconfirmEntries?.[eidKey] || (priorWakeOrGoal && priorWakeOrGoal !== `wake:${needle}`)) {
+  if (doc.consumedGoalReconfirmEntries?.[eidKey] || (priorWakeOrGoal && priorWakeOrGoal !== `wake:${needle}` && !(isBatchWakeIntent && priorWakeOrGoal.startsWith("wake:")))) {
     throw scheduleAuthorityDenied("单条确认消息仅限一次性绑定消费，禁止复用同一条消息解冻其他唤醒或目标。");
   }
-  const isBatchWakeIntent = !SINGLE_ONLY_MODIFIER_RE.test(verifiedEntry.text) && BATCH_WAKE_RECONFIRM_RE.test(verifiedEntry.text);
   let sawOutOfScopeMatch = false;
   const matchedEntries: Array<[string, FreezableWake, boolean]> = [];
   handoffDoc.pendingWakes ??= {};
   for (const [wk, fw] of Object.entries(doc.frozenPendingWakes ?? {})) {
-    const exactKeyHit = wk === needle || fw.key === needle;
-    if (!exactKeyHit && fw.targetKey !== needle) continue;
+    if (!doesWakeRecordMatchNeedle(wk, fw, needle, explicitIds)) continue;
     if (!isWakeAllowedInCallerScope(fw, stateDoc, callerTopicId, verifiedEntry.text)) { sawOutOfScopeMatch = true; continue; }
     matchedEntries.push([wk, fw, true]);
   }
   for (const [wk, lw] of Object.entries(handoffDoc.pendingWakes)) {
     if (!lw || !(lw as FreezableWake).backupFrozen || matchedEntries.some(([k]) => k === wk)) continue;
-    const exactKeyHit = wk === needle || lw.key === needle;
-    if (!exactKeyHit && lw.targetKey !== needle) continue;
+    if (!doesWakeRecordMatchNeedle(wk, lw, needle, explicitIds)) continue;
     if (!isWakeAllowedInCallerScope(lw, stateDoc, callerTopicId, verifiedEntry.text)) { sawOutOfScopeMatch = true; continue; }
     matchedEntries.push([wk, lw as FreezableWake, false]);
   }
@@ -648,7 +668,7 @@ export async function cancelFrozenPendingWakeInTx(
     loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(SettingsAssistantDoc),
   ]);
   ensureWorkHandoffState(handoffDoc);
-  let verifiedText = "", callerTopicId = "root", eidKey: string | undefined;
+  let verifiedText = "", callerTopicId = "root", eidKey: string | undefined, explicitCancelIds: string[] = [];
   if (mustVerifyUser) {
     if (!needle) throw new KuloHttpError(400, "invalid_wake_key", "wakeKey 不能为空。");
     const verifiedEntry = await verifyForegroundUserEntryInTx(tx, input.conversationId, input.confirmedByEntryId, "取消或清理备份冻结唤醒", { allowCancelVerb: true });
@@ -656,9 +676,9 @@ export async function cancelFrozenPendingWakeInTx(
     if (!hasExplicitWakeCancelIntent(verifiedText, needle)) {
       throw scheduleAuthorityDenied("用户消息未包含明确的取消或删除备份冻结提醒/唤醒意图，拒绝删除。");
     }
-    const explicitIds = extractExplicitWorkTargetIds(verifiedText);
-    if (explicitIds.length > 0 && !explicitIds.some((id) => wakeNeedleMatchesId(id, needle))) {
-      throw new KuloHttpError(403, "confirm_target_mismatch", `用户消息指定了其他目标（${explicitIds.join(", ")}），与待取消唤醒 '${needle}' 不匹配。`);
+    explicitCancelIds = extractExplicitWorkTargetIds(verifiedText).filter((id) => !/^topic:/i.test(id));
+    if (explicitCancelIds.length > 0 && !explicitCancelIds.some((id) => wakeNeedleMatchesId(id, needle))) {
+      throw new KuloHttpError(403, "wake_target_mismatch", `用户消息指定了其他目标或代次（${explicitCancelIds.join(", ")}），与待取消唤醒 '${needle}' 不匹配。`);
     }
     const caller = resolveScheduleCallerFromState(stateDoc, { conversationId: verifiedEntry.conversationId, isAutomaticTurn: false });
     if (caller.isWorker || caller.isAutomaticTurn || isActiveSettingsConversation(verifiedEntry.conversationId, saDoc)) throw scheduleAuthorityDenied();
@@ -666,25 +686,27 @@ export async function cancelFrozenPendingWakeInTx(
     const minAfterEid = doc.frozenAfterEntryIdByConv?.[String(verifiedEntry.conversationId)] ?? 0;
     if ((input.confirmedByEntryId ?? 0) <= minAfterEid) throw scheduleAuthorityDenied("取消冻结唤醒必须使用备份冻结之后的新前台用户确认消息。");
     eidKey = String(input.confirmedByEntryId);
+    const isBatchCancelEarly = !SINGLE_ONLY_MODIFIER_RE.test(verifiedText) && BATCH_WAKE_CANCEL_RE.test(verifiedText);
     const priorConsumed = doc.consumedConfirmEntryIds?.[eidKey];
-    if (doc.consumedGoalReconfirmEntries?.[eidKey] || (priorConsumed && priorConsumed !== `cancel_wake:${needle}`)) {
+    if (doc.consumedGoalReconfirmEntries?.[eidKey] || (priorConsumed && priorConsumed !== `cancel_wake:${needle}` && !(isBatchCancelEarly && priorConsumed.startsWith("cancel_wake:")))) {
       throw scheduleAuthorityDenied("单条用户消息仅限一次性绑定消费，禁止跨目标或跨操作复用。");
     }
   }
   const candidates = new Map<string, FreezableWake>();
   let sawOutOfScope = false;
   for (const [wk, fw] of Object.entries(doc.frozenPendingWakes ?? {})) {
-    if (wk !== needle && fw.key !== needle && fw.targetKey !== needle) continue;
+    if (!doesWakeRecordMatchNeedle(wk, fw, needle, explicitCancelIds)) continue;
     if (mustVerifyUser && !isWakeAllowedInCallerScope(fw, stateDoc, callerTopicId, verifiedText)) { sawOutOfScope = true; continue; }
     candidates.set(wk, fw);
   }
   for (const [wk, lw] of Object.entries(handoffDoc.pendingWakes ?? {})) {
-    if (!lw || !(lw as FreezableWake).backupFrozen || (wk !== needle && lw.key !== needle && lw.targetKey !== needle)) continue;
+    if (!lw || !(lw as FreezableWake).backupFrozen || !doesWakeRecordMatchNeedle(wk, lw, needle, explicitCancelIds)) continue;
     if (mustVerifyUser && !isWakeAllowedInCallerScope(lw, stateDoc, callerTopicId, verifiedText)) { sawOutOfScope = true; continue; }
     candidates.set(wk, lw as FreezableWake);
   }
   if (mustVerifyUser) {
     if (candidates.size === 0 && sawOutOfScope) throw new KuloHttpError(403, "wake_scope_mismatch", "禁止跨话题或跨会话取消其他会话的备份冻结唤醒。");
+    if (candidates.size === 0) throw new KuloHttpError(404, "wake_target_mismatch", `未找到匹配代次与键名 '${needle}' 的备份冻结待派发唤醒。`);
     const distinctKeys = new Set([...candidates.values()].map((w) => w.key));
     const isBatchCancel = !SINGLE_ONLY_MODIFIER_RE.test(verifiedText) && BATCH_WAKE_CANCEL_RE.test(verifiedText);
     if (distinctKeys.size > 1 && !isBatchCancel) {
@@ -756,8 +778,8 @@ export async function applyConfirmedRelationshipEvolution(
       throw scheduleAuthorityDenied("确认应用 relationship.md 演进提案关联的消息条目不存在、跨会话或并非真实前台用户消息。");
     }
     const callerText = extractUserEntryPlainText(callerEntry).trim();
-    if (!callerText || REJECT_CONFIRM_RE.test(callerText) || NEGATED_INTENT_RE.test(callerText)) {
-      throw scheduleAuthorityDenied("用户消息包含拒绝或否定意图，或缺少明确前台确认指令，拒绝改写 relationship.md。");
+    if (!callerText || hasNegatedOrUndecidedActionClause(callerText, "relationship_approve")) {
+      throw scheduleAuthorityDenied("用户消息包含拒绝、否定或未决定意图，或缺少明确前台确认指令，拒绝改写 relationship.md。");
     }
     const [doc, personalDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(PersonalityDoc)]);
     ensureGoalConvergenceState(doc);
@@ -785,7 +807,7 @@ export async function applyConfirmedRelationshipEvolution(
     if (prop.status === "applying" && persistedApprovalEid !== undefined && persistedApprovalEid > minEid) {
       assertValidCredentialsAndContent();
       const origVerified = await verifyForegroundUserEntryInTx(tx, input.conversationId, persistedApprovalEid, "复核 relationship.md 原批准消息");
-      if (NEGATED_INTENT_RE.test(origVerified.text) || !hasExplicitRelationshipApprovalIntent(origVerified.text, prop.id, prop.confirmToken, prop)) {
+      if (hasNegatedOrUndecidedActionClause(origVerified.text, "relationship_approve") || !hasExplicitRelationshipApprovalIntent(origVerified.text, prop.id, prop.confirmToken, prop)) {
         throw scheduleAuthorityDenied("原持久化批准消息无效或未包含明确批准意图，拒绝对账恢复。");
       }
       const prevConsumedOrig = doc.consumedRelationshipConfirmEntries?.[String(persistedApprovalEid)];

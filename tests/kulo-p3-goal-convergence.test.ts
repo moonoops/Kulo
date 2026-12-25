@@ -1592,21 +1592,42 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
     expect(recItemAck.reconciledEffects.find((e) => e.externalEffectKey === "k-item-ack")?.outcome).toBe("unknown_blocked");
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r6-p305"]?.status).toBe("blocked");
 
-    // Seed full positive attribution on `"k-full-attrib"` -> returns `"applied"` (and wrong `reservationId` returns `"unknown"`)!
+    // Seed full positive attribution on `"k-full-attrib"` (own step `s2` with matching `step.externalEffectKey`) -> returns `"applied"` (and wrong `reservationId` returns `"unknown"`)!
+    let resvFullId = "";
     await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r6-p305-full", topicId: "root", conversationId: rootCid,
+        userWords: "完整正归属回执核验2", assistantDistillation: "完整正归属回执核验2", stopCondition: "完成", deliveryTarget: "root", now: now + 106,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r6-p305-full", authorizedSources: ["lark:ops"], now: now + 106,
+        waves: [{
+          id: "w1",
+          waveSteps: [{
+            id: "s1", title: "外部写入2", primarySource: "lark:ops", externalEffectKey: "k-full-attrib",
+            expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-99", expectedOperationDigest: "sha256:op-99",
+            requiredCriteriaIds: ["c-k"],
+          }],
+        }],
+      });
+      resvFullId = (await reserveGoalWaveStepInTx(tx, { goalId: "goal-r6-p305-full", waveId: "w1", stepId: "s1", now: now + 106 })).reservation.reservationId;
       const drFull = await tx.doc(DeliveryReceiptDoc, "k-full-attrib", { action: "lark.append", fingerprint: "fp-full" });
       Object.assign(drFull, {
         action: "lark.append", phase: "complete",
         ack: {
           effectKind: "lark.append", canonicalTarget: "lark:doc-99", operationDigest: "sha256:op-99",
-          reservationId: resvP305Id, goalId: "goal-r6-p305", waveId: "w1", stepId: "s1",
-          goalGeneration: ledK.reservedGeneration, topicId: "root", conversationId: rootCid,
+          reservationId: resvFullId, goalId: "goal-r6-p305-full", waveId: "w1", stepId: "s1",
+          goalGeneration: 1, topicId: "root", conversationId: rootCid,
         },
         updatedAt: now + 106,
       });
     }, BG);
-    expect((await verifyExternalEffectInHub(harness, { ...probeK, externalEffectKey: "k-full-attrib", reservationId: "resv-wrong" })).status).toBe("unknown");
-    expect((await verifyExternalEffectInHub(harness, { ...probeK, externalEffectKey: "k-full-attrib" })).status).toBe("applied");
+    const probeFull = {
+      goalId: "goal-r6-p305-full", waveId: "w1", stepId: "s1", externalEffectKey: "k-full-attrib",
+      reservedGeneration: 1, reservedAuthEpoch: "", reservationId: resvFullId,
+    };
+    expect((await verifyExternalEffectInHub(harness, { ...probeFull, reservationId: "resv-wrong" })).status).toBe("unknown");
+    expect((await verifyExternalEffectInHub(harness, probeFull)).status).toBe("applied");
 
     // --- (8) P3-06: (a) Single pending proposal rejects `"请保存这份项目协作会议纪要"`; (b) `goal-1` vs `goal-10` token boundary; (c) post-`saveRelationship` commit crash retries idempotently via `"applying"` + `targetSha256`! ---
     await harness.commit(async (tx) => {
@@ -2092,7 +2113,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
         ack: {
           ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-wrong", operationDigest: "sha256:expected-op",
           reservationId: resvStrictId, goalId: "goal-r8-p305-strict", waveId: "w1", stepId: "s1", goalGeneration: 1,
-          ticketId: "tk-old-hist", ticketRunEpoch: 2, topicId: "root", conversationId: rootCid,
+          ticketId: "ticket:tk-old-hist:e2", ticketRunEpoch: 2, topicId: "root", conversationId: rootCid,
         },
         updatedAt: now + 48,
       });
@@ -2107,7 +2128,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
         ack: {
           ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-expected", operationDigest: "sha256:expected-op",
           reservationId: resvStrictId, goalId: "goal-r8-p305-strict", waveId: "w1", stepId: "s1", goalGeneration: 1,
-          ticketId: "tk-old-hist", ticketRunEpoch: 2, topicId: "root", conversationId: rootCid,
+          ticketId: "ticket:tk-old-hist:e2", ticketRunEpoch: 2, topicId: "root", conversationId: rootCid,
         },
         updatedAt: now + 49,
       });
@@ -2714,5 +2735,596 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Five-Authority, Circuit Break
       .rejects.toMatchObject({ status: 403, code: "confirm_target_mismatch" });
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-1"]?.status).toBe("paused");
     expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-1"]?.generation).toBe(1);
+  });
+
+  it("11. R10 Gate 2-4 Astra Counterexamples (R4-17 × P3-02, P3-01..P3-06): rolled-back goal.lastGrantRevision rev2 vs rev3 highwater parity, 3 unit-test false-pass strings + batch4 deleteEvents([E1]) & external commit barrier, broad lark narrowed to lark:finance across reserve/run/startup, mismatched step K vs inFlight/ledger K2 quarantine + not_sent rollback pendingDispatchReservations freeze, exact :generation wake matching & wake-vs-goal target isolation, 3-way ticket:id:e1 epoch match without live backfill, and negation/undecided relationship rejection", async () => {
+    const stateDir = useTempDir("kulo-r10-p3-state-"), identityDir = useTempDir("kulo-r10-p3-id-"), uploadDir = useTempDir("kulo-r10-p3-up-");
+    const dbPath = path.join(stateDir, "kulo-r10.sqlite");
+    let session = await openConvergenceHarness(dbPath);
+    let harness = session.harness;
+    const assistantLedger = new AssistantLedger({ stateDir });
+    autoCleanup(async () => assistantLedger.close());
+    const uploads = new KuloUploadStore(uploadDir);
+    const identityFiles = new KuloIdentityFiles(() => ({ directory: identityDir, directoryRevision: 1 }), { managedDirectory: identityDir, getLanguage: () => "zh-CN" });
+    const rootCid = Number((await harness.root(BG)).id);
+    const subConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const subCid = Number(subConv.id), now = 1_795_000_000_000;
+
+    await harness.commit(async (tx) => {
+      await seedTopicsInTx(tx, rootCid, { "topic-sub": { cid: subCid, title: "R10 子话题" } });
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      asst.lark = { enabled: true, selectedProfiles: ["finance", "ops"] };
+      asst.spark = { enabled: true };
+      st.workspaceAgents ??= {};
+      for (const aid of ["coder", "reviewer", "auditor"]) {
+        st.workspaceAgents[aid] = {
+          id: aid, name: aid, instructions: "", memory: "", revision: 1,
+          assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+        };
+      }
+    }, BG);
+
+    // --- (1) R4-17 × P3-02: Valid owner rev1 -> supervisor rev2 -> supervisor rev3 transfer chain, then roll back ONLY `goal.lastGrantRevision` to 2 -> BOTH `isGoalWorkAuthorityLiveInDocs` AND `reserveGoalWaveStepInTx` reject identically! ---
+    const xferOwnerEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "把 goal-r10-rev-rollback 移交给 @coder 负责", "req-r10-rev1", now + 1), BG);
+    const xferSup1Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 @reviewer 帮我监督 goal-r10-rev-rollback", "req-r10-rev2", now + 2), BG);
+    const xferSup2Eid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, subCid, "请 @auditor 帮我监督 goal-r10-rev-rollback", "req-r10-rev3", now + 2), BG);
+    await harness.commit(async (tx) => {
+      const [st, asst, handoff, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(WorkContinuityDoc)]);
+      await createGoalInTx(tx, {
+        id: "goal-r10-rev-rollback", topicId: "topic-sub", conversationId: subCid, owner: "kulo",
+        userWords: "高水位回滚一致性核验", assistantDistillation: "高水位回滚一致性核验", stopCondition: "完成", deliveryTarget: "topic-sub", now: now + 1,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-rev-rollback", authorizedSources: ["lark:ops"], now: now + 1,
+        waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "步骤1", primarySource: "lark:ops", requiredCriteriaIds: ["c1"] }] }],
+      });
+      const caller = resolveScheduleCallerFromState(st, { conversationId: subCid, topicId: "topic-sub", isAutomaticTurn: false });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "goal:goal-r10-rev-rollback", kind: "goal", topicId: "topic-sub",
+        mode: "owner", targetAgentId: "coder", grantedByEntryId: xferOwnerEid, now: now + 1,
+      });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "goal:goal-r10-rev-rollback", kind: "goal", topicId: "topic-sub",
+        mode: "supervisor", targetAgentId: "reviewer", grantedByEntryId: xferSup1Eid, now: now + 2,
+      });
+      await transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "goal:goal-r10-rev-rollback", kind: "goal", topicId: "topic-sub",
+        mode: "supervisor", targetAgentId: "auditor", grantedByEntryId: xferSup2Eid, now: now + 2,
+      });
+      const g = cont.goals["goal-r10-rev-rollback"]!;
+      const hwRev = cont.goalGrantRevisionHighWater?.[g.id] ?? 0;
+      expect(hwRev).toBe(3);
+      expect(g.lastGrantRevision).toBe(3);
+      expect(isGoalWorkAuthorityLiveInDocs(handoff, st, asst, g, cont)).toBe(true);
+      // Roll back ONLY persisted `goal.lastGrantRevision` to `2` while highwater & grant are `3`:
+      g.lastGrantRevision = 2;
+      expect(isGoalWorkAuthorityLiveInDocs(handoff, st, asst, g, cont)).toBe(false);
+    }, BG);
+    await expect(harness.commit((tx) => reserveGoalWaveStepInTx(tx, {
+      goalId: "goal-r10-rev-rollback", waveId: "w1", stepId: "s1", now: now + 3,
+    }), BG)).rejects.toMatchObject({ status: 403 });
+
+    // --- (2) P3-01 (1.1 & 1.2):
+    //   (2a) `"ESLint: 18 passed, 0 failed"`, `"前台测试的审批已通过"`, and `"集成测试已通过"` ALL reject for unit-test wave steps;
+    //   (2b) `batch4 -> deleteEvents([E1]) -> commit` rejects settlement AND external concurrent `deleteEvents([E1])` is serialized strictly after durable commit! ---
+    const r10EvBatch = await assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-p301", streamId: "s-r10", sourceEpoch: "ep-r10", driverId: "lark-cli",
+      events: [
+        { nativeEventId: "ne-r10-eslint-18", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "Lint", body: "ESLint: 18 passed, 0 failed", occurredAt: now + 4 },
+        { nativeEventId: "ne-r10-approval-gen", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "审批", body: "前台测试的审批已通过", occurredAt: now + 5 },
+        { nativeEventId: "ne-r10-integ-only", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "测试", body: "集成测试已通过", occurredAt: now + 6 },
+        { nativeEventId: "ne-r10-b4-e1", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "UT1", body: "Vitest: 12 passed, 0 failed", occurredAt: now + 7 },
+        { nativeEventId: "ne-r10-b4-e2", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "UT2", body: "Vitest: 6 passed, 0 failed", occurredAt: now + 8 },
+        { nativeEventId: "ne-r10-ext-e1", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "UT3", body: "Vitest: 9 passed, 0 failed", occurredAt: now + 9 },
+      ],
+    }, (s) => s, now + 9);
+    const [eslint18Id, approvalGenId, integOnlyId, b4E1Id, b4E2Id, extBarrierE1Id] = r10EvBatch.inserted.map((e) => e.id) as [string, string, string, string, string, string];
+
+    for (const [idx, badEvId] of [[1, eslint18Id], [2, approvalGenId], [3, integOnlyId]] as const) {
+      const gid = `goal-r10-p301-false-${idx}`;
+      await harness.commit(async (tx) => {
+        await createGoalInTx(tx, {
+          id: gid, topicId: "root", conversationId: rootCid,
+          userWords: "必须通过单元测试", assistantDistillation: "必须通过单元测试",
+          acceptanceCriteria: [{ id: "crit-unit-test", description: "必须通过单元测试", required: true }],
+          stopCondition: "单测全绿", deliveryTarget: "root", now: now + 10 + idx,
+        });
+        await createGoalWavePlanInTx(tx, {
+          goalId: gid, authorizedSources: ["lark:ops"], now: now + 10 + idx,
+          waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "跑通单元测试", primarySource: "lark:ops", acceptanceText: "必须通过单元测试", requiredCriteriaIds: ["crit-unit-test"] }] }],
+        });
+      }, BG);
+      const outBad = await advanceHubGoalWaveStep({
+        harness, stateDir, assistantLedger, uploads, redact: (s) => s,
+        input: { conversationId: rootCid, goalId: gid, waveId: "w1", stepId: "s1", evidenceIds: [badEvId], now: now + 15 + idx },
+      });
+      expect(outBad.settled.outcome).not.toBe("accepted");
+      expect(outBad.settled.goalCompleted).toBe(false);
+      expect(outBad.settled.receipt?.criteria.find((c) => c.id === "crit-unit-test")?.result).toBe("unverifiable");
+    }
+
+    // (2b-i) Re-entrant `batch4` deletion right AFTER `origVerifyEvents` returned `true` on the 4th (final) `verifySourceEvents` call!
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r10-p301-batch4", topicId: "root", conversationId: rootCid,
+        userWords: "必须通过单元测试", assistantDistillation: "必须通过单元测试",
+        acceptanceCriteria: [{ id: "crit-unit-test", description: "必须通过单元测试", required: true }],
+        stopCondition: "完成", deliveryTarget: "root", now: now + 20,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-p301-batch4", authorizedSources: ["lark:ops"], now: now + 20,
+        waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "单元测试", primarySource: "lark:ops", acceptanceText: "必须通过单元测试", requiredCriteriaIds: ["crit-unit-test"] }] }],
+      });
+    }, BG);
+    let batch4CallCount = 0;
+    let batch4OrigOk = false;
+    const origVerifyB4 = assistantLedger.verifySourceEvents.bind(assistantLedger);
+    const b4Spy = vi.spyOn(assistantLedger, "verifySourceEvents").mockImplementation(async (ids, vers) => {
+      batch4CallCount++;
+      const ok = await origVerifyB4(ids, vers);
+      if (batch4CallCount === 4) {
+        batch4OrigOk = ok;
+        await assistantLedger.deleteEvents([b4E1Id]);
+      }
+      return ok;
+    });
+    const outBatch4 = await advanceHubGoalWaveStep({
+      harness, stateDir, assistantLedger, uploads, redact: (s) => s,
+      input: { conversationId: rootCid, goalId: "goal-r10-p301-batch4", waveId: "w1", stepId: "s1", evidenceIds: [b4E1Id, b4E2Id], now: now + 21 },
+    });
+    b4Spy.mockRestore();
+    expect(batch4CallCount).toBe(4);
+    expect(batch4OrigOk).toBe(true);
+    expect(outBatch4.settled.outcome).not.toBe("accepted");
+    expect(outBatch4.settled.goalCompleted).toBe(false);
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-p301-batch4"]?.status).not.toBe("completed");
+
+    // (2b-ii) External concurrent `assistantLedger.deleteEvents([extBarrierE1Id])` fired right BEFORE `MemoryStorage.commit` executes (after `batch4` returned `true`) is held behind `runWithLedgerVerificationBarrier` until `MemoryStorage.commit` finishes!
+    const memStorage = new MemoryStorage();
+    const memReg = createRegistry();
+    memReg.install(defineExtension({
+      name: "p3-mem-barrier-ext",
+      docs: [KuloStateDoc, AssistantDoc, WorkContinuityDoc, WorkHandoffDoc, ProactiveDeliveryDoc, GoalConvergenceDoc, PersonalityDoc, BuiltinMemoryDoc, KuloSettingsDoc, SettingsAssistantDoc, KuloProjectsDoc, EvolverDoc, KuloMainCheckinsDoc, ActionConfirmationsDoc, DeliveryReceiptDoc],
+      entries: [ContentPublicationEntry, KuloUserEntry, CoordinatorEventEntry],
+    }));
+    const memHarness = await Harness.open(memStorage, { models: createModels(), registry: memReg }, BG);
+    autoCleanup(async () => memHarness.close(BG));
+    const memRootCid = Number((await memHarness.root(BG)).id);
+    await memHarness.commit(async (tx) => {
+      await seedTopicsInTx(tx, memRootCid);
+      await createGoalInTx(tx, {
+        id: "goal-r10-mem-barrier", topicId: "root", conversationId: memRootCid,
+        userWords: "必须通过单元测试", assistantDistillation: "必须通过单元测试",
+        acceptanceCriteria: [{ id: "crit-unit-test", description: "必须通过单元测试", required: true }],
+        stopCondition: "完成", deliveryTarget: "root", now: now + 22,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-mem-barrier", authorizedSources: ["lark:ops"], now: now + 22,
+        waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "单元测试", primarySource: "lark:ops", acceptanceText: "必须通过单元测试", requiredCriteriaIds: ["crit-unit-test"] }] }],
+      });
+    }, BG);
+    const barrierOrder: string[] = [];
+    let externalDeletePromise: Promise<unknown> | undefined;
+    let sawBatch4 = false;
+    const origVerifyMem = assistantLedger.verifySourceEvents.bind(assistantLedger);
+    let memB4Count = 0;
+    const memVerifySpy = vi.spyOn(assistantLedger, "verifySourceEvents").mockImplementation(async (ids, vers) => {
+      memB4Count++;
+      const ok = await origVerifyMem(ids, vers);
+      if (memB4Count === 4) sawBatch4 = true;
+      return ok;
+    });
+    const origStorageCommit = memStorage.commit.bind(memStorage);
+    const storageCommitSpy = vi.spyOn(memStorage, "commit").mockImplementation((async (...args: Parameters<typeof origStorageCommit>) => {
+      if (sawBatch4 && !externalDeletePromise) {
+        externalDeletePromise = assistantLedger.deleteEvents([extBarrierE1Id]).then(() => {
+          barrierOrder.push("delete_done");
+        });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const res = await origStorageCommit(...args);
+      if (sawBatch4 && !barrierOrder.includes("commit_done")) barrierOrder.push("commit_done");
+      return res;
+    }) as typeof memStorage.commit);
+    const outMemBarrier = await advanceHubGoalWaveStep({
+      harness: memHarness, stateDir: useTempDir("kulo-r10-mem-hw-"), assistantLedger, uploads, redact: (s) => s,
+      input: { conversationId: memRootCid, goalId: "goal-r10-mem-barrier", waveId: "w1", stepId: "s1", evidenceIds: [extBarrierE1Id], now: now + 23 },
+    });
+    memVerifySpy.mockRestore();
+    storageCommitSpy.mockRestore();
+    await externalDeletePromise;
+    expect(outMemBarrier.settled.outcome).toBe("accepted");
+    expect(barrierOrder).toEqual(["commit_done", "delete_done"]);
+
+    // --- (3) P3-02: Broad `"lark"` step with ticket constrained to `"finance"` (`scope="finance"`, `accountRef="finance"`, `connectionIds=["lark:finance"]`) while ONLY `"ops"` is `ready=true` (`"finance"` is `ready=false`) MUST query `isSourceLive("lark:finance")` and REJECT across reserve, run, and startup! ---
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const tkFin = {
+        ...mkTestTicket("tk-r10-fin", 1),
+        status: "ready" as const,
+        scope: "finance",
+        accountRef: "finance",
+        connectionIds: ["lark:finance"],
+        latestReport: { state: "ready" as const, summary: "Vitest: 15 passed, 0 failed", deliverable: "Vitest: 15 passed, 0 failed", at: now + 24 },
+      } as P.TicketRecord;
+      st.tickets[tkFin.id] = tkFin;
+      await createGoalInTx(tx, {
+        id: "goal-r10-broad-lark-fin", topicId: "root", conversationId: rootCid,
+        userWords: "财务飞书核验", assistantDistillation: "财务飞书核验", stopCondition: "完成", deliveryTarget: "root", now: now + 24,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-broad-lark-fin", authorizedSources: ["lark"], now: now + 24,
+        waves: [{
+          id: "w1",
+          waveSteps: [{
+            id: "s1", title: "宽泛飞书财务工单步骤", primarySource: "lark", ticketId: "tk-r10-fin",
+            externalEffectKey: "ext-r10-fin", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-fin", expectedOperationDigest: "sha256:fin",
+            requiredCriteriaIds: ["crit-unit-test"],
+          }],
+        }],
+      });
+    }, BG);
+    const liveProbes: string[] = [];
+    const onlyOpsLive = (src: string) => {
+      liveProbes.push(src);
+      return src === "lark" || src === "lark:ops"; // `"lark"` and `"lark:ops"` are true, `"lark:finance"` is FALSE!
+    };
+    await expect(harness.commit((tx) => reserveGoalWaveStepInTx(tx, {
+      goalId: "goal-r10-broad-lark-fin", waveId: "w1", stepId: "s1", isSourceLive: onlyOpsLive, now: now + 25,
+    }), BG)).rejects.toMatchObject({ status: 403 });
+    expect(liveProbes).toContain("lark:finance");
+
+    liveProbes.length = 0;
+    await expect(advanceHubGoalWaveStep({
+      harness, stateDir, assistantLedger, uploads, isSourceLive: onlyOpsLive, redact: (s) => s,
+      input: { conversationId: rootCid, goalId: "goal-r10-broad-lark-fin", waveId: "w1", stepId: "s1", now: now + 26 },
+    })).rejects.toMatchObject({ status: 403 });
+    expect(liveProbes).toContain("lark:finance");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-broad-lark-fin"]?.status).not.toBe("completed");
+
+    // Reserve while `"lark:finance"` IS temporarily live, then drop `"lark:finance"` offline before startup reconciliation -> startup queries `isSourceLive("lark:finance")` and blocks!
+    await harness.commit(async (tx) => {
+      const r = await reserveGoalWaveStepInTx(tx, {
+        goalId: "goal-r10-broad-lark-fin", waveId: "w1", stepId: "s1", isSourceLive: () => true, now: now + 27,
+      });
+      await markWaveStepDispatchStartedInTx(tx, {
+        goalId: "goal-r10-broad-lark-fin", waveId: "w1", stepId: "s1", reservationId: r.reservation.reservationId, now: now + 27,
+      });
+    }, BG);
+    await syncContinuityHighwaterAfterCommit(harness, stateDir, now + 27);
+    liveProbes.length = 0;
+    await reconcileGoalConvergenceOnStartup(harness, {
+      stateDir, assistantLedger, uploads, redact: (s) => s, isSourceLive: onlyOpsLive, now: now + 28,
+      verifyExternalEffect: async () => ({ status: "applied", summary: "Vitest: 15 passed, 0 failed" }),
+    });
+    expect(liveProbes).toContain("lark:finance");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-broad-lark-fin"]?.status).toBe("blocked");
+
+    // --- (4) P3-03 (3.1 & 3.2):
+    //   (4a) Historical mismatched `step.externalEffectKey = "ext-r10-k1"` vs `inFlight / activeReservations / ledger / receipt = "ext-r10-k2"` -> `verifyExternalEffectInHub` returns `"unknown"` and startup quarantines into `unknown_blocked` (`reconcile_required`, NEVER `"applied"`);
+    //   (4b) Pre-runner `pendingDispatchReservations` in `continuity-highwater.json`: restoring SQLite DB to pre-dispatch `not_sent` checkpoint after crossing highwater barrier freezes as `backup_restore_frozen` + `reconcile_required` and blocks re-reserving the same `externalEffectKey` (`409`)! ---
+    let mismatchResvId = "";
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r10-k-mismatch", topicId: "root", conversationId: rootCid,
+        userWords: "外部幂等键漂移隔离", assistantDistillation: "外部幂等键漂移隔离", stopCondition: "完成", deliveryTarget: "root", now: now + 30,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-k-mismatch", authorizedSources: ["lark:ops"], now: now + 30,
+        waves: [{
+          id: "w1",
+          waveSteps: [{
+            id: "s1", title: "外部写入", primarySource: "lark:ops",
+            externalEffectKey: "ext-r10-k1", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-k2", expectedOperationDigest: "sha256:k2",
+            requiredCriteriaIds: ["c1"],
+          }],
+        }],
+      });
+      const r = await reserveGoalWaveStepInTx(tx, { goalId: "goal-r10-k-mismatch", waveId: "w1", stepId: "s1", now: now + 31 });
+      mismatchResvId = r.reservation.reservationId;
+      await markWaveStepDispatchStartedInTx(tx, { goalId: "goal-r10-k-mismatch", waveId: "w1", stepId: "s1", reservationId: mismatchResvId, now: now + 31 });
+      // Mutate `inFlight`, `activeReservations`, and `externalEffects` to `"ext-r10-k2"` while `step.externalEffectKey` stays `"ext-r10-k1"`, with a 100% matching receipt on `"ext-r10-k2"`:
+      const conv = await tx.doc(GoalConvergenceDoc);
+      const plan = conv.plans["goal-r10-k-mismatch"]!;
+      const step = plan.waves[0]!.waveSteps[0]!;
+      step.inFlight!.externalEffectKey = "ext-r10-k2";
+      plan.activeReservations["w1:s1"]!.externalEffectKey = "ext-r10-k2";
+      const oldLed = conv.externalEffects["ext-r10-k1"]!;
+      delete conv.externalEffects["ext-r10-k1"];
+      conv.externalEffects["ext-r10-k2"] = { ...oldLed, key: "ext-r10-k2" };
+      const drK2 = await tx.doc(DeliveryReceiptDoc, "ext-r10-k2", { action: "lark.append", fingerprint: "fp-k2" });
+      Object.assign(drK2, {
+        action: "lark.append", phase: "complete",
+        ack: {
+          ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-k2", operationDigest: "sha256:k2",
+          reservationId: mismatchResvId, goalId: "goal-r10-k-mismatch", waveId: "w1", stepId: "s1", goalGeneration: 1,
+          topicId: "root", conversationId: rootCid,
+        },
+        updatedAt: now + 32,
+      });
+    }, BG);
+    await syncContinuityHighwaterAfterCommit(harness, stateDir, now + 32);
+
+    expect((await verifyExternalEffectInHub(harness, {
+      goalId: "goal-r10-k-mismatch", waveId: "w1", stepId: "s1", externalEffectKey: "ext-r10-k2",
+      reservedGeneration: 1, reservedAuthEpoch: "", reservationId: mismatchResvId,
+      expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-k2", expectedOperationDigest: "sha256:k2",
+    })).status).toBe("unknown");
+
+    const recMismatch = await reconcileGoalConvergenceOnStartup(harness, {
+      stateDir, now: now + 33,
+      verifyExternalEffect: (p) => verifyExternalEffectInHub(harness, p, BG),
+    });
+    expect(recMismatch.reconciledEffects.find((e) => e.externalEffectKey === "ext-r10-k2")?.outcome).toBe("unknown_blocked");
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.externalEffects["ext-r10-k2"]?.status).toBe("reconcile_required");
+
+    // (4b) Rollback to `not_sent` SQLite checkpoint after `advanceHubGoalWaveStep` persisted `pendingDispatchReservations` and entered `waveRunner`:
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r10-rollback-notsent", topicId: "root", conversationId: rootCid,
+        userWords: "回滚到 not_sent 检查点防重发", assistantDistillation: "回滚到 not_sent 检查点防重发", stopCondition: "完成", deliveryTarget: "root", now: now + 35,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-rollback-notsent", authorizedSources: ["lark:ops"], now: now + 35,
+        waves: [{
+          id: "w1",
+          waveSteps: [{
+            id: "s1", title: "外部发信", primarySource: "lark:ops",
+            externalEffectKey: "ext-r10-rollback-notsent", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-rb", expectedOperationDigest: "sha256:rb",
+            requiredCriteriaIds: ["c1"],
+          }],
+        }],
+      });
+    }, BG);
+    await syncContinuityHighwaterAfterCommit(harness, stateDir, now + 35);
+
+    const notSentCheckpointDir = useTempDir("kulo-r10-ckpt-");
+    let capturedNotSentResvId = "";
+    const origCommitForCkpt = harness.commit.bind(harness);
+    let ckptCaptured = false;
+    const ckptSpy = vi.spyOn(harness, "commit").mockImplementation((async (...args: Parameters<typeof origCommitForCkpt>) => {
+      const res = await origCommitForCkpt(...args);
+      if (!ckptCaptured) {
+        const snap = await harness.snapshot(GoalConvergenceDoc, BG);
+        const inF = snap?.plans["goal-r10-rollback-notsent"]?.waves[0]?.waveSteps[0]?.inFlight;
+        if (inF?.dispatchPhase === "not_sent") {
+          ckptCaptured = true;
+          capturedNotSentResvId = inF.reservationId;
+          for (const suf of ["", "-wal", "-shm"]) {
+            if (fs.existsSync(dbPath + suf)) fs.copyFileSync(dbPath + suf, path.join(notSentCheckpointDir, "kulo-r10.sqlite" + suf));
+          }
+        }
+      }
+      return res;
+    }) as typeof harness.commit);
+
+    let highwaterInsideRunner: ReturnType<typeof readContinuityHighwater>;
+    await expect(advanceHubGoalWaveStep({
+      harness, stateDir, assistantLedger, uploads, redact: (s) => s,
+      input: { conversationId: rootCid, goalId: "goal-r10-rollback-notsent", waveId: "w1", stepId: "s1", now: now + 36 },
+      waveRunner: async () => {
+        highwaterInsideRunner = readContinuityHighwater(stateDir);
+        // Simulate abrupt process kill inside `waveRunner` before post-runner DB settlement!
+        await session.close();
+        throw new Error("SIMULATED_PROCESS_KILL_MID_RUNNER");
+      },
+    })).rejects.toThrow();
+    ckptSpy.mockRestore();
+
+    expect(ckptCaptured).toBe(true);
+    expect(capturedNotSentResvId).toBeTruthy();
+    expect(highwaterInsideRunner?.pendingDispatchReservations?.[capturedNotSentResvId]).toMatchObject({
+      goalId: "goal-r10-rollback-notsent", waveId: "w1", stepId: "s1", externalEffectKey: "ext-r10-rollback-notsent",
+    });
+
+    // Restore SQLite DB files to the pre-dispatch `not_sent` checkpoint while keeping `continuity-highwater.json` intact!
+    for (const suf of ["", "-wal", "-shm"]) {
+      const srcFile = path.join(notSentCheckpointDir, "kulo-r10.sqlite" + suf);
+      const dstFile = dbPath + suf;
+      if (fs.existsSync(srcFile)) fs.copyFileSync(srcFile, dstFile);
+      else if (fs.existsSync(dstFile)) fs.rmSync(dstFile, { force: true });
+    }
+    session = await openConvergenceHarness(dbPath);
+    harness = session.harness;
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.plans["goal-r10-rollback-notsent"]?.waves[0]?.waveSteps[0]?.inFlight?.dispatchPhase).toBe("not_sent");
+
+    const recAfterRollback = await reconcileGoalConvergenceOnStartup(harness, {
+      stateDir, now: now + 37,
+      verifyExternalEffect: (p) => verifyExternalEffectInHub(harness, p, BG),
+    });
+    expect(recAfterRollback.mode).toBe("backup_restore_frozen");
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.externalEffects["ext-r10-rollback-notsent"]?.status).toBe("reconcile_required");
+
+    // Verify `reconfirmRestoredGoalInTx`, `createGoalWavePlanInTx`, AND `reserveGoalWaveStepInTx` ALL reject re-using `"ext-r10-rollback-notsent"` (`409`)!
+    const reconfRbEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请恢复冻结目标 goal-r10-rollback-notsent", "req-r10-reconf-rb", now + 38), BG);
+    await expect(harness.commit((tx) => reconfirmRestoredGoalInTx(tx, {
+      goalId: "goal-r10-rollback-notsent", confirmedByEntryId: reconfRbEid, now: now + 38,
+    }), BG)).rejects.toMatchObject({ status: 409 });
+    await harness.commit(async (tx) => {
+      (await tx.doc(WorkContinuityDoc)).backupRestoreFrozen = false;
+      await createGoalInTx(tx, {
+        id: "goal-r10-dup-key", topicId: "root", conversationId: rootCid,
+        userWords: "尝试重占幂等键", assistantDistillation: "尝试重占幂等键", stopCondition: "完成", deliveryTarget: "root", now: now + 38,
+      });
+    }, BG);
+    await expect(harness.commit((tx) => createGoalWavePlanInTx(tx, {
+      goalId: "goal-r10-dup-key", authorizedSources: ["lark:ops"], now: now + 39,
+      waves: [{
+        id: "w1",
+        waveSteps: [{
+          id: "s1", title: "重占外部键", primarySource: "lark:ops",
+          externalEffectKey: "ext-r10-rollback-notsent", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-rb", expectedOperationDigest: "sha256:rb",
+          requiredCriteriaIds: ["c1"],
+        }],
+      }],
+    }), BG)).rejects.toMatchObject({ status: 409 });
+    await expect(harness.commit((tx) => reserveGoalWaveStepInTx(tx, {
+      goalId: "goal-r10-rollback-notsent", waveId: "w1", stepId: "s1", now: now + 39,
+    }), BG)).rejects.toMatchObject({ status: 409 });
+
+    // --- (5) P3-04 (all 3 Astra R9 counterexamples):
+    //   (5a) `"我不取消冻结提醒 pw-r9-1:1"` -> `cancelFrozenPendingWakeInTx` rejects (`403`), wake stays frozen;
+    //   (5b) `"请取消冻结提醒 pw-r9-2:99"` while ONLY `"pw-r9-2:1"` exists -> `wakeKey: "pw-r9-2"` (and `"pw-r9-2:99"`) rejects (`403/404 wake_target_mismatch`), 0 wakes deleted;
+    //   (5c) `"请恢复全部冻结提醒"` -> `reconfirmRestoredGoalInTx` fails with `403 confirm_target_kind_mismatch` BEFORE consuming `confirmedByEntryId`, Goal stays paused+frozen, and `reconfirmRestoredWakeInTx` with the SAME `confirmedByEntryId` succeeds! ---
+    await harness.commit(async (tx) => {
+      const [cont, conv, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(GoalConvergenceDoc), tx.doc(WorkHandoffDoc)]);
+      for (const g of Object.values(cont.goals)) g.status = "cancelled";
+      for (const p of Object.values(conv.plans)) p.status = "cancelled";
+      conv.frozenPendingWakes = {};
+      handoff.pendingWakes = {};
+      await createGoalInTx(tx, {
+        id: "goal-r10-p304", topicId: "root", conversationId: rootCid,
+        userWords: "冻结目标隔离测试", assistantDistillation: "冻结目标隔离测试", stopCondition: "完成", deliveryTarget: "root", now: now + 40,
+      });
+    }, BG);
+    await executeWorkHandoff(harness, {
+      disposition: "wake_owner", key: "pw-r9-1", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "冻结提醒一", deferCallbacks: true, now: now + 41,
+    }, BG);
+    await executeWorkHandoff(harness, {
+      disposition: "wake_owner", key: "pw-r9-2", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "冻结提醒二", deferCallbacks: true, now: now + 42,
+    }, BG);
+    await harness.commit((tx) => freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: 99_000, now: now + 43 }), BG);
+    await syncContinuityHighwaterAfterCommit(harness, stateDir, now + 43);
+
+    const negCancelEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "我不取消冻结提醒 pw-r9-1:1", "req-r10-neg-cancel", now + 44), BG);
+    await expect(harness.commit((tx) => cancelFrozenPendingWakeInTx(tx, {
+      wakeKey: "pw-r9-1:1", conversationId: rootCid, confirmedByEntryId: negCancelEid, now: now + 45,
+    }), BG)).rejects.toMatchObject({ status: 403 });
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-1:1"]).toBeDefined();
+
+    const wrongGenCancelEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请取消冻结提醒 pw-r9-2:99", "req-r10-gen99", now + 46), BG);
+    await expect(harness.commit((tx) => cancelFrozenPendingWakeInTx(tx, {
+      wakeKey: "pw-r9-2", conversationId: rootCid, confirmedByEntryId: wrongGenCancelEid, now: now + 47,
+    }), BG)).rejects.toMatchObject({ code: "wake_target_mismatch" });
+    await expect(harness.commit((tx) => cancelFrozenPendingWakeInTx(tx, {
+      wakeKey: "pw-r9-2:99", conversationId: rootCid, confirmedByEntryId: wrongGenCancelEid, now: now + 47,
+    }), BG)).rejects.toMatchObject({ code: "wake_target_mismatch" });
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-2:1"]).toBeDefined();
+
+    const resumeAllWakesEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请恢复全部冻结提醒", "req-r10-resume-wakes-only", now + 48), BG);
+    await expect(harness.commit((tx) => reconfirmRestoredGoalInTx(tx, {
+      goalId: "goal-r10-p304", confirmedByEntryId: resumeAllWakesEid, now: now + 49,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "confirm_target_kind_mismatch" });
+    const goalStillFrozen = (await harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-p304"];
+    expect(goalStillFrozen?.status).toBe("paused");
+    expect(goalStillFrozen?.backupFrozen).toBe(true);
+    expect(goalStillFrozen?.generation).toBe(1);
+    // `resumeAllWakesEid` was NOT consumed by the failed `reconfirmRestoredGoalInTx` call, so `reconfirmRestoredWakeInTx` succeeds for BOTH frozen wakes!
+    await harness.commit(async (tx) => {
+      await reconfirmRestoredWakeInTx(tx, { wakeKey: "pw-r9-1:1", conversationId: rootCid, confirmedByEntryId: resumeAllWakesEid, now: now + 50 });
+      await reconfirmRestoredWakeInTx(tx, { wakeKey: "pw-r9-2:1", conversationId: rootCid, confirmedByEntryId: resumeAllWakesEid, now: now + 50 });
+    }, BG);
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-1:1"]).toBeUndefined();
+    expect((await harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-2:1"]).toBeUndefined();
+
+    // Unfreeze continuity so we can test `P3-05`:
+    const resumeGoalEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "请恢复冻结目标 goal-r10-p304", "req-r10-resume-goal", now + 51), BG);
+    await harness.commit((tx) => reconfirmRestoredGoalInTx(tx, { goalId: "goal-r10-p304", confirmedByEntryId: resumeGoalEid, now: now + 52 }), BG);
+
+    // --- (6) P3-05: Mandatory 3-way ticket epoch match (`ticket:<id>:e<epoch>`, `ack.ticketRunEpoch`, and persisted reservation `ticketRunEpoch` without live `stDoc.tickets` backfill)! ---
+    let resvR10Ep = "";
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["tk-r9-ep"] = {
+        ...mkTestTicket("tk-r9-ep", 1), status: "ready",
+        latestReport: { state: "ready", summary: "ok", deliverable: "ok", at: now + 53 },
+      };
+      await createGoalInTx(tx, {
+        id: "goal-r10-p305-3way", topicId: "root", conversationId: rootCid, ticketId: "tk-r9-ep",
+        userWords: "三方工单代次核验", assistantDistillation: "三方工单代次核验", stopCondition: "完成", deliveryTarget: "root", now: now + 53,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "goal-r10-p305-3way", authorizedSources: ["lark:ops"], now: now + 53,
+        waves: [{
+          id: "w1",
+          waveSteps: [{
+            id: "s1", title: "飞书追加", primarySource: "lark:ops", ticketId: "tk-r9-ep:e1",
+            externalEffectKey: "k-r10-3way", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-3way", expectedOperationDigest: "sha256:3way",
+            requiredCriteriaIds: ["c1"],
+          }],
+        }],
+      });
+      resvR10Ep = (await reserveGoalWaveStepInTx(tx, { goalId: "goal-r10-p305-3way", waveId: "w1", stepId: "s1", now: now + 54 })).reservation.reservationId;
+    }, BG);
+    const probe3Way = {
+      goalId: "goal-r10-p305-3way", waveId: "w1", stepId: "s1", externalEffectKey: "k-r10-3way",
+      reservedGeneration: 1, reservedAuthEpoch: "", reservationId: resvR10Ep,
+      expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-3way", expectedOperationDigest: "sha256:3way",
+    };
+
+    for (const bareTid of ["ticket:tk-r9-ep", "tk-r9-ep"]) {
+      await harness.commit(async (tx) => {
+        const dr = await tx.doc(DeliveryReceiptDoc, "k-r10-3way", { action: "lark.append", fingerprint: "fp-3way" });
+        Object.assign(dr, {
+          action: "lark.append", phase: "complete",
+          ack: {
+            ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-3way", operationDigest: "sha256:3way",
+            reservationId: resvR10Ep, goalId: "goal-r10-p305-3way", waveId: "w1", stepId: "s1", goalGeneration: 1,
+            ticketId: bareTid, ticketRunEpoch: 1, topicId: "root", conversationId: rootCid,
+          },
+          updatedAt: now + 55,
+        });
+      }, BG);
+      expect((await verifyExternalEffectInHub(harness, probe3Way)).status).toBe("unknown");
+    }
+
+    await harness.commit(async (tx) => {
+      const dr = await tx.doc(DeliveryReceiptDoc, "k-r10-3way", { action: "lark.append", fingerprint: "fp-3way" });
+      Object.assign(dr, {
+        action: "lark.append", phase: "complete",
+        ack: {
+          ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-3way", operationDigest: "sha256:3way",
+          reservationId: resvR10Ep, goalId: "goal-r10-p305-3way", waveId: "w1", stepId: "s1", goalGeneration: 1,
+          ticketId: "ticket:tk-r9-ep:e1", ticketRunEpoch: 1, topicId: "root", conversationId: rootCid,
+        },
+        updatedAt: now + 56,
+      });
+    }, BG);
+    expect((await verifyExternalEffectInHub(harness, probe3Way)).status).toBe("applied");
+
+    // Strip all persisted `ticketRunEpoch` fields while live `st.tickets["tk-r9-ep"].runEpoch === 1` -> MUST return `"unknown"` (never backfill from live ticket)!
+    await harness.commit(async (tx) => {
+      const [cont, conv] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(GoalConvergenceDoc)]);
+      delete cont.goals["goal-r10-p305-3way"]!.ticketRunEpoch;
+      const plan = conv.plans["goal-r10-p305-3way"]!;
+      delete plan.pinnedTicketRunEpochs?.["tk-r9-ep"];
+      const step = plan.waves[0]!.waveSteps[0]!;
+      step.ticketId = "tk-r9-ep";
+      delete step.ticketRunEpoch;
+      delete conv.externalEffects["k-r10-3way"]!.ticketRunEpoch;
+    }, BG);
+    expect((await verifyExternalEffectInHub(harness, probe3Way)).status).toBe("unknown");
+
+    // --- (7) P3-06: Negation (`"我没有明确批准这条协作关系提案。"`) and undecided (`"我还没决定是否批准这条协作关系提案。"`) BOTH reject with `403` and 0 disk writes! ---
+    expect(hasExplicitRelationshipApprovalIntent("我没有明确批准这条协作关系提案。")).toBe(false);
+    expect(hasExplicitRelationshipApprovalIntent("我还没决定是否批准这条协作关系提案。")).toBe(false);
+
+    const relBefore = await identityFiles.read("relationship.md");
+    const relSavedR10 = await identityFiles.saveRelationship({
+      expected: relBefore.version,
+      content: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
+      summary: "init-r10",
+    });
+    const relSeedR10 = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, "生成协作关系提案 R10", "req-r10-rel-seed", now + 60), BG);
+    const relPropR10 = await harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
+      conversationId: rootCid, proposedByEntryId: relSeedR10, currentContent: "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n",
+      expectedSha256: relSavedR10.version.sha256, directoryRevision: relSavedR10.version.directoryRevision,
+      summary: "里程碑同步附带风险清单", facts: [{ text: "里程碑同步统一附带阻塞与风险清单", epistemic: "confirmed", sourceKind: "user_entry" }], now: now + 61,
+    }), BG);
+
+    for (const [tag, utterance] of [
+      ["neg", "我没有明确批准这条协作关系提案。"],
+      ["undecided", "我还没决定是否批准这条协作关系提案。"],
+    ] as const) {
+      const badEid = await harness.commit((tx) => appendForegroundUserEntryInTx(tx, rootCid, utterance, `req-r10-rel-${tag}`, now + 62), BG);
+      await expect(applyConfirmedRelationshipEvolution(harness, identityFiles, {
+        proposalId: relPropR10.id, conversationId: rootCid, confirmedByEntryId: badEid,
+        confirmToken: relPropR10.confirmToken, expectedPayloadHash: relPropR10.payloadHash, stateDir, now: now + 63,
+      })).rejects.toMatchObject({ status: 403 });
+      expect((await harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[relPropR10.id]?.status).toBe("pending_confirmation");
+      expect((await identityFiles.read("relationship.md")).version.sha256).toBe(relSavedR10.version.sha256);
+    }
   });
 });

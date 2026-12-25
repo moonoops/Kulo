@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
@@ -11,11 +12,11 @@ import { KuloHttpError } from "./core/errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import {
-  BACKUP_RESTORE_PAUSE_REASON, CONNECTOR_QUALIFIER_RE, CONTINUITY_DIGEST_VERSION, CONTINUITY_HIGHWATER_FILENAME,
-  GoalConvergenceDoc, normConnectorFamily, parseContinuityTicketRef, REJECT_CONFIRM_RE,
+  BACKUP_RESTORE_PAUSE_REASON, CONTINUITY_DIGEST_VERSION, CONTINUITY_HIGHWATER_FILENAME,
+  GoalConvergenceDoc, parseContinuityTicketRef, REJECT_CONFIRM_RE, resolveEffectiveTicketConnectorSources,
   type ContinuityHighwaterBeacon, type ExecutedGoalWaveStep, type FreezableCheckBackRecord,
   type FreezableGoalRecord, type FreezableWorkContinuityState, type GoalConvergenceDurableState,
-  type GoalWave, type GoalWavePlan, type GoalWaveStep, type WaveStepAttemptOutcome,
+  type GoalWave, type GoalWavePlan, type GoalWaveStep, type PendingDispatchHighwaterEntry, type WaveStepAttemptOutcome,
 } from "./goal-convergence-effects.js";
 import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
@@ -23,7 +24,7 @@ import { computeWorkTargetAuthEpoch, extractUserEntryPlainText, isAutomaticSched
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
-import { canAgentFollowOrControlTicketInDocs, ensureWorkContinuityState, extractReferencedTicketIds, normalizeContinuityTicketId, reqContinuityText, WorkContinuityDoc, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
+import { canAgentFollowOrControlTicketInDocs, ensureWorkContinuityState, extractReferencedTicketIds, reqContinuityText, WorkContinuityDoc, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
 import { directMemberOfTopic, ensureWorkHandoffState, isGoalWorkAuthorityLiveInDocs, isSelfOwnerTransferredGrant, isWorkGrantLiveInDocs, lookupGrantAlias, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
 import { computeDeliverableRevision, evaluateWorkVerification, formatBoundEvidenceRef, isReservedBuiltinCriterionId, isVerificationAcceptedForCurrentTicket, verifyCustomCriterionEvidence, type RequiredVerificationCriterionInput } from "./work-verification.js";
 
@@ -33,135 +34,93 @@ export const sha256Hex = (s: string) => createHash("sha256").update(s, "utf8").d
 export const mkStepAttachment = (assetId: string, stepId: string, size = 1): ChatAttachment =>
   ({ id: assetId, name: `${stepId}.md`, mimeType: "text/markdown", size, kind: "file", url: `/api/uploads/${assetId}` });
 
-export function isTicketBoundToAnotherStepInPlan(
-  plan: Readonly<GoalWavePlan> | undefined, ticketId: string, currentStepId?: string, currentWaveId?: string,
-): boolean {
-  if (!plan || !ticketId) return false;
-  return plan.waves.some((w) => w.waveSteps.some((s) => {
-    const isSameStep = currentWaveId !== undefined ? (w.id === currentWaveId && s.id === currentStepId) : s.id === currentStepId;
-    return !isSameStep && (parseContinuityTicketRef(s.ticketId)?.ticketId ?? normalizeContinuityTicketId(s.ticketId)) === ticketId;
-  }));
+interface LedgerBarrierState {
+  activeBarriers: number;
+  taintedFrames: Set<Set<string>>;
+  pendingReEntrantDeletes: Set<string>;
+  deferredMutations: Array<() => Promise<unknown>>;
+  waiters: Array<() => void>;
+}
+const ledgerBarrierStates = new WeakMap<object, LedgerBarrierState>();
+const inVerifyAls = new AsyncLocalStorage<Set<object>>();
+const activeFrameAls = new AsyncLocalStorage<Map<object, Set<string>>>();
+
+function ensureLedgerBarrierWrapped(ledger: AssistantLedger): LedgerBarrierState {
+  let state = ledgerBarrierStates.get(ledger);
+  if (state) return state;
+  state = { activeBarriers: 0, taintedFrames: new Set(), pendingReEntrantDeletes: new Set(), deferredMutations: [], waiters: [] };
+  ledgerBarrierStates.set(ledger, state);
+  const waitUntilBarrierClear = (st: LedgerBarrierState): Promise<void> =>
+    st.activeBarriers <= 0 ? Promise.resolve() : new Promise<void>((resolve) => { st.waiters.push(resolve); });
+  if (typeof ledger.deleteEvents === "function") {
+    const origDelete = ledger.deleteEvents.bind(ledger);
+    ledger.deleteEvents = async (eventIds: readonly string[]) => {
+      const inVerify = inVerifyAls.getStore()?.has(ledger) === true;
+      if (state!.activeBarriers > 0) {
+        if (inVerify) {
+          for (const frame of state!.taintedFrames) for (const id of eventIds) if (id) frame.add(id);
+          const snapIds = eventIds.filter(Boolean);
+          for (const id of snapIds) state!.pendingReEntrantDeletes.add(id);
+          state!.deferredMutations.push(async () => {
+            try { await origDelete(snapIds); }
+            finally { for (const id of snapIds) state!.pendingReEntrantDeletes.delete(id); }
+          });
+          return snapIds.length;
+        }
+        await waitUntilBarrierClear(state!);
+      }
+      return origDelete(eventIds);
+    };
+  }
+  if (typeof ledger.pruneExpiredBodies === "function") {
+    const origPrune = ledger.pruneExpiredBodies.bind(ledger);
+    ledger.pruneExpiredBodies = async (now?: number) => {
+      const inVerify = inVerifyAls.getStore()?.has(ledger) === true;
+      if (state!.activeBarriers > 0) {
+        if (inVerify) {
+          for (const frame of state!.taintedFrames) frame.add("*");
+          state!.pendingReEntrantDeletes.add("*");
+          state!.deferredMutations.push(async () => {
+            try { await origPrune(now); }
+            finally { state!.pendingReEntrantDeletes.delete("*"); }
+          });
+          return 0;
+        }
+        await waitUntilBarrierClear(state!);
+      }
+      return origPrune(now);
+    };
+  }
+  return state;
 }
 
-function isModelOrDigestAccountRef(rawVal: string, hasExecutorModelClient: boolean): boolean {
-  const trimmed = rawVal.trim();
-  if (!trimmed) return true;
-  const stripped = trimmed.replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
-  if (CONNECTOR_QUALIFIER_RE.test(stripped)) return false;
-  if (hasExecutorModelClient) return true;
-  return /^[0-9a-f]{16,128}$/i.test(trimmed)
-    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)
-    || /^(?:openai|openai-codex|codex|anthropic|claude|google|gemini|antigravity|opencode|pi|cursor|windsurf|ollama|omlx|vllm|openrouter|deepseek|qwen|xai|mistral|acp|member|ext|del|delegation|sha256|fp|hash|tok|sess|key|sub|uid|usr|org)(?:[:/_-]|$)/i.test(trimmed)
-    || /^acct[_-]/i.test(trimmed)
-    || /[@/\s=]/.test(trimmed);
-}
-
-export function isTicketCompatibleWithStepSource(
-  tk: Readonly<P.TicketRecord>, stepSource: string | undefined, goal?: Readonly<GoalRecord>,
-  plan?: Readonly<GoalWavePlan>, currentStepId?: string, currentWaveId?: string,
-  asstDoc?: Readonly<Pick<AssistantDurableState, "lark" | "mutedApps">>,
-): boolean {
-  if (isTicketBoundToAnotherStepInPlan(plan, tk.id, currentStepId, currentWaveId)) return false;
-  if (tk.projectId && goal?.projectId && tk.projectId !== goal.projectId) return false;
-  const srcLow = stepSource?.trim().toLowerCase() ?? "";
-  if (!srcLow) return true;
-  const [rawFam, ...restParts] = srcLow.split(":");
-  const stepFam = normConnectorFamily(rawFam), stepAcct = restParts.join(":").trim() || undefined;
-  const knownStepFamAccounts = new Set<string>(), otherFamAccounts = new Set<string>();
-  let planHasBroadStepFam = false;
-  for (const asrc of plan?.authorizedSources ?? []) {
-    const low = asrc.trim().toLowerCase(), idx = low.indexOf(":");
-    const fam = normConnectorFamily(idx > 0 ? low.slice(0, idx) : low);
-    const acct = idx > 0 && idx < low.length - 1 ? low.slice(idx + 1).trim() : "";
-    if (fam === stepFam) {
-      if (acct) knownStepFamAccounts.add(acct); else planHasBroadStepFam = true;
-    } else if (acct) otherFamAccounts.add(acct);
-  }
-  const liveLarkProfiles = stepFam === "lark" && Array.isArray(asstDoc?.lark?.selectedProfiles) && asstDoc.lark.selectedProfiles.length > 0
-    ? new Set(asstDoc.lark.selectedProfiles.map((p) => p.trim().toLowerCase()).filter(Boolean))
-    : undefined;
-
-  const constraints: Array<Set<string>> = [];
-  if (stepAcct) constraints.push(new Set([stepAcct]));
-  if (!planHasBroadStepFam && knownStepFamAccounts.size > 0) constraints.push(new Set(knownStepFamAccounts));
-  if (liveLarkProfiles && liveLarkProfiles.size > 0) constraints.push(liveLarkProfiles);
-
-  const parseExplicitConnector = (rawVal: string): { fam: string; acct?: string } | undefined => {
-    const body = rawVal.trim().replace(/^(?:account|profile|acct):/i, "").trim().toLowerCase();
-    if (!body || !CONNECTOR_QUALIFIER_RE.test(body)) return undefined;
-    const [qf, ...qr] = body.split(":"), qAcct = qr.join(":").trim() || undefined;
-    return { fam: normConnectorFamily(qf), acct: qAcct };
-  };
-
-  const extTk = tk as Readonly<P.TicketRecord & { sourceApp?: string; accountRef?: string }>;
-  if (extTk.sourceApp?.trim() && extTk.sourceApp.trim().toLowerCase() !== "local") {
-    const p = parseExplicitConnector(extTk.sourceApp);
-    if (!p || p.fam !== stepFam) return false;
-    if (p.acct) constraints.push(new Set([p.acct]));
-  }
-  if (tk.connectionIds?.length) {
-    const parsedConns = tk.connectionIds.map(parseExplicitConnector).filter((x): x is { fam: string; acct?: string } => Boolean(x));
-    const sameFam = parsedConns.filter((c) => c.fam === stepFam);
-    if (parsedConns.length > 0 && sameFam.length === 0) return false;
-    if (sameFam.length > 0 && !sameFam.some((c) => !c.acct)) {
-      constraints.push(new Set(sameFam.map((c) => c.acct!)));
-    }
-  }
-  const addAccountConstraint = (rawVal: string | undefined, hasModelClient: boolean): boolean => {
-    const trimmed = rawVal?.trim();
-    if (!trimmed || trimmed.toLowerCase() === "local") return true;
-    const p = parseExplicitConnector(trimmed);
-    if (p) {
-      if (p.fam !== stepFam) return false;
-      if (p.acct) constraints.push(new Set([p.acct]));
-      return true;
-    }
-    if (isModelOrDigestAccountRef(trimmed, hasModelClient)) return true;
-    const body = trimmed.replace(/^(?:account|profile):/i, "").trim().toLowerCase();
-    if (!body) return true;
-    if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return false;
-    constraints.push(new Set([body]));
-    return true;
-  };
-  if (!addAccountConstraint(extTk.accountRef, false)) return false;
-  const hasExecModelClient = Boolean(tk.externalExecution?.clientId || tk.delegation?.executor?.clientId || tk.delegation?.executor?.modelId || tk.memberExecution);
-  if (!addAccountConstraint(tk.delegation?.executor?.accountRef, hasExecModelClient)) return false;
-
-  if (tk.scope?.trim() && tk.scope.trim().toLowerCase() !== "local") {
-    const trimmedScope = tk.scope.trim(), hasAcctPrefix = /^(?:account|profile):/i.test(trimmedScope);
-    const p = parseExplicitConnector(trimmedScope);
-    if (p) {
-      if (p.fam !== stepFam) return false;
-      if (p.acct) constraints.push(new Set([p.acct]));
-    } else {
-      const body = trimmedScope.replace(/^(?:account|profile):/i, "").trim().toLowerCase();
-      if (otherFamAccounts.has(body) && !knownStepFamAccounts.has(body)) return false;
-      const isBareConnectorProfile = !tk.workspaceDir && !tk.projectId && !tk.externalExecution && !tk.memberExecution
-        && /^[a-z][a-z0-9._-]{1,31}$/i.test(body)
-        && !["all", "root", "main", "none", "read_only", "staged", "direct"].includes(body);
-      if (body && (hasAcctPrefix || knownStepFamAccounts.has(body) || Boolean(liveLarkProfiles?.has(body)) || isBareConnectorProfile)) {
-        constraints.push(new Set([body]));
+export async function runWithLedgerVerificationBarrier<T>(
+  ledger: AssistantLedger | undefined, fn: () => Promise<T>,
+): Promise<T> {
+  if (!ledger) return fn();
+  const state = ensureLedgerBarrierWrapped(ledger);
+  const frameTainted = new Set<string>();
+  state.activeBarriers += 1;
+  state.taintedFrames.add(frameTainted);
+  const nextFrames = new Map(activeFrameAls.getStore());
+  nextFrames.set(ledger, frameTainted);
+  try {
+    const res = await activeFrameAls.run(nextFrames, async () => {
+      const withNative = (ledger as AssistantLedger & { withVerificationBarrier?: <R>(cb: () => Promise<R>) => Promise<R> }).withVerificationBarrier;
+      return typeof withNative === "function" ? withNative.call(ledger, fn) : fn();
+    });
+    return res as T;
+  } finally {
+    state.taintedFrames.delete(frameTainted);
+    state.activeBarriers = Math.max(0, state.activeBarriers - 1);
+    if (state.activeBarriers === 0) {
+      const deferred = state.deferredMutations.splice(0, state.deferredMutations.length);
+      for (const m of deferred) await m().catch(() => {});
+      if (state.waiters.length > 0) {
+        for (const w of state.waiters.splice(0, state.waiters.length)) w();
       }
     }
   }
-  if (tk.delegation?.executor?.bindingKey?.trim()) {
-    const p = parseExplicitConnector(tk.delegation.executor.bindingKey);
-    if (p) {
-      if (p.fam !== stepFam) return false;
-      if (p.acct) constraints.push(new Set([p.acct]));
-    }
-  }
-
-  if (constraints.length > 0) {
-    const acctMatches = (a: string, b: string) => a === b || a.startsWith(`${b}:`) || b.startsWith(`${a}:`);
-    let inter = [...constraints[0]!];
-    for (let i = 1; i < constraints.length; i++) {
-      const next = [...constraints[i]!];
-      inter = inter.filter((a) => next.some((b) => acctMatches(a, b)));
-      if (inter.length === 0) return false;
-    }
-  }
-  return true;
 }
 
 export function ensureGoalConvergenceState(doc: GoalConvergenceDurableState): void {
@@ -411,24 +370,78 @@ export function readContinuityHighwater(stateDir: string): ContinuityHighwaterBe
   if (!isRecord(raw) || typeof raw.maxEpoch !== "number" || !Number.isFinite(raw.maxEpoch) || raw.maxEpoch < 0) {
     return { maxEpoch: Number.MAX_SAFE_INTEGER, lastStateDigest: "corrupted", corrupted: true };
   }
+  let pendingDispatchReservations: Record<string, PendingDispatchHighwaterEntry> | undefined;
+  if (isRecord(raw.pendingDispatchReservations)) {
+    const cleaned: Record<string, PendingDispatchHighwaterEntry> = {};
+    for (const [rid, val] of Object.entries(raw.pendingDispatchReservations)) {
+      if (!rid.trim() || !isRecord(val) || typeof val.goalId !== "string" || typeof val.waveId !== "string" || typeof val.stepId !== "string") continue;
+      cleaned[rid] = compact({
+        goalId: val.goalId, waveId: val.waveId, stepId: val.stepId,
+        externalEffectKey: typeof val.externalEffectKey === "string" && val.externalEffectKey.trim() ? val.externalEffectKey.trim() : undefined,
+        at: typeof val.at === "number" && Number.isFinite(val.at) ? val.at : 0,
+      });
+    }
+    if (Object.keys(cleaned).length > 0) pendingDispatchReservations = cleaned;
+  }
   return compact({
     maxEpoch: raw.maxEpoch, lastStateDigest: typeof raw.lastStateDigest === "string" ? raw.lastStateDigest : "",
     digestVersion: typeof raw.digestVersion === "number" && Number.isSafeInteger(raw.digestVersion) && raw.digestVersion >= 1 ? raw.digestVersion : undefined,
-    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : undefined, corrupted: raw.corrupted === true ? true : undefined,
+    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : undefined,
+    pendingDispatchReservations,
+    corrupted: raw.corrupted === true ? true : undefined,
   });
 }
 
+export function recordPendingDispatchInHighwater(
+  stateDir: string | undefined, entry: { reservationId: string } & PendingDispatchHighwaterEntry,
+): ContinuityHighwaterBeacon | undefined {
+  if (!stateDir) return undefined;
+  const prev = readContinuityHighwater(stateDir);
+  if (prev.corrupted) return prev;
+  const pending = { ...(prev.pendingDispatchReservations ?? {}), [entry.reservationId]: compact({ goalId: entry.goalId, waveId: entry.waveId, stepId: entry.stepId, externalEffectKey: entry.externalEffectKey, at: entry.at }) };
+  const next: ContinuityHighwaterBeacon = compact({
+    maxEpoch: prev.maxEpoch, lastStateDigest: prev.lastStateDigest, digestVersion: prev.digestVersion,
+    updatedAt: Math.max(prev.updatedAt ?? 0, entry.at), pendingDispatchReservations: pending,
+  });
+  writeJsonFileAtomic(path.join(stateDir, CONTINUITY_HIGHWATER_FILENAME), next);
+  return next;
+}
+
+export function clearPendingDispatchInHighwater(stateDir: string | undefined, reservationId: string, now = Date.now()): void {
+  if (!stateDir) return;
+  const prev = readContinuityHighwater(stateDir);
+  if (prev.corrupted || !prev.pendingDispatchReservations?.[reservationId]) return;
+  const pending = { ...prev.pendingDispatchReservations };
+  delete pending[reservationId];
+  const next: ContinuityHighwaterBeacon = compact({
+    maxEpoch: prev.maxEpoch, lastStateDigest: prev.lastStateDigest, digestVersion: prev.digestVersion,
+    updatedAt: Math.max(prev.updatedAt ?? 0, now),
+    pendingDispatchReservations: Object.keys(pending).length > 0 ? pending : undefined,
+  });
+  writeJsonFileAtomic(path.join(stateDir, CONTINUITY_HIGHWATER_FILENAME), next);
+}
+
 export function advanceContinuityHighwater(
-  stateDir: string, committedEpoch: number, lastStateDigest: string, now = Date.now(), digestVersion: number = CONTINUITY_DIGEST_VERSION,
+  stateDir: string, committedEpoch: number, lastStateDigest: string, now = Date.now(),
+  digestVersion: number = CONTINUITY_DIGEST_VERSION, activeInFlightReservationIds?: ReadonlySet<string>,
 ): ContinuityHighwaterBeacon {
   const prev = readContinuityHighwater(stateDir);
   if (prev.corrupted) return prev;
   const advancing = committedEpoch >= prev.maxEpoch;
+  let pending = prev.pendingDispatchReservations;
+  if (pending && activeInFlightReservationIds) {
+    const filtered: Record<string, PendingDispatchHighwaterEntry> = {};
+    for (const [rid, entry] of Object.entries(pending)) {
+      if (activeInFlightReservationIds.has(rid)) filtered[rid] = entry;
+    }
+    pending = Object.keys(filtered).length > 0 ? filtered : undefined;
+  }
   const next: ContinuityHighwaterBeacon = compact({
     maxEpoch: Math.max(prev.maxEpoch, committedEpoch),
     lastStateDigest: advancing ? lastStateDigest : prev.lastStateDigest,
     digestVersion: advancing ? digestVersion : prev.digestVersion,
     updatedAt: now,
+    pendingDispatchReservations: pending,
   });
   writeJsonFileAtomic(path.join(stateDir, CONTINUITY_HIGHWATER_FILENAME), next);
   return next;
@@ -442,7 +455,17 @@ export async function syncContinuityHighwaterAfterCommit(
   const [convSnap, contSnap, handoffSnap] = await Promise.all([
     harness.snapshot(GoalConvergenceDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(WorkHandoffDoc, ctx),
   ]);
-  return advanceContinuityHighwater(stateDir, computeCombinedContinuityEpoch(convSnap, contSnap, handoffSnap), computeCombinedContinuityDigest(convSnap, contSnap, handoffSnap), now);
+  const liveInFlightIds = new Set<string>();
+  for (const pl of Object.values(convSnap?.plans ?? {})) {
+    for (const r of Object.values(pl.activeReservations ?? {})) if (r?.reservationId) liveInFlightIds.add(r.reservationId);
+    for (const w of pl.waves) for (const s of w.waveSteps) {
+      if ((s.status === "in_flight" || s.status === "reconcile_required") && s.inFlight?.reservationId) liveInFlightIds.add(s.inFlight.reservationId);
+    }
+  }
+  for (const eff of Object.values(convSnap?.externalEffects ?? {})) {
+    if ((eff.status === "in_flight" || eff.status === "reconcile_required") && eff.reservationId) liveInFlightIds.add(eff.reservationId);
+  }
+  return advanceContinuityHighwater(stateDir, computeCombinedContinuityEpoch(convSnap, contSnap, handoffSnap), computeCombinedContinuityDigest(convSnap, contSnap, handoffSnap), now, CONTINUITY_DIGEST_VERSION, liveInFlightIds);
 }
 
 export function bumpEpochInMemory(doc: GoalConvergenceDurableState): void { doc.revision += 1; doc.committedEpoch += 1; }
@@ -486,18 +509,18 @@ export async function inspectLiveGoalAndSourceAuthInTx(
   const liveGoalInCont = continuityDoc.goals?.[goal.id];
   const genHw = continuityDoc.goalGenerationHighWater?.[goal.id];
   if (genHw !== undefined && goal.generation < genHw) return { goalValid: false, sourceValid: false };
-  const revHw = Math.max(
-    (goal as { lastGrantRevision?: number }).lastGrantRevision ?? 0,
-    (liveGoalInCont as { lastGrantRevision?: number } | undefined)?.lastGrantRevision ?? 0,
-    continuityDoc.goalGrantRevisionHighWater?.[goal.id] ?? 0,
-  );
-  const goalWithRev = revHw > 0 ? ({ ...goal, lastGrantRevision: revHw } as GoalRecord) : goal;
+  const goalLastRev = (goal as { lastGrantRevision?: number }).lastGrantRevision;
+  const liveGoalLastRev = (liveGoalInCont as { lastGrantRevision?: number } | undefined)?.lastGrantRevision;
+  const revHw = Math.max(goalLastRev ?? 0, liveGoalLastRev ?? 0, continuityDoc.goalGrantRevisionHighWater?.[goal.id] ?? 0);
+  if ((goalLastRev !== undefined && revHw > goalLastRev) || (liveGoalLastRev !== undefined && goalLastRev === undefined)) {
+    return { goalValid: false, sourceValid: false };
+  }
   const grant = lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant;
-  if (grant && revHw > 0 && (grant.revision === undefined || grant.revision !== revHw)) {
+  if (grant && revHw > 0 && (grant.revision === undefined || grant.revision !== revHw || (goalLastRev !== undefined && grant.revision !== goalLastRev))) {
     return { goalValid: false, sourceValid: false };
   }
   if (goal.authEpoch.startsWith("wa1:")) {
-    if (!isGoalWorkAuthorityLiveInDocs(handoffDoc, stateDoc, asstDoc, goalWithRev)) {
+    if (!isGoalWorkAuthorityLiveInDocs(handoffDoc, stateDoc, asstDoc, goal, continuityDoc)) {
       return { goalValid: false, sourceValid: false };
     }
   } else {
@@ -536,6 +559,8 @@ export async function inspectLiveGoalAndSourceAuthInTx(
   }));
   if (normGoalTid) allTids.add(normGoalTid);
   if (normStepTid) allTids.add(normStepTid);
+  const src = opts?.activeSource?.trim();
+  const sourcesToVerify = new Set<string>(src ? [src] : []);
   const hasTicketsMap = Object.keys(stateDoc.tickets ?? {}).length > 0;
   for (const tid of allTids) {
     const liveTk = stateDoc.tickets?.[tid];
@@ -549,23 +574,30 @@ export async function inspectLiveGoalAndSourceAuthInTx(
     if (tid === normGoalTid) {
       if (goal.ticketRunEpoch !== undefined && liveTk.runEpoch !== goal.ticketRunEpoch) return { goalValid: false, sourceValid: false };
       if (parsedGoalTk?.declaredRunEpoch !== undefined && liveTk.runEpoch !== parsedGoalTk.declaredRunEpoch) return { goalValid: false, sourceValid: false };
+      if (!normStepTid && src) {
+        const effGoalSrcs = resolveEffectiveTicketConnectorSources(liveTk, src, goal, opts?.plan, opts?.step?.id, opts?.waveId, asstDoc);
+        if (effGoalSrcs) for (const es of effGoalSrcs) if (es) sourcesToVerify.add(es);
+      }
     }
     if (tid === normStepTid) {
       if (opts?.step?.ticketRunEpoch !== undefined && liveTk.runEpoch !== opts.step.ticketRunEpoch) return { goalValid: false, sourceValid: false };
       if (parsedStepTk?.declaredRunEpoch !== undefined && liveTk.runEpoch !== parsedStepTk.declaredRunEpoch) return { goalValid: false, sourceValid: false };
-      if (!isTicketCompatibleWithStepSource(liveTk, opts?.activeSource, goal, opts?.plan, opts?.step?.id, opts?.waveId, asstDoc)) return { goalValid: false, sourceValid: false };
+      const effStepSrcs = resolveEffectiveTicketConnectorSources(liveTk, src, goal, opts?.plan, opts?.step?.id, opts?.waveId, asstDoc);
+      if (!effStepSrcs) return { goalValid: false, sourceValid: false };
+      if (src) for (const es of effStepSrcs) if (es) sourcesToVerify.add(es);
     }
     if (!canAgentFollowOrControlTicketInDocs(stateDoc, asstDoc, handoffDoc.grants, goal.owner, liveTk, goal.topicId, goal.conversationId)) return { goalValid: false, sourceValid: false };
   }
-  const src = opts?.activeSource?.trim();
   if (!src) return { goalValid: true, sourceValid: true };
-  const app = src.split(":")[0]?.trim().toLowerCase() ?? "";
-  if (asstDoc.mutedApps?.includes(src) || (app && asstDoc.mutedApps?.includes(app))) return { goalValid: true, sourceValid: false };
-  if (app === "lark" && !isAssistantAppActive(asstDoc, src)) return { goalValid: true, sourceValid: false };
-  if ((app === "spark" || app === "spark-mail") && !isAssistantAppActive(asstDoc, "spark")) return { goalValid: true, sourceValid: false };
-  if ((app === "apple-health" || isHealthAppId(src)) && !isAssistantAppActive(asstDoc, "apple-health")) return { goalValid: true, sourceValid: false };
-  if ((app === "home-assistant" || app === "ha") && !isAssistantAppActive(asstDoc, "home-assistant")) return { goalValid: true, sourceValid: false };
-  if (opts?.isSourceLive && !(await opts.isSourceLive(src))) return { goalValid: true, sourceValid: false };
+  for (const effSrc of sourcesToVerify) {
+    const app = effSrc.split(":")[0]?.trim().toLowerCase() ?? "", effLow = effSrc.toLowerCase();
+    if (asstDoc.mutedApps?.some((m) => m.toLowerCase() === effLow || (app && m.toLowerCase() === app))) return { goalValid: true, sourceValid: false };
+    if (app === "lark" && !isAssistantAppActive(asstDoc, effSrc)) return { goalValid: true, sourceValid: false };
+    if ((app === "spark" || app === "spark-mail") && !isAssistantAppActive(asstDoc, "spark")) return { goalValid: true, sourceValid: false };
+    if ((app === "apple-health" || isHealthAppId(effSrc)) && !isAssistantAppActive(asstDoc, "apple-health")) return { goalValid: true, sourceValid: false };
+    if ((app === "home-assistant" || app === "ha") && !isAssistantAppActive(asstDoc, "home-assistant")) return { goalValid: true, sourceValid: false };
+    if (opts?.isSourceLive && !(await opts.isSourceLive(effSrc))) return { goalValid: true, sourceValid: false };
+  }
   return { goalValid: true, sourceValid: true };
 }
 
@@ -604,7 +636,7 @@ export async function buildHubWaveEvidenceVerifier(opts: {
 }): Promise<{
   isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined;
   digestTexts: ReadonlyMap<string, string>; evidenceTextById: ReadonlyMap<string, string>; evidenceTexts: readonly string[];
-  verifyBatchAlive: () => Promise<boolean>;
+  verifyBatchAlive: (checkTainted?: boolean) => Promise<boolean>;
 }> {
   const ctx = opts.ctx ?? BG, ld = opts.liveDocs;
   const [st, asst, cont, conv, handoff, personalSnap] = await Promise.all([
@@ -627,10 +659,18 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     const ok = opts.isSourceLive ? Boolean(await opts.isSourceLive(src)) : true;
     liveCache.set(src, ok); return ok;
   };
-  const stepSourceLive = stepSource ? await checkLive(stepSource) : false;
+  const normStepTid = parseContinuityTicketRef(step?.ticketId)?.ticketId, normGoalTid = parseContinuityTicketRef(goal?.ticketId)?.ticketId;
+  const boundStepTk = normStepTid ? st?.tickets?.[normStepTid] : undefined;
+  const boundStepTkSources = goal && boundStepTk ? resolveEffectiveTicketConnectorSources(boundStepTk, stepSource, goal, plan, step?.id, opts.waveId, asst) : undefined;
+  let stepSourceLive = stepSource ? await checkLive(stepSource) : false;
+  if (stepSourceLive && boundStepTk && (!boundStepTkSources || !boundStepTkSources.length)) stepSourceLive = false;
+  if (stepSourceLive && boundStepTkSources) {
+    for (const bs of boundStepTkSources) if (!isAssistantAppActive(asst, bs) || !(await checkLive(bs))) { stepSourceLive = false; break; }
+  }
   const srcMatchesStep = async (appId: string): Promise<boolean> => {
     const actualLive = appId ? await checkLive(appId) : false;
-    return !isHealthAppId(appId) && isAssistantAppActive(asst, appId) && stepSourceAuthorized && stepSourceLive && actualLive && (appId === stepSource || appId.startsWith(`${stepSource}:`));
+    const fitsNarrowed = !boundStepTkSources?.length || boundStepTkSources.some((bs) => appId === bs || appId.startsWith(`${bs}:`));
+    return !isHealthAppId(appId) && isAssistantAppActive(asst, appId) && stepSourceAuthorized && stepSourceLive && actualLive && fitsNarrowed && (appId === stepSource || appId.startsWith(`${stepSource}:`));
   };
   const verifiedIds = new Set<string>(), verifiedCleanTargets = new Set<string>(), evidenceTexts: string[] = [];
   const readableAssets = new Map<string, string>(), digestTexts = new Map<string, string>(), evidenceTextById = new Map<string, string>();
@@ -640,7 +680,6 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     verifiedCleanTargets.add(cleanTarget);
     if (txt?.trim()) { evidenceTextById.set(rawId, txt.trim()); evidenceTextById.set(cleanTarget, txt.trim()); }
   };
-  const normStepTid = parseContinuityTicketRef(step?.ticketId)?.ticketId, normGoalTid = parseContinuityTicketRef(goal?.ticketId)?.ticketId;
   const checkAsset = (aid: string): boolean => {
     if (!opts.uploads) return false;
     const loaded = opts.uploads.getUpload(aid);
@@ -671,7 +710,12 @@ export async function buildHubWaveEvidenceVerifier(opts: {
     if (parsedTk && st?.tickets?.[parsedTk.ticketId]) {
       const tkId = parsedTk.ticketId, tk = st.tickets[tkId]!;
       if ((tkId !== normStepTid && tkId !== normGoalTid) || (normStepTid && tkId !== normStepTid)) continue;
-      if (!goal || !isTicketCompatibleWithStepSource(tk, stepSource, goal, plan, step?.id, opts.waveId, asst)) continue;
+      const tkEffSources = goal ? resolveEffectiveTicketConnectorSources(tk, stepSource, goal, plan, step?.id, opts.waveId, asst) : null;
+      if (!goal || !tkEffSources) continue;
+      let tkSourcesLive = stepSourceLive;
+      if (tkSourcesLive) {
+        for (const es of tkEffSources) if (!isAssistantAppActive(asst, es) || !(await checkLive(es))) { tkSourcesLive = false; break; }
+      }
       const pinnedEpoch = plan?.pinnedTicketRunEpochs?.[tkId];
       const epochOk = (parsedTk.declaredRunEpoch === undefined || tk.runEpoch === parsedTk.declaredRunEpoch)
         && (tkId !== normStepTid || step?.ticketRunEpoch === undefined || tk.runEpoch === step.ticketRunEpoch)
@@ -682,7 +726,7 @@ export async function buildHubWaveEvidenceVerifier(opts: {
       const tkBody = `${tk.latestReport?.summary ?? ""}\n${tk.latestReport?.deliverable ?? ""}`;
       const verOk = !findMatchingForgottenTerm(tkBody, terms) && (isVerificationAcceptedForCurrentTicket(tk)
         || (tk.status === "ready" && tk.latestReport?.state === "ready" && evaluateWorkVerification({ ticket: tk, report: tk.latestReport, authorizationCurrent: true, isEvidenceReadable: (id) => !id.startsWith("att_") || checkAsset(id), readEvidenceText: (id) => readableAssets.get(id) }).verdict === "accepted"));
-      if (authOk && stepSourceLive && epochOk && tk.status === "ready" && tk.latestReport?.state === "ready" && relayOk && verOk) {
+      if (authOk && tkSourcesLive && epochOk && tk.status === "ready" && tk.latestReport?.state === "ready" && relayOk && verOk) {
         markVerified(raw, tkBody); markVerified(`ticket:${tkId}`, tkBody); markVerified(tkId, tkBody); evidenceTexts.push(tkBody);
       }
       continue;
@@ -717,10 +761,21 @@ export async function buildHubWaveEvidenceVerifier(opts: {
   }
   const allBatchIds = [...batchEventIds];
   const verArg = Object.keys(batchEventVersions).length ? batchEventVersions : undefined;
-  const verifyBatchAlive = (): Promise<boolean> =>
-    !opts.assistantLedger || !allBatchIds.length
-      ? Promise.resolve(true)
-      : opts.assistantLedger.verifySourceEvents(allBatchIds, verArg).catch(() => false);
+  const verifyBatchAlive = async (checkTainted = false): Promise<boolean> => {
+    if (!opts.assistantLedger || !allBatchIds.length) return true;
+    const ledger = opts.assistantLedger;
+    const nextVerifySet = new Set(inVerifyAls.getStore());
+    nextVerifySet.add(ledger);
+    const ok = await inVerifyAls.run(nextVerifySet, () => ledger.verifySourceEvents(allBatchIds, verArg).catch(() => false));
+    if (!ok) return false;
+    if (checkTainted) {
+      const tainted = activeFrameAls.getStore()?.get(ledger);
+      const pendingDel = ledgerBarrierStates.get(ledger)?.pendingReEntrantDeletes;
+      if (tainted && (tainted.has("*") || allBatchIds.some((id) => tainted.has(id)))) return false;
+      if (pendingDel && (pendingDel.has("*") || allBatchIds.some((id) => pendingDel.has(id)))) return false;
+    }
+    return true;
+  };
 
   if (await verifyBatchAlive()) {
     for (const ev of stagedEvents) { markVerified(ev.id, ev.text); if (ev.body) evidenceTexts.push(ev.body); }
