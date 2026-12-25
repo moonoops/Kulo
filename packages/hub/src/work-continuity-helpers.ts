@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as P from "@kulo/protocol";
 import type { AssistantWatchRule, TicketRecord } from "@kulo/protocol";
-import type { AssistantDurableState } from "./assistant-state.js";
+import { computeWatchRuleVersion, matchesWatchRuleApp } from "./assistant-matter.js";
+import { isAssistantAppActive, type AssistantDurableState } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import { watchSources } from "./ongoing-plan.js";
@@ -202,19 +203,105 @@ export function isCompleteProactivePreferencesReceipt(raw: unknown): raw is Proa
       && typeof meta.savedAt === "string" && meta.savedAt.length > 0);
 }
 
+export function expandContinuityPrefCommandKeys(keys: { commandId?: string; idempotencyKey?: string; operationId?: string }): string[] {
+  const out = new Set<string>(), op = keys.operationId?.trim(), ik = keys.idempotencyKey?.trim(), cmd = keys.commandId?.trim();
+  if (op) out.add(op.startsWith("op:") ? op : `op:${op}`);
+  if (ik) out.add(ik);
+  if (cmd) { out.add(cmd); if (cmd.startsWith("webcmd:")) out.add(cmd.slice(7)); else if (!cmd.startsWith("cmd:")) out.add(`webcmd:${cmd}`); }
+  return [...out].filter(Boolean);
+}
+
+export function lookupProactivePreferencesCommandInDoc(
+  doc: Readonly<WorkContinuityDurableState> | undefined,
+  query: { commandId?: string; idempotencyKey?: string; operationId?: string; opDigest: string },
+): { status: "none" } | { status: "conflict"; code?: string; message?: string } | { status: "completed"; receipt: ProactivePreferencesSavedReceipt } {
+  if (!doc) return { status: "none" };
+  const keys = expandContinuityPrefCommandKeys(query);
+  for (const k of keys) {
+    const prevDig = doc.proactivePreferencesCommandDigests?.[k];
+    if (prevDig && prevDig !== query.opDigest) return { status: "conflict", code: "proactive_preferences_command_conflict", message: "同一幂等 commandId 不能用于不同的偏好修改内容。" };
+  }
+  for (const k of keys) {
+    const rec = doc.proactivePreferencesReceipts?.[k];
+    if (rec !== undefined) {
+      if (!isCompleteProactivePreferencesReceipt(rec)) return { status: "conflict", code: "identityConflict", message: "历史幂等记录缺少原始完整保存回执，请重新读取主动提醒偏好后再提交。" };
+      return { status: "completed", receipt: cloneContinuity({ ...rec, version: { ...rec.version, preferencesRevision: rec.proactivePreferencesRevision } }) };
+    }
+    if (doc.proactivePreferencesCommands?.[k] !== undefined) {
+      return { status: "conflict", code: "identityConflict", message: "历史幂等记录缺少原始保存回执，请重新读取主动提醒偏好后再提交。" };
+    }
+  }
+  return { status: "none" };
+}
+
+export const ruleVersion = (r: AssistantWatchRule) => computeWatchRuleVersion(r, r.plan?.revision ?? 1);
+
+const isQuietHealthSourceId = (appId: string): boolean => {
+  const n = appId.trim().toLowerCase();
+  return n === "apple-health" || n === "com.apple.health" || n.startsWith("health:");
+};
+const isQuietHealthWatchRule = (r: Readonly<AssistantWatchRule>): boolean =>
+  Boolean(r.apps?.some((a) => matchesWatchRuleApp(a, "apple-health", "Apple Health")));
+
+/**
+ * Unified real-time persisted watch-rule authorization check for quiet-hours DND exemption (`R4-03`).
+ * Fail-closed when `recordedVersion` is absent or mismatched, when `expiresAt <= now` (including
+ * rules triggered right before quiet hours), when paused/cancelled, target mismatched, or Apple Health.
+ */
+export function isLiveWatchRuleQuietExemptAuthorized(
+  rules: readonly AssistantWatchRule[] | undefined,
+  opts: { ruleId: string; topicId: string; now: number; recordedVersion: unknown },
+): boolean {
+  if (typeof opts.recordedVersion !== "string" || !opts.recordedVersion) return false;
+  const r = rules?.find((x) => x.id === opts.ruleId);
+  if (!r || (r.targetTopicId ?? "root") !== opts.topicId) return false;
+  if (isQuietHealthWatchRule(r)) return false;
+  if (r.plan?.cancelledAt || r.plan?.pauseReason || r.status === "paused") return false;
+  if (r.expiresAt != null && r.expiresAt <= opts.now) return false;
+  const statusOk = r.status === "active" || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null));
+  if (!statusOk) return false;
+  return ruleVersion(r) === opts.recordedVersion;
+}
+
+export function hasAuthorizedQuietExemptRecordedRule(
+  doc: Readonly<Pick<AssistantDurableState, "watchRules">> | undefined,
+  rec: Readonly<{ ruleIds: readonly string[]; ruleVersions?: Readonly<Record<string, string>>; sourceApp?: string; privateContext?: boolean }>,
+  topicId: string,
+  now: number,
+): boolean {
+  if (rec.privateContext === true || (rec.sourceApp && isQuietHealthSourceId(rec.sourceApp))) return false;
+  if (!doc || (rec.sourceApp && !isAssistantAppActive(doc as AssistantDurableState, rec.sourceApp))) return false;
+  return rec.ruleIds.some((ruleId) =>
+    isLiveWatchRuleQuietExemptAuthorized(doc.watchRules, {
+      ruleId, topicId, now, recordedVersion: rec.ruleVersions?.[ruleId],
+    }),
+  );
+}
+
 function hasAnyPerRecordBackupFreeze(doc: Readonly<WorkContinuityDurableState>): boolean {
   return Object.values(doc.goals).some((x) => Boolean(x?.backupFrozen))
     || Object.values(doc.checkBacks).some((x) => Boolean(x?.backupFrozen || x?.pauseReason === CONTINUITY_BACKUP_RESTORE_PAUSE_REASON));
 }
+
+const isGoalReconfirmed = (g: Readonly<GoalRecord> | undefined): boolean => {
+  const eid = (g as { reconfirmedByEntryId?: unknown } | undefined)?.reconfirmedByEntryId;
+  return Boolean(g && !g.backupFrozen && typeof eid === "number" && Number.isFinite(eid) && eid > 0);
+};
+const hasAnyReconfirmedGoal = (doc: Readonly<WorkContinuityDurableState>): boolean =>
+  Object.values(doc.goals).some((g) => isGoalReconfirmed(g));
 
 export function isGoalBackupFrozen(
   doc: Readonly<WorkContinuityDurableState>,
   goal?: Readonly<GoalRecord>,
 ): boolean {
   if (goal?.backupFrozen) return true;
-  if (!doc.backupRestoreFrozen) return false;
-  if (!hasAnyPerRecordBackupFreeze(doc)) return true;
-  return !goal || goal.status === "paused";
+  if (goal) {
+    if (isGoalReconfirmed(goal) || (Object.keys(doc.goals).length > 0 && goal.status === "active")) return false;
+    if (!doc.backupRestoreFrozen) return false;
+    if (!hasAnyPerRecordBackupFreeze(doc)) return true;
+    return goal.status === "paused";
+  }
+  return Boolean(doc.backupRestoreFrozen) && !hasAnyReconfirmedGoal(doc);
 }
 
 export function isCheckBackBackupFrozen(
@@ -224,9 +311,7 @@ export function isCheckBackBackupFrozen(
 ): boolean {
   const g = parentGoal ?? doc.goals[cb.goalId];
   if (cb.backupFrozen || g?.backupFrozen || cb.pauseReason === CONTINUITY_BACKUP_RESTORE_PAUSE_REASON) return true;
-  if (!doc.backupRestoreFrozen) return false;
-  if (!hasAnyPerRecordBackupFreeze(doc)) return true;
-  return !g || g.status === "paused";
+  return g ? isGoalBackupFrozen(doc, g) : isGoalBackupFrozen(doc, undefined);
 }
 
 export function assertNotBackupRestoreFrozen(frozen: boolean): void {

@@ -845,6 +845,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               `Hermes out-of-band Turn-1 dynamic+skill ${lang} (${hermesDynamicPlusSkill} > ${combinedMax})`,
             ).toBeLessThanOrEqual(combinedMax);
             expect(staticBody).toContain("Alex");
+            expect(staticBody).toContain(lang === "zh" ? "绝不越权执行未授权外部变更" : "verify tool receipts before promising, never bluff.");
             assertHasNonEmptyDocBody(staticBody, "identity-agreement.md", `Hermes SOUL ${lang}`);
             assertHasNonEmptyDocBody(inlinePrefix1, "relationship.md", `Hermes seed ${lang}`);
             assertHasNonEmptyDocBody(inlinePrefix1, "proactive-preferences.md", `Hermes seed ${lang}`);
@@ -858,12 +859,13 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             ).toBeLessThanOrEqual(combinedMax);
             const allDeliveredTurn1 = nativeSystemDelivered ? `${staticBody}\n\n${inlinePrefix1}` : inlinePrefix1;
             expect(allDeliveredTurn1).toContain("Alex");
+            expect(allDeliveredTurn1).toContain(lang === "zh" ? "绝不越权执行未授权外部变更" : "verify tool receipts before promising, never bluff.");
             assertHasNonEmptyDocBody(allDeliveredTurn1, "identity-agreement.md", `Turn-1 ${kind} ${posture} ${lang}`);
             assertHasNonEmptyDocBody(allDeliveredTurn1, "relationship.md", `Turn-1 ${kind} ${posture} ${lang}`);
             assertHasNonEmptyDocBody(allDeliveredTurn1, "proactive-preferences.md", `Turn-1 ${kind} ${posture} ${lang}`);
           }
 
-          // --- Turn 2 (reanchor = false): 1-char edit to relationship.md (Pi / native system subsequent turn <= 2200 / 3800, sealing 3789 / 5444!) ---
+          // --- Turn 2 (reanchor = false): 1-char edit to relationship.md (Pi / native system subsequent turn <= 2200 / 3800, surgical diff delivers actual '!' tail!) ---
           const prevState = advanceMainBrainInstructionState({
             sameClient: true, reanchored: true,
             staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
@@ -884,6 +886,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             extraInlineChars: real10SkillChars,
           });
           expect(turn2.contextDelta).toBeDefined();
+          expect(turn2.identityDelivered).toBe(true);
+          expect(turn2.identityHash).not.toBe(prevState.identityHash);
           const turn2UserPrompt = buildThreePlaneTurnPrompt({
             nativeSystemDelivered, reanchor: false, kind, posture,
             staticPrompt: staticBody, contextDelta: turn2.contextDelta, prompt: userPrompt,
@@ -901,12 +905,70 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
             totalTurn2,
             `Turn-2 1-char identity delta ${kind} ${posture} ${lang} (${totalTurn2} > ${combinedMax})`,
           ).toBeLessThanOrEqual(combinedMax);
-          expect(inlinePrefix2).toContain("Alex");
-          assertHasNonEmptyDocBody(inlinePrefix2, "identity-agreement.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
           assertHasNonEmptyDocBody(inlinePrefix2, "relationship.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
-          assertHasNonEmptyDocBody(inlinePrefix2, "proactive-preferences.md", `Turn-2 delta ${kind} ${posture} ${lang}`);
+          expect(inlinePrefix2).toContain("!");
+          expect(inlinePrefix2).toContain(editedRel1Char.slice(-16));
+          expect(inlinePrefix2).not.toContain("## identity-agreement.md\n# Identity Agreement\n- Speak…");
+
+          // Turn 3 with no further changes emits 0 contextDelta; an oversized elided replacement holds identityHash back!
+          const stateAfterTurn2 = advanceMainBrainInstructionState({
+            prev: prevState, sameClient: true, reanchored: false,
+            staticHash: turn2.staticHash, bindingHash: turn2.bindingHash, identityHash: turn2.identityHash,
+          });
+          const turn3NoOp = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRel1Char },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false, prev: stateAfterTurn2, separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn3NoOp.contextDelta).toBeUndefined();
+
+          if (!outOfBand) {
+            const hugeBrandNewRel = `# 协作关系\n${Array.from({ length: 45 }, (_, k) => `- 全新规则第${k + 1}条：部署生产网关前先对比变更指纹并验证回滚探针。`).join("\n")}`;
+            const turnElided = planMainBrainTurnInstructions({
+              promptCtx: {
+                ...promptCtx,
+                identityDocuments: [
+                  { file: "identity-agreement.md" as const, text: idDoc },
+                  { file: "relationship.md" as const, text: hugeBrandNewRel },
+                  { file: "proactive-preferences.md" as const, text: prefDoc },
+                ],
+              },
+              reanchor: false, prev: stateAfterTurn2, separateStaticChannel: false, extraInlineChars: real10SkillChars,
+            });
+            expect(turnElided.identityDelivered).toBe(false);
+            expect(turnElided.identityHash).toBe(stateAfterTurn2.identityHash);
+            expect(turnElided.identityHash).not.toBe(turnElided.targetIdentityHash);
+          }
         }
       }
     }
+
+    // Core safety clause preservation even when custom identity-agreement.md puts safety rule after 300+ chars of prose:
+    const longCustomIdZh = [
+      "# 身份约定",
+      "- 日常沟通保持清晰简洁、结构分明，避免不必要的套话铺垫或重复背景介绍，遇到多方案时按优先级列出。",
+      "- 阅读长日志和构建输出时提炼关键根因与行号引用，节省阅读心智负担，解释权衡时直接指出核心风险点。",
+      "- 代码讨论优先遵循仓库既有模块边界与命名规范，保持提交干净整洁。",
+      "- 核心红线：先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。",
+    ].join("\n");
+    const piLongIdPlan = planMainBrainTurnInstructions({
+      promptCtx: {
+        agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "federated_os",
+        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        identityDocuments: [
+          { file: "identity-agreement.md", text: longCustomIdZh },
+          { file: "relationship.md", text: relZh1150 },
+          { file: "proactive-preferences.md", text: prefsZh320 },
+        ],
+      },
+      reanchor: true, livingSummary: livingSummary1600, separateStaticChannel: false, extraInlineChars: real10SkillChars,
+    });
+    expect(piLongIdPlan.staticPrompt).toContain("绝不越权执行未授权外部变更");
   });
 });

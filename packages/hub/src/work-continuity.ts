@@ -8,7 +8,8 @@ import { compact } from "./core/validation.js";
 import {
   evaluateProactivePreferencesText, hasExplicitProactivePreferenceIntent,
   IdentityFilesError, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles, type ProactivePreferenceCandidate,
-  type ProactivePreferenceEvaluation, type ProactivePreferencesPendingRecord,
+  type ProactivePreferenceEvaluation, type ProactivePreferencesCommandLookupInput,
+  type ProactivePreferencesCommandLookupResult, type ProactivePreferencesPendingRecord,
 } from "./identity-files.js";
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
@@ -32,9 +33,10 @@ import {
   authorizeCreateGoalInDocs, authorizeScheduleCheckBackInDocs, buildAuthorizedAgendaFromDocs,
   buildProactivePreferencesIdempotencyKeys, bumpProactivePreferencesRevisionInDoc,
   canCallerControlCheckBackInDocs, claimCheckBackInDoc, cloneContinuity as clone,
-  completeCheckBackInDoc, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState,
-  invalidateClaimedCheckBackInDoc, isCommitmentOwed, isCompleteProactivePreferencesReceipt,
-  notifyCheckBackScheduleChanged,
+  completeCheckBackInDoc, computeProactivePreferencesOpDigest, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState,
+  expandContinuityPrefCommandKeys, hasAuthorizedQuietExemptRecordedRule, invalidateClaimedCheckBackInDoc,
+  isCommitmentOwed, isCompleteProactivePreferencesReceipt, isLiveWatchRuleQuietExemptAuthorized,
+  lookupProactivePreferencesCommandInDoc, notifyCheckBackScheduleChanged,
   recordDecisionBasisInDoc, recordWorkCommitmentInDoc, recoverCheckBacksInDoc,
   reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc,
   scheduleCheckBackInDoc, updateGoalStatusInDoc, verifyClaimedCheckBackBeforeDispatchInDocs,
@@ -159,7 +161,7 @@ export type SettleFiniteWatchHitResult =
   | { settled: false; reason: "rule_not_found" | "rule_inactive" | "already_triggered" | "not_finite_watch" };
 
 async function evaluateWatchQuietInTx(
-  tx: Tx, opts: { now: number; topicId: string; projectId?: string | null; isCritical?: boolean; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string },
+  tx: Tx, opts: { now: number; topicId: string; projectId?: string | null; isCritical?: boolean; isWatchRule?: boolean; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string },
 ) {
   const st = await tx.doc(KuloStateDoc), tp = st.topics?.[opts.topicId];
   const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
@@ -167,7 +169,7 @@ async function evaluateWatchQuietInTx(
   });
   return evaluateEffectiveQuietWindow({
     nowMs: opts.now, quietHours: opts.quietHours, proactivePreferencesText: prefsText,
-    isCritical: opts.isCritical, isWatchRule: true, timezone: opts.quietHours?.timezone,
+    isCritical: opts.isCritical, isWatchRule: opts.isWatchRule ?? true, timezone: opts.quietHours?.timezone,
   });
 }
 
@@ -216,8 +218,11 @@ export async function settleFiniteWatchHitInTx(tx: Tx, input: SettleFiniteWatchH
   Object.assign(rule, { status: "triggered" as const, lastTriggeredAt: input.now, triggerCount: (rule.triggerCount ?? 0) + 1, updatedAt: input.now });
   asstDoc.revision++;
   const qh = input.quietHours ?? asstDoc.quietHours, topicId = input.topicId ?? rule.targetTopicId ?? "root";
+  const isWatchExempt = isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, {
+    ruleId: rule.id, topicId, now: input.now, recordedVersion: computeWatchRuleVersion(rule),
+  });
   const effQuiet = await evaluateWatchQuietInTx(tx, {
-    now: input.now, topicId, projectId: input.projectId, isCritical: input.isCritical,
+    now: input.now, topicId, projectId: input.projectId, isCritical: input.isCritical, isWatchRule: isWatchExempt,
     quietHours: qh, proactivePreferencesText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath,
   });
   const quietDeferred = effQuiet.quiet, quietEndsAt = quietDeferred ? (effQuiet.nextEffectiveWakeAt ?? undefined) : undefined;
@@ -249,8 +254,12 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
       });
       if (res.settled) out.push({ rule: res.rule, commitment: res.commitment, delivery: res.delivery });
     } else {
+      const effTopicId = input.topicId ?? live.targetTopicId ?? "root";
+      const isWatchExempt = isLiveWatchRuleQuietExemptAuthorized(asstDoc.watchRules, {
+        ruleId: live.id, topicId: effTopicId, now: input.now, recordedVersion: computeWatchRuleVersion(live),
+      });
       const eff = await evaluateWatchQuietInTx(tx, {
-        now: input.now, topicId: input.topicId ?? live.targetTopicId ?? "root", quietHours: qh,
+        now: input.now, topicId: effTopicId, quietHours: qh, isWatchRule: isWatchExempt,
         proactivePreferencesText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath,
       });
       recordWatchRulesTriggeredInDoc(asstDoc, [live.id], input.now, input.situationId);
@@ -290,20 +299,32 @@ export interface CommitProactivePreferencesOperationInput {
   directoryRevision: number; preferencesRevision: number; savedAt: string; restoredMissing: boolean; unchanged?: boolean; content: string;
 }
 
+export const lookupProactivePreferencesCommand = async (
+  harness: Harness, query: ProactivePreferencesCommandLookupInput, ctx: Context = BG,
+): Promise<ProactivePreferencesCommandLookupResult> =>
+  lookupProactivePreferencesCommandInDoc(await harness.snapshot(WorkContinuityDoc, ctx), query);
+
 export async function commitProactivePreferencesOperationInTx(
   tx: Tx, p: CommitProactivePreferencesOperationInput,
 ): Promise<{ rev: number; receipt: ProactivePreferencesSavedReceipt; deduplicated: boolean }> {
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-  if (p.commandId && p.opDigest && doc.proactivePreferencesCommandDigests?.[p.commandId] && doc.proactivePreferencesCommandDigests[p.commandId] !== p.opDigest) {
-    throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+  const lookupKeys = expandContinuityPrefCommandKeys({ operationId: p.operationId, idempotencyKey: p.idempotencyKey, commandId: p.commandId });
+  if (p.opDigest) {
+    for (const k of lookupKeys) {
+      if (doc.proactivePreferencesCommandDigests?.[k] && doc.proactivePreferencesCommandDigests[k] !== p.opDigest) {
+        throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+      }
+    }
   }
-  const lookupKeys = [...new Set([`op:${p.operationId}`, p.idempotencyKey, ...(p.commandId ? [p.commandId] : [])].filter(Boolean))];
   const existing = lookupKeys.map((k) => doc.proactivePreferencesReceipts?.[k]).find((r): r is ProactivePreferencesSavedReceipt => isCompleteProactivePreferencesReceipt(r));
   if (existing) {
     const rev = existing.proactivePreferencesRevision;
-    doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {};
-    for (const k of lookupKeys) { doc.proactivePreferencesCommands[k] = rev; doc.proactivePreferencesReceipts[k] = clone(existing); }
-    if (p.commandId && p.opDigest) { doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[p.commandId] = p.opDigest; }
+    doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {}; doc.proactivePreferencesCommandDigests ??= {};
+    for (const k of lookupKeys) {
+      doc.proactivePreferencesCommands[k] = rev;
+      doc.proactivePreferencesReceipts[k] = clone(existing);
+      if (p.opDigest) doc.proactivePreferencesCommandDigests[k] = p.opDigest;
+    }
     if ((doc.proactivePreferencesRevision ?? 0) < rev) {
       doc.proactivePreferencesRevision = rev;
       const clean = p.content.trim();
@@ -319,9 +340,12 @@ export async function commitProactivePreferencesOperationInTx(
     file: PROACTIVE_PREFERENCES_FILE, version: { directoryRevision: p.directoryRevision, sha256: p.targetSha256, preferencesRevision: rev },
     backupId: p.backupId, unchanged, metadata: { operation: p.operation, summary: p.opSummary, savedAt: p.savedAt, restoredMissing: p.restoredMissing }, proactivePreferencesRevision: rev,
   };
-  doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {};
-  for (const k of lookupKeys) { doc.proactivePreferencesCommands[k] = rev; doc.proactivePreferencesReceipts[k] = clone(receipt); }
-  if (p.commandId && p.opDigest) { doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[p.commandId] = p.opDigest; }
+  doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {}; doc.proactivePreferencesCommandDigests ??= {};
+  for (const k of lookupKeys) {
+    doc.proactivePreferencesCommands[k] = rev;
+    doc.proactivePreferencesReceipts[k] = clone(receipt);
+    if (p.opDigest) doc.proactivePreferencesCommandDigests[k] = p.opDigest;
+  }
   const keys = Object.keys(doc.proactivePreferencesCommands);
   if (keys.length > 256) for (const k of keys.slice(0, keys.length - 256)) {
     delete doc.proactivePreferencesCommands[k]; delete doc.proactivePreferencesReceipts[k]; delete doc.proactivePreferencesCommandDigests?.[k];
@@ -329,8 +353,14 @@ export async function commitProactivePreferencesOperationInTx(
   return { rev, receipt: clone(receipt), deduplicated: false };
 }
 
-export const reconcileProactivePreferencesPendingRecord = async (harness: Harness, pending: ProactivePreferencesPendingRecord & { content: string }, ctx: Context = BG): Promise<number> =>
-  (await harness.commit((tx) => commitProactivePreferencesOperationInTx(tx, { ...pending, unchanged: false }), ctx)).rev;
+export const recordProactivePreferencesCommandInTx = commitProactivePreferencesOperationInTx;
+
+export const reconcileProactivePreferencesPendingRecord = async (harness: Harness, pending: ProactivePreferencesPendingRecord & { content: string }, ctx: Context = BG): Promise<number> => {
+  const opDigest = pending.opDigest ?? computeProactivePreferencesOpDigest(pending.operation === "rollback" ? "rollback" : "write", {
+    content: pending.content, backupId: pending.backupId,
+  });
+  return (await harness.commit((tx) => commitProactivePreferencesOperationInTx(tx, { ...pending, opDigest, unchanged: false }), ctx)).rev;
+};
 
 export async function mutateProactivePreferencesWithRevision(
   harness: Harness, identityFiles: KuloIdentityFiles,
@@ -357,6 +387,9 @@ export async function mutateProactivePreferencesWithRevision(
   const expRev = input.expectedPreferencesRevision ?? input.expected.preferencesRevision;
   const operationId = `ppop-${idempKey.replace(/[^a-zA-Z0-9:_-]/g, "").slice(0, 48)}`;
 
+  if (!identityFiles.hasProactivePreferencesCommandLookup) {
+    identityFiles.setProactivePreferencesCommandLookup((q) => lookupProactivePreferencesCommand(harness, q, BG));
+  }
   const lockHooks = {
     expectedPreferencesRevision: expRev,
     operationId,
@@ -458,13 +491,22 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
   const [doc, deliveryDoc, stateDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc)]);
   ensureWorkContinuityState(doc); ensureProactiveDeliveryState(deliveryDoc);
   const rec = deliveryDoc.records[input.recKey];
-  if (!rec || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || (rec.deliveryStatus === "published" && !rec.notificationPending)) return false;
+  if (!rec || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || ((rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) && !rec.notificationPending)) return false;
+  if (rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) {
+    rec.outcomeReason = "quiet_hours_deferred";
+    rec.updatedAt = input.now;
+    return true;
+  }
   Object.assign(rec, { deliveryStatus: "deferred" as const, reviewOutcome: "prepared" as const, outcomeReason: "quiet_hours_deferred", updatedAt: input.now });
   delete rec.notificationPending; delete rec.compensatedAt;
-  let linkedFound = false;
+  let linkedFound = false, linkedChanged = false;
   for (const c of Object.values(doc.commitments)) {
     if (c.deliveryRecordKey === input.recKey && isCommitmentOwed(c)) {
-      c.status = "deferred"; c.dueAt = input.quietEndsAt ?? c.dueAt; c.updatedAt = input.now; linkedFound = true;
+      const nextDue = input.quietEndsAt ?? c.dueAt;
+      if (c.status !== "deferred" || c.dueAt !== nextDue) {
+        c.status = "deferred"; c.dueAt = nextDue; c.updatedAt = input.now; linkedChanged = true;
+      }
+      linkedFound = true;
     }
   }
   if (!linkedFound && rec.track === "requested") {
@@ -474,7 +516,7 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
       evidenceRefs: rec.ruleIds.length ? rec.ruleIds.map((r) => `watch:${r}`) : [`wake:${rec.wakeId}`],
       recordedAt: rec.createdAt, dueAt: input.quietEndsAt ?? undefined, status: "deferred", deliveryRecordKey: rec.key, now: input.now,
     });
-  } else if (linkedFound) doc.revision++;
+  } else if (linkedChanged) doc.revision++;
   return true;
 }
 
@@ -483,7 +525,8 @@ export function hasDeferredQuietObligations(
   delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
 ): boolean {
   return Object.values(contSnap?.commitments ?? {}).some((c) => c.status === "deferred" && c.actor === "kulo")
-    || Object.values(delivSnap?.records ?? {}).some((r) => r.deliveryStatus === "deferred" && r.disposition !== "wake_owner" && r.reviewOutcome !== "cancelled");
+    || Object.values(delivSnap?.records ?? {}).some((r) => r.disposition !== "wake_owner" && r.reviewOutcome !== "cancelled"
+      && (r.deliveryStatus === "deferred" || (r.notificationPending === true && r.notifiedAt === undefined && r.outcomeReason === "quiet_hours_deferred")));
 }
 
 export async function inspectDeferredQuietWakeScheduleInTx(
@@ -505,19 +548,22 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
-    const isWatch = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
+    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
     const eff = evaluateEffectiveQuietWindow({
-      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: linked?.isCritical, isWatchRule: isWatch, timezone: qh?.timezone,
+      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
     if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
   }
   for (const rec of Object.values(deliveryDoc.records)) {
-    if (rec.deliveryStatus !== "deferred" || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key)) continue;
+    const isQuietDeferredRec = rec.deliveryStatus === "deferred"
+      || (rec.notificationPending === true && rec.notifiedAt === undefined && rec.outcomeReason === "quiet_hours_deferred");
+    if (!isQuietDeferredRec || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key)) continue;
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
+    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
     const eff = evaluateEffectiveQuietWindow({
-      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: rec.ruleIds.length > 0, timezone: qh?.timezone,
+      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
     if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
   }
@@ -543,11 +589,12 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
-    const isWatch = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
-    const track = linked?.track ?? (isWatch ? "requested" : "unrequested");
+    const hasWatchRef = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
+    const track = linked?.track ?? (hasWatchRef ? "requested" : "unrequested");
+    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
     const effQuiet = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText,
-      isCritical: linked?.isCritical, isWatchRule: isWatch, timezone: qh?.timezone,
+      isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
     if (effQuiet.quiet) {
       if (effQuiet.nextEffectiveWakeAt && c.dueAt !== effQuiet.nextEffectiveWakeAt) { c.dueAt = effQuiet.nextEffectiveWakeAt; dirty = true; }
@@ -562,7 +609,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const prefSuppressed = !prefEval.allowed && prefEval.action !== "defer_quiet_hours";
     const isRuleRevoked = (rid: string): boolean => {
       const r = asstDoc.watchRules?.find((x) => x.id === rid);
-      if (!r || r.plan?.cancelledAt || r.plan?.pauseReason) return true;
+      if (!r || (r.targetTopicId ?? "root") !== c.topicId || r.plan?.cancelledAt || r.plan?.pauseReason) return true;
       if (linked?.ruleVersions?.[rid] && computeWatchRuleVersion(r) !== linked.ruleVersions[rid]) return true;
       if (r.status === "triggered" && (r.lastTriggeredAt ?? linked?.createdAt ?? 0) <= (r.expiresAt ?? Infinity)) return false;
       return r.status !== "active" || (r.expiresAt !== undefined && r.expiresAt <= input.now);
@@ -601,7 +648,8 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
-    if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: rec.ruleIds.length > 0, timezone: qh?.timezone }).quiet) {
+    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
+    if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone }).quiet) {
       deferredByQuiet = true; continue;
     }
     delete rec.compensatedAt;
@@ -611,6 +659,8 @@ export async function drainDeferredQuietHoursObligationsInTx(
   const defaultQuietNow = qh?.allowWatchRules !== true && evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
   return { stillQuiet: (deferredByQuiet || defaultQuietNow) && !drained.length && !cancelledIds.length, drained, cancelledIds };
 }
+
+export const resumeDeferredProactiveDeliveriesInTx = drainDeferredQuietHoursObligationsInTx;
 
 export async function scheduleCheckBackInTx(tx: Tx, input: ScheduleCheckBackInput): Promise<CheckBackRecord> {
   const [cont, st, asst, handoff] = await Promise.all([

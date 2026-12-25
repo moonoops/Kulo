@@ -6,6 +6,7 @@ import { applyPiNativeMediaPatchCapabilities, type EnvManager, type MainBrainEff
 import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
+import { AssistantDoc } from "./assistant-state.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -17,12 +18,19 @@ import {
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
 import * as DS from "./main-brain-delta-sync.js";
+import { PersonalityDoc } from "./personality-doc.js";
 import {
-  consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
+  consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc, selectPendingAttachNext,
   wakeConsumptionRef, type PrivateAttachConsumeToken,
 } from "./proactive-delivery.js";
 import {
-  consumeDeferredMailbox, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken,
+  classifyExplicitWorkTransferText, extractUserEntryPlainText, isNaturalForegroundUserTurnEntries,
+} from "./schedule-authority.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { WorkContinuityDoc } from "./work-continuity-doc.js";
+import {
+  consumeDeferredMailbox, selectPendingDeferredMailbox, tryApplyExplicitWorkTransferFromTurnInTx,
+  WorkHandoffDoc, type DeferredMailboxConsumeToken,
 } from "./work-handoff.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
@@ -39,7 +47,7 @@ import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeD
 import { memoryScopedHistory, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { assertQueuedProject, assertRelayAccess, entryProjectScope, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, unverifiedLegacyRelay, visibleTurnEntries } from "./main-brain-relay.js";
 import { formatMainBrainUserPrompt, usesOutOfBandStaticSoulChannel } from "./prompts/main-brain-acp.js";
-import { CoordinatorEventEntry, WorkerRelayEntry } from "./state.js";
+import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
 
 export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-delta-sync.js";
@@ -572,12 +580,42 @@ export class MainBrainAcpRunner {
       }
       if (stopped()) return;
       const hasAutoTurnMeta = a.detached || a.isWake || [...items, ...absorbedSteers].some(isAutoTurnItem);
-      const turnNatural = !hasAutoTurnMeta && a.inputEntryIds.length > 0
-        ? await harness.commit((tx) => prepareMainBrainNaturalTurnInTx(tx, {
-            cid, inputEntryIds: a.inputEntryIds, projectScope: projectScope ?? null,
-            scoped: profile.scoped, authorId: profile.author?.id || "kulo", redact: this.#redact,
-          }), BG)
-        : undefined;
+      let turnNatural: { pendingAttach: { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string }; pendingMailbox: { tokens: DeferredMailboxConsumeToken[]; block: string } } | undefined;
+      if (!hasAutoTurnMeta && a.inputEntryIds.length > 0) {
+        const turnConv = await this.#conv(cid);
+        const recentMap = new Map<number, D.EntryRecord>();
+        if (turnConv) {
+          for (const e of (await turnConv.entries({ order: "descending" }, Math.max(32, a.inputEntryIds.length + 8), undefined, BG)).items) {
+            recentMap.set(Number(e.id), e);
+          }
+        }
+        const turnEntries = a.inputEntryIds.every((id) => recentMap.has(id))
+          ? a.inputEntryIds.map((id) => recentMap.get(id)!)
+          : await harness.commit((tx) => Promise.all(a.inputEntryIds.map((id) => tx.entry(id as D.EntryId))), BG);
+        if (turnEntries.every((e): e is D.EntryRecord => Boolean(e && Number(e.conversationId) === cid))
+            && isNaturalForegroundUserTurnEntries(turnEntries)) {
+          if (turnEntries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
+            await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, turnEntries), BG);
+          }
+          const [liveState, assistantDoc, continuityDoc, handoffDoc, freshDelivery, settingsDoc, personalDoc] = await Promise.all([
+            harness.snapshot(KuloStateDoc, BG), harness.snapshot(AssistantDoc, BG), harness.snapshot(WorkContinuityDoc, BG),
+            harness.snapshot(WorkHandoffDoc, BG), harness.snapshot(ProactiveDeliveryDoc, BG),
+            harness.snapshot(KuloSettingsDoc, BG), harness.snapshot(PersonalityDoc, BG),
+          ]);
+          const mappedTid = liveState?.conversationToTopic?.[String(cid)] ?? "root";
+          const pendingAttach = !profile.scoped && freshDelivery && liveState
+            ? selectPendingAttachNext(freshDelivery, cid, projectScope ?? null, this.#redact, liveState, settingsDoc?.model, {
+                assistantDoc, personalityDoc: personalDoc, projectId: liveState.topics?.[mappedTid]?.projectId ?? null,
+              })
+            : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
+          const mbx = handoffDoc
+            ? selectPendingDeferredMailbox(handoffDoc, cid, projectScope ?? null, this.#redact, profile.author?.id || "kulo", {
+                state: liveState, assistantDoc, continuityDoc,
+              })
+            : { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
+          turnNatural = { pendingAttach, pendingMailbox: { tokens: mbx.tokens, block: mbx.block } };
+        }
+      }
       turnPrepared = true;
       const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
