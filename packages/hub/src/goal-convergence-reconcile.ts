@@ -35,7 +35,8 @@ import { computeDeliverableRevision, formatBoundEvidenceRef } from "./work-verif
 const PSYCH_EVAL_RE = /(?:依恋类型|人格障碍|心理画像|自恋型|讨好型人格|焦虑型依恋|精神分析|neurotic|narcissis|attachment\s+style)/iu;
 const NEGATED_INTENT_RE = /(?:不(?:要|用|必|同意|确认|批准|应用|保存|改|更新|恢复|继续|执行)|别(?:改|存|保存|应用|更新|恢复|继续|执行)|暂不|先不|先别|算了|取消|拒绝|撤回|\b(?:do\s+not|don't|never|no|not|cancel|reject|decline|hold\s+off|wait)\b)/iu;
 const INTERROGATIVE_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
-const REL_APPROVE_VERB_RE = /(?:确认|同意|批准|应用|保存|采纳|写入|按这个(?:改|更新|保存)|就这么改|\b(?:yes|confirm|confirmed|approve|approved|apply|save)\b)/iu;
+const REL_RECEIPT_OR_DEFER_RE = /(?:确认\s*收到|已\s*收到|收到[^\n。；;]{0,24}?(?:提案|方案|更新|约定|偏好|草稿)|知悉|知道了|了解了|先收下|稍后|回头|晚点|待会|改天|以后|之后再|再看|先看(?:一下|看)?|先放(?:着|一放)?|暂不|缓一缓|等等再|\b(?:later|noted|got\s+it|received|acknowledge(?:\s+receipt)?|check\s+later|review\s+later|look\s+at\s+(?:it|this)\s+later|hold\s+on)\b)/iu;
+const REL_ADOPTION_APPROVE_RE = /(?:同意(?:\s*(?:按此|修改|更新|写入|采纳|应用|保存|生效|这条|该|上述|此|提案|方案|协作))?|确认\s*(?:同意|批准|更新|修改|写入|应用|采纳|保存|生效|落地)|批准(?:\s*(?:修改|更新|写入|应用|采纳|保存|关系提案|协作关系|这条|该|提案|方案))?|采纳(?:\s*(?:并|这条|该|提案|方案|更新|修改))?|(?:请|正式|直接|立即)\s*(?:应用|写入|采纳)\s*(?:这条|该|上述)?(?:提案|方案|关系|约定|偏好)|按(?:这个|此|上述)(?:改|更新|修改|保存|写入|应用)|就这么(?:改|更新|定|保存)|\b(?:approve(?:\s+and\s+(?:apply|save))?|confirm\s+(?:and\s+)?(?:apply|update|save|write|adopt)|agree\s+to\s+(?:apply|update|save|adopt)|apply\s+(?:this|the)\s+(?:relationship\s+)?(?:proposal|update))\b)/iu;
 const REL_NON_PROPOSAL_ARTIFACT_RE = /(?:会议纪要|纪要|周报(?!习惯|偏好)|日报(?!习惯|偏好)|月报(?!习惯|偏好)|笔记|文档草稿|报告草稿|附件|表格|截图|代码|保存这(?:份|篇|段)(?!\s*(?:协作关系|关系提案|偏好提案|协作约定))|\b(?:meeting\s+(?:notes|minutes)|save\s+this\s+(?:note|report|document|draft|file))\b)/iu;
 const REL_EXPLICIT_TARGET_RE = /(?:relationship\.md|协作关系|关系(?:演进)?提案|关系更新|协作(?:约定|偏好|习惯)|相处(?:习惯|偏好|方式)|(?:长期|汇报|沟通|工作)(?:偏好|习惯)|演进提案|(?:这条|该|上述|当前)(?:提案|习惯|偏好|约定)|\b(?:relationship\s+(?:proposal|document|agreement|update|evolution)|collaboration\s+(?:proposal|agreement|preference|habit))\b)/iu;
 const REL_GENERIC_STOPWORDS_RE = /(?:更新|修改|新增|记录|长期|已确认|用户|协作|项目|工作|沟通|日常|关系|偏好|习惯|约定|提案|方案|格式|方式|常规|请|的|和|与|在|中|把|按|将)/gu;
@@ -43,7 +44,22 @@ const GOAL_RECONFIRM_ACTION_RE = /(?:恢复|解冻|重新确认|重新启用|重
 const GOAL_RECONFIRM_NOUN_RE = /(?:目标|任务|计划|波次|复查|唤醒|提醒|冻结|备份|\b(?:goal|goals|task|tasks|plan|wave|check[-_ ]?back|wake|wakes|frozen|restored)\b)/iu;
 const GOAL_RECONFIRM_JOKE_RE = /(?:讲(?:个|刚才的|一个)?笑话|讲故事|聊(?:天|刚才)|说刚才的话|\btell\s+(?:the\s+|a\s+)?joke\b)/iu;
 const SINGLE_ONLY_MODIFIER_RE = /(?:^|[\s，,。；;：:])(?:只|仅|单独|唯独|先只)\s*(?:确认|恢复|解冻|启用|继续)|\b(?:only|just)\s+(?:resume|unfreeze|reconfirm|confirm)\b/iu;
+const EXPLICIT_WORK_ID_RE = /\b(?:goal|g|wake|pw|cb|checkback|tkt|ticket|plan|wave|topic)[-_:/][A-Za-z0-9_:-]+|\b[A-Za-z]+[-_][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*\b/giu;
 const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export function extractExplicitWorkTargetIds(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(EXPLICIT_WORK_ID_RE)) {
+    const tok = m[0]?.trim();
+    if (tok && !/^(?:utf-8|iso-8601|sha-256|zh-cn|en-us)$/i.test(tok)) out.push(tok);
+  }
+  return [...new Set(out)];
+}
+
+const explicitTokenMatchesGoalId = (tok: string, goalId: string): boolean => {
+  const low = tok.toLowerCase(), gid = goalId.toLowerCase();
+  return low === gid || low === `goal:${gid}`;
+};
 
 export async function loadConvergenceDocsInTx(tx: Tx) {
   const [doc, continuityDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(WorkContinuityDoc)]);
@@ -101,11 +117,15 @@ export function autoCleanNotSentReservationsInDoc(
     if (goalId && plan.goalId !== goalId) continue;
     for (const w of plan.waves) for (const s of w.waveSteps) {
       if (s.status !== "in_flight" || s.inFlight?.dispatchPhase !== "not_sent") continue;
-      const extKey = s.inFlight.externalEffectKey;
-      markAttemptHistoryOutcome(s, s.inFlight.reservationId, "not_sent_reset", now);
+      const extKey = s.inFlight.externalEffectKey, resId = s.inFlight.reservationId;
+      markAttemptHistoryOutcome(s, resId, "not_sent_reset", now);
       delete s.inFlight;
+      if (plan.activeReservations?.[`${w.id}:${s.id}`]?.reservationId === resId) {
+        delete plan.activeReservations[`${w.id}:${s.id}`];
+        if (!Object.keys(plan.activeReservations).length) delete plan.activeReservations;
+      }
       s.status = "rework_pending";
-      if (extKey && doc.externalEffects[extKey] && doc.externalEffects[extKey]!.status !== "applied") {
+      if (extKey && doc.externalEffects[extKey] && doc.externalEffects[extKey]!.status !== "applied" && (!resId || doc.externalEffects[extKey]!.reservationId === resId)) {
         Object.assign(doc.externalEffects[extKey]!, { status: "not_applied" as const, updatedAt: now });
         delete doc.externalEffects[extKey]!.dispatchPhase;
         cleanedEffects.push({ goalId: plan.goalId, waveId: w.id, stepId: s.id, externalEffectKey: extKey, outcome: "not_applied" });
@@ -136,41 +156,35 @@ function setWakeBackupFrozenFlag(w: FreezableWake, frozen: boolean): void {
   }
 }
 
-function clearGlobalBackupFreezeIfNoGoalsFrozen(doc: GoalConvergenceDurableState, continuityDoc: WorkContinuityDurableState): void {
-  const isGoalTerminalOrHardBroken = (gid: string) => {
+function clearGlobalBackupFreezeIfNoGoalsFrozen(doc: GoalConvergenceDurableState, continuityDoc: WorkContinuityDurableState): boolean {
+  const isGoalDone = (gid: string) => {
     const g = continuityDoc.goals[gid], pl = doc.plans[gid];
-    if (!g || g.status === "completed" || g.status === "cancelled") return true;
-    return g.status === "blocked" && Boolean(pl?.circuitBreaker?.triggered && pl.circuitBreaker.triggerKind !== "unknown_external_effect");
+    return !g || g.status === "completed" || g.status === "cancelled" || (g.status === "blocked" && Boolean(pl?.circuitBreaker?.triggered && pl.circuitBreaker.triggerKind !== "unknown_external_effect"));
   };
-  for (const p of Object.values(doc.plans)) {
-    if (p.status === "completed" || p.status === "cancelled" || isGoalTerminalOrHardBroken(p.goalId)) {
-      delete p.backupFrozen; if (p.pauseReason === BACKUP_RESTORE_PAUSE_REASON) delete p.pauseReason;
-    }
-  }
-  for (const cb of Object.values(continuityDoc.checkBacks)) {
-    if (cb.status === "completed" || cb.status === "cancelled" || isGoalTerminalOrHardBroken(cb.goalId)) {
-      delete (cb as FreezableCheckBackRecord).backupFrozen; if (cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON) delete cb.pauseReason;
-    }
-  }
-  for (const g of Object.values(continuityDoc.goals)) {
-    if (isGoalTerminalOrHardBroken(g.id)) delete (g as FreezableGoalRecord).backupFrozen;
-  }
+  for (const p of Object.values(doc.plans)) if (p.status === "completed" || p.status === "cancelled" || isGoalDone(p.goalId)) { delete p.backupFrozen; if (p.pauseReason === BACKUP_RESTORE_PAUSE_REASON) delete p.pauseReason; }
+  for (const cb of Object.values(continuityDoc.checkBacks)) if (cb.status === "completed" || cb.status === "cancelled" || isGoalDone(cb.goalId)) { delete (cb as FreezableCheckBackRecord).backupFrozen; if (cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON) delete cb.pauseReason; }
+  for (const g of Object.values(continuityDoc.goals)) if (isGoalDone(g.id)) delete (g as FreezableGoalRecord).backupFrozen;
   const anyGoalOrPlanFrozen = Object.values(doc.plans).some((p) => Boolean(p.backupFrozen || p.pauseReason === BACKUP_RESTORE_PAUSE_REASON))
     || Object.values(continuityDoc.checkBacks).some((cb) => cb.status === "paused" && Boolean((cb as FreezableCheckBackRecord).backupFrozen || cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON))
     || Object.values(continuityDoc.goals).some((g) => Boolean((g as FreezableGoalRecord).backupFrozen));
   if (!anyGoalOrPlanFrozen) {
-    doc.backupFrozen = false; delete doc.backupFreezeReason;
+    doc.backupFrozen = false; delete doc.backupFreezeReason; delete doc.unverifiedReplica;
     (continuityDoc as FreezableWorkContinuityState).backupRestoreFrozen = false;
   }
+  return anyGoalOrPlanFrozen;
 }
 
 export async function freezeOnBackupRestoreInTx(
-  tx: Tx, input: { highwaterMaxEpoch?: number; markGlobalFrozen?: boolean; stateDir?: string; now?: number } = {},
+  tx: Tx, input: { highwaterMaxEpoch?: number; markGlobalFrozen?: boolean; replicaToken?: string; stateDir?: string; now?: number } = {},
 ): Promise<{ frozenGoalIds: string[]; frozenPlanIds: string[]; frozenCheckBackIds: string[] }> {
-  const [{ doc, continuityDoc }, handoffDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc)]);
+  const [{ doc, continuityDoc }, handoffDoc, stateDoc, memDoc] = await Promise.all([
+    loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(BuiltinMemoryDoc),
+  ]);
   ensureWorkHandoffState(handoffDoc);
   const now = input.now ?? Date.now(), frozenGoalIds: string[] = [], frozenPlanIds: string[] = [];
   delete doc.reconfirmedGoalIds; delete doc.consumedGoalReconfirmEntries; delete doc.consumedConfirmEntryIds;
+  const effReplica = input.replicaToken ?? (memDoc.unverifiedReplica ? String(memDoc.unverifiedReplica) : undefined);
+  if (effReplica) doc.lastFrozenReplicaToken = effReplica;
   for (const plan of Object.values(doc.plans)) {
     if (plan.status === "completed" || plan.status === "cancelled") continue;
     const preserveBreaker = Boolean(plan.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect");
@@ -184,19 +198,19 @@ export async function freezeOnBackupRestoreInTx(
           if (extKey && doc.externalEffects[extKey]?.status === "in_flight") { doc.externalEffects[extKey]!.status = "reconcile_required"; doc.externalEffects[extKey]!.updatedAt = now; }
         } else if (!preserveBreaker) {
           if (notSent && extKey && doc.externalEffects[extKey]?.status === "in_flight") { doc.externalEffects[extKey]!.status = "not_applied"; delete doc.externalEffects[extKey]!.dispatchPhase; doc.externalEffects[extKey]!.updatedAt = now; }
-          markAttemptHistoryOutcome(s, s.inFlight?.reservationId, "backup_frozen_reset", now); delete s.inFlight; s.status = "paused";
+          markAttemptHistoryOutcome(s, s.inFlight?.reservationId, "backup_frozen_reset", now);
+          delete s.inFlight; delete plan.activeReservations?.[`${w.id}:${s.id}`]; s.status = "paused";
         }
       }
       if (!preserveBreaker) w.status = hasUnknownEffect ? "blocked" : "paused";
     }
+    if (plan.activeReservations && !Object.keys(plan.activeReservations).length) delete plan.activeReservations;
     delete plan.reconfirmedByEntryId;
     if (!preserveBreaker) {
       plan.backupFrozen = true;
       Object.assign(plan, { status: (hasUnknownEffect ? "blocked" : "paused") as GoalWavePlanStatus, pauseReason: BACKUP_RESTORE_PAUSE_REASON, updatedAt: now });
       frozenPlanIds.push(plan.goalId);
-    } else {
-      plan.updatedAt = now;
-    }
+    } else plan.updatedAt = now;
   }
   const latestByConv = new Map<number, number>();
   const getLatestEid = async (cid: number): Promise<number> => {
@@ -223,13 +237,20 @@ export async function freezeOnBackupRestoreInTx(
       w.status = "pending"; delete w.dispatchLeaseId; delete w.dispatchClaimedAt;
       setWakeBackupFrozenFlag(w as FreezableWake, true);
       doc.frozenPendingWakes ??= {}; doc.frozenPendingWakes[wk] = clone(w as FreezableWake);
+      const wTid = w.topicId ?? (w.targetKind === "topic" && w.targetKey ? w.targetKey.replace(/^topic:/, "") : "root");
+      const wCid = Number(stateDoc.topics?.[wTid]?.conversationId ?? stateDoc.topics?.root?.conversationId ?? 0);
+      if (wCid > 0) doc.frozenAfterEntryIdByConv[String(wCid)] = await getLatestEid(wCid);
       frozenWakeCount++;
     }
   }
   if (frozenWakeCount > 0) handoffDoc.grantRevisionSeq = (handoffDoc.grantRevisionSeq ?? 0) + 1;
-  const shouldMarkGlobal = input.markGlobalFrozen !== false || frozenGoalIds.length > 0 || frozenPlanIds.length > 0 || frozenCheckBackIds.length > 0 || frozenWakeCount > 0;
-  if (shouldMarkGlobal) { doc.backupFrozen = true; doc.backupFreezeReason = BACKUP_RESTORE_PAUSE_REASON; (continuityDoc as FreezableWorkContinuityState).backupRestoreFrozen = true; }
-  if (frozenGoalIds.length || frozenCheckBackIds.length || shouldMarkGlobal) continuityDoc.revision += 1;
+  // Global Goal freeze applies ONLY when at least one Goal, Plan, or CheckBack is frozen; non-Goal wakes remain individually frozen via `w.backupFrozen` + `doc.frozenPendingWakes`!
+  const anyGoalFrozen = clearGlobalBackupFreezeIfNoGoalsFrozen(doc, continuityDoc);
+  if (anyGoalFrozen) {
+    doc.backupFrozen = true; doc.backupFreezeReason = BACKUP_RESTORE_PAUSE_REASON;
+    (continuityDoc as FreezableWorkContinuityState).backupRestoreFrozen = true;
+  }
+  if (frozenGoalIds.length || frozenCheckBackIds.length || anyGoalFrozen) continuityDoc.revision += 1;
   if (input.highwaterMaxEpoch !== undefined && Number.isSafeInteger(input.highwaterMaxEpoch)) {
     const otherEpochs = continuityDoc.revision + ((continuityDoc as FreezableWorkContinuityState).mutationEpoch ?? 0) + (handoffDoc.grantRevisionSeq ?? 0);
     doc.committedEpoch = Math.max(doc.committedEpoch, Math.max(0, input.highwaterMaxEpoch - otherEpochs));
@@ -243,7 +264,7 @@ export interface ReconcileGoalConvergenceOptions {
   assistantLedger?: AssistantLedger; uploads?: KuloUploadStore; redact?: (s: string) => string;
   isEvidenceReadable?: (idOrRef: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
   isSourceLive?: (source: string) => boolean | Promise<boolean>;
-  verifyExternalEffect?: (probe: { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string; reservationId?: string }) => Promise<ExternalEffectVerificationOutcome>;
+  verifyExternalEffect?: (probe: { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string; reservationId?: string; expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string }) => Promise<ExternalEffectVerificationOutcome>;
 }
 export interface ReconcileGoalConvergenceResult {
   mode: "normal_restart" | "backup_restore_frozen"; frozenGoalIds: string[]; frozenCheckBackIds: string[];
@@ -254,7 +275,7 @@ export async function reconcileGoalConvergenceOnStartup(
   harness: Harness, options: ReconcileGoalConvergenceOptions, ctx: Context = BG,
 ): Promise<ReconcileGoalConvergenceResult> {
   const now = options.now ?? Date.now(), highwater = readContinuityHighwater(options.stateDir);
-  type Probe = { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string; reservationId?: string };
+  type Probe = { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string; reservationId?: string; expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string };
   const stage1 = await harness.commit(async (tx) => {
     const [{ doc, continuityDoc }, handoffDoc, memDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc), tx.doc(BuiltinMemoryDoc)]);
     ensureWorkHandoffState(handoffDoc);
@@ -263,8 +284,10 @@ export async function reconcileGoalConvergenceOnStartup(
     const sameEpochDigestMatch = liveDigest === highwater.lastStateDigest
       || ((highwater.digestVersion ?? 1) < CONTINUITY_DIGEST_VERSION && computeCombinedContinuityDigestV1(doc, continuityDoc, handoffDoc) === highwater.lastStateDigest);
     const rolledBack = highwater.corrupted || liveEpoch < highwater.maxEpoch || (highwater.maxEpoch > 0 && Boolean(highwater.lastStateDigest) && liveEpoch === highwater.maxEpoch && !sameEpochDigestMatch);
-    if (rolledBack || Boolean(options.unverifiedReplica || doc.unverifiedReplica || (memDoc.unverifiedReplica && !doc.backupFrozen))) {
-      const frozen = await freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: highwater.corrupted ? liveEpoch : highwater.maxEpoch, now });
+    const memRepTok = memDoc.unverifiedReplica ? String(memDoc.unverifiedReplica) : undefined;
+    const unhandledReplica = Boolean(options.unverifiedReplica || doc.unverifiedReplica || (memRepTok && !doc.backupFrozen && doc.lastFrozenReplicaToken !== memRepTok));
+    if (rolledBack || unhandledReplica) {
+      const frozen = await freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: highwater.corrupted ? liveEpoch : highwater.maxEpoch, replicaToken: memRepTok, now });
       return { mode: "backup_restore_frozen" as const, ...frozen, probes: [] as Probe[], autoCleaned: [] as ReconcileGoalConvergenceResult["reconciledEffects"] };
     }
     const autoCleaned = autoCleanNotSentReservationsInDoc(doc, now);
@@ -275,19 +298,34 @@ export async function reconcileGoalConvergenceOnStartup(
         const extKey = s.inFlight?.externalEffectKey ?? (s.status === "reconcile_required" ? s.externalEffectKey : undefined);
         if ((s.status === "in_flight" || s.status === "reconcile_required") && extKey && !s.inFlight?.effectVerified) {
           s.status = "reconcile_required"; dirty = true;
-          if (doc.externalEffects[extKey]) { doc.externalEffects[extKey]!.status = "reconcile_required"; doc.externalEffects[extKey]!.updatedAt = now; }
+          const led = doc.externalEffects[extKey];
+          if (led) { led.status = "reconcile_required"; led.updatedAt = now; }
           seenProbeKeys.add(extKey);
-          probes.push({ goalId: plan.goalId, waveId: w.id, stepId: s.id, externalEffectKey: extKey, reservedGeneration: s.inFlight?.reservedGeneration ?? 1, reservedAuthEpoch: s.inFlight?.reservedAuthEpoch ?? "", reservationId: s.inFlight?.reservationId });
+          probes.push(compact({
+            goalId: plan.goalId, waveId: w.id, stepId: s.id, externalEffectKey: extKey,
+            reservedGeneration: s.inFlight?.reservedGeneration ?? led?.reservedGeneration ?? 1,
+            reservedAuthEpoch: s.inFlight?.reservedAuthEpoch ?? led?.reservedAuthEpoch ?? "",
+            reservationId: s.inFlight?.reservationId ?? led?.reservationId,
+            expectedEffectKind: s.inFlight?.expectedEffectKind ?? led?.expectedEffectKind ?? s.expectedEffectKind,
+            expectedCanonicalTarget: s.inFlight?.expectedCanonicalTarget ?? led?.expectedCanonicalTarget ?? s.expectedCanonicalTarget,
+            expectedOperationDigest: s.inFlight?.expectedOperationDigest ?? led?.expectedOperationDigest ?? s.expectedOperationDigest,
+          }));
         } else if (s.status === "in_flight" && !extKey) {
           markAttemptHistoryOutcome(s, s.inFlight?.reservationId, "interrupted_reset", now);
-          delete s.inFlight; s.status = s.reworkCount > 0 ? "rework_pending" : "pending"; dirty = true;
+          delete s.inFlight; delete plan.activeReservations?.[`${w.id}:${s.id}`];
+          if (plan.activeReservations && !Object.keys(plan.activeReservations).length) delete plan.activeReservations;
+          s.status = s.reworkCount > 0 ? "rework_pending" : "pending"; dirty = true;
         }
       }
     }
     for (const eff of Object.values(doc.externalEffects)) {
       if ((eff.status === "in_flight" || eff.status === "reconcile_required") && !seenProbeKeys.has(eff.externalEffectKey)) {
         eff.status = "reconcile_required"; eff.updatedAt = now; dirty = true;
-        probes.push({ goalId: eff.goalId, waveId: eff.waveId, stepId: eff.stepId, externalEffectKey: eff.externalEffectKey, reservedGeneration: eff.reservedGeneration, reservedAuthEpoch: eff.reservedAuthEpoch, reservationId: eff.reservationId });
+        probes.push(compact({
+          goalId: eff.goalId, waveId: eff.waveId, stepId: eff.stepId, externalEffectKey: eff.externalEffectKey,
+          reservedGeneration: eff.reservedGeneration, reservedAuthEpoch: eff.reservedAuthEpoch, reservationId: eff.reservationId,
+          expectedEffectKind: eff.expectedEffectKind, expectedCanonicalTarget: eff.expectedCanonicalTarget, expectedOperationDigest: eff.expectedOperationDigest,
+        }));
       }
     }
     if (dirty) bumpEpochInMemory(doc);
@@ -302,18 +340,10 @@ export async function reconcileGoalConvergenceOnStartup(
       try { verified = await options.verifyExternalEffect(p); }
       catch (err) { verified = { status: "unknown", reason: err instanceof Error ? err.message : String(err) }; }
     }
-    const [snapConv, snapCont] = await Promise.all([harness.snapshot(GoalConvergenceDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx)]);
-    const snapStep = snapConv?.plans[p.goalId]?.waves.find((w) => w.id === p.waveId)?.waveSteps.find((s) => s.id === p.stepId);
-    const snapGoal = snapCont?.goals[p.goalId];
-    const autoVerifier = !options.isEvidenceReadable && verified.status === "applied" && options.assistantLedger && options.uploads && snapStep && snapGoal && snapGoal.status !== "cancelled" && snapGoal.status !== "completed"
-      ? await buildHubWaveEvidenceVerifier({
-          harness, assistantLedger: options.assistantLedger, uploads: options.uploads, goalId: p.goalId, waveId: p.waveId, stepId: p.stepId,
-          conversationId: snapGoal.conversationId, activeSource: snapStep.activeSource, isSourceLive: options.isSourceLive,
-          candidateIds: [...(verified.assetId ? [verified.assetId] : []), ...(verified.criteria ?? []).flatMap((c) => c.evidenceIds ?? []), ...(snapStep.evidenceIds ?? []), ...(snapStep.assetIds ?? [])],
-          redact: options.redact ?? ((s) => s), ctx,
-        }) : undefined;
     const outcome = await harness.commit(async (tx) => {
-      const [{ doc, continuityDoc }, stateDoc, memDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(BuiltinMemoryDoc)]);
+      const [{ doc, continuityDoc }, stateDoc, asstDoc, handoffDoc, memDoc, personalDoc] = await Promise.all([
+        loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc), tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc),
+      ]);
       const goal = continuityDoc.goals[p.goalId], plan = doc.plans[p.goalId], led = doc.externalEffects[p.externalEffectKey];
       const outKind = verified.status === "applied" ? ("applied" as const) : verified.status === "not_applied" ? ("not_applied" as const) : ("unknown_blocked" as const);
       if (!goal || !plan) {
@@ -322,6 +352,13 @@ export async function reconcileGoalConvergenceOnStartup(
       }
       let wave: GoalWave | undefined, step: GoalWaveStep | undefined;
       try { ({ wave, step } = locateWaveAndStep(plan, p.waveId, p.stepId)); } catch { /* step absent */ }
+      const clearStepRes = () => {
+        if (step) delete step.inFlight;
+        if (plan.activeReservations) {
+          delete plan.activeReservations[`${p.waveId}:${p.stepId}`];
+          if (!Object.keys(plan.activeReservations).length) delete plan.activeReservations;
+        }
+      };
       if (goal.status === "cancelled" || goal.status === "completed") {
         if (led) {
           Object.assign(led, {
@@ -332,7 +369,7 @@ export async function reconcileGoalConvergenceOnStartup(
         }
         if (step) {
           markAttemptHistoryOutcome(step, step.inFlight?.reservationId, "stale_generation", now);
-          delete step.inFlight;
+          clearStepRes();
           if (goal.status === "cancelled" && step.status !== "accepted" && step.status !== "failed") step.status = "paused";
         }
         if (goal.status === "cancelled" && plan.status !== "cancelled") { plan.status = "cancelled"; plan.updatedAt = now; }
@@ -343,7 +380,7 @@ export async function reconcileGoalConvergenceOnStartup(
         if (led) { led.status = "not_applied"; delete led.dispatchPhase; led.updatedAt = now; }
         if (step && wave) {
           markAttemptHistoryOutcome(step, step.inFlight?.reservationId, "interrupted_reset", now);
-          delete step.inFlight; step.status = stillBackupFrozen ? "paused" : (step.reworkCount > 0 ? "rework_pending" : "pending");
+          clearStepRes(); step.status = stillBackupFrozen ? "paused" : (step.reworkCount > 0 ? "rework_pending" : "pending");
           if (!plan.circuitBreaker || plan.circuitBreaker.triggerKind === "unknown_external_effect") {
             delete plan.circuitBreaker; delete plan.circuitBreakerReason;
             plan.status = stillBackupFrozen ? "paused" : "active";
@@ -355,15 +392,15 @@ export async function reconcileGoalConvergenceOnStartup(
       }
       if (verified.status === "applied") {
         const sum = redactContinuitySummary(verified.summary ?? `崩溃对账确认外部写入 ${p.externalEffectKey} 已生效`, 300);
-        if (led) Object.assign(led, { status: "applied" as const, verifiedSummary: sum, verifiedAssetId: verified.assetId, updatedAt: now });
+        if (led) { Object.assign(led, { status: "applied" as const, verifiedSummary: sum, verifiedAssetId: verified.assetId, updatedAt: now }); delete led.dispatchPhase; }
         if (!step || !wave) { bumpEpochInMemory(doc); return "applied" as const; }
         const srcLive = options.isSourceLive ? Boolean(await options.isSourceLive(step.activeSource)) : true;
-        const liveAuth = await inspectLiveGoalAndSourceAuthInTx(tx, goal, { plan, step, activeSource: step.activeSource, isSourceLive: () => srcLive });
+        const liveAuth = await inspectLiveGoalAndSourceAuthInTx(tx, goal, { plan, waveId: wave.id, step, activeSource: step.activeSource, isSourceLive: () => srcLive });
         const staleOrRevoked = goal.generation !== p.reservedGeneration || Boolean(p.reservedAuthEpoch && goal.authEpoch !== p.reservedAuthEpoch)
           || Boolean(led?.planRevision !== undefined && plan.planRevision !== led.planRevision) || !liveAuth.goalValid || !liveAuth.sourceValid || !srcLive;
         const boundTid = parseContinuityTicketRef(step.ticketId)?.ticketId, boundTk = boundTid ? stateDoc.tickets?.[boundTid] : undefined;
         const boundTkNotReady = Boolean(boundTid && (!boundTk || boundTk.status !== "ready" || boundTk.latestReport?.state !== "ready"));
-        delete step.inFlight;
+        clearStepRes();
         if (staleOrRevoked || boundTkNotReady) {
           markAttemptHistoryOutcome(step, undefined, "circuit_broken", now);
           const why = !srcLive || !liveAuth.sourceValid ? `信息源 '${step.activeSource}' 离线或授权已失效` : boundTkNotReady ? `关联工单 '${boundTid}' 未处于就绪终态` : "启动对账期间目标或关联工单代次授权已失效";
@@ -371,6 +408,16 @@ export async function reconcileGoalConvergenceOnStartup(
           await tripCircuitBreakerInTx(tx, goal, plan, wave, step, { kind: "auth_expired", missing: step.lastError, stepStatus: "blocked", now });
           bumpEpochInMemory(doc); return "applied" as const;
         }
+        const liveVerifier = !options.isEvidenceReadable && options.assistantLedger && options.uploads
+          ? await buildHubWaveEvidenceVerifier({
+              harness, assistantLedger: options.assistantLedger, uploads: options.uploads, goalId: p.goalId, waveId: p.waveId, stepId: p.stepId,
+              conversationId: goal.conversationId, activeSource: step.activeSource, isSourceLive: () => srcLive,
+              candidateIds: [...(verified.assetId ? [verified.assetId] : []), ...(verified.criteria ?? []).flatMap((c) => c.evidenceIds ?? []), ...(step.evidenceIds ?? []), ...(step.assetIds ?? []), ...(boundTid ? [`ticket:${boundTid}`, boundTid] : [])],
+              redact: options.redact ?? ((s) => s), liveDocs: { st: stateDoc, asst: asstDoc, cont: continuityDoc, conv: doc, handoff: handoffDoc, personal: personalDoc }, ctx,
+            })
+          : undefined;
+        const isEvRead = options.isEvidenceReadable ?? liveVerifier?.isEvidenceReadable;
+        const readEvTxt = options.readEvidenceText ?? liveVerifier?.readEvidenceText;
         const priorHardBreaker = Boolean(plan.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect");
         const tid = `${goal.id}:${wave.id}:${step.id}`, ep = Math.max(1, step.attemptCount);
         const rep: P.WorkerReportRecord = compact({ state: "ready" as const, summary: sum, deliverable: verified.deliverable, attachments: verified.assetId ? [mkStepAttachment(verified.assetId, step.id)] : undefined, at: now });
@@ -383,8 +430,14 @@ export async function reconcileGoalConvergenceOnStartup(
         const receipt = evaluateStepAcceptance({
           goal, plan, waveId: wave.id, step, attemptNumber: ep, usedSource: step.activeSource, state: "ready",
           summary: sum, deliverable: verified.deliverable, assetId: verified.assetId, explicitCriteria, pendingEffects: [],
-          isEvidenceReadable: options.isEvidenceReadable ?? autoVerifier?.isEvidenceReadable, readEvidenceText: options.readEvidenceText ?? autoVerifier?.readEvidenceText, now,
+          isEvidenceReadable: isEvRead, readEvidenceText: readEvTxt, evidenceTextById: liveVerifier?.evidenceTextById, evidenceTexts: liveVerifier?.evidenceTexts, now,
         });
+        const forgotten = forgottenForScope(personalDoc, goal.projectId ?? null);
+        const scanTexts = [sum, verified.deliverable, ...(verified.assetId ? [readEvTxt?.(verified.assetId)] : []), ...(liveVerifier?.evidenceTexts ?? [])];
+        if (forgotten.length && scanTexts.some((t) => Boolean(t && findMatchingForgottenTerm(t, forgotten)))) {
+          const gap = "启动对账发现证据包含用户已遗忘/撤销的内容，拒绝自动签发验收。";
+          receipt.verdict = "unverifiable"; receipt.summary = gap;
+        }
         step.latestReceipt = receipt;
         if (!priorHardBreaker && plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
         if (receipt.verdict === "accepted" && !priorHardBreaker) {
@@ -454,7 +507,7 @@ export function doesTextMatchGoalTarget(text: string, goal: Readonly<GoalRecord>
 export function hasExplicitGoalReconfirmIntent(text: string, goalId?: string, goal?: Readonly<GoalRecord>): boolean {
   const clean = text.trim();
   if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || GOAL_RECONFIRM_JOKE_RE.test(clean)) return false;
-  if (goalId && containsExactGoalId(clean, goalId) && (REL_APPROVE_VERB_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
+  if (goalId && containsExactGoalId(clean, goalId) && (REL_ADOPTION_APPROVE_RE.test(clean) || GOAL_RECONFIRM_ACTION_RE.test(clean))) return true;
   return GOAL_RECONFIRM_ACTION_RE.test(clean) && (GOAL_RECONFIRM_NOUN_RE.test(clean) || Boolean(goal && doesTextMatchGoalTarget(clean, goal)));
 }
 
@@ -470,9 +523,14 @@ export async function reconfirmRestoredGoalInTx(
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "目标记录不存在。");
   if (verifiedEntry.conversationId !== goal.conversationId) throw scheduleAuthorityDenied("禁止跨会话确认恢复旧备份后的历史目标。");
   if (!hasExplicitGoalReconfirmIntent(verifiedEntry.text, goal.id, goal)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或解冻该目标的正向确认意图，拒绝解冻。");
+  const explicitIds = extractExplicitWorkTargetIds(verifiedEntry.text);
+  const mentionsSelfId = containsExactGoalId(verifiedEntry.text, goal.id) || explicitIds.some((t) => explicitTokenMatchesGoalId(t, goal.id));
+  const mentionsForeignId = explicitIds.some((t) => !explicitTokenMatchesGoalId(t, goal.id));
+  if (explicitIds.length > 0 && (!mentionsSelfId || (mentionsForeignId && SINGLE_ONLY_MODIFIER_RE.test(verifiedEntry.text)))) {
+    throw new KuloHttpError(403, "confirm_target_mismatch", `用户确认消息明确指定了其他目标或任务 ID（${explicitIds.join(", ")}），拒绝串单恢复 '${goal.id}'。`);
+  }
   if (goal.status === "completed" || goal.status === "cancelled") throw new KuloHttpError(409, "goal_not_restorable", "已结束或已取消的 Goal 严禁通过恢复重确认复活。");
   const now = input.now ?? Date.now(), plan = doc.plans[goal.id];
-  autoCleanNotSentReservationsInDoc(doc, now, goal.id);
   if (hasPendingGoalExternalEffectInDoc(doc, goal.id)) throw new KuloHttpError(409, "external_effect_reconcile_required", "该目标仍存在未完成对账的外部写入步骤，请先完成外部对账。");
   const resolvedExtOnlyBreaker = Boolean(goal.backupFrozen && plan?.circuitBreaker?.triggerKind === "unknown_external_effect");
   if ((goal.status === "blocked" && !resolvedExtOnlyBreaker) || (plan?.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect")) {
@@ -490,9 +548,9 @@ export async function reconfirmRestoredGoalInTx(
   const frozenOrCyclePeers = convGoals.filter((g) => isCandidateFrozen(g) || Boolean(doc.reconfirmedGoalIds?.[g.id]));
   const allowBatchAll = isBatchReconfirmAllGoalsIntent(verifiedEntry.text);
   const matchedSelf = doesTextMatchGoalTarget(verifiedEntry.text, goal, frozenOrCyclePeers);
-  const matchedOther = frozenOrCyclePeers.some((o) => o.id !== goal.id && doesTextMatchGoalTarget(verifiedEntry.text, o, frozenOrCyclePeers));
+  const matchedOther = Object.values(continuityDoc.goals).some((o) => o.id !== goal.id && doesTextMatchGoalTarget(verifiedEntry.text, o, Object.values(continuityDoc.goals)));
   if (!allowBatchAll && matchedOther && (!matchedSelf || SINGLE_ONLY_MODIFIER_RE.test(verifiedEntry.text))) {
-    throw scheduleAuthorityDenied("用户确认消息指向其他冻结目标，拒绝串单恢复当前目标。");
+    throw new KuloHttpError(403, "confirm_target_mismatch", "用户确认消息指向其他目标，拒绝串单恢复当前目标。");
   }
   if (!allowBatchAll && frozenOrCyclePeers.length > 1 && !matchedSelf) {
     throw scheduleAuthorityDenied("存在多个备份冻结目标时，用户消息必须明确指定目标 ID、唯一标题或声明“恢复全部冻结目标”。");
@@ -524,28 +582,23 @@ export async function reconfirmRestoredGoalInTx(
     goalId: priorConsume?.goalId ?? goal.id, goalIds: [...new Set([...(priorConsume?.goalIds ?? []), goal.id])],
     allowBatchAll: Boolean(priorConsume?.allowBatchAll || allowBatchAll), freezeEpoch: recordedFreezeEpoch, restoredGeneration: goal.generation,
   };
-  const wakeMatchesGoal = (w: Readonly<PendingOwnerWakeRecord>) => w.targetKey === `goal:${goal.id}` || w.targetKey === goal.id;
-  const patchWakeForGoal = (w: FreezableWake, hitsGoal: boolean) => {
-    setWakeBackupFrozenFlag(w, false);
-    if (hitsGoal) {
-      w.authEpoch = goal.authEpoch;
-      if (w.backstageEvent) w.backstageEvent.authEpoch = goal.authEpoch;
-      if (w.wakeInstruction) w.wakeInstruction.authEpoch = goal.authEpoch;
-    }
+  const wakeMatchesGoal = (w: Readonly<PendingOwnerWakeRecord>): boolean => {
+    if ((!w.targetKind || w.targetKind === "goal") && (w.targetKey === `goal:${goal.id}` || w.targetKey === goal.id)) return true;
+    const cbM = /^checkback:(.+):([1-9]\d*)$/.exec(w.key);
+    return Boolean(cbM?.[1] && continuityDoc.checkBacks[cbM[1]]?.goalId === goal.id);
+  };
+  const patchWakeForGoal = (w: FreezableWake) => {
+    setWakeBackupFrozenFlag(w, false); w.authEpoch = goal.authEpoch;
+    if (w.backstageEvent) w.backstageEvent.authEpoch = goal.authEpoch;
+    if (w.wakeInstruction) w.wakeInstruction.authEpoch = goal.authEpoch;
   };
   handoffDoc.pendingWakes ??= {};
-  for (const lw of Object.values(handoffDoc.pendingWakes)) {
-    if (!lw || lw.status === "dispatched") continue;
-    const hitsGoal = wakeMatchesGoal(lw);
-    if (hitsGoal || (allowBatchAll && (!lw.topicId || lw.topicId === goal.topicId))) patchWakeForGoal(lw as FreezableWake, hitsGoal);
-  }
+  for (const lw of Object.values(handoffDoc.pendingWakes)) if (lw && lw.status !== "dispatched" && wakeMatchesGoal(lw)) patchWakeForGoal(lw as FreezableWake);
   if (doc.frozenPendingWakes) {
     for (const [wk, fw] of Object.entries(doc.frozenPendingWakes)) {
-      const hitsGoal = wakeMatchesGoal(fw);
-      if (!hitsGoal && !(allowBatchAll && (!fw.topicId || fw.topicId === goal.topicId))) continue;
+      if (!wakeMatchesGoal(fw)) continue;
       const rest = clone(fw) as FreezableWake; rest.status = "pending"; delete rest.dispatchLeaseId; delete rest.dispatchClaimedAt;
-      patchWakeForGoal(rest, hitsGoal);
-      handoffDoc.pendingWakes[wk] = rest; delete doc.frozenPendingWakes[wk];
+      patchWakeForGoal(rest); handoffDoc.pendingWakes[wk] = rest; delete doc.frozenPendingWakes[wk];
     }
     if (!Object.keys(doc.frozenPendingWakes).length) delete doc.frozenPendingWakes;
   }
@@ -553,7 +606,7 @@ export async function reconfirmRestoredGoalInTx(
   if (plan) {
     if (plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
     for (const w of plan.waves) if (w.status !== "completed") {
-      for (const s of w.waveSteps) if (s.status === "paused") s.status = s.reworkCount > 0 ? "rework_pending" : "pending";
+      for (const s of plan.waves[w.index]?.waveSteps ?? w.waveSteps) if (s.status === "paused") s.status = s.reworkCount > 0 ? "rework_pending" : "pending";
       w.status = "pending";
     }
     delete plan.backupFrozen; delete plan.pauseReason;
@@ -577,12 +630,22 @@ export async function reconfirmRestoredWakeInTx(
   tx: Tx, input: { wakeKey: string; confirmedByEntryId: number; now?: number },
 ): Promise<{ unfreezedWakeKeys: string[] }> {
   const verifiedEntry = await verifyForegroundUserEntryInTx(tx, undefined, input.confirmedByEntryId, "重确认恢复旧备份后的待派发唤醒");
-  if (!hasExplicitGoalReconfirmIntent(verifiedEntry.text)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或解冻待派发唤醒意图。");
+  const needle = input.wakeKey.trim();
+  if (!needle) throw new KuloHttpError(400, "invalid_wake_key", "wakeKey 不能为空。");
+  if (!hasExplicitGoalReconfirmIntent(verifiedEntry.text, needle)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或解冻待派发唤醒意图。");
+  const explicitIds = extractExplicitWorkTargetIds(verifiedEntry.text);
+  if (explicitIds.length > 0 && !explicitIds.some((id) => id.toLowerCase() === needle.toLowerCase() || needle.toLowerCase().startsWith(`${id.toLowerCase()}:`))) {
+    throw new KuloHttpError(403, "confirm_target_mismatch", `用户确认消息指定了其他目标（${explicitIds.join(", ")}），与待解冻唤醒 '${needle}' 不匹配。`);
+  }
   const [{ doc, continuityDoc }, handoffDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoffDoc);
   const minAfterEid = doc.frozenAfterEntryIdByConv?.[String(verifiedEntry.conversationId)] ?? 0;
   if (input.confirmedByEntryId <= minAfterEid) throw scheduleAuthorityDenied("唤醒恢复重确认必须使用备份冻结之后的新前台用户确认消息。");
-  const unfreezedWakeKeys: string[] = [], needle = input.wakeKey.trim();
+  const eidKey = String(input.confirmedByEntryId), priorWakeOrGoal = doc.consumedConfirmEntryIds?.[eidKey];
+  if (priorWakeOrGoal && priorWakeOrGoal !== `wake:${needle}`) {
+    throw scheduleAuthorityDenied("单条确认消息仅限一次性绑定消费，禁止复用同一条消息解冻其他唤醒或目标。");
+  }
+  const unfreezedWakeKeys: string[] = [];
   handoffDoc.pendingWakes ??= {};
   for (const [wk, fw] of Object.entries(doc.frozenPendingWakes ?? {})) {
     if (wk !== needle && fw.key !== needle && fw.targetKey !== needle) continue;
@@ -597,6 +660,7 @@ export async function reconfirmRestoredWakeInTx(
     }
   }
   if (!unfreezedWakeKeys.length) throw new KuloHttpError(404, "frozen_wake_not_found", "未找到匹配的备份冻结待派发唤醒。");
+  doc.consumedConfirmEntryIds ??= {}; doc.consumedConfirmEntryIds[eidKey] = `wake:${needle}`;
   if (doc.frozenPendingWakes && !Object.keys(doc.frozenPendingWakes).length) delete doc.frozenPendingWakes;
   handoffDoc.grantRevisionSeq = (handoffDoc.grantRevisionSeq ?? 0) + 1;
   clearGlobalBackupFreezeIfNoGoalsFrozen(doc, continuityDoc);
@@ -638,17 +702,11 @@ export function buildUnifiedMarkdownDiff(previous: string, next: string, fileLab
 }
 
 function extractDistinctiveProposalPhrases(p: Readonly<RelationshipEvolutionProposal>): string[] {
-  const rawLines = [
-    p.summary.trim(),
-    ...p.unifiedDiff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.replace(/^\+\s*(?:-\s*)?/, "").trim()),
-  ];
+  const rawLines = [p.summary.trim(), ...p.unifiedDiff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.replace(/^\+\s*(?:-\s*)?/, "").trim())];
   const phrases: string[] = [];
-  for (const line of rawLines) {
-    for (const seg of line.split(/[，,。；;：:\n\r]+/u)) {
-      const trimmed = seg.trim();
-      const core = trimmed.replace(REL_GENERIC_STOPWORDS_RE, "").replace(/[^\p{L}\p{N}]+/gu, "");
-      if (trimmed.length >= 4 && core.length >= 3) phrases.push(trimmed);
-    }
+  for (const line of rawLines) for (const seg of line.split(/[，,。；;：:\n\r]+/u)) {
+    const trimmed = seg.trim(), core = trimmed.replace(REL_GENERIC_STOPWORDS_RE, "").replace(/[^\p{L}\p{N}]+/gu, "");
+    if (trimmed.length >= 4 && core.length >= 3) phrases.push(trimmed);
   }
   return [...new Set(phrases)];
 }
@@ -657,12 +715,10 @@ export function hasExplicitRelationshipApprovalIntent(
   text: string, proposalId?: string, confirmToken?: string, proposal?: Readonly<RelationshipEvolutionProposal>,
 ): boolean {
   const clean = text.trim();
-  if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || !REL_APPROVE_VERB_RE.test(clean)) return false;
-  const hasCred = Boolean((proposalId && containsExactGoalId(clean, proposalId)) || (confirmToken && containsExactGoalId(clean, confirmToken)));
-  if (hasCred) return true;
+  if (!clean || REJECT_CONFIRM_RE.test(clean) || NEGATED_INTENT_RE.test(clean) || INTERROGATIVE_RE.test(clean) || REL_RECEIPT_OR_DEFER_RE.test(clean) || !REL_ADOPTION_APPROVE_RE.test(clean)) return false;
+  if ((proposalId && containsExactGoalId(clean, proposalId)) || (confirmToken && containsExactGoalId(clean, confirmToken))) return true;
   if (REL_NON_PROPOSAL_ARTIFACT_RE.test(clean) && !clean.toLowerCase().includes("relationship.md")) return false;
-  if (REL_EXPLICIT_TARGET_RE.test(clean)) return true;
-  return Boolean(proposal && extractDistinctiveProposalPhrases(proposal).some((ph) => clean.includes(ph)));
+  return REL_EXPLICIT_TARGET_RE.test(clean) || Boolean(proposal && extractDistinctiveProposalPhrases(proposal).some((ph) => clean.includes(ph)));
 }
 
 function assertRelationshipProposalTargetMatches(
@@ -742,15 +798,15 @@ export async function applyConfirmedRelationshipEvolution(
     const verified = await verifyForegroundUserEntryInTx(tx, input.conversationId, input.confirmedByEntryId, "确认应用 relationship.md 演进提案");
     const [doc, personalDoc] = await Promise.all([tx.doc(GoalConvergenceDoc), tx.doc(PersonalityDoc)]);
     ensureGoalConvergenceState(doc);
-    const prop = doc.relationshipProposals[input.proposalId];
-    if (!prop) throw new KuloHttpError(404, "relationship_proposal_not_found", "演进提案不存在。");
+    const prop = doc.relationshipProposals[input.proposalId]
+      ?? (input.confirmToken?.trim() ? Object.values(doc.relationshipProposals).find((p) => p.confirmToken === input.confirmToken!.trim()) : undefined);
+    if (!prop || (input.proposalId && prop.id !== input.proposalId)) throw new KuloHttpError(404, "relationship_proposal_not_found", "演进提案不存在。");
     if ((prop.status !== "pending_confirmation" && prop.status !== "applying") || !prop.confirmToken) {
       throw new KuloHttpError(409, "relationship_proposal_settled", "该演进提案已处理或一次性确认凭据已消费，不可重复应用。");
     }
     if (prop.conversationId !== input.conversationId) throw scheduleAuthorityDenied("禁止跨会话确认协作关系演进提案。");
     if (input.confirmedByEntryId <= (prop.minConfirmEntryId ?? prop.proposedByEntryId ?? 0)) throw scheduleAuthorityDenied("协作关系演进提案必须由提案展示之后的新一轮前台用户消息确认，严禁同回合自提自批。");
     if (!hasExplicitRelationshipApprovalIntent(verified.text, prop.id, prop.confirmToken, prop)) throw scheduleAuthorityDenied("用户消息未包含明确的协作关系修改批准意图，拒绝改写 relationship.md。");
-    assertRelationshipProposalTargetMatches(verified.text, prop, doc.relationshipProposals);
     const prevConsumedFor = doc.consumedRelationshipConfirmEntries?.[String(input.confirmedByEntryId)];
     if (prevConsumedFor && prevConsumedFor !== prop.id) throw scheduleAuthorityDenied("单条确认消息仅能绑定消费一项协作关系演进提案，禁止复用同一消息批量应用其他提案。");
     if (!input.confirmToken?.trim() || !input.expectedPayloadHash?.trim()) throw new KuloHttpError(403, "relationship_confirm_credentials_required", "确认应用协作关系演进提案必须提供非空的一次性 confirmToken 与 expectedPayloadHash。");
@@ -759,20 +815,27 @@ export async function applyConfirmedRelationshipEvolution(
       throw new KuloHttpError(409, "relationship_proposal_tampered", "提案内容、确认凭据或版本摘要已被篡改，拒绝写入 relationship.md。");
     }
     if (findMatchingForgottenTerm(prop.proposedContent, forgottenForScope(personalDoc, null, "relationship"))) throw new KuloHttpError(409, "forgotten_term_conflict", "提案包含用户已撤销遗忘的词条，拒绝写入 relationship.md。");
-    const targetSha = sha256Hex(prop.proposedContent);
-    if (prop.status === "applying" && prop.targetSha256 === targetSha && liveDisk.exists && liveDisk.version.sha256 === targetSha) {
-      delete prop.confirmToken; delete prop.applyingByEntryId;
-      doc.consumedRelationshipConfirmEntries ??= {}; doc.consumedRelationshipConfirmEntries[String(input.confirmedByEntryId)] = prop.id;
-      Object.assign(prop, { status: "applied" as const, confirmedByEntryId: input.confirmedByEntryId, appliedAt: now, updatedAt: now });
-      personalDoc.relationshipStatus.lastUpdatedAt = now;
-      bumpEpochInMemory(doc);
-      const recoveredSaved: IdentitySaved = prop.lastSavedReceipt ?? {
-        file: "relationship.md", version: liveDisk.version, backupId: liveDisk.lastBackup?.backupId ?? null,
-        unchanged: false, metadata: { operation: "save", summary: prop.summary, savedAt: new Date(now).toISOString(), restoredMissing: false },
-      };
-      return { recovered: true as const, proposal: clone(prop), saved: recoveredSaved };
-    }
+    const targetSha = prop.targetSha256 ?? sha256Hex(prop.proposedContent);
     const expSha = prop.expectedRelationshipSha256 !== undefined ? prop.expectedRelationshipSha256 : prop.expectedSha256;
+    // Recover an in-flight `applying` proposal BEFORE running `pending_confirmation` multi-proposal target disambiguation (P3-06 #3)!
+    if (prop.status === "applying" && (prop.applyingByEntryId === input.confirmedByEntryId || prop.confirmedByEntryId === input.confirmedByEntryId)) {
+      if (liveDisk.exists && liveDisk.version.sha256 === targetSha) {
+        delete prop.confirmToken; delete prop.applyingByEntryId;
+        doc.consumedRelationshipConfirmEntries ??= {}; doc.consumedRelationshipConfirmEntries[String(input.confirmedByEntryId)] = prop.id;
+        Object.assign(prop, { status: "applied" as const, confirmedByEntryId: input.confirmedByEntryId, appliedAt: now, updatedAt: now });
+        personalDoc.relationshipStatus.lastUpdatedAt = now;
+        bumpEpochInMemory(doc);
+        const recoveredSaved: IdentitySaved = prop.lastSavedReceipt ?? {
+          file: "relationship.md", version: liveDisk.version, backupId: liveDisk.lastBackup?.backupId ?? null,
+          unchanged: false, metadata: { operation: "save", summary: prop.summary, savedAt: new Date(now).toISOString(), restoredMissing: false },
+        };
+        return { recovered: true as const, proposal: clone(prop), saved: recoveredSaved };
+      }
+      if (liveDisk.version.sha256 !== expSha) throw new KuloHttpError(409, "relationship_version_conflict", "磁盘 relationship.md 当前内容已变化（SHA-256 不匹配），请基于最新版本重新生成提案。");
+      prop.targetSha256 = targetSha; prop.updatedAt = now; bumpEpochInMemory(doc);
+      return { recovered: false as const, proposal: clone(prop) };
+    }
+    assertRelationshipProposalTargetMatches(verified.text, prop, doc.relationshipProposals);
     if (liveDisk.version.sha256 !== expSha) throw new KuloHttpError(409, "relationship_version_conflict", "磁盘 relationship.md 当前内容已变化（SHA-256 不匹配），请基于最新版本重新生成提案。");
     Object.assign(prop, { status: "applying" as const, targetSha256: targetSha, renderedTargetContent: prop.proposedContent, applyingByEntryId: input.confirmedByEntryId, updatedAt: now });
     bumpEpochInMemory(doc);

@@ -671,12 +671,13 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     if (asstSnap?.mutedApps?.some((m) => m.toLowerCase() === low || m.toLowerCase() === base)) return false;
     if (base === "lark") {
       if (!asstSnap?.lark?.enabled || !isAssistantAppActive(asstSnap, clean)) return false;
-      const profiles = asstSnap.lark.selectedProfiles;
-      if (Array.isArray(profiles)) {
-        if (clean.length > 5 && clean[4] === ":") return profiles.includes(clean.slice(5));
-        return profiles.length > 0;
+      const requestedProfile = clean.length > 5 && clean[4] === ":" ? clean.slice(5).trim() : undefined;
+      if (clean.length >= 5 && clean[4] === ":" && !requestedProfile) return false;
+      const persistedSelected = asstSnap.lark.selectedProfiles;
+      if (Array.isArray(persistedSelected) && persistedSelected.length > 0 && requestedProfile && !persistedSelected.includes(requestedProfile)) {
+        return false;
       }
-      return true;
+      return larkConnector.isProfileLive(requestedProfile);
     }
     if (base === "spark" || base === "spark-mail") {
       if (!isAssistantAppActive(asstSnap, "spark")) return false;

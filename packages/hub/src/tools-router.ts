@@ -611,29 +611,21 @@ export function createOrchestratorToolsExtension(
         userEntryId = Number(turnInfo.entry.id);
       }
       const parsedSha = a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256;
-      const expectedDirRev = a.expected_directory_revision as number;
-      const matchedLeaseRev = poppedLease && userEntryId !== undefined
-        && poppedLease.userEntryId === userEntryId
-        && poppedLease.directoryRevision === expectedDirRev
-        && poppedLease.sha256 === parsedSha
-        ? poppedLease.preferencesRevision
-        : undefined;
+        const expectedDirRev = a.expected_directory_revision as number;
+      const matchedLeaseRev = poppedLease && userEntryId !== undefined && poppedLease.userEntryId === userEntryId
+        && poppedLease.directoryRevision === expectedDirRev && poppedLease.sha256 === parsedSha
+        ? poppedLease.preferencesRevision : undefined;
       const expectedPreferencesRevision = a.expected_preferences_revision ?? matchedLeaseRev;
       const expected: P.IdentityVersion = {
-        directoryRevision: expectedDirRev,
-        sha256: parsedSha,
+        directoryRevision: expectedDirRev, sha256: parsedSha,
         ...(expectedPreferencesRevision !== undefined ? { preferencesRevision: expectedPreferencesRevision } : {}),
       };
       const req = compact({
         action: act, expected, expectedPreferencesRevision, content: a.content, backupId: a.backup_id?.trim(),
         summary: a.summary, commandId: a.command_id?.trim() || undefined, conversationId: cid, userEntryId,
       });
-      if (typeof ctl.writeProactivePreferences === "function") {
-        return ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
-      }
-      if (!harness || !ctl.identityFiles) {
-        return H.rawToolResult(H.toolErrorResult("主动提醒偏好存储未初始化。"));
-      }
+      if (typeof ctl.writeProactivePreferences === "function") return ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
+      if (!harness || !ctl.identityFiles) return H.rawToolResult(H.toolErrorResult("主动提醒偏好存储未初始化。"));
       return mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
     },
   });
@@ -684,13 +676,14 @@ export function createOrchestratorToolsExtension(
       + "Work Continuity Goals, one-shot CheckBacks, unified Agenda, backstage review configuration, proactive why traces, Goal convergence waves, "
       + "restored backup goal reconfirmation, and confirmed relationship.md evolution ('agenda' | 'create_goal' | "
       + "'schedule_check_back' | 'control_check_back' | 'configure_backstage' | 'explain_proactive_why' | 'create_wave_plan' | "
-      + "'advance_wave_step' | 'reconfirm_restored_goal' | 'propose_relationship_evolution' | 'confirm_relationship_evolution'). "
-      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 幕后审议授权 提醒原因 多波次收敛 备份恢复确认 协作关系演进 goal check_back agenda wave why relationship backstage",
+      + "'advance_wave_step' | 'reconfirm_restored_goal' | 'reconfirm_restored_wake' | 'cancel_frozen_wake' | 'propose_relationship_evolution' | 'confirm_relationship_evolution'). "
+      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 幕后审议授权 提醒原因 多波次收敛 备份恢复确认 冻结唤醒清理 协作关系演进 goal check_back agenda wave why relationship backstage",
     parameters: toolObj({
       action: strEnum([
         "search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back",
         "configure_backstage", "explain_proactive_why", "create_wave_plan", "advance_wave_step",
-        "reconfirm_restored_goal", "propose_relationship_evolution", "confirm_relationship_evolution",
+        "reconfirm_restored_goal", "reconfirm_restored_wake", "cancel_frozen_wake",
+        "propose_relationship_evolution", "confirm_relationship_evolution",
       ] as const),
       query: optStr("Search query."), include_archived: optBool("Include archived boards."),
       board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
@@ -720,6 +713,11 @@ export function createOrchestratorToolsExtension(
       wave_id: optStr("Wave ID for advance_wave_step."), step_id: optStr("Step ID for advance_wave_step."),
       fallback_source: optStr("Authorized fallback source for advance_wave_step."),
       external_effect_key: optStr("External effect key for advance_wave_step."),
+      expected_effect_kind: optStr("Expected external effect action kind (e.g. 'lark.append')."),
+      expected_canonical_target: optStr("Expected external canonical target (e.g. 'lark:doc-1')."),
+      expected_operation_digest: optStr("Expected external operation digest."),
+      wake_key: optStr("Frozen wake key or targetKey for reconfirm_restored_wake / cancel_frozen_wake."),
+      cancel_wake: optBool("Cancel frozen wake when calling reconfirm_restored_goal with wake_key."),
       evidence_ids: optStrArr("Persisted ledger/ticket evidence IDs for Hub verification in advance_wave_step."),
       asset_ids: optStrArr("Managed upload asset IDs for Hub verification in advance_wave_step."),
       facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
@@ -733,6 +731,7 @@ export function createOrchestratorToolsExtension(
       if (
         a.action === "configure_backstage" || a.action === "explain_proactive_why" || a.action === "create_wave_plan"
         || a.action === "advance_wave_step" || a.action === "reconfirm_restored_goal"
+        || a.action === "reconfirm_restored_wake" || a.action === "cancel_frozen_wake"
         || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
       ) {
         if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
@@ -754,10 +753,14 @@ export function createOrchestratorToolsExtension(
           publicationRef: a.publication_ref?.trim() || undefined, topicId: a.topic_id?.trim() || undefined,
           projectId: a.project_id === "null" ? null : a.project_id?.trim() || undefined,
           goalId: a.goal_id?.trim() || undefined, ticketId: a.ticket_id?.trim() || undefined,
+          wakeKey: a.wake_key?.trim() || undefined, cancel: a.cancel_wake,
           authorizedSources: a.authorized_sources,
           waves: parseJsonField<SuperagentToolInput["waves"]>(a.waves_json, "waves_json"),
           waveId: a.wave_id?.trim() || undefined, stepId: a.step_id?.trim() || undefined,
           fallbackSource: a.fallback_source?.trim() || undefined, externalEffectKey: a.external_effect_key?.trim() || undefined,
+          expectedEffectKind: a.expected_effect_kind?.trim() || undefined,
+          expectedCanonicalTarget: a.expected_canonical_target?.trim() || undefined,
+          expectedOperationDigest: a.expected_operation_digest?.trim() || undefined,
           evidenceIds: a.evidence_ids, assetIds: a.asset_ids,
           resumeCheckBackDueAt: dueAt,
           facts: parseJsonField<SuperagentToolInput["facts"]>(a.facts_json, "facts_json"),

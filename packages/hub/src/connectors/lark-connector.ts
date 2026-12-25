@@ -474,6 +474,15 @@ export class LarkConnectorService {
     return compact({ enabled: cfg.enabled, cliAvailable, profiles, selectedProfiles, lastSyncAt: this.#lastSyncAt, error: this.#lastError });
   }
 
+  async isProfileLive(profileId?: string): Promise<boolean> {
+    if (this.#closed) return false;
+    const snap = await this.status();
+    if (!snap.enabled || !snap.cliAvailable || !snap.selectedProfiles?.length) return false;
+    const readyByName = new Map(snap.profiles.map((p) => [p.name, Boolean(p.ready)]));
+    if (profileId?.trim()) return snap.selectedProfiles.includes(profileId.trim()) && readyByName.get(profileId.trim()) === true;
+    return snap.selectedProfiles.some((name) => readyByName.get(name) === true);
+  }
+
   async configure(input: { enabled?: boolean; selectedProfiles?: string[] }): Promise<LarkConnectorSnapshot> {
     const prev = await this.#host.persistedConfig();
     const selectedProfiles = input.selectedProfiles

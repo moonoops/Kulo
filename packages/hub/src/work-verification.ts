@@ -9,13 +9,7 @@ import {
 } from "./work-verification-metrics.js";
 export { sanitizeBenignZeroFailureTokens };
 
-export type VerificationContentSourceKind =
-  | "user_entry"
-  | "hub_grant"
-  | "worker_report"
-  | "worker_output"
-  | "web_content"
-  | "external_message";
+export type VerificationContentSourceKind = "user_entry" | "hub_grant" | "worker_report" | "worker_output" | "web_content" | "external_message";
 
 type EvidenceRefKind = "grant" | "run" | "report" | "asset" | "overflow" | "staged" | "criterion";
 
@@ -52,7 +46,7 @@ const ACCEPTANCE_REQUIRES_TEST_RE =
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查)|\b(?:no|without|skip)\s+(?:unit\s+)?tests?\b/iu;
 const POSITIVE_TEST_EVIDENCE_RE =
-  /(?:单元测试|集成测试|回归测试|端到端测试|测试用例|测试|单测|断言|类型检查)(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|断言|类型检查)(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|tests?|specs?)\b(?!\s+(?:files?|suites?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?|assertions?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
+  /(?:单元测试|集成测试|回归测试|端到端测试|测试用例|测试|单测|断言|类型检查|代码检查|静态检查)(?!文件|套件)[^，。；\n未不没无非尚暂缺少待零]{0,28}?(?:通过|全绿|无报错)|(?:通过|跑通)(?:了)?[^，。；\n未不没无非尚暂缺少待零]{0,16}?(?:全部|所有|相关)?(?:单元测试|集成测试|回归测试|测试用例|测试|单测|断言|类型检查|代码检查)(?!文件|套件)|[1-9]\d*\s*(?:个|条|项)\s*(?:[\p{Script=Han}]{0,6})?(?:测试|单测|用例|断言)(?!文件|套件)(?:全部|均)?通过|\b(?:vitest|jest|pytest|mocha|typecheck|tsc|eslint|biome|lint|tests?|specs?)\b(?!\s+(?:files?|suites?)\b)[^.;\n]{0,56}?\b(?:pass(?:ed|ing)?|all\s+green|succeeded|clean|0\s+errors?|exit(?:\s+code)?\s*[:=]?\s*0)\b|\b[1-9]\d*\s+(?:(?:tests?|specs?|assertions?)\s+)?passed\b|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+/iu;
 
 const ACCEPTANCE_REQUIRES_BUILD_RE =
   /(?:(?:必须|需|需要|应当|应|确保)?(?:通过|跑通|完成|执行|运行)[^，。；\n]{0,10}?(?:全部|全量|项目|生产)?(?:构建|编译|打包)|(?:构建|编译|打包)[^，。；\n]{0,12}?(?:必须|需|需要|应当|应|全部|均)?(?:通过|成功|无报错|正常|完成|证据|结果|日志)|\b(?:pass|run|complete)\s+(?:the\s+)?build\b|\bbuild\s+(?:must\s+|should\s+)?(?:pass(?:ing|ed)?|succeed(?:s|ed)?|complete|clean)\b|\b(?:pnpm|npm|yarn|cargo)\s+(?:run\s+)?build\b)/iu;
@@ -350,25 +344,16 @@ export function buildUnverifiedExitReport(
 }
 
 export interface RequiredVerificationCriterionInput {
-  id: string;
-  result?: P.VerificationCriterionStatus;
-  evidenceRefs?: readonly string[];
-  trustLevel?: P.VerificationEvidenceTrust;
-  gap?: string;
+  id: string; result?: P.VerificationCriterionStatus; evidenceRefs?: readonly string[];
+  trustLevel?: P.VerificationEvidenceTrust; gap?: string;
 }
 
 export interface EvaluateWorkVerificationInput {
-  ticket: Readonly<P.TicketRecord>;
-  report?: Readonly<P.WorkerReportRecord>;
-  authorizationCurrent: boolean;
-  hasPendingWorkspaceApply?: boolean;
-  fileDeliveryFailed?: boolean;
-  diffError?: string;
-  isEvidenceReadable?: (assetId: string) => boolean;
-  readEvidenceText?: (assetId: string) => string | undefined;
-  requiredCriteria?: readonly RequiredVerificationCriterionInput[];
-  pendingEffects?: readonly string[];
-  now?: number;
+  ticket: Readonly<P.TicketRecord>; report?: Readonly<P.WorkerReportRecord>; authorizationCurrent: boolean;
+  hasPendingWorkspaceApply?: boolean; fileDeliveryFailed?: boolean; diffError?: string;
+  isEvidenceReadable?: (assetId: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
+  extraVerifiedTexts?: readonly string[];
+  requiredCriteria?: readonly RequiredVerificationCriterionInput[]; pendingEffects?: readonly string[]; now?: number;
 }
 
 function isGrantCriterionId(id: string): boolean {
@@ -383,12 +368,7 @@ export function isReservedBuiltinCriterionId(id: string): boolean {
     || clean.startsWith("acceptance:");
 }
 
-function grantCriterion(
-  id: string,
-  result: P.VerificationCriterionStatus,
-  evidenceRefs: string[],
-  gap?: string,
-): P.VerificationCriterionResult {
+function grantCriterion(id: string, result: P.VerificationCriterionStatus, evidenceRefs: string[], gap?: string): P.VerificationCriterionResult {
   return compact({ id, result, evidenceRefs, trustLevel: "authorization_capable" as const, gap });
 }
 
@@ -410,13 +390,8 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
 
   const plan = ticket.schedule?.plan;
   const authValid = Boolean(
-    input.authorizationCurrent
-    && ticket.status !== "stopped"
-    && ticket.status !== "closed"
-    && ticket.schedule?.deletedAt === undefined
-    && !plan?.cancelledAt
-    && !plan?.pauseReason
-    && !plan?.stopRequestedAt,
+    input.authorizationCurrent && ticket.status !== "stopped" && ticket.status !== "closed"
+    && ticket.schedule?.deletedAt === undefined && !plan?.cancelledAt && !plan?.pauseReason && !plan?.stopRequestedAt,
   );
 
   const criteria: P.VerificationCriterionResult[] = [
@@ -468,7 +443,7 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
 
   // Never accept an attachment based on filename/extension alone (MF-06).
   // Only substantive verified content in the report or readable text attachment counts.
-  const scrubbedCombined = stripHistoricalResolvedClauses(combinedText);
+  const scrubbedCombined = stripHistoricalResolvedClauses([combinedText, ...(input.extraVerifiedTexts ?? [])].filter(Boolean).join("\n"));
   const attEvidenceTexts: Array<{ id: string; scrubbed: string }> = [];
   for (const att of report?.attachments ?? []) {
     const rawTxt = input.readEvidenceText?.(att.id)?.trim();
@@ -855,4 +830,48 @@ export function matchesCurrentDeliverableContent(replyText: string | undefined, 
  */
 export function doesReplyReferenceTicket(replyText: string | undefined, t: Readonly<P.TicketRecord>): boolean {
   return containsExactTicketId(replyText, t.id) || matchesCurrentDeliverableContent(replyText, t);
+}
+
+const CRIT_ID_STOPWORDS = new Set(["crit", "criterion", "criteria", "req", "required", "check", "chk", "step", "wave", "item", "goal", "task", "plan", "must", "should", "need", "pass", "passed", "passing", "verify", "verified", "verification", "real", "true", "done", "ready", "complete", "completed", "evidence", "result", "results", "output", "status", "the", "and", "for", "with", "from", "into", "all", "any", "xfer", "ext", "err", "enospc"]);
+const CRIT_TEST_TOKENS = new Set(["unit", "e2e", "integration", "regression", "test", "tests", "spec", "specs", "vitest", "jest", "pytest", "mocha", "typecheck", "tsc", "eslint", "biome", "lint"]);
+const CRIT_BUILD_TOKENS = new Set(["build", "builds", "compile", "compilation", "bundle"]);
+const CRIT_SYNONYMS: Record<string, readonly string[]> = { lark: ["飞书"], github: ["提交", "仓库", "镜像", "commit", "repo"], runbook: ["手册", "运维"], synth: ["汇总", "复盘", "报告"], synthesis: ["汇总", "复盘", "报告"], arch: ["归档"], archive: ["归档"], spark: ["邮件"], mail: ["邮件"], db: ["数据库"], database: ["数据库"], doc: ["文档", "手册"], docs: ["文档", "手册"], log: ["日志"], logs: ["日志"], audit: ["审计", "核查"], pay: ["支付"], payment: ["支付"], billing: ["账单", "计费", "结算"], auth: ["鉴权", "授权"], deploy: ["发布", "发版"], release: ["发布", "发版"], canary: ["金丝雀", "压测", "切流"], perf: ["延迟", "压测", "性能"], latency: ["延迟"], rollback: ["回滚"] };
+const OFF_TOPIC_NOISE_RE = /(?:午餐|午饭|早餐|早饭|晚餐|晚饭|食堂|下午茶|奶茶|拼单|点餐|外卖|今天天气)/u;
+
+export function verifyCustomCriterionEvidence(
+  criterionId: string, criterionDescription: string | undefined, evidenceTexts: readonly string[],
+  hints?: { stepTitle?: string; goalSummary?: string; usedSource?: string },
+): { status: "passed" | "failed" | "unverifiable"; gap?: string } {
+  const rawCorpus = evidenceTexts.map((t) => t.trim()).filter(Boolean).join("\n");
+  if (!rawCorpus) return { status: "unverifiable", gap: `必需验收项 ${criterionId} 缺少可读证据文本。` };
+  const scrubbed = stripHistoricalResolvedClauses(rawCorpus), spec = `${criterionId} ${criterionDescription ?? ""}`.trim();
+  const isTestSpec = (/\b(?:unit[-_ ]?tests?|e2e[-_ ]?tests?|integration[-_ ]?tests?|regression[-_ ]?tests?|tests?|specs?|vitest|jest|pytest|mocha|typecheck|tsc|eslint|biome|lint)\b|(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试|单测|用例|断言|类型检查|代码检查)/iu.test(spec)) && !ACCEPTANCE_NEGATED_TEST_RE.test(spec);
+  if (isTestSpec) {
+    if (hasFailedTestEvidence(scrubbed)) return { status: "failed", gap: `验收项 ${criterionId} 关联证据包含失败测试或错误计数。` };
+    if (!hasVerifiedTestEvidence(scrubbed, criterionDescription || criterionId)) return { status: "unverifiable", gap: `验收项 ${criterionId} 要求测试或代码检查通过，但证据未包含真实通过结果。` };
+  }
+  const isBuildSpec = (/\b(?:build|compile|compilation|bundle)\b|(?:构建|编译|打包)/iu.test(spec)) && !ACCEPTANCE_NEGATED_BUILD_RE.test(spec);
+  if (isBuildSpec) {
+    if (hasFailedBuildEvidence(scrubbed)) return { status: "failed", gap: `验收项 ${criterionId} 关联证据显示构建失败。` };
+    if (!hasVerifiedBuildEvidence(scrubbed, criterionDescription || criterionId)) return { status: "unverifiable", gap: `验收项 ${criterionId} 要求构建或编译通过，但证据缺少真实构建成功结果。` };
+  }
+  if ((/\b(?:before[-_ ]and[-_ ]after|comparison)\b|(?:前后对比|前后差异|对比报告|对比分析)/iu.test(spec)) && !hasVerifiedComparisonEvidence(scrubbed, criterionDescription || criterionId)) {
+    return { status: "unverifiable", gap: `验收项 ${criterionId} 要求对比分析证据，但证据未见实质对比结论。` };
+  }
+  if (OFF_TOPIC_NOISE_RE.test(rawCorpus) && !OFF_TOPIC_NOISE_RE.test(`${spec} ${hints?.stepTitle ?? ""} ${hints?.goalSummary ?? ""}`)) {
+    return { status: "unverifiable", gap: `验收项 ${criterionId} 引用的证据内容与任务目标无关。` };
+  }
+  const ascii = [...new Set((spec.toLowerCase().match(/[a-z][a-z0-9]{2,}/g) ?? []).filter((t) => !CRIT_ID_STOPWORDS.has(t) && !/^p30\d$/.test(t) && !(isTestSpec && CRIT_TEST_TOKENS.has(t)) && !(isBuildSpec && CRIT_BUILD_TOKENS.has(t))))];
+  let cjkClean = spec.replace(GENERIC_DELIVERABLE_BOILERPLATE_RE, " ").replace(/(?:必须|需要|应当|应该|确保|务必|可验证|已验证|标准|条件|要求|提供|包含|附带|记录|内容|事项|步骤|波次|全部|所有)/gu, " ");
+  if (isTestSpec) cjkClean = cjkClean.replace(/(?:单元测试|集成测试|回归测试|端到端测试|验收测试|测试|单测|用例|断言|类型检查|代码检查)/gu, " ");
+  if (isBuildSpec) cjkClean = cjkClean.replace(/(?:构建|编译|打包)/gu, " ");
+  const cjk: string[] = [];
+  for (const run of cjkClean.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    if (run.length <= 3) cjk.push(run);
+    else for (let i = 0; i <= run.length - 2; i++) cjk.push(run.slice(i, i + 2));
+  }
+  if (!ascii.length && !cjk.length) return { status: "passed" };
+  const hay = `${rawCorpus}\n${hints?.usedSource ?? ""}`.toLowerCase();
+  const matched = ascii.some((t) => hay.includes(t) || (CRIT_SYNONYMS[t]?.some((syn) => hay.includes(syn)) ?? false)) || cjk.some((t) => hay.includes(t));
+  return matched ? { status: "passed" } : { status: "unverifiable", gap: `验收项 ${criterionId} 与证据内容缺少领域词对应支撑。` };
 }
