@@ -12,12 +12,18 @@ const fileLabel = (file: IdentityFile) => file === "identity-agreement.md"
   ? tr("身份约定", "Identity agreement")
   : file === "proactive-preferences.md" ? tr("主动提醒偏好", "Proactive preferences") : tr("协作关系", "Collaboration");
 
+const cloneIdentityVersion = (v: IdentityVersion): IdentityVersion =>
+  v.preferencesRevision !== undefined
+    ? { directoryRevision: v.directoryRevision, sha256: v.sha256, preferencesRevision: v.preferencesRevision }
+    : { directoryRevision: v.directoryRevision, sha256: v.sha256 };
+
 interface IdentityReviewState {
   open: boolean; file: IdentityFile; before: string; after: string;
   removes?: boolean; rollback?: boolean; backupId?: string; expected?: IdentityVersion; summary?: string;
 }
 export const createIdentitySaveReview = (read: IdentityRead, content: string): IdentityReviewState => ({
-  open: true, file: read.file, before: read.exists || read.file === "identity-agreement.md" ? read.content : "", after: content, expected: read.version,
+  open: true, file: read.file, before: read.exists || read.file === "identity-agreement.md" ? read.content : "",
+  after: content, expected: cloneIdentityVersion(read.version),
 });
 
 export function ReviewDiffView({ value, other, added }: { value: string; other: string; added?: boolean }) {
@@ -205,9 +211,9 @@ export function IdentityDocumentEditor({
     if (!st.read || !st.review || blocked || st.conflict) return;
     const { read, review } = st;
     void runBusy(async () => {
-      const expected = review.expected ?? read.version;
+      const expected = cloneIdentityVersion(review.expected ?? read.version);
       if (review.backupId) {
-        if (directSave) await kuloRest.rollbackRelationship({ expected, backupId: review.backupId, summary });
+        if (directSave && file === "relationship.md") await kuloRest.rollbackRelationship({ expected, backupId: review.backupId, summary });
         else await kuloRest.rollbackIdentityFile({ file, expected, backupId: review.backupId, summary, dualSignConfirmed: true });
       } else await kuloRest.saveIdentityFile({ file, expected, content: review.after, summary, dualSignConfirmed: true });
       await finishSave(review.backupId ? tr("已恢复备份", "Backup restored") : tr("已保存", "Saved"), true);
@@ -217,7 +223,16 @@ export function IdentityDocumentEditor({
     if (!st.read || blocked || st.conflict || tooLarge) return;
     const { read, content } = st;
     void runBusy(async () => {
-      await kuloRest.saveRelationship({ expected: read.version, content, summary: tr("修订协作关系", "Update collaboration") });
+      const expected = cloneIdentityVersion(read.version);
+      if (file === "relationship.md") {
+        await kuloRest.saveRelationship({ expected, content, summary: tr("修订协作关系", "Update collaboration") });
+      } else {
+        await kuloRest.saveIdentityFile({
+          file, expected, content,
+          summary: tr(`更新 ${fileLabel(file)}`, `Update ${fileLabel(file)}`),
+          dualSignConfirmed: true,
+        });
+      }
       await finishSave(tr("已保存", "Saved"));
     }, tr("保存失败", "Save failed"), (err) => (err instanceof Error ? err.message : tr("保存失败", "Save failed")));
   };

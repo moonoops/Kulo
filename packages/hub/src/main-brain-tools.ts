@@ -27,7 +27,7 @@ import {
   buildBoundPendingAction, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
   resolveLarkProfileAccountId, type AssistantWatchRuleHost,
 } from "./tools-assistant.js";
-import { ensureWorkContinuityState, WorkContinuityDoc } from "./work-continuity-doc.js";
+import { buildProactivePreferencesIdempotencyKeys, ensureWorkContinuityState, WorkContinuityDoc } from "./work-continuity-doc.js";
 
 export { ROOT_SCHEDULE_PLAN_GATE };
 
@@ -696,11 +696,10 @@ export function createGuardedMainBrainScheduleDeps(
       if (!req.conversationId || !req.sourceEntryId || req.sourceEntryId <= 0) {
         throw scheduleAuthorityDenied("主动提醒偏好写入必须绑定当前 Kulo 主会话的真实用户消息条目。");
       }
-      const opHash = createHash("sha256")
-        .update(JSON.stringify([req.action ?? "write", req.content ?? null, req.backupId ?? null]))
-        .digest("hex")
-        .slice(0, 24);
-      const commandId = req.commandId ?? `mb-prefs:${req.sourceEntryId}:${opHash}`;
+      const act: "write" | "rollback" = req.action ?? "write";
+      const { opDigest, idempKey, cmdKey } = buildProactivePreferencesIdempotencyKeys({
+        userEntryId: req.sourceEntryId, action: act, content: req.content, backupId: req.backupId, commandId: req.commandId,
+      });
       const preCheck = await harness.commit(async (tx) => {
         const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
         ensureWorkContinuityState(cont);
@@ -716,27 +715,40 @@ export function createGuardedMainBrainScheduleDeps(
         if (!hasExplicitProactivePreferenceWriteIntent(userText)) {
           throw scheduleAuthorityDenied("当前用户消息未包含明确的提醒或免打扰偏好修改意图，禁止顺手改写偏好。");
         }
-        return { currentRev: cont.proactivePreferencesRevision ?? 0, idempotentRev: cont.proactivePreferencesCommands?.[commandId] };
+        if (cmdKey && cont.proactivePreferencesCommandDigests?.[cmdKey] && cont.proactivePreferencesCommandDigests[cmdKey] !== opDigest) {
+          throw new KuloHttpError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+        }
+        const idempotentRev = cont.proactivePreferencesCommands?.[idempKey]
+          ?? (cmdKey ? cont.proactivePreferencesCommands?.[cmdKey] : undefined);
+        return { currentRev: cont.proactivePreferencesRevision ?? 0, idempotentRev };
       }, BACKGROUND_CONTEXT);
 
+      const observedRev = (req.turnToken ? observedPrefsRevByTurn.get(req.turnToken) : undefined)
+        ?? observedPrefsRevByTurn.get(`entry:${req.conversationId}:${req.sourceEntryId}`);
+      const effectiveExpectedRev = req.expectedPreferencesRevision ?? req.expected?.preferencesRevision ?? observedRev;
       if (preCheck.idempotentRev === undefined) {
-        const observedRev = (req.turnToken ? observedPrefsRevByTurn.get(req.turnToken) : undefined)
-          ?? observedPrefsRevByTurn.get(`entry:${req.conversationId}:${req.sourceEntryId}`);
-        if (req.expectedPreferencesRevision !== undefined) {
-          if (req.expectedPreferencesRevision !== preCheck.currentRev) {
+        if (effectiveExpectedRev !== undefined) {
+          if (effectiveExpectedRev !== preCheck.currentRev) {
             throw new KuloHttpError(
               409, "identityConflict",
-              `主动提醒偏好单调版本冲突（expected=${req.expectedPreferencesRevision}, actual=${preCheck.currentRev}），请先重新执行 prefs_read。`,
+              `主动提醒偏好单调版本冲突（expected=${effectiveExpectedRev}, actual=${preCheck.currentRev}），请先重新执行 prefs_read。`,
             );
           }
-        } else if (preCheck.currentRev > 0 && observedRev !== preCheck.currentRev) {
+        } else if (preCheck.currentRev > 0) {
           throw new KuloHttpError(
             409, "identityConflict",
             `主动提醒偏好版本已演进至 revision=${preCheck.currentRev}，旧快照写请求已被拒绝，请先重新执行 prefs_read。`,
           );
         }
       }
-      const out = await schedule.writeProactivePreferences!({ ...req, commandId });
+      const expectedWithRev: IdentityVersion | undefined = req.expected && effectiveExpectedRev !== undefined
+        ? { ...req.expected, preferencesRevision: effectiveExpectedRev }
+        : req.expected;
+      const out = await schedule.writeProactivePreferences!({
+        ...req,
+        ...(expectedWithRev ? { expected: expectedWithRev } : {}),
+        ...(effectiveExpectedRev !== undefined ? { expectedPreferencesRevision: effectiveExpectedRev } : {}),
+      });
       const nextRev = isRecord(out) && typeof out.proactivePreferencesRevision === "number"
         ? out.proactivePreferencesRevision
         : preCheck.currentRev + 1;

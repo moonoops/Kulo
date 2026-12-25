@@ -1,0 +1,631 @@
+import { createHash, randomUUID } from "node:crypto";
+import * as P from "@kulo/protocol";
+import type { AssistantWatchRule, TicketRecord } from "@kulo/protocol";
+import type { AssistantDurableState } from "./assistant-state.js";
+import { KuloHttpError } from "./core/errors.js";
+import { compact } from "./core/validation.js";
+import { watchSources } from "./ongoing-plan.js";
+import type { StoredCheckin } from "./recurring-calendar.js";
+import {
+  canInspectScheduleTarget, evaluateCrossAgentWorkAuthority, resolveScheduleCallerFromState,
+  scheduleAuthorityDenied, type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
+} from "./schedule-authority.js";
+import { isTicketUnfinished, type KuloDurableState } from "./state.js";
+
+export interface GoalAcceptanceCriterion { id: string; description: string; required: boolean }
+export interface GoalCheckpoint { id: string; summary: string; assetId?: string; at: number }
+export type GoalStatus = "active" | "waiting" | "paused" | "blocked" | "completed" | "cancelled";
+export interface GoalRecord {
+  id: string; topicId: string; conversationId: number; projectId?: string | null;
+  ticketId?: string; ticketRunEpoch?: number;
+  userWords: string; assistantDistillation: string; owner: string; supervisors: string[];
+  acceptanceCriteria: ReadonlyArray<GoalAcceptanceCriterion>; stopCondition: string; deliveryTarget: string;
+  monitoringSignal?: string; researchOutputFingerprint?: string;
+  checkpoints: ReadonlyArray<GoalCheckpoint>; status: GoalStatus;
+  revision: number; generation: number; authEpoch: string; consecutiveNoProgress: number;
+  lastGrantRevision?: number; lastGrantUpdatedAt?: number;
+  createdAt: number; updatedAt: number;
+}
+
+export type DecisionBasisStatus = "active" | "challenged" | "revised";
+export interface DecisionBasisRecord {
+  id: string; goalId?: string; topicId: string; conversationId: number;
+  claim: string; assumptions: string[]; evidenceRefs: string[];
+  sourceWatermarks?: Record<string, string>; status: DecisionBasisStatus; revisedBy?: string;
+  createdAt: number; updatedAt: number;
+}
+
+export type WorkCommitmentActor = "kulo" | "user";
+export type WorkCommitmentEpistemic = "confirmed" | "inferred";
+export type WorkCommitmentStatus = "owed" | "deferred" | "fulfilled" | "cancelled";
+export interface WorkCommitmentRecord {
+  id: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
+  actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
+  evidenceRefs: string[]; recordedAt: number; baselineEntryId?: number; dueAt?: number;
+  status: WorkCommitmentStatus; deliveryRecordKey?: string; updatedAt: number;
+}
+
+export type CheckBackStatus = "pending" | "paused" | "claimed" | "completed" | "cancelled";
+export type CheckBackClaimant = "timer" | "receipt";
+export interface CheckBackPendingExecution {
+  claimedGeneration: number;
+  claimant: CheckBackClaimant;
+  claimedAt: number;
+  receiptGoalId?: string;
+  receiptTicketId?: string;
+  receiptRunEpoch?: number;
+  receiptSummary?: string;
+}
+export interface CheckBackRecord {
+  id: string; goalId: string; ticketId?: string; ticketRunEpoch?: number;
+  topicId: string; conversationId: number; title: string;
+  revision: number; generation: number; goalGeneration?: number; goalAuthEpoch?: string;
+  dueAt: number; stopCondition: string; deliveryTarget: string;
+  status: CheckBackStatus; claimedBy?: CheckBackClaimant; claimedAt?: number;
+  pendingExecution?: CheckBackPendingExecution; lastOutcome?: string;
+  archived?: boolean; pauseReason?: string; pausedUntil?: number; createdAt: number; updatedAt: number;
+}
+
+export interface WorkContinuityDurableState {
+  revision: number; checkBackSeq?: number; proactivePreferencesRevision?: number;
+  proactivePreferencesSnapshot?: string; proactivePreferencesCommands?: Record<string, number>;
+  proactivePreferencesCommandDigests?: Record<string, string>;
+  goalGenerationHighWater?: Record<string, number>;
+  goalGrantRevisionHighWater?: Record<string, number>;
+  goals: Record<string, GoalRecord>; decisionBases: Record<string, DecisionBasisRecord>;
+  commitments: Record<string, WorkCommitmentRecord>; checkBacks: Record<string, CheckBackRecord>;
+}
+
+export interface CreateGoalInput {
+  id?: string; topicId: string; conversationId: number; projectId?: string | null;
+  ticketId?: string; ticketRunEpoch?: number;
+  userWords: string; assistantDistillation: string;
+  owner?: string; supervisors?: readonly string[]; acceptanceCriteria?: ReadonlyArray<GoalAcceptanceCriterion>; stopCondition: string;
+  deliveryTarget: string; monitoringSignal?: string; researchOutputFingerprint?: string;
+  checkpoints?: ReadonlyArray<{ id?: string; summary: string; assetId?: string; at?: number }>; status?: GoalStatus; authEpoch?: string; now?: number;
+}
+export interface RecordDecisionBasisInput {
+  id?: string; goalId?: string; topicId: string; conversationId: number;
+  claim: string; assumptions?: readonly string[]; evidenceRefs?: readonly string[];
+  sourceWatermarks?: Record<string, string>; status?: DecisionBasisStatus; revisedBy?: string; now?: number;
+}
+export interface RecordWorkCommitmentInput {
+  id?: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
+  actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
+  evidenceRefs?: readonly string[]; recordedAt?: number; baselineEntryId?: number; dueAt?: number; status?: WorkCommitmentStatus; deliveryRecordKey?: string; now?: number;
+}
+export interface ScheduleCheckBackInput {
+  id?: string; goalId: string; ticketId?: string; ticketRunEpoch?: number; topicId: string; conversationId: number;
+  title: string; dueAt: number; stopCondition: string; deliveryTarget: string; now?: number;
+}
+export type ClaimCheckBackFailureReason =
+  | "not_found" | "not_yet_due" | "already_claimed" | "cancelled" | "paused"
+  | "completed" | "stale_generation" | "ticket_unauthorized" | "stale_ticket_epoch";
+export type ClaimCheckBackResult =
+  | { claimed: true; record: CheckBackRecord }
+  | { claimed: false; reason: ClaimCheckBackFailureReason; record?: CheckBackRecord };
+export interface AgendaSummaryItem {
+  kind: "goal" | "commitment" | "check_back" | "checkin" | "watch" | "ticket";
+  id: string; topicId: string; title: string; status: string; dueAt?: number; owner?: string;
+}
+export interface AuthorizedAgendaView {
+  goals: GoalRecord[]; commitments: WorkCommitmentRecord[]; checkBacks: CheckBackRecord[];
+  checkins: StoredCheckin[]; watchRules: AssistantWatchRule[]; tickets: TicketRecord[]; items: AgendaSummaryItem[];
+}
+export interface QueryAuthorizedAgendaOptions { now?: number; includeCompleted?: boolean; projectId?: string | null }
+
+export const MAX_CHECKPOINTS_PER_GOAL = 32, MAX_CHECKPOINT_SUMMARY_CHARS = 1_000, MAX_TERMINAL_RECORDS = 160;
+const BARE_HOST_PATH_RE = /(?:^|[\s"'`(])(?:file:\/\/|\/(?:Users|home|private|var|tmp|etc|opt|srv)\/[^\s"'`)]+|[A-Za-z]:\\[^\s"'`)]+)/i;
+const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export const cloneContinuity = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+export const continuityUid = (prefix: string) => `${prefix}-${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+export function reqContinuityText(raw: string | undefined, field: string, max = 2_000): string {
+  const v = typeof raw === "string" ? raw.trim() : "";
+  if (!v) throw new KuloHttpError(400, "invalid_work_continuity", `${field} 不能为空。`);
+  return v.slice(0, max);
+}
+export const cleanContinuityRefs = (refs: readonly string[] | undefined): string[] =>
+  Array.isArray(refs) ? [...new Set(refs.map((r) => (typeof r === "string" ? r.trim() : "")).filter(Boolean))] : [];
+
+export const resolveRecordTopicId = (state: Readonly<KuloDurableState>, topicId: string | undefined, cid?: number): string =>
+  (cid !== undefined && cid > 0 ? state.conversationToTopic?.[String(cid)] : undefined) || topicId?.trim() || "root";
+
+export const redactContinuitySummary = (s: string, max: number) =>
+  P.redactSecrets(P.redactSensitiveText(s)).replace(/\s+/g, " ").trim().slice(0, max);
+
+export const isCommitmentOwed = (c: Pick<WorkCommitmentRecord, "status">): boolean =>
+  c.status === "owed" || c.status === "deferred";
+
+export function validateGoalCheckpoint(cp: { id?: string; summary: string; assetId?: string; at: number }): GoalCheckpoint {
+  const summary = reqContinuityText(cp.summary, "checkpoint.summary", MAX_CHECKPOINT_SUMMARY_CHARS + 1);
+  if (summary.length > MAX_CHECKPOINT_SUMMARY_CHARS) throw new KuloHttpError(400, "checkpoint_too_long", "长产物请存入托管 Asset Store 并仅在检查点保存 assetId 引用。");
+  if (BARE_HOST_PATH_RE.test(summary)) throw new KuloHttpError(400, "bare_path_forbidden", "Goal 检查点摘要严禁暴露裸文件系统路径。");
+  let assetId: string | undefined;
+  if (cp.assetId !== undefined) {
+    const raw = cp.assetId.trim();
+    if (!raw || /[\\/~\0]|\.\.|^file:/i.test(raw)) throw new KuloHttpError(400, "bare_path_forbidden", "检查点长产物仅允许托管 assetId 引用，严禁传入裸文件系统路径。");
+    assetId = raw.slice(0, 128);
+  }
+  return compact({ id: cp.id?.trim() || continuityUid("cp"), summary, assetId, at: cp.at });
+}
+
+export function pruneContinuityTerminalMap<T extends { id: string; updatedAt: number }>(map: Record<string, T>, isTerminal: (item: T) => boolean): void {
+  const all = Object.values(map);
+  if (all.length > MAX_TERMINAL_RECORDS) all.filter(isTerminal).sort((a, b) => a.updatedAt - b.updatedAt).slice(0, all.length - MAX_TERMINAL_RECORDS).forEach((item) => delete map[item.id]);
+}
+
+export function computeProactivePreferencesOpDigest(
+  action: "write" | "rollback",
+  payload: { content?: string; backupId?: string },
+): string {
+  const normalized = action === "rollback"
+    ? `rollback:${payload.backupId?.trim() ?? ""}`
+    : `write:${payload.content ?? ""}`;
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+export function buildProactivePreferencesIdempotencyKeys(input: {
+  userEntryId: number;
+  action: "write" | "rollback";
+  content?: string;
+  backupId?: string;
+  commandId?: string;
+}): { opDigest: string; idempKey: string; cmdKey?: string } {
+  const opDigest = computeProactivePreferencesOpDigest(input.action, input);
+  const idempKey = `pref:${input.userEntryId}:${opDigest}`;
+  const cleanCmd = input.commandId?.trim();
+  const cmdKey = cleanCmd ? `cmd:${input.userEntryId}:${cleanCmd}` : undefined;
+  return { opDigest, idempKey, cmdKey };
+}
+
+export function purgePendingWakesForCheckBackInMap(
+  pendingWakes: Record<string, { key?: string; status?: string }> | undefined,
+  checkBackId: string,
+  maxClaimedGeneration?: number,
+): number {
+  if (!pendingWakes || !checkBackId) return 0;
+  const prefix = `checkback:${checkBackId}:`;
+  const exact = `checkback:${checkBackId}`;
+  let removed = 0;
+  for (const [idempKey, rec] of Object.entries(pendingWakes)) {
+    if (!rec || rec.status === "dispatched") continue;
+    const rawKey = typeof rec.key === "string" ? rec.key : idempKey;
+    const matches = rawKey === exact || rawKey.startsWith(prefix) || idempKey.startsWith(prefix);
+    if (!matches) continue;
+    if (maxClaimedGeneration !== undefined && rawKey.startsWith(prefix)) {
+      const genToken = Number(rawKey.slice(prefix.length).split(":")[0]);
+      if (Number.isFinite(genToken) && genToken > maxClaimedGeneration) continue;
+    }
+    delete pendingWakes[idempKey];
+    removed += 1;
+  }
+  return removed;
+}
+
+export function normalizeContinuityTicketId(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(/^ticket:/i, "").trim();
+  return stripped || undefined;
+}
+
+export function extractReferencedTicketIds(
+  stateDoc: Readonly<KuloDurableState> | undefined,
+  fields: { ticketId?: string; monitoringSignal?: string; deliveryTarget?: string; stopCondition?: string },
+): string[] {
+  const found = new Set<string>();
+  const explicit = normalizeContinuityTicketId(fields.ticketId);
+  if (explicit) found.add(explicit);
+  const scanTexts = [fields.monitoringSignal, fields.deliveryTarget, fields.stopCondition]
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+  if (!scanTexts.length) return [...found];
+  const knownIds = Object.keys(stateDoc?.tickets ?? {})
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && s !== "root" && s !== "chat");
+  for (const text of scanTexts) {
+    for (const m of text.matchAll(/\bticket:([A-Za-z0-9_:-]{2,128})(?![A-Za-z0-9_-])/gi)) {
+      if (m[1]) found.add(m[1]);
+    }
+    for (const tid of knownIds) {
+      if (new RegExp(`(?<![A-Za-z0-9_-])${escRegex(tid)}(?![A-Za-z0-9_-])`, "u").test(text)) found.add(tid);
+    }
+  }
+  return [...found];
+}
+
+export function resolveValidContinuityTopic(
+  stateDoc: Readonly<KuloDurableState>,
+  tid: string | undefined,
+  cid?: number,
+): string | null {
+  const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0);
+  const mapped = cid !== undefined && cid > 0 ? stateDoc.conversationToTopic?.[String(cid)] : undefined;
+  const explicit = tid?.trim();
+  if (explicit && mapped && explicit !== mapped) return null;
+  const resolved = mapped || explicit || "root";
+  if (resolved !== "root") {
+    const tp = stateDoc.topics?.[resolved];
+    if ((hasTopics && !tp) || tp?.deletedAt !== undefined || tp?.archived || tp?.archivedFromRoot) return null;
+    if (tp && cid !== undefined && cid > 0 && Number(tp.conversationId) !== cid) return null;
+  }
+  return resolved;
+}
+
+export function findTicketGrantInMap(
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
+  ticketId: string,
+  tTopic: string,
+): WorkAuthorityGrant | undefined {
+  if (!grants) return undefined;
+  return grants[`ticket:${ticketId}`]
+    ?? grants[ticketId]
+    ?? grants[`topic:${tTopic}`]
+    ?? (grants[tTopic]?.kind === "topic" ? grants[tTopic] : undefined);
+}
+
+export function canCallerFollowOrControlTicketInDocs(
+  stateDoc: Readonly<KuloDurableState>,
+  asstDoc: Readonly<AssistantDurableState> | undefined,
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
+  caller: Readonly<ScheduleCaller>,
+  ticket: Readonly<TicketRecord>,
+): boolean {
+  if (caller.isWorker || !caller.topicId) return false;
+  const tTopic = resolveValidContinuityTopic(stateDoc, ticket.originTopicId, ticket.originConversationId);
+  if (!tTopic) return false;
+  const tp = tTopic === "root" ? stateDoc.topics?.root : stateDoc.topics?.[tTopic];
+  const directMember = tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1
+    ? tp.collaboration.members[0] : undefined;
+  const grant = findTicketGrantInMap(grants, ticket.id, tTopic);
+  const isCollaborativeMember = Boolean(
+    tp?.collaboration && tp.collaboration.kind !== "direct" && tp.collaboration.members.includes(caller.callerId)
+    && (caller.topicId === tTopic || (caller.callerId === "kulo" && caller.topicId === "root")),
+  );
+  const isNativeRootTopicDelegator = !tp?.collaboration && caller.callerId === "kulo"
+    && (caller.topicId === "root" || caller.topicId === tTopic);
+  const delegatedById = !directMember && (isCollaborativeMember || isNativeRootTopicDelegator)
+    ? caller.callerId : undefined;
+  const projectId = ticket.projectId ?? ticket.originProjectId ?? tp?.projectId;
+  const auth = evaluateCrossAgentWorkAuthority(
+    stateDoc,
+    asstDoc,
+    caller as CrossAgentWorkCaller,
+    {
+      targetKey: grant?.targetKey ?? `ticket:${ticket.id}`,
+      kind: grant?.kind ?? "ticket",
+      topicId: tTopic,
+      projectId,
+      directMemberId: directMember,
+      delegatedById,
+    },
+    grant,
+  );
+  return Boolean(auth.follow || auth.control);
+}
+
+export function canAgentFollowOrControlTicketInDocs(
+  stateDoc: Readonly<KuloDurableState>,
+  asstDoc: Readonly<AssistantDurableState> | undefined,
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
+  agentId: string,
+  ticket: Readonly<TicketRecord>,
+  fallbackTopicId?: string,
+  fallbackConversationId?: number,
+): boolean {
+  let agentTopicId: string | undefined;
+  let agentConvId: number | undefined;
+  if (agentId === "kulo") {
+    const rootTp = stateDoc.topics?.root;
+    if (rootTp && (rootTp.deletedAt !== undefined || rootTp.archived)) return false;
+    agentTopicId = "root";
+    agentConvId = rootTp?.conversationId ?? 1;
+  } else {
+    const ag = stateDoc.workspaceAgents?.[agentId];
+    if (ag && ag.enabled === false) return false;
+    agentTopicId = ag?.topicId ?? fallbackTopicId;
+    const tp = agentTopicId ? stateDoc.topics?.[agentTopicId] : undefined;
+    if (tp && (tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot)) return false;
+    agentConvId = tp?.conversationId ?? fallbackConversationId ?? 0;
+  }
+  if (!agentTopicId) return false;
+  const synthCaller: ScheduleCaller = {
+    ...resolveScheduleCallerFromState(stateDoc, {
+      conversationId: agentConvId ?? 0,
+      topicId: agentTopicId,
+      isAutomaticTurn: false,
+    }),
+    callerId: agentId,
+    topicId: agentTopicId,
+    isWorker: false,
+    isAutomaticTurn: false,
+  };
+  return canCallerFollowOrControlTicketInDocs(stateDoc, asstDoc, grants, synthCaller, ticket);
+}
+
+export function assertCallerAuthorizedForReferencedTicketsInDocs(input: {
+  stateDoc: Readonly<KuloDurableState>;
+  asstDoc: Readonly<AssistantDurableState> | undefined;
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined;
+  caller: Readonly<ScheduleCaller>;
+  fields: { ticketId?: string; monitoringSignal?: string; deliveryTarget?: string; stopCondition?: string };
+  requireKnownTicket: boolean;
+}): { primaryTicketId?: string; primaryTicketRunEpoch?: number } {
+  const { stateDoc, asstDoc, grants, caller, fields, requireKnownTicket } = input;
+  const referencedIds = extractReferencedTicketIds(stateDoc, fields);
+  const explicitTid = normalizeContinuityTicketId(fields.ticketId);
+  const hasTicketsMap = Object.keys(stateDoc.tickets ?? {}).length > 0;
+  for (const tid of referencedIds) {
+    const tk = stateDoc.tickets?.[tid];
+    if (!tk) {
+      if (requireKnownTicket || hasTicketsMap) {
+        throw scheduleAuthorityDenied(`关联工单 '${tid}' 不存在或当前会话无权跟进/控制该工单。`);
+      }
+      continue;
+    }
+    if (!canCallerFollowOrControlTicketInDocs(stateDoc, asstDoc, grants, caller, tk)) {
+      throw scheduleAuthorityDenied(`当前会话对关联工单 '${tid}' 未持有 follow 或 control 权限，禁止跨会话绑定。`);
+    }
+  }
+  const primaryTicket = explicitTid ? stateDoc.tickets?.[explicitTid] : undefined;
+  return compact({
+    primaryTicketId: explicitTid,
+    primaryTicketRunEpoch: primaryTicket?.runEpoch,
+  });
+}
+
+export function verifySettledTicketAuthorityForCheckBackInDocs(input: {
+  stateDoc: Readonly<KuloDurableState>;
+  asstDoc: Readonly<AssistantDurableState> | undefined;
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined;
+  cb: Readonly<CheckBackRecord>;
+  parentGoal: Readonly<GoalRecord> | undefined;
+  receiptTicketId?: string;
+  receiptRunEpoch?: number;
+}): { ok: true } | { ok: false; reason: "ticket_unauthorized" | "stale_ticket_epoch" } {
+  const { stateDoc, asstDoc, grants, cb, parentGoal, receiptTicketId, receiptRunEpoch } = input;
+  const normInputTid = normalizeContinuityTicketId(receiptTicketId);
+  const normCbTid = normalizeContinuityTicketId(cb.ticketId);
+  const normGoalTid = normalizeContinuityTicketId(parentGoal?.ticketId);
+  if (normInputTid && normCbTid && normInputTid !== normCbTid) {
+    return { ok: false, reason: "ticket_unauthorized" };
+  }
+  const allTids = new Set<string>(
+    extractReferencedTicketIds(stateDoc, {
+      ticketId: normInputTid ?? normCbTid ?? normGoalTid,
+      monitoringSignal: parentGoal?.monitoringSignal,
+      deliveryTarget: cb.deliveryTarget,
+      stopCondition: cb.stopCondition,
+    }),
+  );
+  if (normInputTid) allTids.add(normInputTid);
+  if (normCbTid) allTids.add(normCbTid);
+  if (normGoalTid) allTids.add(normGoalTid);
+  if (!allTids.size) return { ok: true };
+
+  const hasTicketsMap = Object.keys(stateDoc.tickets ?? {}).length > 0;
+  const goalOwner = parentGoal?.owner ?? "kulo";
+  const cbTp = cb.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[cb.topicId];
+  const cbTopicReader = cb.topicId === "root"
+    ? "kulo"
+    : (cbTp?.collaboration?.kind === "direct" && cbTp.collaboration.members.length === 1
+      ? cbTp.collaboration.members[0] : undefined);
+
+  for (const tid of allTids) {
+    const liveTicket = stateDoc.tickets?.[tid];
+    if (!liveTicket) {
+      if (hasTicketsMap) return { ok: false, reason: "ticket_unauthorized" };
+      continue;
+    }
+    if (normInputTid === tid && receiptRunEpoch !== undefined && liveTicket.runEpoch !== receiptRunEpoch) {
+      return { ok: false, reason: "stale_ticket_epoch" };
+    }
+    if (normCbTid === tid && cb.ticketRunEpoch !== undefined && liveTicket.runEpoch !== cb.ticketRunEpoch) {
+      return { ok: false, reason: "stale_ticket_epoch" };
+    }
+    if (!normCbTid && normGoalTid === tid && parentGoal?.ticketRunEpoch !== undefined && liveTicket.runEpoch !== parentGoal.ticketRunEpoch) {
+      return { ok: false, reason: "stale_ticket_epoch" };
+    }
+    if (!canAgentFollowOrControlTicketInDocs(
+      stateDoc, asstDoc, grants, goalOwner, liveTicket,
+      parentGoal?.topicId ?? cb.topicId, parentGoal?.conversationId ?? cb.conversationId,
+    )) {
+      return { ok: false, reason: "ticket_unauthorized" };
+    }
+    const ticketOriginTopic = resolveValidContinuityTopic(stateDoc, liveTicket.originTopicId, liveTicket.originConversationId);
+    if (cbTopicReader && cbTopicReader !== goalOwner && cb.topicId !== ticketOriginTopic) {
+      if (!canAgentFollowOrControlTicketInDocs(stateDoc, asstDoc, grants, cbTopicReader, liveTicket, cb.topicId, cb.conversationId)) {
+        return { ok: false, reason: "ticket_unauthorized" };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function projectCrossAgentGoalSummary(
+  g: Readonly<GoalRecord>, grant: Readonly<WorkAuthorityGrant>, safeText: (raw: string, max: number) => string,
+): GoalRecord | null {
+  const dist = safeText(g.assistantDistillation, 240);
+  if (!dist) return null;
+  return compact({
+    id: g.id, topicId: g.topicId, conversationId: 0,
+    ...(g.projectId !== undefined ? { projectId: g.projectId } : {}),
+    userWords: "", assistantDistillation: dist, owner: grant.ownerId, supervisors: [...grant.supervisors],
+    acceptanceCriteria: [], stopCondition: "", deliveryTarget: g.topicId,
+    checkpoints: g.checkpoints.slice(-3).map((cp) => ({ id: cp.id, summary: safeText(cp.summary, 200), at: cp.at })).filter((cp) => Boolean(cp.summary)),
+    status: g.status, revision: g.revision, generation: grant.generation, authEpoch: "",
+    consecutiveNoProgress: g.consecutiveNoProgress, createdAt: g.createdAt, updatedAt: g.updatedAt,
+  });
+}
+
+export function projectCrossAgentCommitmentSummary(
+  c: Readonly<WorkCommitmentRecord>, safeText: (raw: string, max: number) => string,
+): WorkCommitmentRecord | null {
+  const sum = safeText(c.summary, 240);
+  if (!sum) return null;
+  return compact({
+    id: c.id, ...(c.goalId ? { goalId: c.goalId } : {}), topicId: c.topicId, conversationId: 0,
+    ...(c.projectId !== undefined ? { projectId: c.projectId } : {}),
+    actor: c.actor, summary: sum, epistemic: c.epistemic, evidenceRefs: [],
+    recordedAt: c.recordedAt, ...(c.dueAt !== undefined ? { dueAt: c.dueAt } : {}),
+    status: c.status, updatedAt: c.updatedAt,
+  });
+}
+
+export function projectCrossAgentCheckBackSummary(
+  cb: Readonly<CheckBackRecord>, safeText: (raw: string, max: number) => string,
+): CheckBackRecord | null {
+  const title = safeText(cb.title, 200);
+  if (!title) return null;
+  return compact({
+    id: cb.id, goalId: cb.goalId, topicId: cb.topicId, conversationId: 0, title,
+    revision: cb.revision, generation: cb.generation, dueAt: cb.dueAt,
+    stopCondition: "", deliveryTarget: cb.topicId, status: cb.status,
+    createdAt: cb.createdAt, updatedAt: cb.updatedAt,
+  });
+}
+
+export function projectCrossAgentTicketSummary(
+  t: Readonly<TicketRecord>, safeText: (raw: string, max: number) => string,
+): TicketRecord | null {
+  const title = safeText(t.title, 120);
+  if (!title) return null;
+  const repSum = t.latestReport ? safeText(t.latestReport.summary, 240) : "";
+  return compact({
+    id: t.id, commandId: "", title, goal: safeText(t.userSummary ?? t.title, 200) || title,
+    userSummary: t.userSummary ? (safeText(t.userSummary, 200) || undefined) : undefined,
+    scope: "summary", role: t.role, status: t.status, envId: "", workspaceDir: "", workerConversationId: 0,
+    runEpoch: t.runEpoch, createdAt: t.createdAt, updatedAt: t.updatedAt,
+    originTopicId: t.originTopicId, projectId: t.projectId,
+    latestReport: t.latestReport && repSum ? { state: t.latestReport.state, summary: repSum, at: t.latestReport.at } : undefined,
+  }) as TicketRecord;
+}
+
+export function buildAuthorizedAgendaFromDocs(input: {
+  continuity: Readonly<WorkContinuityDurableState>;
+  stateDoc: Readonly<KuloDurableState>;
+  asstDoc: Readonly<AssistantDurableState>;
+  checkins: Readonly<Record<string, StoredCheckin>> | undefined;
+  grants: Readonly<Record<string, WorkAuthorityGrant>>;
+  caller: ScheduleCaller;
+  options: QueryAuthorizedAgendaOptions;
+  hasTombstone: (raw: string, pid?: string | null) => boolean;
+}): AuthorizedAgendaView {
+  const { continuity, stateDoc, asstDoc, checkins: checkinsMap, grants, caller, options, hasTombstone } = input;
+  const includeDone = options.includeCompleted === true;
+  const findTopicGrant = (tid: string): WorkAuthorityGrant | undefined =>
+    grants[`topic:${tid}`] ?? (grants[tid]?.kind === "topic" ? grants[tid] : undefined);
+  const resolveValidTopic = (tid: string | undefined, cid?: number) => resolveValidContinuityTopic(stateDoc, tid, cid);
+  const canRead = (tid: string | undefined, cid?: number) => {
+    const resolved = resolveValidTopic(tid, cid);
+    return resolved !== null && canInspectScheduleTarget(stateDoc, caller, { topicId: resolved });
+  };
+  const checkGrant = (
+    tid: string | undefined, cid: number | undefined, kind: "ticket" | "goal" | "topic",
+    projectId: string | null | undefined, grant: WorkAuthorityGrant | undefined,
+  ): WorkAuthorityGrant | null => {
+    const resolved = resolveValidTopic(tid, cid);
+    if (!resolved || !grant?.authEpoch || grant.topicId !== resolved || caller.isWorker || !caller.topicId || (caller.isAutomaticTurn && resolved !== caller.topicId)) return null;
+    const auth = evaluateCrossAgentWorkAuthority(stateDoc, asstDoc, caller as CrossAgentWorkCaller, {
+      targetKey: grant.targetKey, kind, topicId: resolved, projectId,
+    }, grant);
+    return auth.grantValid && (auth.role === "owner" || auth.role === "supervisor") && auth.exists && auth.summary ? grant : null;
+  };
+  const goalGrantFor = (g: Readonly<GoalRecord>): WorkAuthorityGrant | null => {
+    const gTopic = resolveValidTopic(g.topicId, g.conversationId);
+    if (!gTopic) return null;
+    const cand = grants[`goal:${g.id}`] ?? grants[g.id] ?? findTopicGrant(gTopic);
+    if (!cand || (cand.kind === "goal" && g.generation > cand.generation)) return null;
+    return checkGrant(g.topicId, g.conversationId, cand.kind, g.projectId ?? stateDoc.topics?.[gTopic]?.projectId, cand);
+  };
+  const subRecordGrantFor = (
+    subTopicId: string | undefined, subCid: number | undefined, subProjId: string | null | undefined, parentGoalId: string | undefined,
+  ): WorkAuthorityGrant | null => {
+    const subTopic = resolveValidTopic(subTopicId, subCid);
+    if (!subTopic) return null;
+    const effSubProj = subProjId !== undefined ? subProjId : (stateDoc.topics?.[subTopic]?.projectId ?? null);
+    const byTopic = checkGrant(subTopicId, subCid, "topic", effSubProj, findTopicGrant(subTopic));
+    if (byTopic) return byTopic;
+    const parentGoal = parentGoalId ? continuity.goals[parentGoalId] : undefined;
+    if (!parentGoal || parentGoal.status === "cancelled") return null;
+    const parentTopic = resolveValidTopic(parentGoal.topicId, parentGoal.conversationId);
+    if (!parentTopic || parentTopic !== subTopic || (subCid !== undefined && subCid > 0 && parentGoal.conversationId !== subCid)) return null;
+    const effParentProj = parentGoal.projectId !== undefined ? parentGoal.projectId : (stateDoc.topics?.[parentTopic]?.projectId ?? null);
+    if ((effSubProj ?? null) !== (effParentProj ?? null)) return null;
+    const cand = grants[`goal:${parentGoal.id}`] ?? grants[parentGoal.id];
+    if (!cand || cand.kind !== "goal" || parentGoal.generation > cand.generation) return null;
+    return checkGrant(subTopicId, subCid, "goal", effSubProj, cand);
+  };
+  const ticketGrantFor = (t: Readonly<TicketRecord>): WorkAuthorityGrant | null => {
+    const tTopic = resolveValidTopic(t.originTopicId, t.originConversationId);
+    if (!tTopic) return null;
+    const cand = findTicketGrantInMap(grants, t.id, tTopic);
+    return checkGrant(t.originTopicId, t.originConversationId, cand?.kind ?? "ticket", t.projectId ?? t.originProjectId ?? stateDoc.topics?.[tTopic]?.projectId, cand);
+  };
+  const matchProj = (pid?: string | null) => options.projectId === undefined || (pid ?? null) === options.projectId;
+  const safeCrossText = (raw: string, max: number, pid?: string | null) => {
+    const clean = redactContinuitySummary(raw, max);
+    return hasTombstone(clean, pid) ? "" : clean;
+  };
+  const goals: GoalRecord[] = [];
+  for (const g of Object.values(continuity.goals)) {
+    const gTopic = resolveValidTopic(g.topicId, g.conversationId), gProj = g.projectId ?? (gTopic ? stateDoc.topics?.[gTopic]?.projectId : undefined);
+    if (!gTopic || (!includeDone && (g.status === "completed" || g.status === "cancelled")) || !matchProj(gProj)) continue;
+    const direct = canRead(g.topicId, g.conversationId), grant = direct ? null : goalGrantFor(g);
+    if (!direct && !grant) continue;
+    if (direct && hasTombstone(g.assistantDistillation, gProj)) continue;
+    const projected = !direct && grant ? projectCrossAgentGoalSummary(g, grant, (s, m) => safeCrossText(s, m, gProj)) : cloneContinuity(g);
+    if (projected) goals.push(projected);
+  }
+  const commitments: WorkCommitmentRecord[] = [];
+  for (const c of Object.values(continuity.commitments)) {
+    const cTopic = resolveValidTopic(c.topicId, c.conversationId), cProj = c.projectId ?? (cTopic ? stateDoc.topics?.[cTopic]?.projectId : undefined);
+    if (!cTopic || (!includeDone && !isCommitmentOwed(c)) || !matchProj(cProj)) continue;
+    const direct = canRead(c.topicId, c.conversationId), grant = direct ? null : subRecordGrantFor(c.topicId, c.conversationId, cProj, c.goalId);
+    if (!direct && !grant) continue;
+    if (direct) {
+      if (!hasTombstone(c.summary, cProj)) commitments.push(cloneContinuity(c));
+    } else {
+      const projected = projectCrossAgentCommitmentSummary(c, (s, m) => safeCrossText(s, m, cProj));
+      if (projected) commitments.push(projected);
+    }
+  }
+  const checkBacks: CheckBackRecord[] = [];
+  for (const cb of Object.values(continuity.checkBacks)) {
+    const cbTopic = resolveValidTopic(cb.topicId, cb.conversationId), parentGoal = continuity.goals[cb.goalId];
+    const cbProj = (cbTopic ? stateDoc.topics?.[cbTopic]?.projectId : undefined) ?? parentGoal?.projectId;
+    if (!cbTopic || (!includeDone && (cb.status === "completed" || cb.status === "cancelled")) || !matchProj(cbProj)) continue;
+    const direct = canRead(cb.topicId, cb.conversationId), grant = direct ? null : subRecordGrantFor(cb.topicId, cb.conversationId, cbProj, cb.goalId);
+    if (!direct && !grant) continue;
+    if (direct) {
+      if (!hasTombstone(cb.title, cbProj)) checkBacks.push(cloneContinuity(cb));
+    } else {
+      const projected = projectCrossAgentCheckBackSummary(cb, (s, m) => safeCrossText(s, m, cbProj));
+      if (projected) checkBacks.push(projected);
+    }
+  }
+  const checkins = Object.values(checkinsMap ?? {}).filter((c) => (includeDone || (!c.plan?.cancelledAt && !c.work?.completed)) && canRead(c.topicId, c.boundConversationId)).map((c) => (c.domain === "health" ? { ...cloneContinuity(c), title: "健康检查" } : cloneContinuity(c)));
+  const watchRules = (asstDoc.watchRules ?? []).filter((w) => (includeDone || (!w.plan?.cancelledAt && (w.status === "active" || w.status === "paused"))) && canRead(w.targetTopicId || "root")).map((w) => (watchSources(w).includes("apple-health") ? { ...cloneContinuity(w), label: "健康关注" } : cloneContinuity(w)));
+  const tickets: TicketRecord[] = [], ticketGrantOwners = new Map<string, string>();
+  for (const t of Object.values(stateDoc.tickets ?? {})) {
+    const tTopic = resolveValidTopic(t.originTopicId, t.originConversationId);
+    const pid = t.projectId ?? t.originProjectId ?? (tTopic ? stateDoc.topics?.[tTopic]?.projectId : undefined);
+    if (!tTopic || (!includeDone && !isTicketUnfinished(t) && !Boolean(t.schedule && !t.schedule.deletedAt && !t.schedule.plan?.cancelledAt)) || !matchProj(pid)) continue;
+    const direct = canRead(t.originTopicId, t.originConversationId), grant = direct ? null : ticketGrantFor(t);
+    if (!direct && !grant) continue;
+    if (!direct && grant) {
+      const projected = projectCrossAgentTicketSummary(t, (s, m) => safeCrossText(s, m, pid));
+      if (!projected) continue;
+      ticketGrantOwners.set(t.id, grant.ownerId); tickets.push(projected);
+    } else if (!hasTombstone(t.title, pid)) tickets.push(cloneContinuity(t));
+  }
+  const items: AgendaSummaryItem[] = [
+    ...goals.map((g) => compact({ kind: "goal" as const, id: g.id, topicId: g.topicId, title: g.assistantDistillation, status: g.status, owner: g.owner })),
+    ...commitments.map((c) => compact({ kind: "commitment" as const, id: c.id, topicId: c.topicId, title: c.summary, status: c.status, dueAt: c.dueAt, owner: c.actor })),
+    ...checkBacks.map((cb) => compact({ kind: "check_back" as const, id: cb.id, topicId: cb.topicId, title: cb.title, status: cb.status, dueAt: cb.dueAt })),
+    ...checkins.map((c) => compact({ kind: "checkin" as const, id: c.id, topicId: c.topicId, title: c.title, status: c.enabled ? "active" : "paused", dueAt: c.nextRunAt ?? undefined })),
+    ...watchRules.map((w) => compact({ kind: "watch" as const, id: w.id, topicId: w.targetTopicId ?? "root", title: w.label, status: w.status, dueAt: w.expiresAt })),
+    ...tickets.map((t) => compact({ kind: "ticket" as const, id: t.id, topicId: resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId), title: t.title, status: t.status, dueAt: t.schedule?.nextRunAt ?? undefined, owner: ticketGrantOwners.get(t.id) ?? t.role })),
+  ];
+  return { goals, commitments, checkBacks, checkins, watchRules, tickets, items };
+}
