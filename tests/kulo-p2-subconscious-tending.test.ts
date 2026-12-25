@@ -12,7 +12,8 @@ import {
   aggregateSignalCoverage, assessSourceCoverage, assembleBoundedWorkPackInTx,
   clearBlockerPromptedInTx, commitL0GateWatermarkInTx, confirmUnrequestedPublicationQuotaInTx,
   evaluateQuietMomentEligibility, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx,
-  filterRightRailCandidates, MAX_DAILY_UNREQUESTED_NORMAL, MAX_DAILY_UNREQUESTED_TIME_SENSITIVE,
+  filterRightRailCandidates, getObservedConnectorEpoch, MAX_DAILY_UNREQUESTED_NORMAL,
+  MAX_DAILY_UNREQUESTED_TIME_SENSITIVE, observeAssistantConnectorEpochs,
   runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, stageL0GateInputsInTx,
   SubconsciousTendingDoc, summarizeShadowCalibration, validateCoverageHonesty,
 } from "../packages/hub/src/subconscious-tending.js";
@@ -1108,5 +1109,276 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(liveRuleNight.track).toBe("requested");
     expect(liveRuleNight.allowedByGates).toBe(true);
     expect(liveRuleNight.finalDisposition).toBe("deliver");
+  });
+
+  it("R6 P2-02 L1 exact audit reproductions: blocks beforeSend stale payload transmission after 2->1->2 Lark profile oscillation or newly added forgottenTerm, and defaults internal wakes without diagnostics to partial coverage", async () => {
+    const { harness } = await openTestHarness();
+    const now = 800_000;
+
+    // 1) Internal wake sources (`kulo:backstage`, `assistant`) without explicit online diagnostics MUST default to `partial` (never `complete`)
+    expect(assessSourceCoverage({ sourceApp: "kulo:backstage" }).coverage).toBe("partial");
+    expect(assessSourceCoverage({ sourceApp: "assistant" }).coverage).toBe("partial");
+    expect(assessSourceCoverage({ sourceApp: "kulo:backstage", explicitCoverage: "complete" }).coverage).toBe("complete");
+
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.lark = { enabled: true, selectedProfiles: ["a", "b"] };
+    }, BG);
+    observeAssistantConnectorEpochs(harness);
+
+    // 2) Monotonic `["a", "b"] -> ["a"] -> ["a", "b"]` transition advances `lark:b` epoch `0 -> 1 -> 2`;
+    //    when this oscillation occurs right before `beforeSend`, L1 aborts BEFORE sending to underlying transport (0 transport calls)!
+    const ep0 = getObservedConnectorEpoch(harness, await harness.snapshot(AssistantDoc, BG), "lark:b");
+    expect(ep0).toBe("p0:o0");
+
+    let underlyingTransportSends = 0;
+    const oscillateBeforeSendModel: Parameters<typeof runL1SubconsciousTendingPass>[1]["ambientModel"] = {
+      completeZeroToolJson: async (opts) => {
+        // Simulate auth oscillation `["a","b"] -> ["a"] -> ["a","b"]` occurring after workPack assembly, right before `beforeSend`!
+        await harness.commit(async (tx) => {
+          (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a"] };
+        }, BG);
+        expect(getObservedConnectorEpoch(harness, await harness.snapshot(AssistantDoc, BG), "lark:b")).toBe("p0:o1");
+        await harness.commit(async (tx) => {
+          (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
+        }, BG);
+        expect(getObservedConnectorEpoch(harness, await harness.snapshot(AssistantDoc, BG), "lark:b")).toBe("p0:o2");
+        await opts.beforeSend?.();
+        underlyingTransportSends++;
+        return JSON.stringify({ extractedFacts: [] });
+      },
+    };
+
+    const oscRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: oscillateBeforeSendModel,
+      topicId: "root",
+      incrementalEvidence: [{ id: "ev-b-1", sourceApp: "lark", accountId: "b", summary: "振荡前账户 b 的敏感增量", occurredAt: now - 100, watermark: "wm-b-1" }],
+      now,
+    });
+    expect(oscRes.status).toBe("aborted_revoked");
+    expect(oscRes.reason).toContain("connector_auth_epoch_changed:lark:b");
+    expect(oscRes.llmCalls).toBe(0);
+    expect(underlyingTransportSends).toBe(0);
+
+    // 3) Newly added `forgottenTerm` right before `beforeSend` aborts BEFORE sending (0 transport calls)!
+    const tombstoneBeforeSendModel: Parameters<typeof runL1SubconsciousTendingPass>[1]["ambientModel"] = {
+      completeZeroToolJson: async (opts) => {
+        await harness.commit(async (tx) => {
+          const p = await tx.doc(PersonalityDoc);
+          p.forgottenTerms = [{ term: "L1LateSecret88", normalized: "l1latesecret88", addedAt: now }];
+        }, BG);
+        await opts.beforeSend?.();
+        underlyingTransportSends++;
+        return JSON.stringify({ extractedFacts: [] });
+      },
+    };
+
+    const tombRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: tombstoneBeforeSendModel,
+      topicId: "root",
+      incrementalEvidence: [{ id: "ev-a-1", sourceApp: "lark:a", summary: "提及 L1LateSecret88 的旧输入绝不可发往模型", occurredAt: now - 50, watermark: "wm-a-1" }],
+      now: now + 100,
+    });
+    expect(tombRes.status).toBe("aborted_revoked");
+    expect(tombRes.reason).toBe("forgotten_term_revoked");
+    expect(tombRes.llmCalls).toBe(0);
+    expect(underlyingTransportSends).toBe(0);
+  });
+
+  it("R6 P2-05 exact audit reproduction: maintains independent inFlightByFingerprint leases so overlapping [A] -> [B, A] -> [A] makes strictly 2 model calls (never 3) and commits only [B, A]", async () => {
+    const { harness } = await openTestHarness();
+    const now = 900_000;
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+
+    const evA = { id: "ev-A", sourceApp: "lark:work", isUserWords: true, direction: "outgoing" as const, summary: "已确认方案 A", occurredAt: now - 200, watermark: "wm-1" };
+    const evB = { id: "ev-B", sourceApp: "lark:work", isUserWords: true, direction: "outgoing" as const, summary: "补充确认方案 B", occurredAt: now - 100, watermark: "wm-2" };
+
+    let resolveCall1!: (v: string) => void;
+    let resolveCall2!: (v: string) => void;
+    let notifyCall1Started!: () => void;
+    let notifyCall2Started!: () => void;
+    const call1Started = new Promise<void>((r) => { notifyCall1Started = r; });
+    const call2Started = new Promise<void>((r) => { notifyCall2Started = r; });
+
+    let actualModelCalls = 0;
+    const concurrentAmbient: Parameters<typeof runL1SubconsciousTendingPass>[1]["ambientModel"] = {
+      completeZeroToolJson: async (opts) => {
+        await opts.beforeSend?.();
+        actualModelCalls++;
+        if (actualModelCalls === 1) {
+          notifyCall1Started();
+          return new Promise<string>((r) => { resolveCall1 = r; });
+        }
+        if (actualModelCalls === 2) {
+          notifyCall2Started();
+          return new Promise<string>((r) => { resolveCall2 = r; });
+        }
+        throw new Error("Unexpected 3rd LLM call!");
+      },
+    };
+
+    // 1) Launch Pass 1 with `[A]`
+    const p1Promise = runL1SubconsciousTendingPass(harness, {
+      ambientModel: concurrentAmbient,
+      topicId: "root",
+      incrementalEvidence: [evA],
+      now,
+    });
+    await call1Started;
+
+    // 2) While Pass 1 (`[A]`) is still in flight, launch Pass 2 with `[B, A]`
+    const p2Promise = runL1SubconsciousTendingPass(harness, {
+      ambientModel: concurrentAmbient,
+      topicId: "root",
+      incrementalEvidence: [evB, evA],
+      now: now + 10,
+    });
+    await call2Started;
+
+    // Verify `inFlightByFingerprint` holds BOTH `[A]` and `[B, A]` leases simultaneously!
+    const midGate = (await harness.snapshot(SubconsciousTendingDoc, BG))?.gates["topic:root"];
+    expect(Object.keys(midGate?.inFlightByFingerprint ?? {})).toHaveLength(2);
+
+    // 3) While Pass 1 (`[A]`) is STILL in flight, launch Pass 3 with `[A]` -> MUST hit `inFlightByFingerprint` and make 0 extra LLM calls!
+    const p3Res = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: concurrentAmbient,
+      topicId: "root",
+      incrementalEvidence: [evA],
+      now: now + 20,
+    });
+    expect(p3Res.status).toBe("noop_unchanged");
+    expect(p3Res.llmCalls).toBe(0);
+    expect(actualModelCalls).toBe(2); // Strictly 2 calls total, NEVER 3!
+
+    // 4) Resolve Pass 1 first (superseded by `[B, A]` -> abortedAsStale with 0 business writes), then Pass 2 (commits `[B, A]`)
+    resolveCall1(JSON.stringify({
+      extractedFacts: [{ id: "fact-stale-1", claim: "旧阶段事实", epistemic: "confirmed", evidenceRefs: ["ev-A"] }],
+      partialProposals: [{ id: "prop-stale-1", completedSummary: "旧进展", remainingOpenSummary: "旧待办", evidenceRefs: ["ev-A"] }],
+    }));
+    const p1Res = await p1Promise;
+    expect(p1Res.abortedAsStale).toBe(true);
+    expect(p1Res.watermarkCommitted).toBe(false);
+
+    resolveCall2(JSON.stringify({
+      extractedFacts: [{ id: "fact-fresh-2", claim: "最新合并事实 BA", epistemic: "confirmed", evidenceRefs: ["ev-B"] }],
+      partialProposals: [{ id: "prop-fresh-2", completedSummary: "完成 B 与 A 核对", remainingOpenSummary: "待归档终稿", evidenceRefs: ["ev-B"] }],
+    }));
+    const p2Res = await p2Promise;
+    expect(p2Res.status).toBe("completed");
+    expect(p2Res.watermarkCommitted).toBe(true);
+    expect(actualModelCalls).toBe(2);
+
+    const finalTending = (await harness.snapshot(SubconsciousTendingDoc, BG))!;
+    expect(Object.keys(finalTending.partialProposals)).toEqual(["prop-fresh-2"]);
+    expect(finalTending.gates["topic:root"]?.inFlightByFingerprint).toBeUndefined();
+    expect(finalTending.gates["topic:root"]?.committedFingerprint).toBe(p2Res.gateInputsFingerprint);
+  });
+
+  it("R6 P2-06 exact audit reproductions: blocks duplicate publication & duplicate quota deduction across same Situation/title/summary with different events AND same-event replay on already-published deliveryRecordKey", async () => {
+    const { harness } = await openTestHarness();
+    const dayTs = Date.UTC(2026, 11, 27, 10, 0, 0);
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+
+    const appendPub = async (text: string, ts: number) =>
+      harness.commit(async (tx) => {
+        const entry = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+          data: { parts: [{ partId: `p206-${ts}`, type: "markdown", text }], fallbackText: text, createdAt: ts } as never,
+        });
+        return `pub:1:${Number(entry.id)}`;
+      }, BG);
+
+    // Scenario 1: Same Situation, title & summary using DIFFERENT events/wakeIds (even when caller omits `situationKey` and only passes `deliveryRecordKey`!)
+    const delivEvent1Key = await harness.commit(async (tx) => (await admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-rand-1", target: "root", conversationId: 1, generation: 1,
+      track: "unrequested", situationId: "sit-dup-1", situationKey: "lark:work:thread-release",
+      sourceApp: "lark:work", sourceLabel: "飞书", title: "发版窗口确认", summary: "事件 1 原文",
+      sourceEventIds: ["ev-101"], receiptKeys: ["rcpt-101"], ruleIds: [], requestId: "req-101",
+      createdAt: dayTs, updatedAt: dayTs,
+    })).key, BG);
+
+    const gate1 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "wake-rand-1", wakeId: "wake-rand-1", deliveryRecordKey: delivEvent1Key,
+      // Intentionally omit `situationKey` to verify automatic recovery from `linkedDelivery.situationKey`!
+      topicId: "root", sourceApp: "lark:work", coverage: "complete",
+      title: "发版窗口确认", summary: "下午 15:00 发版窗口已就绪，请确认是否锁定分支",
+      changesNextAction: true, timelyNow: true, executeHandoff: false, now: dayTs + 100,
+    }), BG);
+    expect(gate1.allowedByGates).toBe(true);
+    expect(gate1.finalDisposition).toBe("deliver");
+
+    const pubRef1 = await appendPub("下午 15:00 发版窗口已就绪，请确认是否锁定分支", dayTs + 200);
+    await harness.commit(async (tx) => {
+      const d = await tx.doc(ProactiveDeliveryDoc);
+      Object.assign(d.records[delivEvent1Key]!, { reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published", publicationRef: pubRef1, updatedAt: dayTs + 200 });
+      const ok = await confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "wake-rand-1", publicationRef: pubRef1, deliveryKey: delivEvent1Key, now: dayTs + 200 });
+      expect(ok).toBe(true);
+    }, BG);
+
+    // Second arrival: DIFFERENT event `ev-102` & receipt `rcpt-102` & random `wake-rand-2`, same Situation / title / summary!
+    const delivEvent2Key = await harness.commit(async (tx) => (await admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-rand-2", target: "root", conversationId: 1, generation: 1,
+      track: "unrequested", situationId: "sit-dup-1", situationKey: "lark:work:thread-release",
+      sourceApp: "lark:work", sourceLabel: "飞书", title: "发版窗口确认", summary: "事件 2 原文",
+      sourceEventIds: ["ev-102"], receiptKeys: ["rcpt-102"], ruleIds: [], requestId: "req-102",
+      createdAt: dayTs + 1_000, updatedAt: dayTs + 1_000,
+    })).key, BG);
+
+    const gate2SameSit = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "wake-rand-2", wakeId: "wake-rand-2", deliveryRecordKey: delivEvent2Key,
+      topicId: "root", sourceApp: "lark:work", coverage: "complete",
+      title: "发版窗口确认", summary: "下午 15:00 发版窗口已就绪，请确认是否锁定分支",
+      changesNextAction: true, timelyNow: true, executeHandoff: false, now: dayTs + 1_100,
+    }), BG);
+    expect(gate2SameSit.allowedByGates).toBe(false);
+    expect(gate2SameSit.suppressionReason).toBe("recently_reminded");
+    expect(gate2SameSit.finalDisposition).toBe("record");
+
+    // Also test identical `(topicId, title, summary)` even with a different situationKey -> still suppressed as `recently_reminded`!
+    const gate2SameContent = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "wake-rand-2b", wakeId: "wake-rand-2b", situationKey: "lark:work:different-key",
+      topicId: "root", sourceApp: "lark:work", coverage: "complete",
+      title: "发版窗口确认", summary: "下午 15:00 发版窗口已就绪，请确认是否锁定分支",
+      changesNextAction: true, timelyNow: true, executeHandoff: false, now: dayTs + 1_200,
+    }), BG);
+    expect(gate2SameContent.allowedByGates).toBe(false);
+    expect(gate2SameContent.suppressionReason).toBe("recently_reminded");
+
+    // Scenario 2: Same event replay WITHOUT receiptKeys where `admitProactiveDeliveryInTx` returns the ALREADY-PUBLISHED `delivEvent1Key` (`selfDeliveryKey`)!
+    //             `isSelfUnpublishedOwed` MUST NOT exclude `delivEvent1` because `deliveryStatus === "published"`!
+    const replayAdmittedKey = await harness.commit(async (tx) => (await admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-replay-no-rcpt", target: "root", conversationId: 1, generation: 1,
+      track: "unrequested", situationId: "sit-dup-1", situationKey: "lark:work:thread-release",
+      sourceApp: "lark:work", sourceLabel: "飞书", title: "发版窗口确认", summary: "事件 1 原文",
+      sourceEventIds: ["ev-101"], ruleIds: [], requestId: "req-replay",
+      createdAt: dayTs + 2_000, updatedAt: dayTs + 2_000,
+    })).key, BG);
+    expect(replayAdmittedKey).toBe(delivEvent1Key);
+
+    const gateReplay = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "wake-replay-no-rcpt", wakeId: "wake-replay-no-rcpt", deliveryRecordKey: replayAdmittedKey,
+      topicId: "root", sourceApp: "lark:work", coverage: "complete",
+      title: "发版窗口确认（重放异文）", summary: "即使换了草稿措辞，自身已发布的交付记录也绝不可被排除",
+      changesNextAction: true, timelyNow: true, executeHandoff: false, now: dayTs + 2_100,
+    }), BG);
+    expect(gateReplay.allowedByGates).toBe(false);
+    expect(gateReplay.suppressionReason).toBe("recently_reminded");
+
+    // And `confirmUnrequestedPublicationQuotaInTx` CAS rejects duplicate candidateKey, duplicate publicationRef, duplicate deliveryKey, or duplicate situationKey!
+    const pubRefDupAttempt = await appendPub("尝试绕过门禁重复扣减配额", dayTs + 2_500);
+    const dupSameKey = await harness.commit((tx) =>
+      confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "wake-rand-1", publicationRef: pubRefDupAttempt, now: dayTs + 2_500 }), BG);
+    const dupSamePubRef = await harness.commit((tx) =>
+      confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "wake-other-key", publicationRef: pubRef1, now: dayTs + 2_500 }), BG);
+    const dupSameSitOrDeliv = await harness.commit((tx) =>
+      confirmUnrequestedPublicationQuotaInTx(tx, {
+        candidateKey: "wake-replay-no-rcpt", publicationRef: pubRefDupAttempt,
+        deliveryKey: replayAdmittedKey, situationKey: "lark:work:thread-release", now: dayTs + 2_500,
+      }), BG);
+    expect(dupSameKey).toBe(false);
+    expect(dupSamePubRef).toBe(false);
+    expect(dupSameSitOrDeliv).toBe(false);
+
+    const quotaSnap = (await harness.snapshot(SubconsciousTendingDoc, BG))!.dailyQuota["2026-12-27"]!;
+    expect(quotaSnap.normalCount).toBe(1); // Strictly 1 quota deducted, NEVER 2!
   });
 });

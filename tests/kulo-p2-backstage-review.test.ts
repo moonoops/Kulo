@@ -12,8 +12,9 @@ import { ProjectDirectoryRegistry } from "../packages/env/src/project-directorie
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
   BackstageBudgetDoc, BACKSTAGE_THINKING_HEADROOM_TOKENS, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
-  evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageSubscriptionInTx,
-  isBackstageInferenceAuthorized, revokeBackstageSubscriptionInTx, runBackstageReview,
+  evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageDirectApiInTx,
+  grantBackstageSubscriptionInTx, hasInFlightBackstageReview, isBackstageInferenceAuthorized,
+  revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx, runBackstageReview,
   settleBackstageReviewTaskInTx, type BackstageReviewHost,
 } from "../packages/hub/src/backstage-review.js";
 import { installedGrantKey } from "../packages/hub/src/installed-model.js";
@@ -73,6 +74,8 @@ function makeReviewHost(fx: Awaited<ReturnType<typeof createHubFixture>>, overri
 }
 
 async function authorizeApiReviewFixture(fx: Awaited<ReturnType<typeof createHubFixture>>) {
+  vi.spyOn(fx.hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+  await fx.hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
   await fx.hub.harness.commit(async (tx) => {
     const asst = await tx.doc(AssistantDoc);
     asst.enabled = true;
@@ -1139,6 +1142,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         asst.lark = { enabled: true, selectedProfiles: ["work"] };
         asst.spark = { enabled: true };
         p.forgottenTerms = [{ term: "TombstoneCodeOmega", normalized: "tombstonecodeomega", addedAt: 1_000 }];
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", providerId: "openai", modelId: "test-model" });
         await setSubconsciousRuntimeModeInTx(tx, "active");
       }, BG);
 
@@ -1374,6 +1378,427 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
       expect(budget.lastInputFingerprints["p204-silent-settled"]).toBeTruthy();
       expect(budget.reviewTasks?.["p204-silent-settled"]?.status).toBe("settled");
+    });
+
+    it("R6 P2-01 exact audit reproductions: active without bg/cost grant makes 0 direct calls, Pi subscriptionGrant never authorizes direct API in shadow, beforeSend revocation aborts transport, and cross-midnight clock atomic deduction caps Day 2 at 4 (not 5)", async () => {
+      let directCalls = 0;
+      let beforeSendHook: (() => Promise<void>) | undefined;
+      const fx = await createHubFixture({
+        enableLocalEnv: true,
+        ambient: () => {
+          directCalls++;
+          return JSON.stringify({ outcome: "silent_decided", disposition: "record", whyEvidence: "ok", whyDelivery: "quiet" });
+        },
+      });
+      let clockNow = Date.parse("2026-12-25T23:59:50Z");
+      const origCompleteBound = fx.hub.ambientModel.completeBoundText.bind(fx.hub.ambientModel);
+      vi.spyOn(fx.hub.ambientModel, "completeBoundText").mockImplementation(async (prov, mod, inp) => {
+        await beforeSendHook?.();
+        return origCompleteBound(prov, mod, inp);
+      });
+      const host = makeReviewHost(fx, { now: () => clockNow, timezone: () => "UTC" });
+
+      // 1) `tending.mode === "active"` with `backgroundModel === "off"` & NO directApiGrant -> MUST reject with backstage_model_ungranted & 0 calls!
+      await fx.hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+      expect(await isBackstageInferenceAuthorized(host)).toBe(false);
+      const activeNoBg = await runBackstageReview(host, {
+        candidateKey: "r6-p201-active-no-bg",
+        track: "requested",
+        requested: true,
+        title: "仅开启 active 但后台模型关闭",
+        summary: "无费用授权时绝不允许偷调直连主脑",
+      });
+      expect(activeNoBg).toMatchObject({ outcome: "blocked", errorCode: "backstage_model_ungranted", llmCalls: 0 });
+      expect(directCalls).toBe(0);
+
+      // 2) Existing `acp:pi` subscriptionGrant switched to direct API mainBrain in `shadow` mode (with backgroundModel off) -> authorized: false, 0 calls!
+      const pi = makeExternalClient("pi", fx.hub.envManager.localEnvId, 10);
+      const envs = [makeEnvDescriptor({
+        id: fx.hub.envManager.localEnvId,
+        rootDir: fx.localEnvRoot,
+        capabilities: ["external-agents", P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY],
+      })];
+      vi.spyOn(fx.hub.envManager, "listEnvs").mockReturnValue(envs);
+      vi.spyOn(fx.hub.envManager, "getEnvDescriptor").mockImplementation((id) => envs.find((e) => e.id === id));
+      await fx.hub.harness.commit(async (tx) => {
+        const cfg = await tx.doc(KuloSettingsDoc);
+        applyExternalClientUpdate(cfg, cfg.revisions.roles, pi.id, pi, "test");
+      }, BG);
+      await fx.hub.refreshLiveSettings();
+
+      const kulo0 = (await fx.hub.collaboration.listAgents()).find((a) => a.id === "kulo")!;
+      const rev0 = fx.hub.getSettingsView().blocks;
+      await fx.hub.collaboration.saveAgent({
+        ...kulo0,
+        assistant: makeMainBrainAssistant(pi, "high"),
+        expectedModelRevision: rev0.model.revision,
+        expectedRolesRevision: rev0.roles.revision,
+      });
+      await fx.hub.harness.commit(async (tx) => {
+        await setSubconsciousRuntimeModeInTx(tx, "shadow");
+        await grantBackstageSubscriptionInTx(tx, { consent: "granted" });
+      }, BG);
+      expect(await isBackstageInferenceAuthorized(host)).toBe(true);
+
+      // Verify `beforeSend` on `completeInstalled` ALSO re-verifies live grant and aborts with 0 underlying IPC calls if revoked right before send!
+      let externalCompleteCalls = 0;
+      vi.spyOn(fx.hub.envManager, "requestExternalAgent").mockImplementation(async (_envId, req) => {
+        if (req.operation === "model_complete") {
+          externalCompleteCalls++;
+          return { type: "model_completion", modelId: req.modelId, text: '{"outcome":"silent_decided"}', tokens: 20 };
+        }
+        throw new Error(`unexpected ${req.operation}`);
+      });
+      const origCompleteInstalled = fx.hub.ambientModel.completeInstalled.bind(fx.hub.ambientModel);
+      const installedSpy = vi.spyOn(fx.hub.ambientModel, "completeInstalled").mockImplementationOnce(async (brain, key, inp, h) => {
+        await fx.hub.harness.commit((tx) => revokeBackstageSubscriptionInTx(tx), BG);
+        return origCompleteInstalled(brain, key, inp, h);
+      });
+      const subRevokedBeforeSend = await runBackstageReview(host, {
+        candidateKey: "r6-p201-sub-revoke-before-send",
+        track: "requested",
+        requested: true,
+        title: "订阅路径发送前瞬间撤权",
+        summary: "completeInstalled beforeSend 必须阻断底层 IPC 请求",
+      });
+      installedSpy.mockRestore();
+      expect(subRevokedBeforeSend).toMatchObject({ outcome: "blocked", llmCalls: 0 });
+      expect(externalCompleteCalls).toBe(0);
+
+      // Re-grant Pi subscription, then switch Kulo back to direct API model ("openai" / "test-model") while keeping `subscriptionGrant` (acp:pi) and `shadow` mode!
+      await fx.hub.harness.commit((tx) => grantBackstageSubscriptionInTx(tx, { consent: "granted" }), BG);
+      const kulo1 = (await fx.hub.collaboration.listAgents()).find((a) => a.id === "kulo")!;
+      const rev1 = fx.hub.getSettingsView().blocks;
+      await fx.hub.collaboration.saveAgent({
+        ...kulo1,
+        assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+        expectedModelRevision: rev1.model.revision,
+        expectedRolesRevision: rev1.roles.revision,
+      });
+      expect(await isBackstageInferenceAuthorized(host)).toBe(false);
+      const shadowPiToDirect = await runBackstageReview(host, {
+        candidateKey: "r6-p201-pi-to-direct-shadow",
+        track: "unrequested",
+        title: "Pi 订阅切回直连模型",
+        summary: "shadow 模式下旧 Pi 订阅授权对直连模型无效",
+      });
+      expect(shadowPiToDirect).toMatchObject({ outcome: "blocked", errorCode: "backstage_model_ungranted", llmCalls: 0 });
+      expect(directCalls).toBe(0);
+
+      // 3) Grant bound `directApiGrant` ({ providerId: "openai", modelId: "test-model" }), then revoke it RIGHT BEFORE `beforeSend` -> 0 transport calls!
+      await fx.hub.harness.commit(async (tx) => {
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", providerId: "openai", modelId: "test-model" });
+        await setSubconsciousRuntimeModeInTx(tx, "active");
+      }, BG);
+      expect(await isBackstageInferenceAuthorized(host)).toBe(true);
+
+      beforeSendHook = async () => {
+        await fx.hub.harness.commit((tx) => revokeBackstageDirectApiInTx(tx), BG);
+      };
+      const revokedAtBeforeSend = await runBackstageReview(host, {
+        candidateKey: "r6-p201-revoke-before-send",
+        track: "requested",
+        requested: true,
+        title: "发送前瞬间撤销直连授权",
+        summary: "beforeSend 必须实时拦截且不残留 in_flight",
+      });
+      beforeSendHook = undefined;
+      expect(revokedAtBeforeSend).toMatchObject({ outcome: "blocked", errorCode: "backstage_model_declined", llmCalls: 0 });
+      expect(directCalls).toBe(0);
+      expect(hasInFlightBackstageReview(await fx.hub.harness.snapshot(BackstageBudgetDoc, BG), "r6-p201-revoke-before-send", clockNow)).toBe(false);
+
+      // Also verify turning `backgroundModel` to "off" right before `beforeSend` aborts with 0 transport calls!
+      await fx.hub.harness.commit(async (tx) => {
+        const b = await tx.doc(BackstageBudgetDoc);
+        delete b.directApiGrant;
+      }, BG);
+      await fx.hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+      expect(await isBackstageInferenceAuthorized(host)).toBe(true);
+      beforeSendHook = async () => {
+        await fx.hub.ambientModel.configure({ mode: "off" });
+      };
+      const bgOffAtBeforeSend = await runBackstageReview(host, {
+        candidateKey: "r6-p201-bgoff-before-send",
+        track: "unrequested",
+        title: "发送前瞬间关闭后台模型",
+        summary: "0 次底层直连传输",
+      });
+      beforeSendHook = undefined;
+      expect(bgOffAtBeforeSend).toMatchObject({ outcome: "blocked", llmCalls: 0 });
+      expect(["backstage_model_ungranted", "backstage_model_declined"]).toContain(bgOffAtBeforeSend.errorCode);
+      expect(directCalls).toBe(0);
+
+      // 4) Cross-midnight atomic daily cap deduction inside `beforeSend`:
+      //    3 calls run on 2026-12-25; 4th call enters at 2026-12-25T23:59:59Z and clock crosses midnight to 2026-12-26T00:00:02Z before `beforeSend`!
+      //    Then 4 more unrequested calls arrive on 2026-12-26 -> Day 2 MUST execute strictly 4 calls total (NOT 5) and record 4!
+      await fx.hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+      for (let i = 1; i <= 3; i++) {
+        const r = await runBackstageReview(host, {
+          candidateKey: `r6-p201-day1-${i}`,
+          track: "unrequested",
+          title: `前一日事件 ${i}`,
+          summary: `Day1 #${i}`,
+        });
+        expect(r.outcome).toBe("silent_decided");
+      }
+      expect(directCalls).toBe(3);
+
+      clockNow = Date.parse("2026-12-25T23:59:59Z");
+      beforeSendHook = async () => {
+        clockNow = Date.parse("2026-12-26T00:00:02Z");
+      };
+      const crossMidnightCall = await runBackstageReview(host, {
+        candidateKey: "r6-p201-cross-midnight",
+        track: "unrequested",
+        title: "跨午夜临界调用",
+        summary: "预检在午夜前，实际发送在次日零点后",
+      });
+      beforeSendHook = undefined;
+      expect(crossMidnightCall.outcome).toBe("silent_decided");
+      expect(directCalls).toBe(4); // 3 on Day 1 + 1 on Day 2
+
+      const day2Outcomes: string[] = [];
+      for (let i = 1; i <= 4; i++) {
+        clockNow = Date.parse("2026-12-26T08:00:00Z") + i * 60_000;
+        const r = await runBackstageReview(host, {
+          candidateKey: `r6-p201-day2-${i}`,
+          track: "unrequested",
+          title: `次日事件 ${i}`,
+          summary: `Day2 #${i}`,
+        });
+        day2Outcomes.push(r.outcome);
+      }
+      // Cross-midnight call already took slot 1/4 of 2026-12-26, so only 3 of the 4 next-day calls run (total 4 calls on Day 2, NEVER 5)!
+      expect(day2Outcomes).toEqual(["silent_decided", "silent_decided", "silent_decided", "blocked"]);
+      expect(directCalls).toBe(7); // 3 on 2026-12-25 + 4 on 2026-12-26
+      const finalBudget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(finalBudget.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
+      expect(finalBudget.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+    });
+
+    it("R6 P2-02 & P2-04 exact audit reproductions: blocks mid-query original-event forgottenTerms, beforeSend supplementary revocation, 2->1->2 Lark profile oscillation, defaults check_back coverage to partial, clears in_flight on unauthorized evidence, and preserves wake_owner retry on handoff rollback", async () => {
+      const seenSystemPrompts: string[] = [];
+      const seenUserPayloads: string[] = [];
+      let pass = 0;
+      let beforePass2SendHook: (() => Promise<void>) | undefined;
+      let mode: "two_pass_deliver" | "wake_owner" = "two_pass_deliver";
+
+      const fx = await createHubFixture({
+        ambient: (ctx) => {
+          pass++;
+          seenSystemPrompts.push(extractSystemText(ctx));
+          const lastMsg = ctx.messages.at(-1);
+          seenUserPayloads.push(typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? ""));
+          if (mode === "wake_owner") {
+            return JSON.stringify({
+              outcome: "prepared",
+              disposition: "wake_owner",
+              whyEvidence: "需唤醒成员 Coder 跟进构建",
+              whyDelivery: "跨成员目标移交唤醒",
+            });
+          }
+          if (pass === 1) {
+            return JSON.stringify({
+              outcome: "needs_evidence",
+              whyEvidence: "需核对补充记录",
+              whyDelivery: "核实后决定",
+              evidenceQuery: { query: "项目进度", sourceApps: ["lark:b"] },
+            });
+          }
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: "已核实最新项目进度，一切正常。",
+            whyEvidence: "补证通过",
+            whyDelivery: "及时告知",
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      await fx.hub.harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        asst.lark = { enabled: true, selectedProfiles: ["a", "b"] };
+      }, BG);
+
+      const origBound = fx.hub.ambientModel.completeBoundText.bind(fx.hub.ambientModel);
+      vi.spyOn(fx.hub.ambientModel, "completeBoundText").mockImplementation(async (prov, mod, inp) => {
+        if (pass === 1 && beforePass2SendHook) {
+          const fn = beforePass2SendHook;
+          beforePass2SendHook = undefined;
+          await fn();
+        }
+        return origBound(prov, mod, inp);
+      });
+
+      // 1) Missing source diagnostics on Kulo `check_back` (`kulo:backstage`) MUST default signalCoverage to "partial" (NEVER "complete")!
+      //    AND adding a `forgottenTerm` matching the ORIGINAL event during Pass 1 / fetchAuthorizedEvidence aborts BEFORE Pass 2 sends (0 Pass-2 calls)!
+      pass = 0;
+      const hostOrigTombstone = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => {
+          // Verify `hasInFlightBackstageReview` is true while review is actively in flight!
+          const midBudget = await fx.hub.harness.snapshot(BackstageBudgetDoc, BG);
+          expect(hasInFlightBackstageReview(midBudget, "r6-p202-orig-tombstone")).toBe(true);
+          await fx.hub.harness.commit(async (tx) => {
+            const p = await tx.doc(PersonalityDoc);
+            p.forgottenTerms = [{ term: "OrigSecretTerm77", normalized: "origsecretterm77", addedAt: Date.now() }];
+            p.revision++;
+          }, BG);
+          return {
+            authorized: true,
+            items: [{ id: "supp-clean-1", sourceApp: "lark:a", summary: "干净的补充证据" }],
+          };
+        },
+      });
+      const resOrigTomb = await runBackstageReview(hostOrigTombstone, {
+        candidateKey: "r6-p202-orig-tombstone",
+        kind: "check_back",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "定时复查节点",
+        summary: "检查事项进展",
+        events: [{ id: "orig-ev-1", sourceApp: "lark:a", summary: "原始事件包含 OrigSecretTerm77 原文" }],
+      });
+      expect(seenSystemPrompts[0]).toContain("partial");
+      expect(JSON.parse(seenUserPayloads[0]!).signalCoverage).toBe("partial");
+      expect(resOrigTomb.outcome).toBe("cancelled");
+      expect(resOrigTomb.llmCalls).toBe(1); // Pass 2 received 0 requests!
+      expect(seenUserPayloads).toHaveLength(1);
+      expect(resOrigTomb.draftText).toBeUndefined();
+
+      // Clear forgottenTerms for next sub-cases
+      await fx.hub.harness.commit(async (tx) => { (await tx.doc(PersonalityDoc)).forgottenTerms = []; }, BG);
+
+      // 2) Lark account set `["a", "b"] -> ["a"] -> ["a", "b"]` monotonic epoch tracking (0 -> 1 -> 2):
+      //    Even though `selectedProfiles` returns to `["a", "b"]` without touching `providerEpochs`, pre-oscillation `lark:b` evidence is rejected with 0 Pass-2 calls!
+      pass = 0;
+      seenUserPayloads.length = 0;
+      const hostOscillate = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => {
+          await fx.hub.harness.commit(async (tx) => {
+            (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a"] };
+          }, BG);
+          await fx.hub.harness.commit(async (tx) => {
+            (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
+          }, BG);
+          return {
+            authorized: true,
+            items: [{ id: "supp-lark-b", sourceApp: "lark", accountId: "b", summary: "振荡前账户 b 的旧补证" }],
+          };
+        },
+      });
+      const resOscillate = await runBackstageReview(hostOscillate, {
+        candidateKey: "r6-p202-lark-2-1-2",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "账户集合 2->1->2 振荡",
+        summary: "验证单调代次阻断旧结果",
+      });
+      expect(resOscillate.outcome).toBe("blocked");
+      expect(resOscillate.outcomeReason).toBe("evidence_source_revoked");
+      expect(resOscillate.llmCalls).toBe(1);
+      expect(seenUserPayloads).toHaveLength(1);
+
+      // 3) Supplementary account revoked AFTER fetchAuthorizedEvidence right before Pass 2 `beforeSend` -> Pass 2 model NEVER receives the revoked item!
+      pass = 0;
+      seenUserPayloads.length = 0;
+      beforePass2SendHook = async () => {
+        await fx.hub.harness.commit(async (tx) => {
+          (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a"] }; // revokes lark:b right before Pass 2 send!
+        }, BG);
+      };
+      const hostRevokeBeforePass2Send = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => ({
+          authorized: true,
+          items: [{ id: "supp-b-late", sourceApp: "lark:b", summary: "绝不能在发送前撤权后发给模型的补证内容" }],
+        }),
+      });
+      const resLateRevoke = await runBackstageReview(hostRevokeBeforePass2Send, {
+        candidateKey: "r6-p202-revoke-before-pass2-send",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "Pass 2 发送前瞬间撤权补证账户",
+        summary: "模型严禁先收到补证再取消",
+      });
+      expect(resLateRevoke.outcome).toBe("cancelled");
+      expect(resLateRevoke.llmCalls).toBe(1); // Pass 2 beforeSend aborted BEFORE transmission!
+      expect(seenUserPayloads).toHaveLength(1);
+
+      // 4) P2-04: `fetchAuthorizedEvidence` returning `{ authorized: false }` MUST clear `in_flight` on `reviewTasks`!
+      await fx.hub.harness.commit(async (tx) => {
+        (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
+      }, BG);
+      pass = 0;
+      const hostUnauthEv = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => ({ authorized: false, reason: "evidence_account_ungranted" }),
+      });
+      const resUnauthEv = await runBackstageReview(hostUnauthEv, {
+        candidateKey: "r6-p204-unauth-evidence",
+        wakeId: "wake-p204-unauth",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "补证未授权状态机测试",
+        summary: "绝不能残留在 in_flight",
+      });
+      expect(resUnauthEv.outcome).toBe("blocked");
+      const budgetAfterUnauth = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budgetAfterUnauth.reviewTasks?.["r6-p204-unauth-evidence"]?.status).toBe("retry_pending");
+      expect(hasInFlightBackstageReview(budgetAfterUnauth, "r6-p204-unauth-evidence")).toBe(false);
+      expect(hasInFlightBackstageReview(budgetAfterUnauth, "wake-p204-unauth")).toBe(false);
+
+      // 5) P2-04: `prepared / wake_owner` external handoff transaction rolls back once -> retry MUST NOT skip as `unchanged_fingerprint`!
+      mode = "wake_owner";
+      pass = 0;
+      const hostWakeOwner = makeReviewHost(fx);
+      const wakeCandKey = "backstage-wake:member-goal-1";
+      const firstWakeAttempt = await runBackstageReview(hostWakeOwner, {
+        candidateKey: wakeCandKey,
+        wakeId: "member-goal-1",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "跨成员唤醒派发",
+        summary: "通知 Coder 处理失败构建",
+      });
+      expect(firstWakeAttempt).toMatchObject({ outcome: "prepared", disposition: "wake_owner", retryable: true });
+
+      // Simulate external member-enqueue transaction rolling back!
+      await expect(fx.hub.harness.commit(async (tx) => {
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: wakeCandKey });
+        throw new Error("simulated_member_enqueue_tx_rollback");
+      }, BG)).rejects.toThrow("simulated_member_enqueue_tx_rollback");
+
+      const budgetAfterRollback = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budgetAfterRollback.lastInputFingerprints[wakeCandKey]).toBeUndefined();
+      expect(budgetAfterRollback.reviewTasks?.[wakeCandKey]?.status).toBe("retry_pending");
+
+      // Retry with identical input MUST re-run and return `disposition: "wake_owner"` (NOT `silent_decided` / `unchanged_fingerprint`)!
+      const secondWakeAttempt = await runBackstageReview(hostWakeOwner, {
+        candidateKey: wakeCandKey,
+        wakeId: "member-goal-1",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "跨成员唤醒派发",
+        summary: "通知 Coder 处理失败构建",
+      });
+      expect(secondWakeAttempt).toMatchObject({ outcome: "prepared", disposition: "wake_owner", llmCalls: 1 });
+
+      // Once caller's handoff transaction commits `settleBackstageReviewTaskInTx`, subsequent duplicate skips with 0 calls
+      await fx.hub.harness.commit((tx) => settleBackstageReviewTaskInTx(tx, { candidateKey: wakeCandKey }), BG);
+      const thirdWakeSkip = await runBackstageReview(hostWakeOwner, {
+        candidateKey: wakeCandKey,
+        wakeId: "member-goal-1",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        requested: true,
+        title: "跨成员唤醒派发",
+        summary: "通知 Coder 处理失败构建",
+      });
+      expect(thirdWakeSkip).toMatchObject({ outcome: "silent_decided", outcomeReason: "unchanged_fingerprint", llmCalls: 0 });
     });
   });
 });
