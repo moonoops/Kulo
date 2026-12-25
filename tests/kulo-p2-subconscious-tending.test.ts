@@ -1,18 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, Harness, MemoryStorage, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AssistantItemView } from "@kulo/protocol";
-import { AssistantDoc, ensureAssistantState, setQuietHoursInDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { AssistantDoc, createWatchRuleInDoc, ensureAssistantState, setQuietHoursInDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
-import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   aggregateSignalCoverage, assessSourceCoverage, assembleBoundedWorkPackInTx,
-  clearBlockerPromptedInTx, commitL0GateWatermarkInTx, evaluateQuietMomentEligibility,
-  evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates,
-  MAX_DAILY_UNREQUESTED_NORMAL, MAX_DAILY_UNREQUESTED_TIME_SENSITIVE,
+  clearBlockerPromptedInTx, commitL0GateWatermarkInTx, confirmUnrequestedPublicationQuotaInTx,
+  evaluateQuietMomentEligibility, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx,
+  filterRightRailCandidates, MAX_DAILY_UNREQUESTED_NORMAL, MAX_DAILY_UNREQUESTED_TIME_SENSITIVE,
   runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, stageL0GateInputsInTx,
   SubconsciousTendingDoc, summarizeShadowCalibration, validateCoverageHonesty,
 } from "../packages/hub/src/subconscious-tending.js";
@@ -40,6 +40,7 @@ async function openTestHarness(dbPath?: string) {
   const harness = await Harness.open(storage, { models: createModels(), registry }, BG);
   const close = autoCleanup(() => harness.close(BG));
   await harness.root(BG);
+  await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
   await harness.commit(async (tx) => {
     const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc)]);
     ensureAssistantState(asst);
@@ -63,7 +64,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
 
     const staged1 = await h1.harness.commit((tx) => stageL0GateInputsInTx(tx, {
       gateKey: "goal:g-quote",
-      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "cursor-101" }],
       evidenceDigests: ["ev-1:client asked for quote"],
       goalRevision: 1,
       now: 10_000,
@@ -76,16 +77,28 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(snapBeforeCrash?.gates["goal:g-quote"]?.committedFingerprint).toBeUndefined();
     expect(snapBeforeCrash?.gates["goal:g-quote"]?.staged?.gateInputsFingerprint).toBe(staged1.gateInputsFingerprint);
 
-    // Simulate process crash before L1/Backstage confirms receipt on disk
+    // While in-flight lease is active (< 70_000), duplicate staging of identical fingerprint returns shouldInvokeLlm: false (P2-05)
+    const inFlightDup = await h1.harness.commit((tx) => stageL0GateInputsInTx(tx, {
+      gateKey: "goal:g-quote",
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "cursor-101" }],
+      evidenceDigests: ["ev-1:client asked for quote"],
+      goalRevision: 1,
+      now: 12_000,
+    }), BG);
+    expect(inFlightDup.hasDelta).toBe(true);
+    expect(inFlightDup.shouldInvokeLlm).toBe(false);
+    expect(inFlightDup.inFlightLocked).toBe(true);
+
+    // Simulate process crash before L1/Backstage confirms receipt on disk; after lease expires (75_000), recovery re-stages cleanly
     await h1.close();
     const h2 = await openTestHarness(dbPath);
 
     const restagedAfterRestart = await h2.harness.commit((tx) => stageL0GateInputsInTx(tx, {
       gateKey: "goal:g-quote",
-      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "cursor-101" }],
       evidenceDigests: ["ev-1:client asked for quote"],
       goalRevision: 1,
-      now: 12_000,
+      now: 75_000,
     }), BG);
     expect(restagedAfterRestart.hasDelta).toBe(true);
     expect(restagedAfterRestart.shouldInvokeLlm).toBe(true);
@@ -96,7 +109,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
       gateKey: "goal:g-quote",
       gateInputsFingerprint: "wrong-fp",
       acceptedBy: "l1",
-      now: 12_500,
+      now: 75_500,
     }), BG);
     expect(badCommit).toEqual({ committed: false, reason: "fingerprint_mismatch" });
 
@@ -107,7 +120,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
       gateInputsFingerprint: restagedAfterRestart.gateInputsFingerprint,
       acceptedBy: "l1",
       receiptRef: "rcpt-1",
-      now: 13_000,
+      now: 76_000,
     }), BG);
     expect(goodCommit).toEqual({
       committed: true,
@@ -120,7 +133,7 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const coldIdleRes = await runL1SubconsciousTendingPass(h2.harness, {
       ambientModel: { completeZeroToolJson },
       gateKey: "topic:idle-empty",
-      now: 14_000,
+      now: 77_000,
     });
     expect(coldIdleRes.status).toBe("noop_unchanged");
     expect(coldIdleRes.llmCalls).toBe(0);
@@ -129,10 +142,10 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     const noopRes = await runL1SubconsciousTendingPass(h2.harness, {
       ambientModel: { completeZeroToolJson },
       gateKey: "goal:g-quote",
-      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "cursor-101" }],
       evidenceDigests: ["ev-1:client asked for quote"],
       goalRevision: 1,
-      now: 15_000,
+      now: 78_000,
     });
     expect(noopRes.status).toBe("noop_unchanged");
     expect(noopRes.llmCalls).toBe(0);
@@ -609,12 +622,21 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(g5Fail.allowedByGates).toBe(false);
     expect(g5Fail.suppressionReason).toContain("muted_topic");
 
-    // 3. Blocker single-prompt dedupe (`blockerPromptedByKey`) + Normal daily quota (<= 2)
+    // 3. Blocker single-prompt dedupe (`blockerPromptedByKey`) + Normal daily quota (<= 2, deducted on real public publication!)
+    const appendPub = async (text: string, ts: number) =>
+      harness.commit(async (tx) => {
+        const entry = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+          data: { parts: [{ partId: `p-${ts}`, type: "markdown", text }], fallbackText: text, createdAt: ts } as never,
+        });
+        return `pub:1:${Number(entry.id)}`;
+      }, BG);
+
+    const blk1PubRef = await appendPub("缺少 staging 数据库只读密钥，是否先暂停自动巡检？", dayTs + 5_000);
     const blk1 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "blk-run-1", title: "测试库凭证阻塞", summary: "缺少 staging 数据库只读密钥，是否先暂停自动巡检？",
       worthMentioningReason: "连续受阻于 staging 凭证缺失，需你决定是否暂停",
       evidenceRefs: ["ev-blk-1"], coverage: "partial", coverageGapNote: "远端集群状态页暂不可达",
-      blockerKey: "blocker:staging-db-key", asksToPauseBlocker: true,
+      blockerKey: "blocker:staging-db-key", asksToPauseBlocker: true, publicationRef: blk1PubRef,
       changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 5_000,
     }), BG);
     expect(blk1.allowedByGates).toBe(true);
@@ -624,18 +646,22 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
 
     // Same blocker on next run -> suppressed! Does not nag user again to pause
     const blk2 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
-      key: "blk-run-2", title: "测试库凭证仍阻塞", summary: "staging 密钥仍缺失，是否暂停？",
+      key: "blk-run-2", title: "测试库凭证仍阻塞", summary: "缺少 staging 数据库只读密钥，是否暂停？",
       blockerKey: "blocker:staging-db-key", asksToPauseBlocker: true,
       changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 10_000,
     }), BG);
     expect(blk2.allowedByGates).toBe(false);
     expect(blk2.suppressionReason).toBe("blocker_pause_already_prompted");
 
-    // 2nd normal unrequested delivery succeeds (reaches MAX_DAILY_UNREQUESTED_NORMAL = 2)
+    // 2nd normal unrequested delivery succeeds & confirms public publication (reaches MAX_DAILY_UNREQUESTED_NORMAL = 2)
     const norm2 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
       key: "norm-2", title: "评审材料已齐备", summary: "下午架构评审的 3 份对比报告已整理好",
       changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 15_000,
     }), BG);
+    const norm2PubRef = await appendPub("下午架构评审的 3 份对比报告已整理好", dayTs + 15_000);
+    const norm2Confirmed = await harness.commit((tx) =>
+      confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "norm-2", publicationRef: norm2PubRef, now: dayTs + 15_000 }), BG);
+    expect(norm2Confirmed).toBe(true);
     expect(norm2.disturbedUser).toBe(true);
     expect(MAX_DAILY_UNREQUESTED_NORMAL).toBe(2);
 
@@ -647,12 +673,14 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(norm3.allowedByGates).toBe(false);
     expect(norm3.suppressionReason).toBe("daily_normal_quota_exceeded");
 
-    // Time-sensitive unrequested uses separate bucket (<= 3) -> succeeds 3 times, 4th blocked!
+    // Time-sensitive unrequested uses separate bucket (<= 3) -> succeeds 3 times when published, 4th blocked!
     expect(MAX_DAILY_UNREQUESTED_TIME_SENSITIVE).toBe(3);
     for (let i = 1; i <= 3; i++) {
+      const pubRef = await appendPub(`15 分钟内需确认变更 #${i}`, dayTs + 20_000 + i * 1_000);
       const tsOk = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
         key: `ts-${i}`, title: `紧急窗口 #${i}`, summary: `15 分钟内需确认变更 #${i}`,
-        changesNextAction: true, timelyNow: true, timeSensitive: true, executeHandoff: true, now: dayTs + 20_000 + i * 1_000,
+        publicationRef: pubRef, changesNextAction: true, timelyNow: true, timeSensitive: true,
+        executeHandoff: true, now: dayTs + 20_000 + i * 1_000,
       }), BG);
       expect(tsOk.disturbedUser).toBe(true);
     }
@@ -663,11 +691,18 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(ts4.allowedByGates).toBe(false);
     expect(ts4.suppressionReason).toBe("daily_time_sensitive_quota_exceeded");
 
-    // `requested` track is exempt from unrequested quota even when both unrequested buckets are full!
-    const reqExempt = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
-      key: "req-watch-1", track: "requested", title: "你盯的 PR 已合并", summary: "PR #512 刚刚完成合并",
-      evidenceRefs: ["watch:pr-512"], executeHandoff: true, now: dayTs + 30_000,
-    }), BG);
+    // `requested` track backed by a real live AssistantWatchRule is exempt from unrequested quota even when both unrequested buckets are full!
+    const reqExempt = await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      const watchRule = createWatchRuleInDoc(asst, {
+        label: "盯 PR #512 合并", mode: "continuous", apps: ["lark"], keywords: ["PR #512"], targetTopicId: "root",
+      }, dayTs);
+      return evaluateUnrequestedDeliveryGateInTx(tx, {
+        key: "req-watch-1", track: "requested", matchedRuleIds: [watchRule.id],
+        title: "你盯的 PR 已合并", summary: "PR #512 刚刚完成合并",
+        evidenceRefs: [`watch:${watchRule.id}`], executeHandoff: true, now: dayTs + 30_000,
+      });
+    }, BG);
     expect(reqExempt.allowedByGates).toBe(true);
     expect(reqExempt.disturbedUser).toBe(true);
     expect(reqExempt.whyRecord.deliveryChain.quotaSnapshot?.exempt).toBe(true);
@@ -811,5 +846,267 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     }), BG);
     expect(nightDecision.allowedByGates).toBe(false);
     expect(nightDecision.suppressionReason).toBe("quiet_hours");
+  });
+
+  it("Gate 3 R5 #4B (P2-02 L1): excludes disabled/muted historical situations, reminders, commitments & maintenance notes, filters all fields for forgottenTerms, and degrades SignalCoverage when diagnostics are missing or sources disabled", async () => {
+    const { harness } = await openTestHarness();
+    const now = 600_000;
+
+    await harness.commit(async (tx) => {
+      const [asst, personal, handoff] = await Promise.all([
+        tx.doc(AssistantDoc), tx.doc(PersonalityDoc), tx.doc(WorkHandoffDoc),
+      ]);
+      // Disable spark, mute lark:muted-team, keep lark:work active
+      asst.spark = { enabled: false };
+      asst.lark = { enabled: true, selectedProfiles: ["work", "muted-team"] };
+      asst.mutedApps = ["lark:muted-team"];
+      personal.forgottenTerms = [{ term: "ShadowTombstone77", normalized: "shadowtombstone77", addedAt: 1_000 }];
+
+      upsertAssistantCardInDoc(asst, {
+        situationId: "sit-disabled-spark", situationKey: "spark:disabled-1", kind: "alert",
+        sourceApp: "spark-mail", sourceLabel: "Spark", title: "已停用邮箱的未决事项绝不可进入 L1",
+        summary: "已停用渠道内容", now: now - 5_000,
+      });
+      upsertAssistantCardInDoc(asst, {
+        situationId: "sit-muted-lark", situationKey: "lark:muted-1", kind: "alert",
+        sourceApp: "lark:muted-team", sourceLabel: "飞书静音群", title: "已静音飞书群标题绝不可进入 L1",
+        summary: "静音内容", now: now - 4_000,
+      });
+      upsertAssistantCardInDoc(asst, {
+        situationId: "sit-tombstone-label", situationKey: "lark:work:tomb", kind: "alert",
+        sourceApp: "lark:work", sourceLabel: "含有 ShadowTombstone77 的来源名", title: "表面正常的标题",
+        summary: "命中来源标签墓碑", now: now - 3_000,
+      });
+      upsertAssistantCardInDoc(asst, {
+        situationId: "sit-valid-lark", situationKey: "lark:work:valid", kind: "alert",
+        sourceApp: "lark:work", sourceLabel: "飞书研发群", title: "等待确认网关限流阈值",
+        summary: "有效事项", now: now - 2_000,
+      });
+
+      const disabledDeliv = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-disabled-spark", target: "root", conversationId: 1, generation: 1,
+        track: "unrequested", situationId: "sit-disabled-spark", situationKey: "spark:disabled-1",
+        sourceApp: "spark-mail", sourceLabel: "Spark", title: "停用邮箱提醒标题", summary: "停用邮箱提醒摘要",
+        ruleIds: [], requestId: "r-dis", createdAt: now - 5_000, updatedAt: now - 5_000,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "c-disabled-linked", topicId: "root", conversationId: 1, actor: "kulo",
+        summary: "绑定停用来源交付记录的承诺", epistemic: "confirmed", evidenceRefs: ["e1"],
+        deliveryRecordKey: disabledDeliv.key, recordedAt: now - 5_000, now: now - 5_000,
+      });
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-tombstone-rem", target: "root", conversationId: 1, generation: 1,
+        track: "unrequested", situationId: "sit-valid-lark", situationKey: "lark:work:valid",
+        sourceApp: "lark:work", sourceLabel: "ShadowTombstone77 频道", title: "历史提醒", summary: "正常正文",
+        ruleIds: [], requestId: "r-tomb", createdAt: now - 2_000, updatedAt: now - 2_000,
+      });
+
+      handoff.maintenanceLog = [
+        { id: "m-tomb", key: "ShadowTombstone77:key", summary: "维护日志含墓碑键", disposition: "record", at: now - 1_000 },
+        { id: "m-ok", key: "maint:ok", summary: "上次巡检正常", disposition: "record", at: now - 500 },
+      ];
+    }, BG);
+
+    // Assemble WITHOUT passing `sources` diagnostics -> MUST exclude disabled/muted/tombstoned items AND degrade coverage (NEVER "complete")!
+    const packNoDiag = await harness.commit((tx) => assembleBoundedWorkPackInTx(tx, {
+      topicId: "root",
+      incrementalEvidence: [
+        { id: "ev-tomb-sender", sourceApp: "lark:work", sender: "ShadowTombstone77", summary: "发送者命中墓碑", occurredAt: now - 200 },
+        { id: "ev-muted", sourceApp: "lark:muted-team", summary: "静音群新消息", occurredAt: now - 150 },
+      ],
+      now,
+    }), BG);
+
+    const rawJson = JSON.stringify(packNoDiag);
+    expect(rawJson).not.toContain("已停用邮箱的未决事项");
+    expect(rawJson).not.toContain("停用邮箱提醒");
+    expect(rawJson).not.toContain("绑定停用来源交付记录的承诺");
+    expect(rawJson).not.toContain("已静音飞书群标题");
+    expect(rawJson).not.toContain("静音群新消息");
+    expect(rawJson).not.toContain("ShadowTombstone77");
+    expect(rawJson).not.toContain("表面正常的标题");
+    expect(packNoDiag.openSituations.map((s) => s.id)).toEqual(["sit-valid-lark"]);
+    expect(packNoDiag.coverage).not.toBe("complete");
+    expect(["partial", "unavailable"]).toContain(packNoDiag.coverage);
+    expect(aggregateSignalCoverage([]).coverage).toBe("partial");
+    expect(assessSourceCoverage({ sourceApp: "lark:work", watermark: "no-online-flag" }).coverage).toBe("partial");
+  });
+
+  it("Gate 3 R5 #6 (P2-05): enforces L0 stageId+fingerprint single-flight lease and aborts stale L1 settlement on line 1 with zero business writes when Evidence B supersedes staged watermark mid-inference", async () => {
+    const { harness } = await openTestHarness();
+    const now = 700_000;
+
+    const basisId = await harness.commit(async (tx) => {
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      const b = await recordDecisionBasisInTx(tx, {
+        id: "basis-p205", topicId: "root", conversationId: 1,
+        claim: "初始架构假设", assumptions: ["零延迟"], evidenceRefs: ["init"], now: now - 10_000,
+      });
+      return b.id;
+    }, BG);
+
+    // Evidence A starts L1 inference; WHILE A is running, Evidence B advances staged watermark on the same gateKey (`topic:root`)!
+    let stageBMidFlightSnapshot: Awaited<ReturnType<typeof stageL0GateInputsInTx>> | undefined;
+    const modelForA = vi.fn(async () => {
+      stageBMidFlightSnapshot = await harness.commit((tx) => stageL0GateInputsInTx(tx, {
+        gateKey: "topic:root",
+        sources: [{ sourceApp: "lark:work", online: true, watermark: "wm-B-newer" }],
+        evidenceDigests: ["ev-B:newer conflicting evidence arrived"],
+        now: now + 50,
+      }), BG);
+      return JSON.stringify({
+        partialProposals: [{
+          id: "stale-prop-A",
+          completedSummary: "旧部分进展 A",
+          remainingOpenSummary: "旧剩余待办 A",
+          evidenceRefs: ["ev-A"],
+        }],
+        challengedDecisions: [{
+          decisionBasisId: basisId,
+          reason: "旧质疑 A",
+          evidenceRefs: ["ev-A"],
+        }],
+        candidates: [{
+          key: "stale-cand-A",
+          title: "旧提醒 A",
+          summary: "不应落盘的旧提醒 A",
+          changesNextAction: true,
+          timelyNow: true,
+        }],
+      });
+    });
+
+    const staleResA = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: modelForA },
+      topicId: "root",
+      executeHandoff: true,
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "wm-A-older" }],
+      incrementalEvidence: [{ id: "ev-A", sourceApp: "lark:work", summary: "旧证据 A", occurredAt: now - 100, watermark: "wm-A-older" }],
+      now,
+    });
+
+    expect(staleResA.abortedAsStale).toBe(true);
+    expect(staleResA.watermarkCommitted).toBe(false);
+    expect(staleResA.partialProposals).toEqual([]);
+    expect(staleResA.challengedDecisionBases).toEqual([]);
+    expect(staleResA.evaluatedCandidates).toEqual([]);
+
+    // Verify ZERO business writes from stale Pass A AND Evidence B's staged snapshot remains intact!
+    const [tendingSnap, contSnap, delivSnap] = await Promise.all([
+      harness.snapshot(SubconsciousTendingDoc, BG),
+      harness.snapshot(WorkContinuityDoc, BG),
+      harness.snapshot(ProactiveDeliveryDoc, BG),
+    ]);
+    expect(Object.keys(tendingSnap?.partialProposals ?? {})).toHaveLength(0);
+    expect(Object.keys(tendingSnap?.whyRecords ?? {})).toHaveLength(0);
+    expect(contSnap?.decisionBases[basisId]?.status).toBe("active");
+    expect(Object.keys(delivSnap?.records ?? {})).toHaveLength(0);
+    expect(tendingSnap?.gates["topic:root"]?.staged?.stageId).toBe(stageBMidFlightSnapshot?.stageId);
+    expect(tendingSnap?.gates["topic:root"]?.committedFingerprint).toBeUndefined();
+  });
+
+  it("Gate 3 R5 #7 (P2-06): ignores L1 self-reported requested track, excludes self deliveryRecordKey/wakeId from recently_reminded, requires live verified matchedRuleIds for allowWatchRules, and binds <=2/day quota to real public publication", async () => {
+    const { harness } = await openTestHarness();
+    const dayTs = Date.UTC(2026, 11, 26, 10, 0, 0);
+    const nightTs = Date.UTC(2026, 11, 26, 23, 30, 0);
+
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+
+    // 1) L1 outputs 3 candidates falsely claiming `track: "requested"` with NO user-delegated credentials -> ALL 3 downgraded to `unrequested`!
+    const spoofedL1 = vi.fn(async () => JSON.stringify({
+      candidates: [
+        { key: "spoof-1", track: "requested", title: "自称请求轨 #1", summary: "无凭据候选 1", changesNextAction: true, timelyNow: true },
+        { key: "spoof-2", track: "requested", title: "自称请求轨 #2", summary: "无凭据候选 2", changesNextAction: true, timelyNow: true },
+        { key: "spoof-3", track: "requested", title: "自称请求轨 #3", summary: "无凭据候选 3", changesNextAction: true, timelyNow: true },
+      ],
+    }));
+    const l1Res = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: spoofedL1 },
+      topicId: "root",
+      executeHandoff: false,
+      sources: [{ sourceApp: "lark:work", online: true, watermark: "wm-p206-1" }],
+      incrementalEvidence: [{ id: "ev-p206", sourceApp: "lark:work", summary: "群动态", occurredAt: dayTs - 100 }],
+      now: dayTs,
+    });
+    expect(l1Res.status).toBe("completed");
+    expect(l1Res.evaluatedCandidates.map((c) => c.track)).toEqual(["unrequested", "unrequested", "unrequested"]);
+    expect(l1Res.rejectedItems.filter((r) => r.reason === "l1_self_reported_requested_track_downgraded")).toHaveLength(3);
+
+    // Because those 3 unrequested evaluations had `executeHandoff: false` and 0 public ContentPublicationEntry commits,
+    // daily normal quota used count MUST STILL BE 0/2 (and forged publicationRef cannot deduct quota either)!
+    const forgedConfirm = await harness.commit((tx) =>
+      confirmUnrequestedPublicationQuotaInTx(tx, { candidateKey: "dry-run-1", publicationRef: "pub:1:99999", now: dayTs + 900 }), BG);
+    expect(forgedConfirm).toBe(false);
+    const tendingAfterDryRun = (await harness.snapshot(SubconsciousTendingDoc, BG))!;
+    expect(tendingAfterDryRun.dailyQuota["2026-12-26"]?.normalCount ?? 0).toBe(0);
+
+    // 2) Self delivery record (`deliveryStatus: "owed"`, `wakeId: "self-wake-p206"`, not yet published) MUST NOT collide with itself as `recently_reminded`!
+    const selfDeliv = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "self-wake-p206", target: "root", conversationId: 1, generation: 1,
+      track: "unrequested", situationId: "sit-self-p206", situationKey: "lark:work:self-sit",
+      sourceApp: "lark:work", sourceLabel: "飞书", title: "新鲜主动提醒", summary: "待评估自身交付记录",
+      deliveryStatus: "owed", reviewOutcome: "publish_requested", disposition: "deliver",
+      ruleIds: [], requestId: "req-self-p206", createdAt: dayTs + 1_000, updatedAt: dayTs + 1_000,
+    }), BG);
+    const selfGate = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "self-wake-p206",
+      deliveryRecordKey: selfDeliv.key,
+      situationKey: "lark:work:self-sit",
+      sourceApp: "lark:work",
+      coverage: "complete",
+      title: "新鲜主动提醒",
+      summary: "绝不能把自己误判为 recently_reminded",
+      changesNextAction: true,
+      timelyNow: true,
+      executeHandoff: false,
+      now: dayTs + 1_500,
+    }), BG);
+    expect(selfGate.allowedByGates).toBe(true);
+    expect(selfGate.gates.find((g) => g.gate === "novel_info")).toMatchObject({ passed: true, detail: "novel" });
+
+    // 3) Quiet Hours + `allowWatchRules: true`:
+    //    - A `requested` Goal wake WITHOUT matchedRuleIds (or with a paused watch rule) MUST still be deferred (`quiet_hours_deferred`)!
+    //    - Passing a live active `matchedRuleIds: [activeRuleId]` from `AssistantDoc.watchRules` penetrates quiet hours cleanly!
+    const { activeRuleId, pausedRuleId } = await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      setQuietHoursInDoc(asst, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
+      const activeR = createWatchRuleInDoc(asst, { label: "夜间紧急发版监控", mode: "continuous", apps: ["lark"], targetTopicId: "root" }, dayTs);
+      const pausedR = createWatchRuleInDoc(asst, { label: "已暂停监控", mode: "continuous", apps: ["lark"], targetTopicId: "root" }, dayTs);
+      const livePaused = asst.watchRules!.find((r) => r.id === pausedR.id)!;
+      livePaused.status = "paused";
+      livePaused.plan = { revision: 1, pauseReason: "用户暂停" };
+      await createGoalInTx(tx, {
+        id: "goal-p206-night", topicId: "root", conversationId: 1,
+        userWords: "推进报告整理", assistantDistillation: "夜间普通目标跟进",
+        stopCondition: "完成", deliveryTarget: "root", now: dayTs,
+      });
+      return { activeRuleId: activeR.id, pausedRuleId: pausedR.id };
+    }, BG);
+
+    const noRuleNightGoal = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "night-goal-no-rule", goalId: "goal-p206-night", track: "requested",
+      title: "普通目标夜间唤醒", summary: "未匹配任何监控规则，禁止借 allowWatchRules 穿透免打扰",
+      now: nightTs,
+    }), BG);
+    expect(noRuleNightGoal.track).toBe("requested");
+    expect(noRuleNightGoal.allowedByGates).toBe(false);
+    expect(noRuleNightGoal.suppressionReason).toBe("quiet_hours_deferred");
+
+    const pausedRuleNight = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "night-goal-paused-rule", goalId: "goal-p206-night", track: "requested", matchedRuleIds: [pausedRuleId],
+      title: "携带已暂停规则", summary: "规则已暂停，禁止穿透免打扰",
+      now: nightTs,
+    }), BG);
+    expect(pausedRuleNight.allowedByGates).toBe(false);
+    expect(pausedRuleNight.suppressionReason).toBe("quiet_hours_deferred");
+
+    const liveRuleNight = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "night-live-watch-hit", track: "requested", matchedRuleIds: [activeRuleId],
+      title: "夜间活跃规则命中", summary: "经持久化 AssistantDoc.watchRules 实时核验通过，允许穿透",
+      now: nightTs,
+    }), BG);
+    expect(liveRuleNight.track).toBe("requested");
+    expect(liveRuleNight.allowedByGates).toBe(true);
+    expect(liveRuleNight.finalDisposition).toBe("deliver");
   });
 });

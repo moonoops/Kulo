@@ -44,7 +44,7 @@ import {
   queryAuthorizedAgendaInTx, recordDecisionBasisInTx, recordWorkCommitmentInTx, recoverCheckBacksInTx,
   rescheduleCheckBackInTx, reviewDecisionBasisInTx, scheduleAuthorizedCheckBack, scheduleCheckBackInTx,
   settleFiniteWatchHitInTx, settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx,
-  WorkContinuityDoc,
+  verifyClaimedCheckBackBeforeDispatchInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import { createGuardedMainBrainScheduleDeps } from "../packages/hub/src/main-brain-tools.js";
 import { createIdentitySaveReview } from "../packages/web/src/identity-document-editor.tsx";
@@ -3270,5 +3270,272 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       expect(concurrentRead.content).toBe(textD);
       expect(concurrentRead.version.sha256).toBe(concurrentWriteD6.version.sha256);
     }
+  });
+
+  it("Gate 2-4 R5 #1 (R4-15): isolates per-item exceptions in CheckBackRuntime.onGoalWorkerSettled & _onTicketSettled so item #1 transient failure arms retry timer while item #2 settles in the same batch", async () => {
+    const { harness } = await openHarness();
+    await harness.root(BG);
+    const t0 = Date.UTC(2026, 11, 25, 16, 0, 0);
+    const clock = { now: t0 };
+    const timers = new Map<number, { fn: () => void; dueAt: number }>();
+    let seq = 1;
+    const setTimer = (fn: () => void, ms: number) => {
+      const id = seq++;
+      timers.set(id, { fn, dueAt: clock.now + ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    const clearTimer = (h: ReturnType<typeof setTimeout>) => {
+      timers.delete(h as unknown as number);
+    };
+
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics = { root: { id: "root", conversationId: 1, title: "主会话", createdAt: t0, updatedAt: t0 } };
+      st.conversationToTopic = { "1": "root" };
+      st.tickets = {
+        "T-R5-BATCH": {
+          id: "T-R5-BATCH", commandId: "cmd-r5-batch", title: "双复查提前回执工单", goal: "test",
+          scope: "read", role: "coder", status: "ready", envId: "local", workspaceDir: "/tmp",
+          workerConversationId: 77, runEpoch: 1, originTopicId: "root", originConversationId: 1,
+          latestReport: { state: "ready", summary: "压测指标全绿", at: t0 + 10 },
+          createdAt: t0, updatedAt: t0 + 10,
+        },
+      };
+      await createGoalInTx(tx, {
+        id: "goal-r5-batch", topicId: "root", conversationId: 1, ticketId: "T-R5-BATCH",
+        userWords: "盯紧压测工单的两项检查", assistantDistillation: "双复查提前结算隔离验证",
+        stopCondition: "两项复查均完成", deliveryTarget: "root", now: t0,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r5-batch-1", goalId: "goal-r5-batch", ticketId: "T-R5-BATCH",
+        topicId: "root", conversationId: 1, title: "第一笔遇到临时派发失败的复查",
+        dueAt: t0 + 300_000, stopCondition: "指标达标", deliveryTarget: "root", now: t0,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r5-batch-2", goalId: "goal-r5-batch", ticketId: "T-R5-BATCH",
+        topicId: "root", conversationId: 1, title: "同一批次必须继续完成的第二笔复查",
+        dueAt: t0 + 300_000, stopCondition: "指标达标", deliveryTarget: "root", now: t0,
+      });
+    }, BG);
+
+    let failFirstOnce = true;
+    const delivered: string[] = [];
+    const runtime = new CheckBackRuntime({
+      harness,
+      now: () => clock.now,
+      setTimer,
+      clearTimer,
+      retryDelayMs: 500,
+      executeCheckBack: async (ctx) => {
+        if (ctx.record.id === "cb-r5-batch-1" && failFirstOnce) {
+          failFirstOnce = false;
+          throw new Error("Transient dispatch relay failure on cb-r5-batch-1");
+        }
+        delivered.push(`${ctx.record.id}:${ctx.earlySettlement?.summary ?? ""}`);
+        return { outcome: `settled:${ctx.record.id}:${ctx.earlySettlement?.summary ?? ""}` };
+      },
+    });
+    registerCleanup(() => runtime.close());
+    await runtime.start(BG);
+
+    // Batch early receipt hits BOTH check-backs: #1 throws transient error, #2 MUST STILL COMPLETE in the same batch!
+    const batchRes = await runtime.onGoalWorkerSettled({
+      goalId: "goal-r5-batch", ticketId: "T-R5-BATCH", runEpoch: 1, summary: "提前回执完成", now: t0 + 50,
+    }, BG);
+    expect(batchRes.settledIds).toEqual(["cb-r5-batch-2"]);
+    expect(batchRes.failed).toMatchObject([{ id: "cb-r5-batch-1", error: expect.stringContaining("Transient dispatch relay failure") }]);
+
+    const midSnap = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(midSnap.checkBacks["cb-r5-batch-2"]?.status).toBe("completed");
+    expect(midSnap.checkBacks["cb-r5-batch-1"]?.status).toBe("claimed");
+    expect(midSnap.checkBacks["cb-r5-batch-1"]?.pendingExecution).toMatchObject({
+      claimant: "receipt", receiptSummary: "提前回执完成",
+    });
+    expect(runtime.armedRetryTimerCount).toBe(1);
+
+    // Advance clock to fire the scheduled retry timer -> cb-r5-batch-1 automatically recovers and settles!
+    clock.now = t0 + 1_000;
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.dueAt <= clock.now) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+    await runtime.waitIdle();
+
+    const finalSnap = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(finalSnap.checkBacks["cb-r5-batch-1"]?.status).toBe("completed");
+    expect(finalSnap.checkBacks["cb-r5-batch-1"]?.lastOutcome).toContain("提前回执完成");
+    expect(runtime.armedRetryTimerCount).toBe(0);
+    expect(delivered).toEqual(["cb-r5-batch-2:提前回执完成", "cb-r5-batch-1:提前回执完成"]);
+  });
+
+  it("Gate 2-4 R5 #2 (MF-13 Breakpoint 1): throws 409 identityConflict when a legacy numeric-only idempotency record lacks original ProactivePreferencesSavedReceipt instead of forging a receipt from current disk B2", async () => {
+    const fx = await createHubFixture({
+      prefix: "kulo-r5-mf13-legacy-idemp-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("OK"),
+    });
+    const rootCid = Number(fx.hub.rootConversation.id);
+    await sendAndWait(fx.hub, "把晚上 23:00 到 07:00 设为免打扰时段");
+    const entries = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid = Number(entries.items.find((e) => KuloUserEntry.is(e))!.id);
+
+    const textA = "# 主动提醒偏好\n- 每天 23:00–07:00 免打扰\n";
+    const textB = "# 主动提醒偏好\n- 每天 22:00–08:00 免打扰\n- 暂停早报\n";
+
+    const read0 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    const savedA1 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: read0.version, expectedPreferencesRevision: 0,
+      content: textA, summary: "写入 A1", commandId: "legacy-cmd-a1",
+      conversationId: rootCid, userEntryId: uid,
+    }, BG);
+    expect(savedA1.proactivePreferencesRevision).toBe(1);
+
+    // Simulate pre-upgrade legacy durable state: numeric revision exists in proactivePreferencesCommands,
+    // while proactivePreferencesReceipts is absent (or incomplete), then Web writes B2 on disk!
+    await fx.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      delete doc.proactivePreferencesReceipts;
+    }, BG);
+
+    const readA1 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    const webB2 = await fx.hub.identityFiles.saveProactivePreferences({
+      expected: readA1.version, content: textB, summary: "Web 写入 B2",
+    });
+    expect(webB2.version.preferencesRevision).toBe(2);
+    expect(webB2.version.sha256).not.toBe(savedA1.version.sha256);
+
+    // Retrying A1 MUST throw 409 identityConflict — NEVER fabricate a hybrid receipt with rev=1 + B2's sha256/backupId!
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: read0.version, expectedPreferencesRevision: 0,
+      content: textA, summary: "写入 A1", commandId: "legacy-cmd-a1",
+      conversationId: rootCid, userEntryId: uid,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    // Also test malformed partial receipt in proactivePreferencesReceipts -> MUST throw 409 identityConflict!
+    await fx.hub.harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      doc.proactivePreferencesReceipts = {
+        [`cmd:${uid}:legacy-cmd-a1`]: { file: "proactive-preferences.md", proactivePreferencesRevision: 1 } as never,
+      };
+    }, BG);
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: read0.version, expectedPreferencesRevision: 0,
+      content: textA, summary: "写入 A1", commandId: "legacy-cmd-a1",
+      conversationId: rootCid, userEntryId: uid,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    const finalDisk = await fx.hub.identityFiles.read("proactive-preferences.md");
+    expect(finalDisk.content).toBe(textB);
+    expect(finalDisk.version.sha256).toBe(webB2.version.sha256);
+  });
+
+  it("Gate 2-4 R5 #8 (P3-04 Continuity Side): advances monotonic mutationEpoch on every Goal/CheckBack mutation including check_back cancel, and blocks backupFrozen bypass across resume/reschedule/claim/dispatch/recover", async () => {
+    const { harness } = await openHarness();
+    await harness.root(BG);
+    const now = Date.UTC(2026, 11, 25, 18, 0, 0);
+
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.activeRootConversationId = 1;
+      st.topics = { root: { id: "root", conversationId: 1, title: "主会话", createdAt: now, updatedAt: now } };
+      st.conversationToTopic = { "1": "root" };
+      await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "帮我管理发布复查计划" } });
+    }, BG);
+
+    const readEpoch = async () => (await harness.snapshot(WorkContinuityDoc, BG))?.mutationEpoch ?? 0;
+    const ep0 = await readEpoch();
+    expect(ep0).toBe(0);
+
+    // 1) Monotonic mutationEpoch across Goal create -> CheckBack schedule -> pause -> resume -> cancel -> second CheckBack claim -> complete -> Goal status update
+    await harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-p304", topicId: "root", conversationId: 1,
+      userWords: "管理发布复查", assistantDistillation: "发布复查目标",
+      stopCondition: "复查完成", deliveryTarget: "root", now,
+    }), BG);
+    const epCreateGoal = await readEpoch();
+    expect(epCreateGoal).toBeGreaterThan(ep0);
+
+    const cb1 = await harness.commit((tx) => scheduleCheckBackInTx(tx, {
+      id: "cb-p304-cancel", goalId: "goal-p304", topicId: "root", conversationId: 1,
+      title: "将被单独取消的复查", dueAt: now + 60_000, stopCondition: "完成", deliveryTarget: "root", now,
+    }), BG);
+    const epSched1 = await readEpoch();
+    expect(epSched1).toBeGreaterThan(epCreateGoal);
+
+    await harness.commit((tx) => controlCheckBackInTx(tx, { id: cb1.id, action: "pause", now: now + 10 }), BG);
+    const epPause1 = await readEpoch();
+    expect(epPause1).toBeGreaterThan(epSched1);
+
+    await harness.commit((tx) => controlCheckBackInTx(tx, { id: cb1.id, action: "resume", at: now + 120_000, now: now + 20 }), BG);
+    const epResume1 = await readEpoch();
+    expect(epResume1).toBeGreaterThan(epPause1);
+
+    // Standalone check_back cancellation MUST advance mutationEpoch so backup-restore anti-rollback detects it!
+    await harness.commit((tx) => controlCheckBackInTx(tx, { id: cb1.id, action: "cancel", now: now + 30 }), BG);
+    const epCancel1 = await readEpoch();
+    expect(epCancel1).toBeGreaterThan(epResume1);
+
+    const cb2 = await harness.commit((tx) => scheduleCheckBackInTx(tx, {
+      id: "cb-p304-frozen", goalId: "goal-p304", topicId: "root", conversationId: 1,
+      title: "恢复备份后冻结的复查", dueAt: now + 180_000, stopCondition: "完成", deliveryTarget: "root", now: now + 40,
+    }), BG);
+    const epSched2 = await readEpoch();
+    expect(epSched2).toBeGreaterThan(epCancel1);
+
+    // 2) Simulate backup-restore freeze (`doc.backupRestoreFrozen = true`, `cb.backupFrozen = true`, `goal.backupFrozen = true`)
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      doc.backupRestoreFrozen = true;
+      doc.goals["goal-p304"]!.status = "paused";
+      doc.goals["goal-p304"]!.backupFrozen = true;
+      doc.checkBacks[cb2.id]!.status = "paused";
+      doc.checkBacks[cb2.id]!.backupFrozen = true;
+      doc.revision++;
+    }, BG);
+
+    // Counterexample P3-04: attempting `controlAuthorizedCheckBack(..., { action: "resume" })` or `reschedule` MUST throw 409 backup_restore_frozen!
+    await expect(controlAuthorizedCheckBack(harness, {
+      conversationId: 1, id: cb2.id, action: "resume", at: now + 300_000, now: now + 50,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+
+    await expect(harness.commit((tx) => controlCheckBackInTx(tx, {
+      id: cb2.id, action: "resume", at: now + 300_000, now: now + 50,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+
+    await expect(harness.commit((tx) => rescheduleCheckBackInTx(tx, {
+      id: cb2.id, conversationId: 1, dueAt: now + 300_000, expectedRevision: cb2.revision, now: now + 50,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+
+    await expect(scheduleAuthorizedCheckBack(harness, {
+      conversationId: 1, goalId: "goal-p304", title: "冻结期间偷建新复查",
+      dueAt: now + 300_000, stopCondition: "完成", deliveryTarget: "root", now: now + 50,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+
+    // Even if a record sits in `pending` or `claimed` while `backupFrozen / backupRestoreFrozen` is active:
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      doc.checkBacks[cb2.id]!.status = "pending";
+    }, BG);
+
+    // recoverCheckBacksInTx skips all frozen records (0 due, 0 upcoming, 0 interruptedClaimed)
+    const recWhileFrozen = await harness.commit((tx) => recoverCheckBacksInTx(tx, now + 500_000), BG);
+    expect(recWhileFrozen).toEqual({ due: [], upcoming: [], interruptedClaimed: [] });
+
+    // claimCheckBackInTx on pending frozen record throws 409 backup_restore_frozen
+    await expect(harness.commit((tx) => claimCheckBackInTx(tx, {
+      id: cb2.id, expectedGeneration: cb2.generation, claimant: "timer", now: now + 500_000,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+
+    // verifyClaimedCheckBackBeforeDispatchInTx on claimed frozen record throws 409 backup_restore_frozen without cancelling it
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkContinuityDoc);
+      doc.checkBacks[cb2.id]!.status = "claimed";
+      doc.checkBacks[cb2.id]!.pendingExecution = { claimedGeneration: cb2.generation, claimant: "timer", claimedAt: now + 60 };
+    }, BG);
+    await expect(harness.commit((tx) => verifyClaimedCheckBackBeforeDispatchInTx(tx, {
+      id: cb2.id, expectedGeneration: cb2.generation, now: now + 500_000,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "backup_restore_frozen" });
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.checkBacks[cb2.id]?.status).toBe("claimed");
   });
 });

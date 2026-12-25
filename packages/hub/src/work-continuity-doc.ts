@@ -13,9 +13,9 @@ import {
 } from "./schedule-authority.js";
 import { isActiveRootConversation, type KuloDurableState } from "./state.js";
 import {
-  assertCallerAuthorizedForReferencedTicketsInDocs, cleanContinuityRefs, cloneContinuity,
-  continuityUid, evaluateClaimedCheckBackDispatchFailureInDocs, isCommitmentOwed,
-  MAX_CHECKPOINTS_PER_GOAL, normalizeContinuityTicketId, pruneContinuityTerminalMap,
+  assertCallerAuthorizedForReferencedTicketsInDocs, assertNotBackupRestoreFrozen, cleanContinuityRefs, cloneContinuity,
+  CONTINUITY_BACKUP_RESTORE_PAUSE_REASON, continuityUid, evaluateClaimedCheckBackDispatchFailureInDocs, isCheckBackBackupFrozen,
+  isCommitmentOwed, isGoalBackupFrozen, MAX_CHECKPOINTS_PER_GOAL, normalizeContinuityTicketId, pruneContinuityTerminalMap,
   purgePendingWakesForCheckBackInMap, reqContinuityText, resolveEffectiveGoalOwnerTopicInState,
   resolveValidContinuityTopic, validateGoalCheckpoint, verifySettledTicketAuthorityForCheckBackInDocs,
   type CheckBackClaimant, type CheckBackPendingExecution, type CheckBackRecord,
@@ -33,15 +33,21 @@ export type PendingWakesMutableMap = Record<string, { key?: string; status?: str
 export const WorkContinuityDoc = defineDoc<WorkContinuityDurableState & JsonObject>({
   kind: "kulo.work_continuity", version: 1, scope: "session",
   initial: () => ({
-    revision: 0, checkBackSeq: 0, proactivePreferencesRevision: 0,
+    revision: 0, mutationEpoch: 0, checkBackSeq: 0, proactivePreferencesRevision: 0,
     goalGenerationHighWater: {}, goalGrantRevisionHighWater: {},
     goals: {}, decisionBases: {}, commitments: {}, checkBacks: {},
   }) as unknown as WorkContinuityDurableState & JsonObject,
   checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
 });
 
+export function bumpContinuityMutationEpochInDoc(doc: WorkContinuityDurableState): number {
+  doc.mutationEpoch = (typeof doc.mutationEpoch === "number" && Number.isFinite(doc.mutationEpoch) && doc.mutationEpoch >= 0 ? doc.mutationEpoch : 0) + 1;
+  return doc.mutationEpoch;
+}
+
 export function ensureWorkContinuityState(doc: WorkContinuityDurableState): void {
   if (typeof doc.revision !== "number" || !Number.isFinite(doc.revision)) doc.revision = 0;
+  if (typeof doc.mutationEpoch !== "number" || !Number.isFinite(doc.mutationEpoch) || doc.mutationEpoch < 0) doc.mutationEpoch = 0;
   if (!isRecord(doc.goals)) doc.goals = {};
   if (!isRecord(doc.decisionBases)) doc.decisionBases = {};
   if (!isRecord(doc.commitments)) doc.commitments = {};
@@ -192,7 +198,7 @@ export function applyGoalAuthorityGrantInDoc(
       cb.goalAuthEpoch = grant.authEpoch;
     }
   }
-  doc.revision++;
+  doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return goal;
 }
 
@@ -239,7 +245,7 @@ export function createGoalInDoc(
     monitoringSignal: input.monitoringSignal?.trim() || undefined, researchOutputFingerprint: input.researchOutputFingerprint?.trim() || undefined,
     checkpoints, status: (input.status ?? "active") as GoalStatus, revision: 1, generation, authEpoch, consecutiveNoProgress: 0, createdAt: now, updatedAt: now,
   });
-  doc.goals[id] = record; doc.revision++;
+  doc.goals[id] = record; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   pruneContinuityTerminalMap(doc.goals, (g) => g.status === "completed" || g.status === "cancelled");
   return cloneContinuity(record);
 }
@@ -257,7 +263,7 @@ export function appendGoalCheckpointInDoc(
   goal.consecutiveNoProgress = input.madeProgress === false ? goal.consecutiveNoProgress + 1 : 0;
   if (input.researchOutputFingerprint !== undefined) goal.researchOutputFingerprint = input.researchOutputFingerprint.trim() || undefined;
   if (input.status) goal.status = input.status;
-  goal.revision++; goal.updatedAt = now; doc.revision++;
+  goal.revision++; goal.updatedAt = now; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return cloneContinuity(goal);
 }
 
@@ -286,7 +292,7 @@ export function updateGoalStatusInDoc(
       cb.revision++; cb.updatedAt = now;
     }
   }
-  goal.updatedAt = now; doc.revision++;
+  goal.updatedAt = now; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return cloneContinuity(goal);
 }
 
@@ -360,6 +366,8 @@ export function scheduleCheckBackInDoc(
   }
   if (typeof input.dueAt !== "number" || !Number.isFinite(input.dueAt) || input.dueAt <= 0) throw planError("请选择有效的复查时间。");
   const goalId = reqContinuityText(input.goalId, "goalId", 128), parentGoal = doc.goals[goalId];
+  if (parentGoal) assertNotBackupRestoreFrozen(isGoalBackupFrozen(doc, parentGoal));
+  else if (doc.backupRestoreFrozen) assertNotBackupRestoreFrozen(isGoalBackupFrozen(doc, undefined));
   const rawTopicId = reqContinuityText(input.topicId, "topicId", 128);
   const ownerTarget = parentGoal && opts?.stateDoc
     ? resolveEffectiveGoalOwnerTopicInState(opts.stateDoc, parentGoal, opts.grants)
@@ -424,7 +432,7 @@ export function scheduleCheckBackInDoc(
     dueAt: input.dueAt, stopCondition: reqContinuityText(input.stopCondition, "stopCondition", 500),
     deliveryTarget, status: "pending" as const, createdAt: now, updatedAt: now,
   });
-  doc.checkBacks[id] = record; doc.revision++;
+  doc.checkBacks[id] = record; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   pruneContinuityTerminalMap(doc.checkBacks, (cb) => cb.status === "completed" || cb.status === "cancelled");
   return cloneContinuity(record);
 }
@@ -454,14 +462,12 @@ function assertCheckBackVersionMatch(
 
 export function rescheduleCheckBackInDoc(
   doc: WorkContinuityDurableState,
-  input: {
-    id: string; dueAt: number; now?: number;
-    expectedRevision?: number; expectedGeneration?: number; pendingWakes?: PendingWakesMutableMap;
-  },
+  input: { id: string; dueAt: number; now?: number; expectedRevision?: number; expectedGeneration?: number; pendingWakes?: PendingWakesMutableMap },
 ): CheckBackRecord {
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id];
   if (!cb) throw new KuloHttpError(404, "check_back_not_found", "单次复查任务不存在。");
+  assertNotBackupRestoreFrozen(isCheckBackBackupFrozen(doc, cb, doc.goals[cb.goalId]));
   assertCheckBackVersionMatch(doc, cb, { ...input, checkParentGoal: true });
   const now = input.now ?? Date.now();
   if (cb.status !== "pending" && cb.status !== "paused") throw planError("当前单次复查状态不可改期。");
@@ -469,17 +475,15 @@ export function rescheduleCheckBackInDoc(
   Object.assign(cb, { dueAt: input.dueAt, status: "pending" as const, updatedAt: now });
   delete cb.pauseReason; delete cb.pausedUntil; delete cb.pendingExecution;
   purgePendingWakesForCheckBackInMap(input.pendingWakes, cb.id);
-  cb.revision++; advanceCheckBackGenerationInDoc(doc, cb); doc.revision++;
+  cb.revision++; advanceCheckBackGenerationInDoc(doc, cb); doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return cloneContinuity(cb);
 }
 
 export function controlCheckBackInDoc(
   doc: WorkContinuityDurableState,
   input: {
-    id: string;
-    action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">;
-    at?: number; pauseReason?: string; now?: number;
-    expectedRevision?: number; expectedGeneration?: number; pendingWakes?: PendingWakesMutableMap;
+    id: string; action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">;
+    at?: number; pauseReason?: string; now?: number; expectedRevision?: number; expectedGeneration?: number; pendingWakes?: PendingWakesMutableMap;
   },
 ): CheckBackRecord {
   ensureWorkContinuityState(doc);
@@ -489,14 +493,16 @@ export function controlCheckBackInDoc(
   if (input.action === "reschedule") {
     return rescheduleCheckBackInDoc(doc, {
       id: input.id, dueAt: input.at ?? 0, now,
-      expectedRevision: input.expectedRevision, expectedGeneration: input.expectedGeneration,
-      pendingWakes: input.pendingWakes,
+      expectedRevision: input.expectedRevision, expectedGeneration: input.expectedGeneration, pendingWakes: input.pendingWakes,
     });
+  }
+  if (input.action === "resume" || input.action === "restore") {
+    assertNotBackupRestoreFrozen(isCheckBackBackupFrozen(doc, cb, doc.goals[cb.goalId]));
   }
   assertCheckBackVersionMatch(doc, cb, { ...input, checkParentGoal: input.action === "resume" });
   if (input.action === "archive" || input.action === "restore") {
     if (input.action === "archive") cb.archived = true; else delete cb.archived;
-    cb.revision++; cb.updatedAt = now; doc.revision++;
+    cb.revision++; cb.updatedAt = now; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
     return cloneContinuity(cb);
   }
   if (input.action === "cancel") {
@@ -513,7 +519,7 @@ export function controlCheckBackInDoc(
     if (resumeDue <= now) throw planError("请选择未来的执行时间。");
     cb.dueAt = resumeDue; cb.status = "pending"; delete cb.pauseReason; delete cb.pausedUntil; delete cb.pendingExecution;
   }
-  cb.revision++; advanceCheckBackGenerationInDoc(doc, cb); cb.updatedAt = now; doc.revision++;
+  cb.revision++; advanceCheckBackGenerationInDoc(doc, cb); cb.updatedAt = now; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return cloneContinuity(cb);
 }
 
@@ -532,33 +538,27 @@ export interface ClaimCheckBackInput {
 }
 
 function cancelStaleCheckBackInDoc(
-  doc: WorkContinuityDurableState,
-  cb: CheckBackRecord,
-  outcome: string | undefined,
-  now: number,
-  pendingWakes?: PendingWakesMutableMap,
+  doc: WorkContinuityDurableState, cb: CheckBackRecord, outcome: string | undefined, now: number, pendingWakes?: PendingWakesMutableMap,
 ): void {
   cb.status = "cancelled";
   if (outcome) cb.lastOutcome = outcome;
-  delete cb.pauseReason;
-  delete cb.pausedUntil;
-  delete cb.pendingExecution;
+  delete cb.pauseReason; delete cb.pausedUntil; delete cb.pendingExecution;
   advanceCheckBackGenerationInDoc(doc, cb);
   purgePendingWakesForCheckBackInMap(pendingWakes, cb.id);
-  cb.revision++;
-  cb.updatedAt = now;
-  doc.revision++;
+  cb.revision++; cb.updatedAt = now; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
 }
 
 export function claimCheckBackInDoc(
-  doc: WorkContinuityDurableState,
-  stateDoc: Readonly<KuloDurableState>,
-  input: ClaimCheckBackInput,
+  doc: WorkContinuityDurableState, stateDoc: Readonly<KuloDurableState>, input: ClaimCheckBackInput,
 ): ClaimCheckBackResult {
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id];
   if (!cb) return { claimed: false, reason: "not_found" };
   const topic = stateDoc.topics?.[cb.topicId], parentGoal = doc.goals[cb.goalId];
+  if (isCheckBackBackupFrozen(doc, cb, parentGoal)) {
+    if (cb.status === "paused") return { claimed: false, reason: "paused", record: cloneContinuity(cb) };
+    assertNotBackupRestoreFrozen(true);
+  }
   const topicInvalid = Boolean(topic && (topic.deletedAt !== undefined || topic.archivedFromRoot || topic.archived || Number(topic.conversationId) !== cb.conversationId));
   if (parentGoal?.status === "cancelled" || topicInvalid) {
     if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
@@ -609,7 +609,7 @@ export function claimCheckBackInDoc(
       status: "claimed" as const, claimedBy: input.claimant, claimedAt: input.now,
       pendingExecution, updatedAt: input.now,
     });
-    cb.revision++; doc.revision++;
+    cb.revision++; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
     return { claimed: true, record: cloneContinuity(cb) };
   }
   if (cb.status === "claimed") return { claimed: false, reason: "already_claimed", record: cloneContinuity(cb) };
@@ -622,14 +622,13 @@ export function claimCheckBackInDoc(
 }
 
 export function verifyClaimedCheckBackBeforeDispatchInDocs(
-  doc: WorkContinuityDurableState,
-  stateDoc: Readonly<KuloDurableState>,
-  asstDoc: Readonly<AssistantDurableState> | undefined,
-  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
+  doc: WorkContinuityDurableState, stateDoc: Readonly<KuloDurableState>,
+  asstDoc: Readonly<AssistantDurableState> | undefined, grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
   input: { id: string; expectedGeneration: number; now: number; pendingWakes?: PendingWakesMutableMap },
 ): VerifyClaimedCheckBackResult {
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id];
+  if (cb) assertNotBackupRestoreFrozen(isCheckBackBackupFrozen(doc, cb, doc.goals[cb.goalId]));
   if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) {
     return { ok: false, reason: "not_claimed", invalidated: false };
   }
@@ -669,6 +668,7 @@ export function completeCheckBackInDoc(
 ): CheckBackRecord | null {
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id], parentGoal = cb ? doc.goals[cb.goalId] : undefined;
+  if (cb) assertNotBackupRestoreFrozen(isCheckBackBackupFrozen(doc, cb, parentGoal));
   if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) return null;
   if (cb.pendingExecution && cb.pendingExecution.claimedGeneration !== input.expectedGeneration) return null;
   const now = input.now ?? Date.now();
@@ -697,7 +697,7 @@ export function completeCheckBackInDoc(
   }
   delete cb.pendingExecution;
   Object.assign(cb, { status: "completed" as const, lastOutcome: input.outcome?.trim() || "已完成单次复查", updatedAt: now });
-  cb.revision++; doc.revision++;
+  cb.revision++; doc.revision++; bumpContinuityMutationEpochInDoc(doc);
   return cloneContinuity(cb);
 }
 
@@ -708,6 +708,7 @@ export function recoverCheckBacksInDoc(
   const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0);
   const due: CheckBackRecord[] = [], upcoming: CheckBackRecord[] = [], interruptedClaimed: CheckBackRecord[] = [];
   for (const cb of Object.values(doc.checkBacks)) {
+    if (isCheckBackBackupFrozen(doc, cb, doc.goals[cb.goalId])) continue;
     const isCrashClaimed = cb.status === "claimed" && cb.pendingExecution !== undefined && cb.pendingExecution.claimedGeneration === cb.generation;
     if (cb.status !== "pending" && !isCrashClaimed) continue;
     if (isCrashClaimed) {
@@ -803,6 +804,7 @@ export function authorizeScheduleCheckBackInDocs(
   ensureWorkContinuityState(cont);
   const goal = cont.goals[input.goalId];
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "关联目标（Goal）不存在。");
+  assertNotBackupRestoreFrozen(isGoalBackupFrozen(cont, goal));
   if (goal.status === "cancelled") throw new KuloHttpError(409, "goal_cancelled", "关联目标已取消，无法预约复查。");
   if (!canCallerMutateGoalInDocs(st, asst, grants, caller, goal, goal.topicId)) {
     throw scheduleAuthorityDenied("当前会话未持有该目标的控制权（owner），无法预约单次复查。");
@@ -844,6 +846,7 @@ export function authorizeControlCheckBackInDocs(
   ensureWorkContinuityState(cont);
   const cb = cont.checkBacks[input.id];
   if (!cb) throw new KuloHttpError(404, "check_back_not_found", "单次复查任务不存在。");
+  assertNotBackupRestoreFrozen(isCheckBackBackupFrozen(cont, cb, cont.goals[cb.goalId]));
   if (!canCallerControlCheckBackInDocs(st, asst, grants, caller, cont, cb)) {
     throw scheduleAuthorityDenied("当前会话无权控制该单次复查任务。");
   }
@@ -852,3 +855,4 @@ export function authorizeControlCheckBackInDocs(
   }
   return controlCheckBackInDoc(cont, input);
 }
+export { CONTINUITY_BACKUP_RESTORE_PAUSE_REASON };

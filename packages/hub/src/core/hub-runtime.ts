@@ -325,11 +325,31 @@ export class HubRuntime {
     await r.ext.runHealth.onTicketSettled(tid);
     await r.ticketControl.settleStaleTicketConfirmations(tid);
     if (!r.closed && r.checkBackRuntime) {
-      const tk = (await this.harness.snapshot(S.KuloStateDoc, BG))?.tickets?.[tid];
+      const [stSnap, contSnap] = await Promise.all([
+        this.harness.snapshot(S.KuloStateDoc, BG).catch(() => undefined),
+        this.harness.snapshot(WorkContinuityDoc, BG).catch(() => undefined),
+      ]);
+      const tk = stSnap?.tickets?.[tid];
       if (tk && (tk.status === "ready" || tk.latestReport?.state === "ready")) {
-        await r.checkBackRuntime.onGoalWorkerSettled({
-          ticketId: tid, runEpoch: tk.runEpoch, summary: tk.latestReport?.summary,
-        }, BG).catch(() => {});
+        const normTid = tid.trim().replace(/^ticket:/i, "");
+        const matching = Object.values(contSnap?.checkBacks ?? {}).filter((cb) =>
+          cb.status === "pending" && (
+            cb.ticketId?.trim().replace(/^ticket:/i, "") === normTid
+            || (!cb.ticketId && contSnap?.goals?.[cb.goalId]?.ticketId?.trim().replace(/^ticket:/i, "") === normTid)
+          ),
+        );
+        if (matching.length > 0) {
+          for (const cb of matching) {
+            if (r.closed) break;
+            await r.checkBackRuntime.onGoalWorkerSettled({
+              goalId: cb.goalId, checkBackId: cb.id, ticketId: tid, runEpoch: tk.runEpoch, summary: tk.latestReport?.summary,
+            }, BG).catch(() => {});
+          }
+        } else {
+          await r.checkBackRuntime.onGoalWorkerSettled({
+            ticketId: tid, runEpoch: tk.runEpoch, summary: tk.latestReport?.summary,
+          }, BG).catch(() => {});
+        }
       }
     }
   }

@@ -13,12 +13,14 @@ import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
   BackstageBudgetDoc, BACKSTAGE_THINKING_HEADROOM_TOKENS, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
   evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageSubscriptionInTx,
-  runBackstageReview, type BackstageReviewHost,
+  isBackstageInferenceAuthorized, revokeBackstageSubscriptionInTx, runBackstageReview,
+  settleBackstageReviewTaskInTx, type BackstageReviewHost,
 } from "../packages/hub/src/backstage-review.js";
 import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
-import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
 import { createGoalInTx, recordWorkCommitmentInTx } from "../packages/hub/src/work-continuity.js";
 import { WorkContinuityDoc } from "../packages/hub/src/work-continuity-doc.js";
@@ -68,6 +70,16 @@ function makeReviewHost(fx: Awaited<ReturnType<typeof createHubFixture>>, overri
     redact: (s) => s.replace(/TOP_SECRET_TOKEN/g, "[REDACTED]"),
     ...overrides,
   };
+}
+
+async function authorizeApiReviewFixture(fx: Awaited<ReturnType<typeof createHubFixture>>) {
+  await fx.hub.harness.commit(async (tx) => {
+    const asst = await tx.doc(AssistantDoc);
+    asst.enabled = true;
+    asst.lark = { enabled: true, selectedProfiles: [] };
+    asst.spark = { enabled: true };
+    await setSubconsciousRuntimeModeInTx(tx, "active");
+  }, BG);
 }
 
 describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine", () => {
@@ -462,6 +474,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
       const fixedNow = Date.parse("2026-12-25T10:00:00Z");
       let fgBusy = false;
+      await authorizeApiReviewFixture(fx);
       const host = makeReviewHost(fx, {
         now: () => fixedNow,
         timezone: () => "UTC",
@@ -548,7 +561,8 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         summary: "等待让路",
       });
       expect(preempted.outcome).toBe("uncertain");
-      expect(preempted.outcomeReason).toBe("foreground_preempted");
+      expect(preempted.outcomeReason).toBe("foreground_busy_preempted");
+      expect(preempted.retryable).toBe(true);
       expect(preempted.deliveryStatus).toBe("owed");
       expect(preempted.llmCalls).toBe(0);
     });
@@ -585,6 +599,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
 
       let fetchCalls = 0;
+      await authorizeApiReviewFixture(fx);
       const host = makeReviewHost(fx, {
         fetchAuthorizedEvidence: async (req) => {
           fetchCalls++;
@@ -687,6 +702,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
         p.revision++;
       }, BG);
 
+      await authorizeApiReviewFixture(fx);
       const host = makeReviewHost(fx, {
         now: () => Date.parse("2026-12-25T06:00:00Z"), // 14:00 Asia/Shanghai
         timezone: () => "Asia/Shanghai",
@@ -759,6 +775,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
           });
         },
       });
+      await authorizeApiReviewFixture(fx);
       const host = makeReviewHost(fx);
 
       const cases: Array<{ mode: FailureCase; expected: Array<"failed" | "uncertain" | "silent_decided"> }> = [
@@ -857,6 +874,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       });
 
       // Stage 2 test: User revokes connector authEpoch (`providerEpochs.lark++`) AFTER Pass 1 returns needs_evidence -> blocks fetchAuthorizedEvidence!
+      await authorizeApiReviewFixture(fx);
       let evidenceFetchCalled = false;
       const goal1 = await fx.hub.harness.commit((tx) => createGoalInTx(tx, {
         topicId: "root",
@@ -943,6 +961,7 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
               },
         ),
       });
+      await authorizeApiReviewFixture(fx);
       const host = makeReviewHost(fx);
       const rootCid = Number(fx.hub.rootConversation.id);
       const entriesBefore = (await fx.hub.rootConversation.entries({}, 50, undefined, BG)).items.length;
@@ -989,6 +1008,372 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(deliverRes.draftText).not.toContain("[COORDINATOR_OK]");
       // Historical protocol compatibility in domain-chat.ts remains 100% intact
       expect(P.isSilentCoordinatorReplyText("[COORDINATOR_OK]")).toBe(true);
+    });
+  });
+
+  describe("7. Gate 3 P2-01, P2-02 & P2-04 Closure Counterexamples", () => {
+    it("P2-01: blocks ALL backstage reviews with backstage_model_ungranted when ambient model is off & shadow without grant, and enforces <=4/day cap using real execution clock across 2-day backlog", async () => {
+      let apiCalls = 0;
+      const fx = await createHubFixture({
+        ambient: () => {
+          apiCalls++;
+          return JSON.stringify({
+            outcome: "silent_decided",
+            disposition: "record",
+            whyEvidence: "已核验",
+            whyDelivery: "无需打扰",
+          });
+        },
+      });
+      const evalDay = Date.parse("2026-12-25T11:00:00Z");
+      const host = makeReviewHost(fx, {
+        now: () => evalDay,
+        timezone: () => "UTC",
+      });
+
+      // 1) Default state: backgroundModel === "off", SubconsciousTendingDoc.mode === "shadow", no subscriptionGrant
+      const [b0, t0] = await Promise.all([
+        fx.hub.harness.snapshot(BackstageBudgetDoc, BG),
+        fx.hub.harness.snapshot(SubconsciousTendingDoc, BG),
+      ]);
+      expect(await isBackstageInferenceAuthorized(host, b0, t0)).toBe(false);
+
+      // Both unrequested wakes AND Kulo wake_owner / requested wakes MUST be blocked with 0 API calls!
+      const blockedUnreq = await runBackstageReview(host, {
+        candidateKey: "p201-unreq",
+        track: "unrequested",
+        title: "普通非请求唤醒",
+        summary: "后台模型为 off + shadow 时绝不能偷调 API 模型",
+      });
+      expect(blockedUnreq).toMatchObject({
+        outcome: "blocked",
+        reviewOutcome: "blocked",
+        outcomeReason: "backstage_model_ungranted",
+        retryable: false,
+        llmCalls: 0,
+      });
+
+      const blockedOwnerWake = await evaluateWakeViaBackstageReview(host, {
+        wakeKind: "check_back",
+        wakeId: "p201-owner-wake",
+        track: "requested",
+        requested: true,
+        title: "Kulo wake_owner 复查",
+        summary: "未授权时同样不得绕过门禁",
+      });
+      expect(blockedOwnerWake).toMatchObject({
+        reviewOutcome: "blocked",
+        outcomeReason: "backstage_model_ungranted",
+        retryable: false,
+        llmCalls: 0,
+      });
+      expect(apiCalls).toBe(0);
+
+      // 2) Explicitly authorize active runtime mode -> `isBackstageInferenceAuthorized` flips to true
+      await authorizeApiReviewFixture(fx);
+      const [b1, t1] = await Promise.all([
+        fx.hub.harness.snapshot(BackstageBudgetDoc, BG),
+        fx.hub.harness.snapshot(SubconsciousTendingDoc, BG),
+      ]);
+      expect(await isBackstageInferenceAuthorized(host, b1, t1)).toBe(true);
+
+      // 3) Reproduce 2-day backlog counterexample: 10 unrequested wakes with historical `now` (`ev.at`) spanning 2026-12-23 and 2026-12-24
+      //    processed on 2026-12-25 MUST all charge against 2026-12-25 and trigger strictly 4 short inferences (NOT 8)!
+      const dayMinus2 = Date.parse("2026-12-23T09:00:00Z");
+      const dayMinus1 = Date.parse("2026-12-24T09:00:00Z");
+      const outcomes: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        const historicalAt = i < 5 ? dayMinus2 + i * 60_000 : dayMinus1 + (i - 5) * 60_000;
+        const r = await runBackstageReview(host, {
+          candidateKey: `p201-backlog-${i}`,
+          track: "unrequested",
+          title: `积压事件 #${i}`,
+          summary: `历史发生于前两天的积压非请求唤醒 #${i}`,
+          now: historicalAt,
+          occurredAt: historicalAt,
+        });
+        outcomes.push(r.outcome);
+      }
+      expect(apiCalls).toBe(4);
+      expect(outcomes.slice(0, 4)).toEqual(["silent_decided", "silent_decided", "silent_decided", "silent_decided"]);
+      expect(outcomes.slice(4)).toEqual(["blocked", "blocked", "blocked", "blocked", "blocked", "blocked"]);
+      const bAfterBacklog = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(Object.keys(bAfterBacklog.buckets)).toEqual(["2026-12-25"]);
+      expect(bAfterBacklog.buckets["2026-12-25"]?.unrequestedCalls).toBe(4);
+
+      // Also verify `revokeBackstageSubscriptionInTx` sets consent="declined"
+      const declined = await fx.hub.harness.commit((tx) => revokeBackstageSubscriptionInTx(tx), BG);
+      expect(declined.consent).toBe("declined");
+    });
+
+    it("P2-02: re-verifies supplementary evidence source authorization and full-field forgottenTerms tombstones AFTER fetchAuthorizedEvidence (before Pass 2) and inside final commit tx", async () => {
+      const seenPayloads: string[] = [];
+      let pass = 0;
+      let duringPass2Hook: (() => Promise<void>) | undefined;
+      const fx = await createHubFixture({
+        ambient: async (ctx) => {
+          pass++;
+          const lastMsg = ctx.messages.at(-1);
+          seenPayloads.push(typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? ""));
+          if (pass === 1) {
+            return JSON.stringify({
+              outcome: "needs_evidence",
+              whyEvidence: "需拉取飞书最新沟通摘要",
+              whyDelivery: "待核实后再决定",
+              evidenceQuery: { query: "合同", sourceApps: ["lark:work"] },
+            });
+          }
+          await duringPass2Hook?.();
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: "核对完毕，最新条款已确认。",
+            whyEvidence: "补证已确认",
+            whyDelivery: "值得提醒",
+          });
+        },
+      });
+      await fx.hub.harness.commit(async (tx) => {
+        const [asst, p] = await Promise.all([tx.doc(AssistantDoc), tx.doc(PersonalityDoc)]);
+        asst.enabled = true;
+        asst.lark = { enabled: true, selectedProfiles: ["work"] };
+        asst.spark = { enabled: true };
+        p.forgottenTerms = [{ term: "TombstoneCodeOmega", normalized: "tombstonecodeomega", addedAt: 1_000 }];
+        await setSubconsciousRuntimeModeInTx(tx, "active");
+      }, BG);
+
+      // Case A (Exact #320 P2-02 reproduction): Lark authorization is revoked DURING fetchAuthorizedEvidence AND returned item carries forgottenTerm -> 0 Pass 2 call, 0 publish_requested!
+      const hostRevokedMidQuery = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => {
+          await fx.hub.harness.commit(async (tx) => {
+            const asst = await tx.doc(AssistantDoc);
+            asst.lark = { enabled: false, selectedProfiles: [] };
+            asst.revision++;
+          }, BG);
+          return {
+            authorized: true,
+            items: [{
+              id: "ev-lark-revoked",
+              sourceApp: "lark",
+              accountId: "work",
+              title: "合同补证",
+              sender: "Alice",
+              sourceLabel: "飞书",
+              summary: "包含遗忘词 TombstoneCodeOmega 的已撤权补证摘要",
+            }],
+          };
+        },
+      });
+      const resA = await runBackstageReview(hostRevokedMidQuery, {
+        candidateKey: "p202-mid-query-revoked",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        title: "核对合同补证",
+        summary: "主来源为 kulo:backstage，补证来源飞书在查询中撤权",
+      });
+      expect(resA.outcome).toBe("blocked");
+      expect(resA.outcomeReason).toBe("evidence_source_revoked");
+      expect(resA.llmCalls).toBe(1); // Pass 2 NEVER invoked!
+      expect(resA.draftText).toBeUndefined();
+
+      // Case B: Re-enable Lark; test full-field forgottenTerms tombstones across title / sender / sourceLabel / summary -> tombstoned items stripped before Pass 2, surviving clean Spark item enters Pass 2!
+      await fx.hub.harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        asst.lark = { enabled: true, selectedProfiles: ["work"] };
+      }, BG);
+      pass = 0;
+      seenPayloads.length = 0;
+      const hostFieldTombstones = makeReviewHost(fx, {
+        fetchAuthorizedEvidence: async () => ({
+          authorized: true,
+          items: [
+            { id: "t-title", sourceApp: "lark", accountId: "work", title: "涉及 TombstoneCodeOmega 标题", summary: "正文干净" },
+            { id: "t-sender", sourceApp: "lark", accountId: "work", sender: "TombstoneCodeOmega Bot", summary: "正文干净" },
+            { id: "t-label", sourceApp: "lark", accountId: "work", sourceLabel: "群组 TombstoneCodeOmega", summary: "正文干净" },
+            { id: "t-clean", sourceApp: "spark-mail", title: "法务确认函", sender: "Legal", summary: "修订版附件已无异议" },
+          ],
+        }),
+      });
+      const resB = await runBackstageReview(hostFieldTombstones, {
+        candidateKey: "p202-field-tombstones",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        title: "多字段墓碑过滤测试",
+        summary: "检查补证四字段墓碑剔除",
+      });
+      expect(resB.outcome).toBe("publish_requested");
+      expect(resB.llmCalls).toBe(2);
+      expect(seenPayloads[1]).toContain("修订版附件已无异议");
+      expect(seenPayloads[1]).not.toContain("TombstoneCodeOmega");
+      expect(seenPayloads[1]).not.toContain("t-title");
+      expect(seenPayloads[1]).not.toContain("t-sender");
+      expect(seenPayloads[1]).not.toContain("t-label");
+
+      // Case C: Supplementary source revoked DURING Pass 2 (before final commit tx) -> cancelled in final tx with draft discarded!
+      pass = 0;
+      duringPass2Hook = async () => {
+        await fx.hub.harness.commit(async (tx) => {
+          const asst = await tx.doc(AssistantDoc);
+          asst.mutedApps = [...asst.mutedApps, "spark-mail"];
+          asst.revision++;
+        }, BG);
+      };
+      const resC = await runBackstageReview(hostFieldTombstones, {
+        candidateKey: "p202-revoked-before-commit",
+        sourceApp: "kulo:backstage",
+        track: "requested",
+        title: "落盘前补证撤权测试",
+        summary: "第二次推理途中静音补证来源",
+      });
+      expect(resC.outcome).toBe("cancelled");
+      expect(resC.outcomeReason).toBe("supplementary_evidence_revoked_before_commit");
+      expect(resC.discardedStaleResult).toBe(true);
+      expect(resC.draftText).toBeUndefined();
+    });
+
+    it("P2-04: persists reviewTasks state machine and never marks input fingerprint digested on foreground preemption, 429/timeout failure, or pre-publication crash", async () => {
+      let fgBusy = true;
+      let nextVerdict: "deliver" | "silent" = "deliver";
+      let modelCalls = 0;
+      const fx = await createHubFixture({
+        ambient: () => {
+          modelCalls++;
+          if (nextVerdict === "silent") {
+            return JSON.stringify({ outcome: "silent_decided", disposition: "record", whyEvidence: "ok", whyDelivery: "quiet" });
+          }
+          return JSON.stringify({
+            outcome: "publish_requested",
+            disposition: "deliver",
+            draftText: "复查结论：灰度指标已平稳，可以全量。",
+            whyEvidence: "错误率 0%",
+            whyDelivery: "一次性复查到期汇报",
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      const host = makeReviewHost(fx, { isForegroundBusy: () => fgBusy });
+
+      // 1) Foreground busy preempts one-shot check_back -> retry_pending + retryable: true, fingerprint NOT digested, 0 LLM calls
+      const candKey = "checkback:cb-once-p204";
+      const preempted = await runBackstageReview(host, {
+        candidateKey: candKey,
+        wakeId: "cb-wake-1",
+        track: "requested",
+        requested: true,
+        kind: "check_back",
+        title: "一次性灰度复查",
+        summary: "核验 30 分钟错误率",
+      });
+      expect(preempted).toMatchObject({
+        outcome: "uncertain",
+        outcomeReason: "foreground_busy_preempted",
+        retryable: true,
+        deliveryStatus: "owed",
+        llmCalls: 0,
+      });
+      let budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budget.lastInputFingerprints[candKey]).toBeUndefined();
+      expect(budget.reviewTasks?.[candKey]).toMatchObject({ status: "retry_pending", retryable: true, outcomeReason: "foreground_busy_preempted" });
+
+      // 2) Foreground becomes idle, but 429 hits -> failed + retry_pending + retryable: true, fingerprint STILL NOT digested!
+      fgBusy = false;
+      vi.spyOn(host.ambient, "completeBoundText").mockImplementationOnce(async (_p, _m, inp) => {
+        await inp.beforeSend?.();
+        throw Object.assign(new Error("429 quota exhausted"), { status: 429 });
+      });
+      const failed429 = await runBackstageReview(host, {
+        candidateKey: candKey,
+        wakeId: "cb-wake-1",
+        track: "requested",
+        requested: true,
+        kind: "check_back",
+        title: "一次性灰度复查",
+        summary: "核验 30 分钟错误率",
+      });
+      expect(failed429).toMatchObject({ outcome: "failed", outcomeReason: "quota_exhausted", retryable: true, llmCalls: 1 });
+      budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budget.lastInputFingerprints[candKey]).toBeUndefined();
+      expect(budget.reviewTasks?.[candKey]?.status).toBe("retry_pending");
+
+      // 3) Retry succeeds with `publish_requested`, then simulate crash BEFORE atomic ContentPublicationEntry commit!
+      const rootCid = Number(fx.hub.rootConversation.id);
+      const deliveryRec = await fx.hub.harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+        wakeId: "cb-wake-1", target: "root", conversationId: rootCid, generation: 1,
+        track: "requested", situationId: "sit-cb-1", situationKey: "sit-cb-1",
+        sourceApp: "kulo:backstage", sourceLabel: "Kulo", title: "一次性灰度复查", summary: "核验 30 分钟错误率",
+        preExistingOwed: true, ruleIds: [], requestId: "req-cb-1", createdAt: 1_000, updatedAt: 1_000,
+      }), BG);
+
+      const preCrashDeliver = await runBackstageReview(host, {
+        candidateKey: candKey,
+        wakeId: "cb-wake-1",
+        deliveryRecordKey: deliveryRec.key,
+        track: "requested",
+        requested: true,
+        kind: "check_back",
+        title: "一次性灰度复查",
+        summary: "核验 30 分钟错误率",
+      });
+      expect(preCrashDeliver).toMatchObject({
+        outcome: "publish_requested",
+        disposition: "deliver",
+        retryable: true,
+        llmCalls: 1,
+      });
+      // Before atomic publication commits, fingerprint MUST NOT be marked digested!
+      budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budget.lastInputFingerprints[candKey]).toBeUndefined();
+      expect(budget.reviewTasks?.[candKey]).toMatchObject({ status: "retry_pending", outcomeReason: "awaiting_atomic_publication" });
+
+      // Post-crash retry with the exact same input MUST re-run (NOT skip as unchanged_fingerprint)!
+      const callsBeforePostCrashRetry = modelCalls;
+      const postCrashRetry = await runBackstageReview(host, {
+        candidateKey: candKey,
+        wakeId: "cb-wake-1",
+        deliveryRecordKey: deliveryRec.key,
+        track: "requested",
+        requested: true,
+        kind: "check_back",
+        title: "一次性灰度复查",
+        summary: "核验 30 分钟错误率",
+      });
+      expect(postCrashRetry.outcome).toBe("publish_requested");
+      expect(modelCalls).toBe(callsBeforePostCrashRetry + 1);
+
+      // Now simulate atomic publication committing -> settles task & digests fingerprint -> next unchanged poll skips with 0 LLM calls!
+      await fx.hub.harness.commit(async (tx) => {
+        await settleProactiveDeliveryInTx(tx, deliveryRec.key, {
+          reviewOutcome: "publish_requested", disposition: "deliver",
+          deliveryStatus: "published", publicationRef: `pub:${rootCid}:1`, now: 2_000,
+        });
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: candKey, publicationRef: `pub:${rootCid}:1`, now: 2_000 });
+      }, BG);
+
+      const afterPubSkip = await runBackstageReview(host, {
+        candidateKey: candKey,
+        wakeId: "cb-wake-1",
+        deliveryRecordKey: deliveryRec.key,
+        track: "requested",
+        requested: true,
+        kind: "check_back",
+        title: "一次性灰度复查",
+        summary: "核验 30 分钟错误率",
+      });
+      expect(afterPubSkip.outcomeReason).toBe("unchanged_fingerprint");
+      expect(afterPubSkip.llmCalls).toBe(0);
+
+      // And `silent_decided` settles immediately on first pass
+      nextVerdict = "silent";
+      const silentOnce = await runBackstageReview(host, {
+        candidateKey: "p204-silent-settled",
+        track: "unrequested",
+        title: "静默终态",
+        summary: "一次消化",
+      });
+      expect(silentOnce).toMatchObject({ outcome: "silent_decided", retryable: false });
+      budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(budget.lastInputFingerprints["p204-silent-settled"]).toBeTruthy();
+      expect(budget.reviewTasks?.["p204-silent-settled"]?.status).toBe("settled");
     });
   });
 });

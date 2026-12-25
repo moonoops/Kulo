@@ -10,8 +10,12 @@ import {
 } from "./work-continuity.js";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_RETRY_DELAY_MS = 2_000;
+const MAX_RETRY_DELAY_MS = 30_000;
 
 function isPermanentCheckBackError(err: unknown): err is KuloHttpError {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "backup_restore_frozen") return false;
   if (err instanceof KuloHttpError) {
     return err.status === 400 || err.status === 403 || err.status === 404 || err.status === 409;
   }
@@ -33,11 +37,18 @@ export interface CheckBackRuntimeOptions {
   setTimer?: (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   canRun?: () => boolean;
+  retryDelayMs?: number;
 }
 
 interface ArmedCheckBackTimer {
   generation: number;
   dueAt: number;
+  handle: ReturnType<typeof setTimeout>;
+}
+
+interface ArmedCheckBackRetryTimer {
+  generation: number;
+  attempt: number;
   handle: ReturnType<typeof setTimeout>;
 }
 
@@ -64,7 +75,9 @@ export class CheckBackRuntime {
   readonly #setTimer: NonNullable<CheckBackRuntimeOptions["setTimer"]>;
   readonly #clearTimer: NonNullable<CheckBackRuntimeOptions["clearTimer"]>;
   readonly #canRun?: () => boolean;
+  readonly #retryDelayMs: number;
   readonly #timers = new Map<string, ArmedCheckBackTimer>();
+  readonly #retryTimers = new Map<string, ArmedCheckBackRetryTimer>();
   readonly #executing = new Set<string>();
   readonly #inFlight = new Set<Promise<unknown>>();
   readonly #unsubSchedule: () => void;
@@ -81,12 +94,14 @@ export class CheckBackRuntime {
     });
     this.#clearTimer = options.clearTimer ?? ((h) => clearTimeout(h));
     this.#canRun = options.canRun;
+    this.#retryDelayMs = Math.max(10, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
     this.#unsubSchedule = registerCheckBackScheduleListener(this.#harness, (ctx) => this.onScheduleChanged(ctx));
   }
 
   #now(): number { return this.#nowFn(); }
   #blocked(): boolean { return this.#closed || this.#canRun?.() === false; }
   get armedTimerCount(): number { return this.#timers.size; }
+  get armedRetryTimerCount(): number { return this.#retryTimers.size; }
 
   #track<T>(promise: Promise<T>): Promise<T> {
     this.#inFlight.add(promise);
@@ -120,9 +135,37 @@ export class CheckBackRuntime {
     this.#timers.set(record.id, { generation: expectedGen, dueAt: record.dueAt, handle });
   }
 
+  #disarmRetry(id: string, expectedGeneration?: number): void {
+    const cur = this.#retryTimers.get(id);
+    if (!cur || (expectedGeneration !== undefined && cur.generation !== expectedGeneration)) return;
+    this.#clearTimer(cur.handle);
+    this.#retryTimers.delete(id);
+  }
+
+  #armRetry(record: CheckBackRecord, attempt = 1): void {
+    if (this.#closed || record.status !== "claimed") return;
+    const claimedGen = record.pendingExecution?.claimedGeneration ?? record.generation;
+    const cur = this.#retryTimers.get(record.id);
+    if (cur && cur.generation === claimedGen) return;
+    if (cur) this.#disarmRetry(record.id);
+    const delay = Math.min(this.#retryDelayMs * Math.pow(2, Math.max(0, attempt - 1)), MAX_RETRY_DELAY_MS);
+    const handle = this.#setTimer(() => {
+      this.#disarmRetry(record.id, claimedGen);
+      if (this.#closed) return;
+      const effectiveClaimant = record.pendingExecution?.claimant ?? record.claimedBy ?? "timer";
+      const earlySettlement = resolvePersistedEarlySettlement(record, effectiveClaimant);
+      void this.#track(this.#runClaimed(record, effectiveClaimant, {
+        recoveredFromCrash: true,
+        retryAttempt: attempt + 1,
+        ...(earlySettlement ? { earlySettlement } : {}),
+      }).catch(() => false));
+    }, delay);
+    this.#retryTimers.set(record.id, { generation: claimedGen, attempt, handle });
+  }
+
   async #runClaimed(
     record: CheckBackRecord, claimant: CheckBackClaimant,
-    opts?: { recoveredFromCrash?: boolean; earlySettlement?: CheckBackExecutionContext["earlySettlement"] },
+    opts?: { recoveredFromCrash?: boolean; retryAttempt?: number; earlySettlement?: CheckBackExecutionContext["earlySettlement"] },
     ctx: Context = BG,
   ): Promise<boolean> {
     const claimedGen = record.pendingExecution?.claimedGeneration ?? record.generation;
@@ -134,7 +177,10 @@ export class CheckBackRuntime {
       const pre = await this.#harness.commit((tx) => verifyClaimedCheckBackBeforeDispatchInTx(tx, {
         id: record.id, expectedGeneration: claimedGen, now: this.#now(),
       }), ctx);
-      if (!pre.ok || this.#blocked()) return false;
+      if (!pre.ok || this.#blocked()) {
+        if (!pre.ok) this.#disarmRetry(record.id, claimedGen);
+        return false;
+      }
       const verified = pre.record;
       const earlySettlement = resolvePersistedEarlySettlement(verified, effectiveClaimant, opts?.earlySettlement);
       let res: Awaited<ReturnType<CheckBackRuntimeOptions["executeCheckBack"]>>;
@@ -146,6 +192,7 @@ export class CheckBackRuntime {
         });
       } catch (err) {
         if (!this.#closed && isPermanentCheckBackError(err)) {
+          this.#disarmRetry(record.id, claimedGen);
           const code = typeof err.code === "string" ? err.code : "";
           const outcome = code === "stale_ticket_epoch" || code === "ticket_unauthorized"
             ? "stale_ticket_authority"
@@ -155,9 +202,13 @@ export class CheckBackRuntime {
           }), ctx).catch(() => null);
           return false;
         }
+        if (!this.#closed && (err as { code?: unknown } | null)?.code !== "backup_restore_frozen") {
+          this.#armRetry(verified, opts?.retryAttempt ?? 1);
+        }
         throw err;
       }
       if (this.#closed) return false;
+      this.#disarmRetry(record.id, claimedGen);
       const outcome = typeof res === "string" ? res : res?.outcome ?? earlySettlement?.summary;
       const completed = await this.#harness.commit((tx) => completeCheckBackInTx(tx, {
         id: record.id, expectedGeneration: claimedGen, outcome, now: this.#now(),
@@ -198,9 +249,13 @@ export class CheckBackRuntime {
       (tx) => recoverCheckBacksInTx(tx, this.#now()), ctx,
     );
     const activeUpcoming = new Map(upcoming.map((cb) => [cb.id, cb]));
+    const activeClaimed = new Map(interruptedClaimed.map((cb) => [cb.id, cb.pendingExecution?.claimedGeneration ?? cb.generation]));
     for (const [id, timer] of [...this.#timers.entries()]) {
       const next = activeUpcoming.get(id);
       if (!next || next.generation !== timer.generation || next.dueAt !== timer.dueAt) this.#disarm(id);
+    }
+    for (const [id, rTimer] of [...this.#retryTimers.entries()]) {
+      if (activeClaimed.get(id) !== rTimer.generation) this.#disarmRetry(id);
     }
     for (const cb of upcoming) this.#arm(cb);
 
@@ -236,7 +291,7 @@ export class CheckBackRuntime {
   async onGoalWorkerSettled(
     input: { goalId?: string; ticketId?: string; runEpoch?: number; checkBackId?: string; summary?: string; now?: number },
     ctx: Context = BG,
-  ): Promise<{ settledIds: string[]; skipped: Array<{ id: string; reason: string }> }> {
+  ): Promise<{ settledIds: string[]; skipped: Array<{ id: string; reason: string }>; failed?: Array<{ id: string; error: string }> }> {
     if (this.#blocked()) return { settledIds: [], skipped: [] };
     return this.#track((async () => {
       const snap = await this.#harness.snapshot(WorkContinuityDoc, ctx);
@@ -251,32 +306,44 @@ export class CheckBackRuntime {
           ))
         ),
       );
-      const settledIds: string[] = [], skipped: Array<{ id: string; reason: string }> = [];
+      const settledIds: string[] = [], skipped: Array<{ id: string; reason: string }> = [], failed: Array<{ id: string; error: string }> = [];
       for (const cand of candidates) {
-        const effGoalId = input.goalId ?? cand.goalId;
-        const effTicketId = normTid ?? cand.ticketId ?? snap?.goals?.[cand.goalId]?.ticketId;
-        const claimed = await claimCheckBack(this.#harness, {
-          id: cand.id,
-          expectedGeneration: cand.generation,
-          claimant: "receipt",
-          now: input.now ?? this.#now(),
-          receiptGoalId: effGoalId,
-          receiptTicketId: effTicketId,
-          receiptRunEpoch: input.runEpoch,
-          receiptSummary: input.summary,
-        }, ctx);
-        if (!claimed.claimed) {
-          skipped.push({ id: cand.id, reason: claimed.reason });
-          continue;
+        if (this.#blocked()) break;
+        try {
+          const effGoalId = input.goalId ?? cand.goalId;
+          const effTicketId = normTid ?? cand.ticketId ?? snap?.goals?.[cand.goalId]?.ticketId;
+          const claimed = await claimCheckBack(this.#harness, {
+            id: cand.id,
+            expectedGeneration: cand.generation,
+            claimant: "receipt",
+            now: input.now ?? this.#now(),
+            receiptGoalId: effGoalId,
+            receiptTicketId: effTicketId,
+            receiptRunEpoch: input.runEpoch,
+            receiptSummary: input.summary,
+          }, ctx);
+          if (!claimed.claimed) {
+            skipped.push({ id: cand.id, reason: claimed.reason });
+            continue;
+          }
+          this.#disarm(cand.id);
+          const earlySettlement = resolvePersistedEarlySettlement(claimed.record, "receipt", compact({
+            goalId: effGoalId, ticketId: effTicketId, runEpoch: input.runEpoch, summary: input.summary,
+          }));
+          const ok = await this.#runClaimed(claimed.record, "receipt", { earlySettlement }, ctx);
+          if (ok) settledIds.push(cand.id);
+        } catch (err) {
+          const code = (err as { code?: unknown } | null)?.code;
+          if (code === "backup_restore_frozen") {
+            skipped.push({ id: cand.id, reason: "backup_restore_frozen" });
+            continue;
+          }
+          failed.push({ id: cand.id, error: err instanceof Error ? err.message : String(err ?? "dispatch_failed") });
+          const liveCb = (await this.#harness.snapshot(WorkContinuityDoc, ctx).catch(() => undefined))?.checkBacks?.[cand.id];
+          if (liveCb?.status === "claimed") this.#armRetry(liveCb, 1);
         }
-        this.#disarm(cand.id);
-        const earlySettlement = resolvePersistedEarlySettlement(claimed.record, "receipt", compact({
-          goalId: effGoalId, ticketId: effTicketId, runEpoch: input.runEpoch, summary: input.summary,
-        }));
-        const ok = await this.#runClaimed(claimed.record, "receipt", { earlySettlement }, ctx);
-        if (ok) settledIds.push(cand.id);
       }
-      return { settledIds, skipped };
+      return { settledIds, skipped, ...(failed.length ? { failed } : {}) };
     })());
   }
 
@@ -288,6 +355,7 @@ export class CheckBackRuntime {
     this.#closed = true;
     this.#unsubSchedule();
     for (const id of [...this.#timers.keys()]) this.#disarm(id);
+    for (const id of [...this.#retryTimers.keys()]) this.#disarmRetry(id);
     await this.waitIdle();
   }
 }
