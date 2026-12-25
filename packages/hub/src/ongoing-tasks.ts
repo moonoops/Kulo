@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { LiveDoc, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type ConversationId, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { OngoingPauseUntilSchema, OngoingTaskActionInputSchema, type MainCheckinPausedReason, type OngoingTaskActionInput, type TicketRecord } from "@kulo/protocol";
 import { AssistantDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -12,6 +12,7 @@ import type { createWorkerTicketTask } from "./scheduler.js";
 import { KuloStateDoc, transitionTicketStatus } from "./state.js";
 import { computeNextRepeatRunAt, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
 import { admitTicketStopInTx, finalizeTicketStop, type AdmittedTicketStop, type FinalizeTicketStopDeps } from "./ticket-stop.js";
+import { controlCheckBackInTx, WorkContinuityDoc } from "./work-continuity.js";
 
 interface Host extends TaskListHost {
   harness: Harness; scheduler: MainCheckinScheduler; workerTask: ReturnType<typeof createWorkerTicketTask>;
@@ -111,15 +112,33 @@ export class OngoingTasks {
           throw planError("计划已变化或正在执行，请重新核对要暂停的名单。");
         }
         const expiry = row.watch?.expiresAt ?? row.checkin?.work?.request.expiresAt;
-        const single = row.checkin?.schedule.kind === "once" || row.ticket && !row.ticket.schedule?.repeatEverySeconds;
+        const single = row.checkin?.schedule.kind === "once" || Boolean(row.checkBack) || row.ticket && !row.ticket.schedule?.repeatEverySeconds;
         if (expiry !== undefined && expiry <= until || single && (!row.view.nextRunAt || row.view.nextRunAt <= until)) {
           throw planError("暂停期间有计划将到期，请先核对时间。");
         }
         pending.push(await this.#change(tx, row, { id, version, action: "pause" }, now));
-        pauseControl(row)!.pausedUntil = until;
+        if (row.checkBack) {
+          const liveCb = (await tx.doc(WorkContinuityDoc)).checkBacks[row.checkBack.id];
+          if (liveCb) liveCb.pausedUntil = until;
+        } else {
+          pauseControl(row)!.pausedUntil = until;
+        }
       }
       const paused = new Map((await taskRows(tx, this.host, now)).map(r => [r.view.id, r]));
-      for (const { id } of parsed.data.changes) await this.host.scheduler.pauses.schedule(tx, paused.get(id)!, until);
+      for (const { id } of parsed.data.changes) {
+        const pausedRow = paused.get(id)!;
+        if (pausedRow.checkBack) {
+          const dest = await pauseScope(tx, pausedRow);
+          if (!dest || pausedRow.checkBack.pausedUntil !== until || pausedRow.view.status !== "paused" || !pausedRow.view.actions.includes("resume")) {
+            throw planError("无法核对暂停期限或恢复条件，请检查计划及其原会话。");
+          }
+          await tx.createTask(this.host.scheduler.pauses.task, {
+            id: pausedRow.view.id, version: pausedRow.view.version, until, revision: pausedRow.checkBack.revision, scope: dest.scope,
+          }, { ownership: { kind: "conversation" }, conversationId: dest.cid as ConversationId, background: true });
+        } else {
+          await this.host.scheduler.pauses.schedule(tx, pausedRow, until);
+        }
+      }
       return pending;
     }, BG);
     await Promise.all(effects.map(e => this.#finish(e)));
@@ -130,7 +149,8 @@ export class OngoingTasks {
   async #resumeTemporary(tx: Tx, input: ResumeInput, now: number, denied: boolean) {
     const [row] = await taskRows(tx, this.host, now, input.id);
     if (!row) return false;
-    const plan = pauseControl(row);
+    const liveCb = row.checkBack ? (await tx.doc(WorkContinuityDoc)).checkBacks[row.checkBack.id] : undefined;
+    const plan = liveCb ?? pauseControl(row);
     if (!plan || plan.pausedUntil !== input.until || plan.revision !== input.revision) return false;
     const { id, version, actions, status } = row.view;
     if (denied || !this.host.canMutate() || version !== input.version || status !== "paused" ||
@@ -140,6 +160,7 @@ export class OngoingTasks {
       if (status === "paused") plan.pauseReason = "计划或授权已变化，请核对后恢复。";
       if (row.checkin) (await tx.doc(KuloMainCheckinsDoc)).revision++;
       if (row.watch) (await tx.doc(AssistantDoc)).revision++;
+      if (liveCb) (await tx.doc(WorkContinuityDoc)).revision++;
       return true;
     }
     await this.#change(tx, row, { id, version, action: "resume" }, now);
@@ -193,6 +214,17 @@ export class OngoingTasks {
       watch.updatedAt = now;
       (await tx.doc(AssistantDoc)).revision++;
       return { suppress, run: stop ? row.run : undefined };
+    }
+    if (row.checkBack) {
+      if (action === "stop" || action === "skip") throw planError("当前计划不能执行此操作。");
+      await controlCheckBackInTx(tx, {
+        id: row.checkBack.id,
+        action,
+        at: input.at ?? view.resumeAt,
+        pauseReason: revoked ? reasonText[revoked] : undefined,
+        now,
+      });
+      return {};
     }
     if (!ticket?.schedule) throw missing();
     const s = ticket.schedule, plan = revisePlan(s);

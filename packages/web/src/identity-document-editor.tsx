@@ -8,7 +8,9 @@ import { useRegisterShortcutSave } from "./features/shortcuts/shortcuts";
 import { KuloApiError, kuloRest } from "./kulo-api";
 import { translate as tr, useI18n } from "./kulo-i18n";
 
-const fileLabel = (file: IdentityFile) => file === "identity-agreement.md" ? tr("身份约定", "Identity agreement") : tr("协作关系", "Collaboration");
+const fileLabel = (file: IdentityFile) => file === "identity-agreement.md"
+  ? tr("身份约定", "Identity agreement")
+  : file === "proactive-preferences.md" ? tr("主动提醒偏好", "Proactive preferences") : tr("协作关系", "Collaboration");
 
 interface IdentityReviewState {
   open: boolean; file: IdentityFile; before: string; after: string;

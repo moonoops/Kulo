@@ -1070,7 +1070,7 @@ describe("KuloPersonality unit & durability", () => {
     await f.p.start();
     is(rs(await f.p.snapshot()).nextRunAt, null);
     await runSeq([1.5, 366], (d) => rejS(f.enable({ intervalDays: d }), 400));
-    eq((await f.files.list()).files.map((e) => e.file), [ID_F, REL_F]);
+    eq((await f.files.list()).files.map((e) => e.file), [ID_F, REL_F, "proactive-preferences.md"]);
     await runSeq(["identity.md", "principles.md", "focus.md"], (rm) => rejS(f.files.read(rm), 400));
     const id0 = await f.p.readIdentity();
     eq([id0.file, id0.exists, id0.content.includes("Identity Agreement")], [ID_F, false, true]);

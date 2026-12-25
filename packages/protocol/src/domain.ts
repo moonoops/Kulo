@@ -148,7 +148,7 @@ export type AgentFace = "idle" | "thinking" | "working" | "happy" | "waiting" | 
 export interface AgentExpressionState { face: AgentFace; cue?: string; updatedAt: number; expiresAt: number }
 
 // --- Identity & Relationship Documents ---
-export const IDENTITY_FILES = ["identity-agreement.md", "relationship.md"] as const;
+export const IDENTITY_FILES = ["identity-agreement.md", "relationship.md", "proactive-preferences.md"] as const;
 export type IdentityFile = (typeof IDENTITY_FILES)[number];
 export interface IdentityVersion { directoryRevision: number; sha256: string | null }
 export interface IdentityDirectoryState { directory: string; directoryRevision: number }
