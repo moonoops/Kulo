@@ -12,7 +12,7 @@ import {
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
-  buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
+  buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainStaticSystemPrompt,
   buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
@@ -410,5 +410,109 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       const prefsBody = turn2Plan.contextDelta!.split("## proactive-preferences.md\n")[1]!;
       expect(prefsBody.length).toBeLessThanOrEqual(320);
     }
+  });
+
+  it("Gate 2 R2 MF-14: enforces hard ceilings under full-load (1150-char relationship.md + 320-char proactive-preferences.md + livingSummary + envs/projects) and caps built-in orchestrator proactive-preferences section <= 400 chars", async () => {
+    const relationshipZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
+    const relationshipEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    expect(relationshipZh1150.length).toBe(1_150);
+    expect(relationshipEn1150.length).toBe(1_150);
+    expect(prefsZh320.length).toBe(320);
+    expect(prefsEn320.length).toBe(320);
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["antigravity", "claude-code", "codex", "hermes"] as const) {
+        const zhBaseCtx = {
+          agentName: "Kulo", language: "zh" as const, kind, posture,
+          localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+          identityDocuments: [
+            { file: "relationship.md" as const, text: relationshipZh1150 },
+            { file: "proactive-preferences.md" as const, text: prefsZh320 },
+          ],
+        };
+        const enBaseCtx = {
+          ...zhBaseCtx,
+          language: "en" as const,
+          identityDocuments: [
+            { file: "relationship.md" as const, text: relationshipEn1150 },
+            { file: "proactive-preferences.md" as const, text: prefsEn320 },
+          ],
+        };
+
+        for (const [lang, baseCtx, staticMax, combinedMax] of [
+          ["zh", zhBaseCtx, PROMPT_BUDGETS.mainBrainStaticZhMax, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", enBaseCtx, PROMPT_BUDGETS.mainBrainStaticEnMax, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const staticPrompt = buildMainBrainStaticSystemPrompt(baseCtx);
+          const seedNoSummary = buildMainBrainSessionSeed(baseCtx);
+          const appendNoSummary = buildMainBrainSystemPromptAppend(baseCtx);
+
+          const withSummaryCtx = { ...baseCtx, livingSummary: livingSummary1600 };
+          const seedWithSummary = buildMainBrainSessionSeed(withSummaryCtx);
+          const appendWithSummary = buildMainBrainSystemPromptAppend(withSummaryCtx);
+
+          expect(staticPrompt.length, `static ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(staticMax);
+          expect(seedNoSummary.length, `seed (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedMax);
+          expect(seedWithSummary.length, `seed (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedWithSummaryMax);
+          expect(appendNoSummary.length, `append (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(appendWithSummary.length, `append (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax + 1_200);
+
+          expect(seedNoSummary).toContain("## relationship.md");
+          expect(seedNoSummary).toContain("## proactive-preferences.md");
+          expect(appendNoSummary).toContain("## relationship.md");
+          expect(appendNoSummary).toContain("## proactive-preferences.md");
+          expect(seedWithSummary).toContain("# Living Summary");
+          expect(seedWithSummary).toContain("## relationship.md");
+          expect(seedWithSummary).toContain("## proactive-preferences.md");
+        }
+      }
+    }
+
+    // Built-in `prompts/orchestrator.ts` MUST cap the `## proactive-preferences.md` block to <= 400 chars!
+    const oversizedPrefs = `# 主动提醒偏好\n${"- 每天 22:30–08:00 静默免打扰；关于营销周刊、促销弹窗、非紧急群聊投票一律不主动打扰。\n".repeat(30)}`;
+    const sections = createOrchestratorSections({
+      getAgentName: () => "Kulo",
+      getUserName: () => "Alex",
+      getLanguage: () => "zh-CN",
+      getEnvs: () => envs,
+      getExecutionTrustMode: () => "trusted",
+      getBuiltinMemoryState: () => ({ active: true, sharedActive: false }),
+      getMediaCapabilities: async () => ({ imageInput: false, audioInput: false, imageGeneration: false, speechSynthesis: false }),
+      getPersonalityContext: async () => ({
+        identityAgreement: "# 身份约定\n你是 Kulo。",
+        relationship: relationshipZh1150,
+        proactivePreferences: oversizedPrefs,
+        livingSummary: "",
+        forgottenCount: 0,
+      }),
+    });
+    const relSec = sections.find((s) => s.key === "kulo_relationship")!;
+    const rendered = await relSec.render({ conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as never, ctx);
+    expect(rendered).toContain("## proactive-preferences.md\n");
+    const prefsIdx = rendered!.indexOf("## proactive-preferences.md\n");
+    expect(prefsIdx).toBeGreaterThanOrEqual(0);
+    const prefsSection = rendered!.slice(prefsIdx);
+    expect(prefsSection.length).toBeLessThanOrEqual(400);
   });
 });

@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import {
-  claimCheckBack, completeCheckBackInTx, recoverCheckBacksInTx, WorkContinuityDoc,
+  claimCheckBack, completeCheckBackInTx, recoverCheckBacksInTx, registerCheckBackScheduleListener, WorkContinuityDoc,
   type CheckBackClaimant, type CheckBackRecord,
 } from "./work-continuity.js";
 
@@ -39,6 +39,7 @@ export class CheckBackRuntime {
   readonly #timers = new Map<string, ArmedCheckBackTimer>();
   readonly #executing = new Set<string>();
   readonly #inFlight = new Set<Promise<unknown>>();
+  readonly #unsubSchedule: () => void;
   #closed = false;
 
   constructor(options: CheckBackRuntimeOptions) {
@@ -52,6 +53,7 @@ export class CheckBackRuntime {
     });
     this.#clearTimer = options.clearTimer ?? ((h) => clearTimeout(h));
     this.#canRun = options.canRun;
+    this.#unsubSchedule = registerCheckBackScheduleListener(this.#harness, (ctx) => this.onScheduleChanged(ctx));
   }
 
   #now(): number { return this.#nowFn(); }
@@ -207,6 +209,7 @@ export class CheckBackRuntime {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#unsubSchedule();
     for (const id of [...this.#timers.keys()]) this.#disarm(id);
     await this.waitIdle();
   }

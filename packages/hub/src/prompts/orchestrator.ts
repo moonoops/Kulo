@@ -7,11 +7,40 @@ import {
 } from "@kulo/protocol";
 import { memberPolicy } from "./member-policy.js";
 import { compact } from "../core/validation.js";
-import { getIdentityTemplate, isUneditedIdentityPlaceholder, readIdentityContext } from "../identity-files.js";
+import {
+  KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH,
+  getIdentityTemplate, isUneditedIdentityPlaceholder, readIdentityContext,
+} from "../identity-files.js";
 import { isScopedWorkspace, workspaceProjectAllowed, workspacePrompt, workspaceToolAllowed, workspaceTopic } from "../workspace-context.js";
 import { KuloProjectsDoc } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "../settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "../state.js";
+
+const MAX_ORCHESTRATOR_PROACTIVE_PREFS_SECTION_CHARS = 400;
+const ORCHESTRATOR_PROACTIVE_PREFS_HEADING = "## proactive-preferences.md\n";
+const ORCHESTRATOR_PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
+  [KULO_IDENTITY_TEMPLATES["proactive-preferences.md"], KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]]
+    .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
+);
+
+function formatOrchestratorProactivePreferencesSection(rawPrefs: string | undefined): string {
+  if (!rawPrefs || isUneditedIdentityPlaceholder("proactive-preferences.md", rawPrefs)) return "";
+  const stripped = rawPrefs
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => {
+      const t = l.trim();
+      return Boolean(t) && !ORCHESTRATOR_PROACTIVE_PREF_TEMPLATE_LINES.has(t);
+    })
+    .join("\n")
+    .trim();
+  const body = stripped || rawPrefs.trim();
+  if (!body) return "";
+  const maxBodyChars = MAX_ORCHESTRATOR_PROACTIVE_PREFS_SECTION_CHARS - ORCHESTRATOR_PROACTIVE_PREFS_HEADING.length;
+  const clipped = body.length <= maxBodyChars ? body : `${body.slice(0, maxBodyChars - 1).trimEnd()}…`;
+  return `${ORCHESTRATOR_PROACTIVE_PREFS_HEADING}${clipped}`;
+}
 
 const formatUserNameLine = (userName?: string): string => {
   const clean = userName?.replace(/[\r\n\0]+/g, " ").trim();
@@ -162,10 +191,10 @@ export function createOrchestratorSections(options: {
     if (isScopedWorkspace(state, Number(input.conversationId))) return;
     const topicId = state?.conversationToTopic?.[String(input.conversationId)];
     const { relationship, proactivePreferences } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
-    const cleanPrefs = !proactivePreferences || isUneditedIdentityPlaceholder("proactive-preferences.md", proactivePreferences) ? "" : proactivePreferences.trim();
+    const prefsBlock = formatOrchestratorProactivePreferencesSection(proactivePreferences);
     const text = [
       isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
-      cleanPrefs ? `## proactive-preferences.md\n${cleanPrefs}` : "",
+      prefsBlock,
       await options.getPreferences?.(Number(input.conversationId)),
     ].filter(Boolean).join("\n\n");
     return text ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${text}` : undefined;

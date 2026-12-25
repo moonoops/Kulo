@@ -1,21 +1,25 @@
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, UserEntry, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
-import { PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
+import { hasExplicitProactivePreferenceIntent, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
 import { relationshipForModel, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
 import {
   KULO_DISPATCH_DESCRIPTION, KULO_DISPATCH_EXECUTE_AT_DESCRIPTION, KULO_DISPATCH_GOAL_DESCRIPTION,
   KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION, KULO_STOP_DESCRIPTION,
 } from "./prompts/tool-descriptions.js";
-import { detectAutomaticTurnFromDescendingEntries } from "./schedule-authority.js";
+import { detectAutomaticTurnFromDescendingEntries, extractUserEntryPlainText, isAutomaticScheduleTurnEntry } from "./schedule-authority.js";
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
-import { mutateProactivePreferencesWithRevision } from "./work-continuity.js";
+import { KuloUserEntry } from "./ui-cards.js";
+import {
+  controlAuthorizedCheckBack, createAuthorizedGoal, mutateProactivePreferencesWithRevision,
+  queryAuthorizedAgenda, scheduleAuthorizedCheckBack, WorkContinuityDoc,
+} from "./work-continuity.js";
 import { workspaceAssignmentRules } from "./workspace-assignment.js";
 import { workspaceActor, workspaceCandidates } from "./workspace-executor.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
@@ -117,8 +121,12 @@ export interface OrchestratorController {
   proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
   readonly harness?: Harness;
   readonly identityFiles?: KuloIdentityFiles;
+  onCheckBackScheduleChanged?(context: Context): Promise<void>;
   writeProactivePreferences?(
-    req: { action?: "write" | "rollback"; expected: P.IdentityVersion; content?: string; backupId?: string; summary: string; commandId?: string },
+    req: {
+      action?: "write" | "rollback"; expected: P.IdentityVersion; expectedPreferencesRevision?: number;
+      content?: string; backupId?: string; summary: string; commandId?: string; conversationId?: number; userEntryId?: number;
+    },
     source: { conversationId: number }, context: Context,
   ): Promise<P.IdentitySaved & { proactivePreferencesRevision: number }>;
   getForgottenTerms?(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]>;
@@ -179,6 +187,20 @@ export function createOrchestratorToolsExtension(
   builtinMemoryTools: readonly ToolRegistration[] = [],
 ) {
   const { toolObj, reqStr, optStr, optBool, optNum, optStrArr, optEnum, strEnum } = H;
+  const lastReadPrefsRevByTurn = new Map<string, number>();
+  const recordTurnPrefsRev = (turnKey: string | undefined, rev: number) => {
+    if (!turnKey) return;
+    lastReadPrefsRevByTurn.set(turnKey, rev);
+    if (lastReadPrefsRevByTurn.size > 128) lastReadPrefsRevByTurn.delete(lastReadPrefsRevByTurn.keys().next().value!);
+  };
+  const resolveLatestTurnUserEntry = async (cid: number, ctx: Context) => {
+    if (typeof ctl.harness?.conversation !== "function") return undefined;
+    const conv = await ctl.harness.conversation(cid as import("@earendil-works/pi-durable").ConversationId, ctx).catch(() => undefined);
+    const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
+    if (!page?.items.length || detectAutomaticTurnFromDescendingEntries(page.items)) return { automatic: true as const };
+    const entry = page.items.find((e) => (KuloUserEntry.is(e) || UserEntry.is(e)) && !isAutomaticScheduleTurnEntry(e));
+    return entry ? { automatic: false as const, entry } : { automatic: true as const };
+  };
   const mainExec = <A>(
     ok: unknown, msg: string,
     fn: (a: A, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof H.textToolResult>>,
@@ -323,11 +345,18 @@ export function createOrchestratorToolsExtension(
       "Inspect current time/timezone, compact table tickets (default top 15 non-closed; "
       + "use kulo_inspect for full details), slots, and execution nodes. Kulo may request action='members' to list eligible members, duties, availability and assignment rules.",
     parameters: toolObj({
-      action: optEnum(["status", "members"] as const),
+      action: optEnum(["status", "members", "agenda"] as const),
       include_closed: optBool("Include closed tickets."),
       limit: optNum("Max tickets (1-50, default 15)."),
     }),
     execute: async (a, api, ctx) => {
+      if (a.action === "agenda") {
+        if (typeof ctl.harness?.commit !== "function") return H.toolErrorResult("当前工作区未启用连续性日程查询。");
+        const agenda = await queryAuthorizedAgenda(ctl.harness, {
+          conversationId: Number(api.conversationId), now: api.now(), includeCompleted: a.include_closed === true,
+        }, ctx);
+        return H.jsonToolResult({ agenda, current_time: new Date(api.now()).toISOString() });
+      }
       if (a.action === "members") {
         const { state, allowed, isSettings } = await isMainOrchestratorApi(api, ctx);
         const options = allowed && !isSettings && ctl.getMemberSettings
@@ -462,16 +491,26 @@ export function createOrchestratorToolsExtension(
     { file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) },
     true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
     async (a, api, ctx) => {
-      const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
-      const state = await api.snapshot(KuloStateDoc, ctx);
-      const topicId = state?.conversationToTopic?.[String(api.conversationId)];
+      const [data, state, contSnap] = await Promise.all([
+        ctl.readIdentityFiles(a.file as P.IdentityFile | undefined),
+        api.snapshot(KuloStateDoc, ctx),
+        api.snapshot(WorkContinuityDoc, ctx).catch(() => undefined),
+      ]);
+      const cid = Number(api.conversationId), topicId = state?.conversationToTopic?.[String(cid)];
       const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
+      const prefsRev = contSnap?.proactivePreferencesRevision ?? ctl.identityFiles?.proactivePreferencesRevision ?? 0;
+      const turnInfo = ("files" in data || data.file === PROACTIVE_PREFERENCES_FILE) ? await resolveLatestTurnUserEntry(cid, ctx) : undefined;
+      if (turnInfo && !turnInfo.automatic) recordTurnPrefsRev(`${cid}:${Number(turnInfo.entry.id)}`, prefsRev);
       // Backup summaries can contain text since forgotten, even when listing documents.
       const isPersonalDoc = !("files" in data) && (data.file === "relationship.md" || data.file === "proactive-preferences.md");
       const current = "files" in data
-        ? { ...data, files: data.files.map(file => ({ ...file, lastBackup: null })) }
-        : { ...data, lastBackup: null, content: !isPersonalDoc ? data.content
-          : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "" };
+        ? { ...data, files: data.files.map((file) => ({ ...file, lastBackup: null, ...(file.file === PROACTIVE_PREFERENCES_FILE ? { proactivePreferencesRevision: prefsRev } : {}) })) }
+        : {
+            ...data, lastBackup: null,
+            ...(data.file === PROACTIVE_PREFERENCES_FILE ? { proactivePreferencesRevision: prefsRev } : {}),
+            content: !isPersonalDoc ? data.content
+              : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "",
+          };
       const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_identity_write"]);
       return pretty(current, addTools.length ? { control: { addTools } } : undefined);
     },
@@ -501,6 +540,7 @@ export function createOrchestratorToolsExtension(
       summary: reqStr("Short change summary (<= 500 chars)."),
       expected_directory_revision: num({ description: "Last read version.directoryRevision." }),
       expected_sha256: reqStr("Last read version.sha256, or 'missing' when file did not exist."),
+      expected_preferences_revision: opt(int({ minimum: 0, description: "Monotonic proactivePreferencesRevision from last read." })),
       command_id: optStr("Optional idempotency key."),
     }),
     execute: async (a, api, ctx) => {
@@ -513,34 +553,45 @@ export function createOrchestratorToolsExtension(
         !main.allowed || main.isSettings || !isActiveRootConversation(cid, main.state)
         || Boolean(main.state?.conversationToTicket?.[cidKey] || main.state?.conversationToSubagent?.[cidKey])
       ) {
-        return H.rawToolResult(H.toolErrorResult("仅允许在 Kulo 主会话的真实用户发言回合更新主动提醒偏好。"));
-      }
-      const harness = ctl.harness;
-      if (harness) {
-        const conv = await harness.conversation(api.conversationId, ctx).catch(() => undefined);
-        const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
-        if (!page || detectAutomaticTurnFromDescendingEntries(page.items)) {
-          return H.rawToolResult(H.toolErrorResult("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。"));
-        }
+        return H.rawToolResult(H.toolErrorResult("仅允许在 Kulo 主会话的真实用户发言回合更新主动提醒偏好。", { code: "schedule_authority_denied" }));
       }
       const act = a.action ?? "write";
       if (act === "write" && typeof a.content !== "string") return H.rawToolResult(H.toolErrorResult("action='write' 时必须提供 content。"));
       if (act === "rollback" && !a.backup_id?.trim()) return H.rawToolResult(H.toolErrorResult("action='rollback' 时必须提供 backup_id。"));
+      const harness = typeof ctl.harness?.conversation === "function" ? ctl.harness : undefined;
+      let userEntryId: number | undefined;
+      let turnKey: string | undefined;
+      if (harness) {
+        const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
+        if (!turnInfo || turnInfo.automatic) {
+          return H.rawToolResult(H.toolErrorResult("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。", { code: "schedule_authority_denied" }));
+        }
+        if (!hasExplicitProactivePreferenceIntent(extractUserEntryPlainText(turnInfo.entry).trim(), act)) {
+          return H.rawToolResult(H.toolErrorResult("当前用户消息未包含明确的主动提醒或静默免打扰偏好设置意图，禁止永久改写偏好。", { code: "schedule_authority_denied" }));
+        }
+        userEntryId = Number(turnInfo.entry.id);
+        turnKey = `${cid}:${userEntryId}`;
+      }
       const expected: P.IdentityVersion = {
         directoryRevision: a.expected_directory_revision as number,
         sha256: a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256,
       };
+      const expectedPreferencesRevision = a.expected_preferences_revision ?? (turnKey ? lastReadPrefsRevByTurn.get(turnKey) : undefined);
       const req = compact({
-        action: act, expected, content: a.content, backupId: a.backup_id?.trim(),
-        summary: a.summary, commandId: a.command_id?.trim() || undefined,
+        action: act, expected, expectedPreferencesRevision, content: a.content, backupId: a.backup_id?.trim(),
+        summary: a.summary, commandId: a.command_id?.trim() || undefined, conversationId: cid, userEntryId,
       });
-      if (ctl.writeProactivePreferences) {
-        return ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
+      if (typeof ctl.writeProactivePreferences === "function") {
+        const out = await ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
+        recordTurnPrefsRev(turnKey, out.proactivePreferencesRevision);
+        return out;
       }
       if (!harness || !ctl.identityFiles) {
         return H.rawToolResult(H.toolErrorResult("主动提醒偏好存储未初始化。"));
       }
-      return mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
+      const out = await mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
+      recordTurnPrefsRev(turnKey, out.proactivePreferencesRevision);
+      return out;
     },
   });
 
@@ -573,32 +624,105 @@ export function createOrchestratorToolsExtension(
     }),
   );
 
-  const boardTool = defineTool({
+  const parseDueTimestamp = (rawIso: string | undefined, rawMs: number | undefined, rawDelaySec: number | undefined, nowMs: number): number | undefined => {
+    if (typeof rawMs === "number" && Number.isFinite(rawMs) && rawMs > 0) return Math.round(rawMs);
+    if (typeof rawDelaySec === "number" && Number.isFinite(rawDelaySec) && rawDelaySec > 0) return Math.round(nowMs + rawDelaySec * 1_000);
+    if (!rawIso?.trim()) return undefined;
+    const asNum = Number(rawIso.trim());
+    if (Number.isFinite(asNum) && asNum > 1_000_000_000_000) return Math.round(asNum);
+    const parsed = Date.parse(rawIso.trim());
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+
+  const boardTool = H.defineJsonTool({
     name: "kulo_task_board", deferred: true,
     description:
-      "Search, read, or update coordinator-verified Task Boards connecting multi-ticket workstreams across "
-      + "long conversations (never for trivial one-off tasks). Use action='search', 'read', or 'write' (with "
-      + "command_id) to promote verified conclusions or archive/reopen. "
-      + "关键词：交接板 协作板 历史任务脉络 继续上次任务 归档看板 task board handoff",
+      "Search, read, or update coordinator-verified Task Boards ('search' | 'read' | 'write'), or manage authorized "
+      + "Work Continuity Goals, one-shot CheckBacks, and unified Agenda ('agenda' | 'create_goal' | "
+      + "'schedule_check_back' | 'control_check_back'). "
+      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 goal check_back agenda task board handoff",
     parameters: toolObj({
-      action: strEnum(["search", "read", "write"] as const, "'search' | 'read' | 'write'."),
+      action: strEnum(["search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back"] as const),
       query: optStr("Search query."), include_archived: optBool("Include archived boards."),
       board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
-      board_title: optStr("Board title (<= 60 chars)."), goal: optStr("Mission goal (<= 240 chars)."),
+      board_title: optStr("Board or check-back title (<= 160 chars)."), goal: optStr("Mission goal / distillation (<= 500 chars)."),
       ticket_id: optStr("Linked Ticket ID."), kind: optEnum(BOARD_KINDS, { description: "Entry kind." }),
-      note: optStr("Verified takeaway (<= 320 chars)."), supersedes_seq: optNum("Superseded entry seq."),
+      note: optStr("Verified takeaway or monitoring signal (<= 320 chars)."), supersedes_seq: optNum("Superseded entry seq."),
       status: optEnum(["active", "archived"] as const, { description: "Board status." }),
+      goal_id: optStr("Goal ID for create_goal or schedule_check_back."),
+      check_back_id: optStr("CheckBack ID for schedule_check_back or control_check_back."),
+      topic_id: optStr("Optional authorized Topic ID."), project_id: optStr("Optional Project ID."),
+      owner: optStr("Goal owner ID (default current caller)."), supervisors: optStrArr("Supervisor member IDs."),
+      user_words: optStr("Original user words."), stop_condition: optStr("Explicit stop condition."),
+      delivery_target: optStr("Delivery target (e.g. 'chat')."),
+      due_at: optStr("CheckBack due ISO-8601 timestamp or Unix ms."), due_at_ms: optNum("CheckBack due Unix ms."),
+      due_in_seconds: optNum("CheckBack relative delay in seconds."),
+      check_back_action: optEnum(["pause", "resume", "cancel", "archive", "restore", "reschedule"] as const),
+      include_completed: optBool("Include completed items in agenda."),
     }),
     execute: async (a, api, ctx) => {
-      const main = await isMainOrchestratorApi(api, ctx);
-      if (!main.allowed || main.isSettings || !ctl.handleBoardTool) {
-        return H.toolErrorResult("Only the Kulo main chat Orchestrator may manage Task Boards.");
+      const cid = Number(api.conversationId);
+      if (a.action === "search" || a.action === "read" || a.action === "write") {
+        const main = await isMainOrchestratorApi(api, ctx);
+        if (!main.allowed || main.isSettings || !ctl.handleBoardTool) {
+          return H.rawToolResult(H.toolErrorResult("Only the Kulo main chat Orchestrator may manage Task Boards."));
+        }
+        return H.rawToolResult(pretty(await ctl.handleBoardTool(compact({
+          action: a.action, query: a.query, includeArchived: a.include_archived, boardId: a.board_id,
+          commandId: a.command_id, boardTitle: a.board_title, goal: a.goal, ticketId: a.ticket_id,
+          kind: a.kind, note: a.note, supersedesSeq: a.supersedes_seq, status: a.status,
+        }), { conversationId: cid }, ctx)));
       }
-      return pretty(await ctl.handleBoardTool(compact({
-        action: a.action, query: a.query, includeArchived: a.include_archived, boardId: a.board_id,
-        commandId: a.command_id, boardTitle: a.board_title, goal: a.goal, ticketId: a.ticket_id,
-        kind: a.kind, note: a.note, supersedesSeq: a.supersedes_seq, status: a.status,
-      }), { conversationId: Number(api.conversationId) }, ctx));
+      const harness = typeof ctl.harness?.commit === "function" ? ctl.harness : undefined;
+      if (!harness) return H.rawToolResult(H.toolErrorResult("连续性目标与复查存储未启用。"));
+      const onScheduleChanged = ctl.onCheckBackScheduleChanged ? (c: Context) => ctl.onCheckBackScheduleChanged!(c) : undefined;
+      if (a.action === "agenda") {
+        return {
+          agenda: await queryAuthorizedAgenda(harness, {
+            conversationId: cid, now: api.now(), includeCompleted: a.include_completed === true,
+            projectId: a.project_id === "null" ? null : a.project_id?.trim() || undefined,
+          }, ctx),
+        };
+      }
+      if (a.action === "create_goal") {
+        const distillation = (a.goal ?? a.board_title ?? "").trim();
+        if (!distillation || !a.stop_condition?.trim()) {
+          return H.rawToolResult(H.toolErrorResult("create_goal 必须提供 goal（目标摘要）与 stop_condition（停止条件）。"));
+        }
+        return {
+          goal: await createAuthorizedGoal(harness, {
+            id: a.goal_id?.trim() || undefined, conversationId: cid, topicId: a.topic_id?.trim() || undefined,
+            projectId: a.project_id?.trim() || undefined, userWords: a.user_words,
+            assistantDistillation: distillation, owner: a.owner?.trim() || undefined, supervisors: a.supervisors,
+            stopCondition: a.stop_condition.trim(), deliveryTarget: (a.delivery_target ?? "chat").trim(),
+            monitoringSignal: a.note?.trim() || undefined, now: api.now(), onCheckBackScheduleChanged: onScheduleChanged,
+          }, ctx),
+        };
+      }
+      const dueAt = parseDueTimestamp(a.due_at, a.due_at_ms, a.due_in_seconds, api.now());
+      if (a.action === "schedule_check_back") {
+        if (!a.goal_id?.trim() || dueAt === undefined || !a.stop_condition?.trim()) {
+          return H.rawToolResult(H.toolErrorResult("schedule_check_back 必须提供 goal_id、有效的 due_at/due_at_ms/due_in_seconds 与 stop_condition。"));
+        }
+        return {
+          checkBack: await scheduleAuthorizedCheckBack(harness, {
+            id: a.check_back_id?.trim() || undefined, goalId: a.goal_id.trim(), ticketId: a.ticket_id?.trim() || undefined,
+            conversationId: cid, topicId: a.topic_id?.trim() || undefined,
+            title: (a.board_title ?? a.goal ?? "定时复查").trim(), dueAt,
+            stopCondition: a.stop_condition.trim(), deliveryTarget: (a.delivery_target ?? "chat").trim(),
+            now: api.now(), onCheckBackScheduleChanged: onScheduleChanged,
+          }, ctx),
+        };
+      }
+      if (!a.check_back_id?.trim() || !a.check_back_action) {
+        return H.rawToolResult(H.toolErrorResult("control_check_back 必须提供 check_back_id 与 check_back_action。"));
+      }
+      return {
+        checkBack: await controlAuthorizedCheckBack(harness, {
+          conversationId: cid, id: a.check_back_id.trim(), action: a.check_back_action,
+          at: dueAt, now: api.now(), onCheckBackScheduleChanged: onScheduleChanged,
+        }, ctx),
+      };
     },
   });
 
@@ -609,7 +733,7 @@ export function createOrchestratorToolsExtension(
     tools: [
       ...(ctl.showDeviceInvitation ? [deviceInviteTool] : []),
       dispatchTool, steerTool, stopTool, closeTool,
-      ...(ctl.handleBoardTool ? [boardTool] : []),
+      ...(ctl.handleBoardTool || Object.prototype.hasOwnProperty.call(ctl, "harness") ? [boardTool] : []),
       statusTool, inspectTool,
       ...(ctl.respondExternalAgentPermission ? [externalPermissionTool] : []),
       ...(ctl.askUserForTicket ? [ticketAskUserTool] : []),

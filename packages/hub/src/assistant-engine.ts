@@ -35,6 +35,8 @@ type ItemAck = DeliveryAck & { itemId?: string };
 type ItemsSnap = { revision: number; items: P.AssistantItemView[] };
 interface CoordinatorHost {
   available?: import("./ongoing-plan.js").PlanAuthority; now?: () => number;
+  setTimer?: (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   getProactivePreferencesText?: () => string | undefined | Promise<string | undefined>;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
@@ -105,10 +107,12 @@ export class AssistantCoordinator {
   readonly #pending = new Map<string, EscalationPayload[]>();
   readonly #ctrls = new Set<AbortController>();
   readonly #timers = new Map<string, NodeJS.Timeout>();
+  readonly #quietTimer: ReturnType<typeof Pr.createCoordinatorQuietTimer>;
   #expiryTimer?: NodeJS.Timeout;
   #pruneInFlight: Promise<number> | null = null;
   #closed = false;
-  constructor(private readonly host: CoordinatorHost) {}
+  constructor(private readonly host: CoordinatorHost) { this.#quietTimer = Pr.createCoordinatorQuietTimer(host, () => this.#now(), () => this.#blocked()); }
+  syncQuietResumeTimer = (forceFlush = false) => this.#quietTimer.sync(forceFlush);
   #now = () => this.host.now?.() ?? Date.now();
   #rd = (s: string, n: number) => this.host.redact(s).slice(0, n);
   #gated = () => this.host.canMutateState?.() === false;
@@ -129,6 +133,7 @@ export class AssistantCoordinator {
     if (this.#closed) return;
     await this.reconcileDispatchedActions(ctx);
     await this.host.reconcileProactiveDeliveries?.(ctx);
+    await this.syncQuietResumeTimer(false);
     await this.pruneExpiredItems(ctx, { ignoreGate: true });
     if (!this.#closed && !this.#expiryTimer)
       this.#expiryTimer = unref(setInterval(() => void this.pruneExpiredItems(BG).catch(() => {}), 5 * 60_000));
@@ -147,6 +152,7 @@ export class AssistantCoordinator {
   }
   async close() {
     this.#closed = true;
+    this.#quietTimer.close();
     clearInterval(this.#expiryTimer);
     this.#expiryTimer = undefined;
     this.#pending.clear();
@@ -470,8 +476,9 @@ export class AssistantCoordinator {
       ));
       return;
     }
-    const { evaluation: prefEval } = await evaluateAssistantProactiveAdmission(h.harness, {
-      ledgerDbPath: h.ledger.dbPath, getPreferencesText: h.getProactivePreferencesText,
+    const prefsText = await h.getProactivePreferencesText?.();
+    const { evaluation: prefEval, effectiveQuiet } = await evaluateAssistantProactiveAdmission(h.harness, {
+      ledgerDbPath: h.ledger.dbPath, getPreferencesText: () => prefsText,
       track: isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested",
       isCritical, topicId: target, sourceApp: d.appId, sender: input.events.at(-1)?.sender, title, summary, nowMs: now, timezone: snap?.quietHours?.timezone,
     });
@@ -479,8 +486,7 @@ export class AssistantCoordinator {
       if (recipient) { recipient.outcome = "suppressed"; recipient.reason = prefEval.reason ?? "proactive_preferences_suppressed"; }
       return;
     }
-    const effQuietHours = snap?.quietHours?.enabled ? snap.quietHours : (prefEval.quietWindow ? { enabled: true, start: prefEval.quietWindow.start, end: prefEval.quietWindow.end, timezone: snap?.quietHours?.timezone } : snap?.quietHours);
-    const quietSuppressed = (Pr.isWithinQuietHours(snap!.quietHours, now) || prefEval.action === "defer_quiet_hours") && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
+    const quietSuppressed = (effectiveQuiet.quiet || prefEval.action === "defer_quiet_hours") && !isCritical;
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: activeBatchEvents, title, summary, envName,
@@ -571,13 +577,16 @@ export class AssistantCoordinator {
         sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, eventIds: d.eventIds, now: ts, rulesOnly: input.rulesOnly,
       }));
       S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [latestOut], finalPromiseEv);
-      if (quietSuppressed && matchedRules.length) await settleQuietHoursMatchedWatchRulesInTx(tx, { rules: matchedRules, now: ts, topicId: target, situationId: tSitId, situationKey: tKey, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, eventIds: d.eventIds, quietHours: effQuietHours });
+      if (quietSuppressed && matchedRules.length) await settleQuietHoursMatchedWatchRulesInTx(tx, { rules: matchedRules, now: ts, topicId: target, situationId: tSitId, situationKey: tKey, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, eventIds: d.eventIds, quietHours: doc.quietHours, proactivePreferencesText: prefsText, ledgerDbPath: h.ledger.dbPath });
       else if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
       return { sitId: tSitId, kind: card.kind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
+    if (committed && quietSuppressed && matchedRules.length) await this.#quietTimer.sync(false);
     if (recipient && committed) recipient.reason = quietSuppressed ? "quiet_card" : "card";
     if (!committed || quietSuppressed) return Boolean(committed);
-    if (committed.kind === "alert") h.onCardAlertNotification?.(compact({ situationId: committed.sitId, topicId: committed.topicId, title, summary, isCritical }));
+    if (committed.kind === "alert" && (isCritical || !(await evaluateAssistantProactiveAdmission(h.harness, { ledgerDbPath: h.ledger.dbPath, getPreferencesText: h.getProactivePreferencesText, track: isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested", isCritical, topicId: target, sourceApp: d.appId, title, summary, nowMs: this.#now(), timezone: snap?.quietHours?.timezone })).effectiveQuiet.quiet)) {
+      h.onCardAlertNotification?.(compact({ situationId: committed.sitId, topicId: committed.topicId, title, summary, isCritical }));
+    }
     this.#surface(committed.sitId, committed.kind, d, title, summary);
     return true;
   }
