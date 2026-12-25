@@ -104,7 +104,7 @@ const GENERIC_ONLY_CORE_RE = /^(?:待处理|待办|待解决|待确认|进行中
 const TRANSFER_BOILERPLATE_WORDS_RE = /(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|协助|配合|麻烦|拜托|负责|处理|跟进|监督|管理|推进|执行|完成|看看|一下|整个|全部|所有|一切|上面|刚才|当前|目前|手头|这个|这张|那个|那张|任务|工单|目标|工作|事项|话题|会话|对话|私聊|群聊|进行|问题|进度|情况|状态)/gu;
 const TRANSFER_BOILERPLATE_CHARS_RE = /[请让把将给由你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该]/gu;
 const TRANSFER_BOILERPLATE_EN_RE = /\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|arrange|asap|urgently|priority|immediately|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|in|inside|within|under|the|this|that|entire|whole|all|current|recent|ticket|task|goal|topic|conversation|work|progress|status)\b/giu;
-export const SCOPED_IN_TOPIC_LOCATOR_RE = /(?:\btopic:[A-Za-z0-9_.-]+\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|[，,：:])?|(?:(?:这个|该|此|当前|目前)?\s*(?:话题|会话|对话|私聊|群聊)\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|[，,：:]))|\b(?:in|inside|within|under|from)\s+(?:topic:[A-Za-z0-9_.-]+|(?:this|the|current)\s+(?:topic|conversation|chat|thread))\b)/giu;
+export const SCOPED_IN_TOPIC_LOCATOR_RE = /(?:\btopic:[A-Za-z0-9_.-]+\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|的|[，,：:])?|(?:(?:这个|该|此|当前|目前)?\s*(?:话题|会话|对话|私聊|群聊)\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|的|[，,：:]))|\b(?:in|inside|within|under|from)\s+(?:topic:[A-Za-z0-9_.-]+|(?:this|the|current)\s+(?:topic|conversation|chat|thread))\b)/giu;
 const DEICTIC_WORK_RE = /(?:这个|这张|该|此|当前|目前|手头(?:这个|的)?|刚才(?:那个|这个)?|上面(?:那个|这个)?)\s*(?:任务|工单|目标|工作|事项)|\b(?:this|current|the\s+current|that\s+recent)\s+(?:ticket|task|goal|work)\b/iu;
 const QUALIFIED_DEICTIC_RE = /(?:这个|这张|该|此|当前|目前|手头(?:的)?)\s*([\p{Script=Han}A-Za-z0-9_-]{2,20}?)\s*(?:任务|工单|目标|工作|事项)/gu;
 const PRE_QUALIFIED_DEICTIC_RE = /([\p{Script=Han}A-Za-z0-9_-]{2,24}?)\s*(?:这个|这张|该|此)\s*(?:任务|工单|目标|工作|事项)/gu;
@@ -150,11 +150,84 @@ export function normalizeBusinessTitleCore(rawTitle: string, agentAliases?: read
   return isValidBusinessCore(s) ? s : "";
 }
 
+export const stripFencedCodeAndBlockquotes = (rawText: string): string =>
+  rawText.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ");
+
+export const unwrapInlineTargetQuotes = (text: string): string =>
+  text.replace(/`([^`\r\n]+)`/gu, " $1 ").replace(/[“「『"《]([^”」』"》\r\n]+)[”」』"》]/gu, " $1 ");
+
+const PROTECTED_CJK_2CHAR_WORDS = new Set([
+  "建设", "计划", "设施", "设备", "设定", "设置", "设想", "设立", "设防", "外设", "预设", "假设", "陈设", "摆设", "架设", "铺设", "开设",
+  "统计", "审计", "预计", "累计", "会计", "总计", "计算", "计时", "计数", "计量", "计费", "计价", "生计", "伙计", "估计", "算计", "心计",
+  "数据", "中心", "开发", "发布", "发现", "发起", "发送", "处理", "管理", "系统", "服务", "网络", "网关", "安全", "文档", "方案", "报告",
+  "通知", "权限", "配置", "部署", "测试", "运维", "迁移", "评估", "规范", "海报", "图标", "视觉", "故障", "排查", "调试", "路由", "协议",
+]);
+
+const cjkWordSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+  : undefined;
+
+function collectCompoundSafeBoundaries(textLower: string): Set<number> {
+  const rawSegs: Array<{ start: number; end: number; text: string }> = [];
+  if (cjkWordSegmenter) {
+    for (const part of cjkWordSegmenter.segment(textLower)) {
+      rawSegs.push({ start: part.index, end: part.index + part.segment.length, text: part.segment });
+    }
+  } else {
+    for (let i = 0; i < textLower.length;) {
+      const two = textLower.slice(i, i + 2);
+      if (two.length === 2 && PROTECTED_CJK_2CHAR_WORDS.has(two)) {
+        rawSegs.push({ start: i, end: i + 2, text: two });
+        i += 2;
+      } else {
+        rawSegs.push({ start: i, end: i + 1, text: textLower[i]! });
+        i += 1;
+      }
+    }
+  }
+  const merged: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < rawSegs.length;) {
+    const cur = rawSegs[i]!, nxt = rawSegs[i + 1];
+    if (cur.text.length === 1 && nxt?.text.length === 1 && PROTECTED_CJK_2CHAR_WORDS.has(cur.text + nxt.text)) {
+      merged.push({ start: cur.start, end: nxt.end });
+      i += 2;
+    } else {
+      merged.push({ start: cur.start, end: cur.end });
+      i += 1;
+    }
+  }
+  const bounds = new Set<number>([0, textLower.length]);
+  for (const s of merged) { bounds.add(s.start); bounds.add(s.end); }
+  return bounds;
+}
+
+export function includesCompoundSafePhrase(haystack: string, needle: string): boolean {
+  const hLower = haystack.toLowerCase(), nLower = needle.toLowerCase();
+  if (!nLower) return false;
+  if (hLower === nLower) return true;
+  if (/^[a-z0-9_-]+$/i.test(needle)) {
+    return new RegExp(`(?<![A-Za-z0-9_-])${escRe(nLower)}(?![A-Za-z0-9_-])`, "iu").test(hLower);
+  }
+  if (!/[\p{Script=Han}]/u.test(nLower)) return hLower.includes(nLower);
+  const bounds = collectCompoundSafeBoundaries(hLower);
+  let pos = 0;
+  while ((pos = hLower.indexOf(nLower, pos)) !== -1) {
+    const end = pos + nLower.length;
+    if (bounds.has(pos) && bounds.has(end)) return true;
+    pos += 1;
+  }
+  return false;
+}
+
+const DANGLING_POSSESSIVE_TOPIC_RE = /(?:\btopic:[A-Za-z0-9_.-]+|(?:话题|会话|对话|私聊|群聊)(?:\s*[#：:]?\s*[A-Za-z0-9_.-]+)?)\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|的)\s*[，,。！？.;!?\s]*$/iu;
+
 export function isScopedWorkInTopicPhrase(rawText: string): boolean {
-  const noCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").trim();
-  if (!noCode) return false;
+  const noFenced = stripFencedCodeAndBlockquotes(rawText).trim();
+  if (!noFenced) return false;
+  if (DANGLING_POSSESSIVE_TOPIC_RE.test(noFenced)) return true;
+  const noCode = unwrapInlineTargetQuotes(noFenced).trim();
   const topicRefPat = String.raw`(?:\btopic:[A-Za-z0-9_.-]+|(?:话题|会话|对话|私聊|群聊)(?:\s*[#：:]?\s*[A-Za-z0-9_.-]+)?)`;
-  if (new RegExp(`${topicRefPat}\\s*(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?\\s*(?!(?:全部|所有|一切|整个|整体)(?:\\s*(?:工作|任务|工单|目标|事项))?(?:$|[\\s，。！？,.;!?]))[\\p{Script=Han}A-Za-z0-9“「『"]`, "iu").test(noCode)) {
+  if (new RegExp(`${topicRefPat}\\s*(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?\\s*(?!(?:全部|所有|一切|整个|整体)(?:\\s*(?:工作|任务|工单|目标|事项))?(?:$|[\\s，。！？,.;!?]))[\\p{Script=Han}A-Za-z0-9“「『"\`《【']`, "iu").test(noCode)) {
     return true;
   }
   if (new RegExp(`${topicRefPat}\\s*的\\s*(?!(?:全部|所有|一切|整个|整体|控制权|负责权|管理权|所有权|权限))[\\p{Script=Han}A-Za-z0-9_-]{2,}`, "iu").test(noCode)) {
@@ -173,12 +246,18 @@ export function hasGenuineWholeTopicTransferIntent(
   rawText: string,
   opts?: { agentAliases?: readonly string[]; explicitTopicId?: string },
 ): boolean {
-  const noCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/`[^`]*`/g, " ").trim();
-  if (!noCode || isScopedWorkInTopicPhrase(noCode)) return false;
-  if (/[“「『"][^”」』"]*[”」』"]/u.test(noCode)) return false;
+  const rawNoFenced = stripFencedCodeAndBlockquotes(rawText).trim();
+  if (!rawNoFenced || DANGLING_POSSESSIVE_TOPIC_RE.test(rawNoFenced) || isScopedWorkInTopicPhrase(rawText)) return false;
+  if (/[“「『"《][^”」』"》]*[”」』"》]/u.test(rawNoFenced)) return false;
+  const expTid = opts?.explicitTopicId?.trim();
+  for (const m of rawNoFenced.matchAll(/`([^`]*?)`/gu)) {
+    const inner = m[1]!.trim();
+    const isWholeTopicId = Boolean(inner && (/^topic:[A-Za-z0-9_.-]+$/iu.test(inner) || (expTid && expTid !== "root" && inner.toLowerCase() === expTid.toLowerCase())));
+    if (!isWholeTopicId) return false;
+  }
+  const noCode = rawNoFenced.replace(/`([^`\r\n]+)`/gu, " $1 ").trim();
 
   const hasPrefixedTopic = /\btopic:[A-Za-z0-9_.-]+/iu.test(noCode);
-  const expTid = opts?.explicitTopicId?.trim();
   const hasExplicitNamedTopic = Boolean(
     expTid && expTid !== "root" && new RegExp(`(?:话题|会话|群聊|私聊|\\btopic\\b)\\s*[#：:]?\\s*${escRe(expTid)}(?![A-Za-z0-9_-])`, "iu").test(noCode),
   );
@@ -207,8 +286,8 @@ export function hasGenuineWholeTopicTransferIntent(
 export function hasUnconflictedDeicticTransferRef(
   rawText: string, opts?: { agentAliases?: readonly string[]; namedOwnerAliases?: readonly string[] },
 ): boolean {
-  const clean = rawText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ")
-    .replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " UNMATCHED_QUOTED_TOPIC ").trim();
+  const clean = stripFencedCodeAndBlockquotes(rawText).replace(/`[^`]*`/g, " UNMATCHED_QUOTED_TOPIC ")
+    .replace(/[“「『"《][^”」』"》]*[”」』"》]/gu, " UNMATCHED_QUOTED_TOPIC ").trim();
   if (!clean || clean.includes("UNMATCHED_QUOTED_TOPIC")) return false;
   const ownerAliases = (opts?.namedOwnerAliases ?? []).map((a) => a.trim()).filter(Boolean);
   const ownerPossessiveRe = ownerAliases.length
@@ -227,7 +306,7 @@ export function extractTargetPhraseHits(
   targets: readonly KnownWorkTransferTarget[],
   opts?: { agentAliases?: readonly string[] },
 ): KnownWorkTransferTarget[] {
-  const textWithoutTopicLoc = cleanText.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ");
+  const textWithoutTopicLoc = unwrapInlineTargetQuotes(cleanText.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " "));
   const norm = textWithoutTopicLoc.toLowerCase();
   const deicticQualifiers: Array<{ span: string; core: string }> = [];
   for (const re of [QUALIFIED_DEICTIC_RE, PRE_QUALIFIED_DEICTIC_RE]) {
@@ -254,14 +333,6 @@ export function extractTargetPhraseHits(
     return !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(rem);
   };
 
-  const includesPhrase = (haystackLower: string, phrase: string): boolean => {
-    const pLower = phrase.toLowerCase();
-    if (/^[a-z0-9_-]+$/i.test(phrase)) {
-      return new RegExp(`(?<![A-Za-z0-9_-])${escRe(pLower)}(?![A-Za-z0-9_-])`, "iu").test(haystackLower);
-    }
-    return haystackLower.includes(pLower);
-  };
-
   const scored: Array<{ target: KnownWorkTransferTarget; score: number }> = [];
   for (const t of targets) {
     const rawTitle = t.title?.trim() ?? "";
@@ -271,13 +342,13 @@ export function extractTargetPhraseHits(
     if (!coreTitle && !coreSec) continue;
 
     let best = 0;
-    if (rawTitle && coreTitle && includesPhrase(norm, rawTitle) && hasZeroCompetingRemainder([rawTitle])) {
+    if (rawTitle && coreTitle && includesCompoundSafePhrase(norm, rawTitle) && hasZeroCompetingRemainder([rawTitle])) {
       best = Math.max(best, coreTitle.length + 2);
     }
-    if (coreTitle && includesPhrase(norm, coreTitle) && hasZeroCompetingRemainder([coreTitle, rawTitle])) {
+    if (coreTitle && includesCompoundSafePhrase(norm, coreTitle) && hasZeroCompetingRemainder([coreTitle, rawTitle])) {
       best = Math.max(best, coreTitle.length + 1);
     }
-    if (!best && coreSec && includesPhrase(norm, coreSec)) {
+    if (!best && coreSec && includesCompoundSafePhrase(norm, coreSec)) {
       const sharedPrefix = coreTitle && coreSec.length >= 2 && coreTitle.includes(coreSec.slice(0, 2))
         ? coreTitle.slice(0, Math.max(0, coreTitle.indexOf(coreSec.slice(0, 2))))
         : undefined;
@@ -287,7 +358,7 @@ export function extractTargetPhraseHits(
     }
     if (!best && coreTitle && deicticQualifiers.length === 1) {
       const q = deicticQualifiers[0]!;
-      if (includesPhrase(coreTitle.toLowerCase(), q.core) && hasZeroCompetingRemainder([q.span])) {
+      if (includesCompoundSafePhrase(coreTitle, q.core) && hasZeroCompetingRemainder([q.span])) {
         best = Math.max(best, q.core.length);
       }
     }
@@ -385,7 +456,8 @@ export function resolveNaturalTurnWorkTransferPlan(
   const mTopics = !mTickets.length && !mGoals.length ? matchIds(openTopics) : [];
   if (mTickets.length > 1 || mGoals.length > 1 || mTopics.length > 1) return undefined;
   const mTicket = mTickets[0], mGoal = mGoals[0], mTopic = mTopics[0];
-  const noCode = text.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/`[^`]*`/g, " ").trim();
+  const noCode = stripFencedCodeAndBlockquotes(text).trim();
+  const ownerScanText = noCode.replace(/`[^`]*`/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " ");
   const allAgents = [
     { id: "kulo", aliases: [...new Set(["kulo", stateDoc.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
     ...Object.values(stateDoc.workspaceAgents ?? {})
@@ -424,7 +496,7 @@ export function resolveNaturalTurnWorkTransferPlan(
   if (!targetSpec && (explicitPrefixed.length === 0 || explicitScopeTopicId !== undefined) && !mTicket && !mGoal) {
     const ownerMentions = allAgents.filter((c) =>
       c.id !== "kulo" && c.id !== targetAgentId
-      && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(noCode)));
+      && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(ownerScanText)));
     const allWork: KnownWorkTransferTarget[] = [
       ...openTickets.filter((t) => t.status !== "stopped").map((t) => {
         const tid = topicOfTicket(t);
@@ -440,10 +512,11 @@ export function resolveNaturalTurnWorkTransferPlan(
         ? allWork.filter((w) => w.ownerId === ownerMentions[0]!.id || (stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId && w.topicId === stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId))
         : (caller.topicId !== "root" ? allWork.filter((w) => w.topicId === caller.topicId) : allWork);
     const workText = explicitScopeTopicId
-      ? noCode.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ")
+      ? noCode.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`\`?(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}\`?(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|的|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ")
       : noCode;
-    const hasGoalWord = /(?:目标|\bgoal\b)/iu.test(workText) && !/(?:工单|任务|\bticket\b|\btask\b)/iu.test(workText);
-    const hasTicketWord = /(?:工单|\bticket\b)/iu.test(workText) && !/(?:目标|\bgoal\b)/iu.test(workText);
+    const unquotedWorkText = workText.replace(/`[^`]*`/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " ");
+    const hasGoalWord = /(?:目标|\bgoal\b)/iu.test(unquotedWorkText) && !/(?:工单|任务|\bticket\b|\btask\b)/iu.test(unquotedWorkText);
+    const hasTicketWord = /(?:工单|\bticket\b)/iu.test(unquotedWorkText) && !/(?:目标|\bgoal\b)/iu.test(unquotedWorkText);
     const narrow = (items: readonly KnownWorkTransferTarget[]) =>
       hasGoalWord ? items.filter((w) => w.kind === "goal") : hasTicketWord ? items.filter((w) => w.kind === "ticket") : [...items];
     const rawHits = extractTargetPhraseHits(workText, scopedPool, { agentAliases: allAliases });
@@ -469,4 +542,103 @@ export function resolveNaturalTurnWorkTransferPlan(
   }
   if (!targetSpec) return undefined;
   return { mode, targetAgentId, ...targetSpec, grantedByEntryId: Number(userEntry.id) };
+}
+
+export interface VerifiableTransferReceiptGrantLike {
+  targetKey: string; kind: "ticket" | "goal" | "topic"; ownerId: string;
+  supervisors: readonly string[]; generation: number; revision?: number;
+  authEpoch: string; ownerSource?: string; ownerGrantRevision?: number;
+}
+
+export interface VerifiableTransferReceiptLike<G extends VerifiableTransferReceiptGrantLike = VerifiableTransferReceiptGrantLike> {
+  targetKind?: "ticket" | "goal" | "topic"; normalizedTargetKey: string;
+  mode: WorkTransferMode; targetAgentId: string; grant: G;
+}
+
+const sameSupervisorSet = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean =>
+  (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((s) => b?.includes(s));
+
+export function findVerifiedDirectOwnerTransferReceiptInMap<
+  G extends VerifiableTransferReceiptGrantLike,
+  R extends VerifiableTransferReceiptLike<G>,
+>(
+  transferReceipts: Readonly<Record<string, R>> | undefined,
+  g: Readonly<VerifiableTransferReceiptGrantLike>,
+): R | undefined {
+  const expectedKind = g.kind, trimmedKey = g.targetKey.trim();
+  const keyPrefix = /^(ticket|goal|topic):/.exec(trimmedKey)?.[1];
+  if (keyPrefix && keyPrefix !== expectedKind) return undefined;
+  const rawId = trimmedKey.replace(/^(?:ticket|goal|topic):/, "");
+  if (!rawId) return undefined;
+  const expectedKey = `${expectedKind}:${rawId}`;
+  const allReceipts = Object.values(transferReceipts ?? {}).filter((r): r is R => Boolean(r && r.grant));
+  const kindOf = (r: R) => r.targetKind ?? r.grant.kind ?? (/^(ticket|goal|topic):/.exec(r.normalizedTargetKey)?.[1] as "ticket" | "goal" | "topic" | undefined);
+  const targetReceipts = allReceipts.filter((r) => kindOf(r) === expectedKind && r.normalizedTargetKey === expectedKey && r.grant.kind === expectedKind);
+  if (!targetReceipts.length) return undefined;
+
+  if (targetReceipts.some((r) => r.grant.generation > g.generation
+      || (r.grant.generation === g.generation && g.revision !== undefined && r.grant.revision !== undefined && r.grant.revision > g.revision))) {
+    return undefined;
+  }
+
+  const directHead = targetReceipts.find((r) =>
+    r.mode === "owner" && r.targetAgentId === g.ownerId && r.grant.ownerId === g.ownerId && r.grant.generation === g.generation
+    && (g.revision === undefined || r.grant.revision === g.revision)
+    && (g.ownerGrantRevision === undefined || r.grant.revision === g.ownerGrantRevision)
+    && r.grant.authEpoch === g.authEpoch && sameSupervisorSet(g.supervisors, r.grant.supervisors));
+  if (directHead) return directHead;
+
+  if (g.revision === undefined) return undefined;
+  if (g.ownerSource === "self" && g.ownerGrantRevision !== undefined && g.revision > g.ownerGrantRevision) {
+    const pinnedOwner = targetReceipts.find((r) =>
+      r.mode === "owner" && r.targetAgentId === g.ownerId && r.grant.ownerId === g.ownerId
+      && r.grant.generation === g.generation && r.grant.revision === g.ownerGrantRevision);
+    if (pinnedOwner && allReceipts.length >= 256) return pinnedOwner;
+  }
+
+  const headSup = targetReceipts.find((sr) =>
+    sr.mode === "supervisor" && sr.grant.ownerId === g.ownerId && sr.grant.generation === g.generation
+    && sr.grant.revision === g.revision && sr.grant.authEpoch === g.authEpoch && sameSupervisorSet(g.supervisors, sr.grant.supervisors));
+  if (!headSup) return undefined;
+
+  const allReceiptRevisions = new Set<number>();
+  for (const r of allReceipts) if (r.grant.revision !== undefined) allReceiptRevisions.add(r.grant.revision);
+
+  const candOwners = targetReceipts
+    .filter((r) => r.mode === "owner" && r.targetAgentId === g.ownerId && r.grant.ownerId === g.ownerId
+      && r.grant.generation === g.generation && r.grant.revision !== undefined && r.grant.revision < g.revision!
+      && (g.ownerGrantRevision === undefined || r.grant.revision === g.ownerGrantRevision)
+      && (headSup.grant.ownerGrantRevision === undefined || r.grant.revision === headSup.grant.ownerGrantRevision))
+    .sort((a, b) => (b.grant.revision ?? 0) - (a.grant.revision ?? 0));
+
+  for (const ownerRcpt of candOwners) {
+    const ownerRev = ownerRcpt.grant.revision!;
+    if (targetReceipts.some((r) => r.mode === "owner" && r.grant.revision !== undefined && r.grant.revision > ownerRev && r.grant.revision <= g.revision!)) {
+      continue;
+    }
+    const supSteps = targetReceipts
+      .filter((sr) => sr.mode === "supervisor" && sr.grant.ownerId === g.ownerId && sr.grant.generation === g.generation
+        && sr.grant.revision !== undefined && sr.grant.revision > ownerRev && sr.grant.revision <= g.revision!)
+      .sort((a, b) => (a.grant.revision ?? 0) - (b.grant.revision ?? 0));
+    if (!supSteps.length || supSteps[supSteps.length - 1]!.grant.revision !== g.revision) continue;
+
+    const supRevSet = new Set(supSteps.map((s) => s.grant.revision!));
+    let hasGap = false;
+    for (let rev = ownerRev + 1; rev < g.revision; rev++) {
+      if (!supRevSet.has(rev) && !allReceiptRevisions.has(rev)) { hasGap = true; break; }
+    }
+    if (hasGap) continue;
+
+    let curSups = [...ownerRcpt.grant.supervisors];
+    let chainValid = true;
+    for (const sr of supSteps) {
+      if (sr.grant.ownerGrantRevision !== undefined && sr.grant.ownerGrantRevision !== ownerRev) { chainValid = false; break; }
+      const cleanSup = sr.targetAgentId.trim();
+      const nextSups = [...curSups.filter((id) => id && id !== cleanSup), ...(cleanSup && cleanSup !== g.ownerId ? [cleanSup] : [])];
+      if (!sameSupervisorSet(sr.grant.supervisors, nextSups)) { chainValid = false; break; }
+      curSups = [...sr.grant.supervisors];
+    }
+    if (chainValid && sameSupervisorSet(curSups, g.supervisors)) return ownerRcpt;
+  }
+  return undefined;
 }

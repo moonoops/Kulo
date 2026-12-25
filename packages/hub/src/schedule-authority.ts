@@ -9,8 +9,9 @@ import { isActiveRootConversation, type KuloDurableState } from "./state.js";
 import {
   classifyExplicitWorkTransferText, extractTargetPhraseHits, extractUserEntryPlainText,
   hasExplicitProactivePreferenceWriteIntent, hasGenuineWholeTopicTransferIntent,
-  hasUnconflictedDeicticTransferRef, isAutomaticScheduleTurnEntry, isNaturalForegroundUserTurnEntries,
-  isScopedWorkInTopicPhrase, normalizeBusinessTitleCore, SCOPED_IN_TOPIC_LOCATOR_RE, stripTransferBoilerplate,
+  hasUnconflictedDeicticTransferRef, includesCompoundSafePhrase, isAutomaticScheduleTurnEntry,
+  isNaturalForegroundUserTurnEntries, isScopedWorkInTopicPhrase, normalizeBusinessTitleCore,
+  SCOPED_IN_TOPIC_LOCATOR_RE, stripFencedCodeAndBlockquotes, stripTransferBoilerplate, unwrapInlineTargetQuotes,
   type KnownWorkTransferTarget, type WorkTransferMode,
 } from "./work-handoff-parse.js";
 
@@ -408,7 +409,7 @@ function assertExplicitWorkTransferBindings(
   targetKey: string,
   options?: ValidateWorkTransferOptions,
 ): void {
-  const noCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ");
+  const noCode = stripFencedCodeAndBlockquotes(rawText);
   const clean = noCode.replace(/`[^`]*`/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " ").trim();
   const candidates: Array<{ id: string; aliases: string[] }> = [
     { id: "kulo", aliases: [...new Set(["kulo", state?.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
@@ -449,14 +450,15 @@ function assertExplicitWorkTransferBindings(
   const catalog = buildKnownTransferCatalog(state, options);
 
   const allAgentAliases = candidates.flatMap((c) => c.aliases);
+  const unwrappedTitleText = unwrapInlineTargetQuotes(noCode).trim();
   const reqCatalogItem = catalog.find((t) => t.kind === requestedKind && t.id === strippedTarget);
   const reqCoreTitle = reqCatalogItem?.title ? normalizeBusinessTitleCore(reqCatalogItem.title, allAgentAliases) : "";
   const matchesReqTitle = Boolean(
-    (reqCatalogItem?.title && reqCatalogItem.title.trim().length >= 2 && clean.includes(reqCatalogItem.title.trim()))
-    || (reqCoreTitle && clean.toLowerCase().includes(reqCoreTitle.toLowerCase())),
+    (reqCatalogItem?.title && reqCatalogItem.title.trim().length >= 2 && includesCompoundSafePhrase(unwrappedTitleText, reqCatalogItem.title.trim()))
+    || (reqCoreTitle && includesCompoundSafePhrase(unwrappedTitleText, reqCoreTitle)),
   );
-  const scopedInTopic = isScopedWorkInTopicPhrase(noCode);
-  const hasTopicNoun = !matchesReqTitle && !scopedInTopic && hasGenuineWholeTopicTransferIntent(noCode, {
+  const scopedInTopic = isScopedWorkInTopicPhrase(rawText);
+  const hasTopicNoun = !matchesReqTitle && !scopedInTopic && hasGenuineWholeTopicTransferIntent(rawText, {
     agentAliases: allAgentAliases,
     explicitTopicId: requestedKind === "topic" ? strippedTarget : undefined,
   });
@@ -481,7 +483,7 @@ function assertExplicitWorkTransferBindings(
   const addRef = (id: string, kind?: "ticket" | "goal" | "topic") => {
     const cleanId = id.trim();
     if (!cleanId) return;
-    if (kind === "topic" && !hasGenuineWholeTopicTransferIntent(noCode, { agentAliases: allAgentAliases, explicitTopicId: cleanId })) {
+    if (kind === "topic" && !hasGenuineWholeTopicTransferIntent(rawText, { agentAliases: allAgentAliases, explicitTopicId: cleanId })) {
       scopedTopicIds.add(cleanId);
       return;
     }
@@ -569,9 +571,9 @@ function assertExplicitWorkTransferBindings(
     ? baseWorkPool.filter((t) => t.topicId === explicitScopeTopicId)
     : filterByNamedOwner(baseWorkPool);
   const topicPool = filterByNamedOwner(catalog.filter((t) => t.kind === "topic" && t.id !== "root"));
-  const rawPhraseText = noCode.replace(/`[^`]*`/g, " ").trim();
+  const rawPhraseText = noCode.trim();
   const phraseText = explicitScopeTopicId
-    ? rawPhraseText.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ").trim()
+    ? rawPhraseText.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`\`?(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}\`?(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|的|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ").trim()
     : rawPhraseText;
   const rawWorkPhraseHits = extractTargetPhraseHits(phraseText, workPool, { agentAliases: allAgentAliases });
   const workPhraseHits = rawWorkPhraseHits.length > 1 ? narrowWorkByNoun(rawWorkPhraseHits) : rawWorkPhraseHits;
@@ -618,7 +620,7 @@ function assertExplicitWorkTransferBindings(
   });
   if (!hasDeictic) {
     const ellipsisRest = stripTransferBoilerplate(phraseText, allAgentAliases).replace(/[\s\p{P}\p{S}@]+/gu, "");
-    const localEllipsisHits = caller.topicId !== "root" && !explicitScopeTopicId && !scopedInTopic && !/[“「『"][^”」』"]*[”」』"]/u.test(noCode) && !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(ellipsisRest)
+    const localEllipsisHits = caller.topicId !== "root" && !explicitScopeTopicId && !scopedInTopic && !/`[^`]*`|[“「『"《][^”」』"》]*[”」』"》]/u.test(noCode) && !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(ellipsisRest)
       ? narrowWorkByNoun(workPool).filter((t) => t.topicId === caller.topicId)
       : [];
     if (localEllipsisHits.length === 1 && localEllipsisHits[0]!.kind === requestedKind && localEllipsisHits[0]!.id === strippedTarget) return;

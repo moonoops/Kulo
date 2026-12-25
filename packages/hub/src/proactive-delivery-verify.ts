@@ -27,7 +27,8 @@ export function resolveDeliveryObligationId(input: {
 
 export interface PriorDeliveryLineageRecord {
   key: string; wakeId: string; target: string; conversationId: number; generation: number;
-  obligationId?: string; situationId?: string; sourceEventIds?: string[]; receiptKeys?: string[];
+  hadPriorDelivery?: boolean; obligationId?: string; situationId?: string; situationKey?: string;
+  sourceEventIds?: string[]; receiptKeys?: string[];
   supersededAt?: number; supersededByKey?: string; reviewOutcome?: string;
   submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
   requestId: string; publicationRef?: string; deliveryStatus?: string; createdAt?: number;
@@ -52,6 +53,26 @@ export function bindProactiveRequestIdToGeneration(
   return cand;
 }
 
+export function hasPriorProactiveDeliveryLineage(
+  existingValues: readonly PriorDeliveryLineageRecord[],
+  input: {
+    key: string; wakeId: string; target: string; generation: number; obligationId: string;
+    hadPriorDelivery?: boolean; prevObligationHighwater?: number; hasSuperseded?: boolean;
+    situationId?: string; situationKey?: string; sourceEventIds?: readonly string[]; receiptKeys?: readonly string[];
+  },
+): boolean {
+  if (input.hadPriorDelivery || input.generation > 1 || (input.prevObligationHighwater ?? 0) >= 1 || input.hasSuperseded) return true;
+  return existingValues.some((p) => p.key !== input.key && (
+    resolveDeliveryObligationId(p) === input.obligationId
+    || (p.wakeId === input.wakeId && p.target === input.target && p.generation < input.generation)
+    || Boolean(input.sourceEventIds?.length && p.target === input.target && p.sourceEventIds?.some((id) => input.sourceEventIds!.includes(id)))
+    || Boolean(input.receiptKeys?.length && (p.target === input.target || p.situationId === input.situationId || (input.situationKey && p.situationKey === input.situationKey))
+      && p.receiptKeys?.some((rk) => input.receiptKeys!.includes(rk)))
+    || Boolean(input.situationKey && p.target === input.target && p.situationKey === input.situationKey
+      && (p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain" || p.supersededAt !== undefined || p.supersededByKey !== undefined))
+  ));
+}
+
 export interface PriorGenerationClaimSet {
   hasPriorGeneration: boolean;
   claimedWakeIds: Set<string>;
@@ -68,7 +89,7 @@ export function collectPriorGenerationClaims(
   self: {
     key?: string; conversationId: number; wakeId?: string; target?: string;
     obligationId?: string; situationId?: string; sourceEventIds?: readonly string[]; receiptKeys?: readonly string[];
-    generation?: number; submissionId?: number; requestId?: string; createdAt?: number;
+    generation?: number; hadPriorDelivery?: boolean; submissionId?: number; requestId?: string; createdAt?: number;
   },
 ): PriorGenerationClaimSet {
   const allRecs = [...records].filter((o): o is PriorDeliveryLineageRecord => Boolean(o));
@@ -145,7 +166,7 @@ export function collectPriorGenerationClaims(
   const claimedWakeIds = new Set<string>(), claimedWakeEntryIds = new Set<number>(), claimedSubmissionIds = new Set<number>();
   const claimedRequestIds = new Set<string>(), claimedAnswerEntryIds = new Set<number>(), claimedPubRefs = new Set<string>();
   const priorLineageRecords: PriorDeliveryLineageRecord[] = [];
-  let hasPriorGeneration = (effGen ?? 1) > 1 || predKeys.size > 0;
+  let hasPriorGeneration = Boolean(self.hadPriorDelivery || selfRec?.hadPriorDelivery || (effGen ?? 1) > 1 || predKeys.size > 0);
   for (const o of allRecs) {
     if (effKey && o.key === effKey) continue;
     const isPred = predKeys.has(o.key);
@@ -363,7 +384,7 @@ export function findSafeTurnUserInsertionIndex(messages: readonly { role: string
 export interface WakeTurnInspection { kind: "silent_decided" | "published" | "failed" | "uncertain" | "in_flight"; reason: string; publicationRef?: string; wakeEntryId?: number }
 export interface WakeTurnInspectableRecord {
   conversationId: number; submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
-  generation?: number; key?: string; target?: string; obligationId?: string; sourceEventIds?: string[];
+  generation?: number; hadPriorDelivery?: boolean; key?: string; target?: string; obligationId?: string; sourceEventIds?: string[];
   requestId: string; contextOnly?: boolean; wakeId?: string;
 }
 
@@ -387,7 +408,7 @@ export function classifyWakeAssistantEntry(entry: EntryRecord, conversationId: n
 
 export function isPublicationAttributedToWake(
   entry: EntryRecord,
-  rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number },
+  rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number; hadPriorDelivery?: boolean },
   turnToolCallIds: ReadonlySet<string>,
   opts?: { allowSharedWakeId?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedWakeIds?: ReadonlySet<string>; excludedPubRefs?: ReadonlySet<string> },
 ): entry is TypedEntry<ContentPublicationData & JsonObject> {
@@ -408,7 +429,7 @@ export function isPublicationAttributedToWake(
   if (ownReqValid && (pubWakeReq === rec.requestId || pubReq === rec.requestId)) return true;
   const pubWake = typeof meta?.wakeId === "string" && meta.wakeId.trim() ? meta.wakeId.trim() : undefined;
   if (pubWake && (opts?.excludedWakeIds?.has(pubWake) || (rec.wakeId && pubWake !== rec.wakeId))) return false;
-  const allowWakeFallback = Boolean((opts?.allowSharedWakeId ?? true) && (rec.generation ?? 1) <= 1);
+  const allowWakeFallback = Boolean((opts?.allowSharedWakeId ?? true) && !rec.hadPriorDelivery && (rec.generation ?? 1) <= 1);
   if (allowWakeFallback && rec.wakeId && pubWake === rec.wakeId) return true;
   const src = entry.data.source;
   return Boolean(src && src.conversationId === rec.conversationId && src.callId && turnToolCallIds.has(src.callId));
@@ -475,6 +496,7 @@ export async function inspectWakeTurnOutcome(
     allowInFlight?: boolean;
     isContextOnlyInFlight?: () => boolean;
     readPriorRecords?: () => Promise<Record<string, PriorDeliveryLineageRecord> | undefined>;
+    readPriorObligationHighwater?: () => Promise<Record<string, number> | undefined>;
   } = {},
   ctx: Context = BG,
 ): Promise<WakeTurnInspection> {
@@ -487,8 +509,12 @@ export async function inspectWakeTurnOutcome(
   const inferredObl = rec.obligationId ?? (rec.wakeId && inferredTarget
     ? resolveDeliveryObligationId({ target: inferredTarget, wakeId: rec.wakeId, sourceEventIds: rec.sourceEventIds })
     : undefined);
+  const oblHigh = opts.readPriorObligationHighwater && inferredObl
+    ? ((await tryRead(opts.readPriorObligationHighwater))?.[inferredObl] ?? 0)
+    : 0;
+  const hadPriorFlag = Boolean(rec.hadPriorDelivery || oblHigh > 1);
   let priorClaims: PriorGenerationClaimSet = {
-    hasPriorGeneration: (rec.generation ?? 1) > 1,
+    hasPriorGeneration: Boolean(hadPriorFlag || (rec.generation ?? 1) > 1),
     claimedWakeIds: new Set<string>(),
     claimedWakeEntryIds: new Set<number>(),
     claimedSubmissionIds: new Set<number>(),
@@ -503,7 +529,7 @@ export async function inspectWakeTurnOutcome(
       priorClaims = collectPriorGenerationClaims(Object.values(recordsMap), {
         key: rec.key, conversationId: rec.conversationId, wakeId: rec.wakeId,
         target: inferredTarget, obligationId: inferredObl, sourceEventIds: rec.sourceEventIds,
-        generation: rec.generation, submissionId: rec.submissionId, requestId: rec.requestId,
+        generation: rec.generation, hadPriorDelivery: hadPriorFlag, submissionId: rec.submissionId, requestId: rec.requestId,
       });
       for (const pRec of priorClaims.priorLineageRecords) {
         if (pRec.submissionId !== undefined) {

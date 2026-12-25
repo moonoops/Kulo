@@ -5077,4 +5077,274 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(postEvictReserved.goalId).toBe("SHARED-256");
     void coderConv; void coderCid; void designerCid;
   });
+
+  it("21. Gate 2-4 R9 (#383 Astra R8 counterexamples: R4-07 silent_decided critical alert guard, R4-09 161-record pruning + shared obligationId isolation, R4-16 inline backtick `海报设计` & CJK compound seam `数据中心建设计划` vs `设计工作`, R4-17 legacy owner rev2 -> supervisor rev3 chain & rev19 highwater)", async () => {
+    const { harness, rootConv, rootCid } = await openBareHarness();
+    const now = 1_900_000_000_000;
+
+    // --- 1. R4-07 (`settleProactiveDeliveryInTx`): offline unconfirmed `isCritical: true` alert settled as `silent_decided` (`[COORDINATOR_OK]`) MUST preserve `notificationPending: true` ---
+    let critKey = "";
+    await harness.commit(async (tx) => {
+      const rec = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-r9-07-smoke", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit-r9-07", situationKey: "sit:r9-07", sourceApp: "home-assistant", sourceLabel: "HA",
+        title: "厨房烟雾告警", summary: "检测到烟雾浓度超标", isCritical: true,
+        notificationPending: true, notificationId: "notif-r9-07-smoke",
+        ruleIds: ["rule-smoke"], requestId: "req-r9-07-smoke", createdAt: now, updatedAt: now,
+      });
+      critKey = rec.key;
+      await settleProactiveDeliveryInTx(tx, critKey, {
+        reviewOutcome: "silent_decided", disposition: "record", outcomeReason: "coordinator_ok", now: now + 5,
+      });
+    }, BG);
+    const critAfterSilent = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[critKey]!;
+    expect(critAfterSilent.reviewOutcome).toBe("silent_decided");
+    expect(critAfterSilent.notificationPending).toBe(true);
+    expect(critAfterSilent.notifiedAt).toBeUndefined();
+    expect(listRecoverableProactiveDeliveries(await harness.snapshot(ProactiveDeliveryDoc, BG)).some((r) => r.key === critKey)).toBe(true);
+
+    // Reconnect confirms leased notification once, clearing `notificationPending`:
+    await harness.commit(async (tx) => {
+      const cur = (await tx.doc(ProactiveDeliveryDoc)).records[critKey]!;
+      cur.activeSendToken = "tok-r9-07"; cur.sendingLeaseUntil = now + 30_000;
+      expect(await confirmProactiveNotificationInTx(tx, critKey, now + 10, {
+        expectedSendToken: "tok-r9-07", expectedNotificationId: "notif-r9-07-smoke",
+      })).toBe(true);
+    }, BG);
+    const critAfterConfirm = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[critKey]!;
+    expect(critAfterConfirm.notificationPending).toBeUndefined();
+    expect(critAfterConfirm.notifiedAt).toBe(now + 10);
+
+    // Explicit `notificationPending: false` (e.g. forgotten-term / explicit backstage suppression) still clears `notificationPending`:
+    await harness.commit(async (tx) => {
+      const rec2 = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-r9-07-explicit-off", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit-r9-07-b", situationKey: "sit:r9-07-b", sourceApp: "home-assistant", sourceLabel: "HA",
+        title: "已撤销紧急告警", summary: "撤销", isCritical: true, notificationPending: true,
+        ruleIds: [], requestId: "req-r9-07-b", createdAt: now + 11, updatedAt: now + 11,
+      });
+      await settleProactiveDeliveryInTx(tx, rec2.key, {
+        reviewOutcome: "silent_decided", notificationPending: false, outcomeReason: "suppressed", now: now + 12,
+      });
+      expect((await tx.doc(ProactiveDeliveryDoc)).records[rec2.key]?.notificationPending).toBeUndefined();
+    }, BG);
+
+    // --- 2. R4-09: `w1` fails, `w2` retries same event & rebinds `c1`, 159 unrelated settled records prune `w1` (161 -> 160), old shared-`obligationId` publication MUST NOT settle `w2`! ---
+    const r09H = await openBareHarness();
+    let r9w1Key = "", r9w2Key = "", r9SharedObl = "";
+    await r09H.harness.commit(async (tx) => {
+      const w1 = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w1-r9-09", target: "root", conversationId: r09H.rootCid, generation: 1, track: "requested",
+        situationId: "sit-r9-09", situationKey: "sit:r9-09", sourceApp: "lark", sourceLabel: "飞书",
+        title: "裁剪归属隔离", summary: "w1 首次处理", ruleIds: ["rule-r9-09"], sourceEventIds: ["ev-r9-09"],
+        requestId: "req-w1-r9-09", createdAt: now + 20, updatedAt: now + 20,
+      });
+      r9w1Key = w1.key;
+      r9SharedObl = w1.obligationId!;
+      expect(w1.hadPriorDelivery).toBeUndefined();
+      await recordWorkCommitmentInTx(tx, {
+        id: "c1-r9-09", topicId: "root", conversationId: r09H.rootCid, actor: "kulo",
+        summary: "w1 被 160 上限裁剪后仍禁止共享 obligationId 旧条目伪核销 w2", epistemic: "confirmed",
+        evidenceRefs: ["ev-r9-09"], recordedAt: now + 20, status: "owed", deliveryRecordKey: w1.key, now: now + 20,
+      });
+      await settleProactiveDeliveryInTx(tx, w1.key, { reviewOutcome: "failed", outcomeReason: "timeout", now: now + 21 });
+
+      const w2 = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w2-r9-09", target: "root", conversationId: r09H.rootCid, generation: 1, track: "requested",
+        situationId: "sit-r9-09", situationKey: "sit:r9-09", sourceApp: "lark", sourceLabel: "飞书",
+        title: "裁剪归属隔离", summary: "w2 重试同一事件", ruleIds: ["rule-r9-09"], sourceEventIds: ["ev-r9-09"],
+        requestId: "req-w2-r9-09", createdAt: now + 25, updatedAt: now + 25,
+      });
+      r9w2Key = w2.key;
+      expect(w2.hadPriorDelivery).toBe(true);
+
+      // Add 159 unrelated settled records (total 161 > MAX_RECORDS=160) so `w1` is pruned!
+      for (let i = 0; i < 159; i++) {
+        const filler = await admitProactiveDeliveryInTx(tx, {
+          wakeId: `filler-r9-09-${i}`, target: "root", conversationId: r09H.rootCid, generation: 1, track: "unrequested",
+          situationId: `sit-filler-${i}`, situationKey: `sit:filler:${i}`, sourceApp: "lark", sourceLabel: "飞书",
+          title: `无关记录${i}`, summary: "已结算", ruleIds: [], sourceEventIds: [`ev-filler-${i}`],
+          requestId: `req-filler-${i}`, reviewOutcome: "silent_decided", disposition: "record", deliveryStatus: "none",
+          createdAt: now + 30 + i, updatedAt: now + 30 + i,
+        });
+        expect(filler.deliveryStatus).toBe("none");
+      }
+    }, BG);
+
+    const prunedSnap = (await r09H.harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(Object.keys(prunedSnap.records).length).toBe(160);
+    expect(prunedSnap.records[r9w1Key]).toBeUndefined();
+    expect(prunedSnap.records[r9w2Key]?.deliveryStatus).toBe("owed");
+    expect(prunedSnap.records[r9w2Key]?.hadPriorDelivery).toBe(true);
+    expect(prunedSnap.priorObligationHighwater?.[r9SharedObl]).toBeGreaterThanOrEqual(2);
+    expect((await r09H.harness.snapshot(WorkContinuityDoc, BG))?.commitments["c1-r9-09"]?.deliveryRecordKey).toBe(r9w2Key);
+
+    // Submit old publication entry carrying ONLY shared `obligationId`:
+    const oldSharedPubEid = await appendRealPublicationEntry(r09H.rootConv, "裁剪后迟到仅含共享 obligationId 的旧公开条目", "r9-09-old-obl", now + 220, {
+      obligationId: r9SharedObl,
+    });
+    const r9Rejected = await executeWorkHandoff(r09H.harness, {
+      disposition: "deliver", key: "w2-r9-09", wakeId: "w2-r9-09", target: "root", deliveryKey: r9w2Key,
+      commitmentId: "c1-r9-09", obligationId: r9SharedObl, deliveryStatus: "published",
+      publicationRef: publicationRef(r09H.rootCid, oldSharedPubEid), summary: "迟到旧公开条目重放", now: now + 225,
+    }, BG);
+    expect(r9Rejected.deliveryRecord?.deliveryStatus).toBe("owed");
+    expect(r9Rejected.deliveryRecord?.publicationRef).toBeUndefined();
+    expect((await r09H.harness.snapshot(WorkContinuityDoc, BG))?.commitments["c1-r9-09"]?.status).toBe("owed");
+
+    // Genuine `w2` publication carrying `deliveryKey: r9w2Key` settles `w2` & `c1`:
+    const realR9W2Eid = await appendRealPublicationEntry(r09H.rootConv, "w2 真实专属公开条目", "r9-09-real-w2", now + 230, {
+      deliveryKey: r9w2Key, obligationId: r9SharedObl,
+    });
+    const r9Accepted = await executeWorkHandoff(r09H.harness, {
+      disposition: "deliver", key: "w2-r9-09", wakeId: "w2-r9-09", target: "root", deliveryKey: r9w2Key,
+      commitmentId: "c1-r9-09", obligationId: r9SharedObl, deliveryStatus: "published",
+      publicationRef: publicationRef(r09H.rootCid, realR9W2Eid), summary: "w2 正式核销", now: now + 231,
+    }, BG);
+    expect(r9Accepted.deliveryRecord?.deliveryStatus).toBe("published");
+    expect((await r09H.harness.snapshot(WorkContinuityDoc, BG))?.commitments["c1-r9-09"]?.status).toBe("fulfilled");
+
+    // --- 3. R4-16: Inline backticked qualifier (`请 Designer 接手这个话题的 \`海报设计\``) & CJK compound seam (`数据中心建设计划` vs `请 Designer 接手这个设计工作`) ---
+    const r16H = await openBareHarness();
+    await r16H.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-r9-16-dc"] = {
+        id: "T-r9-16-dc", commandId: "cmd-r9-16-dc", title: "数据中心建设计划", goal: "推进机房基础建设规划", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 1201, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: r16H.coderCid, createdAt: now + 300, updatedAt: now + 300,
+      };
+    }, BG);
+    const r16Caller = resolveScheduleCallerFromState((await r16H.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: r16H.coderCid, topicId: "t-coder", isAutomaticTurn: false,
+    });
+
+    // Both counterexamples MUST fail closed with 409 (and 403 on `topic:t-coder`) when only `"数据中心建设计划"` exists:
+    for (const [idx, utterance] of [
+      "请 Designer 接手这个话题的 `海报设计`",
+      "请 Designer 接手这个设计工作",
+      "请 Designer 接手这个话题的 ```海报设计```",
+      "请 Designer 接手这个话题的",
+    ].entries()) {
+      const eid = await appendRealUserEntry(r16H.coderConv, utterance, `r9-16-neg-${idx}`, now + 310 + idx);
+      const entries = (await r16H.coderConv.entries({ minEntryId: eid as EntryId, maxEntryId: eid as EntryId }, 1, undefined, BG)).items;
+      await expect(
+        r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, entries, now + 320 + idx), BG),
+      ).rejects.toMatchObject({ status: 409, code: "unmatched_transfer_target" });
+      await expect(transferWorkAuthority(r16H.harness, {
+        caller: r16Caller, targetKey: "ticket:T-r9-16-dc", kind: "ticket", topicId: "t-coder",
+        mode: "owner", targetAgentId: "designer", grantedByEntryId: eid, now: now + 330 + idx,
+      }, BG)).rejects.toMatchObject({ status: 409, code: "unmatched_transfer_target" });
+      await expect(transferWorkAuthority(r16H.harness, {
+        caller: r16Caller, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
+        mode: "owner", targetAgentId: "designer", grantedByEntryId: eid, now: now + 340 + idx,
+      }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    }
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["topic:t-coder"]).toBeUndefined();
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["ticket:T-r9-16-dc"]).toBeUndefined();
+
+    // Now add `"海报设计"` alongside `"数据中心建设计划"`: inline backtick `海报设计` AND `"这个设计工作"` BOTH resolve uniquely to `"海报设计"`, NEVER whole-topic or `"数据中心建设计划"`!
+    await r16H.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-r9-16-poster"] = {
+        id: "T-r9-16-poster", commandId: "cmd-r9-16-poster", title: "海报设计", goal: "主视觉海报", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 1202, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: r16H.coderCid, createdAt: now + 350, updatedAt: now + 350,
+      };
+    }, BG);
+    const backtickPosterEid = await appendRealUserEntry(r16H.coderConv, "请 Designer 接手这个话题的 `海报设计`", "r9-16-bt-poster", now + 351);
+    const backtickPosterEntries = (await r16H.coderConv.entries({ minEntryId: backtickPosterEid as EntryId, maxEntryId: backtickPosterEid as EntryId }, 1, undefined, BG)).items;
+    const btGrant = await r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, backtickPosterEntries, now + 352), BG);
+    expect(btGrant).toMatchObject({ targetKey: "ticket:T-r9-16-poster", kind: "ticket", ownerId: "designer" });
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["topic:t-coder"]).toBeUndefined();
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["ticket:T-r9-16-dc"]).toBeUndefined();
+
+    const designCoreEid = await appendRealUserEntry(r16H.coderConv, "请 @Kulo 接手这个设计工作", "r9-16-design-core", now + 353);
+    const designCoreEntries = (await r16H.coderConv.entries({ minEntryId: designCoreEid as EntryId, maxEntryId: designCoreEid as EntryId }, 1, undefined, BG)).items;
+    const designGrant = await r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, designCoreEntries, now + 354), BG);
+    expect(designGrant).toMatchObject({ targetKey: "ticket:T-r9-16-poster", kind: "ticket", ownerId: "kulo" });
+
+    // --- 4. R4-17: Real transfers producing `owner rev2` + `supervisor rev3` on sub-Goal stripped to legacy format (`no ownerSource/ownerGrantRevision`) succeed, while `rev19` highwater rejects stale `rev17` sub-grant & receipt ---
+    const r17H = await openBareHarness();
+    const r17CoderCaller = resolveScheduleCallerFromState((await r17H.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: r17H.coderCid, topicId: "t-coder", isAutomaticTurn: false,
+    });
+    const r17RootCaller = resolveScheduleCallerFromState((await r17H.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: r17H.rootCid, topicId: "root", isAutomaticTurn: false,
+    });
+    await r17H.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "G-r9-17-chain", topicId: "t-coder", conversationId: r17H.coderCid, owner: "coder",
+        userWords: "历史回执链回溯测试", assistantDistillation: "历史回执链回溯测试",
+        acceptanceCriteria: [{ id: "c-17-chain", description: "完成", required: true }],
+        stopCondition: "完成", deliveryTarget: "t-coder", now: now + 400,
+      });
+      await createGoalWavePlanInTx(tx, {
+        goalId: "G-r9-17-chain", authorizedSources: ["docs:spec"], now: now + 400,
+        waves: [{ id: "w1", title: "波次1", waveSteps: [{ id: "s1", title: "历史格式预留", primarySource: "docs:spec", requiredCriteriaIds: ["c-17-chain"] }] }],
+      });
+    }, BG);
+
+    // 1) Topic `t-coder` transferred to `designer` (`rev1`), 2) Sub-Goal transferred `owner` to `kulo` (`rev2`), 3) Sub-Goal adds `supervisor` `coder` (`rev3`):
+    const eTopic1 = await appendRealUserEntry(r17H.coderConv, "请 Designer 接手整个话题", "r9-17-tp-rev1", now + 401);
+    await transferWorkAuthority(r17H.harness, {
+      caller: r17CoderCaller, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
+      mode: "owner", targetAgentId: "designer", grantedByEntryId: eTopic1, now: now + 401,
+    }, BG);
+    const eGoalOwner2 = await appendRealUserEntry(r17H.rootConv, "@Kulo 请接手目标 goal:G-r9-17-chain", "r9-17-g-rev2", now + 402);
+    const gOwnerGrant = await transferWorkAuthority(r17H.harness, {
+      caller: r17RootCaller, targetKey: "goal:G-r9-17-chain", kind: "goal", topicId: "t-coder",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: eGoalOwner2, now: now + 402,
+    }, BG);
+    expect(gOwnerGrant.revision).toBe(2);
+    const eGoalSup3 = await appendRealUserEntry(r17H.rootConv, "请 Coder 帮我盯着目标 goal:G-r9-17-chain", "r9-17-g-rev3", now + 403);
+    const gSupGrant = await transferWorkAuthority(r17H.harness, {
+      caller: r17RootCaller, targetKey: "goal:G-r9-17-chain", kind: "goal", topicId: "t-coder",
+      mode: "supervisor", targetAgentId: "coder", grantedByEntryId: eGoalSup3, now: now + 403,
+    }, BG);
+    expect(gSupGrant.revision).toBe(3);
+
+    // Strip `ownerSource` & `ownerGrantRevision` from current grant (and even from the rev3 receipt!) to reproduce historical legacy format:
+    await r17H.harness.commit(async (tx) => {
+      const hd = await tx.doc(WorkHandoffDoc);
+      const curG = hd.grants["goal:G-r9-17-chain"]!;
+      delete curG.ownerSource;
+      delete curG.ownerGrantRevision;
+      for (const r of Object.values(hd.transferReceipts ?? {})) {
+        if (r?.normalizedTargetKey === "goal:G-r9-17-chain") {
+          delete r.grant.ownerSource;
+          delete r.grant.ownerGrantRevision;
+        }
+      }
+    }, BG);
+
+    const [hdLegacy, stLegacy, asstLegacy, contLegacy] = await Promise.all([
+      r17H.harness.snapshot(WorkHandoffDoc, BG), r17H.harness.snapshot(KuloStateDoc, BG),
+      r17H.harness.snapshot(AssistantDoc, BG), r17H.harness.snapshot(WorkContinuityDoc, BG),
+    ]);
+    expect(hasDirectOwnerTransferReceipt(hdLegacy!, hdLegacy!.grants["goal:G-r9-17-chain"]!)).toBe(true);
+    expect(isWorkGrantLiveInDocs(hdLegacy!, stLegacy!, asstLegacy, hdLegacy!.grants["goal:G-r9-17-chain"])).toBe(true);
+    expect(isGoalWorkAuthorityLiveInDocs(hdLegacy!, stLegacy!, asstLegacy, contLegacy!.goals["G-r9-17-chain"], contLegacy)).toBe(true);
+    const reservedChain = await r17H.harness.commit(
+      (tx) => reserveGoalWaveStepInTx(tx, { goalId: "G-r9-17-chain", waveId: "w1", stepId: "s1", now: now + 410 }),
+      BG,
+    );
+    expect(reservedChain.goalId).toBe("G-r9-17-chain");
+
+    // Bug 2: When Goal grant revision highwater advances to `rev19` while sub-grant & receipt remain at stale `rev17` (same generation & authEpoch), `isGoalWorkAuthorityLiveInDocs` returns `false`:
+    await r17H.harness.commit(async (tx) => {
+      const [hd, st, asst, cont] = await Promise.all([
+        tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc),
+      ]);
+      const g = cont.goals["G-r9-17-chain"]!;
+      hd.grants["goal:G-r9-17-chain"]!.revision = 17;
+      for (const r of Object.values(hd.transferReceipts ?? {})) {
+        if (r?.normalizedTargetKey === "goal:G-r9-17-chain" && r.mode === "supervisor") r.grant.revision = 17;
+      }
+      cont.goalGrantRevisionHighWater![g.id] = 19;
+      expect(isGoalWorkAuthorityLiveInDocs(hd, st, asst, g, cont)).toBe(false);
+      g.lastGrantRevision = 19;
+      expect(isGoalWorkAuthorityLiveInDocs(hd, st, asst, g)).toBe(false);
+    }, BG);
+    void rootConv;
+  });
 });
