@@ -3,7 +3,8 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { defineDoc, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, isSparkAppId, type AssistantDurableState } from "./assistant-state.js";
+import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isHealthAppId, isSparkAppId, type AssistantDurableState } from "./assistant-state.js";
+import { getObservedConnectorEpoch, isExternalSourceApp, isSourceActiveAndUnmuted, observeAssistantConnectorEpochs, resolveQualifiedSourceApp, snapshotObservedConnectorEpochs } from "./connector-epochs.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext } from "./identity-files.js";
 import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry } from "./personality-doc.js";
@@ -82,77 +83,7 @@ function formatDayKey(nowMs: number, tz?: string): string {
   try { return new Intl.DateTimeFormat("en-CA", { ...opts, timeZone: tz?.trim() || "UTC" }).format(nowMs); } catch { return new Intl.DateTimeFormat("en-CA", { ...opts, timeZone: "UTC" }).format(nowMs); }
 }
 function pruneMap<T>(map: Record<string, T>, max: number, tsOf: (v: T) => number): void { const all = Object.entries(map); if (all.length > max) all.sort((a, b) => tsOf(a[1]) - tsOf(b[1])).slice(0, all.length - max).forEach(([k]) => delete map[k]); }
-const isExternalSourceApp = (src: string | undefined): boolean => { const low = src?.trim().toLowerCase() ?? ""; return Boolean(low && low !== "assistant" && !low.startsWith("kulo:")); };
-function resolveQualifiedSourceApp(rawSrc: string | undefined, accountId?: string): string {
-  const s = rawSrc?.trim() ?? ""; return !s ? "" : (accountId?.trim() && !s.includes(":") && s.toLowerCase() === "lark" ? `lark:${accountId.trim()}` : s);
-}
-function isSourceActiveAndUnmuted(asstDoc: Readonly<AssistantDurableState> | undefined, rawSrc: string | undefined, accountId?: string): boolean {
-  const eff = resolveQualifiedSourceApp(rawSrc, accountId);
-  if (!isExternalSourceApp(eff)) return true;
-  if (!asstDoc) return false;
-  const base = eff.includes(":") ? eff.split(":")[0]! : eff;
-  return isAssistantAppActive(asstDoc, eff) && !asstDoc.mutedApps?.includes(eff) && !asstDoc.mutedApps?.includes(base) && (!rawSrc?.trim() || !asstDoc.mutedApps?.includes(rawSrc.trim()));
-}
-
-interface ConnectorEpochTracker { initialized: boolean; lastAsst?: AssistantDurableState; knownApps: Set<string>; epochs: Map<string, number> }
-const CONNECTOR_EPOCH_TRACKERS = new WeakMap<Harness, ConnectorEpochTracker>();
-const larkProfileSetSig = (d: Readonly<AssistantDurableState> | undefined) => `${Boolean(d?.lark?.enabled)}:${(d?.lark?.selectedProfiles ?? []).slice().sort().join(",")}:${Boolean(d?.mutedApps?.includes("lark"))}`;
-function harvestKnownConnectorApps(d: Readonly<AssistantDurableState> | undefined, set: Set<string>): void {
-  for (const k of ["lark", "spark", "spark-mail", "home-assistant"]) set.add(k);
-  if (!d) return;
-  for (const p of d.lark?.selectedProfiles ?? []) if (p.trim()) set.add(`lark:${p.trim()}`);
-  for (const m of [...(d.mutedApps ?? []), ...Object.keys(d.providerEpochs ?? {})]) if (m.trim()) set.add(m.trim());
-  for (const s of Object.values(d.situations ?? {})) {
-    const acct = (s.matterIdentity as { accountId?: string; account?: string } | undefined)?.accountId ?? (s.matterIdentity as { account?: string } | undefined)?.account;
-    const eff = resolveQualifiedSourceApp(s.sourceApp, acct); if (isExternalSourceApp(eff)) set.add(eff);
-  }
-}
-function applyObservedAssistantSnapshot(tracker: ConnectorEpochTracker, nextAsst: Readonly<AssistantDurableState> | undefined): void {
-  if (!nextAsst) return;
-  harvestKnownConnectorApps(nextAsst, tracker.knownApps);
-  if (!tracker.initialized || !tracker.lastAsst) { tracker.lastAsst = clone(nextAsst as AssistantDurableState); tracker.initialized = true; return; }
-  const prev = tracker.lastAsst; harvestKnownConnectorApps(prev, tracker.knownApps);
-  if (larkProfileSetSig(prev) !== larkProfileSetSig(nextAsst) || (prev.providerEpochs?.lark ?? 0) !== (nextAsst.providerEpochs?.lark ?? 0)) {
-    tracker.epochs.set("lark", (tracker.epochs.get("lark") ?? 0) + 1);
-  }
-  for (const app of tracker.knownApps) {
-    if (app === "lark" || !isExternalSourceApp(app)) continue;
-    const prevEp = (prev.providerEpochs?.[app] ?? 0) + (app.startsWith("lark:") ? (prev.providerEpochs?.lark ?? 0) : 0);
-    const nextEp = (nextAsst.providerEpochs?.[app] ?? 0) + (app.startsWith("lark:") ? (nextAsst.providerEpochs?.lark ?? 0) : 0);
-    if (isSourceActiveAndUnmuted(prev, app) !== isSourceActiveAndUnmuted(nextAsst, app) || prevEp !== nextEp) tracker.epochs.set(app, (tracker.epochs.get(app) ?? 0) + 1);
-  }
-  tracker.lastAsst = clone(nextAsst as AssistantDurableState);
-}
-export function observeAssistantConnectorEpochs(harness: Harness | undefined, initialAsst?: Readonly<AssistantDurableState>): ConnectorEpochTracker | undefined {
-  if (!harness) return undefined;
-  let tracker = CONNECTOR_EPOCH_TRACKERS.get(harness);
-  if (!tracker) {
-    tracker = { initialized: false, knownApps: new Set<string>(), epochs: new Map<string, number>() };
-    CONNECTOR_EPOCH_TRACKERS.set(harness, tracker);
-    if (initialAsst) applyObservedAssistantSnapshot(tracker, initialAsst);
-    harness.observeCommits?.({
-      advance: (pub) => {
-        for (const ch of pub.changes) if (ch.type === "document" && ch.conversationId === undefined && ch.record.kind === AssistantDoc.definition.kind && ch.kind === "change") {
-          applyObservedAssistantSnapshot(tracker!, ch.value as unknown as AssistantDurableState);
-        }
-      },
-      end: () => {},
-    });
-    if (!tracker.initialized) void harness.snapshot(AssistantDoc, BG).then((s) => { if (s && !tracker!.initialized) applyObservedAssistantSnapshot(tracker!, s); }).catch(() => {});
-  } else if (initialAsst && !tracker.initialized) applyObservedAssistantSnapshot(tracker, initialAsst);
-  return tracker;
-}
-export function snapshotObservedConnectorEpochs(harness: Harness | undefined, asstDoc: Readonly<AssistantDurableState> | undefined): (rawSrc: string | undefined, accountId?: string) => string {
-  const tracker = observeAssistantConnectorEpochs(harness, asstDoc), frozenEpochs = new Map<string, number>(tracker?.epochs ?? []), frozenLast = tracker?.initialized && tracker.lastAsst ? clone(tracker.lastAsst) : undefined;
-  return (rawSrc: string | undefined, accountId?: string): string => {
-    const eff = resolveQualifiedSourceApp(rawSrc, accountId); if (!isExternalSourceApp(eff)) return "internal:0";
-    tracker?.knownApps.add(eff); let obs = frozenEpochs.get(eff) ?? 0;
-    if (frozenLast && asstDoc && (eff === "lark" ? larkProfileSetSig(frozenLast) !== larkProfileSetSig(asstDoc) : isSourceActiveAndUnmuted(frozenLast, eff) !== isSourceActiveAndUnmuted(asstDoc, eff))) obs += 1;
-    return `p${(asstDoc?.providerEpochs?.[eff] ?? 0) + (eff.startsWith("lark:") ? (asstDoc?.providerEpochs?.lark ?? 0) : 0)}:o${obs}`;
-  };
-}
-export const getObservedConnectorEpoch = (harness: Harness | undefined, asstDoc: Readonly<AssistantDurableState> | undefined, rawSrc: string | undefined, accountId?: string) =>
-  snapshotObservedConnectorEpochs(harness, asstDoc)(rawSrc, accountId);
+export { getObservedConnectorEpoch, observeAssistantConnectorEpochs, snapshotObservedConnectorEpochs };
 
 // --- 1. L0 Two-Phase Gate (Stage -> Commit) & Explicit Signal Coverage Honesty (§4.1) ---
 export function assessSourceCoverage(input: SourceCoverageInput, asstDoc?: Readonly<AssistantDurableState>): SourceCoverageAssessment {
@@ -447,21 +378,27 @@ export async function runL1SubconsciousTendingPass(harness: Harness, input: RunL
   const serializedPayload = JSON.stringify(compact({ goal: activeWorkPack.goal, coverage: activeWorkPack.coverage, coverageGapNote: activeWorkPack.coverageGapNote, incrementalEvidence: activeWorkPack.incrementalEvidence, userFollowUpActions: activeWorkPack.userFollowUpActions, openCommitments: activeWorkPack.openCommitments, openSituations: activeWorkPack.openSituations, activeDecisionBases: activeWorkPack.activeDecisionBases, pastReminders: activeWorkPack.pastReminders }));
   let modelId: string | undefined, totalTokens: number | undefined, costUSD: number | undefined, rawText = "", beforeSendAbortedReason: string | undefined;
   const t0 = Date.now();
-  const beforeSend = async () => {
+  const verifyBeforeWireInTx = async () => {
     if (input.signal?.aborted) { beforeSendAbortedReason = "signal_aborted"; throw new Error("signal_aborted"); }
     if (input.isForegroundBusy?.()) { beforeSendAbortedReason = "foreground_busy"; throw new Error("foreground_busy"); }
-    const [bState, bAsst, bCont, bPersonal, bTending] = await Promise.all([harness.snapshot(KuloStateDoc, ctx), harness.snapshot(AssistantDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(PersonalityDoc, ctx), harness.snapshot(SubconsciousTendingDoc, ctx)]);
-    if (bTending?.mode !== "active" || input.mode === "shadow") { beforeSendAbortedReason = "backstage_shadow_mode"; throw new Error("backstage_shadow_mode"); }
-    if (bState && bAsst && bCont) for (const snap of [pre.workPack.authSnapshot, activeWorkPack.authSnapshot]) {
-      const liveAuth = checkAuthLive(snap, bState, bAsst, bCont, harness);
-      if (!liveAuth.ok) { beforeSendAbortedReason = liveAuth.reason; throw new Error(liveAuth.reason); }
-    }
-    const liveTerms = [...forgottenForScope(bPersonal, activeWorkPack.projectId, "relationship"), ...forgottenForScope(bPersonal, activeWorkPack.projectId)];
-    if (liveTerms.length && (hasForgotten(L1_PROMPT, liveTerms) || hasForgotten(serializedPayload, liveTerms))) { beforeSendAbortedReason = "forgotten_term_revoked"; throw new Error("forgotten_term_revoked"); }
+    const gateVerdict = await harness.commit(async (tx) => {
+      const [bState, bAsst, bCont, bPersonal, bTending] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc), tx.doc(PersonalityDoc), tx.doc(SubconsciousTendingDoc)]);
+      if (bTending?.mode !== "active" || input.mode === "shadow") return "backstage_shadow_mode";
+      for (const snap of [pre.workPack.authSnapshot, activeWorkPack.authSnapshot]) {
+        const liveAuth = checkAuthLive(snap, bState, bAsst, bCont, harness);
+        if (!liveAuth.ok) return liveAuth.reason;
+      }
+      const liveTerms = [...forgottenForScope(bPersonal, activeWorkPack.projectId, "relationship"), ...forgottenForScope(bPersonal, activeWorkPack.projectId)];
+      if (liveTerms.length && (hasForgotten(L1_PROMPT, liveTerms) || hasForgotten(serializedPayload, liveTerms))) return "forgotten_term_revoked";
+      return undefined;
+    }, ctx);
+    if (gateVerdict) { beforeSendAbortedReason = gateVerdict; throw new Error(gateVerdict); }
+    if (input.signal?.aborted) { beforeSendAbortedReason = "signal_aborted"; throw new Error("signal_aborted"); }
+    if (input.isForegroundBusy?.()) { beforeSendAbortedReason = "foreground_busy"; throw new Error("foreground_busy"); }
   };
   try {
     rawText = await input.ambientModel.completeZeroToolJson({
-      systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend, onWireSend: beforeSend, userContent: serializedPayload,
+      systemPrompt: L1_PROMPT, maxTokens: input.maxTokens ?? 900, preferMainModel: false, signal: input.signal, beforeSend: verifyBeforeWireInTx, onWireSend: verifyBeforeWireInTx, userContent: serializedPayload,
       onModelResolved: (v) => { modelId = v; }, onUsage: (tok, cost) => { totalTokens = tok; costUSD = cost; },
     });
   } catch (err) {

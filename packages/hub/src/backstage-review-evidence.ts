@@ -14,7 +14,7 @@ import {
   computeProactiveAuthEpoch, type BackstageReviewOutcome, type HandoffDisposition, type ProactiveDeliveryTrack,
 } from "./proactive-delivery.js";
 import type { KuloDurableState } from "./state.js";
-import { getObservedConnectorEpoch } from "./subconscious-tending.js";
+import { getObservedConnectorEpoch } from "./connector-epochs.js";
 
 export const MAX_EVIDENCE_ITEMS = 6, MAX_EVIDENCE_CHARS = 3_200, MAX_DRAFT_CHARS = 2_400;
 const HEALTH_CATEGORY_SET = new Set<string>(P.APPLE_HEALTH_CATEGORIES);
@@ -22,7 +22,7 @@ const HEALTH_CATEGORY_SET = new Set<string>(P.APPLE_HEALTH_CATEGORIES);
 export type BackstageSignalCoverage = "complete" | "partial" | "unavailable";
 export type TerminalBackstageOutcome = Exclude<BackstageReviewOutcome, "pending" | "needs_evidence">;
 export interface BackstageEvidenceItem {
-  id?: string; title?: string; sourceApp?: string; accountId?: string; scope?: string;
+  id?: string; eventIds?: readonly string[]; title?: string; sourceApp?: string; accountId?: string; scope?: string;
   authEpoch?: string; observedEpoch?: string; sourceLabel?: string; category?: string;
   sender?: string; summary: string; occurredAt?: number; isPrivateHealth?: boolean;
 }
@@ -209,6 +209,17 @@ export function collectUsedEvidenceSources(
   return out;
 }
 
+export function collectUsedEvidenceEventIds(items: ReadonlyArray<BackstageEvidenceItem>): string[] {
+  const seen = new Set<string>(), out: string[] = [];
+  for (const it of items) {
+    for (const rawId of [it.id, ...(it.eventIds ?? [])]) {
+      const clean = rawId?.trim();
+      if (clean && !seen.has(clean)) { seen.add(clean); out.push(clean); }
+    }
+  }
+  return out;
+}
+
 export function sanitizeBackstageEvidenceItems(
   items: ReadonlyArray<BackstageEvidenceItem> | undefined,
   redact: (s: string) => string,
@@ -226,8 +237,10 @@ export function sanitizeBackstageEvidenceItems(
     if (!summary) continue;
     used += summary.length;
     const effSrc = resolveEvidenceSourceApp(item.sourceApp, item.accountId);
+    const eventIds = item.eventIds?.map((id) => scrubBackstageText(id, redact, 80)).filter(Boolean);
     out.push(compact({
       id: item.id ? scrubBackstageText(item.id, redact, 80) : undefined,
+      eventIds: eventIds?.length ? eventIds : undefined,
       title: item.title ? scrubBackstageText(item.title, redact, 160) : undefined,
       sourceApp: effSrc ? scrubBackstageText(effSrc, redact, 80) : undefined,
       accountId: item.accountId ? scrubBackstageText(item.accountId, redact, 64) : undefined,
