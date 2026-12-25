@@ -27,8 +27,10 @@ export function resolveDeliveryObligationId(input: {
 
 export interface PriorDeliveryLineageRecord {
   key: string; wakeId: string; target: string; conversationId: number; generation: number;
-  obligationId?: string; sourceEventIds?: string[]; submissionId?: number; wakeEntryId?: number;
-  requestId: string; publicationRef?: string; deliveryStatus?: string;
+  obligationId?: string; situationId?: string; sourceEventIds?: string[]; receiptKeys?: string[];
+  supersededAt?: number; supersededByKey?: string; reviewOutcome?: string;
+  submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
+  requestId: string; publicationRef?: string; deliveryStatus?: string; createdAt?: number;
 }
 
 export function bindProactiveRequestIdToGeneration(
@@ -52,6 +54,7 @@ export function bindProactiveRequestIdToGeneration(
 
 export interface PriorGenerationClaimSet {
   hasPriorGeneration: boolean;
+  claimedWakeIds: Set<string>;
   claimedWakeEntryIds: Set<number>;
   claimedSubmissionIds: Set<number>;
   claimedRequestIds: Set<string>;
@@ -64,10 +67,12 @@ export function collectPriorGenerationClaims(
   records: Iterable<PriorDeliveryLineageRecord>,
   self: {
     key?: string; conversationId: number; wakeId?: string; target?: string;
-    obligationId?: string; generation?: number; submissionId?: number; requestId?: string;
+    obligationId?: string; situationId?: string; sourceEventIds?: readonly string[]; receiptKeys?: readonly string[];
+    generation?: number; submissionId?: number; requestId?: string; createdAt?: number;
   },
 ): PriorGenerationClaimSet {
-  const all = [...records].filter((o): o is PriorDeliveryLineageRecord => Boolean(o && o.conversationId === self.conversationId));
+  const allRecs = [...records].filter((o): o is PriorDeliveryLineageRecord => Boolean(o));
+  const all = allRecs.filter((o) => o.conversationId === self.conversationId);
   let effKey = self.key;
   let effGen = self.generation;
   if (!effKey) {
@@ -88,30 +93,82 @@ export function collectPriorGenerationClaims(
       effKey = resolvedSelf.key;
       effGen ??= resolvedSelf.generation;
     }
-  } else if (effGen === undefined) {
-    effGen = all.find((o) => o.key === effKey)?.generation;
   }
-  const claimedWakeEntryIds = new Set<number>(), claimedSubmissionIds = new Set<number>();
+  const selfRec = effKey ? allRecs.find((o) => o.key === effKey) : undefined;
+  effGen ??= selfRec?.generation;
+  const effWakeId = self.wakeId ?? selfRec?.wakeId, effTarget = self.target ?? selfRec?.target;
+  const effEvs = self.sourceEventIds ?? selfRec?.sourceEventIds, effRks = self.receiptKeys ?? selfRec?.receiptKeys;
+  const effSit = self.situationId ?? selfRec?.situationId, effCreatedAt = self.createdAt ?? selfRec?.createdAt;
+  const effObl = self.obligationId ?? (selfRec ? resolveDeliveryObligationId(selfRec)
+    : (effTarget && effWakeId ? resolveDeliveryObligationId({ target: effTarget, wakeId: effWakeId, sourceEventIds: effEvs }) : undefined));
+
+  const predKeys = new Set<string>();
+  const queue = effKey ? [effKey] : [];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const r of allRecs) {
+      if (r.key !== effKey && r.supersededByKey === cur && !predKeys.has(r.key)) {
+        predKeys.add(r.key); queue.push(r.key);
+      }
+    }
+  }
+  const isTerminalOrSuperseded = (o: PriorDeliveryLineageRecord) =>
+    o.supersededAt !== undefined || Boolean(o.supersededByKey)
+    || o.reviewOutcome === "failed" || o.reviewOutcome === "blocked" || o.reviewOutcome === "cancelled" || o.reviewOutcome === "uncertain";
+  for (const o of allRecs) {
+    if ((effKey && o.key === effKey) || predKeys.has(o.key)) continue;
+    const sameWake = Boolean(effWakeId && o.wakeId === effWakeId && (!effTarget || o.target === effTarget));
+    const sameObl = Boolean(effObl && resolveDeliveryObligationId(o) === effObl);
+    const sameEvOrRk = Boolean((effTarget && o.target === effTarget && effEvs?.length && o.sourceEventIds?.some((id) => effEvs.includes(id)))
+      || (effSit && o.situationId === effSit && ((effEvs?.length && o.sourceEventIds?.some((id) => effEvs.includes(id)))
+        || (effRks?.length && o.receiptKeys?.some((rk) => effRks.includes(rk))))));
+    if (!sameWake && !sameObl && !sameEvOrRk) continue;
+    if (sameWake && effGen !== undefined && o.generation > effGen) continue;
+    if (effCreatedAt !== undefined && o.createdAt !== undefined && o.createdAt > effCreatedAt && !(sameWake && effGen !== undefined && o.generation < effGen)) continue;
+    if ((sameWake && effGen !== undefined && o.generation < effGen)
+        || (!sameWake && (isTerminalOrSuperseded(o) || (effCreatedAt !== undefined && o.createdAt !== undefined && o.createdAt < effCreatedAt)))
+        || (sameObl && isTerminalOrSuperseded(o) && (effGen === undefined || o.generation <= effGen))) {
+      predKeys.add(o.key); queue.push(o.key);
+    }
+  }
+  while (queue.length) {
+    const cur = queue.shift()!;
+    const curRec = allRecs.find((x) => x.key === cur);
+    for (const r of allRecs) {
+      if (r.key !== effKey && !predKeys.has(r.key)
+          && (r.supersededByKey === cur || (curRec && r.wakeId === curRec.wakeId && r.target === curRec.target && r.generation < curRec.generation))) {
+        predKeys.add(r.key); queue.push(r.key);
+      }
+    }
+  }
+
+  const claimedWakeIds = new Set<string>(), claimedWakeEntryIds = new Set<number>(), claimedSubmissionIds = new Set<number>();
   const claimedRequestIds = new Set<string>(), claimedAnswerEntryIds = new Set<number>(), claimedPubRefs = new Set<string>();
   const priorLineageRecords: PriorDeliveryLineageRecord[] = [];
-  let hasPriorGeneration = (effGen ?? 1) > 1;
-  for (const o of all) {
+  let hasPriorGeneration = (effGen ?? 1) > 1 || predKeys.size > 0;
+  for (const o of allRecs) {
     if (effKey && o.key === effKey) continue;
-    const sameWake = Boolean(self.wakeId && o.wakeId === self.wakeId && (!self.target || o.target === self.target));
-    const sameObl = Boolean(self.obligationId && resolveDeliveryObligationId(o) === self.obligationId);
-    const sameLineage = sameWake || sameObl;
-    if (sameLineage && effGen !== undefined && o.generation < effGen) {
+    const isPred = predKeys.has(o.key);
+    if (isPred) {
       hasPriorGeneration = true;
       priorLineageRecords.push(o);
+      if (o.wakeId && o.wakeId !== effWakeId) claimedWakeIds.add(o.wakeId);
+      if (o.publicationRef) claimedPubRefs.add(o.publicationRef);
     }
-    if (sameLineage && effGen !== undefined && o.generation > effGen) continue;
+    if (o.conversationId !== self.conversationId) continue;
+    const sameWake = Boolean(effWakeId && o.wakeId === effWakeId && (!effTarget || o.target === effTarget));
+    const sameObl = Boolean(effObl && resolveDeliveryObligationId(o) === effObl);
+    if (!isPred && (sameWake || sameObl) && effGen !== undefined && o.generation > effGen) continue;
     if (o.wakeEntryId !== undefined) claimedWakeEntryIds.add(o.wakeEntryId);
     if (o.submissionId !== undefined) claimedSubmissionIds.add(o.submissionId);
     if (o.requestId?.trim()) claimedRequestIds.add(o.requestId.trim());
     if (o.publicationRef && o.deliveryStatus === "published") claimedPubRefs.add(o.publicationRef);
   }
-  return { hasPriorGeneration, claimedWakeEntryIds, claimedSubmissionIds, claimedRequestIds, claimedAnswerEntryIds, claimedPubRefs, priorLineageRecords };
+  return { hasPriorGeneration, claimedWakeIds, claimedWakeEntryIds, claimedSubmissionIds, claimedRequestIds, claimedAnswerEntryIds, claimedPubRefs, priorLineageRecords };
 }
+
+export const matchesRemovedAttachEventId = (id: string, removed: ReadonlySet<string>): boolean =>
+  removed.has(id) || (id.startsWith("digest:") && removed.has(id.slice(7)));
 
 export function assertAttachNextSessionMapping(
   stateDoc: Readonly<KuloDurableState> | undefined, topicId: string, conversationId: number,
@@ -149,33 +206,17 @@ function assistantSlice(asst: P.TopicAssistant | undefined) {
 }
 
 export function computeAttachNextReceiverAuthEpoch(
-  state: Readonly<KuloDurableState> | undefined,
-  topicId: string,
-  conversationId: number,
-  fallbackModel?: P.TopicAssistant,
+  state: Readonly<KuloDurableState> | undefined, topicId: string, conversationId: number, fallbackModel?: P.TopicAssistant,
 ): string {
   const tp = state?.topics?.[topicId];
-  const directMember = tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1
-    ? tp.collaboration.members[0]
-    : undefined;
+  const directMember = tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined;
   const recipientId = topicId === "root" ? "kulo" : directMember ?? null;
   const ag = recipientId ? state?.workspaceAgents?.[recipientId] : undefined;
-  const cleanedFallback = fallbackModel && (fallbackModel.mainBrain || fallbackModel.defaultModel?.trim())
-    ? fallbackModel
-    : undefined;
+  const cleanedFallback = fallbackModel && (fallbackModel.mainBrain || fallbackModel.defaultModel?.trim()) ? fallbackModel : undefined;
   const effAsst = tp?.assistant ?? ag?.assistant ?? (topicId === "root" ? cleanedFallback : undefined);
   return `an1:${canonicalFingerprint({
-    topicId,
-    conversationId: Number(conversationId),
-    assistantRevision: tp?.assistantRevision ?? 0,
-    effectiveAssistant: assistantSlice(effAsst),
-    agent: ag ? {
-      id: recipientId,
-      enabled: ag.enabled !== false,
-      revision: ag.revision ?? 0,
-      bindingRevision: ag.bindingRevision ?? 0,
-      assistant: assistantSlice(ag.assistant),
-    } : null,
+    topicId, conversationId: Number(conversationId), assistantRevision: tp?.assistantRevision ?? 0, effectiveAssistant: assistantSlice(effAsst),
+    agent: ag ? { id: recipientId, enabled: ag.enabled !== false, revision: ag.revision ?? 0, bindingRevision: ag.bindingRevision ?? 0, assistant: assistantSlice(ag.assistant) } : null,
   })}`;
 }
 
@@ -183,7 +224,7 @@ export function verifyAttributedPublicationPayload(opts: {
   data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number; baselineEntryId?: number;
   expKey?: string; expObl?: string; expWake?: string; expReq?: string; commitmentId?: string;
   linkedCommitmentIds?: readonly string[]; verifiedWakeToolCall?: boolean; floorAt: number;
-  allowSharedObligationFallback?: boolean; excludedRequestIds?: ReadonlySet<string>;
+  allowSharedObligationFallback?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedWakeIds?: ReadonlySet<string>;
 }): boolean {
   const meta = asRecord(opts.data);
   const src = asRecord(meta?.source);
@@ -215,6 +256,9 @@ export function verifyAttributedPublicationPayload(opts: {
         || (pRefStr && opts.excludedRequestIds.has(pRefStr))) {
       return false;
     }
+  }
+  if (opts.excludedWakeIds && ((pubWake && opts.excludedWakeIds.has(pubWake)) || (pRefStr && opts.excludedWakeIds.has(pRefStr)))) {
+    return false;
   }
   const ownReqValid = Boolean(opts.expReq && !opts.excludedRequestIds?.has(opts.expReq));
 
@@ -316,59 +360,27 @@ export function findSafeTurnUserInsertionIndex(messages: readonly { role: string
   return insertAt;
 }
 
-export interface WakeTurnInspection {
-  kind: "silent_decided" | "published" | "failed" | "uncertain" | "in_flight";
-  reason: string;
-  publicationRef?: string;
-  wakeEntryId?: number;
-}
-
+export interface WakeTurnInspection { kind: "silent_decided" | "published" | "failed" | "uncertain" | "in_flight"; reason: string; publicationRef?: string; wakeEntryId?: number }
 export interface WakeTurnInspectableRecord {
-  conversationId: number;
-  submissionId?: number;
-  wakeEntryId?: number;
-  baselineEntryId?: number;
-  generation?: number;
-  key?: string;
-  target?: string;
-  obligationId?: string;
-  sourceEventIds?: string[];
-  requestId: string;
-  contextOnly?: boolean;
-  wakeId?: string;
+  conversationId: number; submissionId?: number; wakeEntryId?: number; baselineEntryId?: number;
+  generation?: number; key?: string; target?: string; obligationId?: string; sourceEventIds?: string[];
+  requestId: string; contextOnly?: boolean; wakeId?: string;
 }
 
 export function collectAssistantToolCallIds(entry: EntryRecord): string[] {
   if (!AssistantEntry.is(entry)) return [];
   const out: string[] = [];
-  for (const m of entry.model ?? []) {
-    if (m.role === "assistant" && Array.isArray(m.content)) {
-      for (const part of m.content) {
-        if (part.type === "toolCall" && typeof part.id === "string" && part.id) out.push(part.id);
-      }
-    }
+  for (const m of entry.model ?? []) if (m.role === "assistant" && Array.isArray(m.content)) {
+    for (const part of m.content) if (part.type === "toolCall" && typeof part.id === "string" && part.id) out.push(part.id);
   }
   return out;
 }
 
-export function classifyWakeAssistantEntry(
-  entry: EntryRecord, conversationId: number, wakeEntryId?: number, attributedPubRef?: string,
-): WakeTurnInspection {
+export function classifyWakeAssistantEntry(entry: EntryRecord, conversationId: number, wakeEntryId?: number, attributedPubRef?: string): WakeTurnInspection {
   const msg = entry.model?.[0] as { stopReason?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-  if (msg?.stopReason === "error" || msg?.stopReason === "aborted") {
-    return { kind: "failed", reason: `stop_${msg.stopReason}`, wakeEntryId };
-  }
-  const text = (msg?.content ?? [])
-    .filter((b) => b?.type === "text" && typeof b.text === "string")
-    .map((b) => b.text!.trim())
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-  if (!text) {
-    return attributedPubRef
-      ? { kind: "published", reason: "content_published", publicationRef: attributedPubRef, wakeEntryId }
-      : { kind: "failed", reason: "empty_output", wakeEntryId };
-  }
+  if (msg?.stopReason === "error" || msg?.stopReason === "aborted") return { kind: "failed", reason: `stop_${msg.stopReason}`, wakeEntryId };
+  const text = (msg?.content ?? []).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text!.trim()).filter(Boolean).join("\n").trim();
+  if (!text) return attributedPubRef ? { kind: "published", reason: "content_published", publicationRef: attributedPubRef, wakeEntryId } : { kind: "failed", reason: "empty_output", wakeEntryId };
   if (P.isSilentCoordinatorReplyText(text)) return { kind: "silent_decided", reason: "coordinator_ok", wakeEntryId };
   return { kind: "published", reason: "assistant_replied", publicationRef: publicationRef(conversationId, Number(entry.id)), wakeEntryId };
 }
@@ -377,7 +389,7 @@ export function isPublicationAttributedToWake(
   entry: EntryRecord,
   rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number },
   turnToolCallIds: ReadonlySet<string>,
-  opts?: { allowSharedWakeId?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedPubRefs?: ReadonlySet<string> },
+  opts?: { allowSharedWakeId?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedWakeIds?: ReadonlySet<string>; excludedPubRefs?: ReadonlySet<string> },
 ): entry is TypedEntry<ContentPublicationData & JsonObject> {
   if (!ContentPublicationEntry.is(entry)) return false;
   if (opts?.excludedPubRefs?.has(publicationRef(rec.conversationId, Number(entry.id)))) return false;
@@ -395,7 +407,7 @@ export function isPublicationAttributedToWake(
   if (pubKey && rec.key && pubKey === rec.key) return true;
   if (ownReqValid && (pubWakeReq === rec.requestId || pubReq === rec.requestId)) return true;
   const pubWake = typeof meta?.wakeId === "string" && meta.wakeId.trim() ? meta.wakeId.trim() : undefined;
-  if (pubWake && rec.wakeId && pubWake !== rec.wakeId) return false;
+  if (pubWake && (opts?.excludedWakeIds?.has(pubWake) || (rec.wakeId && pubWake !== rec.wakeId))) return false;
   const allowWakeFallback = Boolean((opts?.allowSharedWakeId ?? true) && (rec.generation ?? 1) <= 1);
   if (allowWakeFallback && rec.wakeId && pubWake === rec.wakeId) return true;
   const src = entry.data.source;
@@ -405,14 +417,8 @@ export function isPublicationAttributedToWake(
 export async function verifyWakeTurnToolCallAttributionInTx(
   tx: Pick<Tx, "entry"> & Partial<Pick<Tx, "scanEntries">>,
   opts: {
-    conversationId: number;
-    publicationEntryId: number;
-    wakeEntryId?: number;
-    baselineEntryId?: number;
-    expectedRequestId?: string;
-    callId?: string;
-    excludedRequestIds?: ReadonlySet<string>;
-    excludedEntryIds?: ReadonlySet<number>;
+    conversationId: number; publicationEntryId: number; wakeEntryId?: number; baselineEntryId?: number;
+    expectedRequestId?: string; callId?: string; excludedRequestIds?: ReadonlySet<string>; excludedEntryIds?: ReadonlySet<number>;
   },
 ): Promise<boolean> {
   if (!opts.callId || opts.wakeEntryId === undefined || opts.publicationEntryId <= opts.wakeEntryId) return false;
@@ -483,6 +489,7 @@ export async function inspectWakeTurnOutcome(
     : undefined);
   let priorClaims: PriorGenerationClaimSet = {
     hasPriorGeneration: (rec.generation ?? 1) > 1,
+    claimedWakeIds: new Set<string>(),
     claimedWakeEntryIds: new Set<number>(),
     claimedSubmissionIds: new Set<number>(),
     claimedRequestIds: new Set<string>(),
@@ -495,8 +502,8 @@ export async function inspectWakeTurnOutcome(
     if (recordsMap) {
       priorClaims = collectPriorGenerationClaims(Object.values(recordsMap), {
         key: rec.key, conversationId: rec.conversationId, wakeId: rec.wakeId,
-        target: inferredTarget, obligationId: inferredObl, generation: rec.generation,
-        submissionId: rec.submissionId, requestId: rec.requestId,
+        target: inferredTarget, obligationId: inferredObl, sourceEventIds: rec.sourceEventIds,
+        generation: rec.generation, submissionId: rec.submissionId, requestId: rec.requestId,
       });
       for (const pRec of priorClaims.priorLineageRecords) {
         if (pRec.submissionId !== undefined) {
@@ -594,6 +601,7 @@ export async function inspectWakeTurnOutcome(
         if (rec.baselineEntryId !== undefined && (exactReq ? eid < rec.baselineEntryId : eid <= rec.baselineEntryId)) return false;
         if ((priorClaims.hasPriorGeneration || (rec.generation ?? 1) > 1) && rec.baselineEntryId === undefined && !exactReq) return false;
         if (typeof eReq === "string" && eReq) return exactReq;
+        if (typeof e.data.wakeId === "string" && priorClaims.claimedWakeIds.has(e.data.wakeId)) return false;
         return Boolean(rec.wakeId && e.data.wakeId === rec.wakeId);
       });
       if (match) {
@@ -621,6 +629,7 @@ export async function inspectWakeTurnOutcome(
   const pubAttrOpts = {
     allowSharedWakeId,
     excludedRequestIds: priorClaims.claimedRequestIds,
+    excludedWakeIds: priorClaims.claimedWakeIds,
     excludedPubRefs: priorClaims.claimedPubRefs,
   };
 

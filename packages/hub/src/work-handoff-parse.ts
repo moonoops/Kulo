@@ -91,17 +91,20 @@ export function hasExplicitProactivePreferenceWriteIntent(rawText: string): bool
 
 const GENERIC_TITLE_STOPWORDS = new Set([
   "任务", "工单", "目标", "项目", "话题", "会话", "对话", "私聊", "群聊", "进行", "工作", "事项", "处理",
+  "待处理", "进行中", "未完成", "已完成", "待办", "阻塞", "受阻", "紧急", "现有", "这项", "这件", "那项", "故障", "排查", "解决",
   "负责", "接手", "接管", "转交", "移交", "跟进", "监督", "帮我", "帮忙", "协助", "配合", "麻烦", "拜托",
   "尽快", "优先", "抓紧", "立即", "马上", "立刻", "安排", "尽快安排", "优先处理", "优先安排", "尽快处理",
   "这个", "这张", "那个", "那张", "当前", "目前", "手头", "问题", "进度", "情况", "状态",
-  "ticket", "task", "goal", "topic", "work", "current", "urgent", "priority",
+  "ticket", "task", "goal", "topic", "work", "current", "urgent", "priority", "pending", "blocked", "todo", "unfinished", "completed",
 ]);
 
 const SCHEDULING_MODIFIERS_RE = /(?:尽快安排|优先安排|优先处理|尽快处理|抓紧安排|抓紧处理|立即处理|马上处理|紧急处理|立刻安排|安排一下|尽快|马上|立即|立刻|抓紧|优先|紧急|及时)/gu;
+const STATUS_AND_DEICTIC_MODIFIERS_RE = /(?:待处理|待办|待解决|待确认|待审核|待跟进|进行中|处理中|执行中|推进中|未完成|未处理|未解决|已完成|已处理|阻塞中?|受阻|挂起|暂停|紧急|加急|当前|现有|目前|手头(?:上|的)?|这项|这件|这条|这个|这张|那项|那件|那条|那个|那张|该项|此项|\b(?:pending|in[- ]progress|unfinished|completed|todo|blocked|urgent|current|existing)\b)/giu;
+const GENERIC_ONLY_CORE_RE = /^(?:待处理|待办|待解决|待确认|进行中|未完成|已完成|阻塞|受阻|紧急|当前|现有|目前|手头|这项|这件|这个|这张|那项|那个|那张|该项|此项|工作|任务|工单|目标|事项|问题|故障|异常|错误|排查|处理|解决|跟进|的|\b(?:pending|in[- ]progress|unfinished|completed|todo|blocked|urgent|current|existing|this|that|work|tasks?|tickets?|goals?|items?|issues?|problems?|faults?|errors?|status|progress)\b|\s)+$/iu;
 const TRANSFER_BOILERPLATE_WORDS_RE = /(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|协助|配合|麻烦|拜托|负责|处理|跟进|监督|管理|推进|执行|完成|看看|一下|整个|全部|所有|一切|上面|刚才|当前|目前|手头|这个|这张|那个|那张|任务|工单|目标|工作|事项|话题|会话|对话|私聊|群聊|进行|问题|进度|情况|状态)/gu;
 const TRANSFER_BOILERPLATE_CHARS_RE = /[请让把将给由你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该]/gu;
 const TRANSFER_BOILERPLATE_EN_RE = /\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|arrange|asap|urgently|priority|immediately|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|in|inside|within|under|the|this|that|entire|whole|all|current|recent|ticket|task|goal|topic|conversation|work|progress|status)\b/giu;
-const SCOPED_IN_TOPIC_LOCATOR_RE = /(?:(?:这个|该|此|当前|目前)?\s*(?:话题|会话|对话|私聊|群聊)\s*(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|\b(?:in|inside|within|under|from)\s+(?:this|the|current)\s+(?:topic|conversation|chat|thread)\b)/giu;
+export const SCOPED_IN_TOPIC_LOCATOR_RE = /(?:\btopic:[A-Za-z0-9_.-]+\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|[，,：:])?|(?:(?:这个|该|此|当前|目前)?\s*(?:话题|会话|对话|私聊|群聊)\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?|[，,：:]))|\b(?:in|inside|within|under|from)\s+(?:topic:[A-Za-z0-9_.-]+|(?:this|the|current)\s+(?:topic|conversation|chat|thread))\b)/giu;
 const DEICTIC_WORK_RE = /(?:这个|这张|该|此|当前|目前|手头(?:这个|的)?|刚才(?:那个|这个)?|上面(?:那个|这个)?)\s*(?:任务|工单|目标|工作|事项)|\b(?:this|current|the\s+current|that\s+recent)\s+(?:ticket|task|goal|work)\b/iu;
 const QUALIFIED_DEICTIC_RE = /(?:这个|这张|该|此|当前|目前|手头(?:的)?)\s*([\p{Script=Han}A-Za-z0-9_-]{2,20}?)\s*(?:任务|工单|目标|工作|事项)/gu;
 const PRE_QUALIFIED_DEICTIC_RE = /([\p{Script=Han}A-Za-z0-9_-]{2,24}?)\s*(?:这个|这张|该|此)\s*(?:任务|工单|目标|工作|事项)/gu;
@@ -120,7 +123,7 @@ export function stripTransferBoilerplate(raw: string, agentAliases?: readonly st
 
 function isValidBusinessCore(core: string): boolean {
   const compactCore = core.replace(/[\s\p{P}\p{S}@]+/gu, "");
-  if (!compactCore || GENERIC_TITLE_STOPWORDS.has(compactCore.toLowerCase())) return false;
+  if (!compactCore || GENERIC_TITLE_STOPWORDS.has(compactCore.toLowerCase()) || GENERIC_ONLY_CORE_RE.test(compactCore)) return false;
   const cjkCount = (compactCore.match(/[\p{Script=Han}]/gu) ?? []).length;
   if (cjkCount >= 2) return true;
   return cjkCount === 0 && /[A-Za-z0-9]{4,}/u.test(compactCore);
@@ -132,12 +135,14 @@ export function normalizeBusinessTitleCore(rawTitle: string, agentAliases?: read
   const allAliases = [...new Set((agentAliases ?? []).map((a) => a.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
   if (allAliases.length) s = s.replace(new RegExp(`^(?:@?\\s*(?:${allAliases.map(escRe).join("|")})\\s*[:：的]?\\s*)`, "iu"), "");
   s = s.replace(SCHEDULING_MODIFIERS_RE, " ")
+    .replace(STATUS_AND_DEICTIC_MODIFIERS_RE, " ")
     .replace(/(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给?|移交给?|交由|改由|交给|接手|接管|帮我|帮忙|协助|配合|麻烦|拜托|负责|跟进|监督)/gu, " ")
     .replace(/\b(?:urgent|priority|asap|please|help\s+me|take\s+over|hand\s+over|follow\s+up\s+on|supervise)\b/giu, " ")
     .replace(/^[请让把将给由你我他她它的在到对向从跟此该\s]+/gu, "")
-    .replace(/^(?:这个|这张|那个|那张|当前|目前|手头)\s*/gu, "")
+    .replace(/^(?:这个|这张|这项|那个|那张|那项|当前|目前|现有|手头)\s*/gu, "")
     .replace(/^(?:任务|工单|目标|工作|事项)[：:\s]+/gu, "")
     .replace(/\s*(?:任务|工单|目标|工作|事项)$/gu, "")
+    .replace(/(?<=[\p{Script=Han}])\s+(?=[\p{Script=Han}])/gu, "")
     .replace(/\s+/gu, " ")
     .trim();
   const withoutLeadHandle = s.replace(/^(?:完成|推进|执行|落实|开展|进行|处理)\s*/u, "").trim();
@@ -148,16 +153,21 @@ export function normalizeBusinessTitleCore(rawTitle: string, agentAliases?: read
 export function isScopedWorkInTopicPhrase(rawText: string): boolean {
   const noCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").trim();
   if (!noCode) return false;
-  if (/(?:话题|会话|对话|私聊|群聊)\s*(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\s*的?\s*(?!(?:全部|所有|一切|整个)(?:\s*(?:工作|任务|工单|目标|事项))?(?:$|[\s，。！？,.;!?]))[\p{Script=Han}A-Za-z0-9“「『"]/iu.test(noCode)) {
+  const topicRefPat = String.raw`(?:\btopic:[A-Za-z0-9_.-]+|(?:话题|会话|对话|私聊|群聊)(?:\s*[#：:]?\s*[A-Za-z0-9_.-]+)?)`;
+  if (new RegExp(`${topicRefPat}\\s*(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?\\s*(?!(?:全部|所有|一切|整个|整体)(?:\\s*(?:工作|任务|工单|目标|事项))?(?:$|[\\s，。！？,.;!?]))[\\p{Script=Han}A-Za-z0-9“「『"]`, "iu").test(noCode)) {
     return true;
   }
-  if (/(?:话题|会话|对话|私聊|群聊)\s*的\s*(?!(?:全部|所有|一切|整个|控制权|负责权|管理权|所有权|权限))[\p{Script=Han}A-Za-z0-9_-]{2,}/iu.test(noCode)) {
+  if (new RegExp(`${topicRefPat}\\s*的\\s*(?!(?:全部|所有|一切|整个|整体|控制权|负责权|管理权|所有权|权限))[\\p{Script=Han}A-Za-z0-9_-]{2,}`, "iu").test(noCode)) {
     return true;
   }
-  return /\b(?!(?:all|entire|whole|every)\b)[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,4}\s+(?:work|task|ticket|goal|item|issue|job)s?\s+(?:in|inside|within|under|from)\s+(?:this|the|current)\s+(?:topic|conversation|chat|thread)\b/iu.test(noCode);
+  return /\b(?!(?:all|entire|whole|every)\b)[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,4}\s+(?:work|task|ticket|goal|item|issue|job)s?\s+(?:in|inside|within|under|from)\s+(?:topic:[A-Za-z0-9_.-]+|(?:this|the|current)\s+(?:topic|conversation|chat|thread))\b/iu.test(noCode);
 }
 
-const WHOLE_TOPIC_PHRASE_RE = /(?:(?:接手|接管|全权负责|负责|移交给?|转交给?|交由|改由|交给|盯(?:一下|着|紧|好)?|跟进|监督)\s*(?:这个|该|整个|此|当前)?\s*(?:话题|会话|对话|私聊|群聊)(?:\s*(?:里(?:面)?|中|内)?\s*的?\s*(?:全部|所有|一切)\s*(?:工作|任务|工单|目标|事项)?)?|(?:这个|该|整个|此|当前)\s*(?:话题|会话|对话|私聊|群聊)(?:\s*(?:里(?:面)?|中|内)?\s*的?\s*(?:全部|所有|一切)\s*(?:工作|任务|工单|目标|事项)?)?\s*(?:由|归|让|请|交由|交给|转交给?|移交给?)?.{0,12}?(?:接手|接管|全权负责|负责|移交|转交|盯|跟进|监督)|\b(?:take\s+over|hand\s+over|transfer(?:\s+ownership\s+of)?|supervise|own)\s+(?:(?:all\s+(?:the\s+)?work\s+(?:in|of)\s+)?(?:this|the\s+entire|the\s+whole|current|the\s+current)\s+(?:topic|conversation)|(?:topic|conversation)\b))/giu;
+const WHOLE_TOPIC_QUANTIFIER_RE = /(?:(?:里(?:面|边|头)?|中|内|下(?:面)?)\s*的?\s*)?(?:全部|所有|一切|整个|整体)\s*(?:的)?\s*(?:工作|任务|工单|目标|事项|内容)?|(?:控制权|负责权|管理权|所有权)/giu;
+const WHOLE_TOPIC_NOUN_RE = /(?:(?:这个|该|整个|此|当前|目前)?\s*(?:话题|会话|对话|私聊|群聊)|\b(?:all\s+(?:the\s+)?(?:work|tasks?|tickets?|goals?|items?)\s+(?:in|of|inside|within|under)\s+)?(?:this|the\s+entire|the\s+whole|current|the\s+current|entire|whole)\s+(?:topic|conversation|chat|thread)\b|\b(?:topic|conversation)\b)/giu;
+const WHOLE_TOPIC_BOILERPLATE_WORDS_RE = /(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|协助|配合|麻烦|拜托|负责|处理|跟进|监督|管理|推进|执行|完成|看看|一下|整个|整体|全部|所有|一切|当前|目前)/gu;
+const WHOLE_TOPIC_BOILERPLATE_EN_RE = /\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|arrange|asap|urgently|priority|immediately|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|in|inside|within|under|the|this|that|entire|whole|all|current)\b/giu;
+const WHOLE_TOPIC_PHRASE_RE = /(?:(?:接手|接管|全权负责|负责|移交给?|转交给?|交由|改由|交给|盯(?:一下|着|紧|好)?|跟进|监督)\s*(?:这个|该|整个|此|当前)?\s*(?:话题|会话|对话|私聊|群聊)(?:\s*(?:里(?:面)?|中|内)?\s*的?\s*(?:全部|所有|一切|整体)\s*(?:工作|任务|工单|目标|事项)?)?|(?:这个|该|整个|此|当前)\s*(?:话题|会话|对话|私聊|群聊)(?:\s*(?:里(?:面)?|中|内)?\s*的?\s*(?:全部|所有|一切|整体)\s*(?:工作|任务|工单|目标|事项)?)?\s*(?:就|都|全|一并)?\s*(?:(?:由|归|让|请|交由|改由|交给|转交给?|移交给?)\s*(?:@\s*[A-Za-z][A-Za-z0-9_-]*|你)?\s*(?:来|全权)?\s*)?(?:接手|接管|全权负责|负责|移交|转交|盯|跟进|监督)|\b(?:take\s+over|hand\s+over|transfer(?:\s+ownership\s+of)?|supervise|own)\s+(?:(?:all\s+(?:the\s+)?work\s+(?:in|of)\s+)?(?:this|the\s+entire|the\s+whole|current|the\s+current)\s+(?:topic|conversation)|(?:topic|conversation)\b))/giu;
 
 export function hasGenuineWholeTopicTransferIntent(
   rawText: string,
@@ -179,8 +189,18 @@ export function hasGenuineWholeTopicTransferIntent(
   if (expTid && expTid !== "root") {
     rem = rem.replace(new RegExp(`(?<![A-Za-z0-9_-])${escRe(expTid)}(?![A-Za-z0-9_-])`, "giu"), " ");
   }
-  rem = rem.replace(WHOLE_TOPIC_PHRASE_RE, " ");
-  rem = stripTransferBoilerplate(rem, opts?.agentAliases).replace(/[\s\p{P}\p{S}@]+/gu, "");
+  const allAliases = [...new Set((opts?.agentAliases ?? []).map((a) => a.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (allAliases.length) rem = rem.replace(new RegExp(`@?\\s*(?:${allAliases.map(escRe).join("|")})(?![A-Za-z0-9_-])`, "giu"), " ");
+  rem = rem
+    .replace(/@\s*[A-Za-z][A-Za-z0-9_-]*/gu, " ")
+    .replace(/(?:转交给?|移交给?|交由|改由|交给|让|请)\s*@?\s*[A-Za-z][A-Za-z0-9_-]*/giu, " ")
+    .replace(WHOLE_TOPIC_QUANTIFIER_RE, " ")
+    .replace(WHOLE_TOPIC_NOUN_RE, " ")
+    .replace(SCHEDULING_MODIFIERS_RE, " ")
+    .replace(WHOLE_TOPIC_BOILERPLATE_EN_RE, " ")
+    .replace(WHOLE_TOPIC_BOILERPLATE_WORDS_RE, " ")
+    .replace(/[请让把将给由归你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该就都全一并]/gu, " ")
+    .replace(/[\s\p{P}\p{S}@]+/gu, "");
   return !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(rem);
 }
 
@@ -365,13 +385,27 @@ export function resolveNaturalTurnWorkTransferPlan(
   const mTopics = !mTickets.length && !mGoals.length ? matchIds(openTopics) : [];
   if (mTickets.length > 1 || mGoals.length > 1 || mTopics.length > 1) return undefined;
   const mTicket = mTickets[0], mGoal = mGoals[0], mTopic = mTopics[0];
+  const noCode = text.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/`[^`]*`/g, " ").trim();
+  const allAgents = [
+    { id: "kulo", aliases: [...new Set(["kulo", stateDoc.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
+    ...Object.values(stateDoc.workspaceAgents ?? {})
+      .filter((a): a is NonNullable<typeof a> => Boolean(a && a.id !== "kulo" && a.enabled !== false))
+      .map((a) => ({ id: a.id, aliases: [...new Set([a.id, a.name].filter(Boolean))] })),
+  ];
+  const allAliases = allAgents.flatMap((c) => c.aliases);
   const topicOfTicket = (t: P.TicketRecord) => t.originTopicId ?? (t.originConversationId !== undefined ? stateDoc.conversationToTopic?.[String(t.originConversationId)] : undefined) ?? "root";
   let targetSpec: { targetKey: string; kind: "ticket" | "goal" | "topic"; topicId: string } | undefined;
+  let explicitScopeTopicId: string | undefined;
   if (explicitPrefixed.length === 1) {
     const pKind = explicitPrefixed[0]![1]!.toLowerCase() as "ticket" | "goal" | "topic";
     const pId = explicitPrefixed[0]![2]!;
-    if (pKind === "topic") targetSpec = { targetKey: `topic:${pId}`, kind: "topic", topicId: pId };
-    else if (pKind === "goal") {
+    if (pKind === "topic") {
+      if (hasGenuineWholeTopicTransferIntent(text, { agentAliases: allAliases, explicitTopicId: pId })) {
+        targetSpec = { targetKey: `topic:${pId}`, kind: "topic", topicId: pId };
+      } else {
+        explicitScopeTopicId = pId;
+      }
+    } else if (pKind === "goal") {
       const g = goalsMap[pId];
       if (g) targetSpec = { targetKey: `goal:${g.id}`, kind: "goal", topicId: g.topicId };
     } else {
@@ -380,17 +414,14 @@ export function resolveNaturalTurnWorkTransferPlan(
     }
   } else if (mTicket) targetSpec = { targetKey: `ticket:${mTicket.id}`, kind: "ticket", topicId: topicOfTicket(mTicket) };
   else if (mGoal) targetSpec = { targetKey: `goal:${mGoal.id}`, kind: "goal", topicId: mGoal.topicId };
-  else if (mTopic && !isScopedWorkInTopicPhrase(text) && hasGenuineWholeTopicTransferIntent(text, { explicitTopicId: mTopic.id })) {
-    targetSpec = { targetKey: `topic:${mTopic.id}`, kind: "topic", topicId: mTopic.id };
-  } else {
-    const noCode = text.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/`[^`]*`/g, " ").trim();
-    const allAgents = [
-      { id: "kulo", aliases: [...new Set(["kulo", stateDoc.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
-      ...Object.values(stateDoc.workspaceAgents ?? {})
-        .filter((a): a is NonNullable<typeof a> => Boolean(a && a.id !== "kulo" && a.enabled !== false))
-        .map((a) => ({ id: a.id, aliases: [...new Set([a.id, a.name].filter(Boolean))] })),
-    ];
-    const allAliases = allAgents.flatMap((c) => c.aliases);
+  else if (mTopic) {
+    if (hasGenuineWholeTopicTransferIntent(text, { agentAliases: allAliases, explicitTopicId: mTopic.id })) {
+      targetSpec = { targetKey: `topic:${mTopic.id}`, kind: "topic", topicId: mTopic.id };
+    } else {
+      explicitScopeTopicId = mTopic.id;
+    }
+  }
+  if (!targetSpec && (explicitPrefixed.length === 0 || explicitScopeTopicId !== undefined) && !mTicket && !mGoal) {
     const ownerMentions = allAgents.filter((c) =>
       c.id !== "kulo" && c.id !== targetAgentId
       && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(noCode)));
@@ -403,22 +434,27 @@ export function resolveNaturalTurnWorkTransferPlan(
         kind: "goal" as const, id: g.id, topicId: g.topicId, ownerId: g.owner, title: g.assistantDistillation,
       })),
     ];
-    const scopedPool = ownerMentions.length === 1
-      ? allWork.filter((w) => w.ownerId === ownerMentions[0]!.id || (stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId && w.topicId === stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId))
-      : (caller.topicId !== "root" ? allWork.filter((w) => w.topicId === caller.topicId) : allWork);
-    const hasGoalWord = /(?:目标|\bgoal\b)/iu.test(noCode) && !/(?:工单|任务|\bticket\b|\btask\b)/iu.test(noCode);
-    const hasTicketWord = /(?:工单|\bticket\b)/iu.test(noCode) && !/(?:目标|\bgoal\b)/iu.test(noCode);
+    const scopedPool = explicitScopeTopicId
+      ? allWork.filter((w) => w.topicId === explicitScopeTopicId)
+      : ownerMentions.length === 1
+        ? allWork.filter((w) => w.ownerId === ownerMentions[0]!.id || (stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId && w.topicId === stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId))
+        : (caller.topicId !== "root" ? allWork.filter((w) => w.topicId === caller.topicId) : allWork);
+    const workText = explicitScopeTopicId
+      ? noCode.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ")
+      : noCode;
+    const hasGoalWord = /(?:目标|\bgoal\b)/iu.test(workText) && !/(?:工单|任务|\bticket\b|\btask\b)/iu.test(workText);
+    const hasTicketWord = /(?:工单|\bticket\b)/iu.test(workText) && !/(?:目标|\bgoal\b)/iu.test(workText);
     const narrow = (items: readonly KnownWorkTransferTarget[]) =>
       hasGoalWord ? items.filter((w) => w.kind === "goal") : hasTicketWord ? items.filter((w) => w.kind === "ticket") : [...items];
-    const rawHits = extractTargetPhraseHits(noCode, scopedPool, { agentAliases: allAliases });
+    const rawHits = extractTargetPhraseHits(workText, scopedPool, { agentAliases: allAliases });
     const phraseHits = rawHits.length > 1 ? narrow(rawHits) : rawHits;
     if (phraseHits.length === 1) {
       const hit = phraseHits[0]!;
       targetSpec = { targetKey: `${hit.kind}:${hit.id}`, kind: hit.kind, topicId: hit.topicId };
-    } else if (!phraseHits.length && caller.topicId !== "root"
+    } else if (!phraseHits.length && !explicitScopeTopicId && caller.topicId !== "root"
         && hasGenuineWholeTopicTransferIntent(noCode, { agentAliases: allAliases, explicitTopicId: caller.topicId })) {
       targetSpec = { targetKey: `topic:${caller.topicId}`, kind: "topic", topicId: caller.topicId };
-    } else if (!phraseHits.length && hasUnconflictedDeicticTransferRef(text, {
+    } else if (!phraseHits.length && hasUnconflictedDeicticTransferRef(workText, {
       agentAliases: allAliases,
       namedOwnerAliases: ownerMentions.length === 1 ? ownerMentions[0]!.aliases : undefined,
     })) {

@@ -894,5 +894,86 @@ describe("Host action authority, settlement & routing", () => {
     expect(await h.actionConfirmations.getById(mount2.confirmation.id, ctx)).toMatchObject({
       status: "denied", executed: false, effect: "failed_pre_dispatch",
     });
+
+    // --- 3. Exact Astra R7 counterexample: `A -> cardless B -> A'` (different `callId`s, `A'` has SAME question & options as `A` on `waiting/1` ticket) ---
+    await seedKuloTicket(h, "local", "T-R8-ABA", {
+      title: "ABA Wait Isolation", workspaceDir: fx.localEnvRoot, workerConversationId: 982,
+      originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+      waiting: { reason: "user", since: 1, detail: "init" },
+    });
+    const sameQuestion = "Port 8888 busy: reuse or stop?";
+    const sameOptions = [
+      { id: "reuse_8888", label: "Reuse 8888", tone: "primary" as const },
+      { id: "stop_8888", label: "Stop Task", tone: "danger" as const, action: "stop" as const },
+    ];
+    const waitA = await askUserForTicket(h as never, {
+      ticketId: "T-R8-ABA", question: sameQuestion, options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r8-wait-a" }, ctx);
+    const savedCardA = (await h.uiCards.get(waitA.cardId!))!;
+    const savedStopBtnA = savedCardA.actions.find((a) => a.label === "Stop Task")!;
+    const savedCfmA = (await h.actionConfirmations.getById(waitA.requestId, ctx))!;
+    expect(savedCardA.revision).toBe(1);
+
+    // Same `callId` idempotent retry while `waitA` is STILL the active wait reuses `waitA`:
+    const waitARetry = await askUserForTicket(h as never, {
+      ticketId: "T-R8-ABA", question: sameQuestion, options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r8-wait-a" }, ctx);
+    expect(waitARetry.requestId).toBe(waitA.requestId);
+    expect(waitARetry.cardId).toBe(waitA.cardId);
+
+    // Intervening cardless wait `B` (`showCard: false`) atomically invalidates `waitA`:
+    const waitB = await askUserForTicket(h as never, {
+      ticketId: "T-R8-ABA", question: "Cardless Wait B: confirm target schema?", showCard: false,
+    }, { conversationId: rootCid, callId: "call-r8-wait-b" }, ctx);
+    expect(waitB.requestId).not.toBe(waitA.requestId);
+    expect((await h.uiCards.get(waitA.cardId!))?.status).toBe("cancelled");
+    expect((await h.actionConfirmations.getById(waitA.requestId, ctx))?.status).toBe("denied");
+
+    // Card wait `A'` with DIFFERENT `callId` (`call-r8-wait-a-prime`) and IDENTICAL question + options as `A`:
+    const waitAPrime = await askUserForTicket(h as never, {
+      ticketId: "T-R8-ABA", question: sameQuestion, options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r8-wait-a-prime" }, ctx);
+    expect(waitAPrime.requestId).not.toBe(waitA.requestId);
+    expect(waitAPrime.cardId).not.toBe(waitA.cardId);
+    const cardAPrime = (await h.uiCards.get(waitAPrime.cardId!))!;
+    const cfmAPrime = (await h.actionConfirmations.getById(waitAPrime.requestId, ctx))!;
+    expect(cardAPrime.revision).toBeGreaterThan(savedCardA.revision);
+    expect(cfmAPrime.cardInstanceId).not.toBe(savedCfmA.cardInstanceId);
+
+    // Submitting saved `A` Stop action (`revision: 1`, `cardId: savedCardA.cardId`) MUST fail 409 `ticket_authority_changed` and NEVER stop `A'`!
+    await failCode(
+      h.submitUiAction({ cardId: savedCardA.cardId, revision: savedCardA.revision, actionId: savedStopBtnA.id, values: {}, commandId: "cmd-r8-saved-a-stop" }),
+      "ticket_authority_changed",
+      { status: 409 },
+    );
+    const tkAfterSavedAStop = (await tkt(h, "T-R8-ABA"))!;
+    expect(tkAfterSavedAStop.status).toBe("waiting");
+    expect(tkAfterSavedAStop.runEpoch).toBe(1);
+    expect(tkAfterSavedAStop.waiting?.requestId).toBe(waitAPrime.requestId);
+    expect(tkAfterSavedAStop.waiting?.cardId).toBe(waitAPrime.cardId);
+    expect((await h.uiCards.get(waitAPrime.cardId!))?.status).toBe("ready");
+
+    // Stale `markPreDispatchRejected` carrying `A`'s CAS or wrong `expectedWaitingRequestId` / `rejectedWhileNotActiveWait` MUST NEVER cancel `A'`:
+    expect(await h.actionConfirmations.markPreDispatchRejected(waitAPrime.requestId, "stale-a-cas", ctx, {
+      requestId: waitA.requestId, cardId: savedCardA.cardId, expectedCardRevision: savedCardA.revision, expectedCardInstanceId: savedCfmA.cardInstanceId,
+    })).toBe(false);
+    expect(await h.actionConfirmations.markPreDispatchRejected(waitAPrime.requestId, "wrong-wait-cas", ctx, {
+      requestId: waitAPrime.requestId, cardId: cardAPrime.cardId, expectedCardRevision: cardAPrime.revision,
+      expectedCardInstanceId: cfmAPrime.cardInstanceId, expectedWaitingRequestId: waitB.requestId,
+    })).toBe(false);
+    expect(await h.actionConfirmations.markPreDispatchRejected(waitAPrime.requestId, "not-active-guard", ctx, {
+      requestId: waitAPrime.requestId, cardId: cardAPrime.cardId, expectedCardRevision: cardAPrime.revision,
+      expectedCardInstanceId: cfmAPrime.cardInstanceId, rejectedWhileNotActiveWait: true,
+    })).toBe(false);
+    expect((await h.uiCards.get(waitAPrime.cardId!))?.status).toBe("ready");
+
+    // Clicking `A'`'s genuine Stop button stops `T-R8-ABA` (`stopped/2`):
+    const stopBtnAPrime = cardAPrime.actions.find((a) => a.label === "Stop Task")!;
+    const stopReceiptAPrime = await h.submitUiAction({
+      cardId: cardAPrime.cardId, revision: cardAPrime.revision, actionId: stopBtnAPrime.id, values: {}, commandId: "cmd-r8-valid-aprime-stop",
+    });
+    expect(stopReceiptAPrime.status).toBe("cancelled");
+    expect((await tkt(h, "T-R8-ABA"))?.status).toBe("stopped");
+    expect((await tkt(h, "T-R8-ABA"))?.runEpoch).toBe(2);
   });
 });

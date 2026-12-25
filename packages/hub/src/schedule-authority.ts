@@ -10,7 +10,7 @@ import {
   classifyExplicitWorkTransferText, extractTargetPhraseHits, extractUserEntryPlainText,
   hasExplicitProactivePreferenceWriteIntent, hasGenuineWholeTopicTransferIntent,
   hasUnconflictedDeicticTransferRef, isAutomaticScheduleTurnEntry, isNaturalForegroundUserTurnEntries,
-  isScopedWorkInTopicPhrase, normalizeBusinessTitleCore, stripTransferBoilerplate,
+  isScopedWorkInTopicPhrase, normalizeBusinessTitleCore, SCOPED_IN_TOPIC_LOCATOR_RE, stripTransferBoilerplate,
   type KnownWorkTransferTarget, type WorkTransferMode,
 } from "./work-handoff-parse.js";
 
@@ -477,9 +477,14 @@ function assertExplicitWorkTransferBindings(
   }
 
   const refMap = new Map<string, { kind?: "ticket" | "goal" | "topic"; id: string }>();
+  const scopedTopicIds = new Set<string>();
   const addRef = (id: string, kind?: "ticket" | "goal" | "topic") => {
     const cleanId = id.trim();
     if (!cleanId) return;
+    if (kind === "topic" && !hasGenuineWholeTopicTransferIntent(noCode, { agentAliases: allAgentAliases, explicitTopicId: cleanId })) {
+      scopedTopicIds.add(cleanId);
+      return;
+    }
     if (kind) {
       refMap.delete(`*:${cleanId}`);
       refMap.set(`${kind}:${cleanId}`, { kind, id: cleanId });
@@ -499,12 +504,10 @@ function assertExplicitWorkTransferBindings(
   for (const hit of dedupCatalog) addRef(hit.id, hit.kind);
 
   const reservedKindWords = new Set(["topic", "ticket", "goal", "task"]);
-  if (!scopedInTopic) {
-    for (const m of noCode.matchAll(/(?:话题|会话|\btopic\b)(\s*[#：:]\s*|\s+)`?([A-Za-z][A-Za-z0-9_.-]{1,120})`?(?![A-Za-z0-9_.:-])/gu)) {
-      const delim = m[1] ?? "", tok = m[2]!.trim();
-      const looksLikeTopicId = Boolean(state?.topics?.[tok] || /[#：:]/.test(delim) || /^t(?:opic)?[-_]/i.test(tok));
-      if (looksLikeTopicId && !reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase())) addRef(tok, "topic");
-    }
+  for (const m of noCode.matchAll(/(?:话题|会话|\btopic\b)(\s*[#：:]\s*|\s+)`?([A-Za-z][A-Za-z0-9_.-]{1,120})`?(?![A-Za-z0-9_.:-])/gu)) {
+    const delim = m[1] ?? "", tok = m[2]!.trim();
+    const looksLikeTopicId = Boolean(state?.topics?.[tok] || /[#：:]/.test(delim) || /^t(?:opic)?[-_]/i.test(tok));
+    if (looksLikeTopicId && !reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase())) addRef(tok, "topic");
   }
   for (const m of noCode.matchAll(/(?:目标|\bgoal\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*|[Gg]-[A-Za-z0-9_.-]+)`?(?![A-Za-z0-9_.:-])/gu)) {
     const tok = m[1]!.trim();
@@ -513,6 +516,13 @@ function assertExplicitWorkTransferBindings(
   for (const m of noCode.matchAll(/(?:任务|工单|\btask\b|\bticket\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*|[Tt]-[A-Za-z0-9_.-]+)`?(?![A-Za-z0-9_.:-])/gu)) {
     const tok = m[1]!.trim();
     if (!reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase()) && !state?.topics?.[tok]) addRef(tok, "ticket");
+  }
+  if (scopedTopicIds.size > 1) {
+    throw scheduleAuthorityDenied("用户原话同时包含多个不同话题范围标识，存在目标歧义，已拒绝移交。");
+  }
+  const explicitScopeTopicId = [...scopedTopicIds][0];
+  if (explicitScopeTopicId && requestedKind === "topic") {
+    throw scheduleAuthorityDenied("用户原话指向话题内的具体工作项，严禁整话题（topic）越权移交。");
   }
 
   const explicitRefs = [...refMap.values()];
@@ -551,9 +561,18 @@ function assertExplicitWorkTransferBindings(
     return [...items];
   };
 
-  const workPool = filterByNamedOwner(catalog.filter((t) => t.kind !== "topic"));
+  if (explicitScopeTopicId && reqCatalogItem && reqCatalogItem.topicId !== explicitScopeTopicId) {
+    throw scheduleAuthorityDenied("用户原话指定的话题范围与请求移交目标所属会话不一致，禁止跨会话串授。");
+  }
+  const baseWorkPool = catalog.filter((t) => t.kind !== "topic");
+  const workPool = explicitScopeTopicId
+    ? baseWorkPool.filter((t) => t.topicId === explicitScopeTopicId)
+    : filterByNamedOwner(baseWorkPool);
   const topicPool = filterByNamedOwner(catalog.filter((t) => t.kind === "topic" && t.id !== "root"));
-  const phraseText = noCode.replace(/`[^`]*`/g, " ").trim();
+  const rawPhraseText = noCode.replace(/`[^`]*`/g, " ").trim();
+  const phraseText = explicitScopeTopicId
+    ? rawPhraseText.replace(SCOPED_IN_TOPIC_LOCATOR_RE, " ").replace(new RegExp(`(?<![A-Za-z0-9_-])${escRe(explicitScopeTopicId)}(?:\\s*(?:(?:里(?:面|边|头)?|中|内|下(?:面)?|上)\\s*的?|[，,：:]))?(?![A-Za-z0-9_-])`, "giu"), " ").trim()
+    : rawPhraseText;
   const rawWorkPhraseHits = extractTargetPhraseHits(phraseText, workPool, { agentAliases: allAgentAliases });
   const workPhraseHits = rawWorkPhraseHits.length > 1 ? narrowWorkByNoun(rawWorkPhraseHits) : rawWorkPhraseHits;
   if (workPhraseHits.length === 1) {
@@ -571,7 +590,10 @@ function assertExplicitWorkTransferBindings(
     if (hasTaskNoun || hasGoalNoun || scopedInTopic) {
       throw scheduleAuthorityDenied("用户原话指向具体任务、目标或话题内工作项，严禁整话题（topic）越权移交。");
     }
-    const topicPhraseHits = !scopedInTopic ? extractTargetPhraseHits(phraseText, topicPool, { agentAliases: allAgentAliases }) : [];
+    const hasTopicPrefixClause = /(?:^|[，。！？,.;!?\s])(?:这个|该|此|当前|目前)\s*(?:话题|会话|对话|私聊|群聊)\s*[，,：:]/u.test(noCode);
+    const topicPhraseHits = !scopedInTopic && (!hasTopicPrefixClause || hasTopicNoun)
+      ? extractTargetPhraseHits(phraseText, topicPool, { agentAliases: allAgentAliases })
+      : [];
     if (topicPhraseHits.length === 1) {
       if (topicPhraseHits[0]!.id !== strippedTarget) {
         throw scheduleAuthorityDenied("用户原话描述的话题与请求移交的话题不一致，已拒绝串授。");
@@ -590,13 +612,13 @@ function assertExplicitWorkTransferBindings(
     throw scheduleAuthorityDenied("未显式表达整话题（topic）移交意图，严禁以 topic:root 或话题范围覆盖具体工作项。");
   }
 
-  const hasDeictic = hasUnconflictedDeicticTransferRef(noCode, {
+  const hasDeictic = hasUnconflictedDeicticTransferRef(phraseText, {
     agentAliases: candidates.flatMap((c) => c.aliases),
     namedOwnerAliases: ownerMentions.length === 1 ? ownerMentions[0]!.aliases : undefined,
   });
   if (!hasDeictic) {
-    const ellipsisRest = stripTransferBoilerplate(noCode, allAgentAliases).replace(/[\s\p{P}\p{S}@]+/gu, "");
-    const localEllipsisHits = caller.topicId !== "root" && !scopedInTopic && !/[“「『"][^”」』"]*[”」』"]/u.test(noCode) && !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(ellipsisRest)
+    const ellipsisRest = stripTransferBoilerplate(phraseText, allAgentAliases).replace(/[\s\p{P}\p{S}@]+/gu, "");
+    const localEllipsisHits = caller.topicId !== "root" && !explicitScopeTopicId && !scopedInTopic && !/[“「『"][^”」』"]*[”」』"]/u.test(noCode) && !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(ellipsisRest)
       ? narrowWorkByNoun(workPool).filter((t) => t.topicId === caller.topicId)
       : [];
     if (localEllipsisHits.length === 1 && localEllipsisHits[0]!.kind === requestedKind && localEllipsisHits[0]!.id === strippedTarget) return;
@@ -604,6 +626,10 @@ function assertExplicitWorkTransferBindings(
   }
 
   const candidateWork = narrowWorkByNoun(workPool);
+  if (explicitScopeTopicId) {
+    if (candidateWork.length === 1 && candidateWork[0]!.kind === requestedKind && candidateWork[0]!.id === strippedTarget) return;
+    throw scheduleAuthorityDenied("指定话题范围内存在多个或无匹配的移交目标，请显式指明目标 ID。");
+  }
   if (ownerMentions.length === 1) {
     if (candidateWork.length === 1 && candidateWork[0]!.kind === requestedKind && candidateWork[0]!.id === strippedTarget) return;
     throw scheduleAuthorityDenied("用户原话提及成员名下无法唯一确定单个目标，请显式指定目标 ID。");

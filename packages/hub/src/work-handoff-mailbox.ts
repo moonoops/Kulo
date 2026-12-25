@@ -118,25 +118,39 @@ export function lookupGrantAlias(
   return undefined;
 }
 
-export function hasDirectOwnerTransferReceipt(
+const sameSupervisors = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean =>
+  (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((s) => b?.includes(s));
+
+function findVerifiedDirectOwnerTransferReceipt(
   doc: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">> | undefined, g: Readonly<WorkAuthorityGrant>,
-): boolean {
+): WorkTransferIdempotencyReceipt | undefined {
   const expectedKind = g.kind, trimmedKey = g.targetKey.trim();
   const keyPrefix = /^(ticket|goal|topic):/.exec(trimmedKey)?.[1];
-  if (keyPrefix && keyPrefix !== expectedKind) return false;
+  if (keyPrefix && keyPrefix !== expectedKind) return undefined;
   const rawId = trimmedKey.replace(/^(?:ticket|goal|topic):/, "");
-  if (!rawId) return false;
-  const expectedKey = `${expectedKind}:${rawId}`;
-  return Object.values(doc?.transferReceipts ?? {}).some((r) => {
+  if (!rawId) return undefined;
+  const expectedKey = `${expectedKind}:${rawId}`, allReceipts = Object.values(doc?.transferReceipts ?? {});
+  const expOwnerRev = g.ownerGrantRevision ?? g.revision;
+  const hasLaterSupChain = g.ownerGrantRevision !== undefined && g.revision !== undefined && g.revision > g.ownerGrantRevision;
+  const supStepVerified = !hasLaterSupChain || g.ownerSource === "self" || allReceipts.some((sr) =>
+    Boolean(sr && sr.mode === "supervisor" && sr.normalizedTargetKey === expectedKey && sr.grant
+      && sr.grant.kind === expectedKind && sr.grant.ownerId === g.ownerId && sr.grant.generation === g.generation
+      && sr.grant.revision === g.revision && sr.grant.authEpoch === g.authEpoch && sameSupervisors(g.supervisors, sr.grant.supervisors)));
+  if (!supStepVerified) return undefined;
+  return allReceipts.find((r) => {
     if (!r || r.mode !== "owner" || r.targetAgentId !== g.ownerId) return false;
     const rKind = r.targetKind ?? r.grant?.kind ?? (/^(ticket|goal|topic):/.exec(r.normalizedTargetKey)?.[1] as "ticket" | "goal" | "topic" | undefined);
     if (rKind !== expectedKind || r.normalizedTargetKey !== expectedKey) return false;
     if (!r.grant || r.grant.kind !== expectedKind || r.grant.ownerId !== g.ownerId || r.grant.generation !== g.generation) return false;
-    if (g.ownerGrantRevision !== undefined && r.grant.revision !== undefined) return r.grant.revision === g.ownerGrantRevision;
-    const sameSups = g.supervisors.length === (r.grant.supervisors?.length ?? 0) && g.supervisors.every((s) => r.grant.supervisors?.includes(s));
-    if (sameSups && r.grant.authEpoch !== g.authEpoch) return false;
-    return r.grant.revision === undefined || g.revision === undefined || r.grant.revision <= g.revision;
+    if (expOwnerRev !== undefined && r.grant.revision !== expOwnerRev) return false;
+    return hasLaterSupChain || (r.grant.authEpoch === g.authEpoch && sameSupervisors(g.supervisors, r.grant.supervisors));
   });
+}
+
+export function hasDirectOwnerTransferReceipt(
+  doc: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">> | undefined, g: Readonly<WorkAuthorityGrant>,
+): boolean {
+  return Boolean(findVerifiedDirectOwnerTransferReceipt(doc, g));
 }
 
 export function isSelfOwnerTransferredGrant(
@@ -179,7 +193,9 @@ export function isGoalWorkAuthorityLiveInDocs(
   }
   const grant = handoffDoc ? lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant : undefined;
   const topicGrant = handoffDoc && goal.topicId ? lookupGrantAlias(handoffDoc, goal.topicId, "topic")?.grant : undefined;
-  if (grant && (!isWorkGrantLiveInDocs(handoffDoc!, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner || grant.authEpoch !== goal.authEpoch)) return false;
+  const goalLastRev = (goal as { lastGrantRevision?: number }).lastGrantRevision;
+  if (grant && (!isWorkGrantLiveInDocs(handoffDoc!, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner
+      || grant.authEpoch !== goal.authEpoch || (goalLastRev !== undefined && grant.revision !== undefined && grant.revision !== goalLastRev))) return false;
   if (topicGrant && (!grant || !isSelfOwnerTransferredGrant(grant, handoffDoc!))) {
     const nativeOwner = goal.topicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, goal.topicId);
     const topicTransferred = Boolean(topicGrant.ownerTransferred === true || (topicGrant.ownerTransferred === undefined
@@ -270,9 +286,26 @@ export async function resolveTicketControlConversationInTx(
 
 export function pruneTransferReceiptsInDoc(doc: WorkHandoffDurableState): void {
   const entries = doc.transferReceipts ? Object.entries(doc.transferReceipts) : [];
-  if (entries.length > MAX_TRANSFER_RECEIPTS) {
-    entries.sort((a, b) => a[1].at - b[1].at).slice(0, entries.length - MAX_TRANSFER_RECEIPTS).forEach(([k]) => delete doc.transferReceipts![k]);
+  if (entries.length <= MAX_TRANSFER_RECEIPTS) return;
+  for (const g of Object.values(doc.grants ?? {})) {
+    if (g && g.kind !== "topic" && g.ownerSource === undefined && g.ownerTransferred === true) {
+      const r = findVerifiedDirectOwnerTransferReceipt(doc, g);
+      if (r) { g.ownerSource = "self"; if (r.grant.revision !== undefined) g.ownerGrantRevision ??= r.grant.revision; }
+    }
   }
+  const latestGoal = new Map<string, [string, number]>();
+  for (const [k, r] of entries) if (r?.normalizedTargetKey?.startsWith("goal:")) {
+    const cur = latestGoal.get(r.normalizedTargetKey);
+    if (!cur || r.at >= cur[1]) latestGoal.set(r.normalizedTargetKey, [k, r.at]);
+  }
+  const pinnedKeys = new Set<string>([...latestGoal.values()].map(([k]) => k));
+  for (const g of Object.values(doc.grants ?? {})) if (g) {
+    const gKey = normalizeWorkTargetKey(g.targetKey, g.kind).canonicalKey;
+    for (const [k, r] of entries) if (r?.normalizedTargetKey === gKey && r.grant?.ownerId === g.ownerId && r.grant?.generation === g.generation) pinnedKeys.add(k);
+  }
+  entries
+    .sort((a, b) => Number(pinnedKeys.has(a[0])) - Number(pinnedKeys.has(b[0])) || Number(a[1].normalizedTargetKey.startsWith("goal:")) - Number(b[1].normalizedTargetKey.startsWith("goal:")) || a[1].at - b[1].at)
+    .slice(0, entries.length - MAX_TRANSFER_RECEIPTS).forEach(([k]) => delete doc.transferReceipts![k]);
 }
 
 export function prunePendingWakesInDoc(doc: WorkHandoffDurableState): void {
@@ -693,8 +726,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     throw scheduleAuthorityDenied("显式工作移交必须绑定真实前台用户消息条目（grantedByEntryId）。");
   }
   const entry = await tx.entry(input.grantedByEntryId as EntryId);
-  if (!entry || Number(entry.conversationId) !== input.caller.conversationId
-      || !(KuloUserEntry.is(entry) || UserEntry.is(entry)) || isAutomaticScheduleTurnEntry(entry)) {
+  if (!entry || Number(entry.conversationId) !== input.caller.conversationId || !(KuloUserEntry.is(entry) || UserEntry.is(entry)) || isAutomaticScheduleTurnEntry(entry)) {
     throw scheduleAuthorityDenied("工作移交关联的消息条目不存在、跨会话或并非真实用户消息。");
   }
   const entryText = extractUserEntryPlainText(entry).trim();
@@ -702,9 +734,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   if (input.userText !== undefined && classifyExplicitWorkTransferText(input.userText) !== classifyExplicitWorkTransferText(entryText)) {
     throw scheduleAuthorityDenied("传入的用户移交文本与真实消息条目内容不一致。");
   }
-
-  const norm = normalizeWorkTargetKey(input.targetKey, input.kind), cleanTarget = input.targetAgentId.trim();
-  const entryReceiptKey = String(input.grantedByEntryId);
+  const norm = normalizeWorkTargetKey(input.targetKey, input.kind), cleanTarget = input.targetAgentId.trim(), entryReceiptKey = String(input.grantedByEntryId);
   const priorReceipt = doc.transferReceipts?.[entryReceiptKey] ?? Object.values(doc.transferReceipts ?? {}).find((r) => r.entryId === input.grantedByEntryId);
   if (priorReceipt) {
     if (priorReceipt.normalizedTargetKey !== norm.canonicalKey || priorReceipt.mode !== input.mode || priorReceipt.targetAgentId !== cleanTarget) {
@@ -775,7 +805,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
       : prev?.authEpoch,
     ownerTransferred: inheritedParent ? true : prev?.ownerTransferred,
     ownerSource: inheritedParent ? "topic" : (hasSelfOwner ? "self" : prev?.ownerSource),
-    ownerGrantRevision: inheritedParent ? inheritedParent.revision : prev?.ownerGrantRevision,
+    ownerGrantRevision: inheritedParent ? inheritedParent.revision : (prev?.ownerGrantRevision ?? (hasSelfOwner ? prev?.revision : undefined)),
   } : undefined;
 
   const knownTargets: KnownWorkTransferTarget[] = [
@@ -796,17 +826,12 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     existingGoal?.lastGrantRevision ?? 0, existingGoal ? (continuityDoc.goalGrantRevisionHighWater?.[existingGoal.id] ?? 0) : 0,
   ) + 1;
   const next = validateExplicitWorkTransfer(stateDoc, input.caller, seedGrant, input.mode, cleanTarget, {
-    userText: entryText, targetKey: input.targetKey, kind: input.kind, topicId: authTopicId, projectId: authProjectId,
-    ownerId: authOwnerId, ownerSource: inheritedParent ? "topic" : undefined,
-    ownerGrantRevision: inheritedParent ? inheritedParent.revision : undefined,
-    grantedByEntryId: input.grantedByEntryId, revision: nextGrantRevision,
-    now: input.now, assistantDoc: asstDoc, knownTargetIds: Object.keys(continuityDoc.goals), knownTargets,
+    userText: entryText, targetKey: input.targetKey, kind: input.kind, topicId: authTopicId, projectId: authProjectId, ownerId: authOwnerId,
+    ownerSource: inheritedParent ? "topic" : undefined, ownerGrantRevision: inheritedParent ? inheritedParent.revision : undefined,
+    grantedByEntryId: input.grantedByEntryId, revision: nextGrantRevision, now: input.now, assistantDoc: asstDoc, knownTargetIds: Object.keys(continuityDoc.goals), knownTargets,
   });
-  if (next.kind === "goal" || existingGoal) {
-    const syncedGoal = applyGoalAuthorityGrantInDoc(continuityDoc, next, next.updatedAt, { pendingWakes: doc.pendingWakes });
-    if (!syncedGoal) {
-      throw new KuloHttpError(409, "goal_authority_sync_failed", "Goal 授权同步失败（代次或修订号冲突），已回滚整个移交事务。");
-    }
+  if ((next.kind === "goal" || existingGoal) && !applyGoalAuthorityGrantInDoc(continuityDoc, next, next.updatedAt, { pendingWakes: doc.pendingWakes })) {
+    throw new KuloHttpError(409, "goal_authority_sync_failed", "Goal 授权同步失败（代次或修订号冲突），已回滚整个移交事务。");
   }
   const cascaded: Array<[string, WorkAuthorityGrant]> = [];
   if (next.kind === "topic" && input.mode === "owner") {
@@ -834,17 +859,13 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   doc.grantRevisionSeq = nextGrantRevision;
   if (prevMatch && prevMatch.key !== next.targetKey) delete doc.grants[prevMatch.key];
   doc.grants[next.targetKey] = next;
-  for (const [gk, updatedChild] of cascaded) {
-    doc.grants[gk] = updatedChild;
-    purgeRevokedDeferredMailboxInDoc(doc, updatedChild);
-  }
+  for (const [gk, updatedChild] of cascaded) { doc.grants[gk] = updatedChild; purgeRevokedDeferredMailboxInDoc(doc, updatedChild); }
   doc.transferReceipts ??= {};
   doc.transferReceipts[entryReceiptKey] = {
     entryId: input.grantedByEntryId!, targetKind: next.kind, normalizedTargetKey: norm.canonicalKey, mode: input.mode,
     targetAgentId: cleanTarget, grant: { ...next, supervisors: [...next.supervisors] }, at: next.updatedAt,
   };
-  pruneTransferReceiptsInDoc(doc);
-  purgeRevokedDeferredMailboxInDoc(doc, next);
+  pruneTransferReceiptsInDoc(doc); purgeRevokedDeferredMailboxInDoc(doc, next);
   return next;
 }
 

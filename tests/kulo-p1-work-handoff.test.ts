@@ -20,7 +20,9 @@ import { commitProactiveWakeFailureOrCompensation, reconcilePendingProactiveDeli
 import { AssistantDoc, ensureAssistantState } from "../packages/hub/src/assistant-state.js";
 import { visibleAssistantTickets } from "../packages/hub/src/assistant-ticket-access.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
-import { freezeOnBackupRestoreInTx, reconfirmRestoredGoalInTx } from "../packages/hub/src/goal-convergence.js";
+import {
+  createGoalWavePlanInTx, freezeOnBackupRestoreInTx, reconfirmRestoredGoalInTx, reserveGoalWaveStepInTx,
+} from "../packages/hub/src/goal-convergence.js";
 import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import {
@@ -4722,5 +4724,357 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     expect(postNewTopicWake.woke).toBe(true);
     expect(dispatchedKeys).toEqual(["r7-wake-goal", "r7-wake-topic-new"]);
     void designerCid;
+  });
+
+  it("20. Gate 2-4 R8 (#367 Astra R7 counterexamples: R4-09 cross-wake supersededByKey predecessor chain, P2-03 #4 attach_next Spark supp revoke & forgetEvents, R4-16 3 utterances & status-word collision, R4-17 rev 17 vs rev 19 & >256 ticket transfers eviction)", async () => {
+    const { harness, rootConv, coderConv, rootCid, coderCid, designerCid } = await openBareHarness();
+    const now = 1_850_000_000_000;
+
+    // --- 1. R4-09: Cross-wake `w1 -> supersededByKey w2` (BOTH local `generation = 1`!) + late publication carrying ONLY shared `obligationId` ---
+    let w1RecKey = "", w2RecKey = "", sharedObl = "";
+    await harness.commit(async (tx) => {
+      const g1 = await allocateProactiveGenerationInTx(tx, "w1-r8-09", "root");
+      expect(g1).toBe(1);
+      const w1 = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w1-r8-09", target: "root", conversationId: rootCid, generation: g1, track: "requested",
+        situationId: "sit-r8-09", situationKey: "sit:r8-09", sourceApp: "lark", sourceLabel: "飞书",
+        title: "跨 wake 重试", summary: "w1 处理 ev1", ruleIds: ["rule-r8-09"], sourceEventIds: ["ev1-r8-09"],
+        requestId: "req-w1-r8-09", createdAt: now, updatedAt: now,
+      });
+      w1RecKey = w1.key;
+      sharedObl = w1.obligationId!;
+      await recordWorkCommitmentInTx(tx, {
+        id: "c1-r8-09", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "跨 wake 前序失败后禁止仅凭共享 obligationId 错误兑现承诺", epistemic: "confirmed",
+        evidenceRefs: ["ev1-r8-09"], recordedAt: now, status: "owed", deliveryRecordKey: w1.key, now,
+      });
+      await settleProactiveDeliveryInTx(tx, w1.key, { reviewOutcome: "failed", outcomeReason: "timeout", now: now + 5 });
+    }, BG);
+
+    await harness.commit(async (tx) => {
+      const g2 = await allocateProactiveGenerationInTx(tx, "w2-r8-09", "root");
+      expect(g2).toBe(1);
+      const w2 = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w2-r8-09", target: "root", conversationId: rootCid, generation: g2, track: "requested",
+        situationId: "sit-r8-09", situationKey: "sit:r8-09", sourceApp: "lark", sourceLabel: "飞书",
+        title: "跨 wake 重试", summary: "w2 重试 ev1", ruleIds: ["rule-r8-09"], sourceEventIds: ["ev1-r8-09"],
+        requestId: "req-w2-r8-09", createdAt: now + 10, updatedAt: now + 10,
+      });
+      w2RecKey = w2.key;
+    }, BG);
+
+    const snap09 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(snap09.records[w1RecKey]?.generation).toBe(1);
+    expect(snap09.records[w2RecKey]?.generation).toBe(1);
+    expect(snap09.records[w1RecKey]?.supersededByKey).toBe(w2RecKey);
+
+    // Late publication entry carrying ONLY shared `obligationId` (and another carrying `w1`'s `wakeId`):
+    const lateSharedOblPubEid = await appendRealPublicationEntry(rootConv, "w1 迟到仅携带共享 obligationId 的公开条目", "r8-09-late-obl", now + 15, {
+      obligationId: sharedObl,
+    });
+    const lateW1WakePubEid = await appendRealPublicationEntry(rootConv, "w1 迟到携带旧 wakeId 的公开条目", "r8-09-late-w1", now + 16, {
+      wakeId: "w1-r8-09", obligationId: sharedObl,
+    });
+
+    for (const badEid of [lateSharedOblPubEid, lateW1WakePubEid]) {
+      const rejected = await executeWorkHandoff(harness, {
+        disposition: "deliver", key: "w2-r8-09", wakeId: "w2-r8-09", target: "root", deliveryKey: w2RecKey,
+        commitmentId: "c1-r8-09", obligationId: sharedObl, deliveryStatus: "published",
+        publicationRef: publicationRef(rootCid, badEid), summary: "迟到共享 obligationId 回执", now: now + 20,
+      }, BG);
+      expect(rejected.deliveryRecord?.deliveryStatus).toBe("owed");
+      expect(rejected.deliveryRecord?.publicationRef).toBeUndefined();
+      expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["c1-r8-09"]?.status).toBe("owed");
+    }
+
+    // Genuine `w2` publication carrying `deliveryKey: w2RecKey` settles `w2` as `published` and `c1` as `fulfilled`:
+    const realW2PubEid = await appendRealPublicationEntry(rootConv, "w2 携带专属 deliveryKey 的正式公开条目", "r8-09-real-w2", now + 25, {
+      deliveryKey: w2RecKey, obligationId: sharedObl,
+    });
+    const accepted = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "w2-r8-09", wakeId: "w2-r8-09", target: "root", deliveryKey: w2RecKey,
+      commitmentId: "c1-r8-09", obligationId: sharedObl, deliveryStatus: "published",
+      publicationRef: publicationRef(rootCid, realW2PubEid), summary: "w2 真实回执核销", now: now + 26,
+    }, BG);
+    expect(accepted.deliveryRecord?.deliveryStatus).toBe("published");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.commitments["c1-r8-09"]?.status).toBe("fulfilled");
+
+    // --- 2. P2-03 (#4): `attach_next` supplementary Spark `sourceEpochs` revocation (disable / disable+re-enable) & `forgetEvents` cleanup ---
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.enabled = true;
+      asst.lark = { enabled: true, selectedProfiles: ["ops"] } as never;
+      asst.spark = { enabled: true } as never;
+      asst.providerEpochs = { lark: 1, "lark:ops": 1, spark: 1 };
+    }, BG);
+    const [stP203, asstP203Init] = await Promise.all([harness.snapshot(KuloStateDoc, BG), harness.snapshot(AssistantDoc, BG)]);
+    const larkEpoch = computeProactiveAuthEpoch(asstP203Init, stP203, "root", "lark:ops");
+    const sparkEpoch = computeProactiveAuthEpoch(asstP203Init, stP203, "root", "spark");
+
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r8-supp-1", conversationId: rootCid, topicId: "root", projectScope: null,
+      summary: "结合飞书与 Spark 邮件补证的待顺带提醒", sourceApp: "lark:ops", authEpoch: larkEpoch,
+      sourceEventIds: ["ev-lark-primary", "digest:ev-spark-supp-1"],
+      supplementaryEventIds: ["ev-spark-supp-2"],
+      sourceEpochs: { "supp_auth:spark": sparkEpoch, "supp_obs:spark": "e1" },
+      createdAt: now + 40,
+    }, BG);
+
+    const selActive = selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn, stP203, undefined,
+      { assistantDoc: asstP203Init, projectId: null },
+    );
+    expect(selActive.ids).toEqual(["att-r8-supp-1"]);
+
+    // Disabling Spark MUST immediately block selecting the `attach_next` item even though primary Lark is still active:
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.spark = { enabled: false } as never;
+      asst.providerEpochs = { ...asst.providerEpochs, spark: 2 };
+    }, BG);
+    const asstSparkOff = await harness.snapshot(AssistantDoc, BG);
+    expect(selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn, stP203, undefined,
+      { assistantDoc: asstSparkOff, projectId: null },
+    ).ids).toEqual([]);
+
+    // Re-enabling Spark at bumped providerEpoch (`3 !== 1`) MUST ALSO keep the pre-revocation supplementary item blocked & purge on consume:
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.spark = { enabled: true } as never;
+      asst.providerEpochs = { ...asst.providerEpochs, spark: 3 };
+    }, BG);
+    const asstSparkReenabled = await harness.snapshot(AssistantDoc, BG);
+    expect(selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn, stP203, undefined,
+      { assistantDoc: asstSparkReenabled, projectId: null },
+    ).ids).toEqual([]);
+    expect(await consumePrivateAttachNext(harness, rootCid, selActive.tokens, BG)).toBe(0);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[String(rootCid)]).toBeUndefined();
+
+    // Enqueue fresh item at current Spark epoch (`3`) and verify forgetting ONLY supplementary event (`ev-spark-supp-1` or `ev-spark-supp-2`) purges it while `ev-lark-primary` still exists:
+    const sparkEpoch3 = computeProactiveAuthEpoch(asstSparkReenabled, stP203, "root", "spark");
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r8-supp-forget-a", conversationId: rootCid, topicId: "root", projectScope: null,
+      summary: "待遗忘补证 A", sourceApp: "lark:ops", authEpoch: larkEpoch,
+      sourceEventIds: ["ev-lark-primary", "digest:ev-spark-supp-1"],
+      sourceEpochs: { "supp_auth:spark": sparkEpoch3, "supp_obs:spark": "e3" }, createdAt: now + 45,
+    }, BG);
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r8-supp-forget-b", conversationId: rootCid, topicId: "root", projectScope: null,
+      summary: "待遗忘补证 B", sourceApp: "lark:ops", authEpoch: larkEpoch,
+      sourceEventIds: ["ev-lark-primary"], supplementaryEventIds: ["ev-spark-supp-2"],
+      sourceEpochs: { "supp_auth:spark": sparkEpoch3, "supp_obs:spark": "e3" }, createdAt: now + 46,
+    }, BG);
+    expect(selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn, stP203, undefined,
+      { assistantDoc: asstSparkReenabled, projectId: null },
+    ).ids).toEqual(["att-r8-supp-forget-a", "att-r8-supp-forget-b"]);
+
+    await harness.commit((tx) => cancelProactiveDeliveriesForDeletedEventsInTx(tx, { eventIds: ["ev-spark-supp-1"], now: now + 47 }), BG);
+    expect(selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), rootCid, null, idFn, stP203, undefined,
+      { assistantDoc: asstSparkReenabled, projectId: null },
+    ).ids).toEqual(["att-r8-supp-forget-b"]);
+
+    await harness.commit((tx) => cancelProactiveDeliveriesForDeletedEventsInTx(tx, { eventIds: ["ev-spark-supp-2"], now: now + 48 }), BG);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[String(rootCid)]).toBeUndefined();
+
+    // --- 3. R4-16: All 3 Astra R7 utterances (scoped `topic:t-coder 里的...`, comma-prefixed `这个话题，海报设计由@Kulo接手`, and status-word `这个待处理工作` vs `网关待处理故障排查`) ---
+    const r16H = await openBareHarness();
+    await r16H.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-r8-16-gw"] = {
+        id: "T-r8-16-gw", commandId: "cmd-r8-16-gw", title: "网关待处理故障排查", goal: "排查网关连接抖动", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 991, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: r16H.coderCid, createdAt: now + 100, updatedAt: now + 100,
+      };
+    }, BG);
+    const r16CoderCaller = resolveScheduleCallerFromState((await r16H.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: r16H.coderCid, topicId: "t-coder", isAutomaticTurn: false,
+    });
+    for (const [idx, [utterance, targetAgent]] of ([
+      ["请 Designer 接手 topic:t-coder 里的海报设计工作", "designer"],
+      ["这个话题，海报设计由@Kulo接手", "kulo"],
+      ["请 Designer 接手这个待处理工作", "designer"],
+    ] as const).entries()) {
+      const eid = await appendRealUserEntry(r16H.coderConv, utterance, `r8-16-bad-${idx}`, now + 110 + idx);
+      const entries = (await r16H.coderConv.entries({ minEntryId: eid as EntryId, maxEntryId: eid as EntryId }, 1, undefined, BG)).items;
+      await expect(
+        r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, entries, now + 120 + idx), BG),
+      ).rejects.toMatchObject({ status: 409, code: "unmatched_transfer_target" });
+      await expect(transferWorkAuthority(r16H.harness, {
+        caller: r16CoderCaller, targetKey: "ticket:T-r8-16-gw", kind: "ticket", topicId: "t-coder",
+        mode: "owner", targetAgentId: targetAgent, grantedByEntryId: eid, now: now + 130 + idx,
+      }, BG)).rejects.toMatchObject({ status: 409, code: "unmatched_transfer_target" });
+      await expect(transferWorkAuthority(r16H.harness, {
+        caller: r16CoderCaller, targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder",
+        mode: "owner", targetAgentId: targetAgent, grantedByEntryId: eid, now: now + 140 + idx,
+      }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    }
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["topic:t-coder"]).toBeUndefined();
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["ticket:T-r8-16-gw"]).toBeUndefined();
+
+    // Positive scoped-work resolution: when `"海报设计"` DOES exist alongside `"网关待处理故障排查"`, `"请 Designer 接手 topic:t-coder 里的海报设计工作"` transfers ONLY `ticket:T-r8-16-poster` (never `topic:t-coder`), and `"请 Designer 接手这个网关故障工作"` transfers `ticket:T-r8-16-gw`:
+    await r16H.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-r8-16-poster"] = {
+        id: "T-r8-16-poster", commandId: "cmd-r8-16-poster", title: "海报设计", goal: "设计发布会主视觉海报", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 992, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: r16H.coderCid, createdAt: now + 150, updatedAt: now + 150,
+      };
+    }, BG);
+    const okPosterEid = await appendRealUserEntry(r16H.coderConv, "请 Designer 接手 topic:t-coder 里的海报设计工作", "r8-16-ok-poster", now + 151);
+    const okPosterEntries = (await r16H.coderConv.entries({ minEntryId: okPosterEid as EntryId, maxEntryId: okPosterEid as EntryId }, 1, undefined, BG)).items;
+    const posterGrant = await r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, okPosterEntries, now + 152), BG);
+    expect(posterGrant).toMatchObject({ targetKey: "ticket:T-r8-16-poster", kind: "ticket", ownerId: "designer" });
+    expect((await r16H.harness.snapshot(WorkHandoffDoc, BG))?.grants["topic:t-coder"]).toBeUndefined();
+
+    const okGwEid = await appendRealUserEntry(r16H.coderConv, "请 Designer 接手这个网关故障工作", "r8-16-ok-gw", now + 153);
+    const okGwEntries = (await r16H.coderConv.entries({ minEntryId: okGwEid as EntryId, maxEntryId: okGwEid as EntryId }, 1, undefined, BG)).items;
+    const gwGrant = await r16H.harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, r16H.coderCid, okGwEntries, now + 154), BG);
+    expect(gwGrant).toMatchObject({ targetKey: "ticket:T-r8-16-gw", kind: "ticket", ownerId: "designer" });
+
+    // --- 4. R4-17 (a): Legacy Goal at revision 19 (no `ownerSource`, no `ownerGrantRevision`) MUST NEVER pass authority via an old revision-17 receipt with different `supervisors` / `authEpoch` ---
+    const r17H = await openBareHarness();
+    await r17H.harness.commit(async (tx) => {
+      const [hd, st, asst, cont] = await Promise.all([
+        tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc),
+      ]);
+      await createGoalInTx(tx, {
+        id: "G-r8-17-mismatch", topicId: "t-coder", conversationId: r17H.coderCid, owner: "kulo", supervisors: ["coder"],
+        userWords: "旧回执修订号不符拦截", assistantDistillation: "旧回执修订号不符拦截",
+        acceptanceCriteria: [{ id: "c-17", description: "完成", required: true }],
+        stopCondition: "完成", deliveryTarget: "t-coder", now: now + 200,
+      });
+      const g = cont.goals["G-r8-17-mismatch"]!;
+      const epochRev17 = computeWorkTargetAuthEpoch(st, asst, {
+        targetKey: "goal:G-r8-17-mismatch", topicId: "t-coder", ownerId: "kulo", supervisors: [], generation: g.generation,
+      });
+      const epochRev19 = computeWorkTargetAuthEpoch(st, asst, {
+        targetKey: "goal:G-r8-17-mismatch", topicId: "t-coder", ownerId: "kulo", supervisors: ["coder"], generation: g.generation,
+      });
+      expect(epochRev17).not.toBe(epochRev19);
+      g.authEpoch = epochRev19;
+      hd.grants["goal:G-r8-17-mismatch"] = {
+        targetKey: "goal:G-r8-17-mismatch", kind: "goal", topicId: "t-coder", ownerId: "kulo", supervisors: ["coder"],
+        generation: g.generation, revision: 19, ownerSource: "self", ownerGrantRevision: 19, ownerTransferred: true, authEpoch: epochRev19, updatedAt: now + 200,
+      };
+      await createGoalWavePlanInTx(tx, {
+        goalId: "G-r8-17-mismatch", authorizedSources: ["docs:spec"], now: now + 200,
+        waves: [{ id: "w1", title: "波次1", waveSteps: [{ id: "s1", title: "步骤1", primarySource: "docs:spec", requiredCriteriaIds: ["c-17"] }] }],
+      });
+      // Now simulate legacy Goal record (no `ownerSource`, no `ownerGrantRevision`) at revision 19 under topic transferred to `designer`, with ONLY a stale revision-17 receipt:
+      delete hd.grants["goal:G-r8-17-mismatch"]!.ownerSource;
+      delete hd.grants["goal:G-r8-17-mismatch"]!.ownerGrantRevision;
+      hd.grants["topic:t-coder"] = {
+        targetKey: "topic:t-coder", kind: "topic", topicId: "t-coder", ownerId: "designer", supervisors: [],
+        generation: 2, revision: 18, ownerTransferred: true, ownerSource: "self", updatedAt: now + 201,
+        authEpoch: computeWorkTargetAuthEpoch(st, asst, { targetKey: "topic:t-coder", topicId: "t-coder", ownerId: "designer", supervisors: [], generation: 2 }),
+      };
+      hd.transferReceipts = {
+        "17": {
+          entryId: 17, targetKind: "goal", normalizedTargetKey: "goal:G-r8-17-mismatch", mode: "owner", targetAgentId: "kulo", at: now + 199,
+          grant: {
+            targetKey: "goal:G-r8-17-mismatch", kind: "goal", topicId: "t-coder", ownerId: "kulo", supervisors: [],
+            generation: g.generation, revision: 17, ownerTransferred: true, authEpoch: epochRev17, updatedAt: now + 199,
+          },
+        },
+      };
+      expect(hasDirectOwnerTransferReceipt(hd, hd.grants["goal:G-r8-17-mismatch"]!)).toBe(false);
+      expect(isWorkGrantLiveInDocs(hd, st, asst, hd.grants["goal:G-r8-17-mismatch"])).toBe(false);
+      expect(isGoalWorkAuthorityLiveInDocs(hd, st, asst, g)).toBe(false);
+    }, BG);
+    await expect(
+      r17H.harness.commit((tx) => reserveGoalWaveStepInTx(tx, { goalId: "G-r8-17-mismatch", waveId: "w1", stepId: "s1", now: now + 205 }), BG),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // --- 5. R4-17 (b): Valid legacy Goal (`goal:SHARED-256`, no `ownerSource`) survives >256 ticket transfers (including same-ID `ticket:SHARED-256`) and remains reservable ---
+    await r17H.harness.commit(async (tx) => {
+      const [hd, st, asst, cont] = await Promise.all([
+        tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc),
+      ]);
+      await createGoalInTx(tx, {
+        id: "SHARED-256", topicId: "t-coder", conversationId: r17H.coderCid, owner: "kulo",
+        userWords: "防 256 回执裁剪逐出有效历史 Goal", assistantDistillation: "防 256 回执裁剪逐出有效历史 Goal",
+        acceptanceCriteria: [{ id: "c-pin", description: "完成", required: true }],
+        stopCondition: "完成", deliveryTarget: "t-coder", now: now + 210,
+      });
+      const g = cont.goals["SHARED-256"]!;
+      const validEpoch = computeWorkTargetAuthEpoch(st, asst, {
+        targetKey: "goal:SHARED-256", topicId: "t-coder", ownerId: "kulo", supervisors: [], generation: g.generation,
+      });
+      g.authEpoch = validEpoch;
+      hd.grants["goal:SHARED-256"] = {
+        targetKey: "goal:SHARED-256", kind: "goal", topicId: "t-coder", ownerId: "kulo", supervisors: [],
+        generation: g.generation, revision: 17, ownerTransferred: true, authEpoch: validEpoch, updatedAt: now + 210,
+      };
+      hd.transferReceipts!["1700"] = {
+        entryId: 1700, targetKind: "goal", normalizedTargetKey: "goal:SHARED-256", mode: "owner", targetAgentId: "kulo", at: now + 210,
+        grant: {
+          targetKey: "goal:SHARED-256", kind: "goal", topicId: "t-coder", ownerId: "kulo", supervisors: [],
+          generation: g.generation, revision: 17, ownerTransferred: true, authEpoch: validEpoch, updatedAt: now + 210,
+        },
+      };
+      await createGoalWavePlanInTx(tx, {
+        goalId: "SHARED-256", authorizedSources: ["docs:spec"], now: now + 210,
+        waves: [
+          { id: "w1", title: "波次1", waveSteps: [{ id: "s1", title: "裁剪前预留", primarySource: "docs:spec", requiredCriteriaIds: ["c-pin"] }, { id: "s2", title: "裁剪后预留", primarySource: "docs:spec", requiredCriteriaIds: ["c-pin"] }] },
+        ],
+      });
+      st.tickets["SHARED-256"] = {
+        id: "SHARED-256", commandId: "cmd-shared-256", title: "同 ID 工单", goal: "测试", scope: "read", role: "coder",
+        status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 993, runEpoch: 1,
+        originTopicId: "t-coder", originConversationId: r17H.coderCid, createdAt: now + 211, updatedAt: now + 211,
+      };
+      for (let i = 0; i < 260; i++) {
+        const tid = `T-evict-${i}`;
+        st.tickets[tid] = {
+          id: tid, commandId: `cmd-evict-${i}`, title: `批量工单${i}`, goal: "裁剪测试", scope: "read", role: "coder",
+          status: "running", envId: "local", workspaceDir: "/tmp", workerConversationId: 1100 + i, runEpoch: 1,
+          originTopicId: "t-coder", originConversationId: r17H.coderCid, createdAt: now + 220 + i, updatedAt: now + 220 + i,
+        };
+      }
+    }, BG);
+
+    // Pre-eviction reservation succeeds:
+    await r17H.harness.commit((tx) => reserveGoalWaveStepInTx(tx, { goalId: "SHARED-256", waveId: "w1", stepId: "s1", now: now + 215 }), BG);
+
+    const r17RootCaller = resolveScheduleCallerFromState((await r17H.harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: r17H.rootCid, topicId: "root", isAutomaticTurn: false,
+    });
+    const sameIdTkEid = await appendRealUserEntry(r17H.rootConv, "@Kulo 请接手工单 ticket:SHARED-256", "r8-17-sameid-tk", now + 500);
+    await transferWorkAuthority(r17H.harness, {
+      caller: r17RootCaller, targetKey: "ticket:SHARED-256", kind: "ticket", topicId: "t-coder",
+      mode: "owner", targetAgentId: "kulo", grantedByEntryId: sameIdTkEid, now: now + 500,
+    }, BG);
+    const bulkEids: number[] = [];
+    for (let i = 0; i < 260; i++) {
+      bulkEids.push(await appendRealUserEntry(r17H.rootConv, `@Kulo 请接手工单 ticket:T-evict-${i}`, `r8-17-bulk-${i}`, now + 510 + i));
+    }
+    await r17H.harness.commit(async (tx) => {
+      for (let i = 0; i < 260; i++) {
+        await transferWorkAuthorityInTx(tx, {
+          caller: r17RootCaller, targetKey: `ticket:T-evict-${i}`, kind: "ticket", topicId: "t-coder",
+          mode: "owner", targetAgentId: "kulo", grantedByEntryId: bulkEids[i]!, now: now + 510 + i,
+        });
+      }
+    }, BG);
+
+    const [hdAfter260, stAfter260, asstAfter260, contAfter260] = await Promise.all([
+      r17H.harness.snapshot(WorkHandoffDoc, BG), r17H.harness.snapshot(KuloStateDoc, BG),
+      r17H.harness.snapshot(AssistantDoc, BG), r17H.harness.snapshot(WorkContinuityDoc, BG),
+    ]);
+    expect(Object.keys(hdAfter260!.transferReceipts ?? {}).length).toBeLessThanOrEqual(256);
+    expect(hdAfter260!.grants["goal:SHARED-256"]?.ownerSource).toBe("self");
+    expect(hasDirectOwnerTransferReceipt(hdAfter260!, hdAfter260!.grants["goal:SHARED-256"]!)).toBe(true);
+    expect(isGoalWorkAuthorityLiveInDocs(hdAfter260!, stAfter260!, asstAfter260, contAfter260!.goals["SHARED-256"])).toBe(true);
+    // Post-eviction reservation on unchanged Goal `SHARED-256` MUST STILL succeed (never 403!):
+    const postEvictReserved = await r17H.harness.commit(
+      (tx) => reserveGoalWaveStepInTx(tx, { goalId: "SHARED-256", waveId: "w1", stepId: "s2", now: now + 900 }),
+      BG,
+    );
+    expect(postEvictReserved.goalId).toBe("SHARED-256");
+    void coderConv; void coderCid; void designerCid;
   });
 });
