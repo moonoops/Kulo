@@ -156,13 +156,15 @@ async function ensureCard(
     fp: string; built: { input: P.UiCardInput; logicalIds: readonly string[] };
     payload: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["payload"];
     ticketId?: string; topicId?: string; supersedeTicketWait?: boolean;
+    preBindInTx?: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["preBindInTx"];
     bindInTx?: Parameters<HubRuntime["actionConfirmations"]["ensurePendingCard"]>[0]["bindInTx"];
   },
   ctx: Context = BG,
 ) {
   const topicId = opts.topicId ?? (await rt.harness.snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(opts.cid)];
   return (await rt.actionConfirmations.ensurePendingCard({
-    conversationId: opts.cid, ...compact({ topicId, ticketId: opts.ticketId, supersedeTicketWait: opts.supersedeTicketWait, bindInTx: opts.bindInTx }),
+    conversationId: opts.cid,
+    ...compact({ topicId, ticketId: opts.ticketId, supersedeTicketWait: opts.supersedeTicketWait, preBindInTx: opts.preBindInTx, bindInTx: opts.bindInTx }),
     callId: opts.callId, kind: opts.kind, fingerprint: opts.fp, cardInput: opts.built.input, logicalIds: opts.built.logicalIds, payload: opts.payload,
   }, ctx)).confirmation;
 }
@@ -299,25 +301,30 @@ export async function askUserForTicket(
   const now = Date.now();
   let cardId: string | undefined, requestId: string;
   if (params.showCard !== false) {
-    const expectedControl = await rt.harness.commit(async (tx) => {
-      const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-      return live ? captureTicketControlSnapshotInTx(tx, live) : undefined;
-    }, ctx);
     const fp = AC.ticketDecisionFingerprint({ ticketId: tk.id, runEpoch: tk.runEpoch, question, options });
-    const c = await ensureCard(rt, {
-      cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId: tk.id, callId: src.callId,
-      kind: "ticket_decision", fp, built: AC.buildTicketDecisionCard({ title: tk.title, question, options }),
-      payload: compact({ kind: "ticket_decision" as const, ticketId: tk.id, runEpoch: tk.runEpoch, question, options, expectedControl }),
+    const c = await rt.actionConfirmations.ensurePendingCard({
+      conversationId: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)],
+      ticketId: tk.id, callId: src.callId, kind: "ticket_decision", fingerprint: fp,
+      ...(() => { const b = AC.buildTicketDecisionCard({ title: tk.title, question, options }); return { cardInput: b.input, logicalIds: b.logicalIds }; })(),
+      payload: compact({ kind: "ticket_decision" as const, ticketId: tk.id, runEpoch: tk.runEpoch, question, options }),
       supersedeTicketWait: true,
+      preBindInTx: async (tx, draft) => {
+        const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
+        if (!live || !isTicketUnfinished(live)) throw new Error(`任务 '${params.ticketId}' 不存在或已结束。`);
+        if (draft.payload.kind === "ticket_decision") draft.payload.expectedControl = await captureTicketControlSnapshotInTx(tx, live);
+        live.status = "waiting";
+        live.waiting = compact({ reason: "user" as const, since: now, detail: question, options: options.length ? options : undefined, requestId: draft.id });
+        live.updatedAt = now;
+      },
       bindInTx: async (tx, record) => {
         const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
-        if (!live || !isTicketUnfinished(live)) return;
+        if (!live || live.status !== "waiting" || live.waiting?.requestId !== record.id) return;
         live.waiting = compact({ reason: "user" as const, since: now, detail: question, options: options.length ? options : undefined, cardId: record.cardId, requestId: record.id });
         live.updatedAt = now;
       },
     }, ctx);
-    cardId = c.cardId;
-    requestId = c.id;
+    cardId = c.confirmation.cardId;
+    requestId = c.confirmation.id;
   } else {
     requestId = `cfm_wait_${AC.hashConfirmationValue([tk.id, tk.runEpoch, src.callId, now, randomUUID()]).slice(0, 24)}`;
     let supersededCards: P.UiCardSnapshot[] = [];
@@ -353,9 +360,14 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
   const request = await rt.actionConfirmations.getByCardId(input.cardId);
-  const cardCas: AC.ActionConfirmationCardCas | undefined = request ? {
-    requestId: request.id, cardId: input.cardId, expectedCardRevision: input.revision, expectedCardInstanceId: request.cardInstanceId,
-  } : undefined;
+  const isTicketWaitReq = Boolean(
+    request && "ticketId" in request.payload && request.payload.ticketId && !request.payload.ticketId.startsWith("chat:")
+    && (request.kind === "ticket_decision" || request.kind === "computer_handoff" || request.kind === "host_action"),
+  );
+  const cardCas: AC.ActionConfirmationCardCas | undefined = request ? compact({
+    requestId: request.id, cardId: input.cardId, expectedCardRevision: input.revision,
+    expectedCardInstanceId: request.cardInstanceId, expectedWaitingRequestId: isTicketWaitReq ? request.id : undefined,
+  }) : undefined;
   const rawDirectStop = resolveDirectStopCardTarget(request, input.actionId);
   const directStop = rawDirectStop && !rawDirectStop.ticketId.startsWith("chat:") ? rawDirectStop : undefined;
   if (!isOrchestratorConversation(cid, st)) {
@@ -737,16 +749,7 @@ export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Read
 }
 
 export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScope & { deviceId: string }, action: P.AndroidAction, args: Record<string, unknown>) {
-  return resolveValidatedAndroidInput(
-    {
-      uploads: rt.uploads,
-      mediaSource: (cid) => rt.mediaSource(cid),
-      validateMediaInput: (id, src) => rt._rt.mediaDelivery.validateMediaInput(id, src),
-    },
-    scope,
-    action,
-    args,
-  );
+  return resolveValidatedAndroidInput({ uploads: rt.uploads, mediaSource: (cid) => rt.mediaSource(cid), validateMediaInput: (id, src) => rt._rt.mediaDelivery.validateMediaInput(id, src) }, scope, action, args);
 }
 
 export async function canReviewRelationship(rt: HubRuntime): Promise<boolean> {

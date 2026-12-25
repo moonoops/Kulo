@@ -22,8 +22,8 @@ import {
   type GoalRecord, type WorkContinuityDurableState,
 } from "./work-continuity-doc.js";
 import {
-  directMemberOfTopic, isPermanentWakeInvalidationError, normalizeWorkTargetKey,
-  resolveAgentActiveConversation, resolveMemberRecipientTopic,
+  directMemberOfTopic, findVerifiedDirectOwnerTransferReceiptInMap, isPermanentWakeInvalidationError,
+  normalizeWorkTargetKey, resolveAgentActiveConversation, resolveMemberRecipientTopic,
 } from "./work-handoff-parse.js";
 
 export {
@@ -118,34 +118,10 @@ export function lookupGrantAlias(
   return undefined;
 }
 
-const sameSupervisors = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean =>
-  (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((s) => b?.includes(s));
-
-function findVerifiedDirectOwnerTransferReceipt(
+const findVerifiedDirectOwnerTransferReceipt = (
   doc: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">> | undefined, g: Readonly<WorkAuthorityGrant>,
-): WorkTransferIdempotencyReceipt | undefined {
-  const expectedKind = g.kind, trimmedKey = g.targetKey.trim();
-  const keyPrefix = /^(ticket|goal|topic):/.exec(trimmedKey)?.[1];
-  if (keyPrefix && keyPrefix !== expectedKind) return undefined;
-  const rawId = trimmedKey.replace(/^(?:ticket|goal|topic):/, "");
-  if (!rawId) return undefined;
-  const expectedKey = `${expectedKind}:${rawId}`, allReceipts = Object.values(doc?.transferReceipts ?? {});
-  const expOwnerRev = g.ownerGrantRevision ?? g.revision;
-  const hasLaterSupChain = g.ownerGrantRevision !== undefined && g.revision !== undefined && g.revision > g.ownerGrantRevision;
-  const supStepVerified = !hasLaterSupChain || g.ownerSource === "self" || allReceipts.some((sr) =>
-    Boolean(sr && sr.mode === "supervisor" && sr.normalizedTargetKey === expectedKey && sr.grant
-      && sr.grant.kind === expectedKind && sr.grant.ownerId === g.ownerId && sr.grant.generation === g.generation
-      && sr.grant.revision === g.revision && sr.grant.authEpoch === g.authEpoch && sameSupervisors(g.supervisors, sr.grant.supervisors)));
-  if (!supStepVerified) return undefined;
-  return allReceipts.find((r) => {
-    if (!r || r.mode !== "owner" || r.targetAgentId !== g.ownerId) return false;
-    const rKind = r.targetKind ?? r.grant?.kind ?? (/^(ticket|goal|topic):/.exec(r.normalizedTargetKey)?.[1] as "ticket" | "goal" | "topic" | undefined);
-    if (rKind !== expectedKind || r.normalizedTargetKey !== expectedKey) return false;
-    if (!r.grant || r.grant.kind !== expectedKind || r.grant.ownerId !== g.ownerId || r.grant.generation !== g.generation) return false;
-    if (expOwnerRev !== undefined && r.grant.revision !== expOwnerRev) return false;
-    return hasLaterSupChain || (r.grant.authEpoch === g.authEpoch && sameSupervisors(g.supervisors, r.grant.supervisors));
-  });
-}
+): WorkTransferIdempotencyReceipt | undefined =>
+  findVerifiedDirectOwnerTransferReceiptInMap(doc?.transferReceipts, g);
 
 export function hasDirectOwnerTransferReceipt(
   doc: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">> | undefined, g: Readonly<WorkAuthorityGrant>,
@@ -183,6 +159,7 @@ export function isGoalWorkAuthorityLiveInDocs(
   handoffDoc: Readonly<WorkHandoffDurableState> | undefined, stateDoc: Readonly<KuloDurableState>,
   asstDoc: Readonly<Pick<AssistantDurableState, "providerEpochs">> | undefined,
   goal: Readonly<Pick<GoalRecord, "id" | "topicId" | "conversationId" | "projectId" | "owner" | "supervisors" | "generation" | "authEpoch" | "status">> | undefined,
+  continuityDoc?: Readonly<Pick<WorkContinuityDurableState, "goalGrantRevisionHighWater" | "goalGenerationHighWater">>,
 ): boolean {
   if (!goal || goal.status === "cancelled" || !goal.authEpoch.startsWith("wa1:")) return false;
   const tp = goal.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[goal.topicId];
@@ -194,8 +171,13 @@ export function isGoalWorkAuthorityLiveInDocs(
   const grant = handoffDoc ? lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant : undefined;
   const topicGrant = handoffDoc && goal.topicId ? lookupGrantAlias(handoffDoc, goal.topicId, "topic")?.grant : undefined;
   const goalLastRev = (goal as { lastGrantRevision?: number }).lastGrantRevision;
+  const docHighRev = continuityDoc?.goalGrantRevisionHighWater?.[goal.id] ?? 0, docHighGen = continuityDoc?.goalGenerationHighWater?.[goal.id] ?? 0;
+  const maxRcptRev = handoffDoc?.transferReceipts ? Math.max(0, ...Object.values(handoffDoc.transferReceipts).filter((r) => r?.normalizedTargetKey === `goal:${goal.id}` && (r.targetKind ?? r.grant?.kind ?? "goal") === "goal").map((r) => r.grant?.revision ?? 0)) : 0;
+  const highRev = Math.max(goalLastRev ?? 0, docHighRev, maxRcptRev);
+  if (docHighGen > goal.generation || (goalLastRev !== undefined && highRev > goalLastRev)) return false;
+  if (!grant && ((docHighRev > 0 && (goalLastRev ?? 0) < docHighRev) || (maxRcptRev > 0 && (goalLastRev ?? 0) < maxRcptRev))) return false;
   if (grant && (!isWorkGrantLiveInDocs(handoffDoc!, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner
-      || grant.authEpoch !== goal.authEpoch || (goalLastRev !== undefined && grant.revision !== undefined && grant.revision !== goalLastRev))) return false;
+      || grant.authEpoch !== goal.authEpoch || (goalLastRev !== undefined && grant.revision !== goalLastRev) || (highRev > 0 && (grant.revision ?? 0) < highRev))) return false;
   if (topicGrant && (!grant || !isSelfOwnerTransferredGrant(grant, handoffDoc!))) {
     const nativeOwner = goal.topicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, goal.topicId);
     const topicTransferred = Boolean(topicGrant.ownerTransferred === true || (topicGrant.ownerTransferred === undefined
@@ -402,7 +384,7 @@ export function validateAndVoidPendingWakeInDocs(
     if (rootDead || !resolveValidContinuityTopic(st, cb.topicId, cb.conversationId) || parentGoal?.status === "cancelled") return voidWake();
     if (parentGoal && ((cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation)
         || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch)
-        || !isGoalWorkAuthorityLiveInDocs(doc, st, asst, parentGoal))) return voidWake("stale_goal_generation");
+        || !isGoalWorkAuthorityLiveInDocs(doc, st, asst, parentGoal, cont))) return voidWake("stale_goal_generation");
     const delivTid = guard.topicId ?? (guard.ownerId === "kulo" ? "root" : (st.workspaceAgents?.[guard.ownerId]?.topicId ?? cb.topicId));
     const delivCid = guard.conversationId ?? st.topics?.[delivTid]?.conversationId ?? cb.conversationId;
     const tkAuth = verifySettledTicketAuthorityForCheckBackInDocs({
@@ -437,7 +419,7 @@ export function validateAndVoidPendingWakeInDocs(
     if (goal) {
       if ((goal.owner !== guard.ownerId && !goal.supervisors.includes(guard.ownerId))
           || (guard.authEpoch && goal.authEpoch !== guard.authEpoch && !reconfirmedGoalOk)
-          || !isGoalWorkAuthorityLiveInDocs(doc, st, asst, goal)) {
+          || !isGoalWorkAuthorityLiveInDocs(doc, st, asst, goal, cont)) {
         return voidWake("stale_goal_generation");
       }
     }
@@ -537,7 +519,7 @@ export function selectPendingDeferredMailbox(
       if (goal) {
         if (goal.status === "cancelled" || (goal.owner !== effectiveTarget && !goal.supervisors.includes(effectiveTarget))) return false;
         if ((item.generation !== undefined && item.generation > 0 && goal.generation !== item.generation) || (item.authEpoch && goal.authEpoch !== item.authEpoch)) return false;
-        if (live.state && !isGoalWorkAuthorityLiveInDocs(doc, live.state, live.assistantDoc, goal)) return false;
+        if (live.state && !isGoalWorkAuthorityLiveInDocs(doc, live.state, live.assistantDoc, goal, live.continuityDoc)) return false;
       }
     }
     return true;
@@ -779,7 +761,7 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   if (input.mode === "supervisor") {
     if (prev && !prevValid) throw new KuloHttpError(409, "stale_owner_grant", "当前工作的控制权或监督授权因主脑切换或会话变更已失效，禁止借新增 supervisor 重签复活旧 owner，请先重新确认负责人。");
     if (!hasSelfOwner && parentTopicGrant && parentOwnerTransferred && !parentValid) throw new KuloHttpError(409, "stale_owner_grant", "父话题已移交负责人的控制权因主脑切换或会话变更已失效，禁止借子任务新增 supervisor 复活或回退控制权，请先重新确认负责人。");
-    if (!prev && !parentOwnerTransferred && existingGoal && !isGoalWorkAuthorityLiveInDocs(doc, stateDoc, asstDoc, existingGoal)) {
+    if (!prev && !parentOwnerTransferred && existingGoal && !isGoalWorkAuthorityLiveInDocs(doc, stateDoc, asstDoc, existingGoal, continuityDoc)) {
       throw new KuloHttpError(409, "stale_owner_grant", "当前 Goal 负责人的授权指纹已失效，禁止借新增 supervisor 复活失效负责人，请先重新确认负责人。");
     }
   }

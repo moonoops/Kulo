@@ -21,7 +21,8 @@ import { forgottenForScope, PersonalityDoc, type PersonalityState } from "./pers
 import {
   assertAttachNextSessionMapping, bindProactiveRequestIdToGeneration, classifyWakeAssistantEntry,
   collectPriorGenerationClaims, computeAttachNextReceiverAuthEpoch, extractPublicationPlainText,
-  findSafeTurnUserInsertionIndex, formatShortUtcHm, inspectWakeTurnOutcome as inspectWakeTurnOutcomeCore,
+  findSafeTurnUserInsertionIndex, formatShortUtcHm, hasPriorProactiveDeliveryLineage,
+  inspectWakeTurnOutcome as inspectWakeTurnOutcomeCore,
   matchesRemovedAttachEventId, proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId,
   resolveValidAttachNextTopic, summarizeContentPublicationData, verifyAttributedPublicationPayload,
   verifyWakeTurnToolCallAttributionInTx, wakeConsumptionRef,
@@ -48,7 +49,7 @@ export type ProactiveDeliveryTrack = "requested" | "unrequested";
 
 export interface ProactiveDeliveryRecord {
   key: string; wakeId: string; target: string; conversationId: number; generation: number;
-  obligationId?: string; supersededAt?: number; supersededByKey?: string;
+  hadPriorDelivery?: boolean; obligationId?: string; supersededAt?: number; supersededByKey?: string;
   track: ProactiveDeliveryTrack; situationId: string; situationKey: string;
   sourceApp: string; sourceLabel: string; title: string; summary: string;
   isCritical?: boolean; privateContext?: boolean; skipAssistantCard?: boolean; preExistingOwed?: boolean;
@@ -86,8 +87,8 @@ export interface PrivateAttachConsumeToken {
 
 export interface ProactiveDeliveryDurableState {
   records: Record<string, ProactiveDeliveryRecord>; attachNext: Record<string, PrivateAttachNextItem[]>;
-  attachSeq?: number; generations?: Record<string, number>; outOfOrderSyncedInputs?: Record<string, number[]>;
-  claimedPublications?: Record<string, string>;
+  attachSeq?: number; generations?: Record<string, number>; priorObligationHighwater?: Record<string, number>;
+  outOfOrderSyncedInputs?: Record<string, number[]>; claimedPublications?: Record<string, string>;
 }
 
 export {
@@ -100,9 +101,12 @@ export const inspectWakeTurnOutcome = (
   harness: Harness, rec: WakeTurnInspectableRecord,
   opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {}, ctx: Context = BG,
 ): Promise<WakeTurnInspection> =>
-  inspectWakeTurnOutcomeCore(harness, rec, { ...opts, readPriorRecords: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records }, ctx);
+  inspectWakeTurnOutcomeCore(harness, rec, {
+    ...opts, readPriorRecords: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records,
+    readPriorObligationHighwater: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.priorObligationHighwater,
+  }, ctx);
 
-const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4, MAX_GENERATION_KEYS = 320;
+const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4, MAX_GENERATION_KEYS = 320, MAX_PRIOR_OBLIGATION_KEYS = 512;
 
 export const ProactiveDeliveryDoc = defineDoc<ProactiveDeliveryDurableState & JsonObject>({
   kind: "kulo.proactive_delivery", version: 1, scope: "session",
@@ -115,6 +119,7 @@ export function ensureProactiveDeliveryState(doc: ProactiveDeliveryDurableState)
   if (!isRecord(doc.attachNext)) doc.attachNext = {};
   if (doc.generations !== undefined && !Array.isArray(doc.generations) && !isRecord(doc.generations)) delete doc.generations;
   if (doc.generations !== undefined && !isRecord(doc.generations)) delete doc.generations;
+  if (doc.priorObligationHighwater !== undefined && !isRecord(doc.priorObligationHighwater)) delete doc.priorObligationHighwater;
   if (doc.outOfOrderSyncedInputs !== undefined && !isRecord(doc.outOfOrderSyncedInputs)) delete doc.outOfOrderSyncedInputs;
   if (doc.claimedPublications !== undefined && !isRecord(doc.claimedPublications)) delete doc.claimedPublications;
 }
@@ -168,15 +173,17 @@ const isProtectedProactiveObligation = (r: Readonly<ProactiveDeliveryRecord>): b
 
 function pruneDeliveryRecords(doc: ProactiveDeliveryDurableState): void {
   const all = Object.values(doc.records);
-  if (all.length <= MAX_RECORDS) return;
-  const referencedByAttach = new Set(
-    Object.values(doc.attachNext).flatMap((items) => (Array.isArray(items) ? items : []))
-      .map((it) => it.deliveryRecordKey).filter((k): k is string => Boolean(k)),
-  );
-  all.filter((r) => !isProtectedProactiveObligation(r) && !referencedByAttach.has(r.key))
-    .sort((a, b) => a.updatedAt - b.updatedAt)
-    .slice(0, all.length - MAX_RECORDS)
-    .forEach((r) => delete doc.records[r.key]);
+  if (all.length > MAX_RECORDS) {
+    const refAttach = new Set(Object.values(doc.attachNext).flatMap((xs) => (Array.isArray(xs) ? xs : [])).map((it) => it.deliveryRecordKey).filter((k): k is string => Boolean(k)));
+    const unstampedSucc = (r: Readonly<ProactiveDeliveryRecord>) => Boolean(r.supersededByKey && doc.records[r.supersededByKey] && isProtectedProactiveObligation(doc.records[r.supersededByKey]!) && doc.records[r.supersededByKey]!.hadPriorDelivery !== true);
+    all.filter((r) => !isProtectedProactiveObligation(r) && !refAttach.has(r.key) && !unstampedSucc(r))
+      .sort((a, b) => a.updatedAt - b.updatedAt).slice(0, all.length - MAX_RECORDS).forEach((r) => delete doc.records[r.key]);
+  }
+  const oblMap = doc.priorObligationHighwater, oblKeys = oblMap ? Object.keys(oblMap) : [];
+  if (oblMap && oblKeys.length > MAX_PRIOR_OBLIGATION_KEYS) {
+    const openObls = new Set(Object.values(doc.records).filter(isProtectedProactiveObligation).map(resolveDeliveryObligationId));
+    for (const k of oblKeys) { if (Object.keys(oblMap).length <= MAX_PRIOR_OBLIGATION_KEYS) break; if (!openObls.has(k)) delete oblMap[k]; }
+  }
 }
 
 export async function admitProactiveDeliveryInTx(
@@ -235,15 +242,22 @@ export async function admitProactiveDeliveryInTx(
     .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
   const baselineEntryId = baseEids.length ? Math.max(...baseEids) : curLatestEid;
   const authEpoch = input.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.target, input.sourceApp);
-  const existingValues = Object.values(doc.records);
+  const existingValues = Object.values(doc.records), prevOblHigh = doc.priorObligationHighwater?.[obligationId] ?? 0;
+  const hasPriorLineage = hasPriorProactiveDeliveryLineage(existingValues as PriorDeliveryLineageRecord[], {
+    key, wakeId: input.wakeId, target: input.target, generation: input.generation, obligationId,
+    hadPriorDelivery: input.hadPriorDelivery, prevObligationHighwater: prevOblHigh, hasSuperseded: supersededKeys.size > 0,
+    situationId: input.situationId, situationKey: input.situationKey, sourceEventIds: cleanEventIds, receiptKeys: input.receiptKeys,
+  });
+  (doc.priorObligationHighwater ??= {})[obligationId] = hasPriorLineage ? Math.max(2, prevOblHigh + 1) : Math.max(1, prevOblHigh || 1);
   const requestId = bindProactiveRequestIdToGeneration(input.requestId, input.wakeId, input.target, input.generation, existingValues, key);
   const priorSubClaimed = input.submissionId !== undefined && existingValues.some((o) => o.key !== key && o.conversationId === input.conversationId && o.submissionId === input.submissionId);
   const priorWakeClaimed = input.wakeEntryId !== undefined && (
     existingValues.some((o) => o.key !== key && o.conversationId === input.conversationId && o.wakeEntryId === input.wakeEntryId)
-    || ((input.generation > 1 || supersededRecords.length > 0) && baselineEntryId !== undefined && input.wakeEntryId <= baselineEntryId)
+    || ((input.generation > 1 || hasPriorLineage) && baselineEntryId !== undefined && input.wakeEntryId <= baselineEntryId)
   );
   const record: ProactiveDeliveryRecord = compact({
     ...input, key, obligationId, ruleVersions, authEpoch, requestId,
+    hadPriorDelivery: hasPriorLineage ? true : undefined,
     submissionId: priorSubClaimed ? undefined : input.submissionId,
     wakeEntryId: priorWakeClaimed ? undefined : input.wakeEntryId,
     baselineEntryId,
@@ -331,7 +345,9 @@ export async function verifyRealPublicationOrReceiptInTx(
     const curGen = opts.generation ?? rec?.generation ?? (Number.isSafeInteger(parsedGen) && (parsedGen ?? 0) > 0 ? parsedGen : undefined);
     const priorClaims = collectPriorGenerationClaims(Object.values(deliveryDoc.records) as PriorDeliveryLineageRecord[], {
       key: expKey, conversationId: opts.conversationId, wakeId: expWake, target: expTopicId, obligationId: expObl,
-      situationId: rec?.situationId, sourceEventIds: rec?.sourceEventIds, receiptKeys: rec?.receiptKeys, generation: curGen, createdAt: rec?.createdAt ?? opts.minCreatedAt,
+      situationId: rec?.situationId, sourceEventIds: rec?.sourceEventIds, receiptKeys: rec?.receiptKeys,
+      generation: curGen, hadPriorDelivery: Boolean(rec?.hadPriorDelivery || (expObl && (deliveryDoc.priorObligationHighwater?.[expObl] ?? 0) > 1)),
+      createdAt: rec?.createdAt ?? opts.minCreatedAt,
     });
     if (priorClaims.claimedPubRefs.has(ref) || (effBaselineEid !== undefined && eid <= effBaselineEid)) return false;
     const claimedBy = deliveryDoc.claimedPublications?.[ref];
@@ -456,7 +472,6 @@ export async function settleProactiveDeliveryInTx(
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
   if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
-
   const prevOwed = rec.deliveryStatus === "owed" || rec.deliveryStatus === "deferred";
   rec.reviewOutcome = patch.reviewOutcome;
   if (patch.disposition) rec.disposition = patch.disposition;
@@ -466,15 +481,12 @@ export async function settleProactiveDeliveryInTx(
   if (patch.notifiedAt !== undefined) rec.notifiedAt = patch.notifiedAt;
   if (patch.notificationPending === true) rec.notificationPending = true;
   else if (patch.notificationPending === false) delete rec.notificationPending;
-
   const wantsPublish = patch.reviewOutcome === "publish_requested" || patch.deliveryStatus === "published";
-  const verifiedPublished = wantsPublish
-    ? await verifyRealPublicationOrReceiptInTx(tx, {
-        conversationId: rec.conversationId, targetTopicId: rec.target, publicationRef: patch.publicationRef ?? rec.publicationRef,
-        deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
-        skipHistoricalScan: patch.skipHistoricalScan, verifiedDeliveryKey: patch.verifiedDeliveryKey,
-      })
-    : false;
+  const verifiedPublished = wantsPublish ? await verifyRealPublicationOrReceiptInTx(tx, {
+    conversationId: rec.conversationId, targetTopicId: rec.target, publicationRef: patch.publicationRef ?? rec.publicationRef,
+    deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
+    skipHistoricalScan: patch.skipHistoricalScan, verifiedDeliveryKey: patch.verifiedDeliveryKey,
+  }) : false;
   const wakeClaimedByOther = patch.wakeEntryId !== undefined && Object.values(doc.records).some(
     (o) => o.key !== rec.key && o.conversationId === rec.conversationId && o.wakeEntryId === patch.wakeEntryId,
   );
@@ -493,7 +505,7 @@ export async function settleProactiveDeliveryInTx(
     rec.disposition = patch.disposition ?? "record";
     rec.wakeSettledAt = patch.now;
     if (rec.preExistingOwed) rec.matterObligationPreserved = true;
-    delete rec.notificationPending;
+    if (!(rec.isCritical === true && rec.notifiedAt === undefined && patch.notificationPending !== false)) delete rec.notificationPending;
     nextDelivery = nextDelivery ?? "none";
   } else if (patch.reviewOutcome === "failed" || patch.reviewOutcome === "uncertain") {
     nextDelivery = rec.track === "requested" && nextDelivery !== "published"

@@ -253,7 +253,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       wakeKey: input.key, targetKey: grant?.targetKey ?? input.targetKey, targetKind: input.targetKind ?? grant?.kind,
       topicId: grant?.topicId ?? targetGoal?.topicId ?? input.topicId, ownerId: input.ownerId, goal: targetGoal,
     }));
-    if (targetGoal && (!isGoalWorkAuthorityLiveInDocs(handoffDoc, stateDoc, asstDoc, targetGoal)
+    if (targetGoal && (!isGoalWorkAuthorityLiveInDocs(handoffDoc, stateDoc, asstDoc, targetGoal, continuityDoc)
         || (grant && (!grantValid || grant.generation !== targetGoal.generation || grant.ownerId !== targetGoal.owner)))) {
       throw scheduleAuthorityDenied("Goal 控制权状态或授权指纹已过期，拒绝推进唤醒。");
     }
@@ -600,8 +600,12 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   if (scopedOblSet.size > 1 || (!explicitCommitment && existingDelivery && scopedCommitments.some((c) => !c.deliveryRecordKey))) {
     throw new KuloHttpError(409, "conflicting_obligation_selector", "待同步承诺集合包含多笔独立义务或与既有交付记录冲突，禁止跨义务合并核销。");
   }
+  const plannedObl = input.obligationId ?? existingDelivery?.obligationId ?? [...distinctObls][0]
+    ?? resolveDeliveryObligationId({ obligationId: input.obligationId, target: targetTopicId, wakeId: logicalWakeId, sourceEventIds: input.sourceEventIds });
   const hasPriorGeneration = Boolean(
-    latestRec || (input.generation !== undefined && input.generation > 1)
+    latestRec || existingDelivery?.hadPriorDelivery
+    || (plannedObl && (deliveryDoc.priorObligationHighwater?.[plannedObl] ?? 0) > (existingDelivery ? 1 : 0))
+    || (input.generation !== undefined && input.generation > 1)
     || scopedCommitments.some((c) => Boolean(c.deliveryRecordKey && (!existingDelivery || c.deliveryRecordKey !== existingDelivery.key))),
   );
   let curLatestEid: number | undefined;

@@ -73,7 +73,7 @@ function canonical(v: unknown): string {
   return `{${Object.keys(r).sort().filter((k) => r[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical(r[k])}`).join(",")}}`;
 }
 const hash = (v: unknown) => sha256(canonical(v));
-const srcKey = (s: Src) => `call_${hash([s.conversationId, s.callId])}`;
+const srcKey = (s: Src) => `call_${hash(s.toolCallId ? [s.conversationId, s.callId, s.toolCallId] : [s.conversationId, s.callId])}`;
 const appendPub = (tx: Tx, s: Src, parts: P.MessagePart[], fallbackText: string, delivery?: AttachmentReceipt) => tx.appendEntry(ContentPublicationEntry, s.conversationId as ConvId, {
   data: { parts, fallbackText, createdAt: Date.now(), ...(delivery && { delivery }), ...(s.toolCallId ? { source: { conversationId: s.conversationId, callId: s.toolCallId } } : {}) } as ContentPublicationData & JsonObject,
 });
@@ -164,7 +164,7 @@ export class KuloUiCards {
       const card = await build(tx, doc);
       doc.cards[card.cardId] = clone(card);
       doc.operations[k] = { fingerprint: fp, result: { kind: "card", card: clone(card) } };
-      mark();
+      if (card.status === "ready") mark();
       return card;
     });
   }
@@ -175,7 +175,7 @@ export class KuloUiCards {
       await assertOrigin?.(tx);
       doc.namespace ??= randomUUID();
       const prefix = s.registerDecision ? "service_" : s.nativeInput ? "input_" : s.registerConfirmation ? "confirm_" : "";
-      const cardId = `uic_${prefix}${hash([doc.namespace, s.conversationId, s.callId]).slice(0, 32)}`;
+      const cardId = `uic_${prefix}${hash(s.toolCallId ? [doc.namespace, s.conversationId, s.callId, s.toolCallId] : [doc.namespace, s.conversationId, s.callId]).slice(0, 32)}`;
       const scope = await cardProjectScope(tx, s.conversationId);
       if (scope) {
         doc.projectScopes ??= {};
@@ -190,7 +190,9 @@ export class KuloUiCards {
       });
       const fb = i.fallbackText?.trim() || i.title;
       await s.registerConfirmation?.(tx, card);
-      card.sourceEntryId = Number((await appendPub(tx, s, [{ partId: `${cardId}:ui`, type: "ui", cardId, fallbackText: fb }], fb)).id);
+      if (card.status === "ready") {
+        card.sourceEntryId = Number((await appendPub(tx, s, [{ partId: `${cardId}:ui`, type: "ui", cardId, fallbackText: fb }], fb)).id);
+      }
       await s.registerDecision?.(tx, card);
       return card;
     });

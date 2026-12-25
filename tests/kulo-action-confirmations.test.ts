@@ -883,12 +883,21 @@ describe("Host action authority, settlement & routing", () => {
     expect((await h.uiCards.get(mount2.card!.cardId))?.status).toBe("ready");
     expect((await h.actionConfirmations.getById(mount2.confirmation.id, ctx))?.status).toBe("pending");
 
-    // Exact CAS matching Card B succeeds:
+    // Omitting mandatory `expectedWaitingRequestId` on a ticket-bound confirmation MUST fail closed (`false`):
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount2.confirmation.id, "missing-expected-wait-id", ctx, {
+      requestId: mount2.confirmation.id,
+      cardId: mount2.card!.cardId,
+      expectedCardRevision: mount2.card!.revision,
+      expectedCardInstanceId: mount2.confirmation.cardInstanceId,
+    })).toBe(false);
+
+    // Exact CAS matching Card B (including mandatory `expectedWaitingRequestId`) succeeds:
     expect(await h.actionConfirmations.markPreDispatchRejected(mount2.confirmation.id, "valid-b-reject", ctx, {
       requestId: mount2.confirmation.id,
       cardId: mount2.card!.cardId,
       expectedCardRevision: mount2.card!.revision,
       expectedCardInstanceId: mount2.confirmation.cardInstanceId,
+      expectedWaitingRequestId: mount2.confirmation.id,
     })).toBe(true);
     expect((await h.uiCards.get(mount2.card!.cardId))?.status).toBe("cancelled");
     expect(await h.actionConfirmations.getById(mount2.confirmation.id, ctx)).toMatchObject({
@@ -975,5 +984,121 @@ describe("Host action authority, settlement & routing", () => {
     expect(stopReceiptAPrime.status).toBe("cancelled");
     expect((await tkt(h, "T-R8-ABA"))?.status).toBe("stopped");
     expect((await tkt(h, "T-R8-ABA"))?.runEpoch).toBe(2);
+
+    // --- 4. Astra R8 Bug 1: Concurrent first-time waits with SAME question & DIFFERENT `callId`s NEVER share requestId/cardId/revision ---
+    await seedKuloTicket(h, "local", "T-R9-CONC", {
+      title: "Concurrent First-Time Waits", workspaceDir: fx.localEnvRoot, workerConversationId: 983,
+      originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+      waiting: { reason: "user", since: 1, detail: "init" },
+    });
+    const [concA, concB] = await Promise.all([
+      askUserForTicket(h as never, {
+        ticketId: "T-R9-CONC", question: sameQuestion, options: sameOptions, showCard: true,
+      }, { conversationId: rootCid, callId: "call-r9-conc-first-a" }, ctx),
+      askUserForTicket(h as never, {
+        ticketId: "T-R9-CONC", question: sameQuestion, options: sameOptions, showCard: true,
+      }, { conversationId: rootCid, callId: "call-r9-conc-first-b" }, ctx),
+    ]);
+    expect(concA.requestId).not.toBe(concB.requestId);
+    expect(concA.cardId).not.toBe(concB.cardId);
+    const concCardA = (await h.uiCards.get(concA.cardId!))!;
+    const concCardB = (await h.uiCards.get(concB.cardId!))!;
+    expect(concCardA.revision).not.toBe(concCardB.revision);
+    const liveConcTk = (await tkt(h, "T-R9-CONC"))!;
+    const [loser, winner, loserCard, winnerCard] = liveConcTk.waiting?.requestId === concB.requestId
+      ? [concA, concB, concCardA, concCardB]
+      : [concB, concA, concCardB, concCardA];
+    expect(liveConcTk.waiting?.requestId).toBe(winner.requestId);
+    expect(liveConcTk.waiting?.cardId).toBe(winner.cardId);
+    expect(winnerCard.status).toBe("ready");
+    expect(loserCard.status).toBe("cancelled");
+
+    // Loser's Stop button MUST fail 409 and NEVER stop winner's active wait:
+    const loserStopBtn = loserCard.actions.find((a) => a.label === "Stop Task")!;
+    await failCode(
+      h.submitUiAction({ cardId: loserCard.cardId, revision: 1, actionId: loserStopBtn.id, values: {}, commandId: "cmd-r9-conc-loser-stop" }),
+      "ticket_authority_changed",
+      { status: 409 },
+    );
+    expect((await tkt(h, "T-R9-CONC"))?.status).toBe("waiting");
+    expect((await tkt(h, "T-R9-CONC"))?.waiting?.requestId).toBe(winner.requestId);
+
+    // Winner's Stop button legitimately stops the ticket:
+    const winnerStopBtn = winnerCard.actions.find((a) => a.label === "Stop Task")!;
+    await h.submitUiAction({
+      cardId: winnerCard.cardId, revision: winnerCard.revision, actionId: winnerStopBtn.id, values: {}, commandId: "cmd-r9-conc-winner-stop",
+    });
+    expect((await tkt(h, "T-R9-CONC"))?.status).toBe("stopped");
+
+    // --- 5. Astra R8 Bug 2 & Bug 3: Delayed Gen-1 card presentation released AFTER Gen-2 commits NEVER clobbers Gen-2, and production `markPreDispatchRejected` passes mandatory `expectedWaitingRequestId` ---
+    await seedKuloTicket(h, "local", "T-R9-DELAY", {
+      title: "Delayed Gen-1 Presentation Fence", workspaceDir: fx.localEnvRoot, workerConversationId: 984,
+      originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+      waiting: { reason: "user", since: 1, detail: "init" },
+    });
+    const origShow = h.uiCards.show.bind(h.uiCards);
+    const gen1EnteredShow = createDeferred<void>();
+    const releaseGen1Show = createDeferred<void>();
+    const showSpy = vi.spyOn(h.uiCards, "show").mockImplementation(async (raw, s, assertOrigin) => {
+      if (s.toolCallId === "call-r9-delayed-gen1") {
+        gen1EnteredShow.resolve();
+        await releaseGen1Show.promise;
+      }
+      return origShow(raw, s, assertOrigin);
+    });
+
+    const gen1Promise = askUserForTicket(h as never, {
+      ticketId: "T-R9-DELAY", question: "Gen-1 delayed question?", options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r9-delayed-gen1" }, ctx);
+    await gen1EnteredShow.promise;
+
+    // Commit Gen-2 while Gen-1's card presentation is suspended:
+    const gen2 = await askUserForTicket(h as never, {
+      ticketId: "T-R9-DELAY", question: "Gen-2 active question?", options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r9-active-gen2" }, ctx);
+    expect((await tkt(h, "T-R9-DELAY"))?.waiting).toMatchObject({ requestId: gen2.requestId, cardId: gen2.cardId });
+    expect((await h.uiCards.get(gen2.cardId!))?.status).toBe("ready");
+
+    // Release delayed Gen-1 presentation:
+    releaseGen1Show.resolve();
+    const gen1 = await gen1Promise;
+    showSpy.mockRestore();
+
+    // Gen-2 MUST remain untouched (`ready` / `pending` / active `waiting`), while Gen-1 self-cancelled ONLY itself:
+    const tkAfterGen1Release = (await tkt(h, "T-R9-DELAY"))!;
+    expect(tkAfterGen1Release.status).toBe("waiting");
+    expect(tkAfterGen1Release.runEpoch).toBe(1);
+    expect(tkAfterGen1Release.waiting?.requestId).toBe(gen2.requestId);
+    expect(tkAfterGen1Release.waiting?.cardId).toBe(gen2.cardId);
+    expect((await h.uiCards.get(gen2.cardId!))?.status).toBe("ready");
+    expect((await h.actionConfirmations.getById(gen2.requestId, ctx))?.status).toBe("pending");
+    expect((await h.uiCards.get(gen1.cardId!))?.status).toBe("cancelled");
+    expect((await h.actionConfirmations.getById(gen1.requestId, ctx))?.status).toBe("denied");
+
+    // Production `submitUiAction` pre-dispatch rejection passes mandatory `expectedWaitingRequestId`:
+    const gen2Card = (await h.uiCards.get(gen2.cardId!))!;
+    const gen2ReuseBtn = gen2Card.actions.find((a) => a.label === "Reuse 8888")!;
+    const rejectSpy = vi.spyOn(h.actionConfirmations, "markPreDispatchRejected");
+    const steerSpy = vi.spyOn(h._rt.ticketControl, "steerTicket").mockRejectedValueOnce(
+      Object.assign(new (await import("../packages/hub/src/projects.js")).ProjectError(409, "worker_session_resume_unsupported", "不支持恢复会话"), {}),
+    );
+    await failCode(
+      h.submitUiAction({ cardId: gen2Card.cardId, revision: gen2Card.revision, actionId: gen2ReuseBtn.id, values: {}, commandId: "cmd-r9-predispatch-cas" }),
+      "worker_session_resume_unsupported",
+      { status: 409 },
+    );
+    steerSpy.mockRestore();
+    expect(rejectSpy).toHaveBeenCalledTimes(1);
+    expect(rejectSpy.mock.calls[0]?.[3]).toMatchObject({
+      requestId: gen2.requestId,
+      cardId: gen2Card.cardId,
+      expectedCardRevision: gen2Card.revision,
+      expectedWaitingRequestId: gen2.requestId,
+    });
+    rejectSpy.mockRestore();
+    expect((await h.uiCards.get(gen2Card.cardId))?.status).toBe("cancelled");
+    expect(await h.actionConfirmations.getById(gen2.requestId, ctx)).toMatchObject({
+      status: "denied", executed: false, effect: "failed_pre_dispatch",
+    });
   });
 });
