@@ -21,7 +21,7 @@ import {
   sanitizeBenignZeroFailureTokens, stripHistoricalResolvedClauses, writeTicketDeliveryReceipt,
 } from "./work-verification.js";
 import { normalizeWrappedMetricNewlines } from "./work-verification-metrics.js";
-import { attributeCombinedSubClauses, isCoordinatedOrdinalWithId, matchesFallbackWholeGroupAffirm } from "./scheduler-relay-attribution.js";
+import { attributeCombinedSubClauses, isCoordinatedOrdinalWithId, matchesFallbackWholeGroupAffirm, stripArtifactGenPhrases } from "./scheduler-relay-attribution.js";
 
 type ReadTx = Pick<Tx, "doc"> & Partial<Pick<Tx, "submissionByRequest">>;
 type Ticket = Readonly<TicketRecord>;
@@ -466,10 +466,12 @@ export function extractCombinedMemberReplySlice(
       const scrub = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(text));
       const veto = Boolean(detectReviewRejectionGap(text)) || MEMBER_REJECTED_OR_FAILED_RE.test(scrub)
         || isDeferredReviewReply(text) || WITHHELD_OR_DEFERRED_DELIVERY_RE.test(scrub);
-      const affirm = MEMBER_DELIVERY_AFFIRM_RE.test(scrub)
+      const verdictText = stripArtifactGenPhrases(text);
+      const verdictScrub = sanitizeBenignZeroFailureTokens(stripHistoricalResolvedClauses(verdictText));
+      const affirm = MEMBER_DELIVERY_AFFIRM_RE.test(verdictScrub)
         || Boolean(explicitHits?.size && [...explicitHits].some((id) => {
           const m = memberById.get(id);
-          return Boolean(m && matchesCurrentDeliverableContent(text, m));
+          return Boolean(m && matchesCurrentDeliverableContent(verdictText, m));
         }));
       return { veto, affirm };
     },

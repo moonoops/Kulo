@@ -26,7 +26,7 @@ const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const COUNT_FIELD_TAIL_SRC = "(?:数|数量|总数|条数|项数|用例数)[ \\t]*[:：=][ \\t]*\\d+(?![ \\t]*%|\\/\\d)";
 const TARGET_RATE_QUALIFIER_RE = new RegExp(
-  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*)?(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[ \\t]*(?:时|后|下|前|的|情况下|条件下)?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
+  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*)?(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)?(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
   "iu",
 );
 const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
@@ -34,7 +34,7 @@ const FINAL_OUTCOME_MARKER_RE = /(?:最终|最后|末次|\bfinal(?:ly)?\b)/iu;
 const ATTRIBUTIVE_SUBJECT_BRIDGE_RE =
   /的[^，,。；;]{0,16}?(?:测试|单测|用例|模块|服务|接口|任务|构建)/u;
 const OTHER_METRIC_RATE_NOUN_RE =
-  /(?:[\p{Script=Han}A-Za-z0-9]{1,12}(?:(?<!概|比)率|比率|占比|比例|进度|完成度|覆盖度|饱和度|匹配度|重合度)|(?:压缩|信噪|占空|宽高|长宽|纵横|配|能效|性价|产投|投入产出|费效)比)|\b(?:rates?|ratios?|coverage|utilization|percentile|progress|completion)\b/iu;
+  /(?:[\p{Script=Han}A-Za-z0-9]{1,12}(?:(?<!概|比)率|比率|占比|比例)|[\p{Script=Han}A-Za-z0-9]{0,12}(?:进度|完成度|覆盖度|饱和度|匹配度|重合度)|(?:压缩|信噪|占空|宽高|长宽|纵横|配|能效|性价|产投|投入产出|费效)比)|\b(?:rates?|ratios?|coverage|utilization|percentile|progress|completion)\b/iu;
 const COMPARATIVE_SUFFIX_LEAD_RE =
   /^[ \t]*(?:比|对比|较|低于|高于|少于|多于|小于|大于|远低于|略低于|同比|环比|下降|上升|降低|提升|波动)/u;
 const isOtherMetricSuffix = (s: string): boolean =>
@@ -59,7 +59,7 @@ const EXPLICIT_UNIT_COUNT_AFTER_NUM_RE =
   /^[ \t]*(?:个|条|项|处|次)[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言)/u;
 
 const TRAILING_BARE_PCT_PAREN_RE =
-  /^[^，,。；;！？!?\r\n/]{0,16}[（(\[【][ \t]*\d+(?:\.\d+)?[ \t]*%[)）\]】]/u;
+  /^[^，,。；;！？!?\r\n/]{0,16}[（(\[【][ \t]*(?:(?:仅(?:有|为|达)?|只(?:有|为)?|约(?:为)?|为|是|达|不足|不到|\b(?:only|just|about|around)\b)[ \t]*)?\d+(?:\.\d+)?[ \t]*%[)）\]】]/iu;
 
 function isFieldSeparatorSlash(
   seg: string,
@@ -81,7 +81,11 @@ function isFieldSeparatorSlash(
   if (
     RATE_LABEL_RE.test(before)
     || PASS_RATE_LABEL_RE.test(before)
-    || (hasInheritedRatePol && (ACTUAL_RATE_MARKER_RE.test(before) || POST_MARKER_RE.test(before)))
+    || (hasInheritedRatePol && (
+      ACTUAL_RATE_MARKER_RE.test(before)
+      || POST_MARKER_RE.test(before)
+      || FINAL_OUTCOME_MARKER_RE.test(before)
+    ))
     || TRAILING_BARE_PCT_PAREN_RE.test(afterNum)
   ) {
     return false;

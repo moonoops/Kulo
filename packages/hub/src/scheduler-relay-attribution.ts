@@ -59,14 +59,14 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
 }
 
 const PARTITIVE_TICKET_SUBSET_RE =
-  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有)[ \t]*(?:(?:有|存在|剩(?:下|余)?|含)[ \t]*)?(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \t])(?:有|存在|剩(?:下|余)?)[ \t]*[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2)|(?:one|two|1|2)[ \t]+of[ \t]+(?:the[ \t]+|these[ \t]+)?)[ \t]*(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
+  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|(?:单|任务|工单|子任务|委派|事项)[ \t]*(?:中|里|内|当中|里面|之(?:中|内|间)))[ \t]*(?:(?:有|存在|剩(?:下|余)?|含|仅(?:有)?|只(?:有)?)[ \t]*)?(?:(?<subCount>[1-3一二两双三])[ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \t])(?:有|存在|剩(?:下|余)?)[ \t]*(?<subCount2>[1-3一二两双三])[ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2)|(?:one|two|1|2)[ \t]+of[ \t]+(?:the[ \t]+|these[ \t]+)?)[ \t]*(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
 const STRICT_ONLY_PREFIX_RE = /(?:仅(?:有)?|只(?:有)?|\bonly[ \t]+)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
   /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
-  /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?<!第)(?:两|双)\s*单(?![ \t]*(?:中|里|内|当中|里面|之(?:中|内|间)))|(?<!第)(?:两|双)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)(?![ \t]*(?:中|里|内|当中|里面|之(?:中|内|间)))|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_THREE_RE =
-  /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?<!第)三\s*单(?![ \t]*(?:中|里|内|当中|里面|之(?:中|内|间)))|(?<!第)三\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)(?![ \t]*(?:中|里|内|当中|里面|之(?:中|内|间)))|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const DELIVERABLE_ANAPHORA_TWO_RE =
   /(?<!第)(?:两|双)\s*(?:项|个|份)\s*(?:成果|结果|产出|交付物)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:results?|deliverables?|outputs?)\b/iu;
 const DELIVERABLE_ANAPHORA_THREE_RE =
@@ -77,23 +77,39 @@ const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
 const BARE_PLURAL_THREE_RE = /三者/u;
 const NON_TICKET_PLURAL_NP_RE =
   /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
+const SINGLE_TICKET_COMPOUND_CONTAINS_RE =
+  /(?:包含|包括|含(?:有)?|分为|拆分为|涵盖|由)[^，,。；;]{1,24}?(?:和|与|及|以及|、)|\b(?:includes?|contains?|consists?\s+of)\b[^,;]{1,32}?\band\b/iu;
 const APPOSITIVE_ID_CLAUSE_RE =
   /^(?:具体)?(?:分别)?(?:是|为|即|包括|含|指|系)(?![ \t]*(?:已|未|不|没|通过|完成|交付|失败|驳回))/u;
-const ARTIFACT_GEN_ONLY_RE =
-  /(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|结果|产物|成果|记录|文件|清单|摘要)[^，,。；;]{0,8}?(?:均|都)?(?:已|已经)?(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|就绪)(?![^，,。；;]{0,12}?(?:并|且)?(?:正式)?(?:交付|发布|上线|合入|验收通过|通过验收|核验通过))/u;
+const ARTIFACT_GEN_PHRASE_RE =
+  /(?:(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|结果|产物|记录|文件|清单|摘要)[^，,。；;]{0,8}?(?:均|都)?(?:已|已经)?(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐)|(?:均|都)?(?:已|已经)(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐)(?:了)?[^，,。；;]{0,8}?(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|产物|记录|文件|清单|摘要))/gu;
 const UNBOUNDED_ALL_AFFIRM_RE =
   /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
 
+function parseSmallCount(tok?: string): number {
+  if (!tok) return 0;
+  if (tok === "1" || tok === "一") return 1;
+  if (tok === "2" || tok === "二" || tok === "两" || tok === "双") return 2;
+  if (tok === "3" || tok === "三") return 3;
+  return 0;
+}
+
+/** Strips intermediate artifact-generation phrases (both SVO and OVS word orders) before verdict checks. */
+export function stripArtifactGenPhrases(text: string): string {
+  return text.replace(ARTIFACT_GEN_PHRASE_RE, " ");
+}
+
 /**
  * Returns true when a clause refers to an unspecified proper subset of tickets (e.g. `其中两单已正式交付`,
- * `其中有两单未通过验收`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`
+ * `本批两单中有一单已正式交付`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`
  * and whole-group counts matching `groupLen` (e.g. `本批两单均已正式交付` in a 2-ticket group).
  */
 export function isPartitiveTicketSubsetClause(clause: string, groupLen?: number): boolean {
-  if (!PARTITIVE_TICKET_SUBSET_RE.test(clause)) return false;
+  const m = PARTITIVE_TICKET_SUBSET_RE.exec(clause);
+  if (!m) return false;
   if (groupLen !== undefined && !STRICT_ONLY_PREFIX_RE.test(clause)) {
-    const explicitK = WHOLE_GROUP_TWO_RE.test(clause) ? 2 : WHOLE_GROUP_THREE_RE.test(clause) ? 3 : 0;
-    if (explicitK > 0 && explicitK === groupLen) return false;
+    const subK = parseSmallCount(m.groups?.subCount ?? m.groups?.subCount2);
+    if (subK > 0 && subK === groupLen) return false;
   }
   return true;
 }
@@ -168,7 +184,7 @@ export interface ClauseAttributionResult {
  * Attributes combined-relay sub-clauses to individual tickets with persistent single-ticket internal-plural
  * tracking (`activeTargetHasInternalPlural`), strict cardinality-focused quantifier resolution, and
  * unlocalized partitive veto/partial locks that lift only on non-contradictory explicit per-ticket verdicts
- * (`#190`–`#202` Row 6b).
+ * (`#190`–`#206` Row 6b).
  */
 export function attributeCombinedSubClauses(params: {
   subClauses: ReadonlyArray<{ text: string; sepBefore: string }>;
@@ -209,7 +225,9 @@ export function attributeCombinedSubClauses(params: {
       activeTargets = rawHits;
       lastExplicitHitCount = rawHits.size;
       pendingPartitivePool = undefined;
-      activeTargetHasInternalPlural = NON_TICKET_PLURAL_NP_RE.test(sc.text);
+      activeTargetHasInternalPlural =
+        NON_TICKET_PLURAL_NP_RE.test(sc.text)
+        || (rawHits.size === 1 && SINGLE_TICKET_COMPOUND_CONTAINS_RE.test(sc.text));
       const { veto, affirm } = classifyClause(sc.text, rawHits);
       if (!APPOSITIVE_ID_CLAUSE_RE.test(sc.text)) {
         if (veto) {
@@ -218,7 +236,7 @@ export function attributeCombinedSubClauses(params: {
             partitiveVeto.delete(mid);
             partitivePartial.delete(mid);
           }
-        } else if (affirm && !ARTIFACT_GEN_ONLY_RE.test(sc.text)) {
+        } else if (affirm) {
           for (const mid of rawHits) partitivePartial.delete(mid);
           if (partitiveVeto.size > 0) {
             const contradictingPools = partitiveVetoPools.filter((vPool) =>
@@ -264,7 +282,10 @@ export function attributeCombinedSubClauses(params: {
       return;
     }
     if (activeTargets?.size) {
-      activeTargetHasInternalPlural = activeTargetHasInternalPlural || NON_TICKET_PLURAL_NP_RE.test(sc.text);
+      activeTargetHasInternalPlural =
+        activeTargetHasInternalPlural
+        || NON_TICKET_PLURAL_NP_RE.test(sc.text)
+        || (activeTargets.size === 1 && SINGLE_TICKET_COMPOUND_CONTAINS_RE.test(sc.text));
       appendTo(activeTargets, idx, sc);
     } else if (pendingPartitivePool?.size) {
       applyPartitive(sc.text, pendingPartitivePool);
