@@ -6,17 +6,19 @@ import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
 import { EXTERNAL_AGENT_NODE_CAPABILITIES } from "../packages/env/src/external-agents.js";
 import * as P from "@kulo/protocol";
 import { ActionConfirmationsDoc } from "../packages/hub/src/action-confirmations.js";
-import { AssistantDoc, setQuietHoursInDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { AssistantDoc, createWatchRuleInDoc, setQuietHoursInDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
 import { BackstageBudgetDoc } from "../packages/hub/src/backstage-review.js";
+import { checkBackstageReadyAndAuthorized } from "../packages/hub/src/core/hub-superagent-wiring.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
 import { CONTINUITY_HIGHWATER_FILENAME, GoalConvergenceDoc, readContinuityHighwater, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import { setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
 import { ContentPublicationEntry, KuloUserEntry } from "../packages/hub/src/ui-cards.js";
-import { createGoalInTx, scheduleCheckBackInTx, WorkContinuityDoc } from "../packages/hub/src/work-continuity.js";
-import { executeWorkHandoff, transferWorkAuthorityInTx, WorkHandoffDoc } from "../packages/hub/src/work-handoff.js";
+import { claimCheckBackInTx, createGoalInTx, scheduleCheckBackInTx, WorkContinuityDoc } from "../packages/hub/src/work-continuity.js";
+import { executeWorkHandoff, isMaintenanceRecordDigested, transferWorkAuthorityInTx, WorkHandoffDoc } from "../packages/hub/src/work-handoff.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { allToolResults, collectContextTools, createHubFixture, sendAndWait, textTurn, toolResultText, toolTurn } from "./helpers/hub-harness.js";
 import { useTempDir, waitFor } from "./helpers/temp-env.js";
@@ -74,6 +76,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     await hub.personality.saveRelationship({ expected: rel0.version, content: "# 协作关系\n- 称呼我阿卡，结论先行\n- 旧项目禁忌词暗影计划\n", summary: "偏好与历史词条" });
     await hub.personality.addForgottenTerm("暗影计划");
 
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
     await hub.harness.commit(async (tx) => {
       (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["default"] };
       await setSubconsciousRuntimeModeInTx(tx, "active");
@@ -128,6 +131,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
     const rootCid = Number(hub.rootConversation.id), now = Date.now();
 
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
     await hub.harness.commit(async (tx) => {
       (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["default"] };
       await setSubconsciousRuntimeModeInTx(tx, "active");
@@ -228,7 +232,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     }
 
     let phase: "try_frozen_cb" | "reconfirm_and_wave" | "propose_rel" | "confirm_rel" | "idle" = "idle";
-    let proposalId = "", seenResults = 0, inspectedBoardSchema: Record<string, unknown> | undefined;
+    let proposalId = "", proposalToken = "", proposalPayloadHash = "", seenResults = 0, inspectedBoardSchema: Record<string, unknown> | undefined;
     const toolLog: Record<string, string> = {};
     const fx = await createHubFixture({
       prefix: "kulo-p3-tools-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
@@ -256,10 +260,16 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
               facts_json: JSON.stringify([{ id: "f1", text: "每周发布复盘统一先给三行摘要再附链接", epistemic: "confirmed", sourceKind: "user_entry" }]),
             });
           }
-          const out = JSON.parse(toolResultText(results[0]!)) as { proposal: { id: string; unifiedDiff: string } };
-          proposalId = out.proposal.id; toolLog.relDiff = out.proposal.unifiedDiff; seenResults += results.length; phase = "idle"; return textTurn("已生成预览");
+          const out = JSON.parse(toolResultText(results[0]!)) as { proposal: { id: string; unifiedDiff: string; confirmToken: string; payloadHash: string } };
+          proposalId = out.proposal.id; proposalToken = out.proposal.confirmToken; proposalPayloadHash = out.proposal.payloadHash;
+          toolLog.relDiff = out.proposal.unifiedDiff; seenResults += results.length; phase = "idle"; return textTurn("已生成预览");
         }
-        if (results.length === 0) return toolTurn("kulo_task_board", { action: "confirm_relationship_evolution", proposal_id: proposalId });
+        if (results.length === 0) {
+          return toolTurn("kulo_task_board", {
+            action: "confirm_relationship_evolution", proposal_id: proposalId,
+            confirm_token: proposalToken, expected_payload_hash: proposalPayloadHash,
+          });
+        }
         toolLog.relConfirm = toolResultText(results[0]!); seenResults += results.length; phase = "idle"; return textTurn("已写入 relationship.md");
       },
     });
@@ -449,13 +459,13 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
     const rootCid = Number(hub.rootConversation.id), now = Date.now();
 
-    // (a) Default ungranted (`shadow` + `backgroundModel: "off"`): `handleKuloBackstageWake` makes 0 LLM calls,
+    // (a) Default ungranted (`shadow` + `backgroundModel: "off"`): `handleKuloBackstageWake` makes 0 LLM calls and returns `false` (preserving retryable check_back/wake!),
     // and `executeCoordinatorWake` delegates directly to `assistantProactiveWake.executeWake` before `admitted`!
     expect((await hub.harness.snapshot(SubconsciousTendingDoc, BG))?.mode ?? "shadow").toBe("shadow");
     const ungrantedHandled = await hub._rt.superagent.handleKuloBackstageWake({
       key: "ungranted-ping", summary: "未授权后台试探", at: now, generation: 1, idempotencyKey: "ungranted-ping:1",
     });
-    expect(ungrantedHandled).toBe(true);
+    expect(ungrantedHandled).toBe(false);
     expect(llmCalls).toBe(0);
     const delegateSpy = vi.spyOn(hub.assistantProactiveWake, "executeWake").mockResolvedValueOnce({ status: "skipped" });
     const delegatedOut = await hub._rt.superagent.executeCoordinatorWake({
@@ -468,20 +478,30 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(delegateSpy).toHaveBeenCalledTimes(1);
     delegateSpy.mockRestore();
 
-    // (b) `configure_backstage` rejects automatic turns (403) and grants `subconsciousMode: "active"` ONLY for real foreground root user entry!
+    // (b) `configure_backstage` rejects automatic turns (403), rejects unrelated `"今天天气怎么样？"` (403), rejects enabling `active` without model/cost grant (`409 backstage_model_ungranted`), and grants `subconsciousMode: "active"` ONLY with explicit intent + grant!
     await expect(hub._rt.superagent.handleTool({
       action: "configure_backstage", conversationId: rootCid, automaticTurn: true, subconsciousMode: "active", now,
     })).rejects.toMatchObject({ status: 403 });
-    const cfgUserEid = await hub.harness.commit(async (tx) => {
+    const { weatherEid, cfgUserEid } = await hub.harness.commit(async (tx) => {
       (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["default"] };
-      const e = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
-        data: { kuloContentVersion: 1, text: "开启幕后潜意识主动整理", attachments: [], requestId: "req-cfg-bs", createdAt: now },
-        model: [{ role: "user", content: "开启幕后潜意识主动整理", timestamp: now }],
+      const w = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { kuloContentVersion: 1, text: "今天天气怎么样？", attachments: [], requestId: "req-weather", createdAt: now },
+        model: [{ role: "user", content: "今天天气怎么样？", timestamp: now }],
       });
-      return Number(e.id as EntryId);
+      const e = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { kuloContentVersion: 1, text: "同意授权并开启幕后潜意识主动整理", attachments: [], requestId: "req-cfg-bs", createdAt: now },
+        model: [{ role: "user", content: "同意授权并开启幕后潜意识主动整理", timestamp: now }],
+      });
+      return { weatherEid: Number(w.id as EntryId), cfgUserEid: Number(e.id as EntryId) };
     }, BG);
-    const cfgRes = await hub._rt.superagent.handleTool({
+    await expect(hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: weatherEid, subconsciousMode: "active", subscriptionConsent: "granted", now,
+    })).rejects.toMatchObject({ status: 403 });
+    await expect(hub._rt.superagent.handleTool({
       action: "configure_backstage", conversationId: rootCid, userEntryId: cfgUserEid, subconsciousMode: "active", now,
+    })).rejects.toMatchObject({ status: 409, code: "backstage_model_ungranted" });
+    const cfgRes = await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: cfgUserEid, subconsciousMode: "active", subscriptionConsent: "granted", now,
     }) as { mode: string };
     expect(cfgRes.mode).toBe("active");
 
@@ -571,5 +591,296 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const recAfterIdle = await hub._rt.reconcileOwnerWakes(BG);
     expect(recAfterIdle.dispatched).toContain("preempt-retry-1:1");
     await waitFor(async () => (await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["preempt-retry-1:1:owner:1"]?.status === "dispatched");
+  });
+
+  it("6. R5 Wiring Closure (P2-01, P2-03, P2-04, P2-06 & P3-04 OngoingTasks): blocks ungranted active/drifted subscription, emits online leased notification vs offline deferred without HA voice, re-reads live proactive-preferences.md & purges attach_next, atomically rolls back wake_owner, deduplicates situationKey/replays, and syncs highwater on OngoingTasks.act", async () => {
+    let backstageLlmCalls = 0;
+    let onInferenceHook: (() => Promise<void>) | undefined;
+    let nextVerdict: Record<string, unknown> = {
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "线上支付网关延迟恢复正常，可继续观察切流指标。",
+      whyEvidence: "监控告警解除", whyDelivery: "影响下一步发布节奏",
+    };
+    const fx = await createHubFixture({
+      prefix: "kulo-r5-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: async (req) => {
+        const full = JSON.stringify(req);
+        if (full.includes("无会话零工具幕后审议引擎") || full.includes("isolated zero-tool backstage review engine")) {
+          backstageLlmCalls++;
+          if (onInferenceHook) { const fn = onInferenceHook; onInferenceHook = undefined; await fn(); }
+          return textTurn(JSON.stringify(nextVerdict));
+        }
+        return textTurn("OK");
+      },
+    });
+    const { hub } = fx;
+    vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    const rootCid = Number(hub.rootConversation.id), now = Date.now();
+
+    // --- (1) P2-01: Forcing `mode === "active"` while `backgroundModel === "off"` and ungranted -> `ready === false` & 0 LLM calls;
+    // AND stale `acp:pi` subscriptionGrant after switching to direct `openai/test-model` -> `ready === false` (`backstage_subscription_binding_drifted`) & 1 foreground delegation! ---
+    const claimedGen = await hub.harness.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["default"] };
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      await createGoalInTx(tx, {
+        id: "goal-oneshot-p204", topicId: "root", conversationId: rootCid,
+        userWords: "一次性复查恢复校验", assistantDistillation: "一次性复查恢复校验", stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      const cb0 = await scheduleCheckBackInTx(tx, {
+        id: "cb-oneshot-p204", goalId: "goal-oneshot-p204", topicId: "root", conversationId: rootCid,
+        title: "一次性复查", dueAt: now + 60_000, stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      const claimed = await claimCheckBackInTx(tx, { id: "cb-oneshot-p204", expectedGeneration: cb0.generation, claimant: "timer", now: now + 60_001 });
+      return claimed.claimed ? claimed.record.generation : 0;
+    }, BG);
+    expect(claimedGen).toBeGreaterThan(0);
+    const activeNoGrant = await checkBackstageReadyAndAuthorized({ harness: hub.harness, ambientModel: hub.ambientModel, defaultProviderId: "openai" });
+    expect(activeNoGrant.ready).toBe(false);
+    const oneShotCbEvent = {
+      key: `checkback:cb-oneshot-p204:${claimedGen}`, summary: "一次性复查唤醒", at: now, generation: 1, idempotencyKey: `checkback:cb-oneshot-p204:${claimedGen}:1`,
+    };
+    expect(await hub._rt.superagent.handleKuloBackstageWake(oneShotCbEvent)).toBe(false);
+    expect(backstageLlmCalls).toBe(0);
+    expect(isMaintenanceRecordDigested(await hub.harness.snapshot(WorkHandoffDoc, BG), oneShotCbEvent.idempotencyKey)).toBe(false);
+
+    // Seed stale `acp:pi` subscriptionGrant while main model is direct `openai / test-model` in `shadow` mode
+    await hub.harness.commit(async (tx) => {
+      await setSubconsciousRuntimeModeInTx(tx, "shadow");
+      const b = await tx.doc(BackstageBudgetDoc);
+      b.subscriptionGrant = { consent: "granted", providerId: "acp:pi", modelId: "pi-pro", clientId: "pi-local", bindingKey: "acp:pi:pi-local:pi-pro", revision: 1, updatedAt: now };
+      const s = await tx.doc(KuloSettingsDoc);
+      s.model.defaultProvider = "openai"; s.model.defaultModel = "test-model";
+    }, BG);
+    const driftedAuth = await checkBackstageReadyAndAuthorized({ harness: hub.harness, ambientModel: hub.ambientModel, defaultProviderId: "openai" });
+    expect(driftedAuth.ready).toBe(false);
+    expect(driftedAuth.reason).toBe("backstage_subscription_binding_drifted");
+    const fgSpy = vi.spyOn(hub.assistantProactiveWake, "executeWake").mockResolvedValueOnce({ status: "skipped" });
+    const driftedWakeOut = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:drifted-sub"), situationKey: "sit:drifted-sub", title: "t", summary: "s",
+      matchedRules: [], isCritical: false, priorUpdatedAt: 0,
+      digest: { id: 1, createdAt: now, appId: "lark:default", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "s", eventIds: [], situationKey: "sit:drifted-sub" },
+      events: [],
+    });
+    expect(driftedWakeOut.status).toBe("skipped");
+    expect(fgSpy).toHaveBeenCalledTimes(1);
+    expect(backstageLlmCalls).toBe(0);
+    fgSpy.mockRestore();
+
+    // Now configure authorized background model + active mode -> previously blocked `oneShotCbEvent` retries and completes (`P2-04`)!
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(BackstageBudgetDoc)).subscriptionGrant = undefined;
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+    }, BG);
+    nextVerdict = { outcome: "silent_decided", disposition: "record", whyEvidence: "复查指标平稳", whyDelivery: "静默记录" };
+    expect(await hub._rt.superagent.handleKuloBackstageWake(oneShotCbEvent)).toBe(true);
+    expect(isMaintenanceRecordDigested(await hub.harness.snapshot(WorkHandoffDoc, BG), oneShotCbEvent.idempotencyKey)).toBe(true);
+
+    // --- (2) P2-03: Online continuous watch rule publishes 1 entry + emits 1 notification (`notifiedAt` set, `status: "woken"`);
+    // Offline compensation (`0` UI subscribers) NEVER sets `notifiedAt` and returns `{ status: "skipped" }` (0 HA voice)! ---
+    let watchRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      watchRule = createWatchRuleInDoc(await tx.doc(AssistantDoc), {
+        label: "盯支付网关恢复", mode: "continuous", apps: ["lark"], keywords: ["支付网关"], targetTopicId: "root",
+      }, now);
+    }, BG);
+
+    const mkWatchWake = async (tag: string, sitKey: string, rules: P.AssistantWatchRule[] = [watchRule], withReceipt = true) => {
+      const b = await hub.assistantLedger.ingestBatch("local", {
+        batchId: `b-${tag}`, streamId: "s", sourceEpoch: "ep", driverId: "lark-cli",
+        events: [{ nativeEventId: `ne-${tag}`, eventVersion: "1", appId: "lark:default", appLabel: "飞书", title: "网关监控群", body: "支付网关延迟恢复正常", occurredAt: now }],
+      }, (s) => s, now);
+      const ev = b.inserted[0]!;
+      return {
+        ev,
+        wake: {
+          situationId: situationIdFromKey(sitKey), situationKey: sitKey, title: "网关监控群", summary: "支付网关延迟恢复正常",
+          matchedRules: rules, isCritical: false, requested: rules.length > 0, priorUpdatedAt: 0,
+          ...(withReceipt ? { receiptKeys: [`rk-${tag}`] } : {}),
+          digest: { id: 20, createdAt: now, appId: "lark:default", appLabel: "飞书", category: "work" as const, disposition: "notify_brain" as const, urgency: "normal" as const, digest: "支付网关延迟恢复正常", eventIds: [ev.id], situationKey: sitKey },
+          events: [ev],
+        },
+      };
+    };
+
+    const emittedNotifs: unknown[] = [];
+    const cardAlertNotifs = () => emittedNotifs.filter((n) => (n as { kind?: unknown }).kind === "assistant_alert");
+    const emitAlertSpy = vi.spyOn(hub.assistantProactiveWake, "emitCardAlertNotification");
+    const unsubUi = hub.subscribe({ onNotification: (ev) => emittedNotifs.push(ev) });
+    nextVerdict = {
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "线上支付网关延迟已恢复正常，持续监控规则命中提醒。",
+      whyEvidence: "飞书监控群确认恢复", whyDelivery: "命中持续盯盘规则",
+    };
+    const pubsBeforeOnline = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    const onlineHit = await mkWatchWake("online-watch", "sit:watch-online", [watchRule]);
+    const outOnline = await hub._rt.superagent.executeCoordinatorWake(onlineHit.wake);
+    expect(outOnline.status).toBe("woken");
+    expect(emitAlertSpy).toHaveBeenCalledTimes(1);
+    expect(cardAlertNotifs()).toHaveLength(1);
+    const pubsAfterOnline = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    expect(pubsAfterOnline).toBe(pubsBeforeOnline + 1);
+    const onlineRec = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:watch-online");
+    expect(onlineRec?.deliveryStatus).toBe("published");
+    expect(onlineRec?.notifiedAt).toBeTypeOf("number");
+    expect(onlineRec?.notificationPending).toBeUndefined();
+
+    // Go offline (`unsubUi()` -> 0 listeners -> `canEmitNotification() === false`) and simulate foreground preemption (`uncertain`) compensation:
+    unsubUi();
+    const busySpy = vi.spyOn(hub._rt.superagent.backstageHost, "isForegroundBusy").mockReturnValue(true);
+    const offlineComp = await mkWatchWake("offline-comp", "sit:watch-offline", [watchRule]);
+    const outOfflineComp = await hub._rt.superagent.executeCoordinatorWake(offlineComp.wake);
+    busySpy.mockReturnValue(false);
+    expect(outOfflineComp.status).toBe("skipped");
+    expect(emitAlertSpy).toHaveBeenCalledTimes(1);
+    expect(cardAlertNotifs()).toHaveLength(1);
+    const offlineRec = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:watch-offline");
+    expect(offlineRec?.notificationPending).toBe(true);
+    expect(offlineRec?.notifiedAt).toBeUndefined();
+
+    // Mid-inference `proactive-preferences.md` edit enabling quiet window defers requested delivery (`deliveryStatus === "deferred"`, 0 publications)!
+    const prefsRead0 = await hub.identityFiles.read("proactive-preferences.md");
+    const midQuietWake = await mkWatchWake("mid-quiet-prefs", "sit:mid-quiet-prefs", [watchRule]);
+    onInferenceHook = async () => {
+      const cur = await hub.identityFiles.read("proactive-preferences.md");
+      await hub.identityFiles.saveProactivePreferences({
+        expected: cur.version, content: "# 主动提醒偏好\n- 每天 00:00-23:59 免打扰静默，所有非紧急提醒延后汇总\n", summary: "开启免打扰静默",
+      });
+    };
+    const pubsBeforeMidQuiet = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    const outMidQuiet = await hub._rt.superagent.executeCoordinatorWake(midQuietWake.wake);
+    expect(outMidQuiet.status).toBe("skipped");
+    expect((await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is)).toHaveLength(pubsBeforeMidQuiet);
+    const midQuietRec = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:mid-quiet-prefs");
+    expect(midQuietRec?.deliveryStatus).toBe("deferred");
+    // Clear quiet preference file back to non-quiet
+    const curPrefs = await hub.identityFiles.read("proactive-preferences.md");
+    await hub.identityFiles.saveProactivePreferences({
+      expected: curPrefs.version, content: prefsRead0.exists ? prefsRead0.content : "# 主动提醒偏好\n- 常规工作时间正常提醒\n", summary: "恢复提醒",
+    });
+
+    // Mid-inference `forgetEvents` when model returns `attach_next` purges `attachNext` (`0` leaked items)!
+    nextVerdict = { outcome: "prepared", disposition: "attach_next", draftText: "绝密撤回事项：下周架构合并草案", whyEvidence: "相关", whyDelivery: "顺带提及" };
+    const revokeAttach = await mkWatchWake("revoke-attach", "sit:revoke-attach", []);
+    onInferenceHook = async () => {
+      await hub.assistantLedger.deleteEvents([revokeAttach.ev.id]);
+      await hub.harness.commit((tx) => cancelProactiveDeliveriesForDeletedEventsInTx(tx, { eventIds: [revokeAttach.ev.id], now: Date.now() }), BG);
+    };
+    const outRevokeAttach = await hub._rt.superagent.executeCoordinatorWake(revokeAttach.wake);
+    expect(outRevokeAttach.status).toBe("skipped");
+    const leakedAttach = ((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? []).filter((x) => x.summary.includes("绝密撤回事项"));
+    expect(leakedAttach).toHaveLength(0);
+
+    // --- (3) P2-04: Cross-member `wake_owner` atomic commit rollback resets `reviewTasks` to `retry_pending` & unconsumes fingerprint so retry dispatches! ---
+    const coderConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const coderCid = Number(coderConv.id);
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics!["topic-p204"] = { id: "topic-p204", conversationId: coderCid, title: "Coder P204", collaboration: { kind: "direct", members: ["coder"], revision: 1 }, createdAt: now, updatedAt: now };
+      st.conversationToTopic[String(coderCid)] = "topic-p204";
+      st.workspaceAgents ??= {};
+      st.workspaceAgents.coder = { id: "coder", name: "Coder", topicId: "topic-p204", instructions: "", memory: "", revision: 1, assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" } };
+      await createGoalInTx(tx, { id: "goal-p204-atom", topicId: "topic-p204", conversationId: coderCid, owner: "coder", supervisors: ["kulo"], userWords: "原子唤醒校验", assistantDistillation: "原子唤醒校验", stopCondition: "完成", deliveryTarget: "topic-p204", now });
+    }, BG);
+
+    nextVerdict = { outcome: "prepared", disposition: "wake_owner", whyEvidence: "需唤醒 Coder", whyDelivery: "转发负责人" };
+    const atomicEv = {
+      key: "atom-fwd-1", targetKey: "goal:goal-p204-atom", targetKind: "goal" as const,
+      priority: true, summary: "请转发唤醒 Coder", at: now + 500, generation: 1, idempotencyKey: "atom-fwd-1:1",
+    };
+    const origCommit = hub.harness.commit.bind(hub.harness);
+    let injectedHandoffAbort = false;
+    const commitSpy = vi.spyOn(hub.harness, "commit").mockImplementation((async (fn: Parameters<typeof origCommit>[0], ctxArg?: Parameters<typeof origCommit>[1]) => {
+      return origCommit(async (tx) => {
+        const res = await fn(tx);
+        if (!injectedHandoffAbort && res && typeof res === "object" && (res as { kind?: unknown }).kind === "forwarded_owner_wake") {
+          injectedHandoffAbort = true;
+          throw new Error("simulated_atomic_wake_owner_rollback");
+        }
+        return res;
+      }, ctxArg);
+    }) as typeof hub.harness.commit);
+
+    await expect(hub._rt.superagent.handleKuloBackstageWake(atomicEv)).rejects.toThrow("simulated_atomic_wake_owner_rollback");
+    commitSpy.mockRestore();
+    const budgetAfterRollback = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+    expect(budgetAfterRollback?.reviewTasks?.["backstage-wake:atom-fwd-1:1"]?.status).toBe("retry_pending");
+    expect(budgetAfterRollback?.lastInputFingerprints?.["backstage-wake:atom-fwd-1:1"]).toBeUndefined();
+    expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["atom-fwd-1:1:owner:1"]).toBeUndefined();
+
+    // Retry immediately succeeds, re-runs without being skipped by a leaked fingerprint, and commits child `wake_owner` + parent `record` atomically!
+    expect(await hub._rt.superagent.handleKuloBackstageWake(atomicEv)).toBe(true);
+    expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["atom-fwd-1:1:owner:1"]).toBeDefined();
+
+    // --- (4) P2-06: Same `situationKey` across 2 distinct unrequested events suppresses the 2nd via `novel_info` (1 pub, 1 quota);
+    // AND replaying the exact same event without `receiptKeys` returns `{ status: "deduplicated" }`! ---
+    const unsubUi2 = hub.subscribe({ onNotification: (ev) => emittedNotifs.push(ev) });
+    nextVerdict = {
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "观察到构建缓存命中率下降，建议清理过期镜像缓存。",
+      whyEvidence: "构建耗时增加", whyDelivery: "建议清理缓存",
+    };
+    const pubsBeforeUnreq = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    const unreq1 = await mkWatchWake("unreq-dup-1", "sit:unreq-same-key", [], true);
+    const unreq2 = await mkWatchWake("unreq-dup-2", "sit:unreq-same-key", [], true);
+    const outUnreq1 = await hub._rt.superagent.executeCoordinatorWake(unreq1.wake);
+    const outUnreq2 = await hub._rt.superagent.executeCoordinatorWake(unreq2.wake);
+    expect(outUnreq1.status).toBe("woken");
+    expect(outUnreq2.status).toBe("skipped");
+    const pubsAfterUnreq = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    expect(pubsAfterUnreq).toBe(pubsBeforeUnreq + 1);
+    const quotaBuckets = Object.values((await hub.harness.snapshot(SubconsciousTendingDoc, BG))?.dailyQuota ?? {});
+    expect(quotaBuckets[0]?.normalCount).toBe(1);
+
+    // Same event replayed without `receiptKeys` -> `{ status: "deduplicated" }` with 0 extra LLM calls & 0 extra publications!
+    const callsBeforeReplay = backstageLlmCalls;
+    const replayNoReceipts = { ...unreq1.wake, receiptKeys: undefined };
+    const outReplay = await hub._rt.superagent.executeCoordinatorWake(replayNoReceipts);
+    expect(outReplay.status).toBe("deduplicated");
+    expect(backstageLlmCalls).toBe(callsBeforeReplay);
+    unsubUi2();
+
+    // --- (5) P3-04: `OngoingTasks.act` cancelling a `check_back` automatically advances `continuity-highwater.json`, and restoring pre-cancel backup freezes! ---
+    const otStateDir = useTempDir("kulo-r5-ot-state-"), otWsDir = useTempDir("kulo-r5-ot-ws-"), otIdDir = useTempDir("kulo-r5-ot-id-");
+    const otSnap = path.join(useTempDir("kulo-r5-ot-snap-"), "ot-backup.sqlite");
+    const hubOt1 = await openTestHub({
+      config: { stateDir: otStateDir, mainWorkspaceDir: otWsDir, identityDir: otIdDir, enableLocalEnv: false, model: { defaultProvider: "openai", defaultModel: "test-model", apiKey: "" } },
+    });
+    const otCid = Number(hubOt1.rootConversation.id);
+    await hubOt1.harness.commit(async (tx) => {
+      await createGoalInTx(tx, { id: "goal-ot-hw", topicId: "root", conversationId: otCid, userWords: "盯任务面板取消高水位", assistantDistillation: "盯任务面板取消高水位", stopCondition: "完成", deliveryTarget: "root", now });
+      await scheduleCheckBackInTx(tx, { id: "cb-ot-hw", goalId: "goal-ot-hw", topicId: "root", conversationId: otCid, title: "面板待取消复查", dueAt: now + 3_600_000, stopCondition: "完成", deliveryTarget: "root", now });
+    }, BG);
+    await waitFor(async () => readContinuityHighwater(otStateDir).maxEpoch > 0);
+    const hwBeforeAct = readContinuityHighwater(otStateDir);
+    await hubOt1.close(BG);
+    fs.copyFileSync(path.join(otStateDir, "kulo.sqlite"), otSnap);
+
+    const hubOt2 = await openTestHub({
+      config: { stateDir: otStateDir, mainWorkspaceDir: otWsDir, identityDir: otIdDir, enableLocalEnv: false, model: { defaultProvider: "openai", defaultModel: "test-model", apiKey: "" } },
+    });
+    const cbTask = (await hubOt2.ongoingTasks.list()).tasks.find((t) => t.sourceId === "cb-ot-hw")!;
+    expect(cbTask).toBeDefined();
+    await hubOt2.ongoingTasks.act({ id: cbTask.id, version: cbTask.version, action: "cancel" });
+    const hwAfterAct = readContinuityHighwater(otStateDir);
+    expect(hwAfterAct.maxEpoch).toBeGreaterThan(hwBeforeAct.maxEpoch);
+    expect(hwAfterAct.lastStateDigest).not.toBe(hwBeforeAct.lastStateDigest);
+    await hubOt2.close(BG);
+
+    fs.rmSync(path.join(otStateDir, "kulo.sqlite-wal"), { force: true });
+    fs.rmSync(path.join(otStateDir, "kulo.sqlite-shm"), { force: true });
+    fs.copyFileSync(otSnap, path.join(otStateDir, "kulo.sqlite"));
+    const hubOt3 = await openTestHub({
+      config: { stateDir: otStateDir, mainWorkspaceDir: otWsDir, identityDir: otIdDir, enableLocalEnv: false, model: { defaultProvider: "openai", defaultModel: "test-model", apiKey: "" } },
+    });
+    try {
+      const contRestored = await hubOt3.harness.snapshot(WorkContinuityDoc, BG);
+      expect(contRestored?.goals["goal-ot-hw"]?.status).toBe("paused");
+      expect(contRestored?.checkBacks["cb-ot-hw"]?.status).toBe("paused");
+      expect((contRestored?.checkBacks["cb-ot-hw"] as { backupFrozen?: boolean } | undefined)?.backupFrozen).toBe(true);
+      expect(hubOt3._rt.checkBackRuntime.armedTimerCount).toBe(0);
+    } finally {
+      await hubOt3.close(BG);
+    }
   });
 });

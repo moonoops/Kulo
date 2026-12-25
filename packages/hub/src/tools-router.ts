@@ -713,8 +713,8 @@ export function createOrchestratorToolsExtension(
       facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
       proposed_content: optStr("Optional full markdown for propose_relationship_evolution."),
       proposal_id: optStr("Proposal ID for confirm_relationship_evolution."),
-      expected_payload_hash: optStr("Optional expected payloadHash for confirm_relationship_evolution."),
-      confirm_token: optStr("Optional one-time confirmToken for confirm_relationship_evolution."),
+      expected_payload_hash: optStr("Required expected payloadHash for confirm_relationship_evolution."),
+      confirm_token: optStr("Required one-time confirmToken for confirm_relationship_evolution."),
     }),
     execute: async (a, api, ctx) => {
       const cid = Number(api.conversationId);
@@ -724,6 +724,9 @@ export function createOrchestratorToolsExtension(
         || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
       ) {
         if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
+        if (a.action === "confirm_relationship_evolution" && (!a.proposal_id?.trim() || !a.confirm_token?.trim() || !a.expected_payload_hash?.trim())) {
+          throw new KuloHttpError(403, "relationship_confirm_credentials_required", "confirm_relationship_evolution 必须提供非空 proposal_id、confirm_token 与 expected_payload_hash。");
+        }
         const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
         const parseJsonField = <T>(raw: string | undefined, label: string): T | undefined => {
           if (!raw?.trim()) return undefined;
