@@ -28,6 +28,7 @@ export default function (pi) {
     const thinkingLevel = ctx.thinkingLevel;
     const q = JSON.parse(await ctx.ui.input(JSON.stringify({ modelId, thinkingLevel })));
     if (modelId !== q.modelId || thinkingLevel !== q.thinkingLevel ||
+        (q.purpose !== undefined && q.purpose !== "kulo_review" && q.purpose !== "backstage_review") ||
         (q.images?.length && !model.input?.includes("image"))) throw Error();
     const content = q.images?.length ? [
       ...(q.userContent ? [{ type: "text", text: q.userContent }] : []),
@@ -55,7 +56,10 @@ export default function (pi) {
 `;
 
 export async function completePi(req: CompletionRequest, host: CompletionHost): Promise<CompletionResponse> {
-  const { modelId, thinkingLevel, systemPrompt, userContent, maxTokens, images } = req;
+  const { modelId, thinkingLevel, systemPrompt, userContent, maxTokens, images, purpose } = req;
+  if (purpose !== undefined && purpose !== "kulo_review" && purpose !== "backstage_review") {
+    throw new Error("Invalid Pi completion purpose");
+  }
   const model = parsePiModelRef(modelId);
   if (!model || model.provider.startsWith("-") || model.modelId.startsWith("-")) throw new Error("Invalid Pi model");
   const run = preparePiRunDir({ stateDir: host.stateDir, mode: "probe" });
@@ -85,7 +89,7 @@ export async function completePi(req: CompletionRequest, host: CompletionHost): 
         if (host.signal.aborted) return fail();
         clearTimeout(timer);
         sent = true;
-        const value = JSON.stringify({ modelId, thinkingLevel, systemPrompt, userContent, maxTokens, images });
+        const value = JSON.stringify({ modelId, thinkingLevel, systemPrompt, userContent, maxTokens, images, purpose });
         pipe.write(JSON.stringify({ type: "extension_ui_response", id, value }) + "\n");
         return;
       }

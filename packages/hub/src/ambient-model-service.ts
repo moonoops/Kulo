@@ -28,6 +28,7 @@ interface AmbientModelConfigSlice {
 }
 export interface CompleteZeroToolMultimodalJsonImage { data: string; mimeType: "image/jpeg" | "image/png" | "image/webp"; }
 interface ZeroToolOptions {
+  purpose?: P.ExternalModelCompletionPurpose;
   thinkingLevel?: P.ThinkingEffort;
   onModelResolved?: (version: string) => void;
   beforeSend?: () => Promise<void>;
@@ -244,8 +245,8 @@ export class AmbientModelService {
     return "model" in res ? res.model : undefined;
   }
 
-  requireInstalled(brain: P.MainBrainConfig) {
-    const { destination, key } = resolveInstalled(this.#h.installed, brain);
+  requireInstalled(brain: P.MainBrainConfig, purpose?: P.ExternalModelCompletionPurpose) {
+    const { destination, key } = resolveInstalled(this.#h.installed, brain, purpose);
     return { destination, key };
   }
 
@@ -533,10 +534,11 @@ export class AmbientModelService {
     await input.beforeSend?.();
     if (health && !health.canUseCloud()) throw codedError("ambient_cloud_fallback_disallowed");
     input.onModelResolved?.(`${brain.provider}/${brain.modelId}`);
-    const extra = brain.provider === "acp:pi" && brain.thinkingLevel !== "off" ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
+    const extra = (brain.provider === "acp:pi" || input.purpose === "backstage_review") && brain.thinkingLevel !== "off"
+      ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
     const result = await completeInstalledModel(this.#h.installed, brain, key, {
       systemPrompt: input.systemPrompt, userContent: this.#h.redact(input.userContent),
-      maxTokens: (input.maxTokens ?? 1200) + extra, images: input.images,
+      maxTokens: (input.maxTokens ?? 1200) + extra, images: input.images, purpose: input.purpose,
     }, input.signal);
     input.onUsage?.(result.tokens, result.costUSD);
     await this.#recordUsage(brain.provider, result.modelId, { totalTokens: result.tokens });
@@ -599,7 +601,8 @@ export class AmbientModelService {
       model = mapped;
     }
     const effort = selection?.thinkingLevel ?? resolveZeroToolThinkingLevel(model, this.#h.models);
-    const needsHeadroom = effort !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages" && !input.onUsage);
+    const needsHeadroom = effort !== "off"
+      || (Boolean(model.reasoning) && model.api !== "anthropic-messages" && (!input.onUsage || input.purpose === "backstage_review"));
     const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
     const msg = await this.#h.models.completeSimple(model, {
       systemPrompt: input.systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],

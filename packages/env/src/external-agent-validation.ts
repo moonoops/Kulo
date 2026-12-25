@@ -93,7 +93,7 @@ const completionImage = H({
 const completionRequest = req({
   binding: H({ kind: E("pi antigravity"), envId: isSafeId, executable: O(absClean(8192)), version: O(C(200)), verifiedAt: I(1) }, true),
   modelId: P.isExactModelId, thinkingLevel: C(64), systemPrompt: noNull(64_000), userContent: noNull(256_000, 0),
-  maxTokens: I(1, 65_536), images: O(L(5, completionImage)),
+  maxTokens: I(1, 65_536), images: O(L(5, completionImage)), purpose: O(E("kulo_review backstage_review")),
 });
 const REQ_SPECS: Record<string, R.Pred> = {
   model_complete: v => isObj(v) && completionRequest(v) &&
