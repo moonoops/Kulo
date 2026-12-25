@@ -55,10 +55,16 @@ export function resolveSteerDirectStopReason(t: Readonly<TicketRecord>, linked: 
 }
 
 export async function admitTicketStopInTx(
-  tx: Tx, p: { ticketId: string; reason: string | undefined; commandId?: string; intent?: DeliveryIntent; deleteSchedule?: boolean },
+  tx: Tx,
+  p: {
+    ticketId: string; reason: string | undefined; commandId?: string; intent?: DeliveryIntent; deleteSchedule?: boolean;
+    authorizeInTx?: (tx: Tx, ticket: Readonly<TicketRecord>) => Promise<void>;
+  },
 ): Promise<AdmittedTicketStop> {
   const st = await tx.doc(S.KuloStateDoc);
-  const t = st.tickets[p.ticketId]!;
+  const t = st.tickets[p.ticketId];
+  if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
+  if (p.authorizeInTx) await p.authorizeInTx(tx, t);
   const previousEpoch = t.runEpoch;
   const prevTaskId = t.activeTaskId;
   const priorWaitingCardId = t.waiting?.cardId;

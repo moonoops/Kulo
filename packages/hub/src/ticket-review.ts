@@ -77,6 +77,21 @@ export function ticketResultReview(scope: TicketReviewScope, t: Ticket): P.Ticke
 
 export const pendingTicketResult = (t: Ticket) => ticketResultDelivery(t) === "pending";
 
+export async function assertTicketStopAuthorityInTx(
+  tx: Pick<Tx, "doc">, expected: Ticket | string, callerConversationId?: number,
+): Promise<void> {
+  if (callerConversationId === undefined) return;
+  const scope = await ticketReviewScope(tx);
+  const t = typeof expected === "string" ? scope.state.tickets[expected] : (scope.state.tickets[expected.id] ?? expected);
+  if (!t) throw new ProjectError(404, "ticket_not_found", "任务不存在。");
+  const ctrl = await resolveTicketControlConversationInTx(tx, scope.state, t);
+  if (ctrl.effectiveConversationId !== callerConversationId
+      || (ctrl.transferredOwner && !ctrl.grantValid)
+      || (!ctrl.transferredOwner && originStatus(scope, t) !== "active")) {
+    throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
+  }
+}
+
 export async function assertTicketOperationInTx(
   tx: Pick<Tx, "doc">, expected: Ticket | string, originConversationId?: number,
 ) {
@@ -89,6 +104,7 @@ export async function assertTicketOperationInTx(
     : undefined;
   if ((typeof expected !== "string" && (!matchesWorkerRelayRun(t, expected) || expected.finalRelay?.key !== t.finalRelay?.key))
     || (originConversationId !== undefined && ctrl?.effectiveConversationId !== originConversationId)
+    || (ctrl?.transferredOwner && !ctrl.grantValid)
     || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
     throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
   }
