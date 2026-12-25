@@ -38,7 +38,7 @@ import { KuloMediaJobs } from "../media-jobs.js";
 import {
   NATIVE_INLINE_MEDIA_MAX_BYTES, resolveModelInputModalities, resolveNativeAudioTransport, unwrapThinkingModelId,
 } from "../model-native-media.js";
-import { KuloPersonality } from "../personality.js";
+import { KuloPersonality, relationshipForModel } from "../personality.js";
 import { capturePreferences, preferenceInstruction, preferenceMarkdown } from "../memory-preferences.js";
 import { KuloProjects } from "../projects.js";
 import type { KuloProviderManager } from "../providers.js";
@@ -76,7 +76,8 @@ import { persistVoiceFact } from "../voice-facts.js";
 import { conversationAcceptsVoiceImage, delegateVoiceRequest } from "../voice-delegation.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createHubAssistantAssembly } from "./hub-assistant-wiring.js";
-import type { ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
+import { mutateProactivePreferencesWithRevision, WorkContinuityDoc } from "../work-continuity.js";
+import type { KuloBackstageWakeEvent, ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
 import { handleExternalAgentPermission } from "./hub-confirmations.js";
@@ -110,6 +111,7 @@ export interface HubInternals {
   runtimeGates: HubRuntimeGates; closeHealthBridge: () => Promise<void>;
   checkBackRuntime: CheckBackRuntime;
   reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
+  setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => void | Promise<void>) | undefined) => void;
   androidNotifications: KuloAndroidNotifications;
   capAssembly?: HubCapabilityAssembly;
   watchdog: HubWatchdog; failureRecovery: HubFailureRecovery; projection: HubMessageProjection;
@@ -222,7 +224,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   } = createHubAssistantAssembly({
     rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit, hasNotificationListeners,
     lazy: {
@@ -700,6 +702,32 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       workspaceSnapshot: () => rt.getAssistantWorkspace(),
       assistantDocSnapshot: (ctx = BG) => harness.snapshot(AssistantDoc, ctx),
       service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
+      readProactivePreferences: async (projectId) => {
+        const [data, contSnap, terms] = await Promise.all([
+          identityFiles.read("proactive-preferences.md"),
+          harness.snapshot(WorkContinuityDoc, BG),
+          personality.getForgottenTerms(projectId, "relationship"),
+        ]);
+        return {
+          file: data.file,
+          exists: data.exists,
+          version: data.version,
+          lastBackupId: data.lastBackup?.backupId ?? null,
+          lastBackup: null,
+          proactivePreferencesRevision: contSnap?.proactivePreferencesRevision ?? 0,
+          content: relationshipForModel(data.content, terms),
+        };
+      },
+      writeProactivePreferences: async (req) => {
+        const saved = await mutateProactivePreferencesWithRevision(harness, identityFiles, req, BG);
+        return {
+          file: saved.file,
+          version: saved.version,
+          backupId: saved.backupId,
+          unchanged: saved.unchanged,
+          proactivePreferencesRevision: saved.proactivePreferencesRevision,
+        };
+      },
       redact: redactAsst,
     },
     onLiveChange: (tid) => topics.refreshTopicLive(tid), redact,
@@ -724,7 +752,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
   });
   Object.assign(_rt, {
-    runtimeGates, closeHealthBridge, checkBackRuntime, reconcileOwnerWakes, androidNotifications, capAssembly, watchdog, failureRecovery,
+    runtimeGates, closeHealthBridge, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
     externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst),

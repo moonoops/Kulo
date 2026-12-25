@@ -35,7 +35,7 @@ import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
 import { WorkContinuityDoc } from "../work-continuity.js";
 import {
-  executeWorkHandoff, reconcilePendingOwnerWakes,
+  ensureWorkHandoffState, executeWorkHandoff, MAX_MAINTENANCE_LOG, reconcilePendingOwnerWakes, WorkHandoffDoc,
   type KuloBackstageWakeEvent, type MemberImmediateWakeInstruction, type ReconcilePendingOwnerWakesResult,
 } from "../work-handoff.js";
 import { executeAssistantPendingAction } from "./hub-confirmations.js";
@@ -92,6 +92,7 @@ export interface HubAssistantAssembly {
   assistantWatchRules: AssistantWatchRuleHost;
   checkBackRuntime: CheckBackRuntime;
   reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
+  setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => void | Promise<void>) | undefined) => void;
   closeHealthBridge: () => Promise<void>;
 }
 
@@ -353,23 +354,54 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     });
   };
 
+  let backstageWakeHandler: ((ev: KuloBackstageWakeEvent) => void | Promise<void>) | undefined;
+  const setBackstageWakeHandler = (handler: ((ev: KuloBackstageWakeEvent) => void | Promise<void>) | undefined) => {
+    backstageWakeHandler = handler;
+  };
+
+  // Decision 2-A (§4.2): Kulo-owned `wake_owner` ONLY triggers isolated backstage review / internal bookkeeping
+  // and MUST NEVER write entries or submit automatic turns into the foreground `"root"` conversation.
   const onKuloBackstageWake = async (ev: KuloBackstageWakeEvent): Promise<void> => {
-    const digest = createHash("sha256").update(`${ev.key}:${ev.fromAgentId}:${ev.summary}`).digest("hex").slice(0, 16);
-    await dispatchOwnerWakeToTopic(
-      "root",
-      `kulo:owner-wake:${digest}`,
-      `[KULO_BACKSTAGE_WAKE]\n${P.escapeUntrustedText(redactAsst(ev.summary))}`,
-      { eventKind: "work_owner_wake", wakeKey: ev.key, ownerId: "kulo", fromAgentId: ev.fromAgentId, priority: ev.priority, createdAt: ev.at },
-    );
+    if (backstageWakeHandler) {
+      await backstageWakeHandler(ev);
+      return;
+    }
+    const idemp = ev.idempotencyKey ?? `${ev.key}:${ev.generation ?? 1}`;
+    const entryId = `backstage-wake:${idemp}`;
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(WorkHandoffDoc);
+      ensureWorkHandoffState(doc);
+      const entry = {
+        id: entryId,
+        key: idemp,
+        summary: redactAsst(ev.summary).slice(0, 800),
+        disposition: "record" as const,
+        at: ev.at,
+      };
+      doc.maintenanceLog = [...doc.maintenanceLog.filter((e) => e.id !== entryId), entry].slice(-MAX_MAINTENANCE_LOG);
+    }, BG);
   };
 
   const onMemberImmediateWake = async (inst: MemberImmediateWakeInstruction): Promise<void> => {
-    const digest = createHash("sha256").update(`${inst.targetAgentId}:${inst.topicId}:${inst.authEpoch}:${inst.summary}`).digest("hex").slice(0, 16);
+    if (!inst.topicId || inst.topicId === "root") return;
+    const idemp = inst.idempotencyKey ?? `${inst.key ?? "wake"}:${inst.generation ?? 1}`;
+    const digest = createHash("sha256")
+      .update(`${idemp}\0${inst.targetAgentId}\0${inst.topicId}\0${inst.authEpoch}`)
+      .digest("hex")
+      .slice(0, 24);
     await dispatchOwnerWakeToTopic(
       inst.topicId,
       `kulo:member-wake:${digest}`,
       `[KULO_MEMBER_WAKE]\n${P.escapeUntrustedText(redactAsst(inst.summary))}`,
-      { eventKind: "work_member_wake", ownerId: inst.targetAgentId, fromAgentId: inst.fromAgentId, priority: true, authEpoch: inst.authEpoch, createdAt: Date.now() },
+      {
+        eventKind: "work_member_wake",
+        idempotencyKey: idemp,
+        ownerId: inst.targetAgentId,
+        fromAgentId: inst.fromAgentId,
+        priority: true,
+        authEpoch: inst.authEpoch,
+        createdAt: Date.now(),
+      },
     );
   };
 
@@ -425,6 +457,6 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   return {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   };
 }

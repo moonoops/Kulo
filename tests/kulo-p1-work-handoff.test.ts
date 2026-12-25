@@ -10,6 +10,7 @@ import {
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
+import { validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { AssistantDoc, ensureAssistantState } from "../packages/hub/src/assistant-state.js";
 import { visibleAssistantTickets } from "../packages/hub/src/assistant-ticket-access.js";
@@ -38,7 +39,7 @@ import {
   selectPendingDeferredMailbox, transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
 } from "../packages/hub/src/work-handoff.js";
 import { memberWorkStatus } from "../packages/hub/src/workspace-work-status.js";
-import { createFakeAcpPipe, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
+import { createFakeAcpPipe, callMcpJsonRpc, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor, makeUiFormCard } from "./helpers/domain-fixtures.js";
 import { collectContextTools, contentText, createHubFixture, sendAndWait, textTurn as txt, toolTurn } from "./helpers/hub-harness.js";
 import { registerCleanup, stubEnv, waitFor } from "./helpers/temp-env.js";
@@ -1638,5 +1639,139 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       expect((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[String(rootCid)]).toBeUndefined();
       expect((await hub.harness.snapshot(WorkHandoffDoc, BG))?.deferredMailbox[String(rootCid)]).toBeUndefined();
     }
+  });
+
+  it("10. Gate 2 R1-2: exercises kulo_tasks(action='transfer') and kulo_schedule(prefs_read/prefs_write) end-to-end over real LoopbackMcpServer HTTP JSON-RPC with schema validation, automatic-turn blocking, and forgottenTerms tombstone filtering", async () => {
+    // 1. Strict `validateMainBrainToolArguments` checks on `kulo_tasks(transfer)` & `kulo_schedule(prefs_read/prefs_write)`
+    expect(validateMainBrainToolArguments("kulo_tasks", { action: "transfer", task_id: "T-1", mode: "supervisor", member_id: "kulo" })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_tasks", { action: "transfer", task_id: "T-1", mode: "owner" })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_tasks", { action: "transfer", task_id: "", mode: "owner" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_tasks", { action: "transfer", task_id: "T-1", mode: "decide" })).toBe(false);
+    // `approve_permission` MUST still reject `mode: "supervisor"` / `"owner"`!
+    expect(validateMainBrainToolArguments("kulo_tasks", {
+      action: "approve_permission", task_id: "T-1", permission_id: "p1", run_epoch: 1, mode: "owner", choice_id: "c1",
+    })).toBe(false);
+
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "prefs_read" })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", { action: "prefs_read", content: "x" })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_schedule", {
+      action: "prefs_write", content: "# 主动偏好\n- 暂停早报\n", summary: "暂停早报", directory_revision: 1, expected_sha256: "abc",
+    })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", {
+      action: "prefs_write", backup_id: "proactive-preferences.md.2026.bak", summary: "回滚", directory_revision: 1, expected_sha256: "abc",
+    })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_schedule", {
+      action: "prefs_write", content: "a", backup_id: "b", summary: "冲突", directory_revision: 1, expected_sha256: "abc",
+    })).toBe(false);
+
+    // 2. Real HTTP JSON-RPC over `LoopbackMcpServer` inside an external `acp:antigravity` session
+    let scenario: "transfer" | "prefs_flow" | "ui_block" = "transfer";
+    const mcpResults: Record<string, unknown> = {};
+
+    const callLoopbackTool = async (turn: FakeAcpTurnContext, name: string, args: Record<string, unknown>) => {
+      if (!turn.mcpUrl || !turn.mcpAuth) throw new Error("Missing loopback MCP server");
+      const res = await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      });
+      const body = res.body as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+      const text = body.result?.content?.[0]?.text ?? "";
+      return { isError: Boolean(body.result?.isError), text, json: (() => { try { return JSON.parse(text); } catch { return undefined; } })() };
+    };
+
+    const { hub, setBrainProvider } = await openTriEngineHub({
+      onAcpTurn: async (turn) => {
+        if (scenario === "transfer") {
+          mcpResults.transfer = await callLoopbackTool(turn, "kulo_tasks", {
+            action: "transfer", task_id: "T-mcp-xfer", mode: "owner", member_id: "kulo",
+          });
+        } else if (scenario === "prefs_flow") {
+          const r0 = await callLoopbackTool(turn, "kulo_schedule", { action: "prefs_read" });
+          mcpResults.read0 = r0;
+          const v0 = r0.json.version as { directoryRevision: number; sha256: string | null };
+          const w1 = await callLoopbackTool(turn, "kulo_schedule", {
+            action: "prefs_write",
+            content: "# 主动提醒偏好\n- 关于「直播带货」以后别再主动提醒\n- 关于「绝密代号玄武」以后别提醒\n",
+            summary: "通过外置 MCP 更新主动偏好",
+            directory_revision: v0.directoryRevision,
+            expected_sha256: v0.sha256 ?? "missing",
+          });
+          mcpResults.write1 = w1;
+          const r1 = await callLoopbackTool(turn, "kulo_schedule", { action: "prefs_read" });
+          mcpResults.read1 = r1;
+        } else if (scenario === "ui_block") {
+          const rCur = await callLoopbackTool(turn, "kulo_schedule", { action: "prefs_read" });
+          const vCur = rCur.json.version as { directoryRevision: number; sha256: string | null };
+          mcpResults.uiBlockedWrite = await callLoopbackTool(turn, "kulo_schedule", {
+            action: "prefs_write",
+            content: "# 主动提醒偏好\n- 卡片动作越权篡改\n",
+            summary: "越权篡改",
+            directory_revision: vCur.directoryRevision,
+            expected_sha256: vCur.sha256 ?? "missing",
+          });
+        }
+        turn.emitText("done");
+        turn.finish("end_turn");
+      },
+    });
+    await setBrainProvider("acp:antigravity");
+
+    const coder = await hub.collaboration.saveAgent({
+      name: "Coder", instructions: "代码开发", memory: "",
+      assistant: { defaultProvider: "openai", defaultModel: "hub-model", thinkingLevel: "off" },
+    });
+    const coderCid = (await hub.harness.snapshot(KuloStateDoc, BG))!.topics![coder.topicId]!.conversationId;
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-mcp-xfer"] = {
+        id: "T-mcp-xfer", commandId: "cmd-mcp-xfer", title: "MCP 边界移交测试工单", goal: "移交测试",
+        scope: "read", role: coder.id, status: "running", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 888, runEpoch: 1, originTopicId: coder.topicId, originConversationId: coderCid,
+        createdAt: Date.now(), updatedAt: Date.now(),
+      };
+    }, BG);
+
+    // (a) Real external MCP `kulo_tasks(action='transfer')` succeeds when backed by genuine user message!
+    scenario = "transfer";
+    await sendAndWait(hub, "@Kulo 任务 T-mcp-xfer 接下来由你接手负责", { topicId: "root" });
+    await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+    const xferRes = mcpResults.transfer as { isError: boolean; json?: { grant?: { ownerId: string; generation: number } } };
+    expect(xferRes.isError).toBe(false);
+    expect(xferRes.json?.grant).toMatchObject({ ownerId: "kulo", generation: 1 });
+
+    // (b) Real external MCP `kulo_schedule(prefs_read / prefs_write)` writes CAS preferences, bumps `proactivePreferencesRevision`,
+    //     and filters tombstoned `forgottenTerms` on read!
+    await hub.personality.forgetFromRelationship("绝密代号玄武", "用户要求遗忘");
+    scenario = "prefs_flow";
+    await sendAndWait(hub, "帮我把直播带货加入免打扰偏好", { topicId: "root" });
+    await waitFor(async () => !(await hub.getTopicView("root", BG)).live.busy, 6_000);
+    const w1Res = mcpResults.write1 as { isError: boolean; json?: { proactivePreferencesRevision: number } };
+    expect(w1Res.isError).toBe(false);
+    expect(w1Res.json?.proactivePreferencesRevision).toBe(1);
+    const r1Res = mcpResults.read1 as { isError: boolean; json?: { content: string; lastBackup: unknown; proactivePreferencesRevision: number } };
+    expect(r1Res.isError).toBe(false);
+    expect(r1Res.json?.proactivePreferencesRevision).toBe(1);
+    expect(r1Res.json?.lastBackup).toBeNull();
+    expect(r1Res.json?.content).toContain("直播带货");
+    expect(r1Res.json?.content).not.toContain("绝密代号玄武");
+
+    // (c) UI card action turn (`kulo.ui.action`) attempting `kulo_schedule(prefs_write)` over real MCP is rejected with 403!
+    scenario = "ui_block";
+    const rootCid = Number(hub.rootConversation.id);
+    const card = await hub.uiCards.show(makeUiFormCard("测试卡片拦截"), {
+      conversationId: rootCid, topicId: "root", callId: "ui-r1-2",
+    });
+    const beforeAsst = (await hub.getTopicView("root", BG)).messages.filter((m) => m.role === "assistant").length;
+    await hub.submitUiAction({
+      cardId: card.cardId, actionId: card.actions[0]!.id, revision: card.revision,
+      commandId: "cmd-ui-r1-2", values: { name: "ok" },
+    });
+    await waitFor(async () => {
+      const v = await hub.getTopicView("root", BG);
+      return !v.live.busy && v.messages.filter((m) => m.role === "assistant").length > beforeAsst;
+    }, 6_000);
+    const uiBlockRes = mcpResults.uiBlockedWrite as { isError: boolean; text: string };
+    expect(uiBlockRes.isError).toBe(true);
+    expect(uiBlockRes.text).toContain("严禁写入主动提醒偏好");
+    expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision).toBe(1);
   });
 });

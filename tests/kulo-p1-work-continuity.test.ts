@@ -1847,6 +1847,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     await fx.hub._rt.checkBackRuntime.onScheduleChanged(BG);
     expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(1);
 
+    // Decision 2-A / R1-1 hard invariant: capture `rootConversation` entry count BEFORE `CheckBackRuntime` & `reconcileOwnerWakes`
+    // and assert ZERO foreground entries are ever appended to `rootConversation`!
+    const rootEntriesBeforeBackstage = (await fx.hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.length;
+
     await fx.hub._onTicketSettled("T-PROD-PREEMPT");
     await fx.hub._rt.checkBackRuntime.waitIdle();
     expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(0);
@@ -1855,7 +1859,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(preemptedCb?.claimedBy).toBe("receipt");
     expect(preemptedCb?.lastOutcome).toContain("全链路 0 错误提前完成");
 
-    // Seed an un-dispatched `pendingWakes` entry and verify `hub._rt.reconcileOwnerWakes()` dispatches and marks it `"dispatched"`!
+    // Seed an un-dispatched `pendingWakes` entry and verify `hub._rt.reconcileOwnerWakes()` dispatches it in backstage
+    // WITHOUT writing a single entry into `rootConversation`!
     await executeWorkHandoff(fx.hub.harness, {
       disposition: "wake_owner", key: "boot-recover-kulo-wake", ownerId: "kulo",
       priority: true, summary: "重启后待恢复的幕后唤醒", now: Date.now(),
@@ -1863,6 +1868,38 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["boot-recover-kulo-wake:1"]?.status).toBe("pending");
     const recWakes = await fx.hub._rt.reconcileOwnerWakes(BG);
     expect(recWakes.dispatched).toContain("boot-recover-kulo-wake:1");
-    expect((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["boot-recover-kulo-wake:1"]?.status).toBe("dispatched");
+    const handoffAfterBoot = (await fx.hub.harness.snapshot(WorkHandoffDoc, BG))!;
+    expect(handoffAfterBoot.pendingWakes?.["boot-recover-kulo-wake:1"]?.status).toBe("dispatched");
+    expect(handoffAfterBoot.maintenanceLog.some((e) => e.id === "backstage-wake:boot-recover-kulo-wake:1")).toBe(true);
+
+    const rootEntriesAfterBackstage = (await fx.hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.length;
+    expect(rootEntriesAfterBackstage).toBe(rootEntriesBeforeBackstage);
+
+    // R1-1 generation-aware `requestId`: two consecutive `member_immediate` wakes across generation 1 & generation 2
+    // with the EXACT SAME `summary` MUST derive distinct `requestId`s (via `idempotencyKey`) and NEVER get swallowed!
+    const coder = await fx.hub.collaboration.saveAgent({
+      name: "Coder",
+      assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+      instructions: "", memory: "",
+    });
+    const memCid = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.topics![coder.topicId]!.conversationId;
+    const memConv = (await fx.hub.harness.conversation(memCid as ConversationId, BG))!;
+    const coderCaller = resolveScheduleCallerFromState(
+      (await fx.hub.harness.snapshot(KuloStateDoc, BG))!,
+      { conversationId: memCid, topicId: coder.topicId, isAutomaticTurn: false },
+    );
+    for (const gen of [1, 2] as const) {
+      await executeWorkHandoff(fx.hub.harness, {
+        disposition: "wake_owner", key: "same-summary-multi-gen", generation: gen,
+        ownerId: coder.id, topicId: coder.topicId, caller: coderCaller,
+        priority: true, summary: "完全相同的高优唤醒摘要", now: Date.now() + gen,
+      }, BG);
+    }
+    const recMemberGens = await fx.hub._rt.reconcileOwnerWakes(BG);
+    expect(recMemberGens.dispatched).toEqual(["same-summary-multi-gen:1", "same-summary-multi-gen:2"]);
+    await memConv.waitForIdle(BG);
+    const memWakeEntries = (await memConv.entries({ order: "ascending" }, 50, undefined, BG)).items
+      .filter((e) => CoordinatorEventEntry.is(e) && (e.data as { eventKind?: string })?.eventKind === "work_member_wake");
+    expect(memWakeEntries).toHaveLength(2);
   });
 });

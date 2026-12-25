@@ -151,7 +151,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
   kulo_tasks: {
     classify: ({ action }) =>
       action === "stop" ? ar("write", "kulo_stop")
-        : action === "steer" ? ar("write", "kulo_steer")
+        : action === "steer" || action === "transfer" ? ar("write", "kulo_steer")
         : action === "approve_permission" ? ar("confirm", "kulo_external_permission")
         : action === "decide_host_action" ? ar("confirm", "kulo_host_action_decide")
         : action === "inspect" ? ar("read", "kulo_inspect")
@@ -165,7 +165,7 @@ const SYNTH: Readonly<Record<string, ActionSpec>> = {
   },
   kulo_schedule: {
     classify: ({ action }) =>
-      action === "checkin_list" || action === "watch_list" || action === "plan_list" || action === "plan_history"
+      action === "checkin_list" || action === "watch_list" || action === "plan_list" || action === "plan_history" || action === "prefs_read"
         ? ar("read", "assistant_watch_read")
         : action === "plan_create" || action === "plan_change" || action === "plan_pause_until"
           ? ar("confirm", "assistant_watch_write")

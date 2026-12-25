@@ -448,11 +448,11 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "status/members(Kulo)/environment; inspect/diff/apply/steer/stop/approve_permission(task_id; perm:+run_epoch,permission_id,mode,choice_id); host_action.", O({
-    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members"]),
-    task_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
+  kulo_tasks: T("kulo_tasks", "status/members(Kulo)/environment; inspect/diff/apply/steer/stop/transfer(task_id; transfer:+mode=supervisor|owner,member_id?)/approve_permission(task_id,run_epoch,permission_id,mode,choice_id); host_action.", O({
+    action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]),
+    task_id: S(120), member_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
-    permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user"]), choice_id: S(200),
+    permission_id: S(200), run_epoch: I(1, 10_000), mode: E(["decide", "ask_user", "supervisor", "owner"]), choice_id: S(200),
     request_id: S(200), decision: E(["approve", "deny", "ask_user"]),
   }, ["action"]), false),
   kulo_messages: T("kulo_messages", "Read digests/events/Lark(<=336h)/Spark; propose L2 replies/drafts.", O({
@@ -466,13 +466,14 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Check-ins, watch rules, quiet hours, ongoing plans. skip/move: plan_version, expected_at, next_at(ms). plan_list/plan_history(id); plan_create/plan_change({id,version,action,at?|time?})/plan_pause_until({changes,until}): plan_json.", O({
+  kulo_schedule: T("kulo_schedule", "Check-ins, watches, quiet hours, ongoing plans & root proactive prefs. skip/move: plan_version,expected_at,next_at(ms). plan_*: id|plan_json. prefs_read/prefs_write(content|backup_id,summary,directory_revision,expected_sha256).", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
-      "plan_list", "plan_history", "plan_create", "plan_change", "plan_pause_until",
+      "plan_list", "plan_history", "plan_create", "plan_change", "plan_pause_until", "prefs_read", "prefs_write",
     ]),
     id: S(256), plan_json: S(30_000),
+    content: S(16_000, 0), summary: S(256), directory_revision: I(0, Number.MAX_SAFE_INTEGER), expected_sha256: S(128), backup_id: S(256),
     plan_version: I(1, Number.MAX_SAFE_INTEGER), expected_at: I(1, Number.MAX_SAFE_INTEGER), next_at: I(1, Number.MAX_SAFE_INTEGER),
     checkin_id: S(120), domain: E(["general", "health"]), current_topic_only: B(), delivery: E(["always", "lark_changes"]),
     sources: A(E(["lark", "spark", "home-assistant", "macos-notifications"]), 4), preference_ids: A(S(128), 16),
@@ -611,7 +612,7 @@ export function mainBrainReadInputHint(name: string, args: unknown): string | un
 }
 
 function mainBrainInvalidInputHint(name: string, args: unknown): string | undefined {
-  if (isObj(args) && name === "kulo_tasks" && typeof args.action === "string" && ["steer", "stop", "apply", "approve_permission"].includes(args.action) && !nonBlank(args.task_id)) {
+  if (isObj(args) && name === "kulo_tasks" && typeof args.action === "string" && ["steer", "stop", "apply", "approve_permission", "transfer"].includes(args.action) && !nonBlank(args.task_id)) {
     return "No action taken. This operation requires the exact task_id from the current event, dispatch receipt or kulo_tasks(action='status').";
   }
   if (isObj(args) && name === "kulo_dispatch" && Object.hasOwn(args, "workspace_dir")) {
@@ -648,9 +649,14 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
     if (act === "status" || act === "environment" || act === "members") return true;
     if (act === "inspect" || act === "stop" || act === "diff" || act === "apply") return nonBlank(value.task_id);
     if (act === "steer") return nonBlank(value.task_id) && nonBlank(value.text);
+    if (act === "transfer") {
+      return nonBlank(value.task_id) && (value.mode === "supervisor" || value.mode === "owner")
+        && (value.member_id === undefined || nonBlank(value.member_id));
+    }
     if (act === "approve_permission") {
-      return nonBlank(value.task_id) && nonBlank(value.permission_id) && typeof value.run_epoch === "number" &&
-        (value.mode === "ask_user" || nonBlank(value.choice_id));
+      return nonBlank(value.task_id) && nonBlank(value.permission_id) && typeof value.run_epoch === "number"
+        && (value.mode === undefined || value.mode === "decide" || value.mode === "ask_user")
+        && (value.mode === "ask_user" || nonBlank(value.choice_id));
     }
     return act === "decide_host_action" && nonBlank(value.request_id) && nonBlank(value.decision);
   }
@@ -669,6 +675,20 @@ export function validateMainBrainToolArguments(name: string, value: unknown): va
   }
   if (name === "kulo_schedule") {
     const act = value.action;
+    if (act === "prefs_read") return Object.keys(value).every((k) => k === "action");
+    if (act === "prefs_write") {
+      return nonBlank(value.summary)
+        && typeof value.directory_revision === "number"
+        && nonBlank(value.expected_sha256)
+        && ((typeof value.content === "string" && value.backup_id === undefined)
+          || (nonBlank(value.backup_id) && value.content === undefined));
+    }
+    if (
+      value.content !== undefined || value.summary !== undefined || value.directory_revision !== undefined
+      || value.expected_sha256 !== undefined || value.backup_id !== undefined
+    ) {
+      return false;
+    }
     if (typeof act === "string" && act.startsWith("plan_")) {
       if (value.plan_version !== undefined || value.checkin_id !== undefined || value.rule_id !== undefined) return false;
       if (act === "plan_list") return value.id === undefined && value.plan_json === undefined;

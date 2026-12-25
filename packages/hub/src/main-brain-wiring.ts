@@ -18,6 +18,7 @@ import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { resolveScheduleCallerFromState, type WorkAuthorityGrant, type WorkTransferMode } from "./schedule-authority.js";
 import { assertTicketOperationInTx } from "./ticket-review.js";
+import { resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { transferWorkAuthorityInTx } from "./work-handoff.js";
 import { isStagedDraft } from "./ticket-handoff.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
@@ -731,12 +732,21 @@ export function createMainBrainWiring(d: {
       const sourceEntryId = turn.inputEntryIds.at(-1);
       if (!sourceEntryId || turn.relayRequestId || turn.detached) fail("workspace_scope_denied", "仅允许真实前台用户回合发起工作移交。");
       return d.harness.commit(async tx => {
-        const st = await tx.doc(KuloStateDoc);
+        const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
         const caller = resolveScheduleCallerFromState(st, { conversationId: turn.conversationId, topicId: turn.topicId, isAutomaticTurn: false });
-        const tk = st.tickets?.[taskId];
-        const topicId = tk?.originTopicId ?? (tk?.originConversationId !== undefined ? st.conversationToTopic?.[String(tk.originConversationId)] : undefined) ?? turn.topicId;
+        const raw = taskId.trim(), stripped = raw.replace(/^(?:ticket|goal|topic):/, "");
+        const isTopic = raw.startsWith("topic:");
+        const tk = !isTopic && !raw.startsWith("goal:") ? st.tickets?.[stripped] : undefined;
+        const goal = !isTopic && !tk ? resolveGoalInContinuityDoc(cont, raw) : undefined;
+        const kind: "ticket" | "goal" | "topic" = isTopic ? "topic" : goal || raw.startsWith("goal:") ? "goal" : "ticket";
+        const targetKey = `${kind}:${kind === "goal" && goal ? goal.id : stripped}`;
+        const topicId = kind === "topic"
+          ? (stripped || turn.topicId)
+          : kind === "goal"
+            ? (goal?.topicId ?? turn.topicId)
+            : (tk?.originTopicId ?? (tk?.originConversationId !== undefined ? st.conversationToTopic?.[String(tk.originConversationId)] : undefined) ?? turn.topicId);
         return transferWorkAuthorityInTx(tx, {
-          caller, targetKey: `ticket:${taskId}`, kind: "ticket", topicId, mode, targetAgentId, grantedByEntryId: sourceEntryId,
+          caller, targetKey, kind, topicId, mode, targetAgentId, grantedByEntryId: sourceEntryId,
         });
       }, BACKGROUND_CONTEXT);
     },

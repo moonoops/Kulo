@@ -392,7 +392,10 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
         return compact({ disposition: "wake_owner" as const, wakeMode: "kulo_backstage" as const, woke: true, alreadyDispatched: true, idempotencyKey, ...owedPatch });
       }
       if (!input.deferCallbacks && input.onKuloBackstageWake) {
-        await input.onKuloBackstageWake({ key: input.key, ownerId: "kulo", fromAgentId, summary: safeSummary, priority: Boolean(input.priority), at: now });
+        await input.onKuloBackstageWake({
+          idempotencyKey, key: input.key, generation: wakeGen, ownerId: "kulo", fromAgentId,
+          summary: safeSummary, priority: Boolean(input.priority), at: now,
+        });
         await confirmOwnerWakeDispatchedInTx(tx, idempotencyKey, now);
         return compact({ disposition: "wake_owner" as const, wakeMode: "kulo_backstage" as const, woke: true, idempotencyKey, wakeReceipt: reg.wakeReceipt, ...owedPatch });
       }
@@ -425,6 +428,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
 
     if (input.priority === true) {
       const seedInstruction: MemberImmediateWakeInstruction = {
+        idempotencyKey, key: input.key, generation: wakeGen,
         targetAgentId: effectiveOwnerId, conversationId, topicId: recipientTopicId,
         projectScope: resolvedScope, fromAgentId, summary: safeSummary, priority: true, authEpoch: boundEpoch,
       };
@@ -434,7 +438,13 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
         summary: safeSummary, priority: true, targetKey: boundTargetKey, targetKind: targetSpec.kind,
         topicId: recipientTopicId, projectScope: resolvedScope, authEpoch: boundEpoch, wakeInstruction: seedInstruction, createdAt: now,
       });
-      const wakeInstruction = reg.record.wakeInstruction ?? seedInstruction;
+      const rawInst = reg.record.wakeInstruction ?? seedInstruction;
+      const wakeInstruction: MemberImmediateWakeInstruction = {
+        ...rawInst,
+        idempotencyKey: rawInst.idempotencyKey ?? idempotencyKey,
+        key: rawInst.key ?? input.key,
+        generation: rawInst.generation ?? wakeGen,
+      };
       if (reg.alreadyDispatched) {
         return compact({ disposition: "wake_owner" as const, wakeMode: "member_immediate" as const, woke: true, alreadyDispatched: true, idempotencyKey, wakeInstruction, ...owedPatch });
       }
@@ -542,8 +552,11 @@ export async function executeWorkHandoff(harness: Harness, input: ExecuteWorkHan
   if (res.disposition !== "wake_owner" || res.alreadyDispatched || !res.pendingDispatch || !res.idempotencyKey) return res;
   const now = input.now ?? Date.now();
   if (res.wakeMode === "kulo_backstage" && input.onKuloBackstageWake) {
+    const parsedGen = Number(res.idempotencyKey.split(":").at(-1));
     await input.onKuloBackstageWake({
-      key: input.key, ownerId: "kulo", fromAgentId: input.caller?.callerId ?? "kulo",
+      idempotencyKey: res.idempotencyKey, key: input.key,
+      generation: Number.isSafeInteger(parsedGen) && parsedGen > 0 ? parsedGen : (input.generation ?? 1),
+      ownerId: "kulo", fromAgentId: input.caller?.callerId ?? "kulo",
       summary: sanitizeText(input.summary, 800, input.redact), priority: Boolean(input.priority), at: now,
     });
     await harness.commit((tx) => confirmOwnerWakeDispatchedInTx(tx, res.idempotencyKey!, now), ctx);

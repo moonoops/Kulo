@@ -21,11 +21,13 @@ export interface WorkOwnerWakeReceipt {
   priority: boolean; mode: "kulo_backstage" | "member_immediate" | "member_deferred"; at: number;
 }
 export interface MemberImmediateWakeInstruction {
+  idempotencyKey?: string; key?: string; generation?: number;
   targetAgentId: string; conversationId: number; topicId: string; projectScope: string | null;
   fromAgentId: string; summary: string; priority: true; authEpoch: string;
 }
 export interface KuloBackstageWakeEvent {
-  key: string; ownerId: "kulo"; fromAgentId: string; summary: string; priority: boolean; at: number;
+  idempotencyKey?: string; key: string; generation?: number;
+  ownerId: "kulo"; fromAgentId: string; summary: string; priority: boolean; at: number;
 }
 export interface PendingOwnerWakeRecord {
   idempotencyKey: string; receiptId: string; key: string; generation: number;
@@ -418,13 +420,19 @@ export async function reconcilePendingOwnerWakes(
     const ts = executors.now?.() ?? Date.now();
     if (check.mode === "kulo_backstage" && executors.onKuloBackstageWake) {
       await executors.onKuloBackstageWake({
-        key: check.key, ownerId: "kulo", fromAgentId: check.fromAgentId,
+        idempotencyKey: check.idempotencyKey, key: check.key, generation: check.generation,
+        ownerId: "kulo", fromAgentId: check.fromAgentId,
         summary: check.summary, priority: check.priority, at: ts,
       });
       await harness.commit((tx) => confirmOwnerWakeDispatchedInTx(tx, check.idempotencyKey, ts), ctx);
       dispatched.push(check.idempotencyKey);
     } else if (check.mode === "member_immediate" && check.wakeInstruction && executors.onMemberImmediateWake) {
-      await executors.onMemberImmediateWake(check.wakeInstruction);
+      await executors.onMemberImmediateWake({
+        ...check.wakeInstruction,
+        idempotencyKey: check.wakeInstruction.idempotencyKey ?? check.idempotencyKey,
+        key: check.wakeInstruction.key ?? check.key,
+        generation: check.wakeInstruction.generation ?? check.generation,
+      });
       await harness.commit((tx) => confirmOwnerWakeDispatchedInTx(tx, check.idempotencyKey, ts), ctx);
       dispatched.push(check.idempotencyKey);
     } else {
