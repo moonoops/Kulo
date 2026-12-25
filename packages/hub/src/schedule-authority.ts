@@ -43,16 +43,45 @@ const isFinalAssistantTurnBoundary = (e: EntryRecord): boolean =>
   AssistantEntry.is(e)
   && !e.model?.some((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((p) => p.type === "toolCall"));
 
+export function extractUserEntryPlainText(e: EntryRecord): string {
+  if (KuloUserEntry.is(e)) return typeof e.data.text === "string" ? e.data.text : "";
+  const d = asRecord(e.data);
+  if (typeof d?.text === "string") return d.text;
+  if (UserEntry.is(e)) {
+    const content = (e.model?.[0] as { content?: unknown } | undefined)?.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((p) => (asRecord(p)?.type === "text" && typeof asRecord(p)?.text === "string" ? String(asRecord(p)!.text) : ""))
+        .filter(Boolean)
+        .join("\n");
+    }
+  }
+  return "";
+}
+
 export function isAutomaticScheduleTurnEntry(e: EntryRecord): boolean {
   if (
     CoordinatorEventEntry.is(e) || WorkerRelayEntry.is(e) || WorkerRecoveryEntry.is(e)
     || WorkerWatchdogEntry.is(e) || MediaRelayEntry.is(e) || isLegacyInternalUserEntry(e)
+    || e.kind === "kulo.ui.action"
   ) {
     return true;
   }
   const data = asRecord(e.data);
   if (typeof data?.requestId === "string" && data.requestId.startsWith("kulo:")) return true;
-  return KuloUserEntry.is(e) && typeof e.data.text === "string" && e.data.text.startsWith('{"type":"kulo.ui.action"');
+  return (KuloUserEntry.is(e) || UserEntry.is(e))
+    && extractUserEntryPlainText(e).trimStart().startsWith('{"type":"kulo.ui.action"');
+}
+
+export function isNaturalForegroundUserTurnEntries(entries: readonly EntryRecord[]): boolean {
+  if (!entries.length) return false;
+  let sawNaturalUser = false;
+  for (const e of entries) {
+    if (isAutomaticScheduleTurnEntry(e)) return false;
+    if (KuloUserEntry.is(e) || UserEntry.is(e) || e.kind === "kulo.voice.delegation") sawNaturalUser = true;
+  }
+  return sawNaturalUser;
 }
 
 export function detectAutomaticTurnFromDescendingEntries(entries: readonly EntryRecord[]): boolean {
@@ -214,7 +243,12 @@ export function computeWorkTargetAuthEpoch(
 }
 
 function collectCallerSharedProjects(state: Readonly<KuloDurableState> | undefined, caller: Readonly<CrossAgentWorkCaller>): Set<string> {
-  const shared = new Set<string>(caller.sharedProjectIds?.filter(Boolean) ?? []);
+  if (caller.sharedProjectIds !== undefined) {
+    const prevalidated = new Set<string>(caller.sharedProjectIds.filter(Boolean));
+    if (caller.activeProjectId) prevalidated.add(caller.activeProjectId);
+    return prevalidated;
+  }
+  const shared = new Set<string>();
   const activeProj = caller.activeProjectId ?? state?.topics?.[caller.topicId]?.projectId;
   if (activeProj) shared.add(activeProj);
   if (caller.callerId === "kulo" && caller.topicId === "root") {
@@ -251,8 +285,10 @@ export function evaluateCrossAgentWorkAuthority(
   const tp = topicId !== "root" ? state?.topics?.[topicId] : state?.topics?.root;
   if (topicId !== "root" && tp?.deletedAt !== undefined) return deny();
 
+  if (target.expectedAuthEpoch !== undefined && !target.expectedAuthEpoch.startsWith("wa1:")) return deny(false);
   const grantValid = Boolean(
-    grant && (!target.targetKey || grant.targetKey === target.targetKey)
+    grant && grant.authEpoch.startsWith("wa1:")
+    && (!target.targetKey || grant.targetKey === target.targetKey)
     && (!target.expectedAuthEpoch || grant.authEpoch === target.expectedAuthEpoch)
     && grant.authEpoch === computeWorkTargetAuthEpoch(state, assistantDoc, grant),
   );
@@ -326,11 +362,12 @@ export function validateExplicitWorkTransfer(
     throw scheduleAuthorityDenied("移交目标成员不存在或已停用。");
   }
   const userText = options?.userText ?? caller.userText;
-  if (userText !== undefined) {
-    const intent = classifyExplicitWorkTransferText(userText);
-    if (mode === "owner" && intent !== "owner") throw scheduleAuthorityDenied("普通 @提及 或“帮我盯”不构成控制权（owner）移交。");
-    if (mode === "supervisor" && intent !== "supervisor" && intent !== "owner") throw scheduleAuthorityDenied("普通单句 @提及 不构成持续监督（supervisor）移交。");
+  if (typeof userText !== "string" || !userText.trim()) {
+    throw scheduleAuthorityDenied("显式工作移交必须附带真实前台用户消息原话。");
   }
+  const intent = classifyExplicitWorkTransferText(userText);
+  if (mode === "owner" && intent !== "owner") throw scheduleAuthorityDenied("普通 @提及 或“帮我盯”不构成控制权（owner）移交。");
+  if (mode === "supervisor" && intent !== "supervisor" && intent !== "owner") throw scheduleAuthorityDenied("普通单句 @提及 不构成持续监督（supervisor）移交。");
   const topicId = currentGrant?.topicId || options?.topicId || caller.topicId;
   const hasTopics = Boolean(state?.topics && Object.keys(state.topics).length > 0);
   const tp = topicId !== "root" ? state?.topics?.[topicId] : state?.topics?.root;
