@@ -26,7 +26,7 @@ const CONTEXT_SUCCESS_RATE_RE =
   /(?<!未|不|非|没|零|不是|并非|不含)成功(?:率|比|占比|比例)|\b(?<!non[- ]?|un|not[ \t]+)success[ \t]+(?:rates?|ratios?)\b/iu;
 const COUNT_FIELD_TAIL_SRC = "(?:数|数量|总数|条数|项数|用例数)[ \\t]*[:：=][ \\t]*\\d+(?![ \\t]*%|\\/\\d)";
 const TARGET_RATE_QUALIFIER_RE = new RegExp(
-  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*)?(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[:：=]|[ \\t]*退出(?:码|代码|状态|状态码|值)|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
+  `(?:(?<!(?:未达|不达|未符合|不符合|不符|低于|高于|超出|偏离|违背|未满足|不满足|按|符合|合乎|如|达到|满足|契合)[ \\t]*)(?:目标|预期|期望|要求|标准)(?![ \\t]*(?:不符|不一致|不同|相反|有误|有偏差|有差距|落空|未达|未满足|${COUNT_FIELD_TAIL_SRC}|(?:全部|所有|均|都|全|顺利|正常|完全|已经|已|可|能|将|会|应|基本)[ \\t]*(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[:：=]|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))|(?:失败|未通过|不通过|成功|通过|完成|交付|生效|就绪)(?!(?:率|比|占比|比例|[:：=]|[ \\t]*退出(?:码|代码|状态|状态码|值)|[ \\t]*(?:(?:时|后|下|前|情况下|条件下)(?:[ \\t]*的)?|的)(?:[ \\t]*(?:最终|最后|末次))?[ \\t]*(?:退出(?:码|代码|状态|状态码|值)?|失败率|未通过率|不通过率|通过率|错误率|成功率|[:：=])))))|计划(?!${COUNT_FIELD_TAIL_SRC})|阈值|上限|下限|最低|不低于|至少|\\b(?<!(?:below|under|above|exceed(?:s|ed|ing)?|miss(?:es|ed|ing)?|fell[ \\t]+short[ \\t]+of|not[ \\t]+meet(?:ing)?|failed[ \\t]+to[ \\t]+meet|as)[ \\t]+)(?:target|goal|expected|planned|required|threshold|sla|min(?:imum)?)(?![ \\t]+(?:not[ \\t]+met|missed|failed|mismatch|(?:(?:all|everything|tests?|cases?|checks?)[ \\t]+)?to[ \\t]+(?:pass|succeed|fail|complete)(?![ \\t]+(?:with|at|when|under|if)[ \\t]+(?:exit|status|return|rate)|[ \\t]*[:=])|count[ \\t]*[:=][ \\t]*\\d))\\b)`,
   "iu",
 );
 const ACTUAL_RATE_MARKER_RE = /(?:实际|实测|\bactual(?:ly)?\b|\bmeasured\b)/iu;
@@ -51,8 +51,16 @@ const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
   /(?:[，,\r\n|]|\/|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
-const PURE_RANGE_CONTINUATION_RE =
-  /^[ \t]*(?:->|→|=>|~|—|(?:(?:提升|上升|下降|提高|降低|增长|推进|变更|调整|升|降|变)[ \t]*)?(?:至|到|为))[ \t]*$/u;
+const POST_PAREN_NOTE_RE = /^[ \t]*[（(\[【]([^()（）\[\]【】]{1,16})[)）\]】]/u;
+const OTHER_RANGE_BREAK_SEP_RE =
+  /[，,;\r\n|/]|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及)|\b(?:and|but|while|however|yet)\b/iu;
+const OTHER_RANGE_BREAK_STAGE_RE =
+  /(?:复测|重测|重跑|回归|单测|单元测试|集成测试|接口测试|系统测试|验收|实测|实际|最终|最后|末次|目标|预期|期望|修复前|修复后|改前|改后|本地|CI|\b(?:retest|rerun|actual|measured|target|expected|final|local)\b)/iu;
+const isSameOtherMetricRangeGap = (gap: string): boolean =>
+  gap.length > 0 && gap.length <= 32
+  && !OTHER_RANGE_BREAK_SEP_RE.test(gap)
+  && !RATE_LABEL_RE.test(gap) && !PASS_RATE_LABEL_RE.test(gap) && !OTHER_METRIC_RATE_NOUN_RE.test(gap)
+  && !OTHER_RANGE_BREAK_STAGE_RE.test(gap);
 const LEFT_INT_BEFORE_SLASH_RE = /(?<![0-9./])(\d+)[ \t]*$/;
 const RIGHT_INT_AFTER_SLASH_RE = /^[ \t]*(\d+)(?![0-9.])/;
 const PREV_SLASH_BEFORE_LEFT_INT_RE = /\/[ \t]*\d+[ \t]*$/;
@@ -241,8 +249,11 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       ) {
         targetPos = -1;
       }
-      const isTarget = targetPos >= 0 && actualPos <= targetPos;
-      const isHistorical = !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
+      const postParen = POST_PAREN_NOTE_RE.exec(seg.slice(end))?.[1];
+      const postActual = Boolean(postParen && ACTUAL_RATE_MARKER_RE.test(postParen));
+      const postTarget = Boolean(postParen && !postActual && TARGET_RATE_QUALIFIER_RE.test(postParen));
+      const isTarget = postActual ? false : (postTarget || (targetPos >= 0 && actualPos <= targetPos));
+      const isHistorical = !postActual && !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
       const scope = extractRateScope(scopeText);
       if (isTarget) {
         scrubRanges.push([start, end]);
@@ -384,8 +395,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       let suffixPol: "fail" | "pass" | undefined;
       let fallbackRawPol: "fail" | "pass" | undefined;
       const isPureOtherRangeCont = enclosing
-        ? innerOtherEnd >= 0 && PURE_RANGE_CONTINUATION_RE.test(seg.slice(innerOtherEnd, valStart))
-        : outerOtherEnd >= 0 && PURE_RANGE_CONTINUATION_RE.test(seg.slice(outerOtherEnd, valStart));
+        ? innerOtherEnd >= 0 && isSameOtherMetricRangeGap(seg.slice(innerOtherEnd, valStart))
+        : outerOtherEnd >= 0 && isSameOtherMetricRangeGap(seg.slice(outerOtherEnd, valStart));
       if (enclosing) {
         const ownInnerPol = insidePol ?? ownSuffixPol;
         const insideHasOwnOtherMetric =
@@ -461,10 +472,13 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       ) {
         targetPos = -1;
       }
+      const postParen = POST_PAREN_NOTE_RE.exec(seg.slice(valEnd))?.[1];
+      const postActual = Boolean(postParen && ACTUAL_RATE_MARKER_RE.test(postParen));
+      const postTarget = Boolean(postParen && !postActual && TARGET_RATE_QUALIFIER_RE.test(postParen));
       let role: "historical" | "target" | "actual";
-      if (actualPos >= 0 && actualPos > targetPos && !cmpOp) {
+      if (postActual || (actualPos >= 0 && actualPos > targetPos && !cmpOp)) {
         role = "actual";
-      } else if (targetPos >= 0 || Boolean(cmpOp)) {
+      } else if (postTarget || targetPos >= 0 || Boolean(cmpOp)) {
         role = "target";
       } else if (PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText)) {
         role = "historical";

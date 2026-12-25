@@ -58,9 +58,13 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
   return false;
 }
 
+const UNCOUNTED_PARTITIVE_SUBSET_RE =
+  /(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part[ \t]+of)[ \t]+(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b/iu;
+const SCOPE_DENOM_GUARD_SRC =
+  "(?![ \\t]*(?:的)?[ \\t]*(?:中(?!心|间件|断)|里(?!程)|内(?!容|部|核|存|置|联)|当中|里面|之(?:中|内|间)))";
 const PARTITIVE_ADV_SRC = "(?:(?:已|已经|尚|仍|还|共|目前|当前|暂时|现|仅|只)[ \\t]*)*";
 const PARTITIVE_TICKET_SUBSET_RE = new RegExp(
-  `(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|(?:单|任务|工单|子任务|委派|事项)[ \\t]*(?:中(?!心|间件|断)|里(?!程)|内(?!容|部|核|存|置|联)|当中|里面|之(?:中|内|间)))[ \\t]*${PARTITIVE_ADV_SRC}(?:(?:有|存在|剩(?:下|余)?|含|仅(?:有)?|只(?:有)?)[ \\t]*)?(?:(?<subCount>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \\t])(?:(?:已|已经|尚|仍|还|目前|当前|暂时|现)[ \\t]*)*(?:有|存在|剩(?:下|余)?)[ \\t]*(?<subCount2>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \\t]*)部分[ \\t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\\b(?:some|part|only[ \\t]+(?:one|two|1|2)|(?:one|two|1|2)[ \\t]+of[ \\t]+(?:the[ \\t]+|these[ \\t]+)?)[ \\t]*(?:of[ \\t]+(?:the[ \\t]+|these[ \\t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\\b)`,
+  `(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|(?:单|任务|工单|子任务|委派|事项)[ \\t]*(?:中(?!心|间件|断)|里(?!程)|内(?!容|部|核|存|置|联)|当中|里面|之(?:中|内|间)))[ \\t]*${PARTITIVE_ADV_SRC}(?:(?:有|存在|剩(?:下|余)?|含|仅(?:有)?|只(?:有)?)[ \\t]*)?(?:(?<subCount>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \\t])(?:(?:已|已经|尚|仍|还|目前|当前|暂时|现)[ \\t]*)*(?:有|存在|剩(?:下|余)?)[ \\t]*(?<subCount2>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|\\b(?:only[ \\t]+(?:one|two|1|2)|(?:one|two|1|2)[ \\t]+of[ \\t]+(?:the[ \\t]+|these[ \\t]+)?)[ \\t]*(?:of[ \\t]+(?:the[ \\t]+|these[ \\t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\\b)`,
   "iu",
 );
 const STRICT_ONLY_PREFIX_RE = /(?:仅(?:有)?|只(?:有)?|\bonly[ \t]+)/iu;
@@ -81,16 +85,22 @@ const BARE_PLURAL_THREE_RE = /三者/u;
 const NON_TICKET_PLURAL_NP_RE =
   /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
 const SINGLE_TICKET_COMPOUND_CONTAINS_RE =
-  /(?:包含|包括|含(?:有)?|分为|拆分为|涵盖)[^，,。；;]{1,24}?(?:和|与|及|以及|、)|(?:提交|产出|生成|输出|提供|完成|编写|新增|附上|附带)(?:了)?[ \t]*(?:(?:1|一)[ \t]*(?:项|个|份|篇|套|张)[^，,。；;]{1,16}?(?:和|与|及|以及|、)[ \t]*(?:另)?[ \t]*(?:[1-3一二两双三]|[项个份篇套张])|(?!(?:(?:1|一)[ \t]*(?:项|个|份|篇|套|张)|关于))[^，,。；;由的]{1,24}?(?:和|与|及|以及|、)[^，,。；;的]{1,16})|由[^，,。；;]{1,20}?(?:和|与|及|以及|、)[^，,。；;]{1,10}?(?:组成|构成)|\b(?:includes?|contains?|consists?\s+of)\b[^,;]{1,32}?\band\b/iu;
+  /(?:包含|包括|含(?:有)?|分为|拆分为|涵盖)[^，,。；;]{1,24}?(?:和|与|及|以及|、)|(?:提交|产出|生成|输出|提供|完成|编写|新增|附上|附带)(?:了)?[ \t]*(?:(?:1|一)[ \t]*(?:项|个|份|篇|套|张)[^，,。；;]{1,16}?(?:和|与|及|以及|、)[ \t]*(?:另)?[ \t]*(?:[1-3一二两双三]|[项个份篇套张])|(?!(?:(?:1|一)[ \t]*(?:项|个|份|篇|套|张)|关于|针对|围绕|涉及))[^，,。；;由]{1,24}?(?:和|与|及|以及|、)[^，,。；;]{1,16})|由[^，,。；;]{1,20}?(?:和|与|及|以及|、)[^，,。；;]{1,10}?(?:组成|构成)|\b(?:includes?|contains?|consists?\s+of)\b[^,;]{1,32}?\band\b/iu;
+const TOPIC_PARALLEL_MODIFIER_RE =
+  /(?:关于|针对|围绕|涉及)[^，,。；;]{1,20}?(?:和|与|及|以及|、)[^，,。；;]{1,12}?的[ \t]*(?:报告|文档|方案|说明|总结|分析|成果|交付物)/u;
 const EXPLICIT_SINGLE_DELIVERABLE_RE =
   /(?<![0-9一二两三四五六七八九十])(?:1|一)[ \t]*(?:项|个|份|篇|套|张)[ \t]*(?:[^，,。；;]{0,16}?的[ \t]*)?(?:成果|结果|产出|交付物|报告|文档|方案|代码|补丁)|\b(?:1|one|a[ \t]+single)[ \t]+(?:result|deliverable|output|report|document)\b/iu;
 const APPOSITIVE_ID_CLAUSE_RE =
   /^(?:具体)?(?:分别)?(?:是|为|即|包括|含|指|系)(?![ \t]*(?:已|未|不|没|通过|完成|交付|失败|驳回))/u;
+const ARTIFACT_NOUN_MOD_SRC = "(?:验收|测试|核验|复核|检查|评估|分析|交付|发布|上线)";
+const ARTIFACT_NOUN_HEAD_SRC = "(?:报告|日志|文档|数据|结果|产物|记录|文件|清单|摘要|说明)";
+const ARTIFACT_NOUN_VO_HEAD_SRC = "(?:报告|日志|文档|数据|产物|记录|文件|清单|摘要|说明)";
 const ARTIFACT_GEN_SV_VERB_SRC =
   "(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|就绪|完备|完毕|完成|出炉|备好|归档|整理(?:好|完毕|完成|就绪)?|准备(?:好|完毕|就绪)?)(?!(?:版|本|件|稿|包|表|库|目录|文件|路径|的))";
-const ARTIFACT_GEN_SAFE_GAP_SRC = "(?:(?!交付|发布|上线|合入|验收通过|通过验收|核验通过)[^，,。；;]){0,8}?";
+const ARTIFACT_GEN_SAFE_GAP_SRC =
+  `(?:(?!(?:正式)?(?:交付|发布|上线|合入)(?![ \\t]*${ARTIFACT_NOUN_HEAD_SRC})|验收通过|通过验收|核验通过)[^，,。；;]){0,8}?`;
 const ARTIFACT_GEN_PHRASE_RE = new RegExp(
-  `(?:(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|结果|产物|记录|文件|清单|摘要)${ARTIFACT_GEN_SAFE_GAP_SRC}(?:均|都)?(?:已|已经)?${ARTIFACT_GEN_SV_VERB_SRC}(?:[ \\t]*(?:并|且|并且|及|以及|同时|随后|后)[ \\t]*(?:均|都|也)?(?:已|已经)?${ARTIFACT_GEN_SV_VERB_SRC})*|(?:均|都)?(?:已|已经)(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|整理(?:好|完毕|完成)?|准备(?:好|完毕)?)(?:了)?${ARTIFACT_GEN_SAFE_GAP_SRC}(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|产物|记录|文件|清单|摘要))`,
+  `(?:${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_HEAD_SRC}${ARTIFACT_GEN_SAFE_GAP_SRC}(?:均|都)?(?:已|已经)?${ARTIFACT_GEN_SV_VERB_SRC}(?:[ \\t]*(?:并|且|并且|及|以及|同时|随后|后)[ \\t]*(?:均|都|也)?(?:已|已经)?${ARTIFACT_GEN_SV_VERB_SRC})*|(?:均|都)?(?:已|已经)(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|整理(?:好|完毕|完成)?|准备(?:好|完毕)?)(?:了)?${ARTIFACT_GEN_SAFE_GAP_SRC}${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_VO_HEAD_SRC})`,
   "gu",
 );
 const UNBOUNDED_ALL_AFFIRM_RE =
@@ -125,6 +135,7 @@ export function stripArtifactGenPhrases(text: string): string {
  * and whole-group counts matching `groupLen` (e.g. `本批两单均已正式交付` in a 2-ticket group).
  */
 export function isPartitiveTicketSubsetClause(clause: string, groupLen?: number): boolean {
+  if (UNCOUNTED_PARTITIVE_SUBSET_RE.test(clause)) return true;
   const m = PARTITIVE_TICKET_SUBSET_RE.exec(clause);
   if (!m) return false;
   if (groupLen !== undefined && !STRICT_ONLY_PREFIX_RE.test(clause)) {
@@ -249,6 +260,7 @@ export function attributeCombinedSubClauses(params: {
         NON_TICKET_PLURAL_NP_RE.test(sc.text)
         || (rawHits.size === 1
           && SINGLE_TICKET_COMPOUND_CONTAINS_RE.test(sc.text)
+          && !TOPIC_PARALLEL_MODIFIER_RE.test(sc.text)
           && !hasExclusiveSingleDeliverable(sc.text));
       const { veto, affirm } = classifyClause(sc.text, rawHits);
       if (!APPOSITIVE_ID_CLAUSE_RE.test(sc.text)) {
