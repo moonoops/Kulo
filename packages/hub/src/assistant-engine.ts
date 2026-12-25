@@ -7,11 +7,12 @@ import type { AssistantLedger, SorterRecipient, StoredAssistantDigest, StoredAss
 import {
   addRecoveredMatches, admitRules, checkItemDeliveryReceiptInTx, claimEvents, deliverOrDeferCardAlert,
   dispatchRecipients, doesItemMatchOutgoingEvent, eventReceiptKeys, inspectItemDeliveryReceipt,
-  mergeEscalationPayload, sameDispatchRule, settleCardWatchRulesInTx, unclassifiedEventKey,
+  mergeEscalationPayload, ruleVersion, sameDispatchRule, settleCardWatchRulesInTx, unclassifiedEventKey,
 } from "./assistant-delivery.js";
 import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx } from "./proactive-delivery.js";
+import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
 import * as S from "./assistant-state.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -27,12 +28,9 @@ export { AssistantEchoSuppressor, ECHO_DEFAULT_TTL_MS } from "./assistant-echo.j
 export { MAX_SORTER_PROMPT_EVENTS, sorterEventText } from "./assistant-sorter-input.js";
 export { parseCoordinatorDecision, parseSorterOutput, situationIdFromKey, type CoordinatorDecision, type SorterParsedResult } from "./assistant-state.js";
 
-function failHttp(status: number, code: string, msg: string): never {
-  throw new KuloHttpError(status, code, msg);
-}
+function failHttp(status: number, code: string, msg: string): never { throw new KuloHttpError(status, code, msg); }
 const unref = <T extends NodeJS.Timeout>(t: T): T => t.unref();
-const snapItems = (doc: S.AssistantDurableState, now: number) =>
-  ({ revision: doc.assistantRevision, items: S.selectActiveAssistantItems(doc.items, now) });
+const snapItems = (doc: S.AssistantDurableState, now: number) => ({ revision: doc.assistantRevision, items: S.selectActiveAssistantItems(doc.items, now) });
 
 // --- Coordinator & Right-Rail Item Actions ---
 type ItemAck = DeliveryAck & { itemId?: string };
@@ -141,27 +139,17 @@ export class AssistantCoordinator {
     else if (!queue.some((q) => q.digest.id === input.digest.id)) queue.push(input);
     this.#pending.set(key, queue);
   }
-  #defer(key: string, input: EscalationPayload) {
-    this.#push(key, input);
-    this.#schedDefer(key);
-  }
+  #defer(key: string, input: EscalationPayload) { this.#push(key, input); this.#schedDefer(key); }
   #schedDefer(key: string) {
     if (this.#closed || this.#timers.has(key)) return;
-    this.#timers.set(key, unref(setTimeout(() => {
-      this.#timers.delete(key);
-      this.#pump(key);
-    }, 4_000)));
+    this.#timers.set(key, unref(setTimeout(() => { this.#timers.delete(key); this.#pump(key); }, 4_000)));
   }
   #start(key: string, input: EscalationPayload) {
     if (this.#closed || this.#inFlight.has(key)) return;
     this.#inFlight.add(key);
     const run = this.#dispatch(key, input).catch((e) => {
       if (!this.#closed) console.warn("[KuloAssistant] 未完成投递，保留检查记录", this.#rd(String(e), 160));
-    }).finally(() => {
-      this.#inFlight.delete(key);
-      this.#promises.delete(run);
-      this.#pump(key);
-    });
+    }).finally(() => { this.#inFlight.delete(key); this.#promises.delete(run); this.#pump(key); });
     this.#promises.add(run);
   }
 
@@ -243,24 +231,14 @@ export class AssistantCoordinator {
       : { replied: false, settled: false };
     if (liveOutgoing.replied && liveOutgoing.settled && !hasDet && !isPreCritical) {
       await this.#commitItems((doc, ts) => S.settleSituationAnchorsInDoc(doc, {
-        situationId: sitId, sourceApp: d.appId, matter: origMatter,
-        settledMessageIds: liveOutgoing.settledMessageIds ?? incomingMsgIds, now: ts,
+        situationId: sitId, sourceApp: d.appId, matter: origMatter, settledMessageIds: liveOutgoing.settledMessageIds ?? incomingMsgIds, now: ts,
       }));
-      if (recipient) {
-        recipient.outcome = "suppressed";
-        recipient.reason = "already_replied";
-      }
+      if (recipient) { recipient.outcome = "suppressed"; recipient.reason = "already_replied"; }
       return;
     }
-    let activeBatchEvents = !hasDet && !isPreCritical && liveOutgoing.settledEventIds?.length && liveOutgoing.unsettledEvents?.length
-      ? liveOutgoing.unsettledEvents
-      : origEvents;
-    let effMatter = activeBatchEvents !== origEvents
-      ? (S.buildAssistantMatterIdentity(activeBatchEvents) ?? origMatter)
-      : origMatter;
-    let effIncomingMsgIds = activeBatchEvents !== origEvents
-      ? S.collectIncomingMessageIds(activeBatchEvents)
-      : incomingMsgIds;
+    let activeBatchEvents = !hasDet && !isPreCritical && liveOutgoing.settledEventIds?.length && liveOutgoing.unsettledEvents?.length ? liveOutgoing.unsettledEvents : origEvents;
+    let effMatter = activeBatchEvents !== origEvents ? (S.buildAssistantMatterIdentity(activeBatchEvents) ?? origMatter) : origMatter;
+    let effIncomingMsgIds = activeBatchEvents !== origEvents ? S.collectIncomingMessageIds(activeBatchEvents) : incomingMsgIds;
     const partialPromiseEv = (liveOutgoing.replied && !liveOutgoing.settled ? liveOutgoing.promiseEvent : undefined)
       ?? (!origEvents.length ? input.outgoingPromiseEvent : undefined);
     const keys = recipient && eventReceiptKeys(input.events, target, input.decision?.candidateRules ? undefined : requested);
@@ -268,12 +246,12 @@ export class AssistantCoordinator {
       recipient.topicId = target;
       if (keys?.length && (input.recovered || input.events.some((e) => e.pendingRuleVersions))) {
         const receipts = await Promise.all(keys.map((k) => h.harness.snapshot(DeliveryReceiptDoc, k, BG)));
-        if (receipts.every((r) => r?.phase === "complete")) {
-          if (preIds.length && input.decision?.candidateRules) {
+        if (receipts.every((r) => (r?.phase === "complete" || r?.phase === "admitted") && !(r.ack as { cancelled?: unknown })?.cancelled)) {
+          if (preIds.length) {
             await h.harness.commit(async (tx) => {
               const doc = await tx.doc(S.AssistantDoc);
               if (S.isAssistantAppActive(doc, d.appId) && await available()) {
-                await addRecoveredMatches(tx, doc, keys, preIds.map((id) => ruleById.get(id)!), target, sitId, Date.now(), h.available);
+                await addRecoveredMatches(tx, doc, keys, preIds.map((id) => ruleById.get(id)!), target, sitId, this.#now(), h.available, d.eventIds, eventRuleCtx);
               }
             }, BG);
           }
@@ -295,14 +273,19 @@ export class AssistantCoordinator {
       const pBody = partialPromiseEv.body.trim().slice(0, 140);
       const pTitle = this.#rd(input.decision?.title || d.appLabel, 80);
       const pSummary = this.#rd(`已回复，仍需跟进「${pBody}」。需要提醒时，可以告诉我时间。`, 240);
+      let pPrefsText: string | undefined, pPrefsErr = false;
+      if (effectivePreIds.length) { try { pPrefsText = await h.getProactivePreferencesText?.(); } catch { pPrefsErr = true; } }
       const committedPromise = await this.#commitItems(async (doc, ts, tx) => {
         S.ensureAssistantState(doc);
         if (!S.isAssistantAppActive(doc, d.appId)) return null;
+        const pRules = effectivePreIds.map((id) => doc.watchRules?.find((r) => r.id === id))
+          .filter((r): r is P.AssistantWatchRule => Boolean(r && Pr.isWatchRuleActiveAt(r, ts) && S.doesWatchRuleStructurallyMatchEvents(r, origEvents, d.appId)));
         if (keys && (!await admitRules(tx, doc, preIds.map((id) => ruleById.get(id)!), target, ts, h.available, false, eventRuleCtx) || !await available())) {
           if (recipient) { recipient.outcome = "invalid"; recipient.reason = "admission_revoked"; }
           return null;
         }
-        if (keys && !await claimEvents(tx, keys, ts, preIds)) {
+        if (keys && !await claimEvents(tx, keys, ts, effectivePreIds)) {
+          if (pRules.length) await addRecoveredMatches(tx, doc, keys, pRules, target, sitId, ts, h.available, d.eventIds, eventRuleCtx);
           if (recipient) recipient.outcome = "deduplicated";
           return null;
         }
@@ -330,11 +313,33 @@ export class AssistantCoordinator {
         }));
         S.mergeOutgoingResolutionIntoSituationInDoc(doc, sitId, recheckOut ? [recheckOut] : [liveOutgoing], recheckOut ? (!recheckOut.settled ? recheckOut.promiseEvent : undefined) : partialPromiseEv);
         doc.situations[sitId]!.status = "open";
-        if (keys && preIds.length) S.recordWatchRulesTriggeredInDoc(doc, preIds, ts, sitId);
-        return card;
+        const settled = pRules.length ? await settleCardWatchRulesInTx(tx, doc, {
+          matchedRules: pRules, effectivePreIds, hasKeys: Boolean(keys), receiptKeys: keys || undefined,
+          expectAlertNotification: Boolean(h.onCardAlertNotification), isCritical: isPreCritical, track: "requested",
+          now: ts, topicId: target, situationId: sitId, situationKey: cleanKey,
+          sourceApp: d.appId, sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds,
+          proactivePreferencesText: pPrefsText, prefsReadFailed: pPrefsErr, ledgerDbPath: h.ledger.dbPath,
+        }) : undefined;
+        return { sitId, topicId: doc.situations[sitId]?.linkedTopicId, pRules, settled };
       });
-      if (recipient && committedPromise) recipient.reason = "partial_reply_obligation";
-      return Boolean(committedPromise);
+      if (!committedPromise) return false;
+      if (recipient) recipient.reason = "partial_reply_obligation";
+      if (committedPromise.settled) {
+        if (committedPromise.settled.quietDeferred) { await this.#quietTimer.sync(false); return true; }
+        const res = await deliverOrDeferCardAlert(h.harness, {
+          sitId, sitKey: cleanKey, kind: "alert", topicId: committedPromise.topicId, targetTopicId: target,
+          sourceApp: d.appId, sourceLabel: d.appLabel, title: pTitle, summary: pSummary, eventIds: d.eventIds,
+          isCritical: isPreCritical, track: "requested", matchedRuleIds: committedPromise.pRules.map((r) => r.id),
+          ruleVersions: Object.fromEntries(committedPromise.pRules.map((r) => [r.id, ruleVersion(r)])),
+          timezone: snap?.quietHours?.timezone, ledgerDbPath: h.ledger.dbPath, getPreferencesText: h.getProactivePreferencesText,
+          verifySourceEvents: (ids, vers) => h.ledger.verifySourceEvents(ids, vers),
+          pendingDeliveries: committedPromise.settled.pendingDeliveries, continuousRules: committedPromise.settled.continuousRules,
+          syncQuietTimer: () => this.#quietTimer.sync(false), onCardAlertNotification: (ev) => h.onCardAlertNotification?.(ev),
+          now: () => this.#now(),
+        });
+        if (res === "delivered") this.#surface(sitId, "alert", d, pTitle, pSummary);
+      }
+      return true;
     }
 
     // MF-05: Coordinator model may ONLY intersect/narrow pre-authorized candidate rules that structurally match this event & target.
@@ -420,28 +425,29 @@ export class AssistantCoordinator {
       }
     }
     if (dec.action === "resolve_item") {
-      await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(
-        doc,
-        (i) => (i.id === (dec.itemId ?? `asst-${sitId}`) || i.situationId === sitId)
-          && S.canCoordinatorOperateOnItem({
-            mode: "resolve", item: i, itemSituation: doc.situations[i.situationId],
-            incomingApp: d.appId, incomingMatter: effMatter, targetTopicId: target,
-          }),
-        ts,
-      ));
+      await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(doc, (i) =>
+        (i.id === (dec.itemId ?? `asst-${sitId}`) || i.situationId === sitId)
+        && S.canCoordinatorOperateOnItem({ mode: "resolve", item: i, itemSituation: doc.situations[i.situationId], incomingApp: d.appId, incomingMatter: effMatter, targetTopicId: target }), ts));
       return;
     }
-    const prefsText = await h.getProactivePreferencesText?.();
-    const { evaluation: prefEval, effectiveQuiet } = await evaluateAssistantProactiveAdmission(h.harness, {
-      ledgerDbPath: h.ledger.dbPath, getPreferencesText: () => prefsText,
-      track: isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested",
-      isCritical, topicId: target, sourceApp: d.appId, sender: input.events.at(-1)?.sender, title, summary, nowMs: now, timezone: snap?.quietHours?.timezone,
-    });
+    let prefsText: string | undefined, prefsErr = false;
+    try { prefsText = await h.getProactivePreferencesText?.(); } catch { prefsErr = true; }
+    const track = isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested";
+    const { evaluation: prefEval } = prefsErr
+      ? { evaluation: { allowed: true, action: "defer_quiet_hours" as const, reason: undefined } }
+      : await evaluateAssistantProactiveAdmission(h.harness, {
+          ledgerDbPath: h.ledger.dbPath, getPreferencesText: () => prefsText, track, isCritical, topicId: target,
+          sourceApp: d.appId, sender: input.events.at(-1)?.sender, title, summary, nowMs: this.#now(), timezone: snap?.quietHours?.timezone,
+        });
     if (!prefEval.allowed && prefEval.action !== "defer_quiet_hours") {
       if (recipient) { recipient.outcome = "suppressed"; recipient.reason = prefEval.reason ?? "proactive_preferences_suppressed"; }
       return;
     }
-    const quietSuppressed = (effectiveQuiet.quiet || prefEval.action === "defer_quiet_hours") && !isCritical;
+    const liveQh = (await h.harness.snapshot(S.AssistantDoc, BG))?.quietHours ?? snap?.quietHours;
+    const realQuiet = prefsErr ? { quiet: !isCritical } : evaluateEffectiveQuietWindow({
+      nowMs: this.#now(), quietHours: liveQh, proactivePreferencesText: prefsText, isCritical, isWatchRule: matchedRules.length > 0, timezone: liveQh?.timezone,
+    });
+    const quietSuppressed = (realQuiet.quiet || prefEval.action === "defer_quiet_hours") && !isCritical;
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: activeBatchEvents, title, summary, envName,
@@ -456,11 +462,11 @@ export class AssistantCoordinator {
         if (out.status === "woken") recipient.wakeId = out.wakeId;
         if (out.status === "skipped") recipient.outcome = "invalid";
       }
-      if (out.status === "woken" || out.status === "fallback_notified" || (out.status === "deferred_by_voice" && isCritical)) {
+      if (out.status === "woken" || (out.status === "fallback_notified" && out.reason !== "quiet_hours_deferred") || (out.status === "deferred_by_voice" && isCritical)) {
         this.#surface(sitId, "alert", d, title, summary);
         return true;
       }
-      return;
+      return out.status === "fallback_notified";
     }
     const kind: P.AssistantItemKind = dec.action === "wake_chat" || hasOpenPromise ? "alert" : (dec.kind ?? (d.urgency === "high" ? "alert" : "fyi"));
     const prior = dec.itemId ? activeItems.find((i) => i.id === dec.itemId) : undefined;
@@ -515,7 +521,8 @@ export class AssistantCoordinator {
         if (recipient) { recipient.outcome = "invalid"; recipient.reason = "admission_revoked"; }
         return null;
       }
-      if (keys && !await claimEvents(tx, keys, ts, effectivePreIds)) {
+      if (keys && !await claimEvents(tx, keys, ts, matchedRules.length ? matchedRules.map((r) => r.id) : effectivePreIds)) {
+        if (matchedRules.length) await addRecoveredMatches(tx, doc, keys, matchedRules, target, tSitId, ts, h.available, d.eventIds, eventRuleCtx);
         if (recipient) recipient.outcome = "deduplicated";
         return null;
       }
@@ -533,11 +540,11 @@ export class AssistantCoordinator {
       }));
       S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [latestOut], finalPromiseEv);
       const settledRules = await settleCardWatchRulesInTx(tx, doc, {
-        quietSuppressed, matchedRules, effectivePreIds, hasKeys: Boolean(keys),
+        matchedRules, effectivePreIds, hasKeys: Boolean(keys), receiptKeys: keys || undefined,
         expectAlertNotification: card.kind === "alert" && Boolean(h.onCardAlertNotification),
-        isCritical, now: ts, topicId: target, situationId: tSitId, situationKey: tKey,
+        isCritical, track, now: ts, topicId: target, situationId: tSitId, situationKey: tKey,
         sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, eventIds: d.eventIds,
-        proactivePreferencesText: prefsText, ledgerDbPath: h.ledger.dbPath,
+        proactivePreferencesText: prefsText, prefsReadFailed: prefsErr, ledgerDbPath: h.ledger.dbPath,
       });
       return { sitId: tSitId, sitKey: tKey, kind: card.kind, topicId: doc.situations[tSitId]?.linkedTopicId, ...settledRules };
     });
@@ -547,18 +554,22 @@ export class AssistantCoordinator {
       if (recipient) recipient.reason = "quiet_card";
       return true;
     }
-    const track = isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested";
     const postAlert = await deliverOrDeferCardAlert(h.harness, {
       sitId: committed.sitId, sitKey: committed.sitKey, kind: committed.kind, topicId: committed.topicId, targetTopicId: target,
       sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, eventIds: d.eventIds, isCritical, track,
+      matchedRuleIds: matchedRules.map((r) => r.id),
+      ruleVersions: matchedRules.length ? Object.fromEntries(matchedRules.map((r) => [r.id, ruleVersion(r)])) : undefined,
       timezone: snap?.quietHours?.timezone, ledgerDbPath: h.ledger.dbPath, getPreferencesText: h.getProactivePreferencesText,
       verifySourceEvents: (ids, vers) => h.ledger.verifySourceEvents(ids, vers),
       pendingDeliveries: committed.pendingDeliveries, continuousRules: committed.continuousRules,
       syncQuietTimer: () => this.#quietTimer.sync(false), onCardAlertNotification: (ev) => h.onCardAlertNotification?.(ev),
       now: () => this.#now(),
     });
-    if (recipient) recipient.reason = postAlert.deferredToQuiet ? "quiet_card" : "card";
-    if (postAlert.deferredToQuiet) return true;
+    if (recipient) {
+      if (postAlert === "rejected") { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
+      else recipient.reason = postAlert === "deferred" ? "quiet_card" : "card";
+    }
+    if (postAlert !== "delivered") return postAlert === "deferred";
     this.#surface(committed.sitId, committed.kind, d, title, summary);
     return true;
   }
@@ -676,9 +687,7 @@ export class AssistantCoordinator {
       const snap = await this.host.harness.snapshot(S.AssistantDoc, ctx);
       if (!(snap?.items ?? []).some((i) => P.isAssistantItemExpired(i, Date.now())) || this.#blocked(opts.ignoreGate)) return 0;
       return (await this.#commitItems((doc, ts) => S.pruneExpiredAssistantItemsInDoc(doc, ts) || null, ctx)) ?? 0;
-    })().finally(() => {
-      if (this.#pruneInFlight === run) this.#pruneInFlight = null;
-    });
+    })().finally(() => { if (this.#pruneInFlight === run) this.#pruneInFlight = null; });
     this.#pruneInFlight = run;
     return run;
   }
@@ -726,16 +735,10 @@ export class AssistantCoordinator {
         const boundMatter: P.AssistantMatterIdentity | undefined = pa.binding?.matter ?? preItem.matterIdentity ?? preSit?.matterIdentity
           ?? (chatId ? compact({ accountKey: `lark:${profile}`, chatId, threadId: pa.binding?.threadId, replyToMessageId: pa.binding?.replyToMessageId }) : undefined);
         const outCheck = await h.ledger.inspectOutgoingResolution({
-          eventIds: preSit?.eventIds,
-          sourceApp: preItem.sourceApp,
-          situationKey: preSit?.key,
-          title: preItem.title,
-          matter: boundMatter,
-          minOccurredAt: preSit?.eventIds?.length ? undefined : preItem.createdAt,
+          eventIds: preSit?.eventIds, sourceApp: preItem.sourceApp, situationKey: preSit?.key,
+          title: preItem.title, matter: boundMatter, minOccurredAt: preSit?.eventIds?.length ? undefined : preItem.createdAt,
         });
-        if (outCheck.replied) {
-          failHttp(409, "assistant_matter_already_replied", "检测到你已在该会话回复过此事项，已阻止重复发送；如需继续请重新生成确认卡。");
-        }
+        if (outCheck.replied) failHttp(409, "assistant_matter_already_replied", "检测到你已在该会话回复过此事项，已阻止重复发送；如需继续请重新生成确认卡。");
       }
       const claimed = await h.harness.commit(async (tx) => {
         const dup = await checkItemDeliveryReceiptInTx<ItemAck>(tx, input.intent, true);

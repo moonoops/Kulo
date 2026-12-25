@@ -107,12 +107,12 @@ export function createQuietResumeScheduler(opts: {
   const setT = opts.setTimer ?? ((fn, ms) => { const h = setTimeout(fn, ms); (h as { unref?: () => void }).unref?.(); return h; });
   const clrT = opts.clearTimer ?? ((h) => clearTimeout(h));
   let handle: ReturnType<typeof setTimeout> | undefined, armedAt: number | null = null, closed = false;
-  let inFlight: Promise<number | null> | null = null, dirty = false, dirtyForceFlush = false, inWakeDue = false;
+  let inFlight: Promise<number | null> | null = null, dirty = false, dirtyForceFlush = false, wakeDueDepth = 0;
   const clear = () => { if (handle !== undefined) { clrT(handle); handle = undefined; } armedAt = null; };
   const runWakeDue = async () => {
-    inWakeDue = true;
+    wakeDueDepth += 1;
     try { await opts.onWakeDue().catch(() => {}); }
-    finally { inWakeDue = false; }
+    finally { wakeDueDepth -= 1; }
   };
   const arm = (wakeAt: number) => {
     if (closed || (handle !== undefined && armedAt === wakeAt)) return;
@@ -124,7 +124,7 @@ export function createQuietResumeScheduler(opts: {
       if (closed) return;
       if (opts.now() < wakeAt) { arm(wakeAt); return; }
       if (opts.isBlocked()) { arm(opts.now() + 1_000); return; }
-      void fireAndSync();
+      void syncImpl(true, false);
     }, delay);
   };
   const scheduleNext = (res: { hasDue: boolean; nextWakeAt: number | null }, justFlushed: boolean) => {
@@ -161,7 +161,7 @@ export function createQuietResumeScheduler(opts: {
   const syncImpl = (forceFlushIfDue = true, justFlushed = false): Promise<number | null> => {
     if (closed) return Promise.resolve(null);
     if (inFlight) {
-      if (inWakeDue) {
+      if (wakeDueDepth > 0) {
         if (forceFlushIfDue) { dirty = true; dirtyForceFlush = true; }
         return Promise.resolve(armedAt);
       }
@@ -172,12 +172,6 @@ export function createQuietResumeScheduler(opts: {
     const p = runSync(forceFlushIfDue, justFlushed).finally(() => { if (inFlight === p) inFlight = null; });
     inFlight = p;
     return p;
-  };
-  const fireAndSync = async () => {
-    if (closed) return;
-    if (opts.isBlocked()) { arm(opts.now() + 1_000); return; }
-    await runWakeDue();
-    await syncImpl(false, true);
   };
   const sync = (forceFlushIfDue = true): Promise<number | null> => syncImpl(forceFlushIfDue, false);
   const unsub = onGlobalProactivePreferencesChanged(() => { void sync(true); });

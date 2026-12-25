@@ -49,7 +49,9 @@ import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
     type LarkExecRunner, type LarkSyncCursorRecord,} from "../packages/hub/src/connectors/lark-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { reviewRelationship } from "../packages/hub/src/core/hub-confirmations.js";
-import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { ProactiveDeliveryDoc, admitProactiveDeliveryInTx, resolveDeliveryObligationId } from "../packages/hub/src/proactive-delivery.js";
+import { claimProactiveNotificationSend, confirmProactiveCompensationNotified, ruleVersion } from "../packages/hub/src/assistant-delivery.js";
+import { HubTopicManager } from "../packages/hub/src/hub-topic-manager.js";
 import { createQuietResumeScheduler } from "../packages/hub/src/quiet-window.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc,
   WorkerRelayEntry } from "../packages/hub/src/state.js";
@@ -2546,5 +2548,543 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       .find((r) => r.situationKey === "lark:hr_secret")!;
     expect(forgottenRec.reviewOutcome).toBe("cancelled");
     expect(forgottenRec.notificationPending).toBeUndefined();
+  });
+
+  it("Gate 2 R4 (01..07): breaks __reconcile_pending__ <-> sync(false) deadlock, settles 07:59:59.999->08:00:00.001 & 23:00:00.001 crossings + allowWatchRules + partial-reply finite rules + co-matched once/continuous survival + exclusive sendToken lease + forgetEvents HA speech block", async () => {
+    const ledger = mkLed("kulo-r4-all-");
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+
+    const t0130 = Date.UTC(2026, 11, 26, 1, 30, 0);
+    const t0759 = Date.UTC(2026, 11, 26, 7, 59, 59, 999);
+    const t0800 = Date.UTC(2026, 11, 26, 8, 0, 0, 1);
+    const t0805 = Date.UTC(2026, 11, 26, 8, 5, 0);
+    const t2259 = Date.UTC(2026, 11, 26, 22, 59, 59, 999);
+    const t2300 = Date.UTC(2026, 11, 26, 23, 0, 0, 1);
+    const tNext0801 = Date.UTC(2026, 11, 27, 8, 0, 1);
+    let clock = t0130;
+
+    await harness.commit(async (tx) => {
+      const [doc, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      ensureAssistantState(doc);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.topics!.root!.conversationId = rootCid;
+      st.conversationToTopic![String(rootCid)] = "root";
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false };
+      doc.watchRules = [
+        makeRule({ id: "wr_01_deadlock", label: "死锁测试规则", mode: "continuous", apps: ["飞书"], keywords: ["死锁回归"] }),
+        makeRule({ id: "wr_02_cross_out", label: "跨出静默一次性规则", mode: "once", apps: ["飞书"], condition: "早八跨界评审" }),
+        makeRule({ id: "wr_03_cross_in", label: "跨入静默一次性规则", mode: "once", apps: ["飞书"], condition: "晚十一跨界发布" }),
+        makeRule({ id: "wr_03_pref_err", label: "偏好异常降级规则", mode: "once", apps: ["飞书"], condition: "偏好读取异常" }),
+        makeRule({ id: "wr_04_partial", label: "部分回复一次性规则", mode: "once", apps: ["飞书"], keywords: ["部分回复盯盘"] }),
+        makeRule({ id: "wr_05_once_a", label: "同源一次规则A", mode: "once", apps: ["飞书"], condition: "同源双命中" }),
+        makeRule({ id: "wr_05_cont_b", label: "同源持续规则B", mode: "continuous", apps: ["飞书"], condition: "同源双命中" }),
+        makeRule({ id: "wr_05_pure_cont", label: "纯持续发送前复验", mode: "continuous", apps: ["飞书"], condition: "纯持续撤规则" }),
+        makeRule({ id: "wr_07_ha_forget", label: "撤单阻断语音播报", mode: "once", apps: ["飞书"], condition: "撤单语音阻断" }),
+      ];
+    }, BG);
+
+    const emitted: P.MainSessionNotificationEvent[] = [];
+    const surfaced: Array<{ situationId: string; title: string; summary: string }> = [];
+    let emitOnline = true;
+    let prefsHook: (() => Promise<string>) | undefined;
+    let verifyHook: ((ids: readonly string[], versions?: Readonly<Record<string, string>>) => Promise<boolean | "alive" | "deleted" | "unavailable">) | undefined;
+
+    const wakeService = reg(new AssistantProactiveWakeService({
+      harness, redact: idFn, agentName: () => "Kulo",
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async () => ({ topicId: "root", conversation: rootConv }),
+      resumeIfNotRecovering: () => {},
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        emitted.push(ev);
+        return true;
+      },
+      verifySourceEvents: (ids, versions) => (verifyHook ? verifyHook(ids, versions) : ledger.verifySourceEvents(ids, versions)),
+      ledgerDbPath: ledger.dbPath,
+      getProactivePreferencesText: () => (prefsHook ? prefsHook() : ""),
+      now: () => clock,
+    }));
+
+    let coordAction: "upsert_card" | "wake_chat" = "upsert_card";
+    const coord = reg(new AssistantCoordinator({
+      harness, ledger, now: () => clock,
+      getProactivePreferencesText: () => (prefsHook ? prefsHook() : ""),
+      ambientModel: {
+        completeZeroToolJson: async () => JSON.stringify({ action: coordAction, kind: "alert", title: "提醒标题", summary: "提醒正文" }),
+      } as never,
+      agentName: () => "Kulo", redact: idFn, envDisplayName: () => "Mac",
+      isForegroundBusy: () => false,
+      createDetachedOrchestratorConversation: async () => ({ id: rootConv.id }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      executeProactiveWake: (inp) => wakeService.executeWake(inp),
+      reconcileProactiveDeliveries: (c) => wakeService.reconcilePendingDeliveries(c).then(() => {}),
+      onCardAlertNotification: (inp) => wakeService.emitCardAlertNotification(inp),
+      onAlertSurfaced: (ev) => { surfaced.push({ situationId: ev.situationId, title: ev.title, summary: ev.summary }); },
+    }));
+
+    // --- [01] AB-BA Deadlock test: __reconcile_pending__ deferring to preference quiet window vs concurrent syncQuietResumeTimer(true) ---
+    clock = t0805;
+    await harness.commit(async (tx) => {
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-01-dl", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_01_dl", situationKey: "lark:dl", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "死锁回归", summary: "死锁回归验证", ruleIds: ["wr_01_deadlock"],
+        requestId: "kulo:assistant-wake:wake-01-dl",
+        reviewOutcome: "failed", disposition: "deliver", deliveryStatus: "owed",
+        notificationPending: true, notificationId: "notif-01-dl", compensatedAt: t0805, createdAt: t0805, updatedAt: t0805,
+      });
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-01-due", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_01_due", situationKey: "lark:due", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "到期项", summary: "到期项验证", ruleIds: ["wr_01_deadlock"],
+        requestId: "kulo:assistant-wake:wake-01-due",
+        reviewOutcome: "prepared", disposition: "deliver", deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred",
+        createdAt: t0130, updatedAt: t0130,
+      });
+    }, BG);
+
+    let releaseSyncPrefs!: () => void;
+    let enteredSyncPrefs!: () => void;
+    const syncPrefsEntered = new Promise<void>((r) => { enteredSyncPrefs = r; });
+    let prefCallIdx = 0;
+    prefsHook = async () => {
+      prefCallIdx += 1;
+      if (prefCallIdx === 1) {
+        enteredSyncPrefs();
+        await new Promise<void>((r) => { releaseSyncPrefs = r; });
+        return "";
+      }
+      return "# 主动提醒偏好\n- 每天 07:00 到 09:00 免打扰\n";
+    };
+    const pSync = wakeService.syncQuietResumeTimer(true);
+    await syncPrefsEntered;
+    const pReconcile = wakeService.reconcilePendingDeliveries(BG);
+    await sleep(20);
+    releaseSyncPrefs();
+    const settledDeadlock = await Promise.race([
+      Promise.all([pSync, pReconcile]).then(() => "ok" as const),
+      sleep(2_500).then(() => "deadlocked" as const),
+    ]);
+    expect(settledDeadlock).toBe("ok");
+    prefsHook = undefined;
+    clock = Date.UTC(2026, 11, 26, 9, 5, 0);
+    await wakeService.reconcilePendingDeliveries(BG);
+
+    // --- [02] 07:59:59.999 -> 08:00:00.001 crossing OUT of quiet hours right after pre-tx quiet check and before #commitItems ---
+    emitted.length = 0;
+    surfaced.length = 0;
+    clock = t0759;
+    coordAction = "upsert_card";
+    let cross02Calls = 0;
+    prefsHook = async () => {
+      cross02Calls += 1;
+      // Keep 07:59:59.999 for pre-tx admission check, then advance to 08:00:00.001 right after!
+      if (cross02Calls === 1) queueMicrotask(() => { clock = t0800; });
+      return "";
+    };
+    const { inserted: ins02 } = await ingEvents(ledger, "local", "b-02", [
+      makeConnectorEvent({ nativeEventId: "ev-02", appId: "lark:default", appLabel: "飞书", sender: "PM", title: "PM", body: "早八跨界评审", occurredAt: t0759 }),
+    ], { driverId: "lark-cli", now: t0759 });
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-02", situationKey: "lark:cross_out_02", appId: ins02[0]!.appId, appLabel: ins02[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins02[0]!.body, eventIds: [ins02[0]!.id],
+        firstAt: t0759, lastAt: t0759, createdAt: t0759,
+      } as never,
+      events: [ins02[0]!], matchedRuleIds: ["wr_02_cross_out"],
+    });
+    await coord.waitIdle();
+    prefsHook = undefined;
+    expect((await snapAsst(harness))?.watchRules?.find((r) => r.id === "wr_02_cross_out")?.status).toBe("triggered");
+    expect(emitted).toHaveLength(1);
+    const rec02 = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.situationKey === "lark:cross_out_02")!;
+    const com02 = Object.values((await harness.snapshot(WorkContinuityDoc, BG))!.commitments).find((c) => c.deliveryRecordKey === rec02.key)!;
+    expect(rec02.deliveryStatus).toBe("published");
+    expect(com02.status).toBe("fulfilled");
+
+    // --- [03a] Crossing INTO 23:00:00.001 during final async verifySourceEvents ---
+    emitted.length = 0;
+    surfaced.length = 0;
+    clock = t2259;
+    coordAction = "upsert_card";
+    const origVerify = ledger.verifySourceEvents.bind(ledger);
+    const verifySpy = vi.spyOn(ledger, "verifySourceEvents").mockImplementation(async (ids, vers) => {
+      clock = t2300;
+      return origVerify(ids, vers);
+    });
+    const { inserted: ins03 } = await ingEvents(ledger, "local", "b-03", [
+      makeConnectorEvent({ nativeEventId: "ev-03", appId: "lark:default", appLabel: "飞书", sender: "Ops", title: "Ops", body: "晚十一跨界发布", occurredAt: t2259 }),
+    ], { driverId: "lark-cli", now: t2259 });
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-03", situationKey: "lark:cross_in_03", appId: ins03[0]!.appId, appLabel: ins03[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins03[0]!.body, eventIds: [ins03[0]!.id],
+        firstAt: t2259, lastAt: t2259, createdAt: t2259,
+      } as never,
+      events: [ins03[0]!], matchedRuleIds: ["wr_03_cross_in"],
+    });
+    await coord.waitIdle();
+    verifySpy.mockRestore();
+    expect(emitted).toHaveLength(0);
+    expect(surfaced).toHaveLength(0);
+    const rec03At2300 = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.situationKey === "lark:cross_in_03")!;
+    const com03At2300 = Object.values((await harness.snapshot(WorkContinuityDoc, BG))!.commitments).find((c) => c.deliveryRecordKey === rec03At2300.key)!;
+    expect(rec03At2300.deliveryStatus).toBe("deferred");
+    expect(com03At2300.status).toBe("deferred");
+
+    clock = tNext0801;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec03At2300.key]!.deliveryStatus).toBe("published");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))!.commitments[com03At2300.id]!.status).toBe("fulfilled");
+
+    // --- [03b] Preferences read failure fails closed to deferred instead of sending ---
+    emitted.length = 0;
+    surfaced.length = 0;
+    clock = tNext0801 + 1_000;
+    let failPrefs = true;
+    prefsHook = async () => {
+      if (failPrefs) throw new Error("EIO: preferences read failed");
+      return "";
+    };
+    const { inserted: ins03Err } = await ingEvents(ledger, "local", "b-03-err", [
+      makeConnectorEvent({ nativeEventId: "ev-03-err", appId: "lark:default", appLabel: "飞书", sender: "Ops", title: "Ops", body: "偏好读取异常测试", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-03-err", situationKey: "lark:pref_err_03", appId: ins03Err[0]!.appId, appLabel: ins03Err[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins03Err[0]!.body, eventIds: [ins03Err[0]!.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ins03Err[0]!], matchedRuleIds: ["wr_03_pref_err"],
+    });
+    await coord.waitIdle();
+    expect(emitted).toHaveLength(0);
+    expect(surfaced).toHaveLength(0);
+    failPrefs = false;
+    prefsHook = undefined;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+
+    // --- [03c] allowWatchRules=true MUST NOT bypass quiet hours for ruleless assistant_proactive_wake ---
+    await commitAsst(harness, (doc) => {
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+    });
+    clock = t0130;
+    await wakeService.syncQuietResumeTimer(false);
+    const rulelessWake = fakeEntry(41, CoordinatorEventEntry.kind, {
+      eventKind: "assistant_proactive_wake", wakeId: "wake-ruleless-0130",
+      situationId: "sit_ruleless", wakeUrgency: "high", suppressReplyNotification: false, createdAt: t0130,
+    });
+    const rulelessReply = fakeEntry(42, AssistantEntry.kind, undefined, [{ role: "assistant", content: [{ type: "text", text: "普通主动跟进" }] }]);
+    expect(wakeService.decorateTopicNotification(
+      { id: "n-ruleless", kind: "reply_completed", topicId: "root", summary: "普通主动跟进", createdAt: t0130 },
+      [rulelessWake, rulelessReply],
+      42,
+    )).toBeNull();
+
+    const ruledWake = fakeEntry(43, CoordinatorEventEntry.kind, {
+      eventKind: "assistant_proactive_wake", wakeId: "wake-ruled-0130",
+      matchedRuleIds: ["wr_01_deadlock"],
+      situationId: "sit_ruled", wakeUrgency: "high", suppressReplyNotification: false, createdAt: t0130,
+    });
+    const ruledReply = fakeEntry(44, AssistantEntry.kind, undefined, [{ role: "assistant", content: [{ type: "text", text: "规则授权提醒" }] }]);
+    expect(wakeService.decorateTopicNotification(
+      { id: "n-ruled", kind: "reply_completed", topicId: "root", summary: "规则授权提醒", createdAt: t0130 },
+      [ruledWake, ruledReply],
+      44,
+    )).not.toBeNull();
+
+    // Also verify HubTopicManager.#emitAutoWakeReplyIfNotQuiet directly on real conversation entries!
+    const topicNotifs: P.MainSessionNotificationEvent[] = [];
+    const tmConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const tmTopicId = `topic-${Number(tmConv.id)}`;
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![tmTopicId] = { id: tmTopicId, conversationId: Number(tmConv.id), title: "测试话题", createdAt: t0130, updatedAt: t0130 };
+      st.conversationToTopic![String(tmConv.id)] = tmTopicId;
+    }, BG);
+    const tm = new HubTopicManager({
+      harness,
+      settingsStore: { getAgentName: () => "Kulo" } as never,
+      envManager: { getEnvDescriptor: () => undefined },
+      runtimeGates: { isClosed: () => false, isRecovering: () => false, isHandoverBarrierActive: () => false, resumeIfNotRecovering: () => {}, broadcastTickets: async () => {} },
+      uploads: { revision: 1, getUpload: () => null, readUploadBytes: () => Buffer.alloc(0), toChatAttachment: (r: never) => r } as never,
+      projects: { get: async () => { throw new Error("none"); }, list: async () => [], reconcileCancellations: async () => {} } as never,
+      connectionManager: { redact: idFn, redactionRevision: 1 },
+      listeners: new Set([{ onNotification: (e) => { topicNotifs.push(e); } }]),
+      voiceCalls: { topicUpdated: () => {}, recheckTargets: () => {} },
+      contextCompaction: { pruneCommittedBaseline: async () => {} },
+      orchestrator: { resolveAgent: () => ({ model: { provider: "openai", modelId: "faux-1" }, thinkingLevel: "medium" }), extensions: () => [], tools: () => [], mainWorkspaceDir: "/tmp" },
+      completeBackgroundTitle: async () => '{"title":null}',
+      projection: {
+        hydrateMessages: async () => [],
+        projectTopicMessages: (v) => v.entries.filter(AssistantEntry.is).map((e) => ({
+          id: Number(e.id), role: "assistant" as const,
+          text: ((e.model?.[0] as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text) ?? "ok",
+          createdAt: t0130,
+        })),
+        projectTopicLiveState: () => ({ busy: false, activeTools: [], queuedCount: 0 }),
+      },
+      cleanup: { closeOrchestratorBrowserSession: async () => {}, discardTicketStagedWorkspace: async () => {} },
+    });
+    const nowSpy03c = vi.spyOn(Date, "now").mockReturnValue(t0130);
+    try {
+      const cache = await tm.ensureTopicWatched(tmTopicId, tmConv, BG);
+      void cache;
+      registerCleanup(() => tm.stopAllWatches(async (w) => { await w(); }));
+      await harness.commit(async (tx) => {
+        await tx.appendEntry(CoordinatorEventEntry, tmConv.id, {
+          data: { eventKind: "assistant_proactive_wake", wakeId: "wake-tm-ruleless", situationId: "sit_tm_0", wakeUrgency: "high", createdAt: t0130 },
+        });
+        await tx.appendEntry(AssistantEntry, tmConv.id, {
+          model: [fauxAssistantMessage("无规则深夜回复")],
+        });
+      }, BG);
+      await sleep(60);
+      expect(topicNotifs).toHaveLength(0);
+    } finally {
+      nowSpy03c.mockRestore();
+    }
+
+    await commitAsst(harness, (doc) => {
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false };
+    });
+
+    // --- [04] Partial outgoing reply (replied=true, settled=false) hitting once watch rule at 01:30 -> deferred & delivered at 08:05 ---
+    emitted.length = 0;
+    clock = t0130;
+    const { inserted: ins04 } = await ingEvents(ledger, "local", "b-04", [
+      makeConnectorEvent({
+        nativeEventId: "ev-04-in", appId: "lark:default", appLabel: "飞书", sender: "客户", title: "客户",
+        body: "部分回复盯盘报价单请确认", occurredAt: t0130,
+        messageMeta: { messageId: "om_04_in", chatId: "oc_04_partial", chatType: "p2p" },
+      }),
+      makeConnectorEvent({
+        nativeEventId: "ev-04-out", appId: "lark:default", appLabel: "飞书", direction: "outgoing",
+        sender: "我", title: "客户", body: "收到，我稍后核对完发你", occurredAt: t0130 + 1_000,
+        messageMeta: { messageId: "om_04_out", chatId: "oc_04_partial", chatType: "p2p", replyToMessageId: "om_04_in" },
+      }),
+    ], { driverId: "lark-cli", now: t0130 + 1_000 });
+    const inEv04 = ins04[0]!;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-04", situationKey: "lark:default:oc_04_partial", appId: inEv04.appId, appLabel: inEv04.appLabel,
+        category: "work", urgency: "high", digest: inEv04.body, eventIds: [inEv04.id],
+        firstAt: t0130, lastAt: t0130, createdAt: t0130,
+      } as never,
+      events: [inEv04], matchedRuleIds: ["wr_04_partial"], deterministicRuleIds: ["wr_04_partial"],
+    });
+    await coord.waitIdle();
+    expect(emitted).toHaveLength(0);
+    expect((await snapAsst(harness))?.watchRules?.find((r) => r.id === "wr_04_partial")?.status).toBe("triggered");
+    const rec04 = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.ruleIds.includes("wr_04_partial"))!;
+    expect(rec04).toBeDefined();
+    expect(rec04.deliveryStatus).toBe("deferred");
+    const com04 = Object.values((await harness.snapshot(WorkContinuityDoc, BG))!.commitments).find((c) => c.deliveryRecordKey === rec04.key)!;
+    expect(com04.status).toBe("deferred");
+
+    clock = t0805;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec04.key]!.deliveryStatus).toBe("published");
+    expect((await harness.snapshot(WorkContinuityDoc, BG))!.commitments[com04.id]!.status).toBe("fulfilled");
+
+    // --- [05a] Co-matched once rule A + continuous rule B on card alert: notification fails -> delete A -> B survives & notifies! ---
+    emitted.length = 0;
+    emitOnline = false;
+    clock = t0805 + 10_000;
+    const { inserted: ins05 } = await ingEvents(ledger, "local", "b-05", [
+      makeConnectorEvent({ nativeEventId: "ev-05", appId: "lark:default", appLabel: "飞书", sender: "SRE", title: "SRE", body: "同源双命中网关告警", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-05", situationKey: "lark:co_match_05", appId: ins05[0]!.appId, appLabel: ins05[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins05[0]!.body, eventIds: [ins05[0]!.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ins05[0]!], matchedRuleIds: ["wr_05_once_a", "wr_05_cont_b"],
+    });
+    await coord.waitIdle();
+    expect(emitted).toHaveLength(0);
+    const rec05Before = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.situationKey === "lark:co_match_05")!;
+    expect(rec05Before.ruleIds).toEqual(expect.arrayContaining(["wr_05_once_a", "wr_05_cont_b"]));
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = (doc.watchRules ?? []).filter((r) => r.id !== "wr_05_once_a");
+    });
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    const rec05After = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec05Before.key]!;
+    expect(rec05After.deliveryStatus).toBe("published");
+    expect(rec05After.ruleIds).toEqual(["wr_05_cont_b"]);
+
+    // --- [05b] Pure continuous rule deleted during post-commit async window BEFORE send -> rejected (0 notification & 0 HA speech)! ---
+    emitted.length = 0;
+    surfaced.length = 0;
+    clock = t0805 + 20_000;
+    let revokeContOnSecondPref = false;
+    let contPrefCalls = 0;
+    prefsHook = async () => {
+      contPrefCalls += 1;
+      if (revokeContOnSecondPref && contPrefCalls >= 2) {
+        revokeContOnSecondPref = false;
+        await commitAsst(harness, (doc) => {
+          doc.watchRules = (doc.watchRules ?? []).filter((r) => r.id !== "wr_05_pure_cont");
+        });
+      }
+      return "";
+    };
+    revokeContOnSecondPref = true;
+    const { inserted: ins05b } = await ingEvents(ledger, "local", "b-05b", [
+      makeConnectorEvent({ nativeEventId: "ev-05b", appId: "lark:default", appLabel: "飞书", sender: "SRE", title: "SRE", body: "纯持续撤规则告警", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-05b", situationKey: "lark:pure_cont_05b", appId: ins05b[0]!.appId, appLabel: ins05b[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins05b[0]!.body, eventIds: [ins05b[0]!.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ins05b[0]!], matchedRuleIds: ["wr_05_pure_cont"],
+    });
+    await coord.waitIdle();
+    prefsHook = undefined;
+    expect(emitted).toHaveLength(0);
+    expect(surfaced).toHaveLength(0);
+
+    // --- [05c] Semantic recovery (addRecoveredMatches) merges recovered continuous rule B into once rule A's active obligation so deleting A still delivers via B! ---
+    const ruleRecA = makeRule({ id: "wr_05_rec_a", label: "先命中一次规则A", mode: "once", apps: ["飞书"], keywords: ["恢复补命中"] });
+    const ruleRecB = makeRule({ id: "wr_05_rec_b", label: "后恢复持续规则B", mode: "continuous", apps: ["飞书"], condition: "需要跟进" });
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = [...(doc.watchRules ?? []), ruleRecA, ruleRecB];
+    });
+    emitted.length = 0;
+    emitOnline = false;
+    clock = t0805 + 25_000;
+    const { inserted: ins05c } = await ingEvents(ledger, "local", "b-05c", [
+      makeConnectorEvent({ nativeEventId: "ev-05c", appId: "lark:default", appLabel: "飞书", sender: "SRE", title: "SRE", body: "恢复补命中数据库抖动", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    const ev05c = ins05c[0]!;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-05c-1", situationKey: "lark:rec_merge_05c", appId: ev05c.appId, appLabel: ev05c.appLabel,
+        category: "work", urgency: "high", digest: ev05c.body, eventIds: [ev05c.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ev05c], matchedRuleIds: ["wr_05_rec_a"], deterministicRuleIds: ["wr_05_rec_a"], rulesOnly: true,
+      decision: {
+        startedAt: clock, title: "数据库抖动", suggested: "remind",
+        matchedRuleIds: ["wr_05_rec_a"], candidateRules: [ruleRecA, ruleRecB],
+        ruleVersions: { wr_05_rec_a: ruleVersion(ruleRecA), wr_05_rec_b: ruleVersion(ruleRecB) },
+      } as never,
+    });
+    await coord.waitIdle();
+    // Now semantic recovery dispatches ruleRecB on the already-claimed receipt!
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-05c-2", situationKey: "lark:rec_merge_05c", appId: ev05c.appId, appLabel: ev05c.appLabel,
+        category: "work", urgency: "high", digest: ev05c.body, eventIds: [ev05c.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ev05c], matchedRuleIds: ["wr_05_rec_b"], recovered: true,
+      decision: {
+        startedAt: clock, title: "数据库抖动", suggested: "remind",
+        matchedRuleIds: ["wr_05_rec_b"], candidateRules: [ruleRecA, ruleRecB],
+        ruleVersions: { wr_05_rec_a: ruleVersion(ruleRecA), wr_05_rec_b: ruleVersion(ruleRecB) },
+      } as never,
+    });
+    await coord.waitIdle();
+    const rec05cMerged = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.sourceEventIds?.includes(ev05c.id))!;
+    expect(rec05cMerged.ruleIds).toEqual(expect.arrayContaining(["wr_05_rec_a", "wr_05_rec_b"]));
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = (doc.watchRules ?? []).filter((r) => r.id !== "wr_05_rec_a");
+    });
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec05cMerged.key]!.deliveryStatus).toBe("published");
+
+    // --- [06] Exclusive persistent send lease (activeSendToken & sendingLeaseUntil) blocks concurrent claim & reconnect double-send ---
+    emitted.length = 0;
+    clock = t0805 + 30_000;
+    const leaseRec = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-06-lease", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+      situationId: "sit_06_lease", situationKey: "lark:lease_06", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "独占租约标题", summary: "独占租约正文", ruleIds: ["wr_05_cont_b"],
+      requestId: "kulo:assistant-wake:wake-06-lease",
+      reviewOutcome: "failed", disposition: "deliver", deliveryStatus: "owed",
+      notificationPending: true, notificationId: "notif-06-lease", compensatedAt: clock, createdAt: clock, updatedAt: clock,
+    }), BG);
+    const leaseIdentity = {
+      obligationId: resolveDeliveryObligationId(leaseRec),
+      generation: leaseRec.generation,
+      notificationId: "notif-06-lease",
+    };
+    const [claimA, claimB] = await Promise.all([
+      claimProactiveNotificationSend(harness, { recKey: leaseRec.key, expected: leaseIdentity, now: () => clock }, BG),
+      claimProactiveNotificationSend(harness, { recKey: leaseRec.key, expected: leaseIdentity, now: () => clock }, BG),
+    ]);
+    expect([claimA.allowed, claimB.allowed].filter(Boolean)).toHaveLength(1);
+    const winner = claimA.allowed ? claimA : claimB;
+    expect(typeof winner.sendToken).toBe("string");
+    const leasedSnap = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[leaseRec.key] as unknown as { activeSendToken?: string; sendingLeaseUntil?: number };
+    expect(leasedSnap.activeSendToken).toBe(winner.sendToken);
+    expect(leasedSnap.sendingLeaseUntil).toBeGreaterThan(clock);
+
+    // Simulated listener reconnect recovery while lease is active MUST NOT emit a duplicate notification!
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+
+    // Wrong sendToken cannot confirm; matching sendToken confirms notifiedAt and clears lease!
+    expect(await confirmProactiveCompensationNotified(harness, leaseRec.key, () => clock, BG, leaseIdentity, "send-wrong-token")).toBe(false);
+    expect(await confirmProactiveCompensationNotified(harness, leaseRec.key, () => clock, BG, leaseIdentity, winner.sendToken)).toBe(true);
+    const confirmedSnap = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[leaseRec.key] as unknown as {
+      notifiedAt?: number; deliveryStatus: string; activeSendToken?: string; sendingLeaseUntil?: number;
+    };
+    expect(confirmedSnap.notifiedAt).toBe(clock);
+    expect(confirmedSnap.deliveryStatus).toBe("published");
+    expect(confirmedSnap.activeSendToken).toBeUndefined();
+    expect(confirmedSnap.sendingLeaseUntil).toBeUndefined();
+
+    // --- [07] forgetEvents during final preference read blocks BOTH notification AND onAlertSurfaced (HA voice announce)! ---
+    emitted.length = 0;
+    surfaced.length = 0;
+    clock = t0805 + 40_000;
+    let forgetId07: string | undefined;
+    prefsHook = async () => {
+      if (forgetId07) {
+        const pending = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {})
+          .find((r) => r.sourceEventIds?.includes(forgetId07!) && r.notificationPending === true);
+        if (pending) {
+          const id = forgetId07;
+          forgetId07 = undefined;
+          await coord.forgetEvents([id]);
+        }
+      }
+      return "";
+    };
+    const { inserted: ins07 } = await ingEvents(ledger, "local", "b-07", [
+      makeConnectorEvent({ nativeEventId: "ev-07", appId: "lark:default", appLabel: "飞书", sender: "HR", title: "HR", body: "撤单语音阻断敏感内容", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    forgetId07 = ins07[0]!.id;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-07", situationKey: "lark:ha_forget_07", appId: ins07[0]!.appId, appLabel: ins07[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins07[0]!.body, eventIds: [ins07[0]!.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ins07[0]!], matchedRuleIds: ["wr_07_ha_forget"],
+    });
+    await coord.waitIdle();
+    prefsHook = undefined;
+    expect(emitted).toHaveLength(0);
+    expect(surfaced).toHaveLength(0);
   });
 });
