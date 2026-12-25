@@ -7,10 +7,11 @@ import { compact } from "./core/validation.js";
 import { watchSources } from "./ongoing-plan.js";
 import type { StoredCheckin } from "./recurring-calendar.js";
 import {
-  canInspectScheduleTarget, evaluateCrossAgentWorkAuthority, resolveScheduleCallerFromState,
-  scheduleAuthorityDenied, type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
+  canInspectScheduleTarget, computeWorkTargetAuthEpoch, evaluateCrossAgentWorkAuthority,
+  resolveScheduleCallerFromState, scheduleAuthorityDenied,
+  type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
 } from "./schedule-authority.js";
-import { isTicketUnfinished, type KuloDurableState } from "./state.js";
+import { isTicketUnfinished, resolveActiveRootConversationId, type KuloDurableState } from "./state.js";
 
 export interface GoalAcceptanceCriterion { id: string; description: string; required: boolean }
 export interface GoalCheckpoint { id: string; summary: string; assetId?: string; at: number }
@@ -66,10 +67,13 @@ export interface CheckBackRecord {
   archived?: boolean; pauseReason?: string; pausedUntil?: number; createdAt: number; updatedAt: number;
 }
 
+export type ProactivePreferencesSavedReceipt = P.IdentitySaved & { proactivePreferencesRevision: number };
+
 export interface WorkContinuityDurableState {
   revision: number; checkBackSeq?: number; proactivePreferencesRevision?: number;
   proactivePreferencesSnapshot?: string; proactivePreferencesCommands?: Record<string, number>;
   proactivePreferencesCommandDigests?: Record<string, string>;
+  proactivePreferencesReceipts?: Record<string, ProactivePreferencesSavedReceipt>;
   goalGenerationHighWater?: Record<string, number>;
   goalGrantRevisionHighWater?: Record<string, number>;
   goals: Record<string, GoalRecord>; decisionBases: Record<string, DecisionBasisRecord>;
@@ -232,6 +236,39 @@ export function extractReferencedTicketIds(
     }
   }
   return [...found];
+}
+
+export function resolveEffectiveGoalOwnerTopicInState(
+  stateDoc: Readonly<KuloDurableState> | undefined,
+  goal: Readonly<GoalRecord>,
+  grants?: Readonly<Record<string, WorkAuthorityGrant>>,
+): { ownerId: string; topicId: string; conversationId: number } {
+  const goalGrant = grants?.[`goal:${goal.id}`] ?? grants?.[goal.id];
+  const ownerId = (goalGrant && goalGrant.generation >= goal.generation ? goalGrant.ownerId : undefined) || goal.owner || "kulo";
+  if (!stateDoc) return { ownerId, topicId: goal.topicId, conversationId: goal.conversationId };
+  if (ownerId === "kulo") {
+    const gtp = goal.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[goal.topicId];
+    const kuloInGoalTopic = goal.topicId === "root" || !gtp?.collaboration || gtp.collaboration.members.includes("kulo");
+    if (kuloInGoalTopic && (!gtp || (gtp.deletedAt === undefined && !gtp.archived && !gtp.archivedFromRoot))) {
+      return { ownerId, topicId: goal.topicId, conversationId: gtp?.conversationId ?? goal.conversationId };
+    }
+    const rootCid = resolveActiveRootConversationId(stateDoc);
+    return { ownerId, topicId: "root", conversationId: rootCid };
+  }
+  const gtp = goal.topicId !== "root" ? stateDoc.topics?.[goal.topicId] : undefined;
+  const ownerInGoalTopic = Boolean(
+    gtp && gtp.deletedAt === undefined && !gtp.archived && !gtp.archivedFromRoot
+    && (!gtp.collaboration || gtp.collaboration.members.includes(ownerId)),
+  );
+  if (ownerInGoalTopic && gtp) {
+    return { ownerId, topicId: goal.topicId, conversationId: gtp.conversationId };
+  }
+  const memberTid = stateDoc.workspaceAgents?.[ownerId]?.topicId;
+  const memberTp = memberTid && memberTid !== "root" ? stateDoc.topics?.[memberTid] : undefined;
+  if (memberTid && memberTp && memberTp.deletedAt === undefined && !memberTp.archived && !memberTp.archivedFromRoot) {
+    return { ownerId, topicId: memberTid, conversationId: memberTp.conversationId };
+  }
+  return { ownerId, topicId: goal.topicId, conversationId: goal.conversationId };
 }
 
 export function resolveValidContinuityTopic(
@@ -420,10 +457,14 @@ export function verifySettledTicketAuthorityForCheckBackInDocs(input: {
     if (normInputTid === tid && receiptRunEpoch !== undefined && liveTicket.runEpoch !== receiptRunEpoch) {
       return { ok: false, reason: "stale_ticket_epoch" };
     }
-    if (normCbTid === tid && cb.ticketRunEpoch !== undefined && liveTicket.runEpoch !== cb.ticketRunEpoch) {
+    if (normCbTid === tid && cb.ticketRunEpoch !== undefined && (
+      liveTicket.runEpoch !== cb.ticketRunEpoch || (receiptRunEpoch !== undefined && receiptRunEpoch !== cb.ticketRunEpoch)
+    )) {
       return { ok: false, reason: "stale_ticket_epoch" };
     }
-    if (!normCbTid && normGoalTid === tid && parentGoal?.ticketRunEpoch !== undefined && liveTicket.runEpoch !== parentGoal.ticketRunEpoch) {
+    if (normGoalTid === tid && parentGoal?.ticketRunEpoch !== undefined && (
+      liveTicket.runEpoch !== parentGoal.ticketRunEpoch || (receiptRunEpoch !== undefined && receiptRunEpoch !== parentGoal.ticketRunEpoch)
+    )) {
       return { ok: false, reason: "stale_ticket_epoch" };
     }
     if (!canAgentFollowOrControlTicketInDocs(
@@ -440,6 +481,69 @@ export function verifySettledTicketAuthorityForCheckBackInDocs(input: {
     }
   }
   return { ok: true };
+}
+
+export type VerifyClaimedCheckBackResult =
+  | { ok: true; record: CheckBackRecord }
+  | {
+      ok: false;
+      reason: "not_claimed" | "invalid_topic" | "goal_cancelled" | "stale_goal_generation" | "ticket_unauthorized" | "stale_ticket_epoch";
+      invalidated: boolean;
+    };
+
+export function evaluateClaimedCheckBackDispatchFailureInDocs(input: {
+  cb: CheckBackRecord;
+  parentGoal: Readonly<GoalRecord> | undefined;
+  stateDoc: Readonly<KuloDurableState>;
+  asstDoc: Readonly<AssistantDurableState> | undefined;
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined;
+}): { reason: Exclude<VerifyClaimedCheckBackResult & { ok: false }, never>["reason"]; outcome: string } | null {
+  const { cb, parentGoal, stateDoc, asstDoc, grants } = input;
+  if (parentGoal && parentGoal.owner !== "kulo" && cb.topicId === "root") {
+    const ownerTarget = resolveEffectiveGoalOwnerTopicInState(stateDoc, parentGoal, grants);
+    if (ownerTarget.topicId !== "root") {
+      cb.topicId = ownerTarget.topicId;
+      cb.conversationId = ownerTarget.conversationId;
+    }
+  }
+  if (!resolveValidContinuityTopic(stateDoc, cb.topicId, cb.conversationId)) {
+    return { reason: "invalid_topic", outcome: "invalid_topic" };
+  }
+  if (parentGoal) {
+    if (parentGoal.status === "cancelled") return { reason: "goal_cancelled", outcome: "goal_cancelled" };
+    if ((cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation)
+        || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch)) {
+      return { reason: "stale_goal_generation", outcome: "stale_goal_generation" };
+    }
+    const goalGrant = grants?.[`goal:${parentGoal.id}`] ?? grants?.[parentGoal.id];
+    const ownerId = parentGoal.owner || "kulo";
+    const hasAgents = Boolean(stateDoc.workspaceAgents && Object.keys(stateDoc.workspaceAgents).length > 0);
+    const ownerDisabled = ownerId !== "kulo" && hasAgents
+      && (!stateDoc.workspaceAgents?.[ownerId] || stateDoc.workspaceAgents[ownerId]!.enabled === false);
+    const liveGoalEpoch = asstDoc ? computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
+      targetKey: goalGrant?.targetKey ?? `goal:${parentGoal.id}`,
+      topicId: goalGrant?.topicId ?? parentGoal.topicId,
+      projectId: goalGrant?.projectId ?? parentGoal.projectId,
+      ownerId: goalGrant?.ownerId ?? parentGoal.owner,
+      supervisors: goalGrant?.supervisors ?? parentGoal.supervisors,
+      generation: goalGrant?.generation ?? parentGoal.generation,
+    }) : undefined;
+    const epochDrifted = Boolean(
+      liveGoalEpoch && parentGoal.authEpoch.startsWith("wa1:") && (
+        goalGrant
+          ? (!goalGrant.authEpoch.startsWith("wa1:") || goalGrant.authEpoch !== liveGoalEpoch || goalGrant.generation !== parentGoal.generation || goalGrant.ownerId !== parentGoal.owner)
+          : (parentGoal.authEpoch !== liveGoalEpoch)
+      ),
+    );
+    if (ownerDisabled || epochDrifted) return { reason: "stale_goal_generation", outcome: "stale_goal_generation" };
+  }
+  const tkAuth = verifySettledTicketAuthorityForCheckBackInDocs({
+    stateDoc, asstDoc, grants, cb, parentGoal,
+    receiptTicketId: cb.pendingExecution?.receiptTicketId,
+    receiptRunEpoch: cb.pendingExecution?.receiptRunEpoch,
+  });
+  if (!tkAuth.ok) return { reason: tkAuth.reason, outcome: "stale_ticket_authority" };
+  return null;
 }
 
 export function projectCrossAgentGoalSummary(

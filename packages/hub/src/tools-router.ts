@@ -187,11 +187,11 @@ export function createOrchestratorToolsExtension(
   builtinMemoryTools: readonly ToolRegistration[] = [],
 ) {
   const { toolObj, reqStr, optStr, optBool, optNum, optStrArr, optEnum, strEnum } = H;
-  const lastReadPrefsRevByTurn = new Map<string, number>();
-  const recordTurnPrefsRev = (turnKey: string | undefined, rev: number) => {
-    if (!turnKey) return;
-    lastReadPrefsRevByTurn.set(turnKey, rev);
-    if (lastReadPrefsRevByTurn.size > 128) lastReadPrefsRevByTurn.delete(lastReadPrefsRevByTurn.keys().next().value!);
+  type TurnPrefsReadLease = { userEntryId: number; directoryRevision: number; sha256: string | null; preferencesRevision: number };
+  const singleUseReadPrefsByConv = new Map<number, TurnPrefsReadLease>();
+  const recordSingleUseTurnPrefsRead = (cid: number, lease: TurnPrefsReadLease) => {
+    singleUseReadPrefsByConv.set(cid, lease);
+    if (singleUseReadPrefsByConv.size > 128) singleUseReadPrefsByConv.delete(singleUseReadPrefsByConv.keys().next().value!);
   };
   const resolveLatestTurnUserEntry = async (cid: number, ctx: Context) => {
     if (typeof ctl.harness?.conversation !== "function") return undefined;
@@ -491,21 +491,28 @@ export function createOrchestratorToolsExtension(
     { file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) },
     true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
     async (a, api, ctx) => {
-      const [data, state, contSnap] = await Promise.all([
-        ctl.readIdentityFiles(a.file as P.IdentityFile | undefined),
+      const readFloor = () => api.snapshot(WorkContinuityDoc, ctx).then((s) => s?.proactivePreferencesRevision ?? 0).catch(() => 0);
+      const [data, state] = await Promise.all([
+        a.file === PROACTIVE_PREFERENCES_FILE && ctl.identityFiles
+          ? ctl.identityFiles.read(PROACTIVE_PREFERENCES_FILE, { readRevisionFloor: readFloor })
+          : ctl.readIdentityFiles(a.file as P.IdentityFile | undefined),
         api.snapshot(KuloStateDoc, ctx),
-        api.snapshot(WorkContinuityDoc, ctx).catch(() => undefined),
       ]);
       const cid = Number(api.conversationId), topicId = state?.conversationToTopic?.[String(cid)];
       const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
-      const prefsRev = Math.max(
-        contSnap?.proactivePreferencesRevision ?? 0,
-        ctl.identityFiles?.proactivePreferencesRevision ?? 0,
-        !("files" in data) && data.file === PROACTIVE_PREFERENCES_FILE ? (data.version.preferencesRevision ?? 0) : 0,
-      );
-      ctl.identityFiles?.syncProactivePreferencesRevisionFloor(prefsRev);
-      const turnInfo = ("files" in data || data.file === PROACTIVE_PREFERENCES_FILE) ? await resolveLatestTurnUserEntry(cid, ctx) : undefined;
-      if (turnInfo && !turnInfo.automatic) recordTurnPrefsRev(`${cid}:${Number(turnInfo.entry.id)}`, prefsRev);
+      const prefsFileMeta = "files" in data
+        ? data.files.find((f) => f.file === PROACTIVE_PREFERENCES_FILE)
+        : (data.file === PROACTIVE_PREFERENCES_FILE ? data : undefined);
+      const prefsRev = prefsFileMeta?.version.preferencesRevision ?? 0;
+      const turnInfo = prefsFileMeta ? await resolveLatestTurnUserEntry(cid, ctx) : undefined;
+      if (prefsFileMeta && turnInfo && !turnInfo.automatic) {
+        recordSingleUseTurnPrefsRead(cid, {
+          userEntryId: Number(turnInfo.entry.id),
+          directoryRevision: prefsFileMeta.version.directoryRevision,
+          sha256: prefsFileMeta.version.sha256,
+          preferencesRevision: prefsRev,
+        });
+      }
       // Backup summaries can contain text since forgotten, even when listing documents.
       const isPersonalDoc = !("files" in data) && (data.file === "relationship.md" || data.file === "proactive-preferences.md");
       const current = "files" in data
@@ -514,7 +521,7 @@ export function createOrchestratorToolsExtension(
             files: data.files.map((file) => ({
               ...file, lastBackup: null,
               ...(file.file === PROACTIVE_PREFERENCES_FILE
-                ? { version: { ...file.version, preferencesRevision: prefsRev }, proactivePreferencesRevision: prefsRev }
+                ? { version: { ...file.version, preferencesRevision: file.version.preferencesRevision ?? 0 }, proactivePreferencesRevision: file.version.preferencesRevision ?? 0 }
                 : {}),
             })),
           }
@@ -559,10 +566,12 @@ export function createOrchestratorToolsExtension(
       command_id: optStr("Optional idempotency key."),
     }),
     execute: async (a, api, ctx) => {
+      const cid = Number(api.conversationId), cidKey = String(cid);
+      const poppedLease = singleUseReadPrefsByConv.get(cid);
+      singleUseReadPrefsByConv.delete(cid);
       if (a.file !== PROACTIVE_PREFERENCES_FILE) {
         return H.rawToolResult(H.toolErrorResult("kulo_identity_write 仅允许写入 proactive-preferences.md；身份约定请使用 kulo_identity_propose，协作关系请在设置中编辑。"));
       }
-      const cid = Number(api.conversationId), cidKey = String(cid);
       const main = await isMainOrchestratorApi(api, ctx);
       if (
         !main.allowed || main.isSettings || !isActiveRootConversation(cid, main.state)
@@ -575,7 +584,6 @@ export function createOrchestratorToolsExtension(
       if (act === "rollback" && !a.backup_id?.trim()) return H.rawToolResult(H.toolErrorResult("action='rollback' 时必须提供 backup_id。"));
       const harness = typeof ctl.harness?.conversation === "function" ? ctl.harness : undefined;
       let userEntryId: number | undefined;
-      let turnKey: string | undefined;
       if (harness) {
         const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
         if (!turnInfo || turnInfo.automatic) {
@@ -585,12 +593,19 @@ export function createOrchestratorToolsExtension(
           return H.rawToolResult(H.toolErrorResult("当前用户消息未包含明确的主动提醒或静默免打扰偏好设置意图，禁止永久改写偏好。", { code: "schedule_authority_denied" }));
         }
         userEntryId = Number(turnInfo.entry.id);
-        turnKey = `${cid}:${userEntryId}`;
       }
-      const expectedPreferencesRevision = a.expected_preferences_revision ?? (turnKey ? lastReadPrefsRevByTurn.get(turnKey) : undefined);
+      const parsedSha = a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256;
+      const expectedDirRev = a.expected_directory_revision as number;
+      const matchedLeaseRev = poppedLease && userEntryId !== undefined
+        && poppedLease.userEntryId === userEntryId
+        && poppedLease.directoryRevision === expectedDirRev
+        && poppedLease.sha256 === parsedSha
+        ? poppedLease.preferencesRevision
+        : undefined;
+      const expectedPreferencesRevision = a.expected_preferences_revision ?? matchedLeaseRev;
       const expected: P.IdentityVersion = {
-        directoryRevision: a.expected_directory_revision as number,
-        sha256: a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256,
+        directoryRevision: expectedDirRev,
+        sha256: parsedSha,
         ...(expectedPreferencesRevision !== undefined ? { preferencesRevision: expectedPreferencesRevision } : {}),
       };
       const req = compact({
@@ -598,16 +613,12 @@ export function createOrchestratorToolsExtension(
         summary: a.summary, commandId: a.command_id?.trim() || undefined, conversationId: cid, userEntryId,
       });
       if (typeof ctl.writeProactivePreferences === "function") {
-        const out = await ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
-        recordTurnPrefsRev(turnKey, out.proactivePreferencesRevision);
-        return out;
+        return ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
       }
       if (!harness || !ctl.identityFiles) {
         return H.rawToolResult(H.toolErrorResult("主动提醒偏好存储未初始化。"));
       }
-      const out = await mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
-      recordTurnPrefsRev(turnKey, out.proactivePreferencesRevision);
-      return out;
+      return mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
     },
   });
 

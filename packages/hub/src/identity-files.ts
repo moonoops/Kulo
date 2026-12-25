@@ -106,8 +106,7 @@ function parseMutationBase(value: unknown, kind: "write" | "rollback", directFil
   if (rawExpPrefsRev !== undefined && (typeof rawExpPrefsRev !== "number" || !Number.isSafeInteger(rawExpPrefsRev) || rawExpPrefsRev < 0)) {
     throw invalid("无效的主动提醒偏好版本号（expectedPreferencesRevision）。");
   }
-  const expectedPreferencesRevision = typeof rawExpPrefsRev === "number" ? rawExpPrefsRev
-    : (file === PROACTIVE_PREFERENCES_FILE ? observedPrefsRevisionByVersion.get(v as unknown as IdentityVersion) : undefined);
+  const expectedPreferencesRevision = typeof rawExpPrefsRev === "number" ? rawExpPrefsRev : undefined;
   if (typeof value.summary !== "string" || !wellFormedUtf8(value.summary)) throw invalid("请填写有效的修改说明。");
   const summary = value.summary.trim();
   if (!summary || [...summary].length > 500) throw invalid("修改说明不能为空且不超过 500 字。");
@@ -134,13 +133,13 @@ const globalProactivePrefsListeners = new Set<() => void>();
 export const onGlobalProactivePreferencesChanged = (fn: () => void): (() => void) =>
   (globalProactivePrefsListeners.add(fn), () => { globalProactivePrefsListeners.delete(fn); });
 export const getObservedProactivePreferencesRevision = (v: IdentityVersion | undefined): number | undefined =>
-  v ? observedPrefsRevisionByVersion.get(v) : undefined;
+  v?.preferencesRevision ?? (v ? observedPrefsRevisionByVersion.get(v) : undefined);
 
 export interface ProactivePreferencesLockHooks {
   expectedPreferencesRevision?: number;
   beforeCommitInLock?: (i: { currentRevision: number; currentVersion: IdentityVersion; currentContent: string; exists: boolean; lastBackupId: string | null }) =>
     Promise<{ shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void> | { shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void;
-  commitInLock?: (i: { operation: "save" | "rollback"; unchanged: boolean; nextContent: string; nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number }) =>
+  commitInLock?: (i: { operation: "save" | "rollback"; unchanged: boolean; nextContent: string; nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number; metadata: IdentitySaved["metadata"] }) =>
     Promise<number | undefined> | number | undefined;
 }
 
@@ -420,34 +419,42 @@ export class KuloIdentityFiles {
     if (deleted) await this.#syncDir(dir);
   }
 
-  async read(value: unknown, options?: { language?: KuloLanguage }): Promise<IdentityRead> {
+  async read(value: unknown, options?: { language?: KuloLanguage; readRevisionFloor?: () => number | Promise<number> }): Promise<IdentityRead> {
     if (!isIdentityFile(value)) throw invalid();
     const lang = options?.language ?? this.#o.getLanguage?.() ?? "en";
     return this.#safe(async () => {
       const state = this.#state();
       if (!state.directory) {
-        const content = getIdentityTemplate(value, lang);
-        if (value === PROACTIVE_PREFERENCES_FILE) this.syncProactivePreferencesRevisionFloor((await this.#readPrefsRevisionFloor?.()) ?? 0);
-        this.#assertState(state);
-        const version: IdentityVersion = {
-          directoryRevision: state.directoryRevision, sha256: null,
-          ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: this.#proactivePrefsRevision } : {}),
-        };
-        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, this.#proactivePrefsRevision);
-        return { file: value, content, exists: false, configured: false, version, lastBackup: null };
+        return serial("__unconfigured_identity__", async () => {
+          const content = getIdentityTemplate(value, lang);
+          if (value === PROACTIVE_PREFERENCES_FILE) {
+            const [f1, f2] = await Promise.all([this.#readPrefsRevisionFloor?.() ?? 0, options?.readRevisionFloor?.() ?? 0]);
+            this.syncProactivePreferencesRevisionFloor(Math.max(f1, f2));
+          }
+          this.#assertState(state);
+          const snapRev = this.#proactivePrefsRevision;
+          const version: IdentityVersion = {
+            directoryRevision: state.directoryRevision, sha256: null,
+            ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: snapRev } : {}),
+          };
+          if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, snapRev);
+          return { file: value, content, exists: false, configured: false, version, lastBackup: null };
+        });
       }
       return this.#withRoot(state, async (root) => {
         if (value === PROACTIVE_PREFERENCES_FILE) {
-          this.syncProactivePreferencesRevisionFloor(Math.max(lastActivePrefsByDir.get(root.path)?.revision ?? 0, (await this.#readPrefsRevisionFloor?.()) ?? 0));
+          const [f1, f2] = await Promise.all([this.#readPrefsRevisionFloor?.() ?? 0, options?.readRevisionFloor?.() ?? 0]);
+          this.syncProactivePreferencesRevisionFloor(Math.max(lastActivePrefsByDir.get(root.path)?.revision ?? 0, f1, f2));
         }
         const cur = await this.#snapshot(root, value), lastBackup = await this.#lastBackup(root, value);
         const content = cur.exists ? decodeUtf8(cur.bytes) : getIdentityTemplate(value, lang);
         await this.#assertRoot(root);
+        const snapRev = this.#proactivePrefsRevision;
         const version: IdentityVersion = {
           directoryRevision: state.directoryRevision, sha256: cur.sha256,
-          ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: this.#proactivePrefsRevision } : {}),
+          ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: snapRev } : {}),
         };
-        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, this.#proactivePrefsRevision);
+        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, snapRev);
         return { file: value, content, exists: cur.exists, configured: true, version, lastBackup };
       });
     });
@@ -546,7 +553,7 @@ export class KuloIdentityFiles {
             if (input.file === PROACTIVE_PREFERENCES_FILE) {
               const committedRev = await lockHooks?.commitInLock?.({
                 operation, unchanged: true, nextContent: old.exists ? decodeUtf8(old.bytes) : "",
-                nextVersion: unchangedVer, backupId: null, proposedRevision: this.#proactivePrefsRevision,
+                nextVersion: unchangedVer, backupId: null, proposedRevision: this.#proactivePrefsRevision, metadata,
               });
               if (committedRev !== undefined) this.syncProactivePreferencesRevisionFloor(committedRev);
               unchangedRev = this.#proactivePrefsRevision;
@@ -574,7 +581,7 @@ export class KuloIdentityFiles {
               const proposed = this.#proactivePrefsRevision + 1;
               const nextText = next.exists ? decodeUtf8(next.bytes) : "";
               const committedRev = await lockHooks?.commitInLock?.({
-                operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed,
+                operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed, metadata,
               });
               this.#proactivePrefsRevision = Math.max(proposed, committedRev ?? 0);
               proactivePreferencesRevision = this.#proactivePrefsRevision;

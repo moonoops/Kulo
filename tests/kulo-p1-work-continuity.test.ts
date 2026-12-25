@@ -2400,13 +2400,15 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     }, BG);
     expect(savedA1.proactivePreferencesRevision).toBe(1);
 
-    // Same `(userEntryId, contentSha256)` retry is idempotent (keeps revision === 1, no duplicate bump!):
+    // Same `(userEntryId, contentSha256)` retry is idempotent (keeps revision === 1 and returns original receipt!):
     const retryA1 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
       action: "write", expected: r0.version, expectedPreferencesRevision: 0,
       content: contentA, summary: "同回合重复提交幂等防重", conversationId: rootCid, userEntryId: uidA1,
     }, BG);
     expect(retryA1.proactivePreferencesRevision).toBe(1);
-    expect(retryA1.unchanged).toBe(true);
+    expect(retryA1.version).toEqual(savedA1.version);
+    expect(retryA1.backupId).toBe(savedA1.backupId);
+    expect(retryA1.unchanged).toBe(savedA1.unchanged);
 
     // Reader observes `A1` (`shaA`, `rev = 1`) BEFORE `B2 -> rollback A3`:
     const staleReadA1 = await fx.hub.identityFiles.read("proactive-preferences.md");
@@ -2542,7 +2544,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       respond: () => textTurn("OK"),
     });
     const rootCid = Number(fx.hub.rootConversation.id);
-    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const now = Date.now();
 
     const coder = await fx.hub.collaboration.saveAgent({
       name: "Coder",
@@ -2804,10 +2806,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       action: "write", expected: read0.version, expectedPreferencesRevision: 0,
       conversationId: rootCid, sourceEntryId: uid1, turnToken: "turn-ext-1-retry",
       content: textA, summary: "外置首次写入超时后原样重试",
-    }) as { version: typeof read0.version; proactivePreferencesRevision: number; unchanged: boolean };
+    }) as { version: typeof read0.version; backupId: string | null; proactivePreferencesRevision: number; unchanged: boolean };
     expect(retryExtWrite.proactivePreferencesRevision).toBe(1);
-    expect(retryExtWrite.version.preferencesRevision).toBe(1);
-    expect(retryExtWrite.unchanged).toBe(true);
+    expect(retryExtWrite.version).toEqual(firstExtWrite.version);
+    expect(retryExtWrite.unchanged).toBe(false);
 
     // --- 2. Web JSON round-trip (`JSON.parse(JSON.stringify(read))` + `createIdentitySaveReview`) preserves `preferencesRevision` without WeakMap! ---
     const webReadA1 = JSON.parse(JSON.stringify(await fx.hub.identityFiles.read("proactive-preferences.md"))) as Awaited<ReturnType<typeof fx.hub.identityFiles.read>>;
@@ -2877,5 +2879,396 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     }, BG);
     expect(validC4.proactivePreferencesRevision).toBe(4);
     expect(validC4.version.preferencesRevision).toBe(4);
+  });
+
+  it("Gate 2 R4 #11, #12, #14 & #15: enforces parent Goal ticketRunEpoch across explicit/inherited check_backs, invalidates stale-ticket claimed check_backs before dispatch, includes supervisors in initial Goal authEpoch & routes transferred Goal check_backs to current owner, and isolates per-item errors in CheckBackRuntime.start()", async () => {
+    const fx = await createHubFixture({
+      prefix: "kulo-r4-cb-closure-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("OK"),
+    });
+    const rootCid = Number(fx.hub.rootConversation.id);
+    const now = Date.now();
+
+    const coder = await fx.hub.collaboration.saveAgent({
+      name: "Coder",
+      assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+      instructions: "", memory: "",
+    });
+    const coderCid = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.topics![coder.topicId]!.conversationId;
+
+    // --- 1. (#11) Parent Goal binds ticket at epoch 1, ticket reruns to epoch 2: BOTH explicit ticketId & inherited check_back reject `stale_ticket_epoch` ---
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-R4-EPOCH"] = {
+        id: "T-R4-EPOCH", commandId: "cmd-r4-ep", title: "重跑代次校验工单", goal: "test",
+        scope: "read", role: "coder", status: "running", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 901, runEpoch: 1, originTopicId: "root", originConversationId: rootCid,
+        createdAt: now, updatedAt: now,
+      };
+      await createGoalInTx(tx, {
+        id: "goal-r4-ep1", topicId: "root", conversationId: rootCid, ticketId: "T-R4-EPOCH",
+        userWords: "盯第一代工单运行", assistantDistillation: "绑定 epoch1 的目标",
+        stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      // Ticket reruns to epoch 2 BEFORE the two check-backs are scheduled:
+      st.tickets["T-R4-EPOCH"]!.runEpoch = 2;
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-explicit-tid", goalId: "goal-r4-ep1", ticketId: "T-R4-EPOCH",
+        topicId: "root", conversationId: rootCid, title: "显式指定同工单",
+        dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-inherited-tid", goalId: "goal-r4-ep1",
+        topicId: "root", conversationId: rootCid, title: "继承父 Goal 工单",
+        dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "root", now,
+      });
+    }, BG);
+
+    await expect(fx.hub.harness.commit((tx) => scheduleCheckBackInTx(tx, {
+      id: "cb-r4-forged-ep2", goalId: "goal-r4-ep1", ticketId: "T-R4-EPOCH", ticketRunEpoch: 2,
+      topicId: "root", conversationId: rootCid, title: "企图显式改绑代次",
+      dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "root", now,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "stale_ticket_epoch" });
+
+    const settledR4Ep = await fx.hub._rt.checkBackRuntime.onGoalWorkerSettled({
+      ticketId: "T-R4-EPOCH", runEpoch: 2, summary: "epoch2 重跑完成回执", now: now + 50,
+    }, BG);
+    expect(settledR4Ep.settledIds).toEqual([]);
+    expect(settledR4Ep.skipped).toEqual(expect.arrayContaining([
+      { id: "cb-r4-explicit-tid", reason: "stale_ticket_epoch" },
+      { id: "cb-r4-inherited-tid", reason: "stale_ticket_epoch" },
+    ]));
+    const snapAfter11 = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(snapAfter11.checkBacks["cb-r4-explicit-tid"]?.status).toBe("pending");
+    expect(snapAfter11.checkBacks["cb-r4-inherited-tid"]?.status).toBe("pending");
+
+    // --- 2. (#12) Early receipt claims check-back, THEN ticket reruns / loses authority before dispatch: ZERO summary leak, atomically cancelled (`stale_ticket_authority`) ---
+    const backstageDelivered: string[] = [];
+    fx.hub._rt.setBackstageWakeHandler((ev) => {
+      backstageDelivered.push(`${ev.key}:${ev.summary}`);
+    });
+
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-R4-CLAIM-STALE"] = {
+        id: "T-R4-CLAIM-STALE", commandId: "cmd-r4-cs", title: "认领后重跑工单", goal: "test",
+        scope: "read", role: "coder", status: "ready", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 902, runEpoch: 1, originTopicId: "root", originConversationId: rootCid,
+        createdAt: now, updatedAt: now,
+      };
+      await createGoalInTx(tx, {
+        id: "goal-r4-claim-stale", topicId: "root", conversationId: rootCid, ticketId: "T-R4-CLAIM-STALE",
+        userWords: "认领后重跑防泄密", assistantDistillation: "认领后重跑测试",
+        stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      const cb = await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-claim-stale", goalId: "goal-r4-claim-stale", ticketId: "T-R4-CLAIM-STALE",
+        topicId: "root", conversationId: rootCid, title: "认领后失权复查",
+        dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "root", now,
+      });
+      const claimed = await claimCheckBackInTx(tx, {
+        id: cb.id, expectedGeneration: cb.generation, claimant: "receipt", now: now + 10,
+        receiptGoalId: "goal-r4-claim-stale", receiptTicketId: "T-R4-CLAIM-STALE",
+        receiptRunEpoch: 1, receiptSummary: "绝密旧代次摘要-严禁外泄-9911",
+      });
+      if (!claimed.claimed) throw new Error("expected claimed");
+      // Before dispatch/recovery runs, ticket reruns to epoch 2!
+      st.tickets["T-R4-CLAIM-STALE"]!.runEpoch = 2;
+    }, BG);
+
+    await fx.hub._rt.checkBackRuntime.start(BG);
+    expect(backstageDelivered.some((s) => s.includes("绝密旧代次摘要-严禁外泄-9911"))).toBe(false);
+    const handoffAfter12 = (await fx.hub.harness.snapshot(WorkHandoffDoc, BG))!;
+    expect(JSON.stringify(handoffAfter12.maintenanceLog)).not.toContain("绝密旧代次摘要-严禁外泄-9911");
+    const cbAfter12 = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!.checkBacks["cb-r4-claim-stale"]!;
+    expect(cbAfter12.status).toBe("cancelled");
+    expect(cbAfter12.lastOutcome).toBe("stale_ticket_authority");
+    expect(cbAfter12.pendingExecution).toBeUndefined();
+
+    // --- 3. (#14) Initial Goal with `supervisors: [coder.id]` settles without 403, AND transferred `root -> coder` Goal routes new check_back to Coder's session ---
+    await fx.hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r4-with-sup", topicId: "root", conversationId: rootCid,
+        owner: "kulo", supervisors: [coder.id],
+        userWords: "带初始监督人的目标", assistantDistillation: "带初始监督人的目标",
+        stopCondition: "达标", deliveryTarget: "root", now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-with-sup", goalId: "goal-r4-with-sup", topicId: "root", conversationId: rootCid,
+        title: "初始监督指纹一致性复查", dueAt: now + 300_000, stopCondition: "达标", deliveryTarget: "root", now,
+      });
+    }, BG);
+    const settledSup = await fx.hub._rt.checkBackRuntime.onGoalWorkerSettled({
+      goalId: "goal-r4-with-sup", checkBackId: "cb-r4-with-sup", summary: "初始含 supervisors 目标提前完成", now: now + 100,
+    }, BG);
+    expect(settledSup.settledIds).toEqual(["cb-r4-with-sup"]);
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-r4-with-sup"]?.status).toBe("completed");
+
+    // Root Goal transferred to Coder -> new check_back defaults to Coder's topic & conversationId and triggers without 403!
+    const coderConv = (await fx.hub.harness.conversation(coderCid as ConversationId, BG))!;
+    const xferMsg = await fx.hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r4-root-to-coder", topicId: "root", conversationId: rootCid, owner: "kulo",
+        userWords: "原本在主会话创建的目标", assistantDistillation: "移交 Coder 后的目标",
+        stopCondition: "Coder 验收通过", deliveryTarget: "root", now,
+      });
+      const u = await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { text: `@Coder goal-r4-root-to-coder 接下来由你接手负责` },
+      });
+      await tx.appendEntry(KuloUserEntry, coderCid as ConversationId, {
+        data: { text: "为接手的目标安排一次复查" },
+      });
+      return Number(u.id);
+    }, BG);
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const rootCaller = resolveScheduleCallerFromState(st, { conversationId: rootCid, topicId: "root", isAutomaticTurn: false });
+      const grant = await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "goal:goal-r4-root-to-coder", kind: "goal", topicId: "root",
+        mode: "owner", targetAgentId: coder.id, grantedByEntryId: xferMsg, now: now + 120,
+      });
+      await syncGoalAuthorityFromGrantInTx(tx, { goalId: "goal-r4-root-to-coder", grant, now: now + 120 });
+    }, BG);
+
+    const coderScheduledCb = await scheduleAuthorizedCheckBack(fx.hub.harness, {
+      id: "cb-r4-transferred-owner", goalId: "goal-r4-root-to-coder", conversationId: coderCid,
+      title: "移交后 Coder 新建的复查", dueAt: Date.now() + 300_000,
+      stopCondition: "Coder 验收通过", deliveryTarget: "chat", now: now + 150,
+    }, BG);
+    expect(coderScheduledCb.topicId).toBe(coder.topicId);
+    expect(coderScheduledCb.conversationId).toBe(coderCid);
+
+    const settledTransferred = await fx.hub._rt.checkBackRuntime.onGoalWorkerSettled({
+      goalId: "goal-r4-root-to-coder", checkBackId: "cb-r4-transferred-owner", summary: "Coder 接手后提前完成", now: now + 200,
+    }, BG);
+    expect(settledTransferred.settledIds).toEqual(["cb-r4-transferred-owner"]);
+    await waitFor(async () => {
+      const items = (await coderConv.entries({ order: "ascending" }, 30, undefined, BG)).items;
+      return items.some((e) => CoordinatorEventEntry.is(e) && (e.data as { eventKind?: string })?.eventKind === "work_member_wake");
+    }, 5_000);
+
+    // --- 4. (#15) Per-item error isolation in `CheckBackRuntime.start()` & timer callbacks ---
+    let transientRelayFail = true;
+    fx.hub._rt.setBackstageWakeHandler((ev) => {
+      if (ev.key.startsWith("checkback:cb-r4-transient:")) {
+        if (transientRelayFail) return false;
+      }
+      backstageDelivered.push(`${ev.key}:${ev.summary}`);
+    });
+
+    await fx.hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r4-broken-auth", topicId: coder.topicId, conversationId: coderCid, owner: coder.id,
+        userWords: "失权目标", assistantDistillation: "失权目标", stopCondition: "done", deliveryTarget: coder.topicId, now,
+      });
+      const brokenCb = await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-broken-auth", goalId: "goal-r4-broken-auth", topicId: coder.topicId, conversationId: coderCid,
+        title: "永久失权项", dueAt: Date.now() - 5_000, stopCondition: "done", deliveryTarget: coder.topicId, now,
+      });
+      const cont = await tx.doc(WorkContinuityDoc);
+      cont.checkBacks[brokenCb.id]!.status = "claimed";
+      cont.checkBacks[brokenCb.id]!.claimedBy = "receipt";
+      cont.checkBacks[brokenCb.id]!.pendingExecution = { claimant: "receipt", claimedGeneration: brokenCb.generation, claimedAt: now + 210 };
+      const st = await tx.doc(KuloStateDoc);
+      st.topics![coder.topicId]!.assistantRevision = (st.topics![coder.topicId]!.assistantRevision ?? 0) + 1;
+
+      await createGoalInTx(tx, {
+        id: "goal-r4-healthy", topicId: "root", conversationId: rootCid, owner: "kulo",
+        userWords: "正常目标", assistantDistillation: "正常目标", stopCondition: "done", deliveryTarget: "root", now,
+      });
+      const transientCb = await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-transient", goalId: "goal-r4-healthy", topicId: "root", conversationId: rootCid,
+        title: "暂时未就绪的可恢复项", dueAt: Date.now() - 4_000, stopCondition: "done", deliveryTarget: "root", now,
+      });
+      cont.checkBacks[transientCb.id]!.status = "claimed";
+      cont.checkBacks[transientCb.id]!.claimedBy = "timer";
+      cont.checkBacks[transientCb.id]!.pendingExecution = { claimant: "timer", claimedGeneration: transientCb.generation, claimedAt: now + 220 };
+
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-r4-healthy-due", goalId: "goal-r4-healthy", topicId: "root", conversationId: rootCid,
+        title: "排在失败项之后的正常到期复查", dueAt: Date.now() - 1_000, stopCondition: "done", deliveryTarget: "root", now,
+      });
+    }, BG);
+
+    const isolatedStart = await fx.hub._rt.checkBackRuntime.start(BG);
+    expect(isolatedStart.executedDue).toBe(1);
+    const snapAfter15 = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!;
+    // Permanent invalid item terminated cleanly:
+    expect(snapAfter15.checkBacks["cb-r4-broken-auth"]?.status).toBe("cancelled");
+    expect(snapAfter15.checkBacks["cb-r4-broken-auth"]?.pendingExecution).toBeUndefined();
+    // Transient undispatched item preserved as `claimed` for retry:
+    expect(snapAfter15.checkBacks["cb-r4-transient"]?.status).toBe("claimed");
+    // Healthy due item NOT starved:
+    expect(snapAfter15.checkBacks["cb-r4-healthy-due"]?.status).toBe("completed");
+
+    // Once transient relay recovers, next `start()` completes `cb-r4-transient`!
+    transientRelayFail = false;
+    const retryStart = await fx.hub._rt.checkBackRuntime.start(BG);
+    expect(retryStart.recoveredInterrupted).toBe(1);
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-r4-transient"]?.status).toBe("completed");
+  });
+
+  it("Gate 2 R4 MF-13a & MF-13b: blocks same-turn Read A1 -> Write B2 -> concurrent Rollback A3 + missing-revision stale C4 ABA, guarantees atomic single-lock read snapshots, and returns exact original A1 IdentitySaved receipt on idempotent retry after Web B2", async () => {
+    const fx = await createHubFixture({
+      prefix: "kulo-r4-mf13-aba-idemp-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("OK"),
+    });
+    const rootCid = Number(fx.hub.rootConversation.id);
+    await sendAndWait(fx.hub, "把每天 22:30 到 08:00 设为免打扰时段并更新提醒偏好");
+    const entries = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid = Number(entries.items.find((e) => KuloUserEntry.is(e))!.id);
+
+    const guarded = createGuardedMainBrainScheduleDeps(fx.hub.harness, {
+      mainCheckins: fx.hub.mainCheckins,
+      watchRules: fx.hub.assistantWatchRules,
+      workspaceSnapshot: () => fx.hub.getAssistantWorkspace(),
+      assistantDocSnapshot: (c = BG) => fx.hub.harness.snapshot(AssistantDoc, c),
+      readProactivePreferences: async (projectId) => {
+        const [data, terms] = await Promise.all([
+          fx.hub.identityFiles.read("proactive-preferences.md", {
+            readRevisionFloor: async () => (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0,
+          }),
+          fx.hub.personality.getForgottenTerms(projectId, "relationship"),
+        ]);
+        const rev = data.version.preferencesRevision ?? 0;
+        return {
+          file: data.file, exists: data.exists,
+          version: { ...data.version, preferencesRevision: rev },
+          lastBackupId: data.lastBackup?.backupId ?? null, lastBackup: null,
+          proactivePreferencesRevision: rev, content: data.content,
+          _termsCount: terms.length,
+        };
+      },
+      writeProactivePreferences: (req) => mutateProactivePreferencesWithRevision(
+        fx.hub.harness, fx.hub.identityFiles, { ...req, userEntryId: req.sourceEntryId }, BG,
+      ),
+      redact: (t) => t,
+    })!;
+
+    const textA = "# 主动提醒偏好\n- 每天 22:30–08:00 免打扰\n";
+    const textB = "# 主动提醒偏好\n- 每天 22:30–08:00 免打扰\n- 暂停早报\n";
+    const textC = "# 主动提醒偏好\n- 旧 A1 SHA 无 revision 并发覆盖篡改\n";
+
+    // --- 1. MF-13b: MCP writes A1, Web writes B2, MCP retries exact A1 -> returns A1's authentic { sha256, preferencesRevision: 1, backupId, unchanged: false }! ---
+    const r0 = await guarded.readProactivePreferences!(undefined, { conversationId: rootCid, sourceEntryId: uid, turnToken: "turn-r4-1" }) as {
+      version: { directoryRevision: number; sha256: string | null; preferencesRevision: number };
+    };
+    const savedA1 = await guarded.writeProactivePreferences!({
+      action: "write", expected: r0.version, expectedPreferencesRevision: 0,
+      conversationId: rootCid, sourceEntryId: uid, turnToken: "turn-r4-1",
+      commandId: "cmd-r4-a1", content: textA, summary: "MCP 写入 A1",
+    }) as {
+      version: { directoryRevision: number; sha256: string | null; preferencesRevision?: number };
+      backupId: string | null; unchanged: boolean; proactivePreferencesRevision: number;
+      metadata: { savedAt: string; summary: string; operation: string };
+    };
+    expect(savedA1.proactivePreferencesRevision).toBe(1);
+    expect(savedA1.unchanged).toBe(false);
+    const shaA1 = savedA1.version.sha256;
+    const backupA1 = savedA1.backupId;
+    expect(shaA1).toMatch(/^[a-f0-9]{64}$/);
+    expect(backupA1).toContain("proactive-preferences.md.");
+
+    // Web writes B2 (advancing disk SHA to shaB2, backupId to backupB2, and revision to 2):
+    const webRead1 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    const webSavedB2 = await fx.hub.identityFiles.saveProactivePreferences({
+      expected: webRead1.version, content: textB, summary: "Web 写入 B2",
+    });
+    expect(webSavedB2.version.preferencesRevision).toBe(2);
+    expect(webSavedB2.version.sha256).not.toBe(shaA1);
+    expect(webSavedB2.backupId).not.toBe(backupA1);
+    await waitFor(async () => (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision === 2, 2_000);
+
+    // MCP retries A1 identically -> MUST return A1's original shaA1 & backupA1 (NEVER B2's SHA or backupId!):
+    const retriedA1 = await guarded.writeProactivePreferences!({
+      action: "write", expected: r0.version, expectedPreferencesRevision: 0,
+      conversationId: rootCid, sourceEntryId: uid, turnToken: "turn-r4-1-retry",
+      commandId: "cmd-r4-a1", content: textA, summary: "MCP 写入 A1",
+    }) as typeof savedA1;
+    expect(retriedA1.proactivePreferencesRevision).toBe(1);
+    expect(retriedA1.version.preferencesRevision).toBe(1);
+    expect(retriedA1.version.sha256).toBe(shaA1);
+    expect(retriedA1.backupId).toBe(backupA1);
+    expect(retriedA1.unchanged).toBe(false);
+    expect(retriedA1.metadata).toEqual(savedA1.metadata);
+    // Disk remains untouched at B2:
+    expect((await fx.hub.identityFiles.read("proactive-preferences.md")).content).toBe(textB);
+
+    // First roll back B2 -> A (rev 3) cleanly so we start the exact same-turn `Read A -> Write B -> Concurrent Rollback A + Stale C` reproduction:
+    const curB2 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    await fx.hub.identityFiles.rollbackProactivePreferences({
+      expected: curB2.version, backupId: webSavedB2.backupId!, summary: "恢复至 A 准备同回合并发复现",
+    });
+    await waitFor(async () => (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision === 3, 2_000);
+
+    // --- 2. MF-13a: Same turn reads A(rev 3), writes B(rev 4), then CONCURRENTLY rolls back to A(rev 5) AND submits C with A's SHA omitting revision! ---
+    await sendAndWait(fx.hub, "调整免打扰时段并更新早报提醒偏好");
+    const entries2 = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid2 = Number(entries2.items.find((e) => KuloUserEntry.is(e))!.id);
+    const sameTurn = "turn-r4-same-aba";
+
+    const readA = await guarded.readProactivePreferences!(undefined, {
+      conversationId: rootCid, sourceEntryId: uid2, turnToken: sameTurn,
+    }) as { version: { directoryRevision: number; sha256: string | null; preferencesRevision: number }; content: string };
+    expect(readA.version.sha256).toBe(shaA1);
+    expect(readA.version.preferencesRevision).toBe(3);
+
+    const wroteB = await guarded.writeProactivePreferences!({
+      action: "write",
+      expected: { directoryRevision: readA.version.directoryRevision, sha256: readA.version.sha256 },
+      expectedPreferencesRevision: 3,
+      conversationId: rootCid, sourceEntryId: uid2, turnToken: sameTurn,
+      content: textB, summary: "同回合写入 B4",
+    }) as { version: { directoryRevision: number; sha256: string | null; preferencesRevision: number }; backupId: string };
+    expect(wroteB.version.preferencesRevision).toBe(4);
+
+    // Concurrent Rollback to A5 + Stale Write C (carrying old `readA.version.sha256 === shaA1` and OMITTING `expectedPreferencesRevision`!):
+    const [rbOutcome, staleCOutcome] = await Promise.allSettled([
+      guarded.writeProactivePreferences!({
+        action: "rollback",
+        expected: { directoryRevision: wroteB.version.directoryRevision, sha256: wroteB.version.sha256 },
+        expectedPreferencesRevision: 4,
+        backupId: wroteB.backupId,
+        conversationId: rootCid, sourceEntryId: uid2, turnToken: sameTurn,
+        summary: "同回合并发回滚到 A5",
+      }),
+      guarded.writeProactivePreferences!({
+        action: "write",
+        expected: { directoryRevision: readA.version.directoryRevision, sha256: readA.version.sha256 },
+        conversationId: rootCid, sourceEntryId: uid2, turnToken: sameTurn,
+        content: textC, summary: "企图利用出队缓存补签旧 A SHA 写 C",
+      }),
+    ]);
+
+    expect(rbOutcome.status).toBe("fulfilled");
+    expect(staleCOutcome.status).toBe("rejected");
+    if (staleCOutcome.status === "rejected") {
+      expect(staleCOutcome.reason).toMatchObject({ status: 409, code: "identityConflict" });
+    }
+
+    // Also verify concurrent read + write never produces a torn `{ old content/sha, newer revision }` snapshot:
+    const textD = "# 主动提醒偏好\n- 每天 23:00–07:30 免打扰\n";
+    const afterA5 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    expect(afterA5.content).toBe(textA);
+    expect(afterA5.version.preferencesRevision).toBe(5);
+
+    const [concurrentRead, concurrentWriteD6] = await Promise.all([
+      guarded.readProactivePreferences!(undefined, { conversationId: rootCid, sourceEntryId: uid2, turnToken: "turn-r4-snap" }) as Promise<{
+        content: string; version: { sha256: string | null; preferencesRevision: number };
+      }>,
+      guarded.writeProactivePreferences!({
+        action: "write", expected: afterA5.version, expectedPreferencesRevision: 5,
+        conversationId: rootCid, sourceEntryId: uid2, turnToken: "turn-r4-write-d6",
+        content: textD, summary: "并发写入 D6",
+      }) as Promise<{ version: { sha256: string | null; preferencesRevision: number } }>,
+    ]);
+    if (concurrentRead.version.preferencesRevision === 5) {
+      expect(concurrentRead.content).toBe(textA);
+      expect(concurrentRead.version.sha256).toBe(shaA1);
+    } else {
+      expect(concurrentRead.version.preferencesRevision).toBe(6);
+      expect(concurrentRead.content).toBe(textD);
+      expect(concurrentRead.version.sha256).toBe(concurrentWriteD6.version.sha256);
+    }
   });
 });
