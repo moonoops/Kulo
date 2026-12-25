@@ -13,6 +13,7 @@ import { checkBackstageReadyAndAuthorized, hasExplicitBackstageConfigIntent, ins
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
 import { CONTINUITY_HIGHWATER_FILENAME, freezeOnBackupRestoreInTx, GoalConvergenceDoc, proposeRelationshipEvolutionInTx, readContinuityHighwater, reserveGoalWaveStepInTx, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
 import { agentSelection } from "../packages/hub/src/specialist-models.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
@@ -434,52 +435,59 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     expect(settledAfterThrow?.status).not.toBe("in_flight");
 
     // Item 6 (P3-05): Production `verifyExternalEffectInHub` checks DeliveryReceiptDoc, ActionConfirmationsDoc & Ticket outwardActions with frozen expectations (Fail-Closed `"unknown"` otherwise)
-    let extResvId = "";
+    const extResvByStep: Record<string, string> = {};
     await hub.harness.commit(async (tx) => {
-      (await tx.doc(KuloStateDoc)).tickets["tk-outward"] = mkReadyWorkerTicket("tk-outward", "已发飞书回执", "ok");
-      await createGoalInTx(tx, { id: "goal-ext-verify", topicId: "root", conversationId: rootCid, ticketId: "tk-outward", userWords: "外部动作核验", assistantDistillation: "外部动作核验", stopCondition: "完成", deliveryTarget: "root", now });
+      const st = await tx.doc(KuloStateDoc);
+      for (const tid of ["tk-outward-1", "tk-outward-2", "tk-outward-3", "tk-outward-4"]) {
+        st.tickets[tid] = mkReadyWorkerTicket(tid, "已发飞书回执", "ok");
+      }
+      await createGoalInTx(tx, { id: "goal-ext-verify", topicId: "root", conversationId: rootCid, userWords: "外部动作核验", assistantDistillation: "外部动作核验", stopCondition: "完成", deliveryTarget: "root", now });
     }, BG);
     await hub._rt.superagent.handleTool({
       action: "create_wave_plan", conversationId: rootCid, now, goalId: "goal-ext-verify",
       authorizedSources: ["lark:ops"],
       waves: [{
         id: "w1",
-        waveSteps: [{
-          id: "s1", title: "外部写入", primarySource: "lark:ops", ticketId: "tk-outward",
-          externalEffectKey: "ext-deliv-ok", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok",
-        }],
+        waveSteps: [
+          { id: "s1", title: "外部写入1", primarySource: "lark:ops", ticketId: "tk-outward-1", externalEffectKey: "ext-deliv-ok", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok" },
+          { id: "s2", title: "外部写入2", primarySource: "lark:ops", ticketId: "tk-outward-2", externalEffectKey: "conf-approved", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok" },
+          { id: "s3", title: "外部写入3", primarySource: "lark:ops", ticketId: "tk-outward-3", externalEffectKey: "conf-denied", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok" },
+          { id: "s4", title: "外部写入4", primarySource: "lark:ops", ticketId: "tk-outward-4", externalEffectKey: "ticket:tk-outward-4:connector_write:lark-post-777", expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok" },
+        ],
       }],
     });
     await hub.harness.commit(async (tx) => {
-      const r = await reserveGoalWaveStepInTx(tx, { goalId: "goal-ext-verify", waveId: "w1", stepId: "s1", now: now + 50 });
-      extResvId = r.reservation.reservationId;
-      const baseAttr = {
-        reservationId: extResvId, goalId: "goal-ext-verify", waveId: "w1", stepId: "s1", goalGeneration: 1,
-        ticketId: "tk-outward", ticketRunEpoch: 1, effectKind: "lark.append", canonicalTarget: "lark:doc-ok", operationDigest: "sha256:op-ok",
+      for (const sid of ["s1", "s2", "s3", "s4"]) {
+        const r = await reserveGoalWaveStepInTx(tx, { goalId: "goal-ext-verify", waveId: "w1", stepId: sid, now: now + 50 });
+        extResvByStep[sid] = r.reservation.reservationId;
+      }
+      const mkAttr = (stepId: string, tid: string) => ({
+        reservationId: extResvByStep[stepId]!, goalId: "goal-ext-verify", waveId: "w1", stepId, goalGeneration: 1,
+        ticketId: `ticket:${tid}:e1`, ticketRunEpoch: 1, effectKind: "lark.append", canonicalTarget: "lark:doc-ok", operationDigest: "sha256:op-ok",
         topicId: "root", conversationId: rootCid,
-      };
+      });
       const dr = await tx.doc(DeliveryReceiptDoc, "ext-deliv-ok", { action: "lark.append", fingerprint: "fp" });
-      Object.assign(dr, { phase: "complete", ack: { ok: true, ...baseAttr }, updatedAt: now });
+      Object.assign(dr, { phase: "complete", ack: { ok: true, ...mkAttr("s1", "tk-outward-1") }, updatedAt: now });
       const drUnattrib = await tx.doc(DeliveryReceiptDoc, "ext-deliv-unattributed", { action: "lark.append", fingerprint: "fp-u" });
       Object.assign(drUnattrib, { phase: "complete", ack: { ok: true }, updatedAt: now });
       const ac = await tx.doc(ActionConfirmationsDoc);
-      ac.byId["conf-approved"] = { id: "conf-approved", cardId: "card-1", conversationId: rootCid, fingerprint: "fp-1", status: "approved", effect: "confirmed", payload: { kind: "host_action", requestId: "req-host-1", attribution: baseAttr } as never, createdAt: now, updatedAt: now };
-      ac.byId["conf-denied"] = { id: "conf-denied", cardId: "card-2", conversationId: rootCid, fingerprint: "fp-2", status: "denied", effect: "none", payload: { kind: "host_action", requestId: "req-host-2", attribution: baseAttr } as never, createdAt: now, updatedAt: now };
+      ac.byId["conf-approved"] = { id: "conf-approved", cardId: "card-1", conversationId: rootCid, fingerprint: "fp-1", status: "approved", effect: "confirmed", payload: { kind: "host_action", requestId: "req-host-1", attribution: mkAttr("s2", "tk-outward-2") } as never, createdAt: now, updatedAt: now };
+      ac.byId["conf-denied"] = { id: "conf-denied", cardId: "card-2", conversationId: rootCid, fingerprint: "fp-2", status: "denied", effect: "none", payload: { kind: "host_action", requestId: "req-host-2", attribution: mkAttr("s3", "tk-outward-3") } as never, createdAt: now, updatedAt: now };
       ac.byId["conf-unattributed"] = { id: "conf-unattributed", cardId: "card-u", conversationId: rootCid, fingerprint: "fp-u", status: "approved", effect: "confirmed", payload: { kind: "host_action", requestId: "req-host-u" } as never, createdAt: now, updatedAt: now };
       const st = await tx.doc(KuloStateDoc);
-      st.tickets["tk-outward"] = { ...mkReadyWorkerTicket("tk-outward", "已发飞书回执", "ok"), outwardActions: [{ kind: "connector_write", label: "lark-post-777", at: now, ...baseAttr } as never] };
+      st.tickets["tk-outward-4"] = { ...mkReadyWorkerTicket("tk-outward-4", "已发飞书回执", "ok"), outwardActions: [{ kind: "connector_write", label: "lark-post-777", at: now, ...mkAttr("s4", "tk-outward-4") } as never] };
     }, BG);
-    const mkProbe = (externalEffectKey: string) => ({
-      goalId: "goal-ext-verify", waveId: "w1", stepId: "s1", externalEffectKey, reservedGeneration: 1, reservedAuthEpoch: "",
-      reservationId: extResvId, expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok",
+    const mkProbe = (stepId: string, externalEffectKey: string) => ({
+      goalId: "goal-ext-verify", waveId: "w1", stepId, externalEffectKey, reservedGeneration: 1, reservedAuthEpoch: "",
+      reservationId: extResvByStep[stepId]!, expectedEffectKind: "lark.append", expectedCanonicalTarget: "lark:doc-ok", expectedOperationDigest: "sha256:op-ok",
     });
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("missing-receipt-key"))).status).toBe("unknown");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ext-deliv-ok"))).status).toBe("applied");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ext-deliv-unattributed"))).status).toBe("unknown");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("conf-approved"))).status).toBe("applied");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("conf-denied"))).status).toBe("not_applied");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("conf-unattributed"))).status).toBe("unknown");
-    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ticket:tk-outward:connector_write:lark-post-777"))).status).toBe("applied");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s1", "missing-receipt-key"))).status).toBe("unknown");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s1", "ext-deliv-ok"))).status).toBe("applied");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s1", "ext-deliv-unattributed"))).status).toBe("unknown");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s2", "conf-approved"))).status).toBe("applied");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s3", "conf-denied"))).status).toBe("not_applied");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s2", "conf-unattributed"))).status).toBe("unknown");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("s4", "ticket:tk-outward-4:connector_write:lark-post-777"))).status).toBe("applied");
   });
 
   it("5. MF-4 & P2-01/P2-03 backstage safety: 0 ungranted LLM calls, configure_backstage gate, <=4/day real-clock backlog cap, atomic mid-inference revocation/forgottenTerm cancel with 0 pub & 'skipped', quiet deferral, retry on preemption, and member wake_owner forwarding", async () => {
@@ -2165,6 +2173,450 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     const propsAfterTurn2 = (await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals;
     expect(propsAfterTurn2?.[propA.id]?.status).toBe("applied");
     expect(propsAfterTurn2?.[propB.id]?.status).toBe("pending_confirmation");
+
+    unsubUi();
+  });
+
+  it("10. R10 Gate 3-4 Astra Counterexamples (P2-01, P2-03 3.1/3.2, P3-04 & P3-06 via kulo_task_board): 0 Main-Brain auto-turns when active+localOnly running=false or direct binding drifted, 22:59:30 -> 23:00:30.001 -> 08:00 quiet deferral preserving deliver & attach_next drafts, project topic checking personal projectId=null relationship forgottenPreferences ('通知偏好蓝色海豚'), and kulo_task_board negation/undecided/wake-generation guards", async () => {
+    let paidBackstageCalls = 0;
+    let mainBrainForegroundCalls = 0;
+    let nextBoardArgs: Record<string, unknown> | null = null;
+    let seenBoardCount = 0;
+    const lastBoardErrors: string[] = [];
+    const wakeReplies = new Map<string, () => Promise<Record<string, unknown>> | Record<string, unknown>>();
+
+    const fx = await createHubFixture({
+      prefix: "kulo-r10-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: async (req) => {
+        const full = JSON.stringify(req);
+        if (full.includes("无会话零工具幕后审议引擎") || full.includes("isolated zero-tool backstage review engine")) {
+          paidBackstageCalls++;
+          for (const [marker, fn] of wakeReplies.entries()) {
+            if (full.includes(marker)) return textTurn(JSON.stringify(await fn()));
+          }
+          return textTurn(JSON.stringify({ outcome: "silent_decided", disposition: "record", whyEvidence: "ok", whyDelivery: "noop" }));
+        }
+        mainBrainForegroundCalls++;
+        if (nextBoardArgs) {
+          const toolsSet = collectContextTools(req);
+          if (!toolsSet.has("kulo_task_board")) return toolTurn("tool_search", { query: "kulo_task_board", limit: 4 });
+          const results = allToolResults(req, "kulo_task_board").slice(seenBoardCount);
+          if (results.length === 0) return toolTurn("kulo_task_board", nextBoardArgs);
+          seenBoardCount += results.length;
+          for (const r of results) if (r.isError) lastBoardErrors.push(toolResultText(r));
+          nextBoardArgs = null;
+          return textTurn("已执行任务看板操作");
+        }
+        return textTurn("OK");
+      },
+    });
+
+    const { hub } = fx;
+    vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    let onLarkLiveHook: (() => Promise<void>) | undefined;
+    vi.spyOn(hub.larkConnector, "status").mockImplementation(async () => {
+      if (onLarkLiveHook) await onLarkLiveHook();
+      return { enabled: true, cliAvailable: true, profiles: [{ name: "ops", ready: true, default: true }], selectedProfiles: ["ops"] };
+    });
+
+    const rootCid = Number(hub.rootConversation.id);
+    const emittedNotifs: Array<Record<string, unknown>> = [];
+    const unsubUi = hub.subscribe({ onNotification: (n) => emittedNotifs.push(n as unknown as Record<string, unknown>) });
+
+    const appendUserInConv = async (cid: number, text: string, reqId: string, ts: number) =>
+      hub.harness.commit(async (tx) => {
+        const e = await tx.appendEntry(KuloUserEntry, cid as ConversationId, {
+          data: { kuloContentVersion: 1, text, attachments: [], requestId: reqId, createdAt: ts },
+          model: [{ role: "user", content: text, timestamp: ts }],
+        });
+        return Number(e.id as EntryId);
+      }, BG);
+
+    await hub.harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      ensureAssistantState(asst);
+      asst.lark = { enabled: true, selectedProfiles: ["ops"] };
+      asst.spark = { enabled: true };
+      asst.backgroundModel = { mode: "local-managed", engine: "ollama", modelId: "qwen2.5:3b", consent: "granted", revision: 2 };
+    }, BG);
+
+    // --- (1) P2-01: Backstage is `active + localOnly = true` while local model has `running = false` (AND `active` + `backstage_direct_binding_drifted`) -> NEVER calls `assistantProactiveWake.executeWake`, 0 Main-Brain auto-turns, 0 LLM calls! ---
+    let localRunning = true;
+    let localCalls = 0;
+    const ambientStatusSpy = vi.spyOn(hub.ambientModel, "status").mockImplementation(async () => ({
+      mode: "local-managed", engine: "ollama", modelId: "qwen2.5:3b", running: localRunning, managed: true,
+    }) as never);
+    const localJsonSpy = vi.spyOn(hub.ambientModel, "completeZeroToolJson").mockImplementation((async () => {
+      localCalls++;
+      return JSON.stringify({ outcome: "silent_decided", disposition: "record", whyEvidence: "ok", whyDelivery: "noop" });
+    }) as never);
+
+    const t0 = Date.parse("2026-12-25T14:00:00.000Z");
+    const localOnlyEid = await appendUserInConv(rootCid, "请开启后台审议，只使用本地模型，不计费", "req-r10-local-only", t0);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: localOnlyEid,
+      subconsciousMode: "active", subscriptionConsent: "declined", now: t0,
+    });
+    expect((await hub.harness.snapshot(BackstageBudgetDoc, BG))?.localOnly).toBe(true);
+
+    // Drop local model offline (`running = false`):
+    localRunning = false;
+    let watchOpsRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      watchOpsRule = createWatchRuleInDoc(await tx.doc(AssistantDoc), {
+        label: "R10纯本地离线兜底告警", mode: "continuous", apps: ["lark"], keywords: ["R10_LOCAL_OFFLINE"], targetTopicId: "root",
+      }, t0 + 1);
+    }, BG);
+
+    const fallbackFgSpy = vi.spyOn(hub.assistantProactiveWake, "executeWake");
+    const coordEntriesBefore = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(CoordinatorEventEntry.is).length;
+    paidBackstageCalls = 0;
+    mainBrainForegroundCalls = 0;
+    localCalls = 0;
+
+    const offlineBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-local-off", streamId: "s-r10", sourceEpoch: "ep-1", driverId: "lark-cli",
+      events: [
+        { nativeEventId: "ne-r10-off-req", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R10_LOCAL_OFFLINE", body: "R10_LOCAL_OFFLINE 告警", occurredAt: t0 + 2 },
+        { nativeEventId: "ne-r10-off-unreq", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "普通闲聊", body: "非关注普通事件", occurredAt: t0 + 3 },
+      ],
+    }, (s) => s, t0 + 3);
+    const [offReqEv, offUnreqEv] = offlineBatch.inserted as [typeof offlineBatch.inserted[0], typeof offlineBatch.inserted[0]];
+
+    const notifsBeforeP201 = emittedNotifs.length;
+    const outLocalOffReq = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_LOCAL_OFFLINE"), situationKey: "sit:R10_LOCAL_OFFLINE",
+      title: "R10_LOCAL_OFFLINE", summary: "R10_LOCAL_OFFLINE 告警",
+      matchedRules: [watchOpsRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r10-off-req"],
+      digest: { id: 101, createdAt: t0 + 2, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R10_LOCAL_OFFLINE 告警", eventIds: [offReqEv.id], situationKey: "sit:R10_LOCAL_OFFLINE" },
+      events: [offReqEv],
+    });
+    expect(outLocalOffReq.status).toBe("fallback_notified");
+
+    const notifsMidP201 = emittedNotifs.length;
+    expect(emittedNotifs.slice(notifsBeforeP201, notifsMidP201).filter((n) => n.kind === "assistant_alert")).toHaveLength(1);
+
+    const outLocalOffUnreq = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_LOCAL_OFF_UNREQ"), situationKey: "sit:R10_LOCAL_OFF_UNREQ",
+      title: "普通闲聊", summary: "非关注普通事件",
+      matchedRules: [], isCritical: false, requested: false, priorUpdatedAt: 0, receiptKeys: ["rk-r10-off-unreq"],
+      digest: { id: 102, createdAt: t0 + 3, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "非关注普通事件", eventIds: [offUnreqEv.id], situationKey: "sit:R10_LOCAL_OFF_UNREQ" },
+      events: [offUnreqEv],
+    });
+    expect(outLocalOffUnreq.status).toBe("skipped");
+    expect(emittedNotifs.slice(notifsMidP201).filter((n) => n.kind === "assistant_alert")).toHaveLength(0);
+    expect(fallbackFgSpy).toHaveBeenCalledTimes(0);
+    expect(paidBackstageCalls).toBe(0);
+    expect(mainBrainForegroundCalls).toBe(0);
+    expect(localCalls).toBe(0);
+    expect((await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(CoordinatorEventEntry.is)).toHaveLength(coordEntriesBefore);
+    expect((await hub.harness.snapshot(AssistantDoc, BG))?.items.some((i) => i.situationId === situationIdFromKey("sit:R10_LOCAL_OFFLINE"))).toBe(true);
+
+    // Also test `active` + `backstage_direct_binding_drifted` (`localOnly = false`): MUST ALSO make 0 Main-Brain auto-turns and 0 `fallbackProactiveWake.executeWake` calls!
+    await hub.harness.commit(async (tx) => {
+      const [settings, st, asst] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      asst.backgroundModel = { mode: "off", revision: 3 } as never;
+      settings.model.customProviders = [
+        { id: "corp-r10", name: "CorpR10", baseUrl: "https://good.r10.example/v1", api: "openai-completions", models: [{ id: "m-r10", name: "m-r10" }] } as never,
+      ];
+      const corpAsst: P.TopicAssistant = { defaultProvider: "corp-r10", defaultModel: "m-r10", thinkingLevel: "off" };
+      if (st.topics?.root) st.topics.root.assistant = corpAsst;
+      if (st.workspaceAgents?.kulo) st.workspaceAgents.kulo.assistant = corpAsst;
+      settings.roles.kulo = corpAsst;
+    }, BG);
+    const grantDirectEid = await appendUserInConv(rootCid, "同意开启后台审议并授权当前直连计费模型推理", "req-r10-grant-corp", t0 + 4);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: grantDirectEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: t0 + 4,
+    });
+    await hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloSettingsDoc)).model.customProviders = [
+        { id: "corp-r10", name: "CorpR10", baseUrl: "https://drifted.r10.example/v1", api: "openai-completions", models: [{ id: "m-r10", name: "m-r10" }] } as never,
+      ];
+    }, BG);
+    const driftBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-drift", streamId: "s-r10", sourceEpoch: "ep-1", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-r10-drift", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R10_LOCAL_OFFLINE", body: "R10_LOCAL_OFFLINE 漂移告警", occurredAt: t0 + 5 }],
+    }, (s) => s, t0 + 5);
+    const driftEv = driftBatch.inserted[0]!;
+    const outDriftedActive = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_DRIFTED_ACTIVE"), situationKey: "sit:R10_DRIFTED_ACTIVE",
+      title: "R10_LOCAL_OFFLINE", summary: "R10_LOCAL_OFFLINE 漂移告警",
+      matchedRules: [watchOpsRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r10-drift"],
+      digest: { id: 103, createdAt: t0 + 5, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R10_LOCAL_OFFLINE 漂移告警", eventIds: [driftEv.id], situationKey: "sit:R10_DRIFTED_ACTIVE" },
+      events: [driftEv],
+    });
+    expect(outDriftedActive.status).toBe("fallback_notified");
+    expect(fallbackFgSpy).toHaveBeenCalledTimes(0);
+    expect(paidBackstageCalls).toBe(0);
+    expect(mainBrainForegroundCalls).toBe(0);
+    expect((await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(CoordinatorEventEntry.is)).toHaveLength(coordEntriesBefore);
+    fallbackFgSpy.mockRestore();
+    ambientStatusSpy.mockRestore();
+    localJsonSpy.mockRestore();
+
+    // Restore authorized `openai / test-model` for `P2-03` tests:
+    await hub.harness.commit(async (tx) => {
+      const [settings, st] = await Promise.all([tx.doc(KuloSettingsDoc), tx.doc(KuloStateDoc)]);
+      delete settings.roles.kulo;
+      delete settings.model.customProviders;
+      if (st.topics?.root) delete st.topics.root.assistant;
+      if (st.workspaceAgents?.kulo) delete (st.workspaceAgents.kulo as { assistant?: P.TopicAssistant }).assistant;
+    }, BG);
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+    const restoreR10GrantEid = await appendUserInConv(rootCid, "同意开启后台审议并授权测试模型计费推理", "req-r10-restore", t0 + 6);
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: restoreR10GrantEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: t0 + 6,
+    });
+
+    // --- (2) P2-03 (#3.1): Quiet-hours boundary `22:59:30 -> 23:00:30.001 -> 08:00:01` preserves formal backstage draft (`deliver`) AND `attach_next` (with supplementary Spark source)! ---
+    let nowCursor = Date.parse("2026-12-25T22:59:30.000Z");
+    const t230030 = nowCursor + 60_001; // 2026-12-25T23:00:30.001Z (inside 23:00-08:00 UTC quiet hours!)
+    const t080001 = Date.parse("2026-12-26T08:00:01.000Z"); // after quiet hours end!
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowCursor);
+
+    let quietOnceRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      quietOnceRule = createWatchRuleInDoc(asst, {
+        label: "R10跨夜正式草稿告警", mode: "once", apps: ["lark"], keywords: ["R10_QUIET_DELIVER"], targetTopicId: "root",
+      }, nowCursor);
+    }, BG);
+
+    const sparkQuietBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-sp-quiet", streamId: "s-sp", sourceEpoch: "ep-sp", driverId: "spark-mail",
+      events: [{ nativeEventId: "ne-r10-sp-quiet", eventVersion: "1", appId: "spark", appLabel: "Spark", title: "审计归档回执", body: "Spark 邮件：Q4 审计归档已入库", occurredAt: nowCursor }],
+    }, (s) => s, nowCursor);
+    const sparkQuietEvId = sparkQuietBatch.inserted[0]!.id;
+    await hub.assistantLedger.recordDigest({
+      createdAt: nowCursor, appId: "spark", appLabel: "Spark", category: "work", disposition: "archive", urgency: "low",
+      situationKey: "sit:r10-sp-audit", digest: "Q4 审计归档已入库", eventIds: [sparkQuietEvId],
+    }, (s) => s);
+
+    const quietLarkBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-lk-quiet", streamId: "s-lk", sourceEpoch: "ep-lk", driverId: "lark-cli",
+      events: [
+        { nativeEventId: "ne-r10-q-deliv", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R10_QUIET_DELIVER", body: "原始简短摘要", occurredAt: nowCursor },
+        { nativeEventId: "ne-r10-q-attach", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R10_QUIET_ATTACH", body: "核对 Q4 审计归档", occurredAt: nowCursor },
+      ],
+    }, (s) => s, nowCursor);
+    const [quietDelivEv, quietAttachEv] = quietLarkBatch.inserted as [typeof quietLarkBatch.inserted[0], typeof quietLarkBatch.inserted[0]];
+
+    const pubsBeforeQuiet = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+    const notifsBeforeQuiet = emittedNotifs.length;
+
+    // 2a: At `22:59:30`, backstage completes `deliver` draft, stalls before publish until `23:00:30.001` (inside quiet hours) where `reconcilePendingDeliveries` defers it!
+    wakeReplies.set("R10_QUIET_DELIVER", () => {
+      onLarkLiveHook = async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (!Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.draftText?.includes("R10 免打扰跨夜正式草稿"))) return;
+        onLarkLiveHook = undefined;
+        nowCursor = t230030;
+        await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+      };
+      return {
+        outcome: "publish_requested", disposition: "deliver",
+        draftText: "R10 免打扰跨夜正式草稿：金丝雀切流指标已全绿。",
+        whyEvidence: "飞书事件已核实", whyDelivery: "明早免打扰结束后送达",
+      };
+    });
+    const outQuietDeliv = await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_QUIET_DELIVER"), situationKey: "sit:R10_QUIET_DELIVER",
+      title: "R10_QUIET_DELIVER", summary: "原始简短摘要",
+      matchedRules: [quietOnceRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r10-q-deliv"],
+      digest: { id: 104, createdAt: nowCursor, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R10_QUIET_DELIVER", eventIds: [quietDelivEv.id], situationKey: "sit:R10_QUIET_DELIVER" },
+      events: [quietDelivEv],
+    });
+    expect(outQuietDeliv.status).toBe("skipped");
+
+    // 2b: Reset clock to `22:59:30` for `attach_next` wake with supplementary Spark evidence, deferring at `23:00:30.001`!
+    nowCursor = Date.parse("2026-12-25T22:59:30.000Z");
+    let qAttachPass = 0;
+    wakeReplies.set("R10_QUIET_ATTACH", () => {
+      qAttachPass++;
+      if (qAttachPass === 1) {
+        return { outcome: "needs_evidence", disposition: "record", whyEvidence: "查 Spark", whyDelivery: "待查", evidenceQuery: { query: "审计归档已入库", sourceApps: ["spark"] } };
+      }
+      onLarkLiveHook = async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (!Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.draftText?.includes("R10 免打扰跨夜顺带同步"))) return;
+        onLarkLiveHook = undefined;
+        nowCursor = t230030;
+        await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+      };
+      return {
+        outcome: "prepared", disposition: "attach_next",
+        draftText: "R10 免打扰跨夜顺带同步：Q4 审计归档已入库。",
+        whyEvidence: "Spark 邮件证实", whyDelivery: "免打扰结束后顺带告知",
+      };
+    });
+    await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_QUIET_ATTACH"), situationKey: "sit:R10_QUIET_ATTACH",
+      title: "R10_QUIET_ATTACH", summary: "核对 Q4 审计归档",
+      matchedRules: [], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r10-q-attach"],
+      digest: { id: 105, createdAt: nowCursor, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R10_QUIET_ATTACH", eventIds: [quietAttachEv.id], situationKey: "sit:R10_QUIET_ATTACH" },
+      events: [quietAttachEv],
+    });
+
+    // Inside quiet hours (`23:00:30.001`): 0 publications, 0 notifications, 0 attachNext items, and BOTH records carry `deliveryStatus: "deferred"` + `deferredDraftText / deferredDisposition`!
+    expect((await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is)).toHaveLength(pubsBeforeQuiet);
+    expect(emittedNotifs.slice(notifsBeforeQuiet).filter((n) => n.kind === "assistant_alert")).toHaveLength(0);
+    const delivSnapDuringQuiet = await hub.harness.snapshot(ProactiveDeliveryDoc, BG);
+    const qDelivRecMid = Object.values(delivSnapDuringQuiet?.records ?? {}).find((r) => r.situationKey === "sit:R10_QUIET_DELIVER") as Record<string, unknown> | undefined;
+    const qAttachRecMid = Object.values(delivSnapDuringQuiet?.records ?? {}).find((r) => r.situationKey === "sit:R10_QUIET_ATTACH") as Record<string, unknown> | undefined;
+    expect(qDelivRecMid).toMatchObject({ deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred", deferredDisposition: "deliver", deferredDraftText: "R10 免打扰跨夜正式草稿：金丝雀切流指标已全绿。" });
+    expect(qAttachRecMid).toMatchObject({ deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred", deferredDisposition: "attach_next", deferredDraftText: "R10 免打扰跨夜顺带同步：Q4 审计归档已入库。" });
+
+    // Advance to `08:00:01Z` (quiet hours ended) and run `reconcilePendingDeliveries(BG)`:
+    nowCursor = t080001;
+    await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+
+    const pubsAfter0800 = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is);
+    expect(pubsAfter0800).toHaveLength(pubsBeforeQuiet + 1);
+    expect(pubsAfter0800.at(-1)?.data.fallbackText).toBe("R10 免打扰跨夜正式草稿：金丝雀切流指标已全绿。");
+    const alertsAfter0800 = emittedNotifs.slice(notifsBeforeQuiet).filter((n) => n.kind === "assistant_alert");
+    expect(alertsAfter0800).toHaveLength(1);
+    expect(JSON.stringify(alertsAfter0800[0])).toContain("R10 免打扰跨夜正式草稿");
+
+    const delivSnapAfter0800 = await hub.harness.snapshot(ProactiveDeliveryDoc, BG);
+    const qDelivRecDone = Object.values(delivSnapAfter0800?.records ?? {}).find((r) => r.situationKey === "sit:R10_QUIET_DELIVER") as Record<string, unknown> | undefined;
+    const qAttachRecDone = Object.values(delivSnapAfter0800?.records ?? {}).find((r) => r.situationKey === "sit:R10_QUIET_ATTACH") as Record<string, unknown> | undefined;
+    expect(qDelivRecDone?.deliveryStatus).toBe("published");
+    expect(qDelivRecDone?.outcomeReason).not.toBe("recovered_empty_output");
+    expect(qDelivRecDone?.deferredDraftText).toBeUndefined();
+    expect(qAttachRecDone?.deferredDraftText).toBeUndefined();
+
+    const attachAt0800 = (delivSnapAfter0800?.attachNext?.[String(rootCid)] ?? [])
+      .find((a) => a.summary.includes("R10 免打扰跨夜顺带同步")) as { sourceEventIds?: string[]; sourceEpochs?: Record<string, string> } | undefined;
+    expect(attachAt0800).toBeDefined();
+    expect(attachAt0800?.sourceEventIds).toEqual(expect.arrayContaining([quietAttachEv.id, sparkQuietEvId]));
+    expect(attachAt0800?.sourceEpochs?.["supp_auth:spark"]).toBeTruthy();
+
+    await hub.harness.commit(async (tx) => {
+      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: false, start: "23:00", end: "08:00", timezone: "UTC" });
+    }, BG);
+
+    // --- (3) P2-03 (#3.2): Project topic (`projectId = "proj-dolphin"`) MUST check personal `projectId = null` `relationship` `forgottenPreferences` (`"通知偏好蓝色海豚"`) before recovery OR live publication! ---
+    const projConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const projCid = Number(projConv.id), projTopicId = "topic-r10-dolphin";
+    let projRule!: P.AssistantWatchRule;
+    await hub.harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      st.topics![projTopicId] = { id: projTopicId, conversationId: projCid, title: "海豚项目", projectId: "proj-dolphin", createdAt: nowCursor, updatedAt: nowCursor };
+      st.conversationToTopic[String(projCid)] = projTopicId;
+      projRule = createWatchRuleInDoc(asst, {
+        label: "R10项目海豚关注", mode: "once", apps: ["lark"], keywords: ["R10_PROJ_DOLPHIN"], targetTopicId: projTopicId,
+      }, nowCursor);
+    }, BG);
+
+    const dolphinBatch = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-r10-dolphin", streamId: "s-lk", sourceEpoch: "ep-lk", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-r10-dolphin", eventVersion: "1", appId: "lark:ops", appLabel: "飞书", title: "R10_PROJ_DOLPHIN", body: "项目排期已更新", occurredAt: nowCursor }],
+    }, (s) => s, nowCursor);
+    const dolphinEv = dolphinBatch.inserted[0]!;
+
+    const notifsBeforeDolphin = emittedNotifs.length;
+    wakeReplies.set("R10_PROJ_DOLPHIN", () => {
+      onLarkLiveHook = async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (!Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.draftText?.includes("通知偏好蓝色海豚"))) return;
+        onLarkLiveHook = undefined;
+        // Personal preference deleted with `projectId: null` in `forgottenPreferences` BEFORE 60,001ms recovery runs!
+        await hub.harness.commit(async (tx) => {
+          const pDoc = await tx.doc(PersonalityDoc);
+          pDoc.forgottenPreferences = [
+            ...(pDoc.forgottenPreferences ?? []),
+            { term: "通知偏好蓝色海豚", normalized: "通知偏好蓝色海豚", projectId: null, addedAt: nowCursor + 10 },
+          ];
+          pDoc.revision++;
+        }, BG);
+        nowCursor += 60_001;
+        await hub.assistantProactiveWake.reconcilePendingDeliveries(BG);
+      };
+      return {
+        outcome: "publish_requested", disposition: "deliver",
+        draftText: "R10 项目简报：按照你的通知偏好蓝色海豚已同步里程碑。",
+        whyEvidence: "飞书项目排期更新", whyDelivery: "命中项目话题关注规则",
+      };
+    });
+
+    await hub._rt.superagent.executeCoordinatorWake({
+      situationId: situationIdFromKey("sit:R10_PROJ_DOLPHIN"), situationKey: "sit:R10_PROJ_DOLPHIN",
+      title: "R10_PROJ_DOLPHIN", summary: "项目排期已更新", targetTopicId: projTopicId,
+      matchedRules: [projRule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: ["rk-r10-dolphin"],
+      digest: { id: 106, createdAt: nowCursor, appId: "lark:ops", appLabel: "飞书", category: "work", disposition: "notify_brain", urgency: "normal", digest: "R10_PROJ_DOLPHIN", eventIds: [dolphinEv.id], situationKey: "sit:R10_PROJ_DOLPHIN" },
+      events: [dolphinEv],
+    });
+    dateNowSpy.mockRestore();
+
+    const projEntries = (await projConv.entries({ order: "ascending" }, 100, undefined, BG)).items.filter(ContentPublicationEntry.is);
+    expect(projEntries).toHaveLength(0);
+    expect(emittedNotifs.slice(notifsBeforeDolphin).filter((n) => n.kind === "assistant_alert")).toHaveLength(0);
+    const dolphinRec = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:R10_PROJ_DOLPHIN");
+    expect(dolphinRec?.reviewOutcome).toBe("cancelled");
+    expect(dolphinRec?.outcomeReason).toBe("forgotten_term_revoked");
+
+    // --- (4) P3-04 & P3-06 through real `kulo_task_board` tool execution! ---
+    await hub.harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r10-board-freeze", topicId: "root", conversationId: rootCid,
+      userWords: "R10冻结目标隔离", assistantDistillation: "R10冻结目标隔离", stopCondition: "完成", deliveryTarget: "root", now: Date.now(),
+    }), BG);
+    await executeWorkHandoff(hub.harness, {
+      disposition: "wake_owner", key: "pw-r9-1", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "R10冻结提醒一", deferCallbacks: true, now: Date.now(),
+    }, BG);
+    await executeWorkHandoff(hub.harness, {
+      disposition: "wake_owner", key: "pw-r9-2", ownerId: "kulo", topicId: "root",
+      targetKey: "topic:root", targetKind: "topic", summary: "R10冻结提醒二", deferCallbacks: true, now: Date.now(),
+    }, BG);
+    await hub.harness.commit((tx) => freezeOnBackupRestoreInTx(tx, { highwaterMaxEpoch: 55_000, now: Date.now() }), BG);
+
+    // 4a: `"我不取消冻结提醒 pw-r9-1:1"` -> `cancel_frozen_wake` rejects!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = { action: "cancel_frozen_wake", wake_key: "pw-r9-1:1" };
+    await sendAndWait(hub, "我不取消冻结提醒 pw-r9-1:1");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-1:1"]).toBeDefined();
+
+    // 4b: `"请取消冻结提醒 pw-r9-2:99"` with `wake_key: "pw-r9-2"` while only `"pw-r9-2:1"` exists -> rejects with `wake_target_mismatch`, 0 wakes deleted!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = { action: "cancel_frozen_wake", wake_key: "pw-r9-2" };
+    await sendAndWait(hub, "请取消冻结提醒 pw-r9-2:99");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.frozenPendingWakes?.["pw-r9-2:1"]).toBeDefined();
+
+    // 4c: `"请恢复全部冻结提醒"` calling `reconfirm_restored_goal` -> rejects (`confirm_target_kind_mismatch`), Goal stays paused+frozen!
+    lastBoardErrors.length = 0;
+    nextBoardArgs = { action: "reconfirm_restored_goal", goal_id: "goal-r10-board-freeze" };
+    await sendAndWait(hub, "请恢复全部冻结提醒");
+    expect(lastBoardErrors).toHaveLength(1);
+    expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-board-freeze"]?.status).toBe("paused");
+    expect((await hub.harness.snapshot(WorkContinuityDoc, BG))?.goals["goal-r10-board-freeze"]?.backupFrozen).toBe(true);
+
+    // 4d: P3-06 `"我没有明确批准这条协作关系提案。"` & `"我还没决定是否批准这条协作关系提案。"` via real `kulo_task_board` (`confirm_relationship_evolution`) -> both reject (`403`), 0 disk writes!
+    const relR10Init = await hub.identityFiles.read("relationship.md");
+    const relR10Content = "# 协作关系约定\n- 沟通结论先行\n- 代码提交前跑通类型检查\n- 外部操作先确认\n- 关键改动附带单测\n";
+    const relR10Saved = await hub.identityFiles.saveRelationship({ expected: relR10Init.version, content: relR10Content, summary: "init-r10-board" });
+    const propSeedR10 = await appendUserInConv(rootCid, "生成协作关系提案 R10 看板校验", "req-r10-board-prop", Date.now());
+    const propR10 = await hub.harness.commit((tx) => proposeRelationshipEvolutionInTx(tx, {
+      conversationId: rootCid, proposedByEntryId: propSeedR10, currentContent: relR10Content,
+      expectedSha256: relR10Saved.version.sha256, directoryRevision: relR10Saved.version.directoryRevision,
+      summary: "里程碑汇报附带风险矩阵", facts: [{ text: "里程碑汇报统一附带阻塞与风险矩阵", epistemic: "confirmed", sourceKind: "user_entry" }], now: Date.now(),
+    }), BG);
+
+    for (const msg of ["我没有明确批准这条协作关系提案。", "我还没决定是否批准这条协作关系提案。"]) {
+      lastBoardErrors.length = 0;
+      nextBoardArgs = {
+        action: "confirm_relationship_evolution", proposal_id: propR10.id,
+        confirm_token: propR10.confirmToken, expected_payload_hash: propR10.payloadHash,
+      };
+      await sendAndWait(hub, msg);
+      expect(lastBoardErrors).toHaveLength(1);
+      expect((await hub.harness.snapshot(GoalConvergenceDoc, BG))?.relationshipProposals[propR10.id]?.status).toBe("pending_confirmation");
+      expect((await hub.identityFiles.read("relationship.md")).version.sha256).toBe(relR10Saved.version.sha256);
+    }
 
     unsubUi();
   });

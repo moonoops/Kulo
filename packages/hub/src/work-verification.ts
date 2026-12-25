@@ -46,7 +46,12 @@ const ACCEPTANCE_REQUIRES_TEST_RE =
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查|静态检查|代码检查)|\b(?:no|without|skip)\s+(?:unit\s+)?(?:tests?|typecheck|lint)\b/iu;
 const NON_EXECUTION_TEST_APPROVAL_RE =
-  /(?:测试\s*(?:通知|消息|提醒|卡片|邮件|推送|申请|审批|审核|评审|立项|方案|计划|排期|环境|账号|权限|群|频道))|(?:通过|完成)(?:了)?\s*(?:审批|审核|评审|表决|立项|申请)/iu;
+  /(?:审批|审核|批准|评审|签字|签署|表决|立项|报备|排期|(?:测试|单测)(?:的)?\s*(?:通知|消息|提醒|卡片|邮件|推送|申请|方案|计划|环境|账号|权限|群|频道)|\b(?:approval|approved|sign[-_ ]?off|notification)\b)/iu;
+const SPEC_REQUIRES_UNIT_TEST_RE = /(?:单元测试|单测|\bunit[\s_-]*tests?\b)/iu;
+const NON_UNIT_TEST_STATIC_TOOL_RE = /(?:静态检查|代码检查|代码规范检查|类型检查|语法检查|格式检查|\b(?:eslint|biome|prettier|stylelint|tsc|typecheck|type[-_ ]check|lint(?:er|ing)?)\b)/iu;
+const INTEGRATION_ONLY_TEST_RE = /(?:集成测试|端到端测试|\b(?:integration|e2e)[\s_-]*tests?\b|\b(?:playwright|cypress)\b)/iu;
+const POSITIVE_UNIT_TEST_EVIDENCE_RE =
+  /(?:\b(?:vitest|jest|pytest|mocha|ava|tap|cargo\s+test|go\s+test|node:test)\b[^.;\n]{0,64}?(?:\b[1-9]\d*\s+(?:(?:unit\s+)?(?:tests?|specs?|suites?|assertions?|cases?)\s+)?passed\b|\bpassed,\s*0\s+failed\b|\b(?:all\s+green|pass(?:ed|ing)?|0\s+failed)\b)|\bPASS\s+\S+\.(?:test|spec)\.[A-Za-z0-9]+|\bTests?\s*[:=]\s*[1-9]\d*\s+passed\b|\b(?:all\s+)?[1-9]\d*\s+(?:unit\s+)?(?:tests?|specs?)\s+passed\b|(?:(?:单元测试|单测|\bunit[\s_-]*tests?\b)(?!\s*(?:文件|套件|通知|申请|审批|审核|评审|方案|计划|环境|账号|\bfiles?\b|\bsuites?\b))[^，,。；;\n未不没无非尚暂缺少待零审批核准评签]{0,24}?(?:(?:全部|均|都|已|已经)?\s*(?:通过|全绿)|[1-9]\d*\s*(?:passed|(?:个|条|项)?[^，,。；;\n未不没无非]{0,8}?通过)))|(?:(?:通过|跑通)(?:了)?[^，,。；;\n未不没无非尚暂缺少待零审批核准评签]{0,14}?(?:全部|所有|相关)?(?:单元测试|单测|\bunit[\s_-]*tests?\b))|(?:[1-9]\d*\s*(?:个|条|项)?\s*(?:[\p{Script=Han}]{0,4})?(?:单元测试|单测|\bunit[\s_-]*tests?\b)(?:用例)?\s*(?:全部|均|都|已)?(?:通过|passed)))/iu;
 const SPEC_REQUIRES_RUNTIME_TEST_RE =
   /(?:单元测试|集成测试|回归测试|端到端测试|验收测试|单测|测试用例|测试套件|测试报告|测试证据|测试(?!通知|消息|提醒|申请|审批|审核|评审|环境|账号)|断言|\b(?:unit|integration|regression|e2e)[-_ ]?tests?\b|\b(?:tests?|specs?|assertions?|vitest|jest|pytest|mocha|ava|tap)\b|\b(?:cargo|go|pnpm|npm|yarn)\s+(?:[\w:-]+\s+)?test\b)/iu;
 const SPEC_REQUIRES_TYPECHECK_RE = /(?:类型检查|\b(?:typecheck|type[-_ ]check|tsc)\b)/iu;
@@ -125,21 +130,49 @@ function extractValidEvidenceClauses(scrubbed: string, frozenAcceptanceRaw?: str
   return out;
 }
 
+function extractValidEvidenceStatements(scrubbed: string, frozenAcceptanceRaw?: string): string[] {
+  const normAcc = frozenAcceptanceRaw ? normalizeDeliverableChars(frozenAcceptanceRaw) : "";
+  const out: string[] = [];
+  for (const rawSent of scrubbed.split(/[。；;！!？?\n\r]+/u)) {
+    const sent = rawSent.trim();
+    if (!sent || REQUIREMENT_SENTENCE_HEADER_RE.test(sent)) continue;
+    if (normAcc && !/\d/.test(sent) && normalizeDeliverableChars(sent) === normAcc) continue;
+    if (!isDisqualifiedEvidenceClause(sent)) out.push(sent);
+  }
+  return out;
+}
+
 function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
   if (!scrubbed || hasFailedTestEvidence(scrubbed) || SKIPPED_TEST_RE.test(sanitizeBenignZeroFailureTokens(scrubbed))) return false;
   const spec = acceptanceRaw?.trim() ?? "";
-  const reqTypecheck = SPEC_REQUIRES_TYPECHECK_RE.test(spec), reqLint = SPEC_REQUIRES_LINT_RE.test(spec);
-  const reqRuntime = !spec || SPEC_REQUIRES_RUNTIME_TEST_RE.test(spec) || (!reqTypecheck && !reqLint);
+  const reqUnit = SPEC_REQUIRES_UNIT_TEST_RE.test(spec), reqTypecheck = SPEC_REQUIRES_TYPECHECK_RE.test(spec), reqLint = SPEC_REQUIRES_LINT_RE.test(spec);
+  const reqRuntime = !spec || reqUnit || SPEC_REQUIRES_RUNTIME_TEST_RE.test(spec) || (!reqTypecheck && !reqLint);
   const withoutFileHeaders = stripFileAndSuiteSummarySegments(scrubbed);
   if (reqRuntime) {
     const caseCountText = withoutFileHeaders.replace(/\bPASS[ \t]+\S+\.(?:test|spec)\.[A-Za-z0-9]+/giu, " ");
     if ((ZERO_TEST_EXECUTION_RE.test(caseCountText) || /\bTests?[ \t]*[:=]/i.test(caseCountText)) && !POSITIVE_TEST_CASE_COUNT_RE.test(caseCountText)) return false;
   }
+  const statements = extractValidEvidenceStatements(withoutFileHeaders, acceptanceRaw);
   const clauses = extractValidEvidenceClauses(withoutFileHeaders, acceptanceRaw);
-  const okRuntime = !reqRuntime || clauses.some((c) => !NON_EXECUTION_TEST_APPROVAL_RE.test(c) && POSITIVE_RUNTIME_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
+  const isRuntimeStmtOk = (s: string) => {
+    const clean = sanitizeBenignZeroFailureTokens(s);
+    if (NON_EXECUTION_TEST_APPROVAL_RE.test(clean)) return false;
+    if (NON_UNIT_TEST_STATIC_TOOL_RE.test(clean) && !/\b(?:vitest|jest|pytest|mocha|ava|tap|cargo\s+test|go\s+test|node:test)\b|(?:单元测试|单测|集成测试|回归测试)/iu.test(clean)) return false;
+    return POSITIVE_RUNTIME_TEST_EVIDENCE_RE.test(clean)
+      || s.split(/[，,]+/u).some((p) => !isDisqualifiedEvidenceClause(p) && !NON_EXECUTION_TEST_APPROVAL_RE.test(p) && POSITIVE_RUNTIME_TEST_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(p)));
+  };
+  const isUnitStmtOk = (s: string) => {
+    const clean = sanitizeBenignZeroFailureTokens(s);
+    if (NON_EXECUTION_TEST_APPROVAL_RE.test(clean)) return false;
+    if (NON_UNIT_TEST_STATIC_TOOL_RE.test(clean) && !/\b(?:vitest|jest|pytest|mocha|ava|tap|cargo\s+test|go\s+test|node:test)\b|(?:单元测试|单测|\bunit[\s_-]*tests?\b)/iu.test(clean)) return false;
+    if (INTEGRATION_ONLY_TEST_RE.test(clean) && !SPEC_REQUIRES_UNIT_TEST_RE.test(clean)) return false;
+    return POSITIVE_UNIT_TEST_EVIDENCE_RE.test(clean);
+  };
+  const okRuntime = !reqRuntime || statements.some(isRuntimeStmtOk);
+  const okUnit = !reqUnit || statements.some(isUnitStmtOk);
   const okTypecheck = !reqTypecheck || clauses.some((c) => POSITIVE_TYPECHECK_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
   const okLint = !reqLint || clauses.some((c) => POSITIVE_LINT_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
-  return okRuntime && okTypecheck && okLint;
+  return okRuntime && okUnit && okTypecheck && okLint;
 }
 
 function hasVerifiedBuildEvidence(scrubbed: string, acceptanceRaw?: string): boolean {
@@ -460,61 +493,26 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
   }
   for (const frozen of frozenList) {
     if (deliverableCriterion.result !== "passed") {
-      criteria.push(compact({
-        id: frozen.id,
-        result: deliverableCriterion.result,
-        evidenceRefs: [],
-        trustLevel: "untrusted" as const,
-        gap: deliverableCriterion.gap ?? `冻结验收项（${frozen.label}）未获得有效成果证据。`,
-      }));
+      criteria.push(compact({ id: frozen.id, result: deliverableCriterion.result, evidenceRefs: [], trustLevel: "untrusted" as const, gap: deliverableCriterion.gap ?? `冻结验收项（${frozen.label}）未获得有效成果证据。` }));
       continue;
     }
     if (frozen.kind === "test") {
       const testTextOk = !hasAnyTestFail && hasVerifiedTestEvidence(scrubbedCombined, ticket.acceptance);
-      const testAssetRefs = hasAnyTestFail
-        ? []
-        : attEvidenceTexts.filter((a) => hasVerifiedTestEvidence(a.scrubbed, ticket.acceptance)).map((a) => ref("asset", a.id));
+      const testAssetRefs = hasAnyTestFail ? [] : attEvidenceTexts.filter((a) => hasVerifiedTestEvidence(a.scrubbed, ticket.acceptance)).map((a) => ref("asset", a.id));
       const refs = [...(testTextOk ? [ref("report")] : []), ...testAssetRefs];
       const result: P.VerificationCriterionStatus = hasAnyTestFail ? "failed" : refs.length > 0 ? "passed" : "unverifiable";
-      criteria.push(compact({
-        id: frozen.id,
-        result,
-        evidenceRefs: result === "passed" ? [ref("criterion", "test_evidence"), ...refs] : [],
-        trustLevel: "untrusted" as const,
-        gap: result === "passed"
-          ? undefined
-          : hasAnyTestFail
-            ? "测试或验证证据包含失败计数，未通过验收。"
-            : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含明确的测试通过结果。",
-      }));
+      const gap = result === "passed" ? undefined : hasAnyTestFail ? "测试或验证证据包含失败计数，未通过验收。" : "冻结验收条件要求提供测试或类型检查通过证据，但回报中未包含明确的测试通过结果。";
+      criteria.push(compact({ id: frozen.id, result, evidenceRefs: result === "passed" ? [ref("criterion", "test_evidence"), ...refs] : [], trustLevel: "untrusted" as const, gap }));
     } else if (frozen.kind === "build") {
       const buildTextOk = !hasAnyBuildFail && hasVerifiedBuildEvidence(scrubbedCombined, ticket.acceptance);
-      const buildAssetRefs = hasAnyBuildFail
-        ? []
-        : attEvidenceTexts.filter((a) => hasVerifiedBuildEvidence(a.scrubbed, ticket.acceptance)).map((a) => ref("asset", a.id));
+      const buildAssetRefs = hasAnyBuildFail ? [] : attEvidenceTexts.filter((a) => hasVerifiedBuildEvidence(a.scrubbed, ticket.acceptance)).map((a) => ref("asset", a.id));
       const refs = [...(buildTextOk ? [ref("report")] : []), ...buildAssetRefs];
       const result: P.VerificationCriterionStatus = hasAnyBuildFail ? "failed" : refs.length > 0 ? "passed" : "unverifiable";
-      criteria.push(compact({
-        id: frozen.id,
-        result,
-        evidenceRefs: result === "passed" ? [ref("criterion", "build_evidence"), ...refs] : [],
-        trustLevel: "untrusted" as const,
-        gap: result === "passed"
-          ? undefined
-          : hasAnyBuildFail
-            ? "构建或编译证据显示未通过。"
-            : "冻结验收条件要求构建或编译通过，但回报中缺少明确的构建通过结果。",
-      }));
+      const gap = result === "passed" ? undefined : hasAnyBuildFail ? "构建或编译证据显示未通过。" : "冻结验收条件要求构建或编译通过，但回报中缺少明确的构建通过结果。";
+      criteria.push(compact({ id: frozen.id, result, evidenceRefs: result === "passed" ? [ref("criterion", "build_evidence"), ...refs] : [], trustLevel: "untrusted" as const, gap }));
     } else if (frozen.kind === "artifact") {
-      const attRefs = (report?.attachments ?? []).map((a) => ref("asset", a.id));
-      const hasArtifact = attRefs.length > 0;
-      criteria.push(compact({
-        id: frozen.id,
-        result: hasArtifact ? ("passed" as const) : ("unverifiable" as const),
-        evidenceRefs: hasArtifact ? [ref("criterion", "artifact_evidence"), ...attRefs] : [],
-        trustLevel: "untrusted" as const,
-        gap: hasArtifact ? undefined : "冻结验收条件要求提交可读文件或附件产物，但回报未附带文件。",
-      }));
+      const attRefs = (report?.attachments ?? []).map((a) => ref("asset", a.id)), hasArtifact = attRefs.length > 0;
+      criteria.push(compact({ id: frozen.id, result: hasArtifact ? ("passed" as const) : ("unverifiable" as const), evidenceRefs: hasArtifact ? [ref("criterion", "artifact_evidence"), ...attRefs] : [], trustLevel: "untrusted" as const, gap: hasArtifact ? undefined : "冻结验收条件要求提交可读文件或附件产物，但回报未附带文件。" }));
     } else if (frozen.kind === "comparison") {
       const compTextOk = hasVerifiedComparisonEvidence(scrubbedCombined, ticket.acceptance);
       const compAssetRefs = attEvidenceTexts
