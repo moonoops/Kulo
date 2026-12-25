@@ -263,6 +263,10 @@ export class TicketControlService {
     let text = p.text;
     const cfg = d.liveSettings.get();
     const conf = d.actionConfirmations;
+    let deferredConfResolution: {
+      id: string; status: "approved" | "denied"; choiceId: string; summary: string; clearHandoff?: boolean;
+    } | undefined;
+    let deferredStandaloneCardSettle: { cardId: string; summary: string } | undefined;
     if (originConvId === undefined && p.decisionOptionId) {
       const linked = t.waiting?.requestId ? await conf.getById(t.waiting.requestId, ctx) : undefined;
       const stopReason = TS.resolveSteerDirectStopReason(t, linked, p.decisionOptionId, p.text);
@@ -282,8 +286,9 @@ export class TicketControlService {
     if (originConvId === undefined && t.waiting?.requestId) {
       const pend = await conf.getById(t.waiting.requestId, ctx);
       if (pend?.payload.kind === "computer_handoff" && pend.status === "pending") {
-        d.ports.computer.clearHandoff(p.ticketId);
-        await this.#resolveConf(pend.id, "approved", "confirm", "已在任务详情完成人工接管", ctx);
+        deferredConfResolution = {
+          id: pend.id, status: "approved", choiceId: "confirm", summary: "已在任务详情完成人工接管", clearHandoff: true,
+        };
         text = formatComputerHandoffResumePrompt({
           action: "done", target: pend.payload.target, reason: pend.payload.reason,
           manualInstruction: p.decisionOptionId ? undefined : p.text,
@@ -302,7 +307,7 @@ export class TicketControlService {
                 : `本机操作「${pay.summary}」已发出或已处理完成（未重复执行）。请先通过只读方式核验当前状态再继续。`;
           }
         } else if (p.decisionOptionId === "cancel") {
-          await this.#resolveConf(pend.id, "denied", "cancel", "已在任务详情拒绝", ctx);
+          deferredConfResolution = { id: pend.id, status: "denied", choiceId: "cancel", summary: "已在任务详情拒绝" };
           text = `用户拒绝了在 ${pay.envName} (${pay.envId}) 上执行的本机操作「${pay.summary}」。请勿再次尝试同一操作，改用其他方案或直接向主智能体汇报。`;
         } else {
           const manualText = this.#redact((await d.connectionManager.processText(
@@ -348,9 +353,9 @@ export class TicketControlService {
       const pend = await conf.getById(t.waiting.requestId ?? t.waiting.cardId!, ctx);
       const summary = originConvId !== undefined ? "已通过对话处理" : "已在任务详情确认";
       if (pend?.payload.kind === "ticket_decision" && isPendingConf(pend.status)) {
-        await this.#resolveConf(pend.id, "approved", p.decisionOptionId ?? "chat", summary, ctx);
+        deferredConfResolution = { id: pend.id, status: "approved", choiceId: p.decisionOptionId ?? "chat", summary };
       } else if (!pend && t.waiting.cardId) {
-        await d.uiCards.settle(t.waiting.cardId, { status: "submitted", resultSummary: summary });
+        deferredStandaloneCardSettle = { cardId: t.waiting.cardId, summary };
       }
     }
 
@@ -408,7 +413,7 @@ export class TicketControlService {
     }
     const prepared = d.uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, p.attachments);
     const attIds = resolvedAtts.map((i) => i.record.id);
-    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string };
+    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string; settledConfCardId?: string };
     const res = await d.harness.commit<SteerOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const live = st.tickets[eff.ticketId];
@@ -443,10 +448,17 @@ export class TicketControlService {
         fail(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
       }
       await p.onWorkspaceResponse?.(tx);
+      let settledConfCardId: string | undefined;
+      if (deferredConfResolution) {
+        const resolvedInTx = await conf.resolveProgrammaticallyInTx(tx, deferredConfResolution.id, {
+          status: deferredConfResolution.status, selectedChoiceId: deferredConfResolution.choiceId, markExecuted: true,
+        });
+        settledConfCardId = resolvedInTx?.openCardId;
+      }
       S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
       await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
       const noop = (interruptTarget?: { envId: string; runId: string }, remoteSteerRunId?: string) =>
-        compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId });
+        compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId, settledConfCardId });
       if (eff.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true)) {
         return noop();
       }
@@ -472,8 +484,15 @@ export class TicketControlService {
         devicesOnline: this.#online(live), cleanupPending: Boolean(live.cleanupPending),
         summary: "已收到补充要求，等待执行。", now: Date.now(), execMode: resolveTicketExecMode(d.envManager, live),
       });
-      return { card: this.#card(live), created, injected: false };
+      return compact({ card: this.#card(live), created, injected: false, settledConfCardId });
     }, ctx);
+
+    if (deferredConfResolution?.clearHandoff) d.ports.computer.clearHandoff(p.ticketId);
+    if (deferredConfResolution && res.settledConfCardId) {
+      await conf.settleCardAfterTx(res.settledConfCardId, deferredConfResolution.status, deferredConfResolution.summary);
+    } else if (deferredStandaloneCardSettle) {
+      await d.uiCards.settle(deferredStandaloneCardSettle.cardId, { status: "submitted", resultSummary: deferredStandaloneCardSettle.summary });
+    }
 
     d.uploads.bindAttachments(p.attachments, `conversation:${Number(workerConv.id)}`, p.principalId);
     if (res.remoteSteerRunId && d.ports.remoteAgents) {
@@ -497,9 +516,9 @@ export class TicketControlService {
   async stopTicket(ticketId: string, reason: string | undefined, ctx: Context = BG, cmdOrOrigin?: string | StopTicketOrigin, originArg?: StopTicketOrigin, supplied?: DR.DeliveryIntent) {
     const commandId = typeof cmdOrOrigin === "string" ? cmdOrOrigin : undefined;
     const origin = cmdOrOrigin && typeof cmdOrOrigin === "object" ? cmdOrOrigin : originArg;
-    const frozenControl = origin?.expectedControl ?? (origin ? await this.#captureEntryControl(ticketId, ctx) : undefined);
-    const effOrigin: StopTicketOrigin | undefined = frozenControl && origin && !origin.expectedControl
-      ? { ...origin, expectedControl: frozenControl }
+    const frozenControl = origin?.expectedControl ?? await this.#captureEntryControl(ticketId, ctx);
+    const effOrigin: StopTicketOrigin | undefined = frozenControl
+      ? (origin ? { ...origin, expectedControl: frozenControl } : { expectedControl: frozenControl })
       : origin;
     const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
     return this.#deliver(ticketId, intent, ctx, (r) => this.#stopTicket(ticketId, reason, ctx, commandId, effOrigin, intent, r), (r) => this.#replayStop(r, ctx));
@@ -560,7 +579,10 @@ export class TicketControlService {
     const snap = await this.#snap(ctx);
     const t = snap?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
-    if (origin && S.hasPendingWorkspaceApply(t)) fail(409, "staged_confirmation_required", "请先由用户确认应用或放弃暂存变更。");
+    const isModelOrigin = Boolean(
+      callerConvId !== undefined || normTurn !== undefined || (origin && "toolTaskId" in origin && origin.toolTaskId !== undefined),
+    );
+    if (isModelOrigin && S.hasPendingWorkspaceApply(t)) fail(409, "staged_confirmation_required", "请先由用户确认应用或放弃暂存变更。");
     const removeSched = (cur: P.TicketRecord) => {
       if (!deleteSchedule) return;
       if (!cur.schedule) fail(404, "schedule_not_found", "定时任务不存在。");
@@ -754,6 +776,8 @@ export class TicketControlService {
   }
 
   async stopScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+    const frozenControl = await this.#captureEntryControl(ticketId, ctx);
+    const stopOrigin = frozenControl ? { expectedControl: frozenControl } : undefined;
     return this.#deliver(ticketId, intent, ctx, async (r) => {
       const t = (await this.#snap(ctx))?.tickets[ticketId];
       if (!t?.schedule || (t.schedule.deletedAt !== undefined && r?.phase !== "admitted")) fail(404, "schedule_not_found", "定时任务不存在。");
@@ -761,11 +785,13 @@ export class TicketControlService {
         await this.#ack(ticketId, intent, ctx);
         return this.#card(t);
       }
-      return this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, undefined, intent, r);
+      return this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, stopOrigin, intent, r);
     }, (r) => this.#replayStop(r, ctx));
   }
 
   async deleteScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+    const frozenControl = await this.#captureEntryControl(ticketId, ctx);
+    const stopOrigin = frozenControl ? { expectedControl: frozenControl } : undefined;
     return this.#deliver(ticketId, intent, ctx, async (r) => {
       const t = (await this.#snap(ctx))?.tickets[ticketId];
       if (!t?.schedule) fail(404, "schedule_not_found", "定时任务不存在。");
@@ -773,7 +799,7 @@ export class TicketControlService {
         await this.#ack(ticketId, intent, ctx);
         return;
       }
-      await this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, undefined, intent, r, true);
+      await this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, stopOrigin, intent, r, true);
       await this.#d.runtimeGates.broadcastTickets(ctx);
     }, async (r) => { await this.#replayStop(r, ctx); });
   }

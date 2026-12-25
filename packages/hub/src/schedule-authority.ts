@@ -15,10 +15,13 @@ export type WorkPower = "exists" | "summary" | "raw_history" | "follow" | "contr
 export const WORK_POWERS: readonly WorkPower[] = ["exists", "summary", "raw_history", "follow", "control"];
 export type WorkTransferMode = "supervisor" | "owner";
 
+export type WorkOwnerSource = "native" | "self" | "topic";
+
 export interface WorkAuthorityGrant {
   targetKey: string; kind: "ticket" | "goal" | "topic"; topicId: string; projectId?: string | null;
   ownerId: string; supervisors: string[]; generation: number; revision?: number; authEpoch: string;
-  ownerTransferred?: boolean; grantedByEntryId?: number; updatedAt: number;
+  ownerTransferred?: boolean; ownerSource?: WorkOwnerSource; ownerGrantRevision?: number;
+  grantedByEntryId?: number; updatedAt: number;
 }
 
 /** Unforgeable in-process capability branding narrow root `kulo_schedule(plan_*)` calls. */
@@ -490,10 +493,12 @@ function buildKnownTransferCatalog(
     }
   }
   for (const tp of Object.values(state?.topics ?? {})) {
-    if (!tp || tp.id === "root" || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot) continue;
+    if (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot) continue;
     const k = `topic:${tp.id}`;
     if (map.has(k)) continue;
-    const directMember = tp.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined;
+    const directMember = tp.id === "root"
+      ? "kulo"
+      : (tp.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined);
     map.set(k, { kind: "topic", id: tp.id, topicId: tp.id, ownerId: directMember, title: tp.title });
   }
   return [...map.values()];
@@ -586,7 +591,7 @@ function assertExplicitWorkTransferBindings(
     addRef(m[2]!, m[1]!.toLowerCase() as "ticket" | "goal" | "topic");
   }
   const matchedCatalog = catalog.filter((item) =>
-    item.id.length >= 2 && !agentAliasLower.has(item.id.toLowerCase())
+    item.id.length >= 2 && item.id !== "root" && !agentAliasLower.has(item.id.toLowerCase())
     && new RegExp(`(?<![A-Za-z0-9_:-])${escRe(item.id)}(?![A-Za-z0-9_-])`, "u").test(noCode));
   const dedupCatalog = matchedCatalog.filter((item) =>
     !matchedCatalog.some((other) => other !== item && other.id.length > item.id.length && other.id.includes(item.id)));
@@ -618,11 +623,9 @@ function assertExplicitWorkTransferBindings(
     return;
   }
 
-  // Fail-Closed positive contextual binding when no literal ID was written in userText (MF-04):
+  // Fail-Closed positive cross-type contextual binding when no literal ID was written in userText (MF-04 #16):
   if (!catalog.length) return;
-  const kindPool = catalog.filter((t) => t.kind === requestedKind);
-  if (requestedKind === "topic" && strippedTarget === "root" && caller.topicId === "root") return;
-  if (!kindPool.some((t) => t.id === strippedTarget)) {
+  if (!catalog.some((t) => t.kind === requestedKind && t.id === strippedTarget)) {
     throw scheduleAuthorityDenied("移交目标不存在或当前不可移交。");
   }
   const ownerMentions = candidates.filter((c) =>
@@ -632,33 +635,67 @@ function assertExplicitWorkTransferBindings(
     throw scheduleAuthorityDenied("用户原话提及了多个归属成员，无法唯一确定移交目标。");
   }
 
-  let narrowed = kindPool;
-  if (ownerMentions.length === 1) {
+  const filterByNamedOwner = (items: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] => {
+    if (ownerMentions.length !== 1) return [...items];
     const namedId = ownerMentions[0]!.id;
     const namedTid = state?.workspaceAgents?.[namedId]?.topicId;
-    narrowed = narrowed.filter((t) => t.ownerId === namedId || (namedTid !== undefined && t.topicId === namedTid));
-  }
-  const phraseHits = extractTargetPhraseHits(clean, narrowed);
-  if (phraseHits.length === 1) {
-    if (phraseHits[0]!.id !== strippedTarget) {
-      throw scheduleAuthorityDenied("用户原话描述的工作内容与请求移交的目标不一致，已拒绝串授。");
+    return items.filter((t) => t.ownerId === namedId || (namedTid !== undefined && t.topicId === namedTid));
+  };
+  const narrowWorkByNoun = (items: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] => {
+    if (hasGoalNoun && !hasTaskNoun) return items.filter((t) => t.kind === "goal");
+    if (hasStrictTicketNoun && !hasGoalNoun) return items.filter((t) => t.kind === "ticket");
+    return [...items];
+  };
+
+  const workPool = filterByNamedOwner(catalog.filter((t) => t.kind !== "topic"));
+  const topicPool = filterByNamedOwner(catalog.filter((t) => t.kind === "topic" && t.id !== "root"));
+  const rawWorkPhraseHits = extractTargetPhraseHits(clean, workPool);
+  const workPhraseHits = rawWorkPhraseHits.length > 1 ? narrowWorkByNoun(rawWorkPhraseHits) : rawWorkPhraseHits;
+  if (workPhraseHits.length === 1) {
+    const onlyHit = workPhraseHits[0]!;
+    if (onlyHit.kind !== requestedKind || onlyHit.id !== strippedTarget) {
+      throw scheduleAuthorityDenied("用户原话描述的工作内容与请求移交的目标类型或标识不一致，已拒绝串授。");
     }
     return;
   }
-  if (phraseHits.length > 1) {
+  if (workPhraseHits.length > 1) {
     throw scheduleAuthorityDenied("用户原话匹配到多个候选目标，请指明唯一单号或目标 ID。");
   }
+
+  if (requestedKind === "topic") {
+    if (hasTaskNoun || hasGoalNoun) {
+      throw scheduleAuthorityDenied("用户原话指向具体任务或目标，严禁整话题（topic）越权移交。");
+    }
+    const topicPhraseHits = extractTargetPhraseHits(clean, topicPool);
+    if (topicPhraseHits.length === 1) {
+      if (topicPhraseHits[0]!.id !== strippedTarget) {
+        throw scheduleAuthorityDenied("用户原话描述的话题与请求移交的话题不一致，已拒绝串授。");
+      }
+      return;
+    }
+    if (topicPhraseHits.length > 1) {
+      throw scheduleAuthorityDenied("用户原话匹配到多个候选话题，请显式指定 topic:<id>。");
+    }
+    const expectedImplicitTopic = ownerMentions.length === 1
+      ? state?.workspaceAgents?.[ownerMentions[0]!.id]?.topicId
+      : caller.topicId;
+    if (hasTopicNoun && expectedImplicitTopic && strippedTarget === expectedImplicitTopic) {
+      return;
+    }
+    throw scheduleAuthorityDenied("未显式表达整话题（topic）移交意图，严禁以 topic:root 或话题范围覆盖具体工作项。");
+  }
+
+  const candidateWork = narrowWorkByNoun(workPool);
   if (ownerMentions.length === 1) {
-    if (narrowed.length === 1 && narrowed[0]!.id === strippedTarget) return;
+    if (candidateWork.length === 1 && candidateWork[0]!.kind === requestedKind && candidateWork[0]!.id === strippedTarget) return;
     throw scheduleAuthorityDenied("用户原话提及成员名下无法唯一确定单个目标，请显式指定目标 ID。");
   }
   if (caller.topicId !== "root") {
-    if (requestedKind === "topic" && strippedTarget === caller.topicId) return;
-    const localHits = narrowed.filter((t) => t.topicId === caller.topicId);
-    if (localHits.length === 1 && localHits[0]!.id === strippedTarget) return;
+    const localHits = candidateWork.filter((t) => t.topicId === caller.topicId);
+    if (localHits.length === 1 && localHits[0]!.kind === requestedKind && localHits[0]!.id === strippedTarget) return;
     throw scheduleAuthorityDenied("当前会话存在多个或无匹配的移交目标，请显式指明目标 ID。");
   }
-  if (requestedKind !== "topic" && narrowed.length === 1 && narrowed[0]!.id === strippedTarget) {
+  if (candidateWork.length === 1 && candidateWork[0]!.kind === requestedKind && candidateWork[0]!.id === strippedTarget) {
     return;
   }
   throw scheduleAuthorityDenied("跨会话移交存在多个候选目标且原话未指明唯一标识，已按 Fail-Closed 拒绝。");
@@ -666,7 +703,8 @@ function assertExplicitWorkTransferBindings(
 
 export interface ValidateWorkTransferOptions {
   userText?: string; targetKey?: string; kind?: "ticket" | "goal" | "topic"; topicId?: string;
-  projectId?: string | null; ownerId?: string; grantedByEntryId?: number; revision?: number; now?: number;
+  projectId?: string | null; ownerId?: string; ownerSource?: WorkOwnerSource; ownerGrantRevision?: number;
+  grantedByEntryId?: number; revision?: number; now?: number;
   assistantDoc?: Readonly<Pick<AssistantDurableState, "providerEpochs">>;
   knownTargetIds?: readonly string[];
   knownTargets?: readonly KnownWorkTransferTarget[];
@@ -693,7 +731,13 @@ export function validateExplicitWorkTransfer(
   }
   const intent = classifyExplicitWorkTransferText(userText);
   if (mode === "owner" && intent !== "owner") throw scheduleAuthorityDenied("普通 @提及 或“帮我盯”不构成控制权（owner）移交。");
-  if (mode === "supervisor" && intent !== "supervisor" && intent !== "owner") throw scheduleAuthorityDenied("普通单句 @提及 不构成持续监督（supervisor）移交。");
+  if (mode === "supervisor" && intent !== "supervisor") {
+    throw scheduleAuthorityDenied(
+      intent === "owner"
+        ? "用户原话明确为控制权（owner）接手意图，禁止降级或错配为监督（supervisor）请求消耗。"
+        : "普通单句 @提及 不构成持续监督（supervisor）移交。",
+    );
+  }
   const topicId = currentGrant?.topicId || options?.topicId || caller.topicId;
   const hasTopics = Boolean(state?.topics && Object.keys(state.topics).length > 0);
   const tp = topicId !== "root" ? state?.topics?.[topicId] : state?.topics?.root;
@@ -739,13 +783,20 @@ export function validateExplicitWorkTransfer(
   const ownerTransferred = mode === "owner"
     ? true
     : Boolean(currentGrant?.ownerTransferred || (directOwner !== undefined && ownerId !== directOwner) || (topicId === "root" && ownerId !== "kulo"));
+  const ownerSource: WorkOwnerSource = mode === "owner"
+    ? "self"
+    : (options?.ownerSource ?? currentGrant?.ownerSource ?? (ownerTransferred ? "self" : "native"));
   const supervisors = mode === "supervisor" && ownerId !== cleanTarget ? [...prevSupervisors, cleanTarget] : prevSupervisors;
   const generation = mode === "owner" ? (currentGrant?.generation ?? 0) + 1 : Math.max(1, currentGrant?.generation ?? 1);
   const revision = options?.revision ?? (currentGrant?.revision !== undefined ? currentGrant.revision + 1 : 1);
+  const ownerGrantRevision = mode === "owner"
+    ? revision
+    : (options?.ownerGrantRevision ?? currentGrant?.ownerGrantRevision);
   const authEpoch = computeWorkTargetAuthEpoch(state, options?.assistantDoc, { targetKey, topicId, projectId, ownerId, supervisors, generation });
   return compact({
     targetKey, kind, topicId, ...(projectId !== undefined ? { projectId } : {}),
     ownerId, supervisors, generation, revision, authEpoch, ownerTransferred,
+    ownerSource, ownerGrantRevision,
     grantedByEntryId: options?.grantedByEntryId ?? currentGrant?.grantedByEntryId,
     updatedAt: options?.now ?? Date.now(),
   }) as WorkAuthorityGrant;

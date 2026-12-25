@@ -6,6 +6,7 @@ import type {
 } from "@kulo/protocol";
 import { cloneDoc as clone, sha256 } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
+import type { TicketControlCasSnapshot } from "./ticket-review.js";
 import { UiCardsDoc, type KuloUiCards } from "./ui-cards.js";
 
 export type { ActionConfirmationKind };
@@ -337,7 +338,7 @@ export type ActionConfirmationPayload =
   | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: Array<{ id: string; label: string }> }
   | { kind: "staged_apply"; expectedDigest?: string; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }
-  | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[] }
+  | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[]; expectedControl?: TicketControlCasSnapshot }
   | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: ComputerUseTool; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };
 
 export interface PendingActionConfirmation {
@@ -554,23 +555,54 @@ export class KuloActionConfirmations {
     }, ctx);
   }
 
+  async resolveProgrammaticallyInTx(
+    tx: Tx,
+    idOrCardId: string,
+    resolution: { status: "approved" | "denied"; selectedChoiceId?: string; markExecuted?: boolean },
+  ): Promise<{ resolved: PendingActionConfirmation; openCardId?: string } | undefined> {
+    const doc = await tx.doc(ActionConfirmationsDoc);
+    const r = findRecord(doc, idOrCardId);
+    if (!r || r.executed || !isPending(r.status)) return undefined;
+    const openCardId = r.cardId;
+    Object.assign(r, { status: resolution.status, resolvedAt: Date.now(), executed: resolution.markExecuted ?? true });
+    if (resolution.selectedChoiceId !== undefined) r.selectedChoiceId = resolution.selectedChoiceId;
+    writeRecord(doc, r);
+    return { resolved: clone(r), openCardId };
+  }
+
+  async settleCardAfterTx(cardId: string | undefined, status: "approved" | "denied", resultSummary: string): Promise<void> {
+    if (!cardId) return;
+    await this.#uiCards.settle(cardId, { status: status === "approved" ? "submitted" : "cancelled", resultSummary });
+  }
+
+  async markPreDispatchRejected(idOrCardId: string, reason: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    const clean = reason.slice(0, 400);
+    await this.#commit(async (doc, tx) => {
+      const r = findRecord(doc, idOrCardId);
+      if (!r) return;
+      Object.assign(r, { status: "denied", resolvedAt: Date.now(), executed: false, effect: "failed_pre_dispatch", lastError: clean });
+      writeRecord(doc, r);
+      if (r.cardId) {
+        const uiDoc = await tx.doc(UiCardsDoc);
+        const cur = uiDoc.cards?.[r.cardId];
+        if (cur) {
+          uiDoc.cards[r.cardId] = { ...clone(cur), revision: cur.revision + 1, status: "cancelled", resultSummary: clean };
+        }
+      }
+    }, ctx);
+  }
+
   async resolveProgrammatically(
     idOrCardId: string,
     resolution: { status: "approved" | "denied"; selectedChoiceId?: string; resultSummary: string; markExecuted?: boolean },
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<PendingActionConfirmation | undefined> {
-    let openCardId: string | undefined;
-    const resolved = await this.#mutate<PendingActionConfirmation | undefined>(idOrCardId, (r) => {
-      if (r.executed || !isPending(r.status)) return undefined;
-      openCardId = r.cardId;
-      Object.assign(r, { status: resolution.status, resolvedAt: Date.now(), executed: resolution.markExecuted ?? true });
-      if (resolution.selectedChoiceId !== undefined) r.selectedChoiceId = resolution.selectedChoiceId;
-      return clone(r);
-    }, undefined, ctx);
-    if (resolved && openCardId) {
-      await this.#uiCards.settle(openCardId, { status: resolution.status === "approved" ? "submitted" : "cancelled", resultSummary: resolution.resultSummary });
-    }
-    return resolved;
+    const out = await this.#harness.commit(
+      (tx) => this.resolveProgrammaticallyInTx(tx, idOrCardId, resolution),
+      ctx,
+    );
+    if (out?.openCardId) await this.settleCardAfterTx(out.openCardId, resolution.status, resolution.resultSummary);
+    return out?.resolved;
   }
 
   markDispatched(idOrCardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {

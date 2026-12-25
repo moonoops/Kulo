@@ -238,7 +238,7 @@ export async function admitProactiveDeliveryInTx(
 }
 
 export async function verifyRealPublicationOrReceiptInTx(
-  tx: Pick<Tx, "doc" | "entry">,
+  tx: Pick<Tx, "doc" | "entry"> & Partial<Pick<Tx, "scanEntries">>,
   opts: {
     conversationId: number; targetTopicId?: string; publicationRef?: string;
     deliveryRecord?: Readonly<ProactiveDeliveryRecord>; deliveryKey?: string; obligationId?: string;
@@ -274,11 +274,23 @@ export async function verifyRealPublicationOrReceiptInTx(
       }
     }
   }
+  const linked = opts.commitmentId
+    ? (continuityDoc.commitments[opts.commitmentId] ? [continuityDoc.commitments[opts.commitmentId]!] : [])
+    : Object.values(continuityDoc.commitments).filter((c) => expKey !== undefined && c.deliveryRecordKey === expKey);
+  const floorCands = [opts.minCreatedAt, rec?.createdAt, ...linked.map((c) => c.recordedAt)]
+    .filter((v): v is number => typeof v === "number" && v > 0);
+  const baseCands = [opts.baselineEntryId, rec?.baselineEntryId, ...linked.map((c) => c.baselineEntryId)]
+    .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+  const effFloorAt = floorCands.length ? Math.max(...floorCands) : 0;
+  const effBaselineEid = baseCands.length ? Math.max(...baseCands) : undefined;
   const ownerIdentity = expObl ?? expKey ?? (opts.commitmentId ? `commit:${opts.commitmentId}` : undefined);
   const ref = opts.publicationRef?.trim();
   if (ref) {
     const m = /^pub:([1-9]\d*):([1-9]\d*)$/.exec(ref), cid = m ? Number(m[1]) : NaN, eid = m ? Number(m[2]) : NaN;
     if (cid !== opts.conversationId || !Number.isSafeInteger(eid) || eid <= 0) return false;
+    const wakeEid = opts.wakeEntryId ?? rec?.wakeEntryId;
+    if (effBaselineEid !== undefined && eid <= effBaselineEid) return false;
+    if (wakeEid !== undefined && eid <= wakeEid) return false;
     const claimedBy = deliveryDoc.claimedPublications?.[ref];
     if ((claimedBy && ownerIdentity && claimedBy !== ownerIdentity)
         || Object.values(deliveryDoc.records).some((o) =>
@@ -290,39 +302,41 @@ export async function verifyRealPublicationOrReceiptInTx(
     }
     const entry = await tx.entry(eid as EntryId);
     if (!entry || Number(entry.conversationId) !== opts.conversationId) return false;
-    const wakeEid = opts.wakeEntryId ?? rec?.wakeEntryId;
     const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
     if (ContentPublicationEntry.is(entry)) {
       if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
-      const linked = opts.commitmentId
-        ? (continuityDoc.commitments[opts.commitmentId] ? [continuityDoc.commitments[opts.commitmentId]!] : [])
-        : Object.values(continuityDoc.commitments).filter((c) => expKey !== undefined && c.deliveryRecordKey === expKey);
-      const floorCands = [opts.minCreatedAt, rec?.createdAt, ...linked.map((c) => c.recordedAt)]
-        .filter((v): v is number => typeof v === "number" && v > 0);
-      const baseCands = [opts.baselineEntryId, rec?.baselineEntryId, ...linked.map((c) => c.baselineEntryId)]
-        .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
       const verifiedWakeToolCall = entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId
         ? await verifyWakeTurnToolCallAttributionInTx(tx, {
             conversationId: opts.conversationId, publicationEntryId: eid, wakeEntryId: wakeEid,
-            expectedRequestId: expReq, callId: entry.data.source.callId,
+            baselineEntryId: effBaselineEid, expectedRequestId: expReq, callId: entry.data.source.callId,
           })
         : false;
       return verifyAttributedPublicationPayload({
         data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid,
-        baselineEntryId: baseCands.length ? Math.max(...baseCands) : undefined,
+        baselineEntryId: effBaselineEid,
         expKey, expObl, expWake, expReq, commitmentId: opts.commitmentId,
         linkedCommitmentIds: linked.map((c) => c.id),
         verifiedWakeToolCall,
-        floorAt: floorCands.length ? Math.max(...floorCands) : 0,
+        floorAt: effFloorAt,
       }) ? claimPub() : false;
     }
-    return (opts.outcomeReason ?? rec?.outcomeReason) === "assistant_replied"
-      && wakeEid !== undefined && eid > wakeEid && AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)
-      && classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
+    if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied"
+        || wakeEid === undefined
+        || (rec?.baselineEntryId !== undefined && wakeEid < rec.baselineEntryId)
+        || !AssistantEntry.is(entry)
+        || !isNonToolCallAssistantEntry(entry)) {
+      return false;
+    }
+    const entryMeta = asRecord(entry.data);
+    const entryWakeReq = typeof entryMeta?.wakeRequestId === "string" ? entryMeta.wakeRequestId.trim() : "";
+    const relIds = Array.isArray(entryMeta?.relayRequestIds) ? entryMeta.relayRequestIds : undefined;
+    if (entryWakeReq && expReq && entryWakeReq !== expReq && !relIds?.includes(expReq)) return false;
+    return classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
   }
   if (!rec || rec.notificationPending === true) return false;
   const effNotified = opts.notifiedAt ?? rec.notifiedAt;
-  if (typeof effNotified !== "number" || !Number.isFinite(effNotified) || effNotified <= 0 || effNotified < rec.createdAt) return false;
+  const minReceiptAt = Math.max(rec.createdAt, effFloorAt);
+  if (typeof effNotified !== "number" || !Number.isFinite(effNotified) || effNotified <= 0 || effNotified < minReceiptAt) return false;
   for (const rk of rec.receiptKeys ?? []) {
     if ((await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk })).phase === "complete") return true;
   }
@@ -537,14 +551,6 @@ export function selectPendingAttachNext(
   const liveTp = resolveValidAttachNextTopic(state, conversationId);
   if (!liveTp.valid) return { ids: [], tokens: [], block: "" };
   const targetScope = currentProjectScope ?? null;
-  const hasExplicitBindingInState = Boolean(
-    liveTp.hasTopics && liveTp.expectedTid && (
-      fallbackModel !== undefined
-      || state?.topics?.[liveTp.expectedTid]?.assistant !== undefined
-      || (liveTp.expectedTid === "root" && state?.workspaceAgents?.kulo !== undefined)
-      || (liveTp.expectedTid !== "root" && state?.topics?.[liveTp.expectedTid]?.collaboration?.kind === "direct")
-    ),
-  );
   const liveReceiverEpoch = liveTp.hasTopics && liveTp.expectedTid
     ? computeAttachNextReceiverAuthEpoch(state, liveTp.expectedTid, conversationId, fallbackModel)
     : undefined;
@@ -554,7 +560,9 @@ export function selectPendingAttachNext(
       if (item.topicId !== liveTp.expectedTid || Number(state!.topics?.[item.topicId]?.conversationId) !== Number(conversationId)) {
         return false;
       }
-      if (hasExplicitBindingInState && item.receiverAuthEpoch && liveReceiverEpoch && item.receiverAuthEpoch !== liveReceiverEpoch) {
+      // Fail-Closed (MF-06/07/11 #19): missing or mismatched `receiverAuthEpoch` is NEVER wildcard-allowed into active sessions.
+      if (!item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:")
+          || !liveReceiverEpoch || item.receiverAuthEpoch !== liveReceiverEpoch) {
         return false;
       }
     }
@@ -570,7 +578,7 @@ export function selectPendingAttachNext(
             id: m.id,
             revision: m.revision ?? 1,
             projectScope: m.projectScope ?? null,
-            ...(m.receiverAuthEpoch ?? liveReceiverEpoch ? { receiverAuthEpoch: m.receiverAuthEpoch ?? liveReceiverEpoch } : {}),
+            ...(m.receiverAuthEpoch ? { receiverAuthEpoch: m.receiverAuthEpoch } : {}),
           }
         : { id: m.id, revision: m.revision ?? 1, projectScope: m.projectScope ?? null }
     )),
@@ -597,13 +605,16 @@ export async function consumePrivateAttachNextInTx(
   const next = prev.filter((item) => {
     if (liveTp.hasTopics) {
       if (!liveTp.valid || item.topicId !== liveTp.expectedTid) return true;
-      if (item.receiverAuthEpoch && liveEpoch && item.receiverAuthEpoch !== liveEpoch) return true;
+      if (!item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:")
+          || !liveEpoch || item.receiverAuthEpoch !== liveEpoch) {
+        return true;
+      }
     }
     if (legacyIds.has(item.id)) return false;
     const tok = tokenMap.get(item.id);
     if (!tok) return true;
     if ((item.revision ?? 1) !== tok.revision || (item.projectScope ?? null) !== tok.projectScope) return true;
-    if (tok.receiverAuthEpoch !== undefined && item.receiverAuthEpoch !== undefined && item.receiverAuthEpoch !== tok.receiverAuthEpoch) {
+    if (tok.receiverAuthEpoch !== undefined && item.receiverAuthEpoch !== tok.receiverAuthEpoch) {
       return true;
     }
     if (tok.receiverAuthEpoch !== undefined && liveEpoch !== undefined && tok.receiverAuthEpoch !== liveEpoch) {
