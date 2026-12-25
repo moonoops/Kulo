@@ -51,7 +51,16 @@ const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
   /(?:[，,\r\n|]|\/|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
-const POST_PAREN_NOTE_RE = /^[ \t]*[（(\[【]([^()（）\[\]【】]{1,16})[)）\]】]/u;
+const POST_ACTUAL_PAREN_RE =
+  /^[ \t]*[（(\[【][ \t]*(?:(?:本次|当前|目前|最新|最终|最后|末次|本轮|此次)[ \t]*)?(?:实际|实测)(?:[ \t]*(?:值|结果|数据|状态|指标|情况))?[ \t]*[)）\]】]|^[ \t]*[（(\[【][ \t]*(?:(?:current|latest|final)[ \t]+)?(?:actual|measured)(?:[ \t]+(?:value|result|code|rate))?[ \t]*[)）\]】]/iu;
+const POST_TARGET_PAREN_RE =
+  /^[ \t]*[（(\[【][ \t]*(?:(?:原定|预设|既定|本次|当前)[ \t]*)?(?:目标|预期|期望|计划|要求|标准|阈值)(?:[ \t]*(?:值|指标|标准|要求|上限|下限))?[ \t]*[)）\]】]|^[ \t]*[（(\[【][ \t]*(?:(?:original|preset|current)[ \t]+)?(?:target|goal|expected|planned|required|threshold|sla)(?:[ \t]+(?:value|rate|code|level|limit))?[ \t]*[)）\]】]/iu;
+const PCT_OUTCOME_FAIL_SUFFIX_RE =
+  /^[ \t]*(?:的[ \t]*)?(?:(?:测试|单测|用例|断言|检查|构建)[ \t]*)?(?:失败|未通过|不通过|报错|异常)|^[ \t]*(?:of[ \t]+(?:the[ \t]+)?)?(?:(?:tests?|cases?|assertions?|checks?)[ \t]+)?(?:failed|failing|errored)\b/iu;
+const PCT_OUTCOME_PASS_SUFFIX_RE =
+  /^[ \t]*(?:的[ \t]*)?(?:(?:测试|单测|用例|断言|检查|验收)[ \t]*)?通过(?!(?:率|比|占比|比例))|^[ \t]*(?:的[ \t]*)?(?:测试|单测|用例|断言|检查|构建)[ \t]*成功(?!(?:率|比|占比|比例))|^[ \t]*(?:of[ \t]+(?:the[ \t]+)?)?(?:(?:tests?|cases?|assertions?|checks?)[ \t]+)?(?:passed|passing|succeeded)\b/iu;
+const detectPctOutcomeSuffix = (s: string): "fail" | "pass" | undefined =>
+  PCT_OUTCOME_FAIL_SUFFIX_RE.test(s) ? "fail" : PCT_OUTCOME_PASS_SUFFIX_RE.test(s) ? "pass" : undefined;
 const OTHER_RANGE_BREAK_SEP_RE =
   /[，,;\r\n|/]|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及)|\b(?:and|but|while|however|yet)\b/iu;
 const OTHER_RANGE_BREAK_STAGE_RE =
@@ -249,9 +258,8 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       ) {
         targetPos = -1;
       }
-      const postParen = POST_PAREN_NOTE_RE.exec(seg.slice(end))?.[1];
-      const postActual = Boolean(postParen && ACTUAL_RATE_MARKER_RE.test(postParen));
-      const postTarget = Boolean(postParen && !postActual && TARGET_RATE_QUALIFIER_RE.test(postParen));
+      const postActual = POST_ACTUAL_PAREN_RE.test(seg.slice(end));
+      const postTarget = !postActual && actualPos < 0 && POST_TARGET_PAREN_RE.test(seg.slice(end));
       const isTarget = postActual ? false : (postTarget || (targetPos >= 0 && actualPos <= targetPos));
       const isHistorical = !postActual && !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
       const scope = extractRateScope(scopeText);
@@ -390,7 +398,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         || PRE_MARKER_RE.test(outerBefore) || POST_MARKER_RE.test(outerBefore);
       const outerPol = detectLabel(outerBefore, allowGenSuccess);
       const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
-      const ownSuffixPol = !isZeroWord ? detectLabel(localSuffix, false) : undefined;
+      const ownSuffixPol = !isZeroWord
+        ? (detectLabel(localSuffix, false) ?? detectPctOutcomeSuffix(localSuffix))
+        : undefined;
       let explicitPolarity: "fail" | "pass" | undefined;
       let suffixPol: "fail" | "pass" | undefined;
       let fallbackRawPol: "fail" | "pass" | undefined;
@@ -472,9 +482,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       ) {
         targetPos = -1;
       }
-      const postParen = POST_PAREN_NOTE_RE.exec(seg.slice(valEnd))?.[1];
-      const postActual = Boolean(postParen && ACTUAL_RATE_MARKER_RE.test(postParen));
-      const postTarget = Boolean(postParen && !postActual && TARGET_RATE_QUALIFIER_RE.test(postParen));
+      const postActual = POST_ACTUAL_PAREN_RE.test(seg.slice(valEnd));
+      const postTarget = !postActual && actualPos < 0 && POST_TARGET_PAREN_RE.test(seg.slice(valEnd));
       let role: "historical" | "target" | "actual";
       if (postActual || (actualPos >= 0 && actualPos > targetPos && !cmpOp)) {
         role = "actual";
@@ -512,7 +521,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       // never trip failure-word regexes, while keeping pass-polarity test phrases intact for evidence checks.
       if (polarity === "fail") {
         const labelInPrefix = RATE_LABEL_RE.exec(localPrefix);
-        const labelInSuffix = suffixPol === "fail" ? RATE_LABEL_RE.exec(localSuffix) : null;
+        const labelInSuffix = suffixPol === "fail"
+          ? (RATE_LABEL_RE.exec(localSuffix) ?? PCT_OUTCOME_FAIL_SUFFIX_RE.exec(localSuffix))
+          : null;
         const scrubFrom = labelInPrefix ? clauseStart + labelInPrefix.index : valStart;
         const scrubTo = labelInSuffix ? valEnd + labelInSuffix.index + labelInSuffix[0].length : valEnd;
         scrubRanges.push([scrubFrom, scrubTo]);
