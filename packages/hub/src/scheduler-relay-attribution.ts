@@ -59,7 +59,8 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
 }
 
 const PARTITIVE_TICKET_SUBSET_RE =
-  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|目前|当前|本批(?:中)?)[ \t]*(?:(?:有|存在|剩(?:下|余)?|含)[ \t]*)?(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \t])(?:有|存在|剩(?:下|余)?)[ \t]*[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2)|(?:one|two|1|2)[ \t]+of[ \t]+(?:the[ \t]+|these[ \t]+)?)[ \t]*(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
+  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有)[ \t]*(?:(?:有|存在|剩(?:下|余)?|含)[ \t]*)?(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \t])(?:有|存在|剩(?:下|余)?)[ \t]*[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2)|(?:one|two|1|2)[ \t]+of[ \t]+(?:the[ \t]+|these[ \t]+)?)[ \t]*(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
+const STRICT_ONLY_PREFIX_RE = /(?:仅(?:有)?|只(?:有)?|\bonly[ \t]+)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
   /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
@@ -75,18 +76,26 @@ const DELIVERABLE_ANAPHORA_ALL_RE =
 const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
 const BARE_PLURAL_THREE_RE = /三者/u;
 const NON_TICKET_PLURAL_NP_RE =
-  /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|(?:分别是|分别为|包含|包括)[^，,。；;]{1,20}(?:和|与|及|、)|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
+  /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
 const APPOSITIVE_ID_CLAUSE_RE =
   /^(?:具体)?(?:分别)?(?:是|为|即|包括|含|指|系)(?![ \t]*(?:已|未|不|没|通过|完成|交付|失败|驳回))/u;
+const ARTIFACT_GEN_ONLY_RE =
+  /(?:验收|测试|核验|复核|检查|评估|分析)?(?:报告|日志|文档|数据|结果|产物|成果|记录|文件|清单|摘要)[^，,。；;]{0,8}?(?:均|都)?(?:已|已经)?(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|就绪)(?![^，,。；;]{0,12}?(?:并|且)?(?:正式)?(?:交付|发布|上线|合入|验收通过|通过验收|核验通过))/u;
 const UNBOUNDED_ALL_AFFIRM_RE =
   /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
 
 /**
  * Returns true when a clause refers to an unspecified proper subset of tickets (e.g. `其中两单已正式交付`,
- * `其中有两单未通过验收`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`.
+ * `其中有两单未通过验收`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`
+ * and whole-group counts matching `groupLen` (e.g. `本批两单均已正式交付` in a 2-ticket group).
  */
-export function isPartitiveTicketSubsetClause(clause: string): boolean {
-  return PARTITIVE_TICKET_SUBSET_RE.test(clause);
+export function isPartitiveTicketSubsetClause(clause: string, groupLen?: number): boolean {
+  if (!PARTITIVE_TICKET_SUBSET_RE.test(clause)) return false;
+  if (groupLen !== undefined && !STRICT_ONLY_PREFIX_RE.test(clause)) {
+    const explicitK = WHOLE_GROUP_TWO_RE.test(clause) ? 2 : WHOLE_GROUP_THREE_RE.test(clause) ? 3 : 0;
+    if (explicitK > 0 && explicitK === groupLen) return false;
+  }
+  return true;
 }
 
 type QuantifierResolution =
@@ -102,7 +111,7 @@ function resolveQuantifierOrPartitive(
   activeSingleHasInternalPlural: boolean,
 ): QuantifierResolution {
   if (groupIds.length < 2) return undefined;
-  if (isPartitiveTicketSubsetClause(clause)) return { kind: "partitive" };
+  if (isPartitiveTicketSubsetClause(clause, groupIds.length)) return { kind: "partitive" };
   if (WHOLE_GROUP_ANY_LEN_RE.test(clause)) return { kind: "targets", targets: new Set(groupIds) };
   const focusedOn = (k: number): boolean =>
     mentionedHistory.length === k || lastExplicitHitCount === k;
@@ -158,8 +167,8 @@ export interface ClauseAttributionResult {
 /**
  * Attributes combined-relay sub-clauses to individual tickets with persistent single-ticket internal-plural
  * tracking (`activeTargetHasInternalPlural`), strict cardinality-focused quantifier resolution, and
- * unlocalized partitive veto/partial locks that lift only when a later clause explicitly states an outcome
- * for a named ticket (`#190`–`#198` Row 6b).
+ * unlocalized partitive veto/partial locks that lift only on non-contradictory explicit per-ticket verdicts
+ * (`#190`–`#202` Row 6b).
  */
 export function attributeCombinedSubClauses(params: {
   subClauses: ReadonlyArray<{ text: string; sepBefore: string }>;
@@ -171,6 +180,8 @@ export function attributeCombinedSubClauses(params: {
   const perMember = new Map<string, AttributedSubClause[]>();
   const mentionedHistory: string[] = [];
   const partitiveVeto = new Set<string>(), partitivePartial = new Set<string>();
+  const partitiveVetoPools: Array<Set<string>> = [];
+  const explicitlyVetoed = new Set<string>();
   let anyExplicit = false, activeTargets: Set<string> | undefined, pendingPartitivePool: Set<string> | undefined;
   let lastExplicitHitCount = 0, activeTargetHasInternalPlural = false;
 
@@ -183,8 +194,12 @@ export function attributeCombinedSubClauses(params: {
   };
   const applyPartitive = (text: string, pool: Set<string>) => {
     const { veto, affirm } = classifyClause(text);
-    if (veto) for (const mid of pool) partitiveVeto.add(mid);
-    else if (affirm) for (const mid of pool) partitivePartial.add(mid);
+    if (veto) {
+      partitiveVetoPools.push(new Set(pool));
+      for (const mid of pool) partitiveVeto.add(mid);
+    } else if (affirm) {
+      for (const mid of pool) partitivePartial.add(mid);
+    }
   };
 
   subClauses.forEach((sc, idx) => {
@@ -196,10 +211,26 @@ export function attributeCombinedSubClauses(params: {
       pendingPartitivePool = undefined;
       activeTargetHasInternalPlural = NON_TICKET_PLURAL_NP_RE.test(sc.text);
       const { veto, affirm } = classifyClause(sc.text, rawHits);
-      if (!APPOSITIVE_ID_CLAUSE_RE.test(sc.text) && (veto || affirm)) {
-        for (const mid of rawHits) {
-          partitiveVeto.delete(mid);
-          partitivePartial.delete(mid);
+      if (!APPOSITIVE_ID_CLAUSE_RE.test(sc.text)) {
+        if (veto) {
+          for (const mid of rawHits) {
+            explicitlyVetoed.add(mid);
+            partitiveVeto.delete(mid);
+            partitivePartial.delete(mid);
+          }
+        } else if (affirm && !ARTIFACT_GEN_ONLY_RE.test(sc.text)) {
+          for (const mid of rawHits) partitivePartial.delete(mid);
+          if (partitiveVeto.size > 0) {
+            const contradictingPools = partitiveVetoPools.filter((vPool) =>
+              [...rawHits].some((mid) => vPool.has(mid))
+              && ![...vPool].some((other) => !rawHits.has(other) && (partitiveVeto.has(other) || explicitlyVetoed.has(other))),
+            );
+            if (contradictingPools.length === 0) {
+              for (const mid of rawHits) partitiveVeto.delete(mid);
+            } else {
+              for (const vPool of contradictingPools) for (const mid of vPool) partitiveVeto.add(mid);
+            }
+          }
         }
       }
       for (const mid of rawHits) {
@@ -244,7 +275,7 @@ export function attributeCombinedSubClauses(params: {
 
 /** Cardinality-aware fallback whole-group affirmation (`!anyExplicit` branch), blocking partial ticket subsets (`其中两单`). */
 export function matchesFallbackWholeGroupAffirm(text: string, groupLen: number): boolean {
-  if (groupLen < 2 || isPartitiveTicketSubsetClause(text)) return false;
+  if (groupLen < 2 || isPartitiveTicketSubsetClause(text, groupLen)) return false;
   if (WHOLE_GROUP_TWO_RE.test(text) || BARE_PLURAL_TWO_RE.test(text)) return groupLen === 2;
   if (WHOLE_GROUP_THREE_RE.test(text) || BARE_PLURAL_THREE_RE.test(text)) return groupLen === 3;
   return WHOLE_GROUP_ANY_LEN_RE.test(text) || UNBOUNDED_ALL_AFFIRM_RE.test(text);
