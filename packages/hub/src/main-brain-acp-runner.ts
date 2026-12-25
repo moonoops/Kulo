@@ -388,7 +388,7 @@ export class MainBrainAcpRunner {
       doneResolvers: [...(item.carriedDoneResolvers ?? []), ...items.map((s) => s.resolveDone)], finished, resolveFinished,
     };
     this.#active.set(cid, a);
-    let handedOff = false, submitted = false, hadRunText = false, prevSessionId: string | undefined;
+    let handedOff = false, submitted = false, hadRunText = false, turnPrepared = false, prevSessionId: string | undefined;
     let selectedId: string | undefined, selectedKind: P.ExternalAgentKind | undefined, unsubDelta: (() => void) | undefined;
     const settings = this.#d.getSettings(), stopped = () => a.cancelled || this.#closed;
     let mb = settings.model.mainBrain;
@@ -576,11 +576,9 @@ export class MainBrainAcpRunner {
         ? await harness.commit((tx) => prepareMainBrainNaturalTurnInTx(tx, {
             cid, inputEntryIds: a.inputEntryIds, projectScope: projectScope ?? null,
             scoped: profile.scoped, authorId: profile.author?.id || "kulo", redact: this.#redact,
-          }), BG).catch((err) => {
-            if (err instanceof KuloHttpError) throw err;
-            return undefined;
-          })
+          }), BG)
         : undefined;
+      turnPrepared = true;
       const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
@@ -800,7 +798,7 @@ export class MainBrainAcpRunner {
           if (error instanceof ExpiredRelayError && item.relayRequestId) return this.#clearOverlay(tid, cid);
           return this.#overlay(tid, cid, { busy: false, responseId: item.turnId, runFailure: { message: this.#redact(error.message), at: Date.now() } }, true);
         }
-        if (!item.forceNewSession && prevSessionId && !submitted && !hadRunText && DS.isStaleMainBrainSessionError(error)) {
+        if (turnPrepared && !item.forceNewSession && prevSessionId && !submitted && !hadRunText && DS.isStaleMainBrainSessionError(error)) {
           const rawErr = this.#redact(error instanceof Error ? error.message : String(error ?? "unknown error")).replace(/\s+/g, " ").trim().slice(0, 200);
           console.warn(`[KuloMainBrain] Stale session for conv=${cid}; retrying with fresh session (${rawErr})`);
           const extra = [...origCoalesced, ...absorbedSteers, ...a.deferredSteers.splice(0)];

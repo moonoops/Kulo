@@ -8,7 +8,7 @@ import { compact } from "./core/validation.js";
 import {
   evaluateProactivePreferencesText, hasExplicitProactivePreferenceIntent,
   IdentityFilesError, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles, type ProactivePreferenceCandidate,
-  type ProactivePreferenceEvaluation,
+  type ProactivePreferenceEvaluation, type ProactivePreferencesPendingRecord,
 } from "./identity-files.js";
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
@@ -184,7 +184,8 @@ async function recordQuietWatchObligationInTx(
     situationId: input.situationId ?? sitKey, situationKey: sitKey, sourceApp, sourceLabel: input.sourceLabel ?? rule.label,
     title: reqText(input.title, "title", 200), summary: reqText(input.summary, "summary", 1_000),
     isCritical: input.isCritical, preExistingOwed: true, matterObligationPreserved: true,
-    ruleIds: [rule.id], sourceEventIds: input.sourceEventIds ? [...input.sourceEventIds] : undefined,
+    ruleIds: [rule.id], ruleVersions: { [rule.id]: computeWatchRuleVersion(rule) },
+    sourceEventIds: input.sourceEventIds ? [...input.sourceEventIds] : undefined,
     requestId: `kulo:watch-hit:${wakeId}:${generation}`,
     reviewOutcome: quietDeferred ? "prepared" : "pending", disposition: "deliver",
     deliveryStatus: quietDeferred ? "deferred" : "owed", outcomeReason: quietDeferred ? "quiet_hours_deferred" : undefined,
@@ -283,6 +284,54 @@ async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explic
   return cand;
 }
 
+export interface CommitProactivePreferencesOperationInput {
+  operationId: string; operation: "save" | "rollback"; commandId?: string; idempotencyKey: string; opDigest?: string;
+  opSummary: string; expectedSha256?: string | null; targetSha256: string | null; backupId: string | null;
+  directoryRevision: number; preferencesRevision: number; savedAt: string; restoredMissing: boolean; unchanged?: boolean; content: string;
+}
+
+export async function commitProactivePreferencesOperationInTx(
+  tx: Tx, p: CommitProactivePreferencesOperationInput,
+): Promise<{ rev: number; receipt: ProactivePreferencesSavedReceipt; deduplicated: boolean }> {
+  const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
+  if (p.commandId && p.opDigest && doc.proactivePreferencesCommandDigests?.[p.commandId] && doc.proactivePreferencesCommandDigests[p.commandId] !== p.opDigest) {
+    throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+  }
+  const lookupKeys = [...new Set([`op:${p.operationId}`, p.idempotencyKey, ...(p.commandId ? [p.commandId] : [])].filter(Boolean))];
+  const existing = lookupKeys.map((k) => doc.proactivePreferencesReceipts?.[k]).find((r): r is ProactivePreferencesSavedReceipt => isCompleteProactivePreferencesReceipt(r));
+  if (existing) {
+    const rev = existing.proactivePreferencesRevision;
+    doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {};
+    for (const k of lookupKeys) { doc.proactivePreferencesCommands[k] = rev; doc.proactivePreferencesReceipts[k] = clone(existing); }
+    if (p.commandId && p.opDigest) { doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[p.commandId] = p.opDigest; }
+    if ((doc.proactivePreferencesRevision ?? 0) < rev) {
+      doc.proactivePreferencesRevision = rev;
+      const clean = p.content.trim();
+      if (clean) doc.proactivePreferencesSnapshot = clean.slice(0, 16_000); else delete doc.proactivePreferencesSnapshot;
+      doc.revision += 1;
+    }
+    return { rev, receipt: clone(existing), deduplicated: true };
+  }
+  const unchanged = Boolean(p.unchanged);
+  if (!unchanged && p.preferencesRevision > (doc.proactivePreferencesRevision ?? 0) + 1) doc.proactivePreferencesRevision = p.preferencesRevision - 1;
+  const rev = unchanged ? Math.max(doc.proactivePreferencesRevision ?? 0, p.preferencesRevision) : bumpProactivePreferencesRevisionInDoc(doc, p.content);
+  const receipt: ProactivePreferencesSavedReceipt = {
+    file: PROACTIVE_PREFERENCES_FILE, version: { directoryRevision: p.directoryRevision, sha256: p.targetSha256, preferencesRevision: rev },
+    backupId: p.backupId, unchanged, metadata: { operation: p.operation, summary: p.opSummary, savedAt: p.savedAt, restoredMissing: p.restoredMissing }, proactivePreferencesRevision: rev,
+  };
+  doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesReceipts ??= {};
+  for (const k of lookupKeys) { doc.proactivePreferencesCommands[k] = rev; doc.proactivePreferencesReceipts[k] = clone(receipt); }
+  if (p.commandId && p.opDigest) { doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[p.commandId] = p.opDigest; }
+  const keys = Object.keys(doc.proactivePreferencesCommands);
+  if (keys.length > 256) for (const k of keys.slice(0, keys.length - 256)) {
+    delete doc.proactivePreferencesCommands[k]; delete doc.proactivePreferencesReceipts[k]; delete doc.proactivePreferencesCommandDigests?.[k];
+  }
+  return { rev, receipt: clone(receipt), deduplicated: false };
+}
+
+export const reconcileProactivePreferencesPendingRecord = async (harness: Harness, pending: ProactivePreferencesPendingRecord & { content: string }, ctx: Context = BG): Promise<number> =>
+  (await harness.commit((tx) => commitProactivePreferencesOperationInTx(tx, { ...pending, unchanged: false }), ctx)).rev;
+
 export async function mutateProactivePreferencesWithRevision(
   harness: Harness, identityFiles: KuloIdentityFiles,
   input: {
@@ -306,9 +355,16 @@ export async function mutateProactivePreferencesWithRevision(
     userEntryId: uid, action: act, content: input.content, backupId: input.backupId, commandId: input.commandId,
   });
   const expRev = input.expectedPreferencesRevision ?? input.expected.preferencesRevision;
+  const operationId = `ppop-${idempKey.replace(/[^a-zA-Z0-9:_-]/g, "").slice(0, 48)}`;
 
   const lockHooks = {
     expectedPreferencesRevision: expRev,
+    operationId,
+    commandId: cmdKey,
+    idempotencyKey: idempKey,
+    opDigest,
+    reconcilePendingInLock: (pending: ProactivePreferencesPendingRecord & { content: string }) =>
+      reconcileProactivePreferencesPendingRecord(harness, pending, ctx),
     beforeCommitInLock: async (info: { currentRevision: number; currentVersion: IdentityVersion; exists: boolean; lastBackupId: string | null }) => {
       const snap = await harness.snapshot(WorkContinuityDoc, ctx);
       const authRev = Math.max(snap?.proactivePreferencesRevision ?? 0, info.currentRevision);
@@ -317,7 +373,8 @@ export async function mutateProactivePreferencesWithRevision(
         throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
       }
       const existingReceipt = snap?.proactivePreferencesReceipts?.[idempKey]
-        ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : undefined);
+        ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : undefined)
+        ?? snap?.proactivePreferencesReceipts?.[`op:${operationId}`];
       if (existingReceipt !== undefined) {
         if (!isCompleteProactivePreferencesReceipt(existingReceipt)) {
           throw new IdentityFilesError(
@@ -343,42 +400,29 @@ export async function mutateProactivePreferencesWithRevision(
         throw new IdentityFilesError(409, "identityConflict", "主动提醒偏好版本已发生变更（ABA 冲突），请重新读取后再保存。");
       }
     },
-    commitInLock: ({
-      operation, unchanged, nextContent, nextVersion, backupId, proposedRevision, metadata,
-    }: {
+    commitInLock: (c: {
+      operationId?: string; commandId?: string; idempotencyKey?: string; opDigest?: string; expectedSha256?: string | null;
       operation: "save" | "rollback"; unchanged: boolean; nextContent: string;
       nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number;
       metadata: IdentitySaved["metadata"];
     }) =>
-      harness.commit(async (tx) => {
-        const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-        if (!unchanged && proposedRevision > (doc.proactivePreferencesRevision ?? 0) + 1) doc.proactivePreferencesRevision = proposedRevision - 1;
-        const rev = unchanged ? Math.max(doc.proactivePreferencesRevision ?? 0, proposedRevision) : bumpProactivePreferencesRevisionInDoc(doc, nextContent);
-        const receipt: ProactivePreferencesSavedReceipt = {
-          file: PROACTIVE_PREFERENCES_FILE,
-          version: { directoryRevision: nextVersion.directoryRevision, sha256: nextVersion.sha256, preferencesRevision: rev },
-          backupId,
-          unchanged,
-          metadata,
-          proactivePreferencesRevision: rev,
-        };
-        doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesCommands[idempKey] = rev;
-        doc.proactivePreferencesReceipts ??= {}; doc.proactivePreferencesReceipts[idempKey] = clone(receipt);
-        if (cmdKey) {
-          doc.proactivePreferencesCommands[cmdKey] = rev;
-          doc.proactivePreferencesReceipts[cmdKey] = clone(receipt);
-          doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[cmdKey] = opDigest;
-        }
-        const keys = Object.keys(doc.proactivePreferencesCommands);
-        if (keys.length > 256) {
-          for (const k of keys.slice(0, keys.length - 256)) {
-            delete doc.proactivePreferencesCommands[k];
-            delete doc.proactivePreferencesReceipts?.[k];
-            delete doc.proactivePreferencesCommandDigests?.[k];
-          }
-        }
-        return rev;
-      }, ctx),
+      harness.commit(async (tx) => (await commitProactivePreferencesOperationInTx(tx, {
+        operationId: c.operationId ?? operationId,
+        operation: c.operation,
+        commandId: c.commandId ?? cmdKey,
+        idempotencyKey: c.idempotencyKey ?? idempKey,
+        opDigest: c.opDigest ?? opDigest,
+        opSummary: c.metadata.summary,
+        expectedSha256: c.expectedSha256 ?? input.expected.sha256,
+        targetSha256: c.nextVersion.sha256,
+        backupId: c.backupId,
+        directoryRevision: c.nextVersion.directoryRevision,
+        preferencesRevision: c.proposedRevision,
+        savedAt: c.metadata.savedAt,
+        restoredMissing: c.metadata.restoredMissing,
+        unchanged: c.unchanged,
+        content: c.nextContent,
+      })).rev, ctx),
   };
   const saved = act === "rollback"
     ? await identityFiles.rollbackProactivePreferences({ expected: input.expected, expectedPreferencesRevision: expRev, backupId: input.backupId, summary: input.summary }, lockHooks)
@@ -390,7 +434,7 @@ export async function mutateProactivePreferencesWithRevision(
 
 export async function evaluateAssistantProactiveAdmission(
   harness: Harness,
-  input: ProactivePreferenceCandidate & { ledgerDbPath?: string; getPreferencesText?: () => string | undefined | Promise<string | undefined> },
+  input: ProactivePreferenceCandidate & { ledgerDbPath?: string; getPreferencesText?: () => string | undefined | Promise<string | undefined>; isWatchRule?: boolean },
   ctx: Context = BG,
 ): Promise<{ evaluation: ProactivePreferenceEvaluation; revision: number; effectiveQuiet: ReturnType<typeof evaluateEffectiveQuietWindow> }> {
   const explicitText = input.getPreferencesText ? await input.getPreferencesText() : undefined;
@@ -403,7 +447,7 @@ export async function evaluateAssistantProactiveAdmission(
   }, ctx);
   const effectiveQuiet = evaluateEffectiveQuietWindow({
     nowMs: input.nowMs ?? Date.now(), quietHours: qh, proactivePreferencesText: text,
-    isCritical: input.isCritical, isWatchRule: input.track === "requested", timezone: input.timezone ?? qh?.timezone,
+    isCritical: input.isCritical, isWatchRule: input.isWatchRule ?? (input.track === "requested"), timezone: input.timezone ?? qh?.timezone,
   });
   return { evaluation: evaluateProactivePreferencesText(text, input), revision, effectiveQuiet };
 }
