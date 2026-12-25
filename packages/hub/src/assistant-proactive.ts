@@ -13,7 +13,7 @@ import { submitAutomaticChatInput, type AcpMainBrainRelayDispatch, type AcpMainB
 import { compact, readNonEmptyString } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
-import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, inspectWakeTurnOutcome, proactiveDeliveryKey, resolveDeliveryObligationId, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack, computeProactiveAuthEpoch, inspectWakeTurnOutcome, ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { ProjectError } from "./projects.js";
 import { resolveConversationAssistant } from "./topic-assistant.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState } from "./state.js";
@@ -548,7 +548,10 @@ export class AssistantProactiveWakeService {
           const validSourceEventIds = input.events.map((e) => e.id).filter((id): id is string => typeof id === "string" && id.length > 0);
           const sourceEventIds = validSourceEventIds.length ? validSourceEventIds : undefined;
           const obligationId = resolveDeliveryObligationId({ target: reqTopic, wakeId, sourceEventIds });
-          const notificationId = `asst-wake-comp:${obligationId}:${generation}`;
+          const delivDoc = await tx.doc(ProactiveDeliveryDoc);
+          const hasWakeCollision = wakeId.startsWith("watch-")
+            || Object.values(delivDoc.records ?? {}).some((o) => o.wakeId === wakeId && resolveDeliveryObligationId(o) !== obligationId);
+          const notificationId = `asst-wake-comp:${hasWakeCollision ? obligationId : wakeId}:${generation}`;
           const identity: ProactiveNotificationIdentity = { obligationId, generation, notificationId };
           const versionPairs = input.events.filter((e) => Boolean(e.id && e.eventVersion)).map((e) => [e.id, e.eventVersion!] as const);
           const sourceEventVersions = versionPairs.length ? Object.fromEntries(versionPairs) : undefined;
@@ -731,17 +734,17 @@ export class AssistantProactiveWakeService {
     });
   }
 
-  reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
+  async reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
     const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean; notificationId?: string }): CardNotif =>
       ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext, notificationId: rec.notificationId });
-    return this.#exactQueue.enqueue("__reconcile_pending__", async () => {
+    const recovered = await this.#exactQueue.enqueue("__reconcile_pending__", async () => {
       if (!this.#closed) {
         const proactivePreferencesText = await this.#host.getProactivePreferencesText?.();
         await this.#host.harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, {
           now: this.#now(), proactivePreferencesText, ledgerDbPath: this.#host.ledgerDbPath,
         }), ctx);
       }
-      const recovered = await reconcilePendingProactiveDeliveries(this.#host.harness, {
+      return reconcilePendingProactiveDeliveries(this.#host.harness, {
         isClosed: () => this.#closed, now: () => this.#now(),
         isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),
         onInFlight: (rec) => this.#watchWakeSettlement({
@@ -755,9 +758,9 @@ export class AssistantProactiveWakeService {
           skipAssistantCard: rec.skipAssistantCard, ensureCardOnRecovery: rec,
         }, c),
       }, ctx);
-      if (!this.#closed) await this.#quietTimer.sync(false);
-      return recovered;
     });
+    if (!this.#closed) await this.#quietTimer.sync(false);
+    return recovered;
   }
 
   async #finalizeFailedOrCompensated(

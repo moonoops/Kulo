@@ -708,13 +708,19 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
           harness.snapshot(WorkContinuityDoc, BG),
           personality.getForgottenTerms(projectId, "relationship"),
         ]);
+        const authPrefsRev = Math.max(
+          contSnap?.proactivePreferencesRevision ?? 0,
+          identityFiles.proactivePreferencesRevision,
+          data.version.preferencesRevision ?? 0,
+        );
+        identityFiles.syncProactivePreferencesRevisionFloor(authPrefsRev);
         return {
           file: data.file,
           exists: data.exists,
-          version: data.version,
+          version: { ...data.version, preferencesRevision: authPrefsRev },
           lastBackupId: data.lastBackup?.backupId ?? null,
           lastBackup: null,
-          proactivePreferencesRevision: contSnap?.proactivePreferencesRevision ?? 0,
+          proactivePreferencesRevision: authPrefsRev,
           content: relationshipForModel(data.content, terms),
         };
       },

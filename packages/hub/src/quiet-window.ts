@@ -107,8 +107,13 @@ export function createQuietResumeScheduler(opts: {
   const setT = opts.setTimer ?? ((fn, ms) => { const h = setTimeout(fn, ms); (h as { unref?: () => void }).unref?.(); return h; });
   const clrT = opts.clearTimer ?? ((h) => clearTimeout(h));
   let handle: ReturnType<typeof setTimeout> | undefined, armedAt: number | null = null, closed = false;
-  let inFlight: Promise<number | null> | null = null, dirty = false, dirtyForceFlush = false;
+  let inFlight: Promise<number | null> | null = null, dirty = false, dirtyForceFlush = false, inWakeDue = false;
   const clear = () => { if (handle !== undefined) { clrT(handle); handle = undefined; } armedAt = null; };
+  const runWakeDue = async () => {
+    inWakeDue = true;
+    try { await opts.onWakeDue().catch(() => {}); }
+    finally { inWakeDue = false; }
+  };
   const arm = (wakeAt: number) => {
     if (closed || (handle !== undefined && armedAt === wakeAt)) return;
     clear();
@@ -139,7 +144,7 @@ export function createQuietResumeScheduler(opts: {
       if (closed) return null;
       if (res.hasDue && force && !opts.isBlocked()) {
         clear();
-        await opts.onWakeDue().catch(() => {});
+        await runWakeDue();
         if (closed) return null;
         const post = await opts.computeNextWakeAt(opts.now()).catch(() => ({ hasDue: false, nextWakeAt: null }));
         if (closed) return null;
@@ -156,6 +161,10 @@ export function createQuietResumeScheduler(opts: {
   const syncImpl = (forceFlushIfDue = true, justFlushed = false): Promise<number | null> => {
     if (closed) return Promise.resolve(null);
     if (inFlight) {
+      if (inWakeDue) {
+        if (forceFlushIfDue) { dirty = true; dirtyForceFlush = true; }
+        return Promise.resolve(armedAt);
+      }
       dirty = true;
       if (forceFlushIfDue) dirtyForceFlush = true;
       return inFlight;
@@ -167,7 +176,7 @@ export function createQuietResumeScheduler(opts: {
   const fireAndSync = async () => {
     if (closed) return;
     if (opts.isBlocked()) { arm(opts.now() + 1_000); return; }
-    await opts.onWakeDue().catch(() => {});
+    await runWakeDue();
     await syncImpl(false, true);
   };
   const sync = (forceFlushIfDue = true): Promise<number | null> => syncImpl(forceFlushIfDue, false);

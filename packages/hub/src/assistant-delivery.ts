@@ -309,9 +309,10 @@ export async function commitProactiveWakeFailureOrCompensation(
     return { shouldNotify: false };
   }
   return harness.commit(async (tx) => {
-    const doc = await tx.doc(AssistantDoc), state = await tx.doc(KuloStateDoc), ts = p.now();
+    const [doc, state, deliveryDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
     ensureAssistantState(doc);
-    const curRec = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+    const ts = p.now();
+    const curRec = deliveryDoc.records?.[p.recKey];
     if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
       if (curRec?.reviewOutcome === "cancelled") {
         await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
@@ -376,7 +377,9 @@ export async function commitProactiveWakeFailureOrCompensation(
       itemsChanged = { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) };
     }
     const obligationId = resolveDeliveryObligationId(curRec);
-    const notificationId = curRec.notificationId ?? `asst-wake-comp:${obligationId}:${curRec.generation}`;
+    const hasWakeCollision = curRec.wakeId.startsWith("watch-")
+      || Object.values(deliveryDoc.records ?? {}).some((o) => o.wakeId === curRec.wakeId && resolveDeliveryObligationId(o) !== obligationId);
+    const notificationId = curRec.notificationId ?? `asst-wake-comp:${hasWakeCollision ? obligationId : curRec.wakeId}:${curRec.generation}`;
     const identity: ProactiveNotificationIdentity = { obligationId, generation: curRec.generation, notificationId };
     // Phase 1 of two-phase idempotent notification: keep `notificationPending: true` & `deliveryStatus: "owed"`
     // until the host actually emits the notification, preventing crash-after-commit notification loss (MF-10).

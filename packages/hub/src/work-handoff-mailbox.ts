@@ -275,6 +275,15 @@ export async function claimPendingOwnerWakeDispatchInTx(
   if (cur.status === "dispatched") {
     return { outcome: "already_dispatched", record: JSON.parse(JSON.stringify(cur)) as PendingOwnerWakeRecord };
   }
+  const cbMatch = /^checkback:(.+):([1-9]\d*)$/.exec(cur.key);
+  if (cbMatch) {
+    const cb = cont.checkBacks[cbMatch[1]!], claimedGen = Number(cbMatch[2]);
+    if (!cb || cb.status !== "claimed" || cb.generation !== claimedGen
+        || (cb.pendingExecution !== undefined && cb.pendingExecution.claimedGeneration !== claimedGen)) {
+      delete doc.pendingWakes![idempotencyKey];
+      return { outcome: "cancelled" };
+    }
+  }
   if (cur.ownerId !== "kulo") {
     const ag = st.workspaceAgents?.[cur.ownerId];
     const tid = cur.topicId ?? ag?.topicId;

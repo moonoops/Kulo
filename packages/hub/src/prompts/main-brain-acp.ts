@@ -414,6 +414,8 @@ function buildSessionSeedWithBudget(
   if (seedCap <= 0) return "";
   const hasNonSummary = dynamicDocs.length > 0 || Boolean(sessionContextSection);
   const summaryCap = !hasSummary ? 0
+    : hasNonSummary && dynamicDocs.length > 0 && seedCap < 240
+    ? Math.min(36, Math.max(20, Math.floor(seedCap * 0.22)))
     : hasNonSummary && seedCap < MAX_SEED_WITH_SUMMARY_CHARS
     ? Math.min(MAX_SEED_LIVING_SUMMARY_CHARS, Math.max(45, Math.floor(seedCap * 0.34)))
     : Math.min(MAX_SEED_LIVING_SUMMARY_CHARS, seedCap);
@@ -428,10 +430,13 @@ function buildSessionSeedWithBudget(
   const minDocsReserve = dynamicDocs.length
     ? dynamicDocs.reduce((s, d) => s + d.file.length + 5, 0) + (dynamicDocs.length - 1) * 2 + dynamicDocs.length * 8
     : 0;
-  if (dynamicDocs.length && sessionContextSection && sessionContextSection.length + 2 + minDocsReserve > nonSummaryBudget) {
-    const reserveForDocs = Math.min(Math.max(minDocsReserve, Math.floor(nonSummaryBudget * 0.62)), nonSummaryBudget);
-    const ctxCap = Math.max(0, nonSummaryBudget - (reserveForDocs > 0 ? reserveForDocs + 2 : 0));
-    sessionContextSection = ctxCap >= 20 ? clipEllipsis(sessionContextSection, ctxCap) : "";
+  const fullDocsLen = dynamicDocs.length
+    ? dynamicDocs.reduce((s, d) => s + d.file.length + 4 + formatIdentityDocumentBody(d.file, d.text, redact).length, 0) + (dynamicDocs.length - 1) * 2
+    : 0;
+  if (dynamicDocs.length && sessionContextSection && sessionContextSection.length + 2 + Math.max(minDocsReserve, Math.min(fullDocsLen, 160)) > nonSummaryBudget) {
+    const targetDocs = Math.min(nonSummaryBudget, Math.max(minDocsReserve, Math.min(fullDocsLen, 160), Math.floor(nonSummaryBudget * 0.72)));
+    const ctxCap = Math.max(0, nonSummaryBudget - (targetDocs > 0 ? targetDocs + 2 : 0));
+    sessionContextSection = ctxCap >= 24 ? clipEllipsis(sessionContextSection, ctxCap) : "";
   } else if (!dynamicDocs.length && sessionContextSection && sessionContextSection.length > nonSummaryBudget) {
     sessionContextSection = nonSummaryBudget >= 1 ? clipEllipsis(sessionContextSection, nonSummaryBudget) : "";
   }

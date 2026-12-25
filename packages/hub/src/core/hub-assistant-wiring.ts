@@ -339,13 +339,21 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
 
   const assertWakeTargetLiveInTx = async (
     tx: Parameters<Parameters<typeof harness.commit>[0]>[0],
-    guard: { ownerId: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
+    guard: { ownerId: string; wakeKey?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
   ): Promise<void> => {
-    if (!guard.targetKey && !guard.authEpoch) return;
+    if (!guard.targetKey && !guard.authEpoch && !guard.wakeKey) return;
     const [doc, state, asst, cont] = await Promise.all([
       tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc),
     ]);
     ensureWorkHandoffState(doc); ensureWorkContinuityState(cont);
+    const cbMatch = guard.wakeKey ? /^checkback:(.+):([1-9]\d*)$/.exec(guard.wakeKey) : null;
+    if (cbMatch) {
+      const cb = cont.checkBacks[cbMatch[1]!], claimedGen = Number(cbMatch[2]);
+      if (!cb || cb.status !== "claimed" || cb.generation !== claimedGen
+          || (cb.pendingExecution !== undefined && cb.pendingExecution.claimedGeneration !== claimedGen)) {
+        throw scheduleAuthorityDenied("关联的单次复查已取消或换代，拒绝提交唤醒。");
+      }
+    }
     if (guard.targetKey) {
       const g = lookupGrantAlias(doc, guard.targetKey, guard.targetKind)?.grant;
       const goal = resolveGoalInContinuityDoc(cont, guard.targetKey);
@@ -375,7 +383,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     requestId: string,
     content: string,
     entryData: JsonObject,
-    guard?: { targetAgentId?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
+    guard?: { wakeKey?: string; targetAgentId?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
     ctx: Context = BG,
   ): Promise<boolean> => {
     if (!asstShared.canMutateState()) return false;
@@ -411,6 +419,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         if (guard) {
           await assertWakeTargetLiveInTx(tx, {
             ownerId: guard.targetAgentId ?? "kulo",
+            wakeKey: guard.wakeKey,
             targetKey: guard.targetKey,
             targetKind: guard.targetKind,
             authEpoch: guard.authEpoch,
@@ -477,7 +486,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     return harness.commit(async (tx) => {
       if (!asstShared.canMutateState()) return false;
       await assertWakeTargetLiveInTx(tx, {
-        ownerId: "kulo", targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
+        ownerId: "kulo", wakeKey: ev.key, targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
       });
       const doc = await tx.doc(WorkHandoffDoc);
       ensureWorkHandoffState(doc);
@@ -517,6 +526,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         createdAt: Date.now(),
       },
       {
+        wakeKey: inst.key,
         targetAgentId: inst.targetAgentId,
         targetKey: inst.targetKey,
         targetKind: inst.targetKind,
