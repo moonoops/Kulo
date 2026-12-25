@@ -7,6 +7,7 @@ import {
   AssistantDoc, ensureAssistantState, isAssistantAppActive, selectActiveAssistantItems,
   upsertAssistantCardInDoc, type AssistantDurableState,
 } from "./assistant-state.js";
+import { BackstageBudgetDoc } from "./backstage-review.js";
 import { DeliveryReceiptDoc } from "./delivery-receipts.js";
 import { evaluateProactivePreferencesText } from "./identity-files.js";
 import { findMatchingForgottenTerm } from "./personality.js";
@@ -21,11 +22,11 @@ import { CoordinatorEventEntry, KuloStateDoc, type KuloDurableState } from "./st
 import { getObservedConnectorEpoch } from "./subconscious-tending.js";
 import {
   deferProactiveDeliveryForQuietWindowInTx, hasAuthorizedQuietExemptRecordedRule,
-  isLiveWatchRuleQuietExemptAuthorized, ruleVersion, WorkContinuityDoc,
+  hasPersistedDeferredBackstageDraft, isLiveWatchRuleQuietExemptAuthorized, ruleVersion, WorkContinuityDoc,
 } from "./work-continuity.js";
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
-export { hasAuthorizedQuietExemptRecordedRule, isLiveWatchRuleQuietExemptAuthorized, ruleVersion };
+export { hasAuthorizedQuietExemptRecordedRule, hasPersistedDeferredBackstageDraft, isLiveWatchRuleQuietExemptAuthorized, ruleVersion };
 
 export const SEND_LEASE_TTL_MS = 30_000;
 export const BACKSTAGE_REVIEW_LEASE_TTL_MS = 60_000;
@@ -33,15 +34,8 @@ export const RECOVERY_RETRY_BACKOFF_MS = 5_000;
 
 export type BackstageReviewTasksSnapshot = Readonly<{
   reviewTasks?: Readonly<Record<string, {
-    candidateKey?: string;
-    status?: string;
-    deliveryRecordKey?: string;
-    wakeId?: string;
-    topicId?: string;
-    lastOutcome?: string;
-    lastDisposition?: string;
-    draftText?: string;
-    updatedAt?: number;
+    candidateKey?: string; status?: string; deliveryRecordKey?: string; wakeId?: string; topicId?: string;
+    lastOutcome?: string; lastDisposition?: string; outcomeReason?: string; draftText?: string; updatedAt?: number;
   }>>;
 }>;
 
@@ -136,7 +130,7 @@ export function hasActiveInFlightBackstageReview(
   leaseTtlMs = BACKSTAGE_REVIEW_LEASE_TTL_MS,
 ): boolean {
   for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
-    if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
+    if (!t || t.status !== "in_flight" || t.outcomeReason === "quiet_hours_deferred" || typeof t.updatedAt !== "number") continue;
     if (nowMs - t.updatedAt >= leaseTtlMs) continue;
     if (doesBackstageReviewTaskMatchDelivery(t, rec)) return true;
   }
@@ -147,6 +141,7 @@ export function hasPersistedBackstageReviewDecision(
   budgetSnap: BackstageReviewTasksSnapshot | undefined,
   rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
 ): boolean {
+  if (hasPersistedDeferredBackstageDraft(rec as ProactiveDeliveryRecord)) return true;
   for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
     if (!t || t.status === "settled" || !doesBackstageReviewTaskMatchDelivery(t, rec)) continue;
     if (t.lastOutcome === "publish_requested" || t.lastOutcome === "prepared" || t.lastOutcome === "silent_decided") {
@@ -161,6 +156,7 @@ export function inspectActiveBackstageReviewWakeSchedule(
   budgetSnap: BackstageReviewTasksSnapshot | undefined,
   nowMs: number,
   leaseTtlMs = BACKSTAGE_REVIEW_LEASE_TTL_MS,
+  retryMap?: ReadonlyMap<string, number>,
 ): { hasDue: boolean; nextWakeAt: number | null } {
   let hasDue = false;
   let nextWakeAt: number | null = null;
@@ -170,6 +166,8 @@ export function inspectActiveBackstageReviewWakeSchedule(
         || (rec.reviewOutcome !== "pending" && rec.reviewOutcome !== "needs_evidence")) {
       continue;
     }
+    const retryUntil = retryMap?.get(rec.key);
+    if (retryUntil !== undefined && retryUntil > nowMs) continue;
     let hasActiveLease = false, hasExpiredLease = false;
     for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
       if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
@@ -237,18 +235,37 @@ export function clearProactiveSendLease(rec: ProactiveDeliveryRecord | undefined
   delete leased.sendingLeaseUntil;
 }
 
+const hasNonCritWallClockFloor = (r: Readonly<ProactiveDeliveryRecord>): boolean =>
+  !r.isCritical && (
+    r.deliveryStatus === "published" || Boolean(r.publicationRef) || r.deliveryStatus === "deferred"
+    || r.outcomeReason === "quiet_hours_deferred" || r.outcomeReason === "offline_deferred"
+  );
+
 export function inspectProactiveSendLeaseWakeSchedule(
   delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
   nowMs: number,
+  quietOpts?: { quietHours?: AssistantQuietHours; proactivePreferencesText?: string | null },
 ): { hasDue: boolean; nextWakeAt: number | null } {
   let hasDue = false;
   let nextWakeAt: number | null = null;
+  const qh = quietOpts?.quietHours, prefs = quietOpts?.proactivePreferencesText;
   for (const raw of Object.values(delivSnap?.records ?? {})) {
     const r = raw as LeasedProactiveDeliveryRecord;
     if (r.reviewOutcome === "cancelled" || r.supersededAt !== undefined || r.supersededByKey !== undefined
         || r.disposition === "wake_owner" || r.notificationPending !== true || r.notifiedAt !== undefined
         || r.title === "[已删除]") {
       continue;
+    }
+    if (hasNonCritWallClockFloor(r)) {
+      const floorAt = Math.max(r.updatedAt ?? 0, r.createdAt ?? 0);
+      if (nowMs < floorAt) {
+        const qEnd = evaluateEffectiveQuietWindow({
+          nowMs, quietHours: qh, proactivePreferencesText: prefs, isCritical: false, isWatchRule: false, timezone: qh?.timezone,
+        }).nextEffectiveWakeAt ?? computeQuietHoursEndAfter(qh, nowMs) ?? 0;
+        const dueAt = Math.max(floorAt, qEnd);
+        nextWakeAt = nextWakeAt === null ? dueAt : Math.min(nextWakeAt, dueAt);
+        continue;
+      }
     }
     if (typeof r.activeSendToken === "string" && r.activeSendToken.length > 0 && typeof r.sendingLeaseUntil === "number") {
       if (r.sendingLeaseUntil <= nowMs) {
@@ -367,11 +384,15 @@ export async function claimProactiveNotificationSend(
       || preRec.notificationPending !== true || preRec.notifiedAt !== undefined || preRec.title === "[已删除]") {
     return { allowed: false };
   }
+  const preNow = p.now();
   if (resolveDeliveryObligationId(preRec) !== p.expected.obligationId
       || preRec.generation !== p.expected.generation
       || preRec.notificationId !== p.expected.notificationId
-      || hasActiveSendLeaseOrNotified(preDoc?.records, p.expected, p.now())) {
+      || hasActiveSendLeaseOrNotified(preDoc?.records, p.expected, preNow)) {
     return { allowed: false };
+  }
+  if (hasNonCritWallClockFloor(preRec) && preNow < Math.max(preRec.updatedAt ?? 0, preRec.createdAt ?? 0)) {
+    return { allowed: false, deferredToQuiet: true };
   }
 
   let verifiedStatus: "alive" | "deleted" | "unavailable" = "alive";
@@ -423,8 +444,9 @@ export async function claimProactiveNotificationSend(
     ensureAssistantState(doc);
 
     const ts = p.now();
-    const effNow = Math.max(ts, curRec.updatedAt ?? 0, curRec.createdAt ?? 0);
-    if (!curRec.isCritical && (curRec.outcomeReason === "quiet_hours_deferred" || curRec.deliveryStatus === "deferred") && ts < (curRec.updatedAt ?? 0)) {
+    const floorAt = Math.max(curRec.updatedAt ?? 0, curRec.createdAt ?? 0);
+    const effNow = Math.max(ts, floorAt);
+    if (hasNonCritWallClockFloor(curRec) && ts < floorAt) {
       return { allowed: false, deferredToQuiet: true };
     }
     if (hasActiveSendLeaseOrNotified(deliveryDoc.records, p.expected, ts)) {
@@ -477,22 +499,32 @@ export async function claimProactiveNotificationSend(
       const hasAuthorizedWatchRule = survivingRuleIds.length > 0
         && hasAuthorizedQuietExemptRecordedRule(doc, curRec, curRec.target, effNow);
       if (!prefsReadFailed) {
-        const prefEval = evaluateProactivePreferencesText(resolvedPrefsText, {
+        const evalPrefAt = (atMs: number) => evaluateProactivePreferencesText(resolvedPrefsText, {
           track: curRec.track, isCritical: false, topicId: curRec.target, topicTitle: topic?.title,
-          sourceApp: curRec.sourceApp, title: curRec.title, summary: publishedText ?? curRec.summary, nowMs: effNow, timezone: qh?.timezone,
+          sourceApp: curRec.sourceApp, title: curRec.title, summary: publishedText ?? curRec.summary, nowMs: atMs, timezone: qh?.timezone,
         });
+        const prefEval = evalPrefAt(effNow), prefNow = ts !== effNow ? evalPrefAt(ts) : prefEval;
         if (!prefEval.allowed && prefEval.action !== "defer_quiet_hours") {
           if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
           return blockNotificationInTx(prefEval.reason ?? "proactive_preferences_suppressed");
+        }
+        if (!prefNow.allowed && prefNow.action !== "defer_quiet_hours") {
+          if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
+          return blockNotificationInTx(prefNow.reason ?? "proactive_preferences_suppressed");
         }
         const effQuiet = evaluateEffectiveQuietWindow({
           nowMs: effNow, quietHours: qh, proactivePreferencesText: resolvedPrefsText,
           isCritical: false, isWatchRule: hasAuthorizedWatchRule, timezone: qh?.timezone,
         });
-        if (effQuiet.quiet || prefEval.action === "defer_quiet_hours") {
+        const nowQuiet = ts !== effNow ? evaluateEffectiveQuietWindow({
+          nowMs: ts, quietHours: qh, proactivePreferencesText: resolvedPrefsText,
+          isCritical: false, isWatchRule: hasAuthorizedWatchRule, timezone: qh?.timezone,
+        }) : effQuiet;
+        if (effQuiet.quiet || nowQuiet.quiet || prefEval.action === "defer_quiet_hours" || prefNow.action === "defer_quiet_hours") {
           if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
           clearProactiveSendLease(curRec);
-          await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: effNow, quietEndsAt: effQuiet.nextEffectiveWakeAt });
+          const quietEndsAt = Math.max(effQuiet.nextEffectiveWakeAt ?? 0, nowQuiet.nextEffectiveWakeAt ?? 0) || undefined;
+          await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: effNow, quietEndsAt });
           await settleEventReceipts(tx, curRec.receiptKeys, effNow, curRec.ruleIds, curRec.wakeId);
           return { allowed: false, deferredToQuiet: true };
         }
@@ -679,10 +711,17 @@ export async function commitProactiveWakeFailureOrCompensation(
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<{
   shouldNotify: boolean;
+  deferredForLiveDraft?: boolean;
   notificationId?: string;
   identity?: ProactiveNotificationIdentity;
   itemsChanged?: { revision: number; items: AssistantItemView[] };
 }> {
+  const hasLiveDraftInTx = async (tx: Tx, nowMs: number) => {
+    const [deliv, liveBudget] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(BackstageBudgetDoc)]);
+    const cur = deliv.records?.[p.recKey];
+    return Boolean(cur && (hasActiveInFlightBackstageReview(liveBudget, cur, nowMs)
+      || hasPersistedBackstageReviewDecision(liveBudget, cur) || hasPersistedDeferredBackstageDraft(cur)));
+  };
   const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
   if (preRec && (preRec.deliveryStatus === "published" || Boolean(preRec.publicationRef)) && preRec.compensatedAt === undefined) {
     if (!preRec.notificationPending || preRec.notifiedAt !== undefined) return { shouldNotify: false };
@@ -697,15 +736,16 @@ export async function commitProactiveWakeFailureOrCompensation(
     return { shouldNotify: true, notificationId, identity: { obligationId, generation: preRec.generation, notificationId } };
   }
   if (p.track !== "requested") {
-    await harness.commit(async (tx) => {
+    return harness.commit(async (tx) => {
       const ts = p.now();
+      if (await hasLiveDraftInTx(tx, ts)) return { shouldNotify: false, deferredForLiveDraft: true };
       await settleProactiveDeliveryInTx(tx, p.recKey, {
         reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: p.reviewOutcome,
         outcomeReason: p.reason, notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
       });
       await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
+      return { shouldNotify: false };
     }, ctx);
-    return { shouldNotify: false };
   }
   if (preRec?.reviewOutcome === "cancelled") {
     await harness.commit((tx) => settleEventReceipts(tx, p.receiptKeys ?? preRec.receiptKeys, p.now(), p.ruleIds, p.wakeId), ctx);
@@ -717,37 +757,47 @@ export async function commitProactiveWakeFailureOrCompensation(
     );
     if (preStatus === "unavailable") return { shouldNotify: false };
     if (preStatus === "deleted") {
-      await harness.commit(async (tx) => {
-        const ts = p.now(), cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+      return harness.commit(async (tx) => {
+        const ts = p.now();
+        if (await hasLiveDraftInTx(tx, ts)) return { shouldNotify: false, deferredForLiveDraft: true };
+        const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
         if (cur) { cur.title = "[已删除]"; cur.summary = ""; }
         await settleProactiveDeliveryInTx(tx, p.recKey, {
           reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
           outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
         });
         await settleEventReceipts(tx, p.receiptKeys ?? cur?.receiptKeys, ts, p.ruleIds, p.wakeId);
+        return { shouldNotify: false };
       }, ctx);
-      return { shouldNotify: false };
     }
   }
   if (p.allowCompensation && !(await p.allowCompensation().catch(() => false))) {
-    await harness.commit(async (tx) => {
+    return harness.commit(async (tx) => {
       const ts = p.now();
+      if (await hasLiveDraftInTx(tx, ts)) return { shouldNotify: false, deferredForLiveDraft: true };
       await settleProactiveDeliveryInTx(tx, p.recKey, {
         reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
         outcomeReason: "compensation_revoked", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
       });
       await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
+      return { shouldNotify: false };
     }, ctx);
-    return { shouldNotify: false };
   }
   return harness.commit(async (tx) => {
-    const [doc, state, deliveryDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
+    const [doc, state, deliveryDoc, liveBudget] = await Promise.all([
+      tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(BackstageBudgetDoc),
+    ]);
     ensureAssistantState(doc);
     const rawTs = p.now(), curRec = deliveryDoc.records?.[p.recKey];
     const ts = curRec ? Math.max(rawTs, curRec.updatedAt ?? 0, curRec.createdAt ?? 0) : rawTs;
     if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
       if (curRec?.reviewOutcome === "cancelled") await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
       return { shouldNotify: false };
+    }
+    if (hasActiveInFlightBackstageReview(liveBudget, curRec, rawTs)
+        || hasPersistedBackstageReviewDecision(liveBudget, curRec)
+        || hasPersistedDeferredBackstageDraft(curRec)) {
+      return { shouldNotify: false, deferredForLiveDraft: true };
     }
     if (p.verifySourceEvents && curRec.sourceEventIds?.length) {
       const stillStatus = normalizeSourceEventsStatus(

@@ -633,6 +633,7 @@ export class MainBrainAcpRunner {
       const identityDocuments = [...(globalDocs ?? []), ...profile.docs];
       if (stopped()) return;
       const promptCtx = {
+        conversationId: cid,
         agentName: profile.author?.name ?? settings.presentation?.agentName, userName: settings.presentation?.userName, language: settings.presentation?.language,
         kind: client.kind, posture, enabledMcpTools, identityDocuments, envs: profile.scoped ? [] : envs, localEnvId: envMgr.localEnvId,
         executionTrustMode: P.resolveEffectiveExecutionMode({ hubTrustMode: settings.executor?.executionTrustMode ?? "sandboxed",
@@ -773,6 +774,7 @@ export class MainBrainAcpRunner {
         prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, preferencesHash,
         compacted: Boolean(crSnap?.compacted || run.compacted),
         usedTokens: (crSnap?.contextUsage ?? run.contextUsage)?.usedTokens,
+        conversationId: cid,
       });
       if (stopped() || run.state === "cancelled") {
         if (a.cancelling) await a.cancelling.catch(() => {});

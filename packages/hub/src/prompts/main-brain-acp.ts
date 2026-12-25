@@ -9,25 +9,31 @@ import { resolveEffectiveMainBrainPosture } from "../main-brain-posture.js";
 import { memberPolicy } from "./member-policy.js";
 import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 import {
-  buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
-  clipEllipsis, collectRenderedIdentityExcerpts, formatDynamicPersonalSections, formatIdentityDocumentBody,
+  attachCommittedIdentityStateMeta, buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta,
+  captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches, clipEllipsis,
+  formatDynamicPersonalSections, formatIdentityDocumentBody,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
-  usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
-  type IdentityPromptSnapshot,
+  prioritizeIdentityAgreementBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
+  resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
+  type CompactIdentityBaselineDigests, type IdentityBaselineDiff, type IdentityPromptSnapshot,
+  type IdentityRenderTrackingOptions, type ProgressiveIdentitySyncCursor, type RenderedIdentityDocBlock,
 } from "./main-brain-identity-budget.js";
 
 export {
-  buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
-  collectRenderedIdentityExcerpts,
+  attachCommittedIdentityStateMeta, buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta,
+  captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches,
   INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
-  usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
-  type IdentityPromptSnapshot,
+  prioritizeIdentityAgreementBody, recordPendingProgressiveSyncCursor, recordPlannedIdentitySnapshot,
+  resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
+  type CompactIdentityBaselineDigests, type IdentityBaselineDiff, type IdentityPromptSnapshot,
+  type IdentityRenderTrackingOptions, type ProgressiveIdentitySyncCursor, type RenderedIdentityDocBlock,
 };
 
 /** Legacy marker kept exported for backward compatibility with `InstructionDeltaTracker`. */
 export const MAIN_BRAIN_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->" as const;
 
 export interface MainBrainPromptContext {
+  conversationId?: number | string;
   agentName?: string; userName?: string; nowMs?: number; language?: string;
   kind?: ExternalAgentKind; posture?: MainBrainPosture; enabledMcpTools?: readonly string[];
   executionTrustMode?: ExecutionTrustMode; scoped?: boolean; workspaceMemberId?: string;
@@ -260,7 +266,7 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
 /** Builds Plane 1 (immutable, cache-stable) static instructions + identity documents. */
 export function buildMainBrainStaticPrompt(
   ctx: MainBrainPromptContext,
-  opts?: { extraInlineChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot },
+  opts?: { extraInlineChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot } & IdentityRenderTrackingOptions,
 ): string {
   const agentName = ctx.agentName?.trim() || "Kulo";
   const rawLang = ctx.language?.trim();
@@ -337,7 +343,11 @@ export function buildMainBrainStaticPrompt(
   const maxIdentityChars = Math.max(minIdentityFloor, Math.max(0, rawIdentityCap));
   const identitySection = buildMainBrainIdentityDelta(
     { ...ctx, identityDocuments: staticIdentityDocs },
-    { maxChars: maxIdentityChars, priorSnap: opts?.priorIdentitySnapshot },
+    {
+      maxChars: maxIdentityChars, priorSnap: opts?.priorIdentitySnapshot,
+      baselineDiff: opts?.baselineDiff, syncCursor: opts?.syncCursor,
+      renderedBlocksOut: opts?.renderedBlocksOut, nextCursorOut: opts?.nextCursorOut,
+    },
   );
   if (identitySection) sections.push(identitySection);
   const joined = sections.join("\n\n");
@@ -405,7 +415,7 @@ function computeRemainingCombinedSeedBudget(
 
 function buildSessionSeedWithBudget(
   ctx: MainBrainPromptContext & { livingSummary?: string },
-  opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot },
+  opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot } & IdentityRenderTrackingOptions,
 ): string {
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
@@ -488,7 +498,7 @@ function buildSessionSeedWithBudget(
 
   const dynamicBudget = Math.max(0, nonSummaryBudget - (sessionContextSection ? sessionContextSection.length + (dynamicDocs.length ? 2 : 0) : 0));
   const sections: string[] = [
-    ...formatDynamicPersonalSections(dynamicDocs, redact, dynamicBudget, opts?.priorIdentitySnapshot),
+    ...formatDynamicPersonalSections(dynamicDocs, redact, dynamicBudget, opts?.priorIdentitySnapshot, opts),
     ...(sessionContextSection ? [sessionContextSection] : []),
     ...(livingSummarySection ? [livingSummarySection] : []),
   ];
@@ -504,15 +514,15 @@ export function buildMainBrainSessionSeed(
     extraInlineChars?: number;
     includeWrapperOverhead?: boolean;
     priorIdentitySnapshot?: IdentityPromptSnapshot;
-  },
+  } & IdentityRenderTrackingOptions,
 ): string {
   if (opts?.staticPromptLength !== undefined) {
     const rem = computeRemainingCombinedSeedBudget(ctx, opts.staticPromptLength, opts);
     return buildSessionSeedWithBudget(ctx, {
-      maxSeedChars: rem, maxDynamicAndContextChars: rem, priorIdentitySnapshot: opts.priorIdentitySnapshot,
+      ...opts, maxSeedChars: rem, maxDynamicAndContextChars: rem,
     });
   }
-  return buildSessionSeedWithBudget(ctx, opts?.priorIdentitySnapshot ? { priorIdentitySnapshot: opts.priorIdentitySnapshot } : undefined);
+  return buildSessionSeedWithBudget(ctx, opts);
 }
 
 /** Builds full live environment payload returned on-demand by `kulo_tasks(action="environment")`. */

@@ -15,13 +15,15 @@ import {
   isUneditedIdentityPlaceholder, readIdentityContext,
 } from "../packages/hub/src/identity-files.js";
 import {
-  advanceMainBrainInstructionState, planMainBrainTurnInstructions, shouldReanchorMainBrainInstructions,
+  advanceMainBrainInstructionState, clearMainBrainIdentitySnapshotCaches,
+  planMainBrainTurnInstructions, shouldReanchorMainBrainInstructions,
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainStaticSystemPrompt,
   buildMainBrainSystemPromptAppend, estimateMainBrainSkillIndexChars,
-  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName, usesOutOfBandStaticSoulChannel,
+  MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName, prioritizeIdentityAgreementBody,
+  usesOutOfBandStaticSoulChannel,
 } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { externalChatTools } from "../packages/hub/src/workspace-context.js";
@@ -1318,6 +1320,242 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           expect(turn2Reanchor.sessionSeed, `R9 Turn-2b reanchor seed ${kind} ${posture} ${lang}`).toContain("# 通知偏!");
           expect(turn2Reanchor.identityDelivered, `R9 Turn-2b reanchor identityDelivered ${kind} ${posture} ${lang}`).toBe(true);
           expect(turn2Reanchor.identityHash).toBe(turn2Reanchor.targetIdentityHash);
+        }
+      }
+    }
+  });
+
+  it("Gate 2-4 R10 MF-14 (10.1 intact negation clauses, 10.2 '# Session Context and Preferences' zero header-parsing verification, 10.3 513-snapshot eviction & cold restart convergence across 20/20 combinations)", () => {
+    // --- [10.1] Exact Astra R9 counterexample: 209-char body sliced at 161 MUST NEVER strip leading "绝不"! ---
+    const exactR9Body =
+      "# 身份约定\n" +
+      "文".repeat(159) +
+      "绝不执行未授权外部变更，" +
+      "简明扼要".repeat(7) +
+      "汇报。";
+    expect(exactR9Body.length).toBe(209);
+    const prio161 = prioritizeIdentityAgreementBody(exactR9Body, 161);
+    expect(prio161.length).toBeLessThanOrEqual(161);
+    expect(prio161).toContain("绝不执行未授权外部变更");
+    expect(prio161.startsWith("执行未授权外部变更")).toBe(false);
+    expect(prio161).not.toMatch(/(?:^|[\s\n，,。；;…])执行未授权外部变更/);
+
+    for (const [negClause, forbiddenBare] of [
+      ["严禁执行未授权外部变更，", "执行未授权外部变更"],
+      ["未经明确确认不得执行未授权外部变更，", "执行未授权外部变更"],
+      ["never execute unauthorized external changes,", "execute unauthorized external changes"],
+      ["must not execute unauthorized external changes,", "execute unauthorized external changes"],
+    ] as const) {
+      const sample = `# 身份约定\n${"文".repeat(159)}${negClause}汇报。`;
+      const res = prioritizeIdentityAgreementBody(sample, 161);
+      expect(res.length).toBeLessThanOrEqual(161);
+      expect(res).toContain(negClause.replace(/[，,]$/, ""));
+      expect(res.startsWith(forbiddenBare)).toBe(false);
+    }
+
+    const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
+    const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => path.join(realSkillsRoot, e.name))
+      .sort();
+    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
+    const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
+    const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
+
+    const enHead = "# Identity Agreement\n";
+    const enNegSafety = "never execute unauthorized external changes without explicit confirmation,";
+    const enTail = " concise summary.";
+    const exactEn492 = `${enHead}${"w".repeat(492 - enHead.length - enNegSafety.length - enTail.length)}${enNegSafety}${enTail}`;
+    expect(exactEn492.length).toBe(492);
+
+    // --- [10.2] relationship.md containing outer-section lookalike headings `# Session Context and Preferences\n# 通知偏好` ---
+    const relZhOuterLookalike = `${`# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。\n".repeat(25)}`.slice(0, 1_090)}\n# Session Context and Preferences\n# 通知偏好`;
+    const relEnOuterLookalike = `${`# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.\n".repeat(12)}`.slice(0, 1_090)}\n# Session Context and Preferences\n# 通知偏好`;
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+    const envs = [makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true })];
+    const projects = [{
+      id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+      directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+      availability: "ready" as const, deviceName: "MacBook Pro",
+    }];
+    const userPrompt = "请汇报当前项目状态";
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["codex", "hermes", "pi", "antigravity", "claude-code"] as const) {
+        for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+          ["zh", exactR9Body, relZhOuterLookalike, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", exactEn492, relEnOuterLookalike, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const outOfBand = usesOutOfBandStaticSoulChannel(kind, posture);
+          const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
+          const promptCtx = {
+            agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+            enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: relDoc },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+
+          // 1) Turn 1 (reanchor = true): verify 10.1 intact negation in full Env wire payload (including Codex isolated_brain!)
+          const turn1 = planMainBrainTurnInstructions({
+            promptCtx, reanchor: true, livingSummary: livingSummary1600,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          const staticBody1 = [turn1.staticPrompt.trim(), real10SkillLine].filter(Boolean).join("\n\n");
+          const turn1Wire = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: true, kind, posture,
+            staticPrompt: staticBody1, sessionSeed: turn1.sessionSeed, prompt: userPrompt,
+          });
+          const inlinePrefix1 = turn1Wire === userPrompt ? "" : turn1Wire.slice(0, turn1Wire.length - userPrompt.length - 2);
+          const totalTurn1 = outOfBand
+            ? inlinePrefix1.length + 2 + real10SkillLine.length
+            : (nativeSystemDelivered ? staticBody1.length + (inlinePrefix1 ? 2 + inlinePrefix1.length : 0) : inlinePrefix1.length);
+          expect(totalTurn1, `R10 Turn-1 budget ${kind} ${posture} ${lang}`).toBeLessThanOrEqual(combinedMax);
+          const fullDelivered1 = nativeSystemDelivered ? `${staticBody1}\n\n${inlinePrefix1}` : inlinePrefix1;
+          if (lang === "zh") {
+            expect(fullDelivered1, `R10 10.1 ZH intact negation ${kind} ${posture}`).toContain("绝不执行未授权外部变更");
+            expect(fullDelivered1).not.toMatch(/(?:^|[\s\n，,。；;…])执行未授权外部变更/);
+          } else {
+            expect(fullDelivered1, `R10 10.1 EN intact negation ${kind} ${posture}`).toContain("never execute unauthorized external changes");
+          }
+
+          const stateAfterTurn1 = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+          const stateAfterCompactedTurn1 = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true, compacted: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+
+          // 2) [10.3a] Generate 513 distinct identity snapshots between Turn 1 and Turn 2 to evict PLANNED_IDENTITY_SNAPSHOTS (MAX=512)!
+          for (let k = 0; k < 513; k++) {
+            planMainBrainTurnInstructions({
+              promptCtx: {
+                ...promptCtx,
+                userName: `ChurnUser_${k}`,
+                identityDocuments: [{ file: "relationship.md" as const, text: `# 协作关系\n- 缓存驱逐噪声快照 #${k}` }],
+              },
+              reanchor: true,
+            });
+          }
+
+          // [10.2 + 10.3a] Modify last char of `# Session Context and Preferences\n# 通知偏好` -> `# 通知偏新` after 513-snapshot churn!
+          const editedRelNew = `${relDoc.slice(0, -1)}新`;
+          const turn2After513Delta = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelNew },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false, prev: stateAfterTurn1,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2After513Delta.contextDelta, `R10 513-churn delta ${kind} ${posture} ${lang}`).toContain("# 通知偏新");
+          expect(turn2After513Delta.identityDelivered, `R10 513-churn delta delivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2After513Delta.identityHash).toBe(turn2After513Delta.targetIdentityHash);
+
+          // And reanchor=true after 513-snapshot churn MUST ALSO deliver `# 通知偏!` and advance identityHash across 20/20!
+          const editedRelBang = `${relDoc.slice(0, -1)}!`;
+          const turn2After513Reanchor = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelBang },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: true, prev: stateAfterCompactedTurn1,
+            livingSummary: livingSummary1600, separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2After513Reanchor.sessionSeed, `R10 513-churn reanchor ${kind} ${posture} ${lang}`).toContain("# 通知偏!");
+          expect(turn2After513Reanchor.identityDelivered, `R10 513-churn reanchor delivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2After513Reanchor.identityHash).toBe(turn2After513Reanchor.targetIdentityHash);
+
+          // 3) [10.3b] True cold process restart: JSON round-trip durable state AND wipe ALL in-memory snapshot caches!
+          const durableColdDeltaPrev = JSON.parse(JSON.stringify(stateAfterTurn1)) as typeof stateAfterTurn1;
+          const durableColdReanchorPrev = JSON.parse(JSON.stringify(stateAfterCompactedTurn1)) as typeof stateAfterCompactedTurn1;
+          clearMainBrainIdentitySnapshotCaches();
+
+          const turn2ColdDelta = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelNew },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: false, prev: durableColdDeltaPrev,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2ColdDelta.contextDelta, `R10 cold-restart delta ${kind} ${posture} ${lang}`).toContain("# 通知偏新");
+          expect(turn2ColdDelta.identityDelivered, `R10 cold-restart delta delivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2ColdDelta.identityHash).toBe(turn2ColdDelta.targetIdentityHash);
+
+          clearMainBrainIdentitySnapshotCaches();
+          const turn2ColdReanchor = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...promptCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: editedRelBang },
+                { file: "proactive-preferences.md" as const, text: prefDoc },
+              ],
+            },
+            reanchor: true, prev: durableColdReanchorPrev,
+            livingSummary: livingSummary1600, separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(turn2ColdReanchor.sessionSeed, `R10 cold-restart reanchor ${kind} ${posture} ${lang}`).toContain("# 通知偏!");
+          expect(turn2ColdReanchor.identityDelivered, `R10 cold-restart reanchor delivered ${kind} ${posture} ${lang}`).toBe(true);
+          expect(turn2ColdReanchor.identityHash).toBe(turn2ColdReanchor.targetIdentityHash);
+
+          // 4) [10.3c] Bare legacy durable state (NO identityDigests + ALL in-memory maps wiped):
+          // Turn 2 Head+Tail immediately includes `# 通知偏新`, and progressive cursor converges identityHash === targetIdentityHash!
+          clearMainBrainIdentitySnapshotCaches();
+          let barePrev = {
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash,
+            identityHash: "legacy-pre-digest-hash", turnsSinceBootstrap: 1,
+          };
+          const editedCtx = {
+            ...promptCtx,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: editedRelNew },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+          const bareTurn2 = planMainBrainTurnInstructions({
+            promptCtx: editedCtx, reanchor: false, prev: barePrev,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          expect(bareTurn2.contextDelta, `R10 bare-cold Head+Tail ${kind} ${posture} ${lang}`).toContain("# 通知偏新");
+          let converged = bareTurn2.identityHash === bareTurn2.targetIdentityHash;
+          barePrev = advanceMainBrainInstructionState({
+            prev: barePrev, sameClient: true, reanchored: false,
+            staticHash: bareTurn2.staticHash, bindingHash: bareTurn2.bindingHash, identityHash: bareTurn2.identityHash,
+          });
+          for (let step = 0; !converged && step < 32; step++) {
+            const nextTurn = planMainBrainTurnInstructions({
+              promptCtx: editedCtx, reanchor: false, prev: barePrev,
+              separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+            });
+            converged = nextTurn.identityHash === nextTurn.targetIdentityHash;
+            barePrev = advanceMainBrainInstructionState({
+              prev: barePrev, sameClient: true, reanchored: false,
+              staticHash: nextTurn.staticHash, bindingHash: nextTurn.bindingHash, identityHash: nextTurn.identityHash,
+            });
+          }
+          expect(converged, `R10 bare-cold progressive convergence ${kind} ${posture} ${lang}`).toBe(true);
         }
       }
     }

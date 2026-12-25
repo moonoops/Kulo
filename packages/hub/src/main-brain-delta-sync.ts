@@ -16,14 +16,15 @@ export { stripVoiceDelegationScaffolding };
 import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat-submissions.js";
 import { compact, isRecord } from "./core/validation.js";
 import {
-  buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
+  attachCommittedIdentityStateMeta, buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSurgicalIdentityDelta,
-  captureMainBrainIdentitySnapshot, collectRenderedIdentityExcerpts, estimateMainBrainSkillIndexChars,
-  formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, usesOutOfBandStaticSoulChannel,
+  captureMainBrainIdentitySnapshot, clearMainBrainIdentitySnapshotCaches, estimateMainBrainSkillIndexChars,
+  formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, recordPendingProgressiveSyncCursor,
+  recordPlannedIdentitySnapshot, resolveIdentityBaselineState, usesOutOfBandStaticSoulChannel,
   verifyMainBrainTurnIdentityDelivery,
-  type IdentityPromptSnapshot, type MainBrainPromptContext,
+  type MainBrainPromptContext, type RenderedIdentityDocBlock,
 } from "./prompts/main-brain-acp.js";
-export { estimateMainBrainSkillIndexChars, usesOutOfBandStaticSoulChannel };
+export { clearMainBrainIdentitySnapshotCaches, estimateMainBrainSkillIndexChars, usesOutOfBandStaticSoulChannel };
 import { CoordinatorEventEntry } from "./state.js";
 import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.js";
@@ -596,13 +597,8 @@ export function buildMainBrainDeltaContext(opts: {
   onReplay?: (entry: EntryRecord) => void; handover?: boolean; projectScope?: string | null;
   conversationId?: number; consumedPublicationRefs?: ReadonlySet<string>;
 }): {
-  deltaPrefix: string;
-  fallbackInputEntryId?: number;
-  highestReplayedEntryId?: number;
-  firstSkippedUserId?: number;
-  firstSkippedPublicationId?: number;
-  replayedPublicationRefs: string[];
-  hasPrivateHealth: boolean;
+  deltaPrefix: string; fallbackInputEntryId?: number; highestReplayedEntryId?: number;
+  firstSkippedUserId?: number; firstSkippedPublicationId?: number; replayedPublicationRefs: string[]; hasPrivateHealth: boolean;
 } {
   const { orderedEntries, excludeEntryIds: excl, queuedInputEntryIds: queued, resetSession, envs, uploads, redact } = opts;
   const minQ = queued.size ? Math.min(...queued) : undefined, maxEx = excl.size ? Math.max(...excl) : undefined;
@@ -775,7 +771,6 @@ export function buildMainBrainDeltaContext(opts: {
 
 export const MAIN_BRAIN_COMPACTION_FALLBACK_TURNS = 40;
 export const shortPromptHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
-const IDENTITY_SNAPSHOT_CACHE = new Map<string, IdentityPromptSnapshot>();
 
 export function planMainBrainTurnInstructions(opts: {
   promptCtx: MainBrainPromptContext; reanchor: boolean; prev?: MainBrainInstructionDeliveryState;
@@ -792,16 +787,26 @@ export function planMainBrainTurnInstructions(opts: {
   );
   const targetIdentityHash = shortPromptHash(fullIdentityDelta);
   const identityChanged = Boolean(prev?.identityHash !== undefined && prev.identityHash !== targetIdentityHash);
-  const priorSnap = identityChanged ? IDENTITY_SNAPSHOT_CACHE.get(prev!.identityHash!) : undefined;
   const curSnap = captureMainBrainIdentitySnapshot(promptCtx);
-  IDENTITY_SNAPSHOT_CACHE.delete(targetIdentityHash);
-  IDENTITY_SNAPSHOT_CACHE.set(targetIdentityHash, curSnap);
-  while (IDENTITY_SNAPSHOT_CACHE.size > 512) IDENTITY_SNAPSHOT_CACHE.delete(IDENTITY_SNAPSHOT_CACHE.keys().next().value!);
+  recordPlannedIdentitySnapshot(targetIdentityHash, curSnap);
+  const convKey = promptCtx.conversationId !== undefined ? String(promptCtx.conversationId) : undefined;
+  const { priorSnap, baselineDiff, activeCursor } = identityChanged
+    ? resolveIdentityBaselineState({ prevIdentityHash: prev!.identityHash, targetIdentityHash, conversationKey: convKey, prevState: prev, curSnap })
+    : { priorSnap: undefined, baselineDiff: undefined, activeCursor: undefined };
+  const renderedBlocks: RenderedIdentityDocBlock[] = [], nextCursorRanges: Record<string, [number, number]> = {};
+  const reanchorTrack = reanchor && identityChanged
+    ? { baselineDiff, syncCursor: activeCursor, renderedBlocksOut: renderedBlocks, nextCursorOut: nextCursorRanges }
+    : undefined;
   const staticPrompt = buildMainBrainStaticPrompt(promptCtx, {
     ...(opts.extraInlineChars ? { extraInlineChars: opts.extraInlineChars } : {}),
     ...(reanchor && identityChanged && priorSnap ? { priorIdentitySnapshot: priorSnap } : {}),
+    ...reanchorTrack,
   });
   const staticHash = shortPromptHash(staticPrompt);
+  if (identityChanged && baselineDiff && !baselineDiff.hasKnownBaseline && prev?.staticHash === staticHash) {
+    const idBody = curSnap.docs.get("identity-agreement.md");
+    if (idBody !== undefined) baselineDiff.docs.set("identity-agreement.md", { status: "unchanged", changeStart: idBody.length, changeEnd: idBody.length });
+  }
   const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
   const effectiveSeparateStatic = Boolean(opts.separateStaticChannel) && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);
   const sessionSeed = reanchor
@@ -809,6 +814,7 @@ export function planMainBrainTurnInstructions(opts: {
         staticPromptLength: effectiveSeparateStatic ? 0 : staticPrompt.length,
         extraInlineChars: opts.extraInlineChars, includeWrapperOverhead: true,
         ...(identityChanged && priorSnap ? { priorIdentitySnapshot: priorSnap } : {}),
+        ...reanchorTrack,
       }) || undefined)
     : undefined;
   const skillCost = (opts.extraInlineChars ?? 0) > 0 ? 2 + opts.extraInlineChars! : 0;
@@ -821,7 +827,7 @@ export function planMainBrainTurnInstructions(opts: {
     const identityCap = Math.max(0, maxDeltaChars - (deltaParts.length ? deltaParts.join("\n\n").length + 2 : 0));
     const surgical = buildMainBrainSurgicalIdentityDelta(
       { language: promptCtx.language, userName: promptCtx.userName, identityDocuments: promptCtx.identityDocuments, redact: promptCtx.redact },
-      priorSnap, identityCap,
+      priorSnap, identityCap, { baselineDiff, syncCursor: activeCursor, renderedBlocksOut: renderedBlocks, nextCursorOut: nextCursorRanges },
     );
     surgicalComplete = surgical.complete && Boolean(surgical.text);
     if (surgical.text) deltaParts.push(surgical.text);
@@ -831,16 +837,14 @@ export function planMainBrainTurnInstructions(opts: {
     rawDelta = maxDeltaChars <= 1 ? (maxDeltaChars === 1 ? "…" : "") : `${rawDelta.slice(0, maxDeltaChars - 1).trimEnd()}…`;
     if (!reanchor && identityChanged) surgicalComplete = false;
   }
-  const renderedExcerpts = identityChanged
-    ? collectRenderedIdentityExcerpts(
-        reanchor ? [staticPrompt, sessionSeed] : [rawDelta || undefined],
-        [...curSnap.docs.keys(), ...(priorSnap ? priorSnap.docs.keys() : [])],
-      )
-    : undefined;
   const identityDelivered = !identityChanged || verifyMainBrainTurnIdentityDelivery({
     reanchor, kind: promptCtx.kind, posture: promptCtx.posture, combinedCap, skillCost, outOfBand: effectiveSeparateStatic,
-    staticPrompt, sessionSeed, contextDelta: rawDelta || undefined, surgicalComplete, priorSnap, curSnap, renderedExcerpts,
+    staticPrompt, sessionSeed, contextDelta: rawDelta || undefined, maxDeltaChars, surgicalComplete,
+    priorSnap, baselineDiff, activeCursor, curSnap, renderedBlocks,
   });
+  const nextCur = identityChanged && !identityDelivered && Object.keys(nextCursorRanges).length > 0
+    ? { baseHash: prev!.identityHash!, targetHash: targetIdentityHash, ranges: nextCursorRanges } : undefined;
+  recordPendingProgressiveSyncCursor(prev, nextCur);
   const identityHash = identityChanged && !identityDelivered ? prev!.identityHash! : targetIdentityHash;
   return { staticPrompt, staticHash, bindingHash, identityHash, targetIdentityHash, identityDelivered, sessionSeed, contextDelta: rawDelta || undefined };
 }
@@ -851,22 +855,18 @@ export function shouldReanchorMainBrainInstructions(prev: MainBrainInstructionDe
 }
 
 export function advanceMainBrainInstructionState(opts: {
-  prev?: MainBrainInstructionDeliveryState; sameClient: boolean; reanchored: boolean;
+  prev?: MainBrainInstructionDeliveryState; sameClient: boolean; reanchored: boolean; conversationId?: number | string;
   staticHash: string; bindingHash: string; identityHash: string; preferencesHash?: string; compacted?: boolean; usedTokens?: number;
 }): MainBrainInstructionDeliveryState {
   const prev = opts.sameClient ? opts.prev : undefined, used = opts.usedTokens, prevPeak = prev?.peakUsedTokens ?? 0;
   const tokenDropped = !opts.reanchored && used !== undefined && prevPeak >= 24_000 && used <= prevPeak * 0.65 && (prevPeak - used) >= 12_000;
-  const compactedNow = Boolean(opts.compacted || tokenDropped);
-  const turnsSinceBootstrap = opts.reanchored ? 1 : (prev?.turnsSinceBootstrap ?? 0) + 1;
+  const compactedNow = Boolean(opts.compacted || tokenDropped), turnsSinceBootstrap = opts.reanchored ? 1 : (prev?.turnsSinceBootstrap ?? 0) + 1;
   const peakUsedTokens = compactedNow || opts.reanchored ? used : used !== undefined ? Math.max(prevPeak, used) : prev?.peakUsedTokens;
   const lastUsedTokens = used ?? (opts.reanchored ? undefined : prev?.lastUsedTokens);
   const needsCompactionReanchor = compactedNow ? true : opts.reanchored ? false : Boolean(prev?.needsCompactionReanchor);
-  return {
-    staticHash: opts.staticHash, bindingHash: opts.bindingHash, identityHash: opts.identityHash,
+  return attachCommittedIdentityStateMeta({
+    staticHash: opts.staticHash, bindingHash: opts.bindingHash, identityHash: opts.identityHash, turnsSinceBootstrap, needsCompactionReanchor,
     ...(opts.preferencesHash ? { preferencesHash: opts.preferencesHash } : {}),
-    turnsSinceBootstrap,
-    ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}),
-    ...(lastUsedTokens !== undefined ? { lastUsedTokens } : {}),
-    needsCompactionReanchor,
-  };
+    ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}), ...(lastUsedTokens !== undefined ? { lastUsedTokens } : {}),
+  }, { prev: opts.prev, sameClient: opts.sameClient, identityHash: opts.identityHash, conversationKey: opts.conversationId !== undefined ? String(opts.conversationId) : undefined });
 }

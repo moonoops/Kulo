@@ -14,12 +14,12 @@ import {
 import {
   BACKSTAGE_REVIEW_LEASE_TTL_MS, claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
   confirmProactiveCompensationNotified, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule,
-  hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
-  inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap, isLiveWatchRuleQuietExemptAuthorized, isSingleRecordedRuleStillAuthorized,
-  mergeRecordedWatchRulesForAfterCheckInTx, mergeWakeSchedules, normalizeSourceEventsStatus,
-  readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
-  type BackstageReviewTasksSnapshot, type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification,
-  type VerifyProactiveSourceEventsFn, type WakeWatchRuleAuthCheckOptions,
+  hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, hasPersistedDeferredBackstageDraft, healthWakeId,
+  inspectActiveBackstageReviewWakeSchedule, inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap,
+  isLiveWatchRuleQuietExemptAuthorized, isSingleRecordedRuleStillAuthorized, mergeRecordedWatchRulesForAfterCheckInTx,
+  mergeWakeSchedules, normalizeSourceEventsStatus, readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS,
+  releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts, type BackstageReviewTasksSnapshot,
+  type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn, type WakeWatchRuleAuthCheckOptions,
 } from "./assistant-send-lease.js";
 import { BackstageBudgetDoc } from "./backstage-review.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -28,27 +28,25 @@ import { assertDeliveryIntent, DeliveryReceiptDoc, type DeliveryAck, type Delive
 import { evaluateProactivePreferencesText } from "./identity-files.js";
 import { planProblem, reasonText, revisePlan, type PlanAuthority } from "./ongoing-plan.js";
 import {
-  admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, confirmProactiveNotificationInTx,
-  inspectWakeTurnOutcome, listRecoverableProactiveDeliveries, ProactiveDeliveryDoc,
-  resolveDeliveryObligationId, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
+  admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, confirmProactiveNotificationInTx, inspectWakeTurnOutcome,
+  listRecoverableProactiveDeliveries, ProactiveDeliveryDoc, resolveDeliveryObligationId, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { KuloStateDoc } from "./state.js";
 import { computeQuietHoursEndAfter, createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import {
-  deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx,
-  ensureWorkContinuityState, hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx,
-  recordWorkCommitmentInTx, settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
+  deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx, ensureWorkContinuityState,
+  hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx, recordWorkCommitmentInTx,
+  settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
 } from "./work-continuity.js";
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
 export {
   BACKSTAGE_REVIEW_LEASE_TTL_MS, claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, committedHealthRules,
-  confirmProactiveCompensationNotified, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule,
-  hasAuthorizedWakeWatchRule, hasPersistedBackstageReviewDecision, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
+  confirmProactiveCompensationNotified, hasActiveInFlightBackstageReview, hasAuthorizedQuietExemptRecordedRule, hasAuthorizedWakeWatchRule,
+  hasPersistedBackstageReviewDecision, hasPersistedDeferredBackstageDraft, healthWakeId, inspectActiveBackstageReviewWakeSchedule,
   inspectProactiveSendLeaseWakeSchedule, inspectRetryWakeScheduleMap, isLiveWatchRuleQuietExemptAuthorized, mergeRecordedWatchRulesForAfterCheckInTx,
-  mergeWakeSchedules, readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease,
-  ruleVersion, settleEventReceipts, type BackstageReviewTasksSnapshot, type ProactiveNotificationIdentity,
-  type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn, type WakeWatchRuleAuthCheckOptions,
+  mergeWakeSchedules, readCommittedHealthWatchRuleIds, RECOVERY_RETRY_BACKOFF_MS, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
+  type BackstageReviewTasksSnapshot, type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn, type WakeWatchRuleAuthCheckOptions,
 };
 
 export const sameDispatchRule = (r: AssistantWatchRule, decision?: AssistantDispatch) =>
@@ -566,27 +564,16 @@ export async function deliverOrDeferCardAlert(
 export const unclassifiedEventKey = (ev: StoredAssistantEvent) =>
   `unclassified:${ev.appId}:${ev.messageMeta?.chatId || ev.threadHint || ev.id}`;
 
-export function inspectItemDeliveryReceipt<T extends DeliveryAck>(
-  r: Readonly<DeliveryReceipt> | undefined, intent: DeliveryIntent, rejectAdmitted: boolean,
-): T | undefined {
+export function inspectItemDeliveryReceipt<T extends DeliveryAck>(r: Readonly<DeliveryReceipt> | undefined, intent: DeliveryIntent, rejectAdmitted: boolean): T | undefined {
   if (!r) return undefined;
   assertDeliveryIntent(r, intent);
   if (r.phase === "complete") return r.ack as unknown as T;
-  if (rejectAdmitted && r.phase === "admitted") {
-    throw new KuloHttpError(409, "action_in_flight_or_unknown", "该动作正在执行或结果未决，请先核对目标应用。");
-  }
+  if (rejectAdmitted && r.phase === "admitted") throw new KuloHttpError(409, "action_in_flight_or_unknown", "该动作正在执行或结果未决，请先核对目标应用。");
   return undefined;
 }
-
-export async function checkItemDeliveryReceiptInTx<T extends DeliveryAck>(
-  tx: Tx, intent: DeliveryIntent | undefined, rejectAdmitted: boolean,
-): Promise<T | undefined> {
+export async function checkItemDeliveryReceiptInTx<T extends DeliveryAck>(tx: Tx, intent: DeliveryIntent | undefined, rejectAdmitted: boolean): Promise<T | undefined> {
   if (!intent) return undefined;
-  return inspectItemDeliveryReceipt<T>(
-    await tx.doc(DeliveryReceiptDoc, intent.key, { fingerprint: intent.fingerprint, action: intent.action }),
-    intent,
-    rejectAdmitted,
-  );
+  return inspectItemDeliveryReceipt<T>(await tx.doc(DeliveryReceiptDoc, intent.key, { fingerprint: intent.fingerprint, action: intent.action }), intent, rejectAdmitted);
 }
 
 export function doesItemMatchOutgoingEvent(
@@ -644,26 +631,28 @@ export function createCoordinatorQuietTimer(
 ): QuietResumeScheduler {
   let cachedDeliv: { records?: Record<string, ProactiveDeliveryRecord> } | undefined;
   let cachedBudget: BackstageReviewTasksSnapshot | undefined;
+  let cachedQh: AssistantQuietHours | undefined;
   let inWakeDue = 0;
   const sched = createQuietResumeScheduler({
     now, isBlocked, setTimer: host.setTimer, clearTimer: host.clearTimer,
     computeNextWakeAt: async (nowMs) => {
-      const [contSnap, delivSnap, budgetSnap] = await Promise.all([
+      const [asstSnap, contSnap, delivSnap, budgetSnap] = await Promise.all([
+        host.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT),
         host.harness.snapshot(WorkContinuityDoc, BACKGROUND_CONTEXT),
         host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
-        host.harness.snapshot(BackstageBudgetDoc, BACKGROUND_CONTEXT).catch(() => undefined),
+        host.harness.snapshot(BackstageBudgetDoc, BACKGROUND_CONTEXT),
       ]);
-      cachedDeliv = delivSnap; cachedBudget = budgetSnap;
+      cachedDeliv = delivSnap; cachedBudget = budgetSnap; cachedQh = asstSnap?.quietHours;
+      const proactivePreferencesText = await host.getProactivePreferencesText?.();
       const leaseSched = mergeWakeSchedules(
-        inspectProactiveSendLeaseWakeSchedule(delivSnap, nowMs),
+        inspectProactiveSendLeaseWakeSchedule(delivSnap, nowMs, { quietHours: cachedQh, proactivePreferencesText }),
         inspectActiveBackstageReviewWakeSchedule(delivSnap, budgetSnap, nowMs),
       );
       if (!hasDeferredQuietObligations(contSnap, delivSnap)) return leaseSched;
-      const proactivePreferencesText = await host.getProactivePreferencesText?.();
       return host.harness.commit(async (tx) => {
-        const [liveDeliv, liveBudget] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(BackstageBudgetDoc)]);
+        const [liveAsst, liveDeliv, liveBudget] = await Promise.all([tx.doc(AssistantDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(BackstageBudgetDoc)]);
         const liveLease = mergeWakeSchedules(
-          inspectProactiveSendLeaseWakeSchedule(liveDeliv, nowMs),
+          inspectProactiveSendLeaseWakeSchedule(liveDeliv, nowMs, { quietHours: liveAsst.quietHours, proactivePreferencesText }),
           inspectActiveBackstageReviewWakeSchedule(liveDeliv, liveBudget, nowMs),
         );
         const quietSched = await inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath });
@@ -696,11 +685,13 @@ export function createCoordinatorQuietTimer(
         } else if (ch.record.kind === BackstageBudgetDoc.definition.kind) {
           cachedBudget = ch.kind === "change" ? (ch.value as unknown as BackstageReviewTasksSnapshot) : undefined;
           touched = true;
+        } else if (ch.record.kind === AssistantDoc.definition.kind) {
+          cachedQh = ch.kind === "change" ? (ch.value as unknown as AssistantDurableState)?.quietHours : undefined;
         }
       }
       if (!touched || inWakeDue > 0) return;
       const merged = mergeWakeSchedules(
-        inspectProactiveSendLeaseWakeSchedule(cachedDeliv, now()),
+        inspectProactiveSendLeaseWakeSchedule(cachedDeliv, now(), { quietHours: cachedQh }),
         inspectActiveBackstageReviewWakeSchedule(cachedDeliv, cachedBudget, now()),
       );
       if (merged.nextWakeAt !== null) sched.hintWakeAt?.(merged.nextWakeAt);
@@ -803,37 +794,38 @@ export async function reconcilePendingProactiveDeliveries(
     onInFlight: (rec: ProactiveDeliveryRecord) => void;
     onPublishedNotificationPending?: (rec: ProactiveDeliveryRecord, ctx?: Context) => Promise<void>;
     onRecoverPersistedBackstageDraft?: (rec: ProactiveDeliveryRecord, now: number) => Promise<boolean>;
-    onFailedOrUncertain: (rec: ProactiveDeliveryRecord, kind: "failed" | "uncertain", reason: string, wakeEntryId?: number, ctx?: Context) => Promise<void>;
+    onFailedOrUncertain: (rec: ProactiveDeliveryRecord, kind: "failed" | "uncertain", reason: string, wakeEntryId?: number, ctx?: Context) => Promise<void | { deferredForLiveDraft?: boolean }>;
+    onClockFloorDeferred?: (rec: ProactiveDeliveryRecord, floorAt: number) => void;
     onRecordAttempt?: (rec: ProactiveDeliveryRecord) => void;
     onRecoveryError?: (rec: ProactiveDeliveryRecord, error: unknown) => void;
   },
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<number> {
   if (hooks.isClosed()) return 0;
-  const [delivSnap, budgetSnap] = await Promise.all([
-    harness.snapshot(ProactiveDeliveryDoc, ctx),
-    harness.snapshot(BackstageBudgetDoc, ctx).catch(() => undefined),
-  ]);
+  const delivSnap = await harness.snapshot(ProactiveDeliveryDoc, ctx);
   const pending = listRecoverableProactiveDeliveries(delivSnap);
+  if (!pending.length) return 0;
+  let budgetSnap: BackstageReviewTasksSnapshot | undefined, budgetErr: unknown;
+  try { budgetSnap = await harness.snapshot(BackstageBudgetDoc, ctx); }
+  catch (err) { budgetErr = err; }
   let recovered = 0;
   for (const rec of pending) {
     if (hooks.isClosed()) break;
     try {
-      const nowMs = hooks.now();
-      const effNow = Math.max(nowMs, rec.updatedAt ?? 0, rec.createdAt ?? 0);
-      if (!rec.isCritical && (rec.outcomeReason === "quiet_hours_deferred" || rec.deliveryStatus === "deferred") && nowMs < (rec.updatedAt ?? 0)) {
+      const nowMs = hooks.now(), floorAt = Math.max(rec.updatedAt ?? 0, rec.createdAt ?? 0), effNow = Math.max(nowMs, floorAt);
+      const isAlreadyPublished = rec.deliveryStatus === "published" || Boolean(rec.publicationRef);
+      const hasFloorGuard = !rec.isCritical && (isAlreadyPublished || rec.deliveryStatus === "deferred" || rec.outcomeReason === "quiet_hours_deferred" || rec.outcomeReason === "offline_deferred");
+      if (hasFloorGuard && nowMs < floorAt) {
+        hooks.onClockFloorDeferred?.(rec, floorAt);
         continue;
       }
       hooks.onRecordAttempt?.(rec);
-      const isAlreadyPublished = rec.deliveryStatus === "published" || Boolean(rec.publicationRef);
       const isCriticalUnconfirmed = rec.isCritical === true && rec.notificationPending === true && rec.notifiedAt === undefined;
       if (rec.notificationPending && rec.notifiedAt === undefined && (isAlreadyPublished || isCriticalUnconfirmed)) {
-        if (hooks.onPublishedNotificationPending) {
-          await hooks.onPublishedNotificationPending(rec, ctx);
-          recovered++;
-        }
+        if (hooks.onPublishedNotificationPending) { await hooks.onPublishedNotificationPending(rec, ctx); recovered++; }
         continue;
       }
+      if (budgetErr !== undefined) throw budgetErr;
       if (rec.notificationPending && rec.notifiedAt === undefined
           && (rec.compensatedAt !== undefined || rec.reviewOutcome === "prepared" || rec.reviewOutcome === "blocked")) {
         const kind = rec.reviewOutcome === "uncertain" ? "uncertain" : "failed";
@@ -841,9 +833,7 @@ export async function reconcilePendingProactiveDeliveries(
         recovered++;
         continue;
       }
-      if (!rec.notificationPending && hasActiveInFlightBackstageReview(budgetSnap, rec, nowMs)) {
-        continue;
-      }
+      if (!rec.notificationPending && hasActiveInFlightBackstageReview(budgetSnap, rec, nowMs)) continue;
       if (!rec.notificationPending && hooks.onRecoverPersistedBackstageDraft && hasPersistedBackstageReviewDecision(budgetSnap, rec)) {
         if (await hooks.onRecoverPersistedBackstageDraft(rec, effNow)) recovered++;
         continue;
@@ -865,10 +855,21 @@ export async function reconcilePendingProactiveDeliveries(
         recovered++;
         continue;
       }
-      await hooks.onFailedOrUncertain(rec, outcome.kind === "uncertain" ? "uncertain" : "failed", `recovered_${outcome.reason}`, outcome.wakeEntryId, ctx);
+      const failRes = await hooks.onFailedOrUncertain(rec, outcome.kind === "uncertain" ? "uncertain" : "failed", `recovered_${outcome.reason}`, outcome.wakeEntryId, ctx);
+      if (failRes && failRes.deferredForLiveDraft) {
+        if (hooks.onRecoverPersistedBackstageDraft) {
+          const [freshDeliv, freshBudget] = await Promise.all([harness.snapshot(ProactiveDeliveryDoc, ctx), harness.snapshot(BackstageBudgetDoc, ctx)]);
+          const freshRec = freshDeliv?.records?.[rec.key] ?? rec, freshNow = hooks.now();
+          if (!hasActiveInFlightBackstageReview(freshBudget, freshRec, freshNow) && hasPersistedBackstageReviewDecision(freshBudget, freshRec)) {
+            if (await hooks.onRecoverPersistedBackstageDraft(freshRec, Math.max(freshNow, freshRec.updatedAt ?? 0, freshRec.createdAt ?? 0))) recovered++;
+          }
+        }
+        continue;
+      }
       recovered++;
     } catch (err) {
-      hooks.onRecoveryError?.(rec, err);
+      if (!hooks.onRecoveryError) throw err;
+      hooks.onRecoveryError(rec, err);
     }
   }
   return recovered;

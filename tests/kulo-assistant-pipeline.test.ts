@@ -5485,4 +5485,305 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     expect(settledP203.outcomeReason).toBe("persisted_draft_recovered");
     expect(settledP203.reviewOutcome).toBe("prepared");
   });
+
+  it("Gate 2-4 R10 Counterexamples: R4-03 22:59:30->23:01->08:00 offline_deferred->07:59:30 backward-clock reconnect, P2-03 #3.1 quiet-deferred backstage draft preservation through 08:00, and P2-03 #3.3 stale budgetSnap vs concurrent draft persist race & budget read retry", async () => {
+    let clock = Date.UTC(2026, 11, 30, 22, 59, 30);
+    let emitOnline = false;
+    const emitted: P.MainSessionNotificationEvent[] = [];
+    const timers = new Map<number, { fn: () => void; dueAt: number }>();
+    let nextTimerId = 1;
+
+    const reg = createRegistry();
+    reg.install({ name: "r10-test-entries", entries: [ContentPublicationEntry, KuloUserEntry, CoordinatorEventEntry], documents: [], tools: [], hooks: [] } as never);
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: reg }, BG);
+    registerCleanup(() => harness.close(BG));
+    observeAssistantConnectorEpochs(harness);
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+
+    const t225930 = Date.UTC(2026, 11, 30, 22, 59, 30);
+    const t230045 = Date.UTC(2026, 11, 30, 23, 0, 45);
+    const t230100 = Date.UTC(2026, 11, 30, 23, 1, 0);
+    const t075930 = Date.UTC(2026, 11, 31, 7, 59, 30);
+    const t080000 = Date.UTC(2026, 11, 31, 8, 0, 0);
+
+    await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.activeRootConversationId = rootCid;
+      st.topics!.root!.conversationId = rootCid;
+      st.conversationToTopic![String(rootCid)] = "root";
+      ensureAssistantState(asst);
+      asst.enabled = true;
+      asst.lark = { enabled: true, selectedProfiles: ["default"] };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.watchRules = [{
+        id: "wr_r10_230045", label: "23:00:45到期规则", mode: "continuous", status: "triggered",
+        lastTriggeredAt: t225930, triggerCount: 1,
+        apps: ["飞书"], keywords: ["发布"], expiresAt: t230045, createdAt: t225930, updatedAt: t225930,
+      }];
+    }, BG);
+
+    const wakeService = new AssistantProactiveWakeService({
+      harness, redact: idFn, agentName: () => "Kulo", canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: rootConv }),
+      resumeIfNotRecovering: () => {}, onItemsChanged: () => {}, onTopicsChanged: () => {},
+      canEmitNotification: () => emitOnline,
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        emitted.push(ev);
+        return true;
+      },
+      getProactivePreferencesText: () => "",
+      setTimer: (fn, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, dueAt: clock + delayMs });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (h) => { timers.delete(h as unknown as number); },
+      now: () => clock,
+    });
+    registerCleanup(() => wakeService.close());
+
+    // === [1] R4-03: 22:59:30 offline publish -> 23:01 quiet_hours_deferred -> 08:00 STILL OFFLINE (offline_deferred) -> backward clock to 07:59:30 & reconnect ===
+    const r403Rec = await harness.commit(async (tx) => {
+      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      const rule = asst.watchRules![0]!;
+      const larkEpoch = computeProactiveAuthEpoch(asst, st, "root", "lark:default");
+      const pubEntry = await tx.appendEntry(ContentPublicationEntry, rootCid as ConversationId, {
+        data: { parts: [{ partId: "p-r10", type: "markdown", text: "22:59:30离线公开通知" }], fallbackText: "22:59:30离线公开通知", wakeId: "wake-r10-r403", createdAt: t225930 } as never,
+      });
+      return admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r10-r403", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_r10_r403", situationKey: "lark:r10_r403", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "夜间部署报告", summary: "部署已完成", authEpoch: larkEpoch,
+        ruleIds: [rule.id], ruleVersions: { [rule.id]: ruleVersion(rule) },
+        requestId: "kulo:assistant-wake:wake-r10-r403",
+        reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published",
+        publicationRef: publicationRef(rootCid, Number(pubEntry.id)),
+        notificationPending: true, notificationId: "notif-r10-r403",
+        createdAt: t225930, updatedAt: t225930,
+      });
+    }, BG);
+
+    // Step 1: 23:01:00 -> enters quiet_hours_deferred
+    clock = t230100;
+    emitOnline = false;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r403Rec.key]?.outcomeReason).toBe("quiet_hours_deferred");
+
+    // Step 2: 08:00:00 STILL OFFLINE -> transitions to published / offline_deferred with updatedAt = 08:00:00
+    clock = t080000;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+    const at0800Offline = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r403Rec.key]!;
+    expect(at0800Offline.deliveryStatus).toBe("published");
+    expect(at0800Offline.outcomeReason).toBe("offline_deferred");
+    expect(at0800Offline.updatedAt).toBe(t080000);
+    expect(at0800Offline.notificationPending).toBe(true);
+    expect(at0800Offline.notifiedAt).toBeUndefined();
+
+    // Verify 6 consecutive seconds (08:00:01..08:00:06) while offline run ZERO idle spin commits!
+    const commitSpy0800 = vi.spyOn(harness, "commit");
+    for (let sec = 1; sec <= 6; sec++) {
+      clock = t080000 + sec * 1_000;
+      for (const [tid, t] of [...timers.entries()]) if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+      await wakeService.syncQuietResumeTimer(false);
+    }
+    expect(commitSpy0800).toHaveBeenCalledTimes(0);
+    commitSpy0800.mockRestore();
+
+    // Step 3: Clock jumps BACKWARD to 07:59:30! Standalone claimProactiveNotificationSend MUST refuse with deferredToQuiet=true & zero updatedAt mutation!
+    clock = t075930;
+    const standaloneClaim075930 = await claimProactiveNotificationSend(harness, {
+      recKey: r403Rec.key,
+      expected: {
+        obligationId: resolveDeliveryObligationId(at0800Offline),
+        generation: at0800Offline.generation,
+        notificationId: "notif-r10-r403",
+      },
+      now: () => clock,
+    }, BG);
+    expect(standaloneClaim075930).toEqual({ allowed: false, deferredToQuiet: true });
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r403Rec.key]?.updatedAt).toBe(t080000);
+
+    // Step 4: Client reconnects at 07:59:30 and reconciles -> MUST emit 0 notifications AND schedule timer for 08:00:00!
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+    const after075930Reconnect = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r403Rec.key]!;
+    expect(after075930Reconnect.notifiedAt).toBeUndefined();
+    expect(after075930Reconnect.updatedAt).toBe(t080000);
+    expect([...timers.values()].some((t) => t.dueAt === t080000)).toBe(true);
+
+    // Step 5: Clock advances back to 08:00:00 -> armed timer fires -> delivers EXACTLY 1 notification with notifiedAt = 08:00:00!
+    clock = t080000;
+    for (const [tid, t] of [...timers.entries()]) if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+    await vi.waitFor(() => expect(emitted).toHaveLength(1), { timeout: 3_000, interval: 10 });
+    expect(emitted[0]!.id).toBe("notif-r10-r403");
+    const settledAt0800 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r403Rec.key]!;
+    expect(settledAt0800.notifiedAt).toBe(t080000);
+    expect(settledAt0800.notificationPending).toBeUndefined();
+
+    // === [2] P2-03 #3.1: Quiet-deferred backstage draft (both formal deliver & attach_next via deferredDraftText/deferredDisposition) preserved through 08:00 ===
+    emitted.length = 0;
+    timers.clear();
+    const recovered31: Array<{ key: string; draft?: string; disp?: string }> = [];
+    wakeService.setBackstageDraftRecoveryHandler(async (rec, now) => {
+      const dRec = rec as typeof rec & { deferredDraftText?: string; deferredDisposition?: "deliver" | "attach_next" };
+      recovered31.push({ key: rec.key, draft: dRec.deferredDraftText, disp: dRec.deferredDisposition });
+      await harness.commit(async (tx) => {
+        const cur = (await tx.doc(ProactiveDeliveryDoc)).records[rec.key];
+        if (cur) {
+          cur.reviewOutcome = dRec.deferredDisposition === "attach_next" ? "prepared" : "publish_requested";
+          cur.disposition = dRec.deferredDisposition ?? "deliver";
+          cur.deliveryStatus = dRec.deferredDisposition === "attach_next" ? "none" : "published";
+          cur.outcomeReason = dRec.deferredDisposition === "attach_next" ? "attach_next_enqueued" : "persisted_draft_published";
+          cur.updatedAt = now;
+        }
+      }, BG);
+      return true;
+    });
+
+    const tNextNight230030 = Date.UTC(2026, 11, 31, 23, 0, 30, 1);
+    const tNextMorning0800 = Date.UTC(2027, 0, 1, 8, 0, 0);
+    clock = tNextNight230030;
+    const [deliverDraftRec, attachDraftRec] = await harness.commit(async (tx) => {
+      const [asst, st, delivDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
+      const epoch = computeProactiveAuthEpoch(asst, st, "root", "lark:default");
+      const rDeliver = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r10-31-deliver", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_r10_31_d", situationKey: "lark:r10_31_d", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "原始事项A", summary: "绝不应发出的原始摘要A", authEpoch: epoch, ruleIds: [],
+        requestId: "kulo:assistant-wake:wake-r10-31-deliver", createdAt: tNextNight230030 - 60_001, updatedAt: tNextNight230030 - 60_001,
+      });
+      Object.assign(delivDoc.records[rDeliver.key]!, { deferredDraftText: "正式审议草稿A", deferredDisposition: "deliver" });
+      await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: rDeliver.key, now: tNextNight230030, quietEndsAt: tNextMorning0800 });
+
+      const rAttach = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r10-31-attach", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_r10_31_a", situationKey: "lark:r10_31_a", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "原始事项B", summary: "绝不应发出的原始摘要B", authEpoch: epoch, ruleIds: [],
+        requestId: "kulo:assistant-wake:wake-r10-31-attach", createdAt: tNextNight230030 - 60_001, updatedAt: tNextNight230030 - 60_001,
+      });
+      Object.assign(delivDoc.records[rAttach.key]!, { deferredDraftText: "顺带提及草稿B", deferredDisposition: "attach_next" });
+      await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: rAttach.key, now: tNextNight230030, quietEndsAt: tNextMorning0800 });
+      return [rDeliver, rAttach] as const;
+    }, BG);
+
+    clock = tNextMorning0800;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+    expect(recovered31).toEqual(expect.arrayContaining([
+      { key: deliverDraftRec.key, draft: "正式审议草稿A", disp: "deliver" },
+      { key: attachDraftRec.key, draft: "顺带提及草稿B", disp: "attach_next" },
+    ]));
+    const snap31 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records;
+    expect(snap31[deliverDraftRec.key]?.outcomeReason).toBe("persisted_draft_published");
+    expect(snap31[attachDraftRec.key]?.outcomeReason).toBe("attach_next_enqueued");
+
+    // === [3] P2-03 #3.3: Stale budgetSnap vs concurrent draft persist race AND BackstageBudgetDoc read failure retry ===
+    emitted.length = 0;
+    timers.clear();
+    const recovered33: string[] = [];
+    wakeService.setBackstageDraftRecoveryHandler(async (rec, now) => {
+      recovered33.push(rec.key);
+      await harness.commit(async (tx) => {
+        const cur = (await tx.doc(ProactiveDeliveryDoc)).records[rec.key];
+        if (cur) {
+          cur.reviewOutcome = "prepared"; cur.disposition = "attach_next"; cur.deliveryStatus = "none";
+          cur.outcomeReason = "attach_next_enqueued"; cur.updatedAt = now;
+        }
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: `wake:assistant_wake:${rec.wakeId}`, outcomeReason: "attach_next_enqueued", now });
+      }, BG);
+      return true;
+    });
+
+    const raceStart = tNextMorning0800 + 30_000;
+    clock = raceStart;
+    const raceWakeId = "wake-r10-33-race";
+    const raceRec = await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      const r = await admitProactiveDeliveryInTx(tx, {
+        wakeId: raceWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_r10_33_race", situationKey: "lark:r10_33_race", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "并发竞争标题", summary: "并发竞争原始摘要（绝不可作为recovered_empty_output发出）",
+        ruleIds: [], requestId: `kulo:assistant-wake:${raceWakeId}`,
+        reviewOutcome: "pending", createdAt: raceStart, updatedAt: raceStart,
+      });
+      const b = await tx.doc(BackstageBudgetDoc);
+      ensureBackstageBudgetState(b);
+      // Initially NO decision yet, started at raceStart:
+      b.reviewTasks![`wake:assistant_wake:${raceWakeId}`] = {
+        candidateKey: `wake:assistant_wake:${raceWakeId}`, fingerprint: "fp-r10-33", track: "requested",
+        status: "in_flight", wakeId: raceWakeId, topicId: "root", conversationId: rootCid,
+        deliveryRecordKey: r.key, retryable: true, attempts: 1, updatedAt: raceStart,
+      };
+      b.revision++;
+      return r;
+    }, BG);
+
+    // Advance > 60s so reconcilePendingDeliveries reads stale budgetSnap (no decision, expired initial lease),
+    // then during inspectWakeTurnOutcome (harness.conversation), original model call persists `in_flight / awaiting_atomic_handoff` + `attach_next` draft!
+    clock = raceStart + 60_001;
+    const origConv = harness.conversation.bind(harness);
+    let injectedConcurrentDraft = false;
+    const convSpy = vi.spyOn(harness, "conversation").mockImplementation((async (cid: ConversationId, c?: Parameters<typeof harness.conversation>[1]) => {
+      if (!injectedConcurrentDraft) {
+        injectedConcurrentDraft = true;
+        await harness.commit(async (tx) => {
+          const b = await tx.doc(BackstageBudgetDoc);
+          const t = b.reviewTasks![`wake:assistant_wake:${raceWakeId}`]!;
+          Object.assign(t, {
+            status: "in_flight" as const, lastOutcome: "prepared" as const, lastDisposition: "attach_next" as const,
+            outcomeReason: "awaiting_atomic_handoff", draftText: "并发落盘的完整attach_next草稿", updatedAt: clock,
+          });
+          b.revision++;
+        }, BG);
+      }
+      return origConv(cid, c);
+    }) as typeof harness.conversation);
+
+    try {
+      await wakeService.reconcilePendingDeliveries(BG);
+    } finally {
+      convSpy.mockRestore();
+    }
+    expect(injectedConcurrentDraft).toBe(true);
+    // MUST abort empty-output compensation: ZERO raw notifications emitted, curRec remains pending & uncompensated!
+    expect(emitted).toHaveLength(0);
+    const afterRaceAbort = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[raceRec.key]!;
+    expect(afterRaceAbort.outcomeReason).not.toBe("recovered_empty_output");
+    expect(afterRaceAbort.compensatedAt).toBeUndefined();
+    expect(afterRaceAbort.reviewOutcome).toBe("pending");
+
+    // Next: simulate BackstageBudgetDoc snapshot failure when lease expires -> MUST NOT fall back to recovered_empty_output, MUST schedule 5s retry!
+    clock += 60_001;
+    const origSnap = harness.snapshot.bind(harness);
+    let failBudgetReads = 1;
+    const snapSpy = vi.spyOn(harness, "snapshot").mockImplementation((async (docDef: Parameters<typeof harness.snapshot>[0], ...rest: unknown[]) => {
+      if (failBudgetReads > 0 && docDef === BackstageBudgetDoc) {
+        failBudgetReads--;
+        throw new Error("Transient BackstageBudgetDoc read failure");
+      }
+      return (origSnap as (...args: unknown[]) => Promise<unknown>)(docDef, ...rest);
+    }) as typeof harness.snapshot);
+    try {
+      await wakeService.reconcilePendingDeliveries(BG);
+    } finally {
+      snapSpy.mockRestore();
+    }
+    expect(emitted).toHaveLength(0);
+    expect(recovered33).toHaveLength(0);
+    expect([...timers.values()].some((t) => t.dueAt === clock + 5_000)).toBe(true);
+
+    // Advance 5,000ms retry backoff -> armed timer fires -> recovers persisted attach_next draft cleanly!
+    clock += 5_000;
+    for (const [tid, t] of [...timers.entries()]) if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+    await vi.waitFor(() => expect(recovered33).toEqual([raceRec.key]), { timeout: 3_000, interval: 10 });
+    expect(emitted).toHaveLength(0);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[raceRec.key]?.outcomeReason).toBe("attach_next_enqueued");
+  });
 });
