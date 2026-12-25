@@ -1,16 +1,18 @@
+import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Conversation } from "@earendil-works/pi-durable";
+import type { Conversation, ConversationId, JsonObject } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantCoordinator, AssistantEchoSuppressor, AssistantSorter } from "../assistant-engine.js";
 import { AssistantLedger } from "../assistant-ledger.js";
-import { AssistantProactiveWakeService } from "../assistant-proactive.js";
+import { AssistantProactiveWakeService, submitWakeOrContextOnly } from "../assistant-proactive.js";
 import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
 import {
   AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState, isAssistantAppActive,
   listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
 } from "../assistant-state.js";
 import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../chat-control.js";
+import { CheckBackRuntime } from "../check-back-runtime.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
@@ -22,6 +24,7 @@ import type { HubTopicManager } from "../hub-topic-manager.js";
 import { planError, planProblem, reasonText, watchSources, type PlanAuthority } from "../ongoing-plan.js";
 import type { OngoingTasks } from "../ongoing-tasks.js";
 import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
+import { resolveScheduleCallerFromState } from "../schedule-authority.js";
 import * as S from "../settings.js";
 import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
 import type { SpecialistServices } from "../specialist-services.js";
@@ -30,6 +33,11 @@ import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
+import { WorkContinuityDoc } from "../work-continuity.js";
+import {
+  executeWorkHandoff, reconcilePendingOwnerWakes,
+  type KuloBackstageWakeEvent, type MemberImmediateWakeInstruction, type ReconcilePendingOwnerWakesResult,
+} from "../work-handoff.js";
 import { executeAssistantPendingAction } from "./hub-confirmations.js";
 import { isLoopbackEndpointUrl, type HubEventListener } from "./hub-extensions.js";
 import type { ClusterDirtyKind } from "./hub-kernel.js";
@@ -82,6 +90,8 @@ export interface HubAssistantAssembly {
   assistantCoordinator: AssistantCoordinator;
   assistantSorter: AssistantSorter;
   assistantWatchRules: AssistantWatchRuleHost;
+  checkBackRuntime: CheckBackRuntime;
+  reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
   closeHealthBridge: () => Promise<void>;
 }
 
@@ -210,6 +220,8 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       return delivered;
     },
   };
+  const getProactivePreferencesText = () =>
+    p.identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""), () => undefined);
   let verifyHealthSourceEvents: ((
     ids: readonly string[],
     versions?: Readonly<Record<string, string>>,
@@ -217,6 +229,8 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   ) => Promise<"alive" | "deleted" | "unavailable">) | undefined;
   const assistantProactiveWake = new AssistantProactiveWakeService({
     ...asstShared,
+    ledgerDbPath: assistantLedger.dbPath,
+    getProactivePreferencesText,
     recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
     onAcpMainBrainRelay: acpRelay,
     verifySourceEvents: (ids, versions, ctx) => {
@@ -228,7 +242,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     },
   });
   const assistantCoordinator = new AssistantCoordinator({
-    ...asstShared, ledger: assistantLedger, ambientModel,
+    ...asstShared, ledger: assistantLedger, ambientModel, getProactivePreferencesText,
     isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
     onTopicContentChanged: (tid) => lazy.topics().refreshTopic(tid),
     createDetachedOrchestratorConversation: async (ctx) => ({
@@ -298,8 +312,111 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       return rule;
     }, BG),
     remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
-    setQuietHours: (qh) => commitAsst((doc) => setQuietHoursInDoc(doc, qh)),
+    setQuietHours: async (qh) => {
+      const next = await commitAsst((doc) => setQuietHoursInDoc(doc, qh));
+      if (asstShared.canMutateState()) {
+        await assistantProactiveWake.reconcilePendingDeliveries(BG).catch(() => {});
+      }
+      return next;
+    },
   };
+
+  const dispatchOwnerWakeToTopic = async (
+    topicId: string, requestId: string, content: string, entryData: JsonObject, ctx: Context = BG,
+  ): Promise<void> => {
+    await delivery.queueChat(topicId, async () => {
+      const watched = await lazy.topics().resolveWatchedTopic(topicId, ctx).catch(() => undefined);
+      let conv = watched?.conversation;
+      if (!conv) {
+        const snap = await harness.snapshot(KuloStateDoc, ctx);
+        const cid = topicId === "root"
+          ? (snap?.topics?.root?.conversationId ?? Number(_rt.activeRootConversation.id))
+          : snap?.topics?.[topicId]?.conversationId;
+        if (cid !== undefined) conv = await harness.conversation(cid as ConversationId, ctx).catch(() => undefined);
+      }
+      if (!conv) return;
+      const resolvedConv = conv;
+      const submitted = await harness.commit(async (tx) => {
+        if (!asstShared.canMutateState()) return undefined;
+        const state = await tx.doc(KuloStateDoc);
+        const tp = topicId === "root" ? (state.topics?.root ?? { id: "root", conversationId: Number(_rt.activeRootConversation.id) }) : state.topics?.[topicId];
+        if (!tp || Number(resolvedConv.id) !== tp.conversationId
+            || ("deletedAt" in tp && tp.deletedAt !== undefined)
+            || ("archived" in tp && tp.archived)
+            || ("archivedFromRoot" in tp && tp.archivedFromRoot)) {
+          return undefined;
+        }
+        return submitWakeOrContextOnly(tx, resolvedConv, state, { requestId, content, now: Date.now(), entryData });
+      }, ctx);
+      if (submitted?.acpRelay) await acpRelay(submitted.acpRelay, ctx);
+      if (submitted?.submissionId !== undefined) runtimeGates.resumeIfNotRecovering();
+    });
+  };
+
+  const onKuloBackstageWake = async (ev: KuloBackstageWakeEvent): Promise<void> => {
+    const digest = createHash("sha256").update(`${ev.key}:${ev.fromAgentId}:${ev.summary}`).digest("hex").slice(0, 16);
+    await dispatchOwnerWakeToTopic(
+      "root",
+      `kulo:owner-wake:${digest}`,
+      `[KULO_BACKSTAGE_WAKE]\n${P.escapeUntrustedText(redactAsst(ev.summary))}`,
+      { eventKind: "work_owner_wake", wakeKey: ev.key, ownerId: "kulo", fromAgentId: ev.fromAgentId, priority: ev.priority, createdAt: ev.at },
+    );
+  };
+
+  const onMemberImmediateWake = async (inst: MemberImmediateWakeInstruction): Promise<void> => {
+    const digest = createHash("sha256").update(`${inst.targetAgentId}:${inst.topicId}:${inst.authEpoch}:${inst.summary}`).digest("hex").slice(0, 16);
+    await dispatchOwnerWakeToTopic(
+      inst.topicId,
+      `kulo:member-wake:${digest}`,
+      `[KULO_MEMBER_WAKE]\n${P.escapeUntrustedText(redactAsst(inst.summary))}`,
+      { eventKind: "work_member_wake", ownerId: inst.targetAgentId, fromAgentId: inst.fromAgentId, priority: true, authEpoch: inst.authEpoch, createdAt: Date.now() },
+    );
+  };
+
+  const reconcileOwnerWakes = (ctx: Context = BG) =>
+    reconcilePendingOwnerWakes(harness, { onKuloBackstageWake, onMemberImmediateWake }, ctx);
+
+  const checkBackRuntime = new CheckBackRuntime({
+    harness,
+    canRun: asstShared.canMutateState,
+    executeCheckBack: async ({ record, earlySettlement }) => {
+      const [contSnap, stateSnap] = await Promise.all([
+        harness.snapshot(WorkContinuityDoc, BG),
+        harness.snapshot(KuloStateDoc, BG),
+      ]);
+      const goal = contSnap?.goals[record.goalId];
+      const ownerId = goal?.owner ?? "kulo";
+      const summary = earlySettlement?.summary
+        ? `单次复查提前达成（${record.title}）：${earlySettlement.summary}`
+        : `单次复查到期（${record.title}）：请核验停止条件「${record.stopCondition}」`;
+      const ownerTopicId = ownerId === "kulo" ? "root" : (stateSnap?.workspaceAgents?.[ownerId]?.topicId ?? record.topicId);
+      const ownerConvId = stateSnap?.topics?.[ownerTopicId]?.conversationId ?? record.conversationId;
+      const caller = ownerId === "kulo"
+        ? undefined
+        : resolveScheduleCallerFromState(stateSnap, { conversationId: ownerConvId, topicId: ownerTopicId, isAutomaticTurn: false });
+      try {
+        await executeWorkHandoff(harness, {
+          disposition: "wake_owner",
+          key: `checkback:${record.id}:${record.generation}`,
+          ownerId,
+          targetKey: goal ? `goal:${goal.id}` : undefined,
+          targetKind: goal ? "goal" : undefined,
+          topicId: record.topicId,
+          caller,
+          priority: true,
+          summary,
+          redact: redactAsst,
+          onKuloBackstageWake,
+          onMemberImmediateWake,
+        }, BG);
+      } catch (err) {
+        if ((err as { status?: number })?.status === 403) return { outcome: "目标控制权已变更或取消，跳过旧复查" };
+        throw err;
+      }
+      return { outcome: earlySettlement?.summary ? `提前回执完成：${earlySettlement.summary}` : `已完成复查：${record.title}` };
+    },
+  });
+
   const healthBridgeBinding = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake });
   verifyHealthSourceEvents = healthBridgeBinding.verifySourceEvents;
   const closeHealthBridge = healthBridgeBinding.close;
@@ -308,6 +425,6 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   return {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, closeHealthBridge,
   };
 }

@@ -227,6 +227,8 @@ export interface ProactiveWakeHost {
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, ctx: Context) => Promise<AcpMainBrainRelayTurnHandle | undefined | void> | void;
   isRelayInFlight?: (convId: number, requestId: string) => boolean;
   verifySourceEvents?: VerifyProactiveSourceEventsFn;
+  ledgerDbPath?: string;
+  getProactivePreferencesText?: () => string | undefined | Promise<string | undefined>;
   now?: () => number; cooldownMs?: number; fallbackTimeoutMs?: number; postDoneGraceMs?: number;
 }
 export interface ExecuteProactiveWakeInput {
@@ -715,7 +717,12 @@ export class AssistantProactiveWakeService {
     const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean; notificationId?: string }): CardNotif =>
       ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext, notificationId: rec.notificationId });
     return this.#exactQueue.enqueue("__reconcile_pending__", async () => {
-      if (!this.#closed) await this.#host.harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, { now: this.#now() }), ctx);
+      if (!this.#closed) {
+        const proactivePreferencesText = await this.#host.getProactivePreferencesText?.();
+        await this.#host.harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, {
+          now: this.#now(), proactivePreferencesText, ledgerDbPath: this.#host.ledgerDbPath,
+        }), ctx);
+      }
       return reconcilePendingProactiveDeliveries(this.#host.harness, {
         isClosed: () => this.#closed, now: () => this.#now(),
         isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),

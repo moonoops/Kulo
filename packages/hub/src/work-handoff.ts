@@ -1,3 +1,4 @@
+import path from "node:path";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, defineExtension, GenerationTask, hook, UserEntry,
@@ -8,6 +9,12 @@ import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { projectScope } from "./chat-project-scope.js";
 import { compact } from "./core/validation.js";
+import {
+  evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot,
+  isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext,
+} from "./identity-files.js";
+import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
+import { relationshipForModel } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, classifyProactiveTrack,
   enqueuePrivateAttachNextInTx, ensureProactiveDeliveryState, findSafeTurnUserInsertionIndex,
@@ -22,6 +29,7 @@ import {
   resolveScheduleCallerFromState, scheduleAuthorityDenied, validateExplicitWorkTransfer,
   type CrossAgentWorkCaller, type CrossAgentWorkTarget, type WorkAuthorityGrant, type WorkTransferMode,
 } from "./schedule-authority.js";
+import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { isOrchestratorConversation, KuloStateDoc } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
@@ -193,11 +201,29 @@ export async function prepareMainBrainNaturalTurnInTx(
   return { pendingAttach, pendingMailbox: { tokens: mbx.tokens, block: mbx.block } };
 }
 
+export async function resolveProactivePreferencesTextInTx(
+  tx: Tx, opts?: { explicitText?: string; ledgerDbPath?: string; projectId?: string | null },
+): Promise<{ text: string; revision: number }> {
+  const [continuity, settings, personal] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloSettingsDoc), tx.doc(PersonalityDoc)]);
+  ensureWorkContinuityState(continuity);
+  let raw = opts?.explicitText;
+  if (raw === undefined) {
+    const defDir = opts?.ledgerDbPath ? path.join(path.dirname(opts.ledgerDbPath), "identity") : "";
+    const dir = settings?.identity ? resolveEffectiveIdentityDir(settings, defDir) : defDir;
+    const diskDoc = dir ? readIdentityContext(dir).find((d) => d.file === PROACTIVE_PREFERENCES_FILE) : undefined;
+    const candidate = diskDoc?.text ?? (dir ? getLatestProactivePreferencesDirectorySnapshot(dir)?.content : undefined) ?? continuity.proactivePreferencesSnapshot ?? "";
+    raw = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, candidate) ? "" : candidate;
+  }
+  const filtered = raw ? relationshipForModel(raw, forgottenForScope(personal, opts?.projectId)).trim() : "";
+  return { text: filtered, revision: continuity.proactivePreferencesRevision ?? 0 };
+}
+
 export interface ExecuteWorkHandoffInput {
   disposition: HandoffDisposition; key: string; id?: string; summary: string; why?: string; now?: number;
   redact?: (t: string) => string; conversationId?: number; topicId?: string; projectScope?: string | null;
   deliveryKey?: string; wakeId?: string; target?: string; generation?: number;
   track?: ProactiveDeliveryTrack; requested?: boolean; isCritical?: boolean; preExistingOwed?: boolean; supersedesDigested?: boolean;
+  proactivePreferencesText?: string; preferenceKind?: string;
   situationId?: string; situationKey?: string; sourceApp?: string; sourceLabel?: string; title?: string;
   ruleIds?: string[]; requestId?: string; reviewOutcome?: BackstageReviewOutcome; deliveryStatus?: ProactiveDeliveryStatus;
   commitmentId?: string; publicationRef?: string; expectedGeneration?: number;
@@ -211,6 +237,7 @@ export interface ExecuteWorkHandoffInput {
 
 export interface ExecuteWorkHandoffResult {
   disposition: HandoffDisposition; digestedEntry?: WorkMaintenanceLogEntry; suppressedAsDigested?: boolean;
+  suppressedByPreferences?: boolean; suppressionReason?: string;
   attachedItem?: PrivateAttachNextItem;
   wakeMode?: "kulo_backstage" | "member_immediate" | "member_deferred" | "suppressed_ping_pong";
   woke?: boolean; pendingDispatch?: boolean; alreadyDispatched?: boolean; idempotencyKey?: string;
@@ -438,10 +465,11 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   if (track === "unrequested" && !effectivePreExistingOwed && !input.supersedesDigested && isMaintenanceRecordDigested(handoffDoc, input.key)) {
     return { disposition: "deliver", suppressedAsDigested: true };
   }
-  const [stateDoc, deliveryDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
+  const [stateDoc, deliveryDoc, asstDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc)]);
   ensureProactiveDeliveryState(deliveryDoc);
   const targetTopicId = input.target ?? input.topicId ?? linkedCommitments[0]?.topicId ?? "root";
-  const conversationId = input.conversationId ?? stateDoc.topics?.[targetTopicId]?.conversationId ?? linkedCommitments[0]?.conversationId ?? 1;
+  const targetTopic = stateDoc.topics?.[targetTopicId];
+  const conversationId = input.conversationId ?? targetTopic?.conversationId ?? linkedCommitments[0]?.conversationId ?? 1;
   const pubRef = input.publicationRef?.trim(), logicalWakeId = input.wakeId ?? input.key;
   const latestGen = deliveryDoc.generations?.[`${logicalWakeId}:${targetTopicId}`];
   const latestKey = latestGen ? proactiveDeliveryKey(logicalWakeId, targetTopicId, latestGen) : undefined;
@@ -455,6 +483,22 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   const isRealPublished = await verifyRealPublicationOrReceiptInTx(tx, {
     conversationId, publicationRef: pubRef, deliveryRecord: reusableKey ? deliveryDoc.records[reusableKey] : undefined,
   });
+  if (!isRealPublished && track === "unrequested" && !effectivePreExistingOwed) {
+    const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
+      explicitText: input.proactivePreferencesText, projectId: targetTopic?.projectId,
+    });
+    const prefEval = evaluateProactivePreferencesText(prefsText, {
+      track: "unrequested", isCritical: input.isCritical, kind: input.preferenceKind,
+      topicId: targetTopicId, topicTitle: targetTopic?.title, sourceApp: input.sourceApp,
+      title: input.title ?? input.key, summary: safeSummary, nowMs: now, timezone: asstDoc.quietHours?.timezone,
+    });
+    if (!prefEval.allowed) {
+      return compact({
+        disposition: "deliver" as const, suppressedByPreferences: true,
+        suppressionReason: prefEval.reason ?? prefEval.action,
+      });
+    }
+  }
   const requestedDeliveryStatus: ProactiveDeliveryStatus = isRealPublished
     ? "published"
     : input.deliveryStatus && input.deliveryStatus !== "published"

@@ -669,7 +669,13 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
   it("Cross-module 1 (Agenda explicit handoff visibility + Counterexample #14): surfaces sanitized summaries only for valid explicit supervisor/owner grants and revokes on authEpoch drift", async () => {
     const { harness } = await openHarness();
+    await harness.root(BG);
     const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+    const { eSupId, eOwnId } = await harness.commit(async (tx) => {
+      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 支付网关灰度这个目标帮我盯一下" } });
+      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 网关连接池调优这个任务接下来你来接手负责" } });
+      return { eSupId: Number(eSup.id), eOwnId: Number(eOwn.id) };
+    }, BG);
 
     await harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
@@ -729,12 +735,12 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       await transferWorkAuthorityInTx(tx, {
         caller: rootCaller, targetKey: "goal:goal-coder-granted", kind: "goal", topicId: "topic-coder-dm",
         initialOwnerId: "coder", mode: "supervisor", targetAgentId: "kulo",
-        userText: "@Kulo 支付网关灰度这个目标帮我盯一下", now: now + 20,
+        userText: "@Kulo 支付网关灰度这个目标帮我盯一下", grantedByEntryId: eSupId, now: now + 20,
       });
       await transferWorkAuthorityInTx(tx, {
         caller: rootCaller, targetKey: "ticket:T-CODER-GRANTED", kind: "ticket", topicId: "topic-coder-dm",
         initialOwnerId: "coder", mode: "owner", targetAgentId: "kulo",
-        userText: "@Kulo 网关连接池调优这个任务接下来你来接手负责", now: now + 30,
+        userText: "@Kulo 网关连接池调优这个任务接下来你来接手负责", grantedByEntryId: eOwnId, now: now + 30,
       });
     }, BG);
 
@@ -782,7 +788,13 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
   it("Cross-module 2 (Goal authority transfer sync): keeps GoalRecord aligned with WorkHandoffDoc.grants and invalidates stale-generation check_backs & in-flight advancements", async () => {
     const { harness } = await openHarness();
+    await harness.root(BG);
     const now = Date.UTC(2026, 11, 25, 14, 0, 0);
+    const { eSup2Id, eOwn2Id } = await harness.commit(async (tx) => {
+      const eSup = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 帮我盯着这个索引重建目标" } });
+      const eOwn = await tx.appendEntry(KuloUserEntry, 1 as ConversationId, { data: { text: "@Kulo 这个索引重建目标接下来你来接手负责" } });
+      return { eSup2Id: Number(eSup.id), eOwn2Id: Number(eOwn.id) };
+    }, BG);
 
     const { initialGoal, cbGen1 } = await harness.commit(async (tx) => {
       const st = await tx.doc(KuloStateDoc);
@@ -819,7 +831,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
       return transferWorkAuthorityInTx(tx, {
         caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
-        mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯着这个索引重建目标", now: now + 100,
+        mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯着这个索引重建目标",
+        grantedByEntryId: eSup2Id, now: now + 100,
       });
     }, BG);
     const afterSup = (await harness.snapshot(WorkContinuityDoc, BG))!.goals["goal-sync-1"]!;
@@ -835,7 +848,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
       return transferWorkAuthorityInTx(tx, {
         caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
-        mode: "owner", targetAgentId: "kulo", userText: "@Kulo 这个索引重建目标接下来你来接手负责", now: now + 200,
+        mode: "owner", targetAgentId: "kulo", userText: "@Kulo 这个索引重建目标接下来你来接手负责",
+        grantedByEntryId: eOwn2Id, now: now + 200,
       });
     }, BG);
     expect(ownerGrant.ownerId).toBe("kulo");
@@ -889,6 +903,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
   it("Cross-module 3 (Unified owed commitment ledger sync): record, attach_next, wake_owner, and un-published deliver never clear owed; only real publication fulfills commitments", async () => {
     const { harness } = await openHarness();
+    await harness.root(BG);
     const now = Date.UTC(2026, 11, 25, 16, 0, 0);
     const sharedDeliveryKey = proactiveDeliveryKey("wake-shared-commit", "root", 1);
 
@@ -957,9 +972,19 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(contSnap.commitments["commit-by-id"]!.deliveryRecordKey).toBe(admittedDeliver.deliveryRecord!.key);
 
     // 3. ONLY real publication completion transitions `owed` -> `fulfilled` across both paths!
+    const { realPubRef1, realPubRef2 } = await harness.commit(async (tx) => {
+      const pub1 = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+        data: { parts: [{ partId: "p1", type: "markdown", text: "真实发布已落库" }], fallbackText: "真实发布已落库" },
+      });
+      const pub2 = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+        data: { parts: [{ partId: "p2", type: "markdown", text: "监控命中飞书汇总" }], fallbackText: "监控命中飞书汇总" },
+      });
+      return { realPubRef1: `pub:1:${Number(pub1.id)}`, realPubRef2: `pub:1:${Number(pub2.id)}` };
+    }, BG);
+
     const realPubDeliver = await executeWorkHandoff(harness, {
       disposition: "deliver", key: "handoff-commit-1", commitmentId: "commit-by-id",
-      deliveryStatus: "published", publicationRef: "pub:1:501",
+      deliveryStatus: "published", publicationRef: realPubRef1,
       title: "网关核验结论", summary: "真实发布已落库", now: now + 500,
     }, BG);
     expect(realPubDeliver.deliveryRecord?.deliveryStatus).toBe("published");
@@ -967,7 +992,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
     await harness.commit((tx) => settleProactiveDeliveryInTx(tx, sharedDeliveryKey, {
       reviewOutcome: "publish_requested", disposition: "deliver",
-      deliveryStatus: "published", publicationRef: "pub:1:502", now: now + 600,
+      deliveryStatus: "published", publicationRef: realPubRef2, now: now + 600,
     }), BG);
 
     const finalCont = (await harness.snapshot(WorkContinuityDoc, BG))!;
@@ -1683,5 +1708,161 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     });
     await coord.waitIdle();
     expect(surfacedTitles).toEqual(["营销周刊核对单已出"]);
+  });
+
+  it("Gate 2 Production Assembly Closure: wires CheckBackRuntime + _onTicketSettled preemption, Quiet Hours live flush, startup owner-wake recovery, unrequested deliver preference gating, and MF-09 source-deletion commitment scrub", async () => {
+    const notifications: string[] = [];
+    const fx = await createHubFixture({
+      prefix: "kulo-p1-prod-closure-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("[COORDINATOR_OK]"),
+    });
+    const offSub = fx.hub.subscribe({
+      onNotification: (ev) => { notifications.push(ev.summary); },
+    });
+    registerCleanup(() => offSub());
+
+    const rootCid = Number(fx.hub.rootConversation.id);
+    const now = Date.now();
+
+    // 1. (2c) `executeWorkHandoff` `deliver` (`unrequested`) evaluates `proactive-preferences.md` (including forged pubRef defense),
+    //    while preserving `requested` / `owed` deliveries!
+    const curPrefs = await fx.hub.identityFiles.read("proactive-preferences.md");
+    await fx.hub.identityFiles.saveProactivePreferences({
+      expected: curPrefs.version,
+      content: "# 主动提醒偏好\n- 关于「广告弹窗」以后别再主动提醒我了\n",
+      summary: "静音广告弹窗主动提醒",
+    });
+
+    const suppressedUnreq = await executeWorkHandoff(fx.hub.harness, {
+      disposition: "deliver", key: "unreq-ad-1", topicId: "root", conversationId: rootCid,
+      track: "unrequested", title: "双十二广告弹窗推荐", summary: "点击领取优惠券",
+      publicationRef: `pub:${rootCid}:999999`, // forged pubRef MUST NOT bypass preference suppression!
+      now,
+    }, BG);
+    expect(suppressedUnreq).toMatchObject({
+      disposition: "deliver", suppressedByPreferences: true, suppressionReason: "muted_topic:广告弹窗",
+    });
+    expect(suppressedUnreq.deliveryRecord).toBeUndefined();
+
+    const allowedReq = await executeWorkHandoff(fx.hub.harness, {
+      disposition: "deliver", key: "req-ad-audit", topicId: "root", conversationId: rootCid,
+      requested: true, title: "用户要求核查的广告弹窗拦截报告", summary: "已定位 3 处广告弹窗脚本",
+      now: now + 10,
+    }, BG);
+    expect(allowedReq.suppressedByPreferences).toBeUndefined();
+    expect(allowedReq.deliveryRecord?.deliveryStatus).toBe("owed");
+
+    // 2. (2c / MF-09) Ledger source-event deletion (`deleteEvents` -> `AssistantCoordinator.forgetEvents` -> `cancelProactiveDeliveriesForDeletedEventsInTx`)
+    //    atomically cancels & scrubs linked `WorkCommitmentRecord`s (both via `deliveryRecordKey` and via `evidenceRefs`)!
+    const ingested = await fx.hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-mf09", streamId: "s-mf09", sourceEpoch: "ep-mf09", driverId: "lark-cli",
+      events: [{
+        nativeEventId: "ne-mf09-1", eventVersion: "1", appId: "lark:default", appLabel: "飞书",
+        title: "机密客户线索", body: "涉敏原文线索-7788", occurredAt: now,
+      }],
+    }, (v) => v, now);
+    const srcEvId = ingested.inserted[0]!.id;
+    await fx.hub.harness.commit(async (tx) => {
+      const deliv = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-mf09-del", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit-mf09-del", situationKey: "lark:mf09-del", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "机密客户线索跟进", summary: "涉敏原文线索-7788", preExistingOwed: true,
+        ruleIds: ["r-mf09"], sourceEventIds: [srcEvId], requestId: "kulo:mf09-del",
+        deliveryStatus: "owed", createdAt: now, updatedAt: now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-mf09-linked", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "向用户汇报涉敏原文线索-7788", epistemic: "confirmed",
+        evidenceRefs: ["watch:r-mf09"], status: "owed", deliveryRecordKey: deliv.key, now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-mf09-evidence", topicId: "root", conversationId: rootCid, actor: "kulo",
+        summary: "直接引用涉敏原文线索-7788 的承诺", epistemic: "inferred",
+        evidenceRefs: [srcEvId], recordedAt: now, status: "owed", now,
+      });
+    }, BG);
+
+    await fx.hub.assistantLedger.deleteEvents([srcEvId]);
+    await waitFor(async () => {
+      const cont = await fx.hub.harness.snapshot(WorkContinuityDoc, BG);
+      return cont?.commitments["commit-mf09-linked"]?.status === "cancelled"
+        && cont?.commitments["commit-mf09-evidence"]?.status === "cancelled";
+    }, 5_000);
+    const contAfterDelete = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contAfterDelete.commitments["commit-mf09-linked"]).toMatchObject({
+      status: "cancelled", summary: "[已删除]", evidenceRefs: [],
+    });
+    expect(contAfterDelete.commitments["commit-mf09-evidence"]).toMatchObject({
+      status: "cancelled", summary: "[已删除]", evidenceRefs: [],
+    });
+    expect(JSON.stringify(contAfterDelete.commitments)).not.toContain("涉敏原文线索-7788");
+
+    // 3. (2b) `assistantWatchRules.setQuietHours({ enabled: false })` immediately flushes Quiet Hours deferred watch obligations!
+    const quietWatchHit = await fx.hub.harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.lark = { enabled: true, selectedProfiles: [] };
+      setQuietHoursInDoc(asst, { enabled: true, start: "00:00", end: "23:59", timezone: "UTC" });
+      const rule = createWatchRuleInDoc(asst, {
+        label: "夜间构建成功通知", mode: "once", apps: ["lark"], keywords: ["构建通过"],
+      }, now);
+      return settleFiniteWatchHitInTx(tx, {
+        ruleId: rule.id, now: Date.UTC(2026, 11, 25, 2, 0, 0), topicId: "root", conversationId: rootCid,
+        sourceApp: "lark:default", sourceLabel: "飞书", title: "夜间构建通过", summary: "Release 包已签名就绪",
+        quietHours: { enabled: true, start: "00:00", end: "23:59", timezone: "UTC" },
+      });
+    }, BG);
+    expect(quietWatchHit.settled).toBe(true);
+    if (!quietWatchHit.settled) throw new Error("expected settled");
+    expect(quietWatchHit.commitment.status).toBe("deferred");
+
+    await fx.hub.assistantWatchRules.setQuietHours({ enabled: false, start: "23:00", end: "08:00" });
+    await waitFor(async () => {
+      const c = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.commitments[quietWatchHit.commitment.id];
+      return c?.status === "fulfilled";
+    }, 5_000);
+    expect(notifications.some((n) => n.includes("夜间构建通过"))).toBe(true);
+
+    // 4. (2a + 2b) Production `CheckBackRuntime` + `OngoingTasks` schedule sync + `_onTicketSettled` early Worker receipt preemption + `reconcileOwnerWakes`:
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-PROD-PREEMPT"] = {
+        id: "T-PROD-PREEMPT", commandId: "cmd-preempt", title: "线上回归压测", goal: "压测",
+        scope: "read", role: "coder", status: "ready", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 777, runEpoch: 1, originTopicId: "root", originConversationId: rootCid,
+        createdAt: now, updatedAt: now + 50,
+        latestReport: { state: "ready", summary: "全链路 0 错误提前完成", at: now + 50 },
+      };
+      await createGoalInTx(tx, {
+        id: "goal-prod-rt", topicId: "root", conversationId: rootCid,
+        userWords: "盯线上回归压测，30 分钟后或完成时复查", assistantDistillation: "线上回归压测复查",
+        stopCondition: "压测完成", deliveryTarget: "root", now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-prod-preempt", goalId: "goal-prod-rt", ticketId: "T-PROD-PREEMPT",
+        topicId: "root", conversationId: rootCid, title: "30 分钟兜底复查",
+        dueAt: Date.now() + 1_800_000, stopCondition: "压测完成", deliveryTarget: "root", now,
+      });
+    }, BG);
+
+    await fx.hub._rt.checkBackRuntime.onScheduleChanged(BG);
+    expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(1);
+
+    await fx.hub._onTicketSettled("T-PROD-PREEMPT");
+    await fx.hub._rt.checkBackRuntime.waitIdle();
+    expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(0);
+    const preemptedCb = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-prod-preempt"];
+    expect(preemptedCb?.status).toBe("completed");
+    expect(preemptedCb?.claimedBy).toBe("receipt");
+    expect(preemptedCb?.lastOutcome).toContain("全链路 0 错误提前完成");
+
+    // Seed an un-dispatched `pendingWakes` entry and verify `hub._rt.reconcileOwnerWakes()` dispatches and marks it `"dispatched"`!
+    await executeWorkHandoff(fx.hub.harness, {
+      disposition: "wake_owner", key: "boot-recover-kulo-wake", ownerId: "kulo",
+      priority: true, summary: "重启后待恢复的幕后唤醒", now: Date.now(),
+    }, BG);
+    expect((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["boot-recover-kulo-wake:1"]?.status).toBe("pending");
+    const recWakes = await fx.hub._rt.reconcileOwnerWakes(BG);
+    expect(recWakes.dispatched).toContain("boot-recover-kulo-wake:1");
+    expect((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes?.["boot-recover-kulo-wake:1"]?.status).toBe("dispatched");
   });
 });

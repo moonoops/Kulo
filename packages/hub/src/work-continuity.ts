@@ -1,4 +1,3 @@
-import path from "node:path";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { EntryId, Harness, Tx } from "@earendil-works/pi-durable";
 import type { AssistantQuietHours, AssistantWatchRule, IdentitySaved, IdentityVersion, OngoingTaskAction, TicketRecord } from "@kulo/protocol";
@@ -7,13 +6,12 @@ import { AssistantDoc, ensureAssistantState, isAssistantAppActive, recordWatchRu
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot,
-  isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext, type KuloIdentityFiles,
+  evaluateProactivePreferencesText, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles,
   type ProactivePreferenceCandidate, type ProactivePreferenceEvaluation,
 } from "./identity-files.js";
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
-import { findMatchingForgottenTerm, relationshipForModel } from "./personality.js";
+import { findMatchingForgottenTerm } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch,
   ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
@@ -23,7 +21,6 @@ import {
   canInspectScheduleTarget, evaluateCrossAgentWorkAuthority,
   type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
 } from "./schedule-authority.js";
-import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import { isTicketUnfinished, KuloStateDoc } from "./state.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 import {
@@ -38,7 +35,9 @@ import {
   type QueryAuthorizedAgendaOptions, type RecordDecisionBasisInput, type RecordWorkCommitmentInput,
   type ScheduleCheckBackInput, type WorkCommitmentRecord, type WorkCommitmentStatus,
 } from "./work-continuity-doc.js";
-import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
+import {
+  ensureWorkHandoffState, getWorkAuthorityGrantInTx, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type WorkHandoffDurableState,
+} from "./work-handoff.js";
 export * from "./work-continuity-doc.js";
 
 const PUB_REF_RE = /^pub:([1-9]\d*):([1-9]\d*)$/;
@@ -224,23 +223,6 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
     }
   }
   return out;
-}
-
-async function resolveProactivePreferencesTextInTx(
-  tx: Tx, opts?: { explicitText?: string; ledgerDbPath?: string; projectId?: string | null },
-): Promise<{ text: string; revision: number }> {
-  const [continuity, settings, personal] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloSettingsDoc), tx.doc(PersonalityDoc)]);
-  ensureWorkContinuityState(continuity);
-  let raw = opts?.explicitText;
-  if (raw === undefined) {
-    const defDir = opts?.ledgerDbPath ? path.join(path.dirname(opts.ledgerDbPath), "identity") : "";
-    const dir = settings?.identity ? resolveEffectiveIdentityDir(settings, defDir) : defDir;
-    const diskDoc = dir ? readIdentityContext(dir).find((d) => d.file === PROACTIVE_PREFERENCES_FILE) : undefined;
-    const candidate = diskDoc?.text ?? (dir ? getLatestProactivePreferencesDirectorySnapshot(dir)?.content : undefined) ?? continuity.proactivePreferencesSnapshot ?? "";
-    raw = isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, candidate) ? "" : candidate;
-  }
-  const filtered = raw ? relationshipForModel(raw, forgottenForScope(personal, opts?.projectId)).trim() : "";
-  return { text: filtered, revision: continuity.proactivePreferencesRevision ?? 0 };
 }
 
 export const bumpProactivePreferencesRevisionInTx = async (tx: Tx, snapshotText?: string): Promise<number> =>

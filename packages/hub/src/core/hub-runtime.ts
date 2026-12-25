@@ -319,6 +319,12 @@ export class HubRuntime {
     r.watchdog.untrack(tid);
     await r.ext.runHealth.onTicketSettled(tid);
     await r.ticketControl.settleStaleTicketConfirmations(tid);
+    if (!r.closed && r.checkBackRuntime) {
+      const tk = (await this.harness.snapshot(S.KuloStateDoc, BG))?.tickets?.[tid];
+      if (tk && (tk.status === "ready" || tk.latestReport?.state === "ready")) {
+        await r.checkBackRuntime.onGoalWorkerSettled({ ticketId: tid, summary: tk.latestReport?.summary }, BG).catch(() => {});
+      }
+    }
   }
   _onExternalTelemetry(telemetry: ExternalTicketTelemetry) {
     if (this._rt.closed) return;

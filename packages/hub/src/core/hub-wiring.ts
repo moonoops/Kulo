@@ -9,6 +9,7 @@ import { assertWorkspaceVoiceEnabled } from "../workspace-system-agents.js";
 import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-engine.js";
 import { AssistantDoc } from "../assistant-state.js";
+import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { KuloCapabilities } from "../capabilities.js";
 import type { AcpMainBrainRelayDispatch } from "../chat-control.js";
 import { chatProjectScope } from "../chat-project-scope.js";
@@ -75,6 +76,7 @@ import { persistVoiceFact } from "../voice-facts.js";
 import { conversationAcceptsVoiceImage, delegateVoiceRequest } from "../voice-delegation.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createHubAssistantAssembly } from "./hub-assistant-wiring.js";
+import type { ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
 import { createHubCapabilityAssembly, type HubCapabilityAssembly } from "./hub-capabilities-wiring.js";
 import { handleExternalAgentPermission } from "./hub-confirmations.js";
@@ -106,6 +108,8 @@ export interface HubInternals {
   clusterHostContext?: { localNodeId: string; legacyLocalNodeId?: string };
   handoverBarrierActive: boolean; handoverBarrierTimer: ReturnType<typeof setTimeout> | null;
   runtimeGates: HubRuntimeGates; closeHealthBridge: () => Promise<void>;
+  checkBackRuntime: CheckBackRuntime;
+  reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
   androidNotifications: KuloAndroidNotifications;
   capAssembly?: HubCapabilityAssembly;
   watchdog: HubWatchdog; failureRecovery: HubFailureRecovery; projection: HubMessageProjection;
@@ -218,7 +222,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, closeHealthBridge,
   } = createHubAssistantAssembly({
     rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit, hasNotificationListeners,
     lazy: {
@@ -713,10 +717,14 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     isRelayPending: (cid, id) => mainBrain.runner.isRelayPending(cid, id),
     suppressWake: (id) => assistantProactiveWake.markWakeNotified(id),
     abortRelay: (cid, id) => mainBrain.runner.abortRelay(cid, id),
-    changed: async () => { runtimeGates.resumeIfNotRecovering(); await rt._broadcastTickets(BG); },
+    changed: async () => {
+      runtimeGates.resumeIfNotRecovering();
+      await checkBackRuntime.onScheduleChanged(BG).catch(() => {});
+      await rt._broadcastTickets(BG);
+    },
   });
   Object.assign(_rt, {
-    runtimeGates, closeHealthBridge, androidNotifications, capAssembly, watchdog, failureRecovery,
+    runtimeGates, closeHealthBridge, checkBackRuntime, reconcileOwnerWakes, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
     externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst),

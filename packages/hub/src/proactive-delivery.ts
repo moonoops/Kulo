@@ -667,11 +667,13 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
 ): Promise<number> {
   const removedEvents = new Set(input.eventIds ?? []), removedSits = input.situationIds ?? new Set<string>();
   if (!removedEvents.size && !removedSits.size) return 0;
-  const doc = await tx.doc(ProactiveDeliveryDoc);
-  ensureProactiveDeliveryState(doc);
+  const [doc, continuityDoc] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc)]);
+  ensureProactiveDeliveryState(doc); ensureWorkContinuityState(continuityDoc);
   let cancelled = 0;
+  const cancelledKeys = new Set<string>();
   for (const rec of Object.values(doc.records)) {
     if (!rec.sourceEventIds?.some((id) => removedEvents.has(id)) && !removedSits.has(rec.situationId)) continue;
+    cancelledKeys.add(rec.key);
     Object.assign(rec, {
       reviewOutcome: "cancelled" as const, disposition: "record" as const, deliveryStatus: "none" as const,
       outcomeReason: "source_event_deleted", title: "[已删除]", summary: "", wakeSettledAt: input.now, updatedAt: Math.max(rec.updatedAt, input.now),
@@ -686,6 +688,19 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
     }
     cancelled++;
   }
+  let commitmentDirty = false;
+  for (const c of Object.values(continuityDoc.commitments)) {
+    const matchesDelivery = Boolean(c.deliveryRecordKey && cancelledKeys.has(c.deliveryRecordKey));
+    const matchesEvidence = removedEvents.size > 0 && c.evidenceRefs.some((ref) => removedEvents.has(ref));
+    if (!matchesDelivery && !matchesEvidence) continue;
+    if (c.status !== "fulfilled") c.status = "cancelled";
+    c.summary = "[已删除]";
+    c.evidenceRefs = c.status === "cancelled" ? [] : c.evidenceRefs.filter((ref) => !removedEvents.has(ref));
+    c.updatedAt = Math.max(c.updatedAt, input.now);
+    commitmentDirty = true;
+    cancelled++;
+  }
+  if (commitmentDirty) continuityDoc.revision++;
   return cancelled;
 }
 

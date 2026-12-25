@@ -366,6 +366,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
     hub.appleHealth.start(asst?.appleHealth, asst?.appleHealthExt), hub.mainCheckins.reconcile(ctx),
+    rt.checkBackRuntime.start(ctx), rt.reconcileOwnerWakes(ctx),
     reconcileDispatchedConfirmations(hub, ctx), rt.failureRecovery.startLegacyRecovery(ctx),
     hub.mediaJobs.start(), hub.personality.start(),
   ]);
@@ -414,7 +415,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   if (rt.uploadCleanupTimer) clearInterval(rt.uploadCleanupTimer);
   rt.uploadCleanupTimer = null;
   const closeables: Array<{ close: () => unknown } | undefined> = [
-    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, hub.appleHealth,
+    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, rt.checkBackRuntime, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
     rt.androidNotifications, hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
