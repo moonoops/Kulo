@@ -26,6 +26,7 @@ import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src
 import { executeApprovedHostAction as execApproved } from "../packages/hub/src/hub-host-actions.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
+import { askUserForTicket } from "../packages/hub/src/core/hub-confirmations.js";
 import { KuloUiCards } from "../packages/hub/src/ui-cards.js";
 import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
 import {
@@ -747,5 +748,151 @@ describe("Host action authority, settlement & routing", () => {
         localEnvId: "local", pickDefaultEnvId: () => "local", sourceDeviceId, currentText, ...over,
       }), exp);
     }
+  });
+
+  it("seals R4-18 cardless wait identity (showCard: false) and monotonic cardRevision + cardInstanceId CAS across re-mounts", async () => {
+    const fx = await createHubFixture({
+      enableLocalEnv: true,
+      config: { roles: mockExtRoles() },
+      orchestrator: "ok",
+    });
+    const h = fx.hub;
+    const rootCid = Number(h.rootConversation.id);
+
+    // --- 1. Card A followed by cardless Wait B (`showCard: false`) in SAME `runEpoch = 1` -> clicking Stop on Card A MUST throw 409 and leave ticket `waiting/1`! ---
+    await seedKuloTicket(h, "local", "T-R7-WAIT", {
+      title: "Cardless Wait Isolation", workspaceDir: fx.localEnvRoot, workerConversationId: 981,
+      originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+      waiting: { reason: "user", since: 1, detail: "init" },
+    });
+    const askA = await askUserForTicket(h as never, {
+      ticketId: "T-R7-WAIT",
+      question: "Question A: stop or continue?",
+      options: [
+        { id: "go_a", label: "Continue A", tone: "primary" },
+        { id: "stop_a", label: "Stop A", tone: "danger", action: "stop" },
+      ],
+      showCard: true,
+    }, { conversationId: rootCid, callId: "call-r7-wait-a" }, ctx);
+    expect(askA.cardId).toBeTruthy();
+    expect(askA.requestId).toBeTruthy();
+
+    // Second wait B in the SAME `runEpoch = 1` with `showCard: false`:
+    const askB = await askUserForTicket(h as never, {
+      ticketId: "T-R7-WAIT",
+      question: "Question B (cardless): choose migration mode?",
+      showCard: false,
+    }, { conversationId: rootCid, callId: "call-r7-wait-b" }, ctx);
+    expect(askB.cardId).toBeUndefined();
+    expect(askB.requestId).toBeTruthy();
+    expect(askB.requestId).not.toBe(askA.requestId);
+    const tkBeforeStopA = (await tkt(h, "T-R7-WAIT"))!;
+    expect(tkBeforeStopA.runEpoch).toBe(1);
+    expect(tkBeforeStopA.status).toBe("waiting");
+    expect(tkBeforeStopA.waiting?.requestId).toBe(askB.requestId);
+    expect(tkBeforeStopA.waiting?.cardId).toBeUndefined();
+
+    const cardA = (await h.uiCards.get(askA.cardId!))!;
+    const stopBtnA = cardA.actions.find((a) => a.label === "Stop A")!;
+    await failCode(
+      h.submitUiAction({ cardId: cardA.cardId, revision: cardA.revision, actionId: stopBtnA.id, values: {}, commandId: "cmd-r7-stop-stale-a" }),
+      "ticket_authority_changed",
+      { status: 409 },
+    );
+    const tkAfterStopA = (await tkt(h, "T-R7-WAIT"))!;
+    expect(tkAfterStopA.status).toBe("waiting");
+    expect(tkAfterStopA.runEpoch).toBe(1);
+    expect(tkAfterStopA.waiting?.detail).toBe("Question B (cardless): choose migration mode?");
+    expect(tkAfterStopA.waiting?.requestId).toBe(askB.requestId);
+
+    // Even if an external transition left `waiting.requestId` missing (`undefined`), `directStop` on another old card MUST still fail closed (409):
+    const askA2 = await askUserForTicket(h as never, {
+      ticketId: "T-R7-WAIT",
+      question: "Question A2",
+      options: [{ id: "stop_a2", label: "Stop A2", tone: "danger", action: "stop" }],
+      showCard: true,
+    }, { conversationId: rootCid, callId: "call-r7-wait-a2" }, ctx);
+    await h.harness.commit(async (tx) => {
+      const live = (await tx.doc(KuloStateDoc)).tickets["T-R7-WAIT"]!;
+      live.waiting = { reason: "user", since: Date.now(), detail: "Synthetic requestId-less wait" };
+    }, ctx);
+    const cardA2 = (await h.uiCards.get(askA2.cardId!))!;
+    const stopBtnA2 = cardA2.actions.find((a) => a.label === "Stop A2")!;
+    await failCode(
+      h.submitUiAction({ cardId: cardA2.cardId, revision: cardA2.revision, actionId: stopBtnA2.id, values: {}, commandId: "cmd-r7-stop-missing-reqid" }),
+      "ticket_authority_changed",
+      { status: 409 },
+    );
+    expect((await tkt(h, "T-R7-WAIT"))?.status).toBe("waiting");
+    expect((await tkt(h, "T-R7-WAIT"))?.runEpoch).toBe(1);
+
+    // --- 2. Re-mounted Card B on SAME `requestId` -> monotonic `cardRevision > 1`, unique `cardInstanceId`, and old Card A `markPreDispatchRejected` CAS isolation ---
+    const fpRemount = ticketDecisionFingerprint({
+      ticketId: "T-R7-WAIT", runEpoch: 1, question: "Remountable question?",
+      options: [{ id: "yes", label: "Yes", tone: "primary" }, { id: "no", label: "No", tone: "danger", action: "stop" }],
+    });
+    const builtRemount = buildTicketDecisionCard({
+      title: "Remount Test", question: "Remountable question?",
+      options: [{ id: "yes", label: "Yes", tone: "primary" }, { id: "no", label: "No", tone: "danger", action: "stop" }],
+    });
+    const mount1 = await h.actionConfirmations.ensurePendingCard({
+      conversationId: rootCid, topicId: "root", ticketId: "T-R7-WAIT", callId: "call-r7-remount-1",
+      kind: "ticket_decision", fingerprint: fpRemount, cardInput: builtRemount.input, logicalIds: builtRemount.logicalIds,
+      payload: {
+        kind: "ticket_decision", ticketId: "T-R7-WAIT", runEpoch: 1, question: "Remountable question?",
+        options: [{ id: "yes", label: "Yes", tone: "primary" }, { id: "no", label: "No", tone: "danger", action: "stop" }],
+      },
+    }, ctx);
+    expect(mount1.card?.revision).toBe(1);
+    expect(mount1.confirmation.cardRevision).toBe(1);
+    expect(mount1.confirmation.cardInstanceId).toBeTruthy();
+
+    // Escalate via manual instruction -> transitions same `requestId` to `pending_orchestrator`, then re-mount Card B on the SAME `requestId`:
+    await h.harness.commit(async (tx) => {
+      await h.actionConfirmations.resolveManualByIdInTx(tx, mount1.confirmation.id, "Need updated context");
+      if (mount1.card) await h.uiCards.settleInTx(tx, mount1.card.cardId, { status: "submitted", resultSummary: "已提交补充说明" });
+    }, ctx);
+    const mount2 = await h.actionConfirmations.ensurePendingCard({
+      conversationId: rootCid, topicId: "root", ticketId: "T-R7-WAIT", callId: "call-r7-remount-2",
+      kind: "ticket_decision", fingerprint: fpRemount, cardInput: builtRemount.input, logicalIds: builtRemount.logicalIds,
+      payload: {
+        kind: "ticket_decision", ticketId: "T-R7-WAIT", runEpoch: 1, question: "Remountable question?",
+        options: [{ id: "yes", label: "Yes", tone: "primary" }, { id: "no", label: "No", tone: "danger", action: "stop" }],
+      },
+    }, ctx);
+    expect(mount2.confirmation.id).toBe(mount1.confirmation.id);
+    expect(mount2.card?.cardId).not.toBe(mount1.card?.cardId);
+    expect(mount2.confirmation.cardInstanceId).toBeTruthy();
+    expect(mount2.confirmation.cardInstanceId).not.toBe(mount1.confirmation.cardInstanceId);
+    expect(mount2.card!.revision).toBeGreaterThan(1);
+    expect(mount2.confirmation.cardRevision).toBe(mount2.card!.revision);
+
+    // Old Card A's `markPreDispatchRejected` (whether passing `{ expectedCardRevision: 1 }`, stale `cardId`/`cardInstanceId`, old `cardId`, or bare `requestId`) MUST NEVER touch Card B!
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount1.confirmation.id, "stale-rev-1", ctx, {
+      expectedCardRevision: 1,
+    })).toBe(false);
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount1.confirmation.id, "stale-instance-a", ctx, {
+      requestId: mount1.confirmation.id,
+      cardId: mount1.card!.cardId,
+      expectedCardRevision: mount2.card!.revision,
+      expectedCardInstanceId: mount1.confirmation.cardInstanceId,
+    })).toBe(false);
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount1.card!.cardId, "stale-card-id", ctx)).toBe(false);
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount1.confirmation.id, "missing-cas", ctx)).toBe(false);
+
+    expect((await h.uiCards.get(mount2.card!.cardId))?.status).toBe("ready");
+    expect((await h.actionConfirmations.getById(mount2.confirmation.id, ctx))?.status).toBe("pending");
+
+    // Exact CAS matching Card B succeeds:
+    expect(await h.actionConfirmations.markPreDispatchRejected(mount2.confirmation.id, "valid-b-reject", ctx, {
+      requestId: mount2.confirmation.id,
+      cardId: mount2.card!.cardId,
+      expectedCardRevision: mount2.card!.revision,
+      expectedCardInstanceId: mount2.confirmation.cardInstanceId,
+    })).toBe(true);
+    expect((await h.uiCards.get(mount2.card!.cardId))?.status).toBe("cancelled");
+    expect(await h.actionConfirmations.getById(mount2.confirmation.id, ctx)).toMatchObject({
+      status: "denied", executed: false, effect: "failed_pre_dispatch",
+    });
   });
 });

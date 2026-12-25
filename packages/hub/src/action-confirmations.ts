@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type {
@@ -6,6 +7,7 @@ import type {
 } from "@kulo/protocol";
 import { cloneDoc as clone, sha256 } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
+import { KuloStateDoc } from "./state.js";
 import type { TicketControlCasSnapshot } from "./ticket-review.js";
 import { UiCardsDoc, type KuloUiCards } from "./ui-cards.js";
 
@@ -341,8 +343,16 @@ export type ActionConfirmationPayload =
   | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[]; expectedControl?: TicketControlCasSnapshot }
   | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: ComputerUseTool; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };
 
+export interface ActionConfirmationCardCas {
+  requestId?: string;
+  cardId?: string;
+  expectedCardRevision?: number;
+  expectedCardInstanceId?: string;
+}
+
 export interface PendingActionConfirmation {
-  id: string; cardId?: string; conversationId: number; kind: ActionConfirmationKind; fingerprint: string;
+  id: string; cardId?: string; cardInstanceId?: string; cardRevision?: number; cardRevisionHighWater?: number; cardMountSeq?: number;
+  conversationId: number; kind: ActionConfirmationKind; fingerprint: string;
   status: "pending_orchestrator" | "pending" | "approved" | "denied"; actionMap: Record<string, string>;
   createdAt: number; resolvedAt?: number; selectedChoiceId?: string; manualInstruction?: string;
   executed?: boolean; effect?: ActionEffectState; dispatchedAt?: number; lastError?: string;
@@ -363,7 +373,9 @@ const cloneOpt = <T>(v: T | undefined) => (v ? clone(v) : undefined);
 const scopeKey = (cid: number, kind: ActionConfirmationKind, fp: string) => `${cid}:${kind}:${fp}`;
 const isPending = (s: PendingActionConfirmation["status"]) => s === "pending_orchestrator" || s === "pending";
 const makeId = (cid: number, kind: ActionConfirmationKind, fp: string, prev?: PendingActionConfirmation) =>
-  `cfm_${hashConfirmationValue([cid, kind, fp, prev ? kind === "staged_apply" ? prev.id : (prev.resolvedAt ?? Date.now()) : 0]).slice(0, 24)}`;
+  `cfm_${hashConfirmationValue([cid, kind, fp, prev ? [prev.id, prev.resolvedAt ?? Date.now(), randomUUID()] : 0]).slice(0, 24)}`;
+const mintCardInstanceId = (requestId: string, mountSeq: number): string =>
+  `ci_${hashConfirmationValue([requestId, mountSeq, randomUUID()]).slice(0, 24)}`;
 export const effectiveConfirmationEffect = (r: Readonly<PendingActionConfirmation>): ActionEffectState =>
   r.effect ?? (r.executed ? "confirmed" : "none");
 
@@ -393,11 +405,25 @@ function* iterRecords(doc: ActionConfirmationsState | undefined) {
 }
 
 /** Atomically marks a card-bound confirmation as denied + executed inside an existing durable tx. */
-export async function resolveCardConfirmationDeniedInTx(tx: Tx, cardId: string, actionId: string): Promise<PendingActionConfirmation | undefined> {
+export async function resolveCardConfirmationDeniedInTx(
+  tx: Tx, cardId: string, actionId: string, cas?: ActionConfirmationCardCas,
+): Promise<PendingActionConfirmation | undefined> {
   const doc = await tx.doc(ActionConfirmationsDoc);
   const hit = pendingCardAction(doc, cardId, actionId);
   if (!hit || hit.record.executed || (hit.record.effect !== undefined && hit.record.effect !== "none")) return undefined;
-  Object.assign(hit.record, { status: "denied", selectedChoiceId: hit.logical, resolvedAt: Date.now(), executed: true, effect: "confirmed" });
+  const liveById = doc.byId?.[hit.record.id];
+  if (liveById && (liveById.status !== "pending" || liveById.cardId !== cardId || liveById.cardInstanceId !== hit.record.cardInstanceId)) {
+    return undefined;
+  }
+  if (cas?.requestId !== undefined && hit.record.id !== cas.requestId) return undefined;
+  if (cas?.cardId !== undefined && hit.record.cardId !== cas.cardId) return undefined;
+  if (cas?.expectedCardRevision !== undefined && hit.record.cardRevision !== undefined && hit.record.cardRevision !== cas.expectedCardRevision) return undefined;
+  if (cas?.expectedCardInstanceId !== undefined && hit.record.cardInstanceId !== cas.expectedCardInstanceId) return undefined;
+  const nextRev = (hit.record.cardRevision ?? 1) + 1;
+  Object.assign(hit.record, {
+    status: "denied", selectedChoiceId: hit.logical, resolvedAt: Date.now(), executed: true,
+    effect: "confirmed", cardRevision: nextRev, cardRevisionHighWater: Math.max(hit.record.cardRevisionHighWater ?? 0, nextRev),
+  });
   writeRecord(doc, hit.record);
   return clone(hit.record);
 }
@@ -431,7 +457,7 @@ export class KuloActionConfirmations {
   }
   async #showMappedCard(
     cardInput: UiCardInput, logicalIds: readonly string[],
-    source: { conversationId: number; callId: string; toolCallId: string; topicId?: string; ticketId?: string },
+    source: { conversationId: number; callId: string; toolCallId: string; topicId?: string; ticketId?: string; initialRevision?: number },
     register?: (tx: Tx, card: UiCardSnapshot, actionMap: Record<string, string>) => Promise<void>,
   ) {
     const map = (card: UiCardSnapshot) => Object.fromEntries(card.actions.flatMap((a, i) => (logicalIds[i] !== undefined ? [[a.id, logicalIds[i]!]] : [])));
@@ -464,7 +490,8 @@ export class KuloActionConfirmations {
     const record: PendingActionConfirmation = {
       id: makeId(params.conversationId, params.kind, params.fingerprint, existing),
       conversationId: params.conversationId, kind: params.kind, fingerprint: params.fingerprint,
-      status: "pending_orchestrator", actionMap: {}, createdAt: Date.now(), payload: clone(params.payload),
+      status: "pending_orchestrator", actionMap: {}, createdAt: Date.now(),
+      cardRevisionHighWater: 0, cardMountSeq: 0, payload: clone(params.payload),
     };
     await this.#saveNew(record, ctx);
     return clone(record);
@@ -479,19 +506,39 @@ export class KuloActionConfirmations {
     if (!existing) throw new Error("未找到对应的待处理请求。");
     if (existing.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
     if (existing.status !== "pending_orchestrator") throw new Error("该权限请求已经处理完成。");
-    const { card, actionMap } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
-      conversationId: existing.conversationId, callId: `confirm:${existing.id}:${params.callId}`,
-      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId,
-    });
-    const updated = await this.#mutate<PendingActionConfirmation | undefined>(existing.id, (live, doc) => {
-      if (live.status !== "pending_orchestrator") return undefined;
-      Object.assign(live, { cardId: card.cardId, actionMap, status: "pending", manualInstruction: undefined });
+    const nextMountSeq = (existing.cardMountSeq ?? 0) + 1;
+    const nextCardRevision = Math.max(existing.cardRevisionHighWater ?? 0, existing.cardRevision ?? 0, (existing.cardMountSeq ?? 0) > 0 ? 1 : 0) + 1;
+    const cardInstanceId = mintCardInstanceId(existing.id, nextMountSeq);
+    const uiCallId = nextMountSeq > 1 ? `confirm:${existing.id}:${params.callId}:m${nextMountSeq}` : `confirm:${existing.id}:${params.callId}`;
+    let committedInTx = false;
+    const { card } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
+      conversationId: existing.conversationId, callId: uiCallId,
+      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId, initialRevision: nextCardRevision,
+    }, async (tx, snapshot, actionMap) => {
+      const doc = await tx.doc(ActionConfirmationsDoc);
+      const live = findRecord(doc, existing.id);
+      if (!live || live.status !== "pending_orchestrator") return;
+      Object.assign(live, {
+        cardId: snapshot.cardId, cardInstanceId, cardRevision: snapshot.revision,
+        cardRevisionHighWater: Math.max(live.cardRevisionHighWater ?? 0, snapshot.revision),
+        cardMountSeq: nextMountSeq, actionMap, status: "pending", manualInstruction: undefined,
+      });
+      writeRecord(doc, live);
       doc.byScopeFingerprint[scopeKey(live.conversationId, live.kind, live.fingerprint)] = live.id;
-      return clone(live);
-    }, undefined, ctx);
-    if (updated) return { confirmation: updated, card };
+      const tId = params.ticketId ?? ("ticketId" in live.payload ? live.payload.ticketId : undefined);
+      if (tId && !tId.startsWith("chat:")) {
+        const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
+        if (tk && tk.status === "waiting" && tk.waiting && (!tk.waiting.requestId || tk.waiting.requestId === live.id)) {
+          tk.waiting.requestId = live.id;
+          tk.waiting.cardId = snapshot.cardId;
+        }
+      }
+      committedInTx = true;
+    });
+    const updated = await this.getById(existing.id, ctx);
+    if (committedInTx && updated?.cardId === card.cardId) return { confirmation: updated, card };
     await this.#uiCards.settle(card.cardId, { status: "cancelled", resultSummary: "请求已被其他操作处理" });
-    return { confirmation: (await this.getById(existing.id, ctx)) ?? existing, card: await this.#uiCards.get(card.cardId) };
+    return { confirmation: updated ?? existing, card: await this.#uiCards.get(card.cardId) };
   }
 
   async ensurePendingCard(params: {
@@ -503,47 +550,63 @@ export class KuloActionConfirmations {
     if (existing?.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
     if (existing?.status === "pending_orchestrator") return this.attachCardToRequest(existing.id, params, ctx);
     const id = makeId(params.conversationId, params.kind, params.fingerprint, existing);
-    const make = (cardId: string, actionMap: Record<string, string>): PendingActionConfirmation => ({
-      id, cardId, conversationId: params.conversationId, kind: params.kind,
+    const cardInstanceId = mintCardInstanceId(id, 1);
+    const make = (cardId: string, cardRevision: number, actionMap: Record<string, string>): PendingActionConfirmation => ({
+      id, cardId, cardInstanceId, cardRevision, cardRevisionHighWater: cardRevision, cardMountSeq: 1,
+      conversationId: params.conversationId, kind: params.kind,
       fingerprint: params.fingerprint, status: "pending", actionMap, createdAt: Date.now(), payload: clone(params.payload),
     });
     const bind = params.bindInTx;
-    const { card, actionMap } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
+    const { card } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
       conversationId: params.conversationId, callId: `confirm:${id}`,
-      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId,
-    }, bind && (async (tx, snapshot, map) => {
-      // Do not expose a clickable card before its version and action map are durable.
-      const record = make(snapshot.cardId, map);
-      await bind(tx, record);
+      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId, initialRevision: 1,
+    }, async (tx, snapshot, map) => {
+      // Do not expose a clickable card before its version, instance ID, and action map are durable.
+      const record = make(snapshot.cardId, snapshot.revision, map);
+      if (bind) await bind(tx, record);
       const doc = await tx.doc(ActionConfirmationsDoc);
       writeRecord(doc, record);
       doc.byScopeFingerprint[scopeKey(record.conversationId, record.kind, record.fingerprint)] = record.id;
-    }));
-    if (bind) {
-      const confirmation = await this.getById(id, ctx);
-      if (!confirmation || confirmation.cardId !== card.cardId) throw new Error("无法核对卡片对应的确认请求。");
-      return { confirmation, card };
-    }
-    const record = make(card.cardId, actionMap);
-    await this.#saveNew(record, ctx);
-    return { confirmation: record, card };
+      const tId = params.ticketId ?? ("ticketId" in record.payload ? record.payload.ticketId : undefined);
+      if (tId && !tId.startsWith("chat:") && (record.kind === "ticket_decision" || record.kind === "computer_handoff")) {
+        const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
+        if (tk && tk.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
+          tk.waiting.requestId = record.id;
+          tk.waiting.cardId = snapshot.cardId;
+        }
+      }
+    });
+    const confirmation = await this.getById(id, ctx);
+    if (!confirmation || confirmation.cardId !== card.cardId) throw new Error("无法核对卡片对应的确认请求。");
+    return { confirmation, card };
   }
 
   async resolveFromUiSubmitInTx(
     tx: Tx, cardId: string, actionId: string, values?: UiValues, opts?: { markExecuted?: boolean },
   ): Promise<PendingActionConfirmation | undefined> {
-    const doc = await tx.doc(ActionConfirmationsDoc);
+    const [doc, uiDoc] = await Promise.all([tx.doc(ActionConfirmationsDoc), tx.doc(UiCardsDoc)]);
     const hit = pendingCardAction(doc, cardId, actionId);
     if (!hit) return undefined;
     const { record, logical } = hit;
+    const liveById = doc.byId?.[record.id];
+    if (liveById && (liveById.status !== "pending" || liveById.cardId !== cardId || liveById.cardInstanceId !== record.cardInstanceId)) {
+      return undefined;
+    }
+    const uiRev = uiDoc.cards?.[cardId]?.revision ?? record.cardRevision ?? 1;
+    const settledRev = Math.max(record.cardRevisionHighWater ?? 0, uiRev + 1);
     const now = Date.now();
     if (logical === "manual") {
       const manualInstruction = typeof values?.instruction === "string" ? values.instruction.trim() : "";
       const base = clone(record);
-      doc.byCardId[cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
-      const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
-      delete live.cardId;
-      delete live.resolvedAt;
+      doc.byCardId[cardId] = {
+        ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction,
+        executed: true, cardRevision: settledRev, cardRevisionHighWater: settledRev,
+      } as PendingActionConfirmation & JsonObject;
+      const live: PendingActionConfirmation = {
+        ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction,
+        executed: false, cardRevisionHighWater: settledRev, cardMountSeq: Math.max(1, record.cardMountSeq ?? 1),
+      };
+      delete live.cardId; delete live.cardInstanceId; delete live.cardRevision; delete live.resolvedAt;
       if (!doc.byId) doc.byId = {};
       doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
       return clone(live);
@@ -552,7 +615,7 @@ export class KuloActionConfirmations {
     const status = record.kind === "external_permission" ? "approved"
       : record.kind === "ticket_decision" ? (stopDecision ? "denied" : "approved") : (logical === "confirm" ? "approved" : "denied");
     Object.assign(record, {
-      resolvedAt: now, selectedChoiceId: logical, status,
+      resolvedAt: now, selectedChoiceId: logical, status, cardRevision: settledRev, cardRevisionHighWater: settledRev,
       ...(opts?.markExecuted ? { executed: true, effect: "confirmed" as const } : {}),
     });
     writeRecord(doc, record);
@@ -560,20 +623,27 @@ export class KuloActionConfirmations {
   }
 
   async resolveManualByIdInTx(tx: Tx, idOrCardId: string, manualInstruction: string): Promise<PendingActionConfirmation | undefined> {
-    const doc = await tx.doc(ActionConfirmationsDoc);
+    const [doc, uiDoc] = await Promise.all([tx.doc(ActionConfirmationsDoc), tx.doc(UiCardsDoc)]);
     const record = findRecord(doc, idOrCardId);
     if (!record || !isPending(record.status)) return undefined;
     if (record.cardId && record.status === "pending") {
       const manualAct = Object.entries(record.actionMap).find(([, v]) => v === "manual")?.[0];
       if (manualAct) return this.resolveFromUiSubmitInTx(tx, record.cardId, manualAct, { instruction: manualInstruction });
     }
+    const uiRev = (record.cardId ? uiDoc.cards?.[record.cardId]?.revision : undefined) ?? record.cardRevision ?? 0;
+    const settledRev = Math.max(record.cardRevisionHighWater ?? 0, uiRev > 0 ? uiRev + 1 : 0);
     const now = Date.now(), base = clone(record);
     if (record.cardId) {
-      doc.byCardId[record.cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
+      doc.byCardId[record.cardId] = {
+        ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction,
+        executed: true, cardRevision: settledRev || undefined, cardRevisionHighWater: settledRev,
+      } as PendingActionConfirmation & JsonObject;
     }
-    const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
-    delete live.cardId;
-    delete live.resolvedAt;
+    const live: PendingActionConfirmation = {
+      ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction,
+      executed: false, cardRevisionHighWater: settledRev, cardMountSeq: record.cardMountSeq ?? (record.cardId ? 1 : 0),
+    };
+    delete live.cardId; delete live.cardInstanceId; delete live.cardRevision; delete live.resolvedAt;
     if (!doc.byId) doc.byId = {};
     doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
     return clone(live);
@@ -607,22 +677,40 @@ export class KuloActionConfirmations {
     idOrCardId: string,
     reason: string,
     ctx: Context = BACKGROUND_CONTEXT,
-    cas?: { expectedCardRevision?: number },
+    cas?: ActionConfirmationCardCas,
   ): Promise<boolean> {
     const clean = reason.slice(0, 400);
     const settledCard = await this.#commit(async (doc, tx) => {
-      const r = findRecord(doc, idOrCardId);
+      const byCard = doc.byCardId?.[idOrCardId];
+      const r = byCard ?? findRecord(doc, idOrCardId);
       if (!r || r.status !== "pending" || r.executed === true || (r.effect !== undefined && r.effect !== "none")) {
         return undefined;
       }
+      const liveById = doc.byId?.[r.id];
+      if (liveById && (liveById.status !== "pending" || liveById.cardId !== r.cardId || liveById.cardInstanceId !== r.cardInstanceId)) {
+        return undefined;
+      }
+      if (cas?.requestId !== undefined && r.id !== cas.requestId) return undefined;
+      if (cas?.cardId !== undefined && r.cardId !== cas.cardId) return undefined;
+      if (cas?.expectedCardInstanceId !== undefined && r.cardInstanceId !== cas.expectedCardInstanceId) return undefined;
       if (r.cardId) {
+        if (!byCard && (!cas || (cas.cardId === undefined && cas.expectedCardRevision === undefined && cas.expectedCardInstanceId === undefined))) {
+          return undefined;
+        }
+        if (cas?.expectedCardRevision !== undefined && r.cardRevision !== undefined && r.cardRevision !== cas.expectedCardRevision) {
+          return undefined;
+        }
         const uiDoc = await tx.doc(UiCardsDoc);
         const cur = uiDoc.cards?.[r.cardId];
         if (!cur || cur.status !== "ready" || (cas?.expectedCardRevision !== undefined && cur.revision !== cas.expectedCardRevision)) {
           return undefined;
         }
       }
-      Object.assign(r, { status: "denied", resolvedAt: Date.now(), executed: false, effect: "failed_pre_dispatch", lastError: clean });
+      const nextRev = (r.cardRevision ?? 1) + 1;
+      Object.assign(r, {
+        status: "denied", resolvedAt: Date.now(), executed: false, effect: "failed_pre_dispatch", lastError: clean,
+        ...(r.cardId ? { cardRevision: nextRev, cardRevisionHighWater: Math.max(r.cardRevisionHighWater ?? 0, nextRev) } : {}),
+      });
       writeRecord(doc, r);
       return r.cardId ? await this.#uiCards.settleInTx(tx, r.cardId, { status: "cancelled", resultSummary: clean }) : null;
     }, ctx);
@@ -718,3 +806,5 @@ export class KuloActionConfirmations {
     return this.markOutcome(idOrCardId, "confirmed", undefined, ctx);
   }
 }
+
+export { KuloActionConfirmations as ActionConfirmationService };

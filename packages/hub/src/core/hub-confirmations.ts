@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
@@ -294,7 +295,8 @@ export async function askUserForTicket(
     id: o.id.trim() || `opt_${i}`, label: redact(o.label.trim()).slice(0, 120), tone: o.tone,
     value: o.value?.trim() ? redact(o.value.trim()).slice(0, 400) : undefined, action: o.action === "stop" ? ("stop" as const) : undefined,
   })).filter((o) => o.label.length > 0);
-  let cardId: string | undefined, requestId: string | undefined;
+  const now = Date.now();
+  let cardId: string | undefined, requestId: string;
   if (params.showCard !== false) {
     const expectedControl = await rt.harness.commit(async (tx) => {
       const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
@@ -308,8 +310,9 @@ export async function askUserForTicket(
     }, ctx);
     cardId = c.cardId;
     requestId = c.id;
+  } else {
+    requestId = `cfm_wait_${AC.hashConfirmationValue([tk.id, tk.runEpoch, src.callId, now, randomUUID()]).slice(0, 24)}`;
   }
-  const now = Date.now();
   await rt.harness.commit(async (tx) => {
     const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
     if (!live || !isTicketUnfinished(live)) return;
@@ -339,6 +342,9 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
   const request = await rt.actionConfirmations.getByCardId(input.cardId);
+  const cardCas: AC.ActionConfirmationCardCas | undefined = request ? {
+    requestId: request.id, cardId: input.cardId, expectedCardRevision: input.revision, expectedCardInstanceId: request.cardInstanceId,
+  } : undefined;
   const rawDirectStop = resolveDirectStopCardTarget(request, input.actionId);
   const directStop = rawDirectStop && !rawDirectStop.ticketId.startsWith("chat:") ? rawDirectStop : undefined;
   if (!isOrchestratorConversation(cid, st)) {
@@ -377,7 +383,8 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
                 }
                 await assertTicketOperationInTx(tx, ticketId, undefined, p.kind === "ticket_decision" ? p.expectedControl : undefined);
                 if ((p.kind === "ticket_decision" || p.kind === "host_action" || p.kind === "computer_handoff")
-                    && (tk?.status !== "waiting" || tk.waiting?.requestId !== request.id)) {
+                    && (tk?.status !== "waiting" || !tk.waiting?.requestId || tk.waiting.requestId !== request.id
+                      || request.cardId !== input.cardId || (tk.waiting.cardId !== undefined && tk.waiting.cardId !== input.cardId))) {
                   throw new ProjectError(409, "ticket_authority_changed", "任务等待确认请求已变更，手动输入已失效。");
                 }
               }
@@ -404,7 +411,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         } catch (e) {
           if (!txCommitted && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
             const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或代次已变更，确认已失效。");
-            await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
+            await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, cardCas);
             warnSkip("Manual confirmation submission rejected", e);
           }
           throw e;
@@ -422,7 +429,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         if (receipt.deduplicated && curReq && !curReq.executed && (curReq.status === "pending" || curReq.status === "approved")) {
           await rt._rt.ticketControl.steerTicket({
             ticketId: p.ticketId, commandId: steerCmdId, text: steerText, decisionOptionId: logical,
-            expectedRunEpoch: p.runEpoch, expectedWaitingRequestId: request.id,
+            expectedRunEpoch: p.runEpoch, expectedWaitingRequestId: request.id, expectedWaitingCardId: input.cardId,
             ...(p.expectedControl ? { expectedControl: p.expectedControl } : {}),
             atomicUiCommit: async (tx) => {
               await rt.actionConfirmations.resolveProgrammaticallyInTx(tx, request.id, { status: "approved", selectedChoiceId: logical, markExecuted: true });
@@ -442,7 +449,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
           commitRunner: async (uiWork) => {
             await rt._rt.ticketControl.steerTicket({
               ticketId: p.ticketId, commandId: steerCmdId, text: steerText, decisionOptionId: logical,
-              expectedRunEpoch: p.runEpoch, expectedWaitingRequestId: request.id,
+              expectedRunEpoch: p.runEpoch, expectedWaitingRequestId: request.id, expectedWaitingCardId: input.cardId,
               ...(p.expectedControl ? { expectedControl: p.expectedControl } : {}),
               atomicUiCommit: async (tx) => {
                 uiOutcome = await uiWork(tx);
@@ -457,7 +464,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       } catch (e) {
         if (!txCommitted && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
           const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或代次已变更，确认已失效。");
-          await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
+          await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, cardCas);
           warnSkip("Ticket decision resume rejected", e);
         }
         throw e;
@@ -495,10 +502,21 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         directStop: true,
         beforeConversationSubmit: async (tx, ctx) => {
           const [acDoc, stDoc] = await Promise.all([tx.doc(AC.ActionConfirmationsDoc), tx.doc(KuloStateDoc)]);
-          const pend = acDoc.byCardId?.[ctx.card.cardId] ?? (request ? acDoc.byId?.[request.id] : undefined);
-          if (!pend || pend.status !== "pending" || pend.executed === true || (pend.effect !== undefined && pend.effect !== "none")) {
+          const pend = acDoc.byCardId?.[input.cardId];
+          const livePend = pend ? acDoc.byId?.[pend.id] : undefined;
+          const casMismatch = !pend || !livePend
+            || (request !== undefined && (pend.id !== request.id || livePend.id !== request.id))
+            || pend.cardId !== input.cardId || livePend.cardId !== input.cardId || ctx.card.cardId !== input.cardId
+            || (pend.cardRevision !== undefined && pend.cardRevision !== input.revision)
+            || (livePend.cardRevision !== undefined && livePend.cardRevision !== input.revision)
+            || (request?.cardInstanceId !== undefined && (pend.cardInstanceId !== request.cardInstanceId || livePend.cardInstanceId !== request.cardInstanceId));
+          if (casMismatch || pend.status !== "pending" || livePend.status !== "pending" || pend.executed === true || (pend.effect !== undefined && pend.effect !== "none")) {
             throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已结算或已失效。");
           }
+          const stopCas: AC.ActionConfirmationCardCas = {
+            requestId: pend.id, cardId: input.cardId, expectedCardRevision: input.revision,
+            expectedCardInstanceId: request?.cardInstanceId ?? pend.cardInstanceId,
+          };
           if (pend.payload.kind === "computer_handoff" && Date.now() >= pend.payload.expiresAt) {
             throw new ProjectError(409, "ticket_authority_changed", "人工接管确认卡片已过期。");
           }
@@ -517,25 +535,23 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
             await assertTicketControlCasInTx(tx, t, pend.payload.expectedControl);
           }
           if (canDirectStopTicket(t)) {
-            const hasNewerTicketConfirm = Object.values(acDoc.byId ?? {}).some(
-              (c) => "ticketId" in c.payload && c.payload.ticketId === ticketId && c.id !== pend.id && c.createdAt >= pend.createdAt,
-            );
             if (
               t.status !== "waiting"
-              || (t.waiting?.requestId !== undefined && t.waiting.requestId !== pend.id)
-              || (pend.cardId && t.waiting?.cardId && t.waiting.cardId !== pend.cardId)
-              || (t.waiting?.requestId === undefined && hasNewerTicketConfirm)
+              || !t.waiting?.requestId
+              || t.waiting.requestId !== pend.id
+              || pend.cardId !== input.cardId
+              || (t.waiting.cardId !== undefined && t.waiting.cardId !== input.cardId)
             ) {
               throw new ProjectError(409, "ticket_authority_changed", "任务等待确认请求已变更，旧确认卡片无法停止当前任务。");
             }
-            const resolvedDenied = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
+            const resolvedDenied = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id, stopCas);
             if (!resolvedDenied) {
               throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已被其他操作处理。");
             }
             admitted = await admitTicketStopInTx(tx, { ticketId, reason });
             return { resultSummary: "已停止任务", systemEffect: { kind: "ticket_stopped", ticketId, reason: admitted.stoppedReason } as JsonObject };
           }
-          const resolvedSettled = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
+          const resolvedSettled = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id, stopCas);
           if (!resolvedSettled) {
             throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已被其他操作处理。");
           }
@@ -563,7 +579,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
     } catch (e) {
       if (!txCommitted && request && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
         const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或等待请求已变更，确认已失效。");
-        await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
+        await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, cardCas);
         warnSkip("Direct stop confirmation submission rejected", e);
       }
       throw e;
