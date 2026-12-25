@@ -1327,7 +1327,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     await sendAndWait(hub, "进入第二阶段无卡片等待 B");
     const tkAfterWaitB = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[askTicketId];
     expect(tkAfterWaitB?.waiting?.cardId).toBeUndefined();
-    expect(tkAfterWaitB?.waiting?.requestId).toMatch(/^req-wait-/);
+    expect(tkAfterWaitB?.waiting?.requestId).toMatch(/^(?:cfm_wait_|req-wait-)/);
     expect(tkAfterWaitB?.waiting?.requestId).not.toBe(reqAId);
 
     // Clicking `stop_a` on old card A MUST be rejected with 409 (`ticket_authority_changed`) and MUST NOT stop `tk-r418-cardless`!

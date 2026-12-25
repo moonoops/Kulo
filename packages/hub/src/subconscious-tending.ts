@@ -3,7 +3,6 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { defineDoc, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { hasAuthorizedQuietExemptRecordedRule, isLiveWatchRuleQuietExemptAuthorized, ruleVersion } from "./assistant-send-lease.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, isSparkAppId, type AssistantDurableState } from "./assistant-state.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, getLatestProactivePreferencesDirectorySnapshot, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext } from "./identity-files.js";
@@ -11,7 +10,7 @@ import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry } from "./pe
 import { computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, type HandoffDisposition, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
-import { cloneContinuity as clone, continuityUid, ensureWorkContinuityState, isCommitmentOwed, isWithinQuietHours, redactContinuitySummary, resolveGoalInContinuityDoc, reviewDecisionBasisInTx, WorkContinuityDoc, type DecisionBasisRecord, type GoalRecord, type WorkCommitmentEpistemic, type WorkCommitmentRecord } from "./work-continuity.js";
+import { cloneContinuity as clone, continuityUid, ensureWorkContinuityState, hasAuthorizedQuietExemptRecordedRule, isCommitmentOwed, isLiveWatchRuleQuietExemptAuthorized, isWithinQuietHours, redactContinuitySummary, resolveGoalInContinuityDoc, reviewDecisionBasisInTx, ruleVersion, WorkContinuityDoc, type DecisionBasisRecord, type GoalRecord, type WorkCommitmentEpistemic, type WorkCommitmentRecord } from "./work-continuity.js";
 import { ensureWorkHandoffState, executeWorkHandoffInTx, isMaintenanceRecordDigested, WorkHandoffDoc, type ExecuteWorkHandoffResult } from "./work-handoff.js";
 
 export type SignalCoverage = "complete" | "partial" | "unavailable";

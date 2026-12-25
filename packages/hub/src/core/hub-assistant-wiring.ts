@@ -16,7 +16,7 @@ import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../
 import { CheckBackRuntime } from "../check-back-runtime.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { GoalConvergenceDoc } from "../goal-convergence.js";
-import { IdentityFilesError, type KuloIdentityFiles } from "../identity-files.js";
+import type { KuloIdentityFiles } from "../identity-files.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
 import { SparkMailService } from "../connectors/spark-mail-service.js";
@@ -38,8 +38,8 @@ import { isAssistantAvailable, resolveConversationAssistant } from "../topic-ass
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
 import {
-  commitProactivePreferencesOperationInTx, ensureWorkContinuityState,
-  isCompleteProactivePreferencesReceipt, WorkContinuityDoc,
+  ensureWorkContinuityState, lookupProactivePreferencesCommand,
+  reconcileProactivePreferencesPendingRecord, WorkContinuityDoc,
 } from "../work-continuity.js";
 import {
   ensureWorkHandoffState, executeWorkHandoff, lookupGrantAlias, MAX_MAINTENANCE_LOG,
@@ -257,58 +257,15 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   };
   const getProactivePreferencesText = () =>
     p.identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""), () => undefined);
-  const expandPrefsCommandKeys = (cmd?: string, idemp?: string, opId?: string): string[] => {
-    const raw = cmd?.trim();
-    const cmdAliases = raw ? [raw, raw.startsWith("webcmd:") ? raw.slice(7) : `webcmd:${raw}`] : [];
-    return [...new Set([...cmdAliases, ...(idemp?.trim() ? [idemp.trim()] : []), ...(opId?.trim() ? [`op:${opId.trim()}`, opId.trim()] : [])].filter(Boolean))];
-  };
   p.identityFiles.setProactivePreferencesRevisionReader(() =>
     harness.snapshot(WorkContinuityDoc, BG).then((s) => s?.proactivePreferencesRevision ?? 0, () => 0),
   );
   p.identityFiles.setProactivePreferencesPendingReconciler((rec) =>
-    harness.commit(async (tx) => {
-      const committed = await commitProactivePreferencesOperationInTx(tx, { ...rec, unchanged: false });
-      const cont = await tx.doc(WorkContinuityDoc);
-      ensureWorkContinuityState(cont);
-      cont.proactivePreferencesCommands ??= {};
-      cont.proactivePreferencesReceipts ??= {};
-      for (const k of expandPrefsCommandKeys(rec.commandId, rec.idempotencyKey, rec.operationId)) {
-        cont.proactivePreferencesCommands[k] = committed.rev;
-        cont.proactivePreferencesReceipts[k] = JSON.parse(JSON.stringify(committed.receipt)) as typeof committed.receipt;
-        if (rec.opDigest && (k === rec.commandId || k.startsWith("webcmd:") || rec.commandId === `webcmd:${k}`)) {
-          cont.proactivePreferencesCommandDigests ??= {};
-          cont.proactivePreferencesCommandDigests[k] = rec.opDigest;
-        }
-      }
-      return committed.rev;
-    }, BG),
+    reconcileProactivePreferencesPendingRecord(harness, rec, BG),
   );
-  const idfWithLookup = p.identityFiles as KuloIdentityFiles & {
-    setProactivePreferencesCommandLookup?: (
-      fn: (q: string | { commandId?: string; idempotencyKey?: string; operationId?: string; opDigest?: string }) => Promise<unknown>,
-    ) => void;
-  };
-  if (typeof idfWithLookup.setProactivePreferencesCommandLookup === "function") {
-    idfWithLookup.setProactivePreferencesCommandLookup(async (q) => {
-      const snap = await harness.snapshot(WorkContinuityDoc, BG);
-      if (!snap) return undefined;
-      const obj = typeof q === "string" ? { commandId: q, idempotencyKey: q, operationId: q } : (q ?? {});
-      const keys = expandPrefsCommandKeys(obj.commandId, obj.idempotencyKey, obj.operationId);
-      const rawCmd = obj.commandId?.trim();
-      const cmdKeys = rawCmd ? [rawCmd, rawCmd.startsWith("webcmd:") ? rawCmd.slice(7) : `webcmd:${rawCmd}`] : [];
-      const savedDigest = cmdKeys.map((k) => snap.proactivePreferencesCommandDigests?.[k]).find(Boolean);
-      if (obj.opDigest && savedDigest && savedDigest !== obj.opDigest) {
-        throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
-      }
-      const receipt = keys.map((k) => snap.proactivePreferencesReceipts?.[k]).find((r) => isCompleteProactivePreferencesReceipt(r));
-      if (!receipt) return undefined;
-      return {
-        ...receipt,
-        version: { ...receipt.version, preferencesRevision: receipt.proactivePreferencesRevision },
-        ...(savedDigest ? { opDigest: savedDigest } : {}),
-      };
-    });
-  }
+  p.identityFiles.setProactivePreferencesCommandLookup((q) =>
+    lookupProactivePreferencesCommand(harness, q, BG),
+  );
   p.identityFiles.setOnProactivePreferencesChange(async (info) => {
     if (_rt.closed) return;
     const clean = info.content.trim().slice(0, 16_000);

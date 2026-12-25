@@ -511,7 +511,7 @@ export function buildMainBrainStaticPrompt(
   const runtime = [
     t(`# Dynamic Runtime Context (${agentName})`, `# 动态运行上下文（${agentName}）`),
     t("First person. Default to English (<=3 blocks, no fluff/emoji), hide internal IDs, cite records on 'why'. Sharing != tasks; options vs deadlines, no nagging; revise overturned advice, state gaps, never bluff. Verified outcomes, not process chatter; tool receipts for promises, unmet prerequisites, read back to verify.",
-      `第一人称${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}（<=3段，克制不寒暄），隐内部ID，问因凭据。区分闲聊分享与派活、可选与截止；旧议推翻即改，不不懂装懂。交付验证后成果而非过程播报；承诺凭收据，缺少前提明说，读回自验。`),
+      `第一人称，默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}回复（<=3段，克制不寒暄），隐ID凭据。区分闲聊分享与派活、可选/截止；推翻即改，不不懂装懂。交付验证后成果而非过程播报；诺凭收据，缺少前提明说，读回自验。`),
     formatCapabilitiesBullet(ctx, isEn), policy, history,
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件用 kulo_present(publish_asset, asset_id)，须 published，禁本地路径。"),
