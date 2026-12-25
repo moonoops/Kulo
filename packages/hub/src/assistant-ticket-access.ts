@@ -64,7 +64,8 @@ export async function visibleAssistantTickets(
   tx: ReadTx, cid: number, taskId?: string, assistant?: TopicAssistant,
 ) {
   const scope = await ticketReviewScope(tx);
-  const actor = assistant ?? await resolveConversationAssistant(tx, cid);
+  const liveActor = await resolveConversationAssistant(tx, cid);
+  const actor = assistant ?? liveActor;
   const { tickets } = scope.state;
   const all = taskId === undefined
     ? Object.values(tickets).sort((a, b) => b.updatedAt - a.updatedAt)
@@ -78,6 +79,7 @@ export async function visibleAssistantTickets(
       if (t.originConversationId !== cid) continue;
       if (!await isNativeConversationTicketRelayCurrentInTx(tx, cid, t, actor)) continue;
     } else {
+      if (!ctrl.grantValid || bindingKey(cid, actor) !== bindingKey(cid, liveActor)) continue;
       const relayReady = !t.finalRelay
         || (t.finalRelay.runEpoch === t.runEpoch && (t.finalRelay.state === "submitted" || t.finalRelay.state === "inline"));
       if (!relayReady) continue;

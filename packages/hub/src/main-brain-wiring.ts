@@ -39,11 +39,12 @@ import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMem
 import { MainBrainScopeError, resolveMainBrainScope } from "./main-brain-scope.js";
 import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
 import {
-  dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
+  createGuardedMainBrainScheduleDeps, dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainCapabilitiesDeps, type MainBrainCapabilityHandler, type MainBrainCapabilitySource,
   type MainBrainCapabilityToolName, type MainBrainMessagesDeps, type MainBrainScheduleDeps, type MainBrainScheduleTurn, type MainBrainToolArgHelpers,
 } from "./main-brain-tools.js";
-import { relationshipForModel, type ForgottenTermEntry } from "./personality.js";
+import { findMatchingForgottenTerm, relationshipForModel, type ForgottenTermEntry } from "./personality.js";
+import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import type { KuloProjects } from "./projects.js";
 import { isAutomaticSystemInputEntry, isLegacyAutonomousUserEntry, KuloStateDoc, WorkerRecoveryEntry } from "./state.js";
 import { accessTopic, type EvolverInput } from "./evolver-state.js";
@@ -312,7 +313,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.action === "steer") {
           if (!deps.steerTicket) fail("main_brain_tool_unavailable", "任务推进能力暂不可用。");
           const ticketId = reqText(a.task_id, "任务", 120);
-          const prep = await deps.prepareControlledTaskMutation?.(turn, ticketId);
+          await deps.prepareControlledTaskMutation?.(turn, ticketId);
           await turn.assertScope?.();
           return clean({
             ticket: await deps.steerTicket(compact({
@@ -320,8 +321,8 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
               ticketId,
               text: redact(reqText(a.text, "指令", 8000)),
               interrupt: optBool(a.interrupt, "interrupt"), reviewRequestId: review ? turn.relayRequestId : undefined,
-              originConversationId: prep?.crossConversationOwner ? undefined : turn.conversationId,
-              originTurn: prep?.crossConversationOwner ? undefined : originTurn,
+              originConversationId: turn.conversationId,
+              originTurn,
             }), BACKGROUND_CONTEXT),
           });
         }
@@ -389,7 +390,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_schedule": {
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
         const scheduleDeps = deps.schedule.service || !deps.service ? deps.schedule : { ...deps.schedule, service: deps.service };
-        return clean(await dispatchMainBrainSchedule(scheduleDeps, inv.args, turn, ARG_HELPERS));
+        return clean(await dispatchMainBrainSchedule(scheduleDeps, inv.args, { ...turn, turnToken: inv.turnToken }, ARG_HELPERS));
       }
       case "kulo_life":
       case "kulo_browser":
@@ -696,6 +697,7 @@ export function createMainBrainWiring(d: {
     harness: d.harness, builtinMemory: d.memory.builtinMemory,
     history: d.history, authorizedHistory: d.memory.builtinMemory.history,
   });
+  const guardedSchedule = createGuardedMainBrainScheduleDeps(d.harness, d.schedule);
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
@@ -708,7 +710,7 @@ export function createMainBrainWiring(d: {
     handleExternalAgentPermission: d.tickets.handleExternalPermission,
     decideHostAction: d.tickets.decideHostAction,
     messages: d.messages,
-    schedule: d.schedule,
+    schedule: guardedSchedule,
     service: d.service,
     evolve: d.evolve && (async (cid, source, input) => {
       const authorized = await d.harness.commit(async tx => {
@@ -766,7 +768,31 @@ export function createMainBrainWiring(d: {
       return { crossConversationOwner };
     }, BACKGROUND_CONTEXT),
     listTickets: (cid, id, actor) => d.harness.commit(async tx => {
-      const tickets = (await visibleAssistantTickets(tx, cid, id, actor)).map(t => sumTicket(t, d.redact));
+      const [visible, personal] = await Promise.all([
+        visibleAssistantTickets(tx, cid, id, actor),
+        tx.doc(PersonalityDoc),
+      ]);
+      const tickets = visible.flatMap((t) => {
+        const forgotten = forgottenForScope(personal, t.projectId ?? t.originProjectId);
+        if (!forgotten.length) return [sumTicket(t, d.redact)];
+        if (findMatchingForgottenTerm(t.title, forgotten)
+            || (t.goal && findMatchingForgottenTerm(t.goal, forgotten))
+            || (t.userSummary && findMatchingForgottenTerm(t.userSummary, forgotten))) {
+          return [];
+        }
+        const projected = sumTicket(t, d.redact);
+        if (projected.summary && findMatchingForgottenTerm(projected.summary, forgotten)) {
+          delete projected.summary;
+        }
+        if (projected.pendingPermissions?.length) {
+          projected.pendingPermissions = projected.pendingPermissions.filter(
+            (p) => !findMatchingForgottenTerm(p.title, forgotten)
+              && !p.choices.some((c) => findMatchingForgottenTerm(c.label, forgotten)),
+          );
+          if (!projected.pendingPermissions.length) delete projected.pendingPermissions;
+        }
+        return [projected];
+      });
       return id && !tickets.length ? { tickets, message: "未找到可查看的任务。" } : { tickets };
     }, BACKGROUND_CONTEXT),
     getMemberWork: (turn, id) => d.harness.commit(tx =>

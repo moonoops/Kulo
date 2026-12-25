@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { UserEntry, type EntryId, type Harness } from "@earendil-works/pi-durable";
 import {
   CheckinSourcesSchema, MainCheckinScheduleSpecSchema, MAX_ASSISTANT_HISTORY_HOURS,
   type AssistantItemView, type AssistantWatchRule, type AssistantWorkspaceSnapshot,
@@ -10,6 +11,7 @@ import { findAssistantHistory, readAssistantHistory } from "./assistant-history-
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
 import type { AssistantDurableState } from "./assistant-state.js";
+import { KuloUserEntry } from "./chat-submissions.js";
 import type { LarkConnectorService } from "./connectors/lark-connector.js";
 import type { SparkMailService, SparkStatusSnapshot } from "./connectors/spark-mail-service.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -17,12 +19,15 @@ import { compact, isRecord } from "./core/validation.js";
 import type { MainCheckinScheduler } from "./main-checkin-scheduler.js";
 import {
   canControlQuietHours, canControlScheduleTarget, canInspectScheduleTarget,
+  extractUserEntryPlainText, hasExplicitProactivePreferenceWriteIntent, isAutomaticScheduleTurnEntry,
   ROOT_SCHEDULE_PLAN_GATE, scheduleAuthorityDenied, type ScheduleCaller,
 } from "./schedule-authority.js";
+import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 import {
   buildBoundPendingAction, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
   resolveLarkProfileAccountId, type AssistantWatchRuleHost,
 } from "./tools-assistant.js";
+import { ensureWorkContinuityState, WorkContinuityDoc } from "./work-continuity-doc.js";
 
 export { ROOT_SCHEDULE_PLAN_GATE };
 
@@ -49,6 +54,11 @@ export interface MainBrainMessagesDeps {
 export interface MainBrainProactivePrefsWriteInput {
   action?: "write" | "rollback";
   expected: IdentityVersion;
+  expectedPreferencesRevision?: number;
+  conversationId?: number;
+  sourceEntryId?: number;
+  turnToken?: string;
+  commandId?: string;
   content?: string;
   backupId?: string;
   summary: string;
@@ -61,13 +71,17 @@ export interface MainBrainScheduleDeps {
   workspaceSnapshot: () => Promise<AssistantWorkspaceSnapshot>;
   assistantDocSnapshot: (ctx?: Context) => Promise<Readonly<AssistantDurableState> | undefined>;
   service?: (conversationId: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
-  readProactivePreferences?: (projectId?: string) => Promise<unknown>;
+  readProactivePreferences?: (
+    projectId?: string,
+    turnMeta?: { conversationId: number; sourceEntryId?: number; turnToken?: string },
+  ) => Promise<unknown>;
   writeProactivePreferences?: (req: MainBrainProactivePrefsWriteInput) => Promise<unknown>;
   redact: (text: string) => string;
 }
 export interface MainBrainScheduleTurn {
   conversationId: number;
   topicId: string;
+  turnToken?: string;
   inputEntryIds?: readonly number[];
   relayRequestId?: string;
   scopedTools?: readonly string[];
@@ -165,6 +179,7 @@ const MESSAGES_FIELDS = [
 
 const SCHEDULE_FIELDS = [
   "action", "id", "plan_json", "content", "summary", "directory_revision", "expected_sha256", "backup_id",
+  "expected_preferences_revision",
   "checkin_id", "plan_version", "expected_at", "next_at", "domain", "current_topic_only", "title", "instruction", "enabled", "delivery", "sources", "preference_ids",
   "schedule_kind", "hour", "minute", "timezone", "days_of_week", "every_seconds", "cron_expr",
   "rule_id", "label", "mode", "apps", "senders", "keywords", "chat_ids", "condition",
@@ -428,12 +443,23 @@ export async function dispatchMainBrainSchedule(
       throw scheduleAuthorityDenied("主动提醒偏好仅允许在 Kulo 主会话中访问。");
     }
     const projectId = liveState?.topics?.[turn.topicId]?.projectId ?? undefined;
+    const sourceEntryId = turn.inputEntryIds?.at(-1);
     await turn.assertScope?.();
     if (action === "prefs_read") {
+      if (
+        a.content !== undefined || a.summary !== undefined || a.directory_revision !== undefined
+        || a.expected_sha256 !== undefined || a.backup_id !== undefined
+        || a.expected_preferences_revision !== undefined || a.plan_version !== undefined
+      ) {
+        h.badArg("prefs_read 不接受写入或版本参数。");
+      }
       if (!deps.readProactivePreferences) throw new KuloHttpError(503, "main_brain_tool_unavailable", "主动提醒偏好读取暂不可用。");
-      return deps.readProactivePreferences(projectId);
+      return deps.readProactivePreferences(projectId, {
+        conversationId: turn.conversationId,
+        sourceEntryId,
+        turnToken: turn.turnToken,
+      });
     }
-    const sourceEntryId = turn.inputEntryIds?.at(-1);
     if (turn.relayRequestId || caller.isAutomaticTurn || !sourceEntryId || !Number.isSafeInteger(sourceEntryId) || sourceEntryId <= 0) {
       throw scheduleAuthorityDenied("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。");
     }
@@ -441,6 +467,8 @@ export async function dispatchMainBrainSchedule(
     const summary = deps.redact(h.reqText(a.summary, "summary", 256));
     const directoryRevision = h.optInt(a.directory_revision, "directory_revision", 0, Number.MAX_SAFE_INTEGER);
     if (directoryRevision === undefined) h.badArg("需要 directory_revision。");
+    const expectedPreferencesRevision = h.optInt(a.expected_preferences_revision, "expected_preferences_revision", 0, Number.MAX_SAFE_INTEGER)
+      ?? h.optInt(a.plan_version, "plan_version", 0, Number.MAX_SAFE_INTEGER);
     const rawSha = h.reqText(a.expected_sha256, "expected_sha256", 128);
     const backupId = h.optText(a.backup_id, "backup_id", 256);
     const hasContent = typeof a.content === "string";
@@ -456,6 +484,10 @@ export async function dispatchMainBrainSchedule(
     const res = await deps.writeProactivePreferences(compact({
       action: writeAction,
       expected,
+      expectedPreferencesRevision,
+      conversationId: turn.conversationId,
+      sourceEntryId,
+      turnToken: turn.turnToken,
       content,
       backupId,
       summary,
@@ -465,7 +497,7 @@ export async function dispatchMainBrainSchedule(
   }
   if (
     a.content !== undefined || a.summary !== undefined || a.directory_revision !== undefined
-    || a.expected_sha256 !== undefined || a.backup_id !== undefined
+    || a.expected_sha256 !== undefined || a.backup_id !== undefined || a.expected_preferences_revision !== undefined
   ) {
     h.badArg("content / summary / directory_revision / expected_sha256 / backup_id 仅适用于 prefs_write。");
   }
@@ -626,4 +658,90 @@ export async function dispatchMainBrainSchedule(
     return { rule: await deps.watchRules.update(id, toWatchDraft(cur)) };
   }
   h.badArg(`不支持的 kulo_schedule 操作 '${action}'。`);
+}
+
+export function createGuardedMainBrainScheduleDeps(
+  harness: Harness,
+  schedule: MainBrainScheduleDeps | undefined,
+): MainBrainScheduleDeps | undefined {
+  if (!schedule) return undefined;
+  const observedPrefsRevByTurn = new Map<string, number>();
+  const rememberObservedPrefsRev = (rev: number, meta?: { conversationId?: number; sourceEntryId?: number; turnToken?: string }) => {
+    const put = (k?: string) => {
+      if (!k) return;
+      observedPrefsRevByTurn.set(k, rev);
+      if (observedPrefsRevByTurn.size > 128) {
+        const oldest = observedPrefsRevByTurn.keys().next().value;
+        if (oldest !== undefined) observedPrefsRevByTurn.delete(oldest);
+      }
+    };
+    put(meta?.turnToken);
+    if (meta?.conversationId && meta?.sourceEntryId) put(`entry:${meta.conversationId}:${meta.sourceEntryId}`);
+  };
+  let prefsLockChain: Promise<void> = Promise.resolve();
+  const withPrefsWriteLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = prefsLockChain.then(fn, fn);
+    prefsLockChain = next.then(() => {}, () => {});
+    return next;
+  };
+  return {
+    ...schedule,
+    readProactivePreferences: schedule.readProactivePreferences && (async (projectId, turnMeta) => {
+      const res = await schedule.readProactivePreferences!(projectId, turnMeta);
+      const rev = isRecord(res) && typeof res.proactivePreferencesRevision === "number" ? res.proactivePreferencesRevision : 0;
+      rememberObservedPrefsRev(rev, turnMeta);
+      return res;
+    }),
+    writeProactivePreferences: schedule.writeProactivePreferences && ((req) => withPrefsWriteLock(async () => {
+      if (!req.conversationId || !req.sourceEntryId || req.sourceEntryId <= 0) {
+        throw scheduleAuthorityDenied("主动提醒偏好写入必须绑定当前 Kulo 主会话的真实用户消息条目。");
+      }
+      const opHash = createHash("sha256")
+        .update(JSON.stringify([req.action ?? "write", req.content ?? null, req.backupId ?? null]))
+        .digest("hex")
+        .slice(0, 24);
+      const commandId = req.commandId ?? `mb-prefs:${req.sourceEntryId}:${opHash}`;
+      const preCheck = await harness.commit(async (tx) => {
+        const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
+        ensureWorkContinuityState(cont);
+        if (!isActiveRootConversation(req.conversationId!, st) || st.topics?.root?.archived) {
+          throw scheduleAuthorityDenied("主动提醒偏好仅允许在活跃的 Kulo 主会话中更新。");
+        }
+        const entry = await tx.entry(req.sourceEntryId! as EntryId);
+        if (!entry || Number(entry.conversationId) !== req.conversationId
+            || !(KuloUserEntry.is(entry) || UserEntry.is(entry)) || isAutomaticScheduleTurnEntry(entry)) {
+          throw scheduleAuthorityDenied("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。");
+        }
+        const userText = extractUserEntryPlainText(entry).trim();
+        if (!hasExplicitProactivePreferenceWriteIntent(userText)) {
+          throw scheduleAuthorityDenied("当前用户消息未包含明确的提醒或免打扰偏好修改意图，禁止顺手改写偏好。");
+        }
+        return { currentRev: cont.proactivePreferencesRevision ?? 0, idempotentRev: cont.proactivePreferencesCommands?.[commandId] };
+      }, BACKGROUND_CONTEXT);
+
+      if (preCheck.idempotentRev === undefined) {
+        const observedRev = (req.turnToken ? observedPrefsRevByTurn.get(req.turnToken) : undefined)
+          ?? observedPrefsRevByTurn.get(`entry:${req.conversationId}:${req.sourceEntryId}`);
+        if (req.expectedPreferencesRevision !== undefined) {
+          if (req.expectedPreferencesRevision !== preCheck.currentRev) {
+            throw new KuloHttpError(
+              409, "identityConflict",
+              `主动提醒偏好单调版本冲突（expected=${req.expectedPreferencesRevision}, actual=${preCheck.currentRev}），请先重新执行 prefs_read。`,
+            );
+          }
+        } else if (preCheck.currentRev > 0 && observedRev !== preCheck.currentRev) {
+          throw new KuloHttpError(
+            409, "identityConflict",
+            `主动提醒偏好版本已演进至 revision=${preCheck.currentRev}，旧快照写请求已被拒绝，请先重新执行 prefs_read。`,
+          );
+        }
+      }
+      const out = await schedule.writeProactivePreferences!({ ...req, commandId });
+      const nextRev = isRecord(out) && typeof out.proactivePreferencesRevision === "number"
+        ? out.proactivePreferencesRevision
+        : preCheck.currentRev + 1;
+      rememberObservedPrefsRev(nextRev, req);
+      return out;
+    })),
+  };
 }

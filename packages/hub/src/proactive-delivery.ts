@@ -10,12 +10,16 @@ import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
 import { marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
-import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
+import { asRecord, compact, isRecord } from "./core/validation.js";
 import { DeliveryReceiptDoc } from "./delivery-receipts.js";
 import { entryProjectScope } from "./main-brain-relay.js";
 import { memoryScopedHistory, nativeMemoryScope } from "./native-memory-scope.js";
 import { KuloProjectsDoc } from "./projects.js";
-import { isNaturalForegroundUserTurnEntries } from "./schedule-authority.js";
+import {
+  assertAttachNextSessionMapping, findSafeTurnUserInsertionIndex, formatShortUtcHm,
+  isNaturalForegroundUserTurnEntries, resolveDeliveryObligationId, resolveValidAttachNextTopic,
+  summarizeContentPublicationData, verifyAttributedPublicationPayload,
+} from "./schedule-authority.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
@@ -34,6 +38,7 @@ export type ProactiveDeliveryTrack = "requested" | "unrequested";
 
 export interface ProactiveDeliveryRecord {
   key: string; wakeId: string; target: string; conversationId: number; generation: number;
+  obligationId?: string; supersededAt?: number; supersededByKey?: string;
   track: ProactiveDeliveryTrack; situationId: string; situationKey: string;
   sourceApp: string; sourceLabel: string; title: string; summary: string;
   isCritical?: boolean; privateContext?: boolean; skipAssistantCard?: boolean; preExistingOwed?: boolean;
@@ -57,9 +62,11 @@ export interface PrivateAttachConsumeToken { id: string; revision: number; proje
 export interface ProactiveDeliveryDurableState {
   records: Record<string, ProactiveDeliveryRecord>; attachNext: Record<string, PrivateAttachNextItem[]>;
   attachSeq?: number; generations?: Record<string, number>; outOfOrderSyncedInputs?: Record<string, number[]>;
+  claimedPublications?: Record<string, string>;
 }
 
-const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_SINGLE_PUB_CHARS = 1_600, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4;
+export { findSafeTurnUserInsertionIndex, resolveDeliveryObligationId, summarizeContentPublicationData };
+const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4;
 const MAX_GENERATION_KEYS = 320;
 
 export const ProactiveDeliveryDoc = defineDoc<ProactiveDeliveryDurableState & JsonObject>({
@@ -77,6 +84,7 @@ export function ensureProactiveDeliveryState(doc: ProactiveDeliveryDurableState)
   if (!isRecord(doc.attachNext)) doc.attachNext = {};
   if (doc.generations !== undefined && !isRecord(doc.generations)) delete doc.generations;
   if (doc.outOfOrderSyncedInputs !== undefined && !isRecord(doc.outOfOrderSyncedInputs)) delete doc.outOfOrderSyncedInputs;
+  if (doc.claimedPublications !== undefined && !isRecord(doc.claimedPublications)) delete doc.claimedPublications;
 }
 
 export function computeProactiveAuthEpoch(
@@ -105,7 +113,7 @@ export const classifyProactiveTrack = (opts: { matchedRuleCount: number; isCriti
   opts.matchedRuleCount > 0 || opts.isCritical === true || opts.requested === true ? "requested" : "unrequested";
 
 export function isRecoverableProactiveDelivery(r: Readonly<ProactiveDeliveryRecord>): boolean {
-  if (r.reviewOutcome === "cancelled") return false;
+  if (r.reviewOutcome === "cancelled" || r.supersededAt !== undefined) return false;
   if (r.notificationPending && r.notifiedAt === undefined) return true;
   if (r.reviewOutcome === "pending" || r.reviewOutcome === "needs_evidence") return true;
   if (r.reviewOutcome === "publish_requested" && r.deliveryStatus === "owed" && r.compensatedAt === undefined) return true;
@@ -116,7 +124,8 @@ export function isRecoverableProactiveDelivery(r: Readonly<ProactiveDeliveryReco
 }
 
 const isProtectedProactiveObligation = (r: Readonly<ProactiveDeliveryRecord>): boolean =>
-  r.reviewOutcome !== "cancelled" && (isRecoverableProactiveDelivery(r) || r.deliveryStatus === "owed" || r.deliveryStatus === "deferred");
+  r.reviewOutcome !== "cancelled" && r.supersededAt === undefined
+  && (isRecoverableProactiveDelivery(r) || r.deliveryStatus === "owed" || r.deliveryStatus === "deferred");
 
 function pruneDeliveryRecords(doc: ProactiveDeliveryDurableState): void {
   const all = Object.values(doc.records);
@@ -133,94 +142,134 @@ export async function admitProactiveDeliveryInTx(
     reviewOutcome?: BackstageReviewOutcome; disposition?: HandoffDisposition; deliveryStatus?: ProactiveDeliveryStatus;
   },
 ): Promise<ProactiveDeliveryRecord> {
-  const [doc, asstDoc, stateDoc] = await Promise.all([
-    tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc),
-  ]);
+  const [doc, asstDoc, stateDoc] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
   ensureProactiveDeliveryState(doc);
+  const cleanEventIds = input.sourceEventIds?.filter((id): id is string => typeof id === "string" && id.length > 0);
+  const obligationId = resolveDeliveryObligationId({ obligationId: input.obligationId, target: input.target, wakeId: input.wakeId, sourceEventIds: cleanEventIds });
+  let ruleVersions = input.ruleVersions;
+  if (!ruleVersions && input.ruleIds.length) {
+    const snap = Object.fromEntries(input.ruleIds.flatMap((id) => {
+      const r = asstDoc.watchRules?.find((x) => x.id === id);
+      return r ? [[id, computeWatchRuleVersion(r)]] : [];
+    }));
+    if (Object.keys(snap).length) ruleVersions = snap;
+  }
+  const mergeRulesInto = (ex: ProactiveDeliveryRecord): ProactiveDeliveryRecord => {
+    if (input.ruleIds.length) ex.ruleIds = [...new Set([...ex.ruleIds, ...input.ruleIds])];
+    if (ruleVersions) ex.ruleVersions = { ...(ex.ruleVersions ?? {}), ...ruleVersions };
+    if (input.receiptKeys?.length) ex.receiptKeys = [...new Set([...(ex.receiptKeys ?? []), ...input.receiptKeys])];
+    if (input.isCritical) ex.isCritical = true;
+    if (input.preExistingOwed) ex.preExistingOwed = true;
+    if (input.track === "requested") ex.track = "requested";
+    return ex;
+  };
   const key = proactiveDeliveryKey(input.wakeId, input.target, input.generation);
-  if (doc.records[key]) return doc.records[key]!;
+  if (doc.records[key]) return mergeRulesInto(doc.records[key]!);
+  if (cleanEventIds?.length) {
+    const dup = Object.values(doc.records).find((r) =>
+      r.target === input.target && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && resolveDeliveryObligationId(r) === obligationId
+      && r.reviewOutcome !== "failed" && r.reviewOutcome !== "uncertain" && (input.wakeId !== r.wakeId || input.generation <= r.generation));
+    if (dup) return mergeRulesInto(dup);
+  }
   doc.generations ??= {};
   const gk = `${input.wakeId}:${input.target}`;
   doc.generations[gk] = Math.max(doc.generations[gk] ?? 0, input.generation);
-  let ruleVersions = input.ruleVersions;
-  if (!ruleVersions && input.ruleIds.length) {
-    const snap: Record<string, string> = {};
-    for (const id of input.ruleIds) {
-      const r = asstDoc.watchRules?.find((x) => x.id === id);
-      if (r) snap[id] = computeWatchRuleVersion(r);
-    }
-    if (Object.keys(snap).length) ruleVersions = snap;
-  }
-  const cleanEventIds = input.sourceEventIds?.filter((id): id is string => typeof id === "string" && id.length > 0);
-  const cleanEventVersions = input.sourceEventVersions
-    ? Object.fromEntries(Object.entries(input.sourceEventVersions).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0))
-    : undefined;
-  const cleanSourceEpochs = input.sourceEpochs
-    ? Object.fromEntries(Object.entries(input.sourceEpochs).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0))
-    : undefined;
+  const cleanMap = (m?: Record<string, string>) => {
+    const out = m ? Object.fromEntries(Object.entries(m).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)) : undefined;
+    return out && Object.keys(out).length ? out : undefined;
+  };
   const authEpoch = input.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.target, input.sourceApp);
   const record: ProactiveDeliveryRecord = compact({
-    ...input, key, ruleVersions, authEpoch,
+    ...input, key, obligationId, ruleVersions, authEpoch,
     sourceEventIds: cleanEventIds?.length ? cleanEventIds : undefined,
-    sourceEventVersions: cleanEventVersions && Object.keys(cleanEventVersions).length ? cleanEventVersions : undefined,
-    sourceEpochs: cleanSourceEpochs && Object.keys(cleanSourceEpochs).length ? cleanSourceEpochs : undefined,
-    reviewOutcome: input.reviewOutcome ?? "pending",
-    disposition: input.disposition ?? "deliver",
+    sourceEventVersions: cleanMap(input.sourceEventVersions), sourceEpochs: cleanMap(input.sourceEpochs),
+    reviewOutcome: input.reviewOutcome ?? "pending", disposition: input.disposition ?? "deliver",
     deliveryStatus: input.deliveryStatus ?? (input.track === "requested" ? "owed" : "none"),
   });
+  const supersededKeys = new Set(Object.values(doc.records)
+    .filter((p) => p.key !== key && p.supersededAt === undefined && resolveDeliveryObligationId(p) === obligationId
+      && (p.generation < input.generation || p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain"))
+    .map((p) => p.key));
   doc.records[key] = record;
-  pruneDeliveryRecords(doc);
-  if (input.generation > 1) {
+  if (record.deliveryStatus === "published" && record.publicationRef) {
+    (doc.claimedPublications ??= {})[record.publicationRef] = obligationId;
+  }
+  if (supersededKeys.size > 0) {
     const continuityDoc = await tx.doc(WorkContinuityDoc);
     ensureWorkContinuityState(continuityDoc);
-    const prefix = `${input.wakeId}:${input.target}:`;
     let dirty = false;
     for (const c of Object.values(continuityDoc.commitments)) {
-      if (!isCommitmentOwed(c) || !c.deliveryRecordKey?.startsWith(prefix)) continue;
-      const prevGen = Number(c.deliveryRecordKey.slice(prefix.length));
-      if (Number.isFinite(prevGen) && prevGen < input.generation) {
-        c.deliveryRecordKey = key;
-        c.updatedAt = Math.max(c.updatedAt, input.updatedAt);
-        dirty = true;
-      }
+      if (!isCommitmentOwed(c) || !c.deliveryRecordKey || !supersededKeys.has(c.deliveryRecordKey)) continue;
+      c.deliveryRecordKey = key; c.updatedAt = Math.max(c.updatedAt, record.updatedAt); dirty = true;
     }
     if (dirty) continuityDoc.revision++;
+    for (const prevKey of supersededKeys) {
+      const prev = doc.records[prevKey];
+      if (!prev) continue;
+      Object.assign(prev, {
+        supersededAt: record.createdAt, supersededByKey: key, reviewOutcome: "cancelled" as const,
+        deliveryStatus: "none" as const, outcomeReason: "superseded_by_next_generation", updatedAt: Math.max(prev.updatedAt, record.updatedAt),
+      });
+      delete prev.notificationPending; delete prev.preExistingOwed;
+    }
   }
+  pruneDeliveryRecords(doc);
   return record;
 }
 
 export async function verifyRealPublicationOrReceiptInTx(
   tx: Pick<Tx, "doc" | "entry">,
   opts: {
-    conversationId: number; publicationRef?: string; deliveryRecord?: Readonly<ProactiveDeliveryRecord>;
+    conversationId: number; targetTopicId?: string; publicationRef?: string;
+    deliveryRecord?: Readonly<ProactiveDeliveryRecord>; deliveryKey?: string; obligationId?: string;
+    wakeId?: string; requestId?: string; commitmentId?: string; minCreatedAt?: number; claim?: boolean;
     outcomeReason?: string; wakeEntryId?: number; notifiedAt?: number;
   },
 ): Promise<boolean> {
+  const [stateDoc, deliveryDoc, continuityDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc)]);
+  ensureProactiveDeliveryState(deliveryDoc); ensureWorkContinuityState(continuityDoc);
+  const rec = opts.deliveryRecord;
+  if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.conversationId !== opts.conversationId)) return false;
+  const expTopicId = opts.targetTopicId ?? rec?.target;
+  if (expTopicId && stateDoc.topics && Object.keys(stateDoc.topics).length > 0) {
+    const tp = stateDoc.topics[expTopicId];
+    if (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== opts.conversationId) return false;
+  }
+  const expKey = opts.deliveryKey ?? rec?.key, expWake = opts.wakeId ?? rec?.wakeId, expReq = opts.requestId ?? rec?.requestId;
+  const expObl = opts.obligationId ?? (rec ? resolveDeliveryObligationId(rec) : (expTopicId && expWake ? `obl:wake:${expTopicId}:${expWake}` : undefined));
+  const ownerIdentity = expObl ?? expKey ?? (opts.commitmentId ? `commit:${opts.commitmentId}` : undefined);
   const ref = opts.publicationRef?.trim();
   if (ref) {
-    const m = /^pub:(\d+):(\d+)$/.exec(ref);
-    const cid = m ? Number(m[1]) : NaN, eid = m ? Number(m[2]) : NaN;
-    if (cid === opts.conversationId && Number.isSafeInteger(eid) && eid > 0) {
-      const entry = await tx.entry(eid as EntryId);
-      if (entry && Number(entry.conversationId) === opts.conversationId) {
-        if (ContentPublicationEntry.is(entry)) return true;
-        const wakeEid = opts.wakeEntryId ?? opts.deliveryRecord?.wakeEntryId;
-        if ((opts.outcomeReason ?? opts.deliveryRecord?.outcomeReason) === "assistant_replied"
-            && wakeEid !== undefined && eid > wakeEid && AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)) {
-          return classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published";
-        }
-      }
+    const m = /^pub:([1-9]\d*):([1-9]\d*)$/.exec(ref), cid = m ? Number(m[1]) : NaN, eid = m ? Number(m[2]) : NaN;
+    if (cid !== opts.conversationId || !Number.isSafeInteger(eid) || eid <= 0) return false;
+    const claimedBy = deliveryDoc.claimedPublications?.[ref];
+    if ((claimedBy && ownerIdentity && claimedBy !== ownerIdentity) || Object.values(deliveryDoc.records).some((o) =>
+      o.publicationRef === ref && o.deliveryStatus === "published" && o.key !== expKey && (!expObl || resolveDeliveryObligationId(o) !== expObl))) return false;
+    const entry = await tx.entry(eid as EntryId);
+    if (!entry || Number(entry.conversationId) !== opts.conversationId) return false;
+    const wakeEid = opts.wakeEntryId ?? rec?.wakeEntryId;
+    const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
+    if (ContentPublicationEntry.is(entry)) {
+      if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
+      const linkedFloor = Object.values(continuityDoc.commitments)
+        .filter((c) => (opts.commitmentId && c.id === opts.commitmentId) || (expKey && c.deliveryRecordKey === expKey))
+        .reduce((mx, c) => Math.max(mx, c.recordedAt || 0), 0);
+      return verifyAttributedPublicationPayload({
+        data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid,
+        expKey, expObl, expWake, expReq, commitmentId: opts.commitmentId, floorAt: Math.max(opts.minCreatedAt ?? 0, rec?.createdAt ?? 0, linkedFloor),
+      }) ? claimPub() : false;
     }
+    return (opts.outcomeReason ?? rec?.outcomeReason) === "assistant_replied"
+      && wakeEid !== undefined && eid > wakeEid && AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)
+      && classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
   }
-  const effNotified = opts.notifiedAt ?? opts.deliveryRecord?.notifiedAt;
-  if (typeof effNotified !== "number" || !Number.isFinite(effNotified) || effNotified <= 0) return false;
-  if (opts.deliveryRecord?.receiptKeys?.length) {
-    for (const rk of opts.deliveryRecord.receiptKeys) {
-      const rcpt = await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk });
-      if (rcpt.phase === "complete") return true;
-    }
+  if (!rec || rec.notificationPending === true) return false;
+  const effNotified = opts.notifiedAt ?? rec.notifiedAt;
+  if (typeof effNotified !== "number" || !Number.isFinite(effNotified) || effNotified <= 0 || effNotified < rec.createdAt) return false;
+  for (const rk of rec.receiptKeys ?? []) {
+    if ((await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk })).phase === "complete") return true;
   }
-  return Boolean(opts.deliveryRecord && (opts.deliveryRecord.compensatedAt !== undefined || opts.deliveryRecord.notificationId));
+  return Boolean(rec.compensatedAt !== undefined || rec.notificationId);
 }
 
 export interface SettleProactiveDeliveryPatch {
@@ -237,7 +286,7 @@ export async function settleProactiveDeliveryInTx(
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
   // `cancelled` (source event deleted / revoked) is an irreversible terminal state (MF-10).
-  if (!rec || rec.reviewOutcome === "cancelled" || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
+  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
 
   const prevOwed = rec.deliveryStatus === "owed" || rec.deliveryStatus === "deferred";
   rec.reviewOutcome = patch.reviewOutcome;
@@ -253,8 +302,8 @@ export async function settleProactiveDeliveryInTx(
   const wantsPublish = patch.reviewOutcome === "publish_requested" || patch.deliveryStatus === "published";
   const verifiedPublished = wantsPublish
     ? await verifyRealPublicationOrReceiptInTx(tx, {
-        conversationId: rec.conversationId, publicationRef: patch.publicationRef ?? rec.publicationRef,
-        deliveryRecord: rec, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
+        conversationId: rec.conversationId, targetTopicId: rec.target, publicationRef: patch.publicationRef ?? rec.publicationRef,
+        deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
       })
     : false;
   if (patch.publicationRef && verifiedPublished) rec.publicationRef = patch.publicationRef;
@@ -326,8 +375,8 @@ export async function confirmProactiveNotificationInTx(tx: Tx, key: string, now:
   const doc = await tx.doc(ProactiveDeliveryDoc);
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
-  if (!rec || rec.reviewOutcome === "cancelled") {
-    if (rec) delete rec.notificationPending;
+  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.notificationPending !== true) {
+    if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined)) delete rec.notificationPending;
     return false;
   }
   delete rec.notificationPending;
@@ -609,48 +658,6 @@ export async function inspectWakeTurnOutcome(
 
 // --- Publication Bounded Summaries & Private `attach_next` (§2.3 / B5) ---
 
-function formatTimeShort(ts?: number): string {
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "已记录";
-  const d = new Date(ts);
-  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
-}
-
-export function summarizeContentPublicationData(
-  data: Readonly<ContentPublicationData> | undefined,
-  opts: { conversationId?: number; entryId?: number; redact?: (t: string) => string; maxChars?: number } = {},
-): string | undefined {
-  if (!data || !isRecord(data)) return undefined;
-  const redact = opts.redact ?? ((t: string) => t), parts = Array.isArray(data.parts) ? data.parts : [];
-  const md = parts.filter((p): p is Extract<P.MessagePart, { type: "markdown" }> => isRecord(p) && p.type === "markdown" && typeof p.text === "string")
-    .map((p) => p.text.trim()).filter(Boolean).join("\n");
-  const fallback = typeof data.fallbackText === "string" ? data.fallbackText.trim() : "";
-  const mediaNotes: string[] = [];
-  for (const p of parts) {
-    if (!isRecord(p)) continue;
-    if (p.type === "file" || p.type === "image" || p.type === "video" || p.type === "audio") {
-      const asset = isRecord(p.asset) ? p.asset : undefined, name = readNonEmptyString(asset?.name, 120) ?? p.type;
-      const aid = readNonEmptyString(p.assetId, 120), caption = readNonEmptyString(p.caption, 160);
-      if (p.type === "audio" && !md && !fallback && !caption && typeof p.partId === "string" && p.partId.startsWith("speech:")) continue;
-      mediaNotes.push(`附件 ${name}${aid ? ` (id=${aid})` : ""}${caption ? `：${caption}` : ""}`);
-    } else if (p.type === "ui") {
-      const cid = readNonEmptyString(p.cardId, 120), fb = readNonEmptyString(p.fallbackText, 240);
-      if (!md && !fallback && fb) mediaNotes.push(`交互卡片${cid ? ` (${cid})` : ""}：${fb}`);
-    }
-  }
-  const coreText = md || fallback;
-  if (!coreText && !mediaNotes.length) return undefined;
-  const maxChars = opts.maxChars ?? MAX_SINGLE_PUB_CHARS;
-  const safeCore = coreText ? P.redactSensitiveText(redact(coreText)).trim() : "";
-  const clippedCore = safeCore.length <= maxChars ? safeCore : `${safeCore.slice(0, maxChars)}…`;
-  const safeMedia = mediaNotes.length ? P.redactSensitiveText(redact(mediaNotes.join("；"))).trim() : "";
-  const body = [clippedCore, safeMedia ? `[${safeMedia}]` : ""].filter(Boolean).join(" ");
-  if (!body) return undefined;
-  const ref = opts.conversationId !== undefined && opts.entryId !== undefined
-    ? ` | ref=${publicationRef(opts.conversationId, opts.entryId)}`
-    : opts.entryId !== undefined ? ` | ref=entry:${opts.entryId}` : "";
-  return `[已交付 ${formatTimeShort(data.createdAt)}${ref}] ${body}`;
-}
-
 export function extractPublicationPlainText(
   entry: EntryRecord, opts: { conversationId?: number; redact?: (t: string) => string } = {},
 ): { role: string; text: string; publicationRef: string; createdAt?: number } | undefined {
@@ -672,7 +679,9 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
   let cancelled = 0;
   const cancelledKeys = new Set<string>();
   for (const rec of Object.values(doc.records)) {
-    if (!rec.sourceEventIds?.some((id) => removedEvents.has(id)) && !removedSits.has(rec.situationId)) continue;
+    const matchesEvent = Boolean(rec.sourceEventIds?.some((id) => removedEvents.has(id)));
+    const matchesSit = (!removedEvents.size || !rec.sourceEventIds?.length) && removedSits.has(rec.situationId);
+    if (!matchesEvent && !matchesSit) continue;
     cancelledKeys.add(rec.key);
     Object.assign(rec, {
       reviewOutcome: "cancelled" as const, disposition: "record" as const, deliveryStatus: "none" as const,
@@ -707,16 +716,15 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
 export async function enqueuePrivateAttachNextInTx(
   tx: Tx, input: Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision"> & { id?: string; createdAt?: number },
 ): Promise<PrivateAttachNextItem> {
-  const doc = await tx.doc(ProactiveDeliveryDoc);
+  const [doc, stateDoc] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc)]);
   ensureProactiveDeliveryState(doc);
-  const ck = String(input.conversationId);
-  const nextRevision = (doc.attachSeq ?? 0) + 1;
+  assertAttachNextSessionMapping(stateDoc, input.topicId, input.conversationId);
+  const ck = String(input.conversationId), nextRevision = (doc.attachSeq ?? 0) + 1;
   doc.attachSeq = nextRevision;
   const item: PrivateAttachNextItem = {
     ...compact({
       id: input.id?.trim() || `attach-${input.conversationId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      revision: nextRevision,
-      conversationId: input.conversationId, topicId: input.topicId,
+      revision: nextRevision, conversationId: input.conversationId, topicId: input.topicId,
       summary: input.summary.trim().slice(0, 800), why: input.why?.trim().slice(0, 300),
       createdAt: input.createdAt ?? Date.now(),
     }),
@@ -733,14 +741,19 @@ export const enqueuePrivateAttachNext = (
 export function selectPendingAttachNext(
   doc: Readonly<ProactiveDeliveryDurableState> | undefined, conversationId: number,
   currentProjectScope: string | null | undefined, redact: (t: string) => string,
+  state?: Readonly<KuloDurableState>,
 ): { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string } {
   const list = doc?.attachNext?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], block: "" };
+  const liveTp = resolveValidAttachNextTopic(state, conversationId);
+  if (!liveTp.valid) return { ids: [], tokens: [], block: "" };
   const targetScope = currentProjectScope ?? null;
-  // Unscoped notes (`projectScope === undefined | null`) must never wildcard-inject into project-bound conversations.
-  const matching = list.filter((item) => (item.projectScope ?? null) === targetScope);
+  const matching = list.filter((item) =>
+    Number(item.conversationId) === Number(conversationId) && (item.projectScope ?? null) === targetScope
+    && (!liveTp.hasTopics || (item.topicId === liveTp.expectedTid && Number(state!.topics?.[item.topicId]?.conversationId) === Number(conversationId))),
+  );
   if (!matching.length) return { ids: [], tokens: [], block: "" };
-  const lines = matching.map((item) => `- [${formatTimeShort(item.createdAt)}] ${P.redactSensitiveText(redact(item.summary)).trim()}`);
+  const lines = matching.map((item) => `- [${formatShortUtcHm(item.createdAt)}] ${P.redactSensitiveText(redact(item.summary)).trim()}`);
   return {
     ids: matching.map((m) => m.id),
     tokens: matching.map((m) => ({ id: m.id, revision: m.revision ?? 1, projectScope: m.projectScope ?? null })),
@@ -771,21 +784,6 @@ export const consumePrivateAttachNext = (
   harness: Harness, conversationId: number, targets: readonly (string | PrivateAttachConsumeToken)[], ctx: Context = BG,
 ): Promise<number> => (targets.length ? harness.commit((tx) => consumePrivateAttachNextInTx(tx, conversationId, targets), ctx) : Promise.resolve(0));
 
-/**
- * Finds the legal user-turn boundary before the current turn's trailing/initial `user` messages.
- * Never inserts between an `assistant(toolCall)` and its `toolResult` or between parallel `toolResult` messages (`#56` N1).
- */
-export function findSafeTurnUserInsertionIndex(messages: readonly { role: string; content?: unknown }[]): number | null {
-  const lastUserIdx = messages.findLastIndex((m) => m.role === "user");
-  if (lastUserIdx < 0) return null;
-  let insertAt = lastUserIdx;
-  while (insertAt > 0 && messages[insertAt - 1]?.role === "user") insertAt--;
-  if (messages[insertAt]?.role === "toolResult") return null;
-  const prev = insertAt > 0 ? messages[insertAt - 1] : undefined;
-  if (prev?.role === "assistant" && Array.isArray(prev.content) && prev.content.some((b) => isRecord(b) && b.type === "toolCall")) return null;
-  return insertAt;
-}
-
 // --- Built-in `pi-durable` Request Context Extension (`core/hub-extensions.ts`) ---
 
 export function createProactiveDeliveryExtension(deps: { getHarness: () => Harness | undefined; redact: (t: string) => string }) {
@@ -803,7 +801,6 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
         const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
         if (!topic || topic.deletedAt || topic.archived || topic.assistant?.mainBrain) return undefined;
-
         const currentScope = topic.projectId ? projectScope(topic, await api.snapshot(KuloProjectsDoc, ctx)) : null;
         const memScope = await nativeMemoryScope(api, ctx);
         const page = await api.entries({ order: "descending" }, 48, undefined, ctx);
@@ -813,15 +810,11 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
           windowDesc.push(e);
         }
         const windowAsc = windowDesc.reverse();
-        const projBoundary = windowAsc.findLastIndex((e) => {
-          const p = entryProjectScope(e);
-          return p !== undefined && p !== currentScope;
-        });
+        const projBoundary = windowAsc.findLastIndex((e) => { const p = entryProjectScope(e); return p !== undefined && p !== currentScope; });
         const scopedSlice = windowAsc.slice(projBoundary + 1), priv = privateEntryIds(scopedSlice);
         const prefs = (await api.snapshot(BuiltinMemoryDoc, ctx))?.preferences;
         const eligible = withoutRevokedEntries(memoryScopedHistory(scopedSlice, [], memScope, currentScope), prefs)
           .filter((e) => !priv.has(Number(e.id)) && !marksPrivateHealthTurn(e));
-
         const pubSummariesRev: string[] = [];
         let assistantTurnsAfter = 0, usedChars = 0;
         for (let i = eligible.length - 1; i >= 0; i--) {
@@ -843,7 +836,7 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         const lastFinalAsstIdx = windowAsc.findLastIndex((e) => AssistantEntry.is(e) && isNonToolCallAssistantEntry(e));
         const currentTurnEntries = windowAsc.slice(lastFinalAsstIdx + 1);
         const isForegroundUserTurn = isNaturalForegroundUserTurnEntries(currentTurnEntries);
-        const attach = isForegroundUserTurn ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact) : { ids: [], tokens: [], block: "" };
+        const attach = isForegroundUserTurn ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state) : { ids: [], tokens: [], block: "" };
 
         const sections: string[] = [];
         if (pubSummariesRev.length) {
