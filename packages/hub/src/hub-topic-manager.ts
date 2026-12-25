@@ -6,8 +6,8 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
-import { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
+import { findReplyWakeAttribution, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY } from "./assistant-state.js";
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { isErrCode, own, safeInt, sha256, vals } from "./capability-helpers.js";
 import { startApiContext } from "./topic-api-handover.js";
@@ -28,6 +28,8 @@ import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding, asse
 import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
+import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
+import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { markMemoryDeletion } from "./summary-source-doc.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
@@ -680,8 +682,22 @@ export class HubTopicManager {
     for (const l of this.#d.listeners) {
       l.onTopicView?.(c.topicId, messages, c.live, cid, { messagesChanged });
       if (c.topicId === "root") l.onRootView?.(messages, c.live);
-      if (dec) l.onNotification?.(dec);
     }
+    if (!dec) return;
+    const targetId = notif.event?.kind === "reply_completed" ? c.notificationBaseline.lastVisibleAssistantId : Number(v.entries.at(-1)?.id ?? 0);
+    const attr = (notif.event?.kind === "reply_completed" || notif.event?.kind === "run_failed") ? findReplyWakeAttribution(v.entries, targetId) : null;
+    if (attr && !attr.hasNewerUserInput && attr.wake.data.wakeUrgency !== "critical" && dec.urgency !== "critical") {
+      void this.#emitAutoWakeReplyIfNotQuiet(c.topicId, dec, attr.wake.data.eventKind === "assistant_proactive_wake");
+    } else for (const l of this.#d.listeners) l.onNotification?.(dec);
+  }
+  async #emitAutoWakeReplyIfNotQuiet(topicId: string, dec: P.MainSessionNotificationEvent, isWatchRule: boolean) {
+    if (this.#closed()) return;
+    const { quiet } = await this.#tx(async (tx) => {
+      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(S.KuloStateDoc)]);
+      const { text } = await resolveProactivePreferencesTextInTx(tx, { projectId: st.topics?.[topicId]?.projectId });
+      return evaluateEffectiveQuietWindow({ nowMs: dec.createdAt || Date.now(), quietHours: asst.quietHours, proactivePreferencesText: text, isWatchRule, timezone: asst.quietHours?.timezone });
+    }, BG).catch(() => ({ quiet: false }));
+    if (!this.#closed() && !quiet) for (const l of this.#d.listeners) l.onNotification?.(dec);
   }
   recordTopicActivity(id: string, latestPreview?: Preview, expectedCid?: number) {
     const at = Date.now();
