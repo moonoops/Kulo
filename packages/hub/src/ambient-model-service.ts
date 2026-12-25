@@ -32,6 +32,7 @@ interface ZeroToolOptions {
   thinkingLevel?: P.ThinkingEffort;
   onModelResolved?: (version: string) => void;
   beforeSend?: () => Promise<void>;
+  onWireSend?: () => Promise<void>;
   onUsage?: (tokens?: number, costUSD?: number) => void;
   systemPrompt: string;
   maxTokens?: number; signal?: AbortSignal; preferMainModel?: boolean; allowCloudFallback?: boolean;
@@ -429,9 +430,11 @@ export class AmbientModelService {
 
   async #completeLocal(
     cfg: AssistantBackgroundModelPersisted, systemPrompt: string, userContent: LocalContent,
-    maxTokens: number, signal?: AbortSignal, usage?: ZeroToolOptions["onUsage"],
+    maxTokens: number, signal?: AbortSignal, usage?: ZeroToolOptions["onUsage"], onWireSend?: ZeroToolOptions["onWireSend"],
   ) {
     if (!cfg.modelId || !this.#running || !this.#endpoint || this.#closed) throw codedError("assistant_model_unavailable");
+    signal?.throwIfAborted();
+    await onWireSend?.();
     signal?.throwIfAborted();
     const disableThinking = cfg.engine === "omlx" || QWEN_CHAT_TEMPLATE_THINKING_RE.test(cfg.modelId);
     const res = await loopbackJsonPost(cfg.port ?? defaultPort(cfg.engine), "/v1/chat/completions", {
@@ -476,6 +479,7 @@ export class AmbientModelService {
     if (model && Array.isArray(content) && content.some((part) => part.type === "image") && !model.input?.includes("image")) {
       throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
     }
+    let callerHookAborted = false;
     const beforeSend = async () => {
       if (!main) {
         const now = await this.#h.persistedConfig();
@@ -484,15 +488,22 @@ export class AmbientModelService {
           throw codedError("assistant_model_disabled");
         }
       }
-      await input.beforeSend?.();
+      if (input.beforeSend) {
+        try { await input.beforeSend(); } catch (err) { callerHookAborted = true; throw err; }
+      }
       signal?.throwIfAborted();
     };
+    const onWireSend = input.onWireSend
+      ? async () => {
+        try { await input.onWireSend!(); } catch (err) { callerHookAborted = true; throw err; }
+      }
+      : undefined;
     try {
       if (pi) {
         const userContent = typeof content === "string" ? content : content.filter(p => p.type === "text").map(p => p.text).join("\n");
         const images = typeof content === "string" ? undefined : content.filter(p => p.type === "image").map(({ data, mimeType }) => ({ data, mimeType }));
         const text = await this.completeInstalled(pi, cfg.bindingKey!, {
-          ...input, userContent, maxTokens, signal, beforeSend, images: images?.length ? images : undefined,
+          ...input, userContent, maxTokens, signal, beforeSend, onWireSend, images: images?.length ? images : undefined,
         }, foregroundHealth);
         if (!lifetime.aborted) this.#requestError = undefined;
         return text;
@@ -500,13 +511,13 @@ export class AmbientModelService {
       if (local) await beforeSend();
       input.onModelResolved?.(local ? `local-managed/${cfg.modelId}` : `${model!.provider}/${model!.id}`);
       const text = local
-        ? await this.#completeLocal(cfg, input.systemPrompt, localContent, maxTokens, signal, input.onUsage)
-        : await this.#completeModel(model!, { ...input, signal, beforeSend, thinkingLevel }, content, maxTokens, foregroundHealth);
+        ? await this.#completeLocal(cfg, input.systemPrompt, localContent, maxTokens, signal, input.onUsage, onWireSend)
+        : await this.#completeModel(model!, { ...input, signal, beforeSend, onWireSend, thinkingLevel }, content, maxTokens, foregroundHealth);
       if (!main && !lifetime.aborted) this.#requestError = undefined;
       signal?.throwIfAborted();
       return text;
     } catch (error) {
-      if (main || input.signal?.aborted || this.#closed) throw error;
+      if (callerHookAborted || main || input.signal?.aborted || this.#closed) throw error;
       if (lifetime.aborted) throw codedError("assistant_model_disabled");
       const code = asRecord(error)?.code;
       if (code === "ambient_cloud_fallback_disallowed" || code === "assistant_model_invalid_response"
@@ -533,6 +544,9 @@ export class AmbientModelService {
     if (input.localOnly || input.allowCloudFallback === false) throw codedError("ambient_cloud_fallback_disallowed");
     await input.beforeSend?.();
     if (health && !health.canUseCloud()) throw codedError("ambient_cloud_fallback_disallowed");
+    if (!key || this.requireInstalled(brain, input.purpose).key !== key) throw codedError("assistant_model_unavailable", 409);
+    await input.onWireSend?.();
+    input.signal?.throwIfAborted();
     input.onModelResolved?.(`${brain.provider}/${brain.modelId}`);
     const extra = (brain.provider === "acp:pi" || input.purpose === "backstage_review") && brain.thinkingLevel !== "off"
       ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
@@ -604,13 +618,11 @@ export class AmbientModelService {
     const needsHeadroom = effort !== "off"
       || (Boolean(model.reasoning) && model.api !== "anthropic-messages" && (!input.onUsage || input.purpose === "backstage_review"));
     const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
-    const msg = await this.#h.models.completeSimple(model, {
-      systemPrompt: input.systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
-    }, {
-      signal: input.signal, maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
-      cacheRetention: "none", disableNativeTools: true,
-      ...(effort !== "off" ? { reasoning: effort } : {}),
-      onPayload: async (payload: unknown, resolved: Model<Api> = model) => {
+    let wireDispatched = false, hookError: unknown;
+    const runWireHooks = async (resolved: Model<Api>) => {
+      if (wireDispatched) return;
+      wireDispatched = true;
+      try {
         if (input.beforeSend) {
           if (resolved.provider !== model.provider || resolved.id !== model.id || resolved.baseUrl !== model.baseUrl) {
             throw codedError("assistant_model_unavailable");
@@ -625,6 +637,21 @@ export class AmbientModelService {
         }
         input.signal?.throwIfAborted();
         checkAllowed(resolved);
+        await input.onWireSend?.();
+        input.signal?.throwIfAborted();
+      } catch (err) {
+        hookError = err;
+        throw err;
+      }
+    };
+    const msg = await this.#h.models.completeSimple(model, {
+      systemPrompt: input.systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
+    }, {
+      signal: input.signal, maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
+      cacheRetention: "none", disableNativeTools: true,
+      ...(effort !== "off" ? { reasoning: effort } : {}),
+      onPayload: async (payload: unknown, resolved: Model<Api> = model) => {
+        await runWireHooks(resolved);
         if (isGoogleThinkingApi(model.api)) return suppressGoogleThoughtSummaries(model.api, payload);
         if (
           effort === "off"
@@ -638,7 +665,11 @@ export class AmbientModelService {
         }
         return undefined;
       },
+      onResponse: async (_response: unknown, resolved: Model<Api> = model) => {
+        await runWireHooks(resolved);
+      },
     } as Parameters<Models["completeSimple"]>[2]);
+    if (hookError !== undefined) throw hookError;
     if (!input.preferMainModel) {
       input.onUsage?.(count(msg.usage?.totalTokens), msg.usage?.cost?.total);
       await this.#recordUsage(model.provider, model.id, msg.usage);

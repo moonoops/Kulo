@@ -1,0 +1,383 @@
+import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
+import type { Harness } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
+import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
+import {
+  IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE,
+  readIdentityContext, type KuloIdentityFiles,
+} from "./identity-files.js";
+import { stripJsonFence } from "./memory-helpers.js";
+import { findMatchingForgottenTerm, relationshipForModel } from "./personality.js";
+import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry, type PersonalityState } from "./personality-doc.js";
+import {
+  computeProactiveAuthEpoch, type BackstageReviewOutcome, type HandoffDisposition, type ProactiveDeliveryTrack,
+} from "./proactive-delivery.js";
+import type { KuloDurableState } from "./state.js";
+import { getObservedConnectorEpoch } from "./subconscious-tending.js";
+
+export const MAX_EVIDENCE_ITEMS = 6, MAX_EVIDENCE_CHARS = 3_200, MAX_DRAFT_CHARS = 2_400;
+const HEALTH_CATEGORY_SET = new Set<string>(P.APPLE_HEALTH_CATEGORIES);
+
+export type BackstageSignalCoverage = "complete" | "partial" | "unavailable";
+export type TerminalBackstageOutcome = Exclude<BackstageReviewOutcome, "pending" | "needs_evidence">;
+export interface BackstageEvidenceItem {
+  id?: string; title?: string; sourceApp?: string; accountId?: string; scope?: string;
+  authEpoch?: string; observedEpoch?: string; sourceLabel?: string; category?: string;
+  sender?: string; summary: string; occurredAt?: number; isPrivateHealth?: boolean;
+}
+export interface BackstageEvidenceQuery { query: string; scope?: string; sourceApps?: string[]; limit?: number }
+export interface BackstageAuthorizedEvidenceRequest {
+  query: BackstageEvidenceQuery; topicId: string; conversationId: number;
+  projectId: string | null; sourceApp: string; authEpoch: string; maxItems: number; maxChars: number;
+}
+export interface BackstageAuthorizedEvidenceResult {
+  authorized: boolean; reason?: string; items?: ReadonlyArray<BackstageEvidenceItem>; signalCoverage?: BackstageSignalCoverage;
+}
+export interface BackstageUsedEvidenceSource { sourceApp: string; authEpoch: string; observedEpoch: string }
+export interface BackstageVoiceContext {
+  agentName: string; userName?: string; language: P.KuloLanguage;
+  identityAgreement: string; relationship: string; proactivePreferences: string; forgottenTerms: ForgottenTermEntry[];
+}
+export interface BackstageVoiceHost {
+  harness: Harness; identityFiles?: KuloIdentityFiles; getIdentityDir?: () => string;
+  getAgentName?: () => string; getUserName?: () => string | undefined;
+  getLanguage?: () => P.KuloLanguage | undefined; redact?: (text: string) => string;
+}
+
+export type ParsedModelVerdict =
+  | { ok: true; outcome: "needs_evidence"; query: BackstageEvidenceQuery; whyEvidence: string; whyDelivery: string }
+  | { ok: true; outcome: "silent_decided" | "prepared" | "publish_requested"; disposition: HandoffDisposition; draftText?: string; whyEvidence: string; whyDelivery: string }
+  | { ok: false; outcome: "failed" | "uncertain"; reason: string };
+
+export function collectScopedForgottenTerms(personal: Readonly<PersonalityState> | undefined, projectId?: string | null): ForgottenTermEntry[] {
+  const rel = forgottenForScope(personal, projectId, "relationship"), proj = forgottenForScope(personal, projectId);
+  if (rel.length === proj.length) return rel;
+  const seen = new Set<string>(), out: ForgottenTermEntry[] = [];
+  for (const t of [...rel, ...proj]) {
+    const k = `${t.normalized || t.term.trim().toLowerCase()}`;
+    if (!seen.has(k)) { seen.add(k); out.push(t); }
+  }
+  return out;
+}
+
+export function isPrivateHealthEvidence(item: {
+  title?: string; sourceApp?: string; sourceLabel?: string; category?: string; sender?: string; summary?: string; isPrivateHealth?: boolean;
+}): boolean {
+  if (item.isPrivateHealth === true || (item.sourceApp && isHealthAppId(item.sourceApp)) || (item.sourceLabel && isHealthAppId(item.sourceLabel))) return true;
+  if (item.category && HEALTH_CATEGORY_SET.has(item.category)) return true;
+  const combined = `${item.title ?? ""}\n${item.summary ?? ""}`;
+  return Boolean(combined.trim() && /\bapple[\s_-]?health\b|privateHealth|心率变异性|静息心率明细/i.test(combined));
+}
+
+export const scrubBackstageText = (raw: string, redact: (s: string) => string, max: number): string =>
+  P.redactSecrets(P.redactSensitiveText(redact(raw))).replace(/\0+/g, "").trim().slice(0, max);
+
+export const isExternalEvidenceSource = (src: string | undefined): boolean => {
+  const low = src?.trim().toLowerCase() ?? "";
+  return Boolean(low && low !== "assistant" && !low.startsWith("kulo:"));
+};
+
+export function resolveEvidenceSourceApp(sourceApp?: string, accountId?: string): string {
+  const s = sourceApp?.trim() ?? "";
+  return !s ? "" : (accountId?.trim() && !s.includes(":") && s.toLowerCase() === "lark" ? `lark:${accountId.trim()}` : s);
+}
+
+export function hasForgottenHitInEvidence(
+  item: Pick<BackstageEvidenceItem, "title" | "summary" | "sender" | "sourceLabel">,
+  terms: readonly ForgottenTermEntry[] | undefined,
+): boolean {
+  return Boolean(terms?.length && [item.title, item.summary, item.sender, item.sourceLabel].some((f) => Boolean(f && findMatchingForgottenTerm(f, terms))));
+}
+
+export function isEvidenceScopeAllowed(itemScope: string | undefined, topicId: string, projectId?: string | null): boolean {
+  const clean = itemScope?.trim();
+  if (!clean) return true;
+  const expected = projectId ? `project:${projectId}` : `topic:${topicId}`;
+  return clean === expected || clean === topicId || (projectId !== null && projectId !== undefined && clean === projectId);
+}
+
+export function isEvidenceItemSourceLive(
+  item: Pick<BackstageEvidenceItem, "sourceApp" | "accountId" | "scope" | "authEpoch" | "observedEpoch">,
+  opts: {
+    harness?: Harness; asstDoc?: Readonly<AssistantDurableState>; stateDoc?: Readonly<KuloDurableState>;
+    topicId: string; projectId?: string | null; requireActive?: boolean; hostConnMap?: ReadonlyMap<string, boolean>;
+  },
+): boolean {
+  if (!isEvidenceScopeAllowed(item.scope, opts.topicId, opts.projectId)) return false;
+  const effSrc = resolveEvidenceSourceApp(item.sourceApp, item.accountId);
+  if (!isExternalEvidenceSource(effSrc)) return true;
+  if (opts.hostConnMap?.get(effSrc) === false) return false;
+  const base = effSrc.includes(":") ? effSrc.split(":")[0]! : effSrc;
+  if (opts.asstDoc?.mutedApps?.includes(effSrc) || opts.asstDoc?.mutedApps?.includes(base) || (item.sourceApp?.trim() && opts.asstDoc?.mutedApps?.includes(item.sourceApp.trim()))) {
+    return false;
+  }
+  if (opts.requireActive && !isAssistantAppActive(opts.asstDoc, effSrc)) return false;
+  if (item.authEpoch && computeProactiveAuthEpoch(opts.asstDoc, opts.stateDoc, opts.topicId, effSrc) !== item.authEpoch) return false;
+  return !item.observedEpoch || getObservedConnectorEpoch(opts.harness, opts.asstDoc, effSrc) === item.observedEpoch;
+}
+
+export function verifyFetchedSupplementaryItems(opts: {
+  items: ReadonlyArray<BackstageEvidenceItem> | undefined;
+  querySourceApps: ReadonlyArray<string> | undefined;
+  expectedScope: string;
+  topicId: string;
+  projectId?: string | null;
+  harness: Harness;
+  preAsst?: Readonly<AssistantDurableState>;
+  preState?: Readonly<KuloDurableState>;
+  preObsOf: (src: string | undefined, accountId?: string) => string;
+  postAsst?: Readonly<AssistantDurableState>;
+  postState?: Readonly<KuloDurableState>;
+  postObsOf: (src: string | undefined, accountId?: string) => string;
+  hostConnMap: ReadonlyMap<string, boolean>;
+  liveTerms: readonly ForgottenTermEntry[];
+  addedMidFlightTerms: readonly ForgottenTermEntry[];
+}): { authFilteredItems: BackstageEvidenceItem[]; revokedByAuth: number; droppedByTombstone: number; hitMidFlightTombstone: boolean } {
+  let revokedByAuth = 0, droppedByTombstone = 0, hitMidFlightTombstone = false;
+  const authFilteredItems: BackstageEvidenceItem[] = [];
+  for (const raw of opts.items ?? []) {
+    if (!raw || isPrivateHealthEvidence(raw)) continue;
+    const effSrc = resolveEvidenceSourceApp(raw.sourceApp, raw.accountId);
+    const scope = raw.scope ?? opts.expectedScope;
+    let pinnedAuth: string | undefined, pinnedObs: string | undefined;
+    if (isExternalEvidenceSource(effSrc)) {
+      const preLive = isEvidenceItemSourceLive({ sourceApp: effSrc, scope }, {
+        harness: opts.harness, asstDoc: opts.preAsst, stateDoc: opts.preState,
+        topicId: opts.topicId, projectId: opts.projectId, requireActive: true, hostConnMap: opts.hostConnMap,
+      });
+      const postLive = isEvidenceItemSourceLive({ sourceApp: effSrc, scope }, {
+        harness: opts.harness, asstDoc: opts.postAsst, stateDoc: opts.postState,
+        topicId: opts.topicId, projectId: opts.projectId, requireActive: true, hostConnMap: opts.hostConnMap,
+      });
+      const preAuth = computeProactiveAuthEpoch(opts.preAsst, opts.preState, opts.topicId, effSrc);
+      const postAuth = computeProactiveAuthEpoch(opts.postAsst, opts.postState, opts.topicId, effSrc);
+      const preObs = opts.preObsOf(effSrc);
+      const postObs = opts.postObsOf(effSrc);
+      if (!preLive || !postLive || preAuth !== postAuth || preObs !== postObs
+          || (raw.authEpoch !== undefined && raw.authEpoch !== preAuth)
+          || (raw.observedEpoch !== undefined && raw.observedEpoch !== preObs)) {
+        revokedByAuth++;
+        continue;
+      }
+      pinnedAuth = preAuth;
+      pinnedObs = preObs;
+    } else if (!isEvidenceScopeAllowed(scope, opts.topicId, opts.projectId)) {
+      revokedByAuth++;
+      continue;
+    }
+    const normalized: BackstageEvidenceItem = compact({
+      ...raw, sourceApp: effSrc || undefined, scope, authEpoch: pinnedAuth, observedEpoch: pinnedObs,
+    });
+    if (opts.addedMidFlightTerms.length && hasForgottenHitInEvidence(normalized, opts.addedMidFlightTerms)) hitMidFlightTombstone = true;
+    if (hasForgottenHitInEvidence(normalized, opts.liveTerms)) { droppedByTombstone++; continue; }
+    authFilteredItems.push(normalized);
+  }
+  for (const qSrc of opts.querySourceApps ?? []) {
+    const effQ = resolveEvidenceSourceApp(qSrc);
+    if (!isExternalEvidenceSource(effQ)) continue;
+    const baseQ = effQ.includes(":") ? effQ.split(":")[0]! : effQ;
+    const preAuthQ = computeProactiveAuthEpoch(opts.preAsst, opts.preState, opts.topicId, effQ);
+    const postAuthQ = computeProactiveAuthEpoch(opts.postAsst, opts.postState, opts.topicId, effQ);
+    if (!isAssistantAppActive(opts.preAsst, effQ) || !isAssistantAppActive(opts.postAsst, effQ)
+        || opts.preAsst?.mutedApps?.includes(effQ) || opts.preAsst?.mutedApps?.includes(baseQ)
+        || opts.postAsst?.mutedApps?.includes(effQ) || opts.postAsst?.mutedApps?.includes(baseQ)
+        || preAuthQ !== postAuthQ || opts.preObsOf(effQ) !== opts.postObsOf(effQ)
+        || opts.hostConnMap.get(effQ) === false) {
+      revokedByAuth++;
+    }
+  }
+  return { authFilteredItems, revokedByAuth, droppedByTombstone, hitMidFlightTombstone };
+}
+
+export function collectUsedEvidenceSources(
+  items: ReadonlyArray<BackstageEvidenceItem>,
+  opts: { harness?: Harness; asstDoc?: Readonly<AssistantDurableState>; stateDoc?: Readonly<KuloDurableState>; topicId: string },
+): BackstageUsedEvidenceSource[] {
+  const seen = new Set<string>(), out: BackstageUsedEvidenceSource[] = [];
+  for (const it of items) {
+    const effSrc = resolveEvidenceSourceApp(it.sourceApp, it.accountId);
+    if (!isExternalEvidenceSource(effSrc)) continue;
+    const authEpoch = it.authEpoch ?? computeProactiveAuthEpoch(opts.asstDoc, opts.stateDoc, opts.topicId, effSrc);
+    const observedEpoch = it.observedEpoch ?? getObservedConnectorEpoch(opts.harness, opts.asstDoc, effSrc);
+    const key = `${effSrc}\0${authEpoch}\0${observedEpoch}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ sourceApp: effSrc, authEpoch, observedEpoch });
+    }
+  }
+  return out;
+}
+
+export function sanitizeBackstageEvidenceItems(
+  items: ReadonlyArray<BackstageEvidenceItem> | undefined,
+  redact: (s: string) => string,
+  maxItems = MAX_EVIDENCE_ITEMS,
+  maxChars = MAX_EVIDENCE_CHARS,
+  forgottenTerms?: readonly ForgottenTermEntry[],
+): BackstageEvidenceItem[] {
+  if (!items?.length) return [];
+  const out: BackstageEvidenceItem[] = [];
+  let used = 0;
+  for (const item of items) {
+    if (out.length >= maxItems || used >= maxChars) break;
+    if (!item || isPrivateHealthEvidence(item) || hasForgottenHitInEvidence(item, forgottenTerms)) continue;
+    const summary = scrubBackstageText(item.summary ?? "", redact, Math.min(800, maxChars - used));
+    if (!summary) continue;
+    used += summary.length;
+    const effSrc = resolveEvidenceSourceApp(item.sourceApp, item.accountId);
+    out.push(compact({
+      id: item.id ? scrubBackstageText(item.id, redact, 80) : undefined,
+      title: item.title ? scrubBackstageText(item.title, redact, 160) : undefined,
+      sourceApp: effSrc ? scrubBackstageText(effSrc, redact, 80) : undefined,
+      accountId: item.accountId ? scrubBackstageText(item.accountId, redact, 64) : undefined,
+      scope: item.scope ? scrubBackstageText(item.scope, redact, 120) : undefined,
+      authEpoch: item.authEpoch ? item.authEpoch.trim().slice(0, 128) : undefined,
+      observedEpoch: item.observedEpoch ? item.observedEpoch.trim().slice(0, 64) : undefined,
+      sourceLabel: item.sourceLabel ? scrubBackstageText(item.sourceLabel, redact, 80) : undefined,
+      category: item.category ? scrubBackstageText(item.category, redact, 64) : undefined,
+      sender: item.sender ? scrubBackstageText(item.sender, redact, 80) : undefined,
+      summary,
+      occurredAt: item.occurredAt,
+    }));
+  }
+  return out;
+}
+
+export async function loadBackstageVoiceContext(
+  host: BackstageVoiceHost, projectId?: string | null, ctx: Context = BG,
+): Promise<BackstageVoiceContext> {
+  const redact = host.redact ?? ((s: string) => s), language: P.KuloLanguage = host.getLanguage?.() === "en" ? "en" : "zh-CN";
+  const terms = collectScopedForgottenTerms(await host.harness.snapshot(PersonalityDoc, ctx), projectId);
+  let rawIdentity = "", rawRel = "", rawPrefs = "";
+  if (host.identityFiles) {
+    const [idDoc, relDoc, prefDoc] = await Promise.all([
+      host.identityFiles.read(IDENTITY_AGREEMENT_FILE, { language }).catch(() => undefined),
+      host.identityFiles.read("relationship.md", { language }).catch(() => undefined),
+      host.identityFiles.read(PROACTIVE_PREFERENCES_FILE, { language }).catch(() => undefined),
+    ]);
+    rawIdentity = idDoc?.exists ? idDoc.content : "";
+    rawRel = relDoc?.exists ? relDoc.content : "";
+    rawPrefs = prefDoc?.exists ? prefDoc.content : "";
+  } else if (host.getIdentityDir) {
+    for (const doc of readIdentityContext(host.getIdentityDir())) {
+      if (doc.file === IDENTITY_AGREEMENT_FILE) rawIdentity = doc.text;
+      else if (doc.file === "relationship.md") rawRel = doc.text;
+      else if (doc.file === PROACTIVE_PREFERENCES_FILE) rawPrefs = doc.text;
+    }
+  }
+  const cleanDoc = (file: P.IdentityFile, raw: string): string => {
+    if (!raw || isUneditedIdentityPlaceholder(file, raw)) return "";
+    const filtered = relationshipForModel(raw, terms).trim();
+    return !filtered || isUneditedIdentityPlaceholder(file, filtered) ? "" : scrubBackstageText(filtered, redact, 4_000);
+  };
+  const cleanUser = host.getUserName?.()?.replace(/[\r\n\0]+/g, " ").trim();
+  const safeUser = cleanUser && !findMatchingForgottenTerm(cleanUser, terms) ? scrubBackstageText(cleanUser, redact, 80) : undefined;
+  const rawAgent = host.getAgentName?.()?.trim();
+  const safeAgent = rawAgent && !findMatchingForgottenTerm(rawAgent, terms) ? rawAgent : "Kulo";
+  return compact({
+    agentName: safeAgent, userName: safeUser, language,
+    identityAgreement: cleanDoc(IDENTITY_AGREEMENT_FILE, rawIdentity),
+    relationship: cleanDoc("relationship.md", rawRel),
+    proactivePreferences: cleanDoc(PROACTIVE_PREFERENCES_FILE, rawPrefs),
+    forgottenTerms: terms,
+  });
+}
+
+export function buildBackstageSystemPrompt(opts: {
+  voice: BackstageVoiceContext; signalCoverage: BackstageSignalCoverage; allowEvidencePass: boolean; track: ProactiveDeliveryTrack;
+}): string {
+  const { voice, signalCoverage, allowEvidencePass, track } = opts, zh = voice.language !== "en";
+  const userLine = voice.userName
+    ? (zh ? `- 用户称呼偏好：「${voice.userName}」（自然称呼，勿每句强带）。` : `- User prefers to be addressed as "${voice.userName}" naturally when appropriate.`)
+    : "";
+  const coverageLine = signalCoverage === "complete"
+    ? (zh ? "- 信号覆盖度：complete（授权渠道已对齐）。" : "- Signal coverage: complete.")
+    : (zh
+      ? `- 信号覆盖度：${signalCoverage}（覆盖不全！严禁断言“对方未回”“发件箱没发”或“已全部解决”，如实说明缺口）。`
+      : `- Signal coverage: ${signalCoverage} (incomplete coverage! Never assert "they haven't replied" or "all resolved"; state gaps plainly).`);
+  const contracts = zh ? [
+    `你是 ${voice.agentName} 的无会话零工具幕后审议引擎（轨：${track}）。仅输出单个严格 JSON 对象，严禁调用任何工具、严禁输出 [COORDINATOR_OK]。`,
+    "## §3.1 统一声线与六条语气契约（凡生成 deliver 面向用户草稿必须遵守）\n1. 区分分享与派活：日常倾诉不强转工单、不机械推销服务。 2. 先人话、后事实，非评判口吻：先有温度承接再给事实，绝不审判催促（禁说“你还没发”），区分可选建议与硬截止。 3. 对判断持续负责：新事实推翻旧建议主动修正；看不到记录不等于未处理；有据不装懂。 4. 不许空口承诺：无持久化收据不声称已安排好。 5. 自然节拍：直奔重点（<=3 短段），不乱加 emoji，禁客服套话与人设扮演。 6. 去内部黑话与可溯源：统一第一人称（“我”），隐去内部表名/文件名/工具名/ID/标记词，如实填写 whyEvidence 与 whyDelivery。",
+    userLine, coverageLine,
+  ] : [
+    `You are ${voice.agentName}'s isolated zero-tool backstage review engine (track: ${track}). Output a single strict JSON object only. Never call tools or emit [COORDINATOR_OK].`,
+    "## §3.1 Unified Voice & Six Tone Contracts (mandatory whenever disposition === \"deliver\")\n1. Sharing vs Assigning: never turn casual remarks into tickets or pitch services. 2. Human context before facts, non-judgmental tone: acknowledge context warmly first; state deadlines without nagging or judging (never say \"you haven't sent\"); distinguish optional ideas from hard deadlines. 3. Continuous ownership: revise past advice when overturned; missing records != inaction; never bluff. 4. No empty promises without durable receipts. 5. Natural pacing: direct, <=3 short blocks, no unprompted emoji, no clichés/role-play. 6. Zero internal jargon: unified first person (\"I\"), hide internal IDs/files/tools/tags; populate honest whyEvidence & whyDelivery.",
+    userLine, coverageLine,
+  ];
+  const schema = allowEvidencePass
+    ? `JSON Schema: {"outcome":"silent_decided"|"prepared"|"publish_requested"|"needs_evidence","disposition":"record"|"attach_next"|"wake_owner"|"deliver","draftText"?:string,"whyEvidence":string,"whyDelivery":string,"evidenceQuery"?:{"query":string,"scope"?:string,"sourceApps"?:string[]}}`
+    : `JSON Schema (FINAL PASS - needs_evidence forbidden): {"outcome":"silent_decided"|"prepared"|"publish_requested","disposition":"record"|"attach_next"|"wake_owner"|"deliver","draftText"?:string,"whyEvidence":string,"whyDelivery":string}`;
+  return [
+    ...contracts.filter(Boolean), schema,
+    voice.identityAgreement ? `## identity-agreement.md\n${voice.identityAgreement}` : "",
+    voice.relationship ? `## relationship.md\n${voice.relationship}` : "",
+    voice.proactivePreferences ? `## proactive-preferences.md\n${voice.proactivePreferences}` : "",
+  ].filter(Boolean).join("\n\n");
+}
+
+export function parseBackstageVerdict(
+  rawText: string,
+  opts: { allowEvidencePass: boolean; redact: (s: string) => string; forgottenTerms: readonly ForgottenTermEntry[] },
+): ParsedModelVerdict {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { ok: false, outcome: "failed", reason: "empty_output" };
+  if (trimmed === "[COORDINATOR_OK]" || P.isSilentCoordinatorReplyText(trimmed)) {
+    return { ok: false, outcome: "failed", reason: "legacy_coordinator_token_rejected" };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(stripJsonFence(trimmed)); } catch { return { ok: false, outcome: "failed", reason: "invalid_json" }; }
+  if (!isRecord(parsed)) return { ok: false, outcome: "failed", reason: "invalid_json_object" };
+  const rawOutcome = readNonEmptyString(parsed.outcome, 40);
+  const whyEvidence = scrubBackstageText(readNonEmptyString(parsed.whyEvidence, 600) ?? "基于幕后增量证据核验", opts.redact, 600);
+  const whyDelivery = scrubBackstageText(readNonEmptyString(parsed.whyDelivery, 600) ?? "按双轨防打扰策略裁决", opts.redact, 600);
+  if (rawOutcome === "needs_evidence") {
+    if (!opts.allowEvidencePass) return { ok: false, outcome: "uncertain", reason: "needs_evidence_exhausted" };
+    const qRec = asRecord(parsed.evidenceQuery);
+    const qStr = typeof parsed.evidenceQuery === "string" ? parsed.evidenceQuery : readNonEmptyString(qRec?.query, 300);
+    if (!qStr?.trim()) return { ok: false, outcome: "uncertain", reason: "invalid_evidence_query" };
+    const sourceApps = Array.isArray(qRec?.sourceApps)
+      ? qRec.sourceApps.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 4)
+      : undefined;
+    return {
+      ok: true, outcome: "needs_evidence", whyEvidence, whyDelivery,
+      query: compact({ query: scrubBackstageText(qStr, opts.redact, 300), scope: readNonEmptyString(qRec?.scope, 80), sourceApps }),
+    };
+  }
+  if (rawOutcome !== "silent_decided" && rawOutcome !== "prepared" && rawOutcome !== "publish_requested") {
+    return { ok: false, outcome: "failed", reason: "invalid_outcome_enum" };
+  }
+  const rawDisp = readNonEmptyString(parsed.disposition, 32);
+  const disposition: HandoffDisposition = rawDisp === "record" || rawDisp === "attach_next" || rawDisp === "wake_owner" || rawDisp === "deliver"
+    ? rawDisp : (rawOutcome === "publish_requested" ? "deliver" : rawOutcome === "prepared" ? "attach_next" : "record");
+  let draftText: string | undefined;
+  if (typeof parsed.draftText === "string" && parsed.draftText.trim()) {
+    if (parsed.draftText.includes("[COORDINATOR_OK]") || isPrivateHealthEvidence({ summary: parsed.draftText })) {
+      return { ok: false, outcome: "failed", reason: "unsafe_draft_content" };
+    }
+    const filtered = relationshipForModel(parsed.draftText, opts.forgottenTerms);
+    if (findMatchingForgottenTerm(filtered, opts.forgottenTerms)) return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
+    draftText = scrubBackstageText(filtered, opts.redact, MAX_DRAFT_CHARS);
+  }
+  if ((disposition === "deliver" || rawOutcome === "publish_requested") && !draftText) {
+    return { ok: false, outcome: "failed", reason: "deliver_missing_draft" };
+  }
+  const normalizedOutcome: "silent_decided" | "prepared" | "publish_requested" =
+    disposition === "deliver" ? "publish_requested" : (rawOutcome === "publish_requested" ? "prepared" : rawOutcome);
+  return compact({ ok: true as const, outcome: normalizedOutcome, disposition, draftText, whyEvidence, whyDelivery });
+}
+
+export function classifyInferenceError(err: unknown, foregroundBusy: boolean): { outcome: "failed" | "uncertain"; reason: string; errorCode?: string } {
+  if (foregroundBusy) return { outcome: "uncertain", reason: "foreground_busy_preempted" };
+  const rec = asRecord(err), code = typeof rec?.code === "string" ? rec.code : undefined, status = typeof rec?.status === "number" ? rec.status : undefined;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (status === 429 || /429|quota|rate[_\s-]?limit|exhausted|insufficient_quota/i.test(msg)) {
+    return compact({ outcome: "failed" as const, reason: "quota_exhausted", errorCode: code });
+  }
+  if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
+    return compact({ outcome: "uncertain" as const, reason: /time/i.test(msg) || err.name === "TimeoutError" ? "timeout" : "aborted", errorCode: code });
+  }
+  if (/timed?\s*out|deadline/i.test(msg)) return compact({ outcome: "uncertain" as const, reason: "timeout", errorCode: code });
+  if (/disconnect|offline|closed|ECONN|socket|env_restart/i.test(msg)) return compact({ outcome: "uncertain" as const, reason: "disconnect", errorCode: code });
+  return compact({ outcome: "failed" as const, reason: code || "inference_failed", errorCode: code });
+}
