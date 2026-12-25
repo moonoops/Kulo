@@ -8,7 +8,7 @@ import * as AC from "../action-confirmations.js";
 import { resolveValidatedAndroidInput } from "../android-delivery.js";
 import { LARK_BUNDLES } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
-import { ticketReviewScope } from "../ticket-review.js";
+import { assertTicketControlCasInTx, captureTicketControlSnapshotInTx, ticketReviewScope } from "../ticket-review.js";
 import { canUseUploadSource } from "../upload-access.js";
 import { MAX_INLINE_TEXT_BYTES } from "../uploads.js";
 import { chatProjectScope } from "../chat-project-scope.js";
@@ -295,11 +295,15 @@ export async function askUserForTicket(
   })).filter((o) => o.label.length > 0);
   let cardId: string | undefined, requestId: string | undefined;
   if (params.showCard !== false) {
+    const expectedControl = await rt.harness.commit(async (tx) => {
+      const live = (await tx.doc(KuloStateDoc)).tickets[tk.id];
+      return live ? captureTicketControlSnapshotInTx(tx, live) : undefined;
+    }, ctx);
     const fp = AC.ticketDecisionFingerprint({ ticketId: tk.id, runEpoch: tk.runEpoch, question, options });
     const c = await ensureCard(rt, {
       cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId: tk.id, callId: src.callId,
       kind: "ticket_decision", fp, built: AC.buildTicketDecisionCard({ title: tk.title, question, options }),
-      payload: { kind: "ticket_decision", ticketId: tk.id, runEpoch: tk.runEpoch, question, options },
+      payload: compact({ kind: "ticket_decision" as const, ticketId: tk.id, runEpoch: tk.runEpoch, question, options, expectedControl }),
     }, ctx);
     cardId = c.cardId;
     requestId = c.id;
@@ -364,6 +368,12 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       beforeConversationSubmit: async (tx, ctx) => {
         await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
         const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+        if (t && request && "runEpoch" in request.payload && typeof request.payload.runEpoch === "number" && t.runEpoch !== request.payload.runEpoch) {
+          return { resultSummary: "任务控制代次已变更", systemEffect: { kind: "ticket_already_settled", ticketId, status: t.status } as JsonObject };
+        }
+        if (t && request?.payload.kind === "ticket_decision" && request.payload.expectedControl) {
+          await assertTicketControlCasInTx(tx, t, request.payload.expectedControl);
+        }
         if (t && canDirectStopTicket(t)) {
           admitted = await admitTicketStopInTx(tx, { ticketId, reason });
           return { resultSummary: "已停止任务", systemEffect: { kind: "ticket_stopped", ticketId, reason: admitted.stoppedReason } as JsonObject };
@@ -434,13 +444,21 @@ async function applyResolvedConfirmation(rt: HubRuntime, receipt: P.UiActionRece
   if (p.kind === "ticket_decision" && res.selectedChoiceId) {
     try {
       const chosen = p.options.find((o) => o.id === res.selectedChoiceId);
-      await rt.actionConfirmations.markExecuted(res.id);
-      await rt.steerTicket({
+      const liveTk = (await rt.harness.snapshot(KuloStateDoc, BG))?.tickets[p.ticketId];
+      if (liveTk && liveTk.runEpoch !== p.runEpoch) {
+        throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
+      }
+      await rt._rt.ticketControl.steerTicket({
         ticketId: p.ticketId, commandId: `ticket-decision:${res.cardId ?? res.id}`,
         text: chosen?.value ?? chosen?.label ?? res.selectedChoiceId, decisionOptionId: res.selectedChoiceId,
-      });
+        ...(p.expectedControl ? { expectedControl: p.expectedControl } : {}),
+      }, BG);
+      await rt.actionConfirmations.markExecuted(res.id);
     } catch (e) {
-      warnSkip("Ticket decision resume skipped", e);
+      const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或代次已变更，确认已失效。");
+      await rt.actionConfirmations.markPreDispatchRejected(res.id, msg, BG);
+      warnSkip("Ticket decision resume rejected", e);
+      throw e;
     }
   } else if (p.kind === "external_permission" && res.selectedChoiceId) {
     await runDispatched(rt, res.id, "External permission execution skipped", "外部权限回应失败",

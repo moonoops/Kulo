@@ -111,9 +111,7 @@ export async function tryApplyExplicitWorkTransferFromTurnInTx(
     else if (topicGoals.length === 1) targetSpec = { targetKey: `goal:${topicGoals[0]!.id}`, kind: "goal", topicId: caller.topicId };
   }
   if (!targetSpec) return undefined;
-  try {
-    return await transferWorkAuthorityInTx(tx, { caller, ...targetSpec, mode, targetAgentId, grantedByEntryId: Number(userEntry.id), now });
-  } catch { return undefined; }
+  return transferWorkAuthorityInTx(tx, { caller, ...targetSpec, mode, targetAgentId, grantedByEntryId: Number(userEntry.id), now });
 }
 
 export async function prepareMainBrainNaturalTurnInTx(
@@ -440,24 +438,26 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   }
 
   // disposition === "deliver"
-  const ruleIds = input.ruleIds ?? [], effectivePreExistingOwed = Boolean(input.preExistingOwed || linkedCommitments.some(isCommitmentOwed));
-  const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: Boolean(input.requested || effectivePreExistingOwed) });
-  if (track === "unrequested" && !effectivePreExistingOwed && !input.supersedesDigested && isMaintenanceRecordDigested(handoffDoc, input.key)) {
-    return { disposition: "deliver", suppressedAsDigested: true };
-  }
   const [stateDoc, deliveryDoc, asstDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc)]);
   ensureProactiveDeliveryState(deliveryDoc);
-  const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0);
-  const targetTopicId = input.target ?? input.topicId ?? linkedCommitments[0]?.topicId ?? "root";
-  const targetTopic = stateDoc.topics?.[targetTopicId];
-  const conversationId = input.conversationId ?? targetTopic?.conversationId ?? linkedCommitments[0]?.conversationId ?? 1;
-  if (hasTopics && (!targetTopic || targetTopic.deletedAt !== undefined || targetTopic.archived || targetTopic.archivedFromRoot || Number(targetTopic.conversationId) !== Number(conversationId))) {
-    throw scheduleAuthorityDenied("交付目标会话不存在、已归档或与 conversationId 不匹配，拒绝跨会话结清。");
-  }
   if (input.commitmentId !== undefined && !continuityDoc.commitments[input.commitmentId]) {
     throw new KuloHttpError(404, "commitment_not_found", "指定的承诺记录不存在。");
   }
   const explicitCommitment = input.commitmentId ? continuityDoc.commitments[input.commitmentId] : undefined;
+  const activeCommitments = Object.values(continuityDoc.commitments).filter((c) => c.status !== "cancelled");
+  const passedRec = input.deliveryKey ? deliveryDoc.records[input.deliveryKey] : undefined;
+  const directKeyCommit = !explicitCommitment && !input.deliveryKey
+    ? activeCommitments.find((c) => c.deliveryRecordKey === input.key || c.id === input.key)
+    : undefined;
+  const targetTopicId = input.target ?? input.topicId ?? explicitCommitment?.topicId
+    ?? passedRec?.target ?? deliveryDoc.records[input.key]?.target ?? directKeyCommit?.topicId ?? "root";
+  const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0);
+  const targetTopic = stateDoc.topics?.[targetTopicId];
+  const conversationId = input.conversationId ?? targetTopic?.conversationId
+    ?? explicitCommitment?.conversationId ?? passedRec?.conversationId ?? directKeyCommit?.conversationId ?? 1;
+  if (hasTopics && (!targetTopic || targetTopic.deletedAt !== undefined || targetTopic.archived || targetTopic.archivedFromRoot || Number(targetTopic.conversationId) !== Number(conversationId))) {
+    throw scheduleAuthorityDenied("交付目标会话不存在、已归档或与 conversationId 不匹配，拒绝跨会话结清。");
+  }
   if (explicitCommitment) {
     const expCid = stateDoc.topics?.[explicitCommitment.topicId]?.conversationId ?? explicitCommitment.conversationId;
     if (explicitCommitment.topicId !== targetTopicId || explicitCommitment.conversationId !== conversationId || expCid !== conversationId) {
@@ -465,76 +465,118 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
     }
   }
 
-  const passedRec = input.deliveryKey ? deliveryDoc.records[input.deliveryKey] : undefined;
-  if (input.deliveryKey && input.wakeId) {
-    if ((passedRec && passedRec.wakeId !== input.wakeId) || (!passedRec && !input.deliveryKey.startsWith(`${input.wakeId}:`))) {
-      throw new KuloHttpError(409, "conflicting_obligation_selector", "传入的 deliveryKey 与 wakeId 选择器相互冲突。");
-    }
+  // Canonical single-obligation selector resolution (MF-08 #08: reject conflicting selectors, forbid union rebinding):
+  const commitsByDeliveryKey = (dk: string) => activeCommitments.filter((c) => c.deliveryRecordKey === dk);
+  const commitsByObligation = (obl: string) => activeCommitments.filter((c) => {
+    const r = c.deliveryRecordKey ? deliveryDoc.records[c.deliveryRecordKey] : undefined;
+    return Boolean(r && resolveDeliveryObligationId(r) === obl);
+  });
+  interface ObligationSelectorBinding {
+    source: "commitmentId" | "deliveryKey" | "wakeId" | "obligationId" | "key";
+    obligationId?: string; wakeId?: string; deliveryKey?: string; commitmentIds: string[]; topicId?: string;
   }
-  if (passedRec && input.obligationId && resolveDeliveryObligationId(passedRec) !== input.obligationId) {
-    throw new KuloHttpError(409, "conflicting_obligation_selector", "传入的 deliveryKey 与 obligationId 选择器相互冲突。");
-  }
-
-  const boundRecOfExplicit = explicitCommitment?.deliveryRecordKey
-    ? deliveryDoc.records[explicitCommitment.deliveryRecordKey]
-    : undefined;
+  const selectorBindings: ObligationSelectorBinding[] = [];
+  const boundRecOfExplicit = explicitCommitment?.deliveryRecordKey ? deliveryDoc.records[explicitCommitment.deliveryRecordKey] : undefined;
   const boundOblOfExplicit = boundRecOfExplicit ? resolveDeliveryObligationId(boundRecOfExplicit) : undefined;
   if (explicitCommitment) {
-    const cKey = explicitCommitment.deliveryRecordKey;
-    const isClaimedByOtherCommitment = (candKey?: string, candObl?: string) =>
-      Object.values(continuityDoc.commitments).some((o) => {
-        if (o.id === explicitCommitment.id || o.status === "cancelled" || !o.deliveryRecordKey) return false;
-        if (candKey && o.deliveryRecordKey === candKey) return true;
-        const oRec = deliveryDoc.records[o.deliveryRecordKey];
-        return Boolean(candObl && oRec && resolveDeliveryObligationId(oRec) === candObl);
-      });
-    if (input.deliveryKey) {
-      if (cKey && input.deliveryKey !== cKey) {
-        if (!passedRec || !boundRecOfExplicit
-            || resolveDeliveryObligationId(passedRec) !== boundOblOfExplicit
-            || passedRec.wakeId !== boundRecOfExplicit.wakeId
-            || passedRec.target !== explicitCommitment.topicId) {
-          throw new KuloHttpError(409, "conflicting_obligation_selector", "承诺已绑定的交付义务与传入的 deliveryKey 冲突，严禁跨承诺借用凭据。");
-        }
-      } else if (!cKey) {
-        const passedObl = passedRec ? resolveDeliveryObligationId(passedRec) : undefined;
-        if (isClaimedByOtherCommitment(input.deliveryKey, passedObl) || passedRec?.deliveryStatus === "published") {
-          throw new KuloHttpError(409, "conflicting_obligation_selector", "指定的 deliveryKey 已归属其他承诺或已结清，禁止跨承诺复用凭据。");
-        }
-      }
+    selectorBindings.push({
+      source: "commitmentId",
+      obligationId: boundOblOfExplicit ?? (explicitCommitment.deliveryRecordKey ? `dkey:${explicitCommitment.deliveryRecordKey}` : undefined),
+      wakeId: boundRecOfExplicit?.wakeId,
+      deliveryKey: explicitCommitment.deliveryRecordKey,
+      commitmentIds: [explicitCommitment.id],
+      topicId: explicitCommitment.topicId,
+    });
+  }
+  if (input.deliveryKey !== undefined) {
+    const dk = input.deliveryKey.trim();
+    const wkFromDk = passedRec ? passedRec.wakeId : (dk.includes(":") ? dk.split(":")[0] : undefined);
+    const dkTarget = passedRec?.target ?? targetTopicId;
+    const obl = passedRec ? resolveDeliveryObligationId(passedRec) : (wkFromDk ? `obl:wake:${dkTarget}:${wkFromDk}` : `dkey:${dk}`);
+    const cIds = [...new Set([...commitsByDeliveryKey(dk), ...commitsByObligation(obl)].map((c) => c.id))];
+    selectorBindings.push({ source: "deliveryKey", obligationId: obl, wakeId: wkFromDk, deliveryKey: dk, commitmentIds: cIds, topicId: passedRec?.target });
+  }
+  if (input.wakeId !== undefined) {
+    const wk = input.wakeId.trim();
+    const wRecs = Object.values(deliveryDoc.records).filter((r) => r.target === targetTopicId && r.wakeId === wk && r.reviewOutcome !== "cancelled");
+    const wRec = (input.generation !== undefined ? deliveryDoc.records[proactiveDeliveryKey(wk, targetTopicId, input.generation)] : undefined)
+      ?? wRecs.sort((a, b) => b.generation - a.generation)[0];
+    const obl = wRec ? resolveDeliveryObligationId(wRec)
+      : resolveDeliveryObligationId({ obligationId: input.obligationId, target: targetTopicId, wakeId: wk, sourceEventIds: input.sourceEventIds });
+    const cIds = [...new Set([
+      ...activeCommitments.filter((c) => Boolean(c.deliveryRecordKey && (wRecs.some((r) => r.key === c.deliveryRecordKey) || c.deliveryRecordKey.startsWith(`${wk}:${targetTopicId}:`)))),
+      ...commitsByObligation(obl),
+    ].map((c) => c.id))];
+    selectorBindings.push({ source: "wakeId", obligationId: obl, wakeId: wk, deliveryKey: wRec?.key, commitmentIds: cIds, topicId: targetTopicId });
+  }
+  if (input.obligationId !== undefined) {
+    const oid = input.obligationId.trim();
+    const oRec = Object.values(deliveryDoc.records)
+      .filter((r) => r.target === targetTopicId && r.reviewOutcome !== "cancelled" && resolveDeliveryObligationId(r) === oid)
+      .sort((a, b) => b.generation - a.generation)[0];
+    const cIds = [...new Set(commitsByObligation(oid).map((c) => c.id))];
+    selectorBindings.push({ source: "obligationId", obligationId: oid, wakeId: oRec?.wakeId, deliveryKey: oRec?.key, commitmentIds: cIds, topicId: oRec?.target });
+  }
+  const rawKey = input.key.trim();
+  const keyRecDirect = deliveryDoc.records[rawKey];
+  const keyWakeRecs = Object.values(deliveryDoc.records).filter((r) => r.target === targetTopicId && r.wakeId === rawKey && r.reviewOutcome !== "cancelled");
+  const keyWakeRec = keyWakeRecs.sort((a, b) => b.generation - a.generation)[0];
+  const keyCommits = activeCommitments.filter((c) =>
+    c.deliveryRecordKey === rawKey || c.id === rawKey
+    || Boolean(c.deliveryRecordKey && (keyWakeRecs.some((r) => r.key === c.deliveryRecordKey) || c.deliveryRecordKey.startsWith(`${rawKey}:${targetTopicId}:`))));
+  if (keyRecDirect || keyWakeRec || keyCommits.length > 0) {
+    const effKRec = keyRecDirect ?? keyWakeRec ?? (keyCommits[0]?.deliveryRecordKey ? deliveryDoc.records[keyCommits[0]!.deliveryRecordKey!] : undefined);
+    const kObl = effKRec ? resolveDeliveryObligationId(effKRec)
+      : (keyCommits[0]?.deliveryRecordKey ? `dkey:${keyCommits[0]!.deliveryRecordKey!}` : undefined);
+    const kWake = effKRec?.wakeId ?? (keyWakeRec || deliveryDoc.generations?.[`${rawKey}:${targetTopicId}`] ? rawKey : undefined);
+    const cIds = [...new Set([...keyCommits, ...(kObl ? commitsByObligation(kObl) : [])].map((c) => c.id))];
+    selectorBindings.push({
+      source: "key", obligationId: kObl, wakeId: kWake,
+      deliveryKey: keyRecDirect?.key ?? keyWakeRec?.key ?? keyCommits[0]?.deliveryRecordKey,
+      commitmentIds: cIds, topicId: effKRec?.target ?? keyCommits[0]?.topicId,
+    });
+  }
+
+  const distinctObls = new Set(selectorBindings.map((b) => b.obligationId).filter((v): v is string => Boolean(v)));
+  const distinctWakes = new Set(selectorBindings.map((b) => b.wakeId).filter((v): v is string => Boolean(v)));
+  const distinctTopics = new Set(selectorBindings.filter((b) => b.source !== "deliveryKey").map((b) => b.topicId).filter((v): v is string => Boolean(v)));
+  const matchedCommitIdSet = new Set(selectorBindings.flatMap((b) => b.commitmentIds));
+  if (distinctObls.size > 1 || distinctWakes.size > 1 || distinctTopics.size > 1
+      || (distinctTopics.size === 1 && !distinctTopics.has(targetTopicId))
+      || (selectorBindings.length > 1 && matchedCommitIdSet.size > 1)) {
+    throw new KuloHttpError(409, "conflicting_obligation_selector", "传入的交付选择器指向多笔不同义务或承诺，严禁并集改绑与跨义务核销。");
+  }
+  if (explicitCommitment && !explicitCommitment.deliveryRecordKey) {
+    if (input.deliveryKey && passedRec?.deliveryStatus === "published") {
+      throw new KuloHttpError(409, "conflicting_obligation_selector", "指定的 deliveryKey 已结清，禁止跨承诺复用凭据。");
     }
     if (input.wakeId) {
-      if (boundRecOfExplicit && boundRecOfExplicit.wakeId !== input.wakeId) {
-        throw new KuloHttpError(409, "conflicting_obligation_selector", "承诺已绑定的唤醒义务与传入的 wakeId 冲突，严禁跨承诺借用凭据。");
-      }
-      if (!cKey) {
-        const candGen = deliveryDoc.generations?.[`${input.wakeId}:${targetTopicId}`];
-        const candKey = candGen ? proactiveDeliveryKey(input.wakeId, targetTopicId, candGen) : undefined;
-        const candRec = candKey ? deliveryDoc.records[candKey] : undefined;
-        const candObl = candRec ? resolveDeliveryObligationId(candRec) : `obl:wake:${targetTopicId}:${input.wakeId}`;
-        if (isClaimedByOtherCommitment(candKey, candObl) || candRec?.deliveryStatus === "published") {
-          throw new KuloHttpError(409, "conflicting_obligation_selector", "指定的 wakeId 已归属其他承诺或已结清，禁止跨承诺复用凭据。");
-        }
-      }
-    }
-    if (input.obligationId) {
-      if (boundOblOfExplicit && boundOblOfExplicit !== input.obligationId) {
-        throw new KuloHttpError(409, "conflicting_obligation_selector", "承诺已绑定的 obligationId 与传入值冲突。");
-      }
-      if (!cKey && isClaimedByOtherCommitment(undefined, input.obligationId)) {
-        throw new KuloHttpError(409, "conflicting_obligation_selector", "指定的 obligationId 已归属其他承诺，禁止跨承诺复用。");
+      const candGen = deliveryDoc.generations?.[`${input.wakeId}:${targetTopicId}`];
+      const candRec = candGen ? deliveryDoc.records[proactiveDeliveryKey(input.wakeId, targetTopicId, candGen)] : undefined;
+      if (candRec?.deliveryStatus === "published") {
+        throw new KuloHttpError(409, "conflicting_obligation_selector", "指定的 wakeId 已结清，禁止跨承诺复用凭据。");
       }
     }
   }
 
   const scopedCommitments = explicitCommitment
     ? [explicitCommitment]
-    : linkedCommitments.filter((c) => {
-        const expCid = stateDoc.topics?.[c.topicId]?.conversationId ?? c.conversationId;
-        return c.topicId === targetTopicId && c.conversationId === conversationId && expCid === conversationId;
-      });
+    : [...matchedCommitIdSet]
+        .map((id) => continuityDoc.commitments[id])
+        .filter((c): c is NonNullable<typeof c> => {
+          if (!c) return false;
+          const expCid = stateDoc.topics?.[c.topicId]?.conversationId ?? c.conversationId;
+          return c.topicId === targetTopicId && c.conversationId === conversationId && expCid === conversationId;
+        });
+  const ruleIds = input.ruleIds ?? [], effectivePreExistingOwed = Boolean(input.preExistingOwed || scopedCommitments.some(isCommitmentOwed));
+  const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: Boolean(input.requested || effectivePreExistingOwed) });
+  if (track === "unrequested" && !effectivePreExistingOwed && !input.supersedesDigested && isMaintenanceRecordDigested(handoffDoc, input.key)) {
+    return { disposition: "deliver", suppressedAsDigested: true };
+  }
+
   const pubRef = input.publicationRef?.trim();
-  const logicalWakeId = input.wakeId ?? (explicitCommitment && boundRecOfExplicit ? boundRecOfExplicit.wakeId : undefined) ?? input.key;
+  const resolvedWakeFromSelectors = [...distinctWakes][0];
+  const logicalWakeId = input.wakeId ?? resolvedWakeFromSelectors ?? input.key;
   const latestGen = deliveryDoc.generations?.[`${logicalWakeId}:${targetTopicId}`];
   const latestKey = latestGen ? proactiveDeliveryKey(logicalWakeId, targetTopicId, latestGen) : undefined;
   const latestRec = latestKey ? deliveryDoc.records[latestKey] : undefined;
@@ -572,10 +614,14 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   ].filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
   const minCreatedAt = floorCands.length ? Math.max(...floorCands) : undefined;
   const baselineEntryId = baseCands.length ? Math.max(...baseCands) : undefined;
+  const plannedGen = existingDelivery
+    ? existingDelivery.generation
+    : (input.generation ?? Math.max(0, latestGen ?? 0) + 1);
+  const plannedRequestId = input.requestId ?? existingDelivery?.requestId ?? `kulo:handoff:${logicalWakeId}:${plannedGen}`;
   const isRealPublished = await verifyRealPublicationOrReceiptInTx(tx, {
     conversationId, targetTopicId, publicationRef: pubRef, deliveryRecord: existingDelivery,
     deliveryKey: existingDelivery?.key ?? input.deliveryKey, obligationId: input.obligationId ?? existingDelivery?.obligationId,
-    wakeId: logicalWakeId, requestId: input.requestId ?? existingDelivery?.requestId,
+    wakeId: logicalWakeId, requestId: plannedRequestId,
     commitmentId: input.commitmentId ?? (scopedCommitments.length === 1 ? scopedCommitments[0]!.id : undefined),
     minCreatedAt, baselineEntryId, claim: true,
   });
@@ -601,16 +647,19 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       ? input.deliveryStatus
       : (track === "requested" || effectivePreExistingOwed ? "owed" : "none");
 
+  const allocGen = reusableKey
+    ? deliveryDoc.records[reusableKey]!.generation
+    : (input.generation ?? await allocateProactiveGenerationInTx(tx, logicalWakeId, targetTopicId));
   let deliveryRecord = reusableKey ? deliveryDoc.records[reusableKey]! : await admitProactiveDeliveryInTx(tx, {
     wakeId: logicalWakeId, target: targetTopicId, conversationId,
-    generation: input.generation ?? await allocateProactiveGenerationInTx(tx, logicalWakeId, targetTopicId),
+    generation: allocGen,
     obligationId: input.obligationId, baselineEntryId, sourceEventIds: input.sourceEventIds,
     track, situationId: input.situationId ?? input.key, situationKey: input.situationKey ?? input.key,
     sourceApp: input.sourceApp ?? "kulo:handoff", sourceLabel: input.sourceLabel ?? "Kulo",
     title: sanitizeText(input.title ?? input.key, 160, input.redact), summary: safeSummary,
     isCritical: input.isCritical, preExistingOwed: effectivePreExistingOwed, ruleIds,
     publicationRef: isRealPublished ? pubRef : undefined,
-    requestId: input.requestId ?? `kulo:handoff:${logicalWakeId}`,
+    requestId: input.requestId ?? `kulo:handoff:${logicalWakeId}:${allocGen}`,
     reviewOutcome: input.reviewOutcome ?? (!isRealPublished && requestedDeliveryStatus === "owed" ? "pending" : "publish_requested"),
     disposition: "deliver", deliveryStatus: requestedDeliveryStatus, createdAt: now, updatedAt: now,
   });
@@ -622,6 +671,13 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   const preservedCommitmentIds: string[] = [], syncedCommitmentIds: string[] = [];
   for (const c of scopedCommitments) {
     if (c.status === "cancelled") continue;
+    if (c.deliveryRecordKey && c.deliveryRecordKey !== deliveryRecord.key) {
+      const prevRec = deliveryDoc.records[c.deliveryRecordKey];
+      if (!prevRec || resolveDeliveryObligationId(prevRec) !== resolveDeliveryObligationId(deliveryRecord)
+          || prevRec.wakeId !== deliveryRecord.wakeId || prevRec.target !== deliveryRecord.target) {
+        throw new KuloHttpError(409, "conflicting_obligation_selector", "禁止将已绑定承诺跨义务改绑到其他交付记录。");
+      }
+    }
     c.deliveryRecordKey = deliveryRecord.key;
     if (isRealPublished && deliveryRecord.deliveryStatus === "published") {
       c.status = "fulfilled"; c.updatedAt = now; syncedCommitmentIds.push(c.id);

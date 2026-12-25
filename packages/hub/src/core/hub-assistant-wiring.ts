@@ -24,7 +24,7 @@ import type { HubTopicManager } from "../hub-topic-manager.js";
 import { planError, planProblem, reasonText, watchSources, type PlanAuthority } from "../ongoing-plan.js";
 import type { OngoingTasks } from "../ongoing-tasks.js";
 import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
-import { computeWorkTargetAuthEpoch, resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
+import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import * as S from "../settings.js";
 import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
 import type { SpecialistServices } from "../specialist-services.js";
@@ -33,9 +33,10 @@ import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
 import type { KuloVoiceService } from "../voice-service.js";
-import { ensureWorkContinuityState, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
+import { ensureWorkContinuityState, WorkContinuityDoc } from "../work-continuity.js";
 import {
-  ensureWorkHandoffState, executeWorkHandoff, lookupGrantAlias, MAX_MAINTENANCE_LOG, reconcilePendingOwnerWakes, WorkHandoffDoc,
+  ensureWorkHandoffState, executeWorkHandoff, lookupGrantAlias, MAX_MAINTENANCE_LOG,
+  reconcilePendingOwnerWakes, validateAndVoidPendingWakeInDocs, WorkHandoffDoc,
   type KuloBackstageWakeEvent, type MemberImmediateWakeInstruction, type OwnerWakeCallbackResult, type ReconcilePendingOwnerWakesResult,
 } from "../work-handoff.js";
 import { executeAssistantPendingAction } from "./hub-confirmations.js";
@@ -337,45 +338,21 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     },
   };
 
-  const assertWakeTargetLiveInTx = async (
+  const validateTargetLiveOrVoidInTx = async (
     tx: Parameters<Parameters<typeof harness.commit>[0]>[0],
-    guard: { ownerId: string; wakeKey?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
-  ): Promise<void> => {
-    if (!guard.targetKey && !guard.authEpoch && !guard.wakeKey) return;
+    guard: {
+      idempotencyKey?: string; ownerId: string; wakeKey?: string;
+      targetKey?: string; targetKind?: "ticket" | "goal" | "topic";
+      topicId?: string; conversationId?: number; authEpoch?: string;
+    },
+    now: number,
+  ): Promise<boolean> => {
+    if (!guard.targetKey && !guard.authEpoch && !guard.wakeKey && guard.ownerId === "kulo") return true;
     const [doc, state, asst, cont] = await Promise.all([
       tx.doc(WorkHandoffDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkContinuityDoc),
     ]);
     ensureWorkHandoffState(doc); ensureWorkContinuityState(cont);
-    const cbMatch = guard.wakeKey ? /^checkback:(.+):([1-9]\d*)$/.exec(guard.wakeKey) : null;
-    if (cbMatch) {
-      const cb = cont.checkBacks[cbMatch[1]!], claimedGen = Number(cbMatch[2]);
-      if (!cb || cb.status !== "claimed" || cb.generation !== claimedGen
-          || (cb.pendingExecution !== undefined && cb.pendingExecution.claimedGeneration !== claimedGen)) {
-        throw scheduleAuthorityDenied("关联的单次复查已取消或换代，拒绝提交唤醒。");
-      }
-    }
-    if (guard.targetKey) {
-      const g = lookupGrantAlias(doc, guard.targetKey, guard.targetKind)?.grant;
-      const goal = resolveGoalInContinuityDoc(cont, guard.targetKey);
-      if (g && ((g.ownerId !== guard.ownerId && !g.supervisors.includes(guard.ownerId))
-          || (guard.authEpoch && g.authEpoch !== guard.authEpoch)
-          || g.authEpoch !== computeWorkTargetAuthEpoch(state, asst, g))) {
-        throw scheduleAuthorityDenied("唤醒目标跨成员授权或代次已失效，拒绝提交。");
-      }
-      if (goal) {
-        const liveEpoch = computeWorkTargetAuthEpoch(state, asst, {
-          targetKey: g?.targetKey ?? `goal:${goal.id}`, topicId: g?.topicId ?? goal.topicId,
-          projectId: g?.projectId ?? goal.projectId, ownerId: g?.ownerId ?? goal.owner,
-          supervisors: g?.supervisors ?? goal.supervisors, generation: g?.generation ?? goal.generation,
-        });
-        if (goal.status === "cancelled"
-            || (goal.owner !== guard.ownerId && !goal.supervisors.includes(guard.ownerId))
-            || (guard.authEpoch && goal.authEpoch !== guard.authEpoch)
-            || (!g && goal.authEpoch !== liveEpoch)) {
-          throw scheduleAuthorityDenied("唤醒关联的 Goal 状态或授权代次已失效，拒绝提交。");
-        }
-      }
-    }
+    return validateAndVoidPendingWakeInDocs(doc, state, asst, cont, guard, now);
   };
 
   const dispatchOwnerWakeToTopic = async (
@@ -383,7 +360,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     requestId: string,
     content: string,
     entryData: JsonObject,
-    guard?: { wakeKey?: string; targetAgentId?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
+    guard?: { idempotencyKey?: string; wakeKey?: string; targetAgentId?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; authEpoch?: string },
     ctx: Context = BG,
   ): Promise<boolean> => {
     if (!asstShared.canMutateState()) return false;
@@ -402,6 +379,20 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       const resolvedConv = conv;
       const submitted = await harness.commit(async (tx) => {
         if (!asstShared.canMutateState()) return { ok: false as const };
+        const nowTs = Date.now();
+        if (guard) {
+          const liveOk = await validateTargetLiveOrVoidInTx(tx, {
+            idempotencyKey: guard.idempotencyKey,
+            ownerId: guard.targetAgentId ?? "kulo",
+            wakeKey: guard.wakeKey,
+            targetKey: guard.targetKey,
+            targetKind: guard.targetKind,
+            topicId,
+            conversationId: Number(resolvedConv.id),
+            authEpoch: guard.authEpoch,
+          }, nowTs);
+          if (!liveOk) return { ok: false as const, cancelled: true as const };
+        }
         const state = await tx.doc(KuloStateDoc);
         const tp = topicId === "root" ? (state.topics?.root ?? { id: "root", conversationId: Number(_rt.activeRootConversation.id) }) : state.topics?.[topicId];
         if (!tp || Number(resolvedConv.id) !== tp.conversationId
@@ -415,15 +406,6 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
           if (!ag || ag.enabled === false || ("collaboration" in tp && tp.collaboration && !tp.collaboration.members.includes(guard.targetAgentId))) {
             return { ok: false as const };
           }
-        }
-        if (guard) {
-          await assertWakeTargetLiveInTx(tx, {
-            ownerId: guard.targetAgentId ?? "kulo",
-            wakeKey: guard.wakeKey,
-            targetKey: guard.targetKey,
-            targetKind: guard.targetKind,
-            authEpoch: guard.authEpoch,
-          });
         }
         const existingSub = await tx.submissionByRequest(resolvedConv.id, requestId);
         if (existingSub) {
@@ -477,17 +459,16 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   // and MUST NEVER write entries or submit automatic turns into the foreground `"root"` conversation.
   const onKuloBackstageWake = async (ev: KuloBackstageWakeEvent): Promise<boolean> => {
     if (!asstShared.canMutateState()) return false;
-    if (backstageWakeHandler) {
-      const res = await backstageWakeHandler(ev);
-      return res !== false;
-    }
     const idemp = ev.idempotencyKey ?? `${ev.key}:${ev.generation ?? 1}`;
     const entryId = `backstage-wake:${idemp}`;
-    return harness.commit(async (tx) => {
-      if (!asstShared.canMutateState()) return false;
-      await assertWakeTargetLiveInTx(tx, {
-        ownerId: "kulo", wakeKey: ev.key, targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
-      });
+    const prechecked = await harness.commit(async (tx) => {
+      if (!asstShared.canMutateState()) return { ok: false as const };
+      const liveOk = await validateTargetLiveOrVoidInTx(tx, {
+        idempotencyKey: idemp, ownerId: "kulo", wakeKey: ev.key,
+        targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
+      }, Date.now());
+      if (!liveOk) return { ok: false as const, cancelled: true as const };
+      if (backstageWakeHandler) return { ok: true as const, useHandler: true as const };
       const doc = await tx.doc(WorkHandoffDoc);
       ensureWorkHandoffState(doc);
       const entry = {
@@ -498,8 +479,14 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         at: ev.at,
       };
       doc.maintenanceLog = [...doc.maintenanceLog.filter((e) => e.id !== entryId), entry].slice(-MAX_MAINTENANCE_LOG);
-      return true;
+      return { ok: true as const, useHandler: false as const };
     }, BG);
+    if (!prechecked.ok) return false;
+    if (prechecked.useHandler && backstageWakeHandler) {
+      const res = await backstageWakeHandler(ev);
+      return res !== false;
+    }
+    return true;
   };
 
   const onMemberImmediateWake = async (inst: MemberImmediateWakeInstruction): Promise<boolean> => {
@@ -526,6 +513,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         createdAt: Date.now(),
       },
       {
+        idempotencyKey: idemp,
         wakeKey: inst.key,
         targetAgentId: inst.targetAgentId,
         targetKey: inst.targetKey,
@@ -545,18 +533,23 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       if (!asstShared.canMutateState()) {
         throw new Error("Runtime state mutation gate closed; deferring check-back execution.");
       }
-      const [contSnap, stateSnap] = await Promise.all([
+      const [contSnap, stateSnap, handoffSnap] = await Promise.all([
         harness.snapshot(WorkContinuityDoc, BG),
         harness.snapshot(KuloStateDoc, BG),
+        harness.snapshot(WorkHandoffDoc, BG),
       ]);
       const goal = contSnap?.goals[record.goalId];
-      const ownerId = goal?.owner ?? "kulo";
+      const grant = handoffSnap && goal ? lookupGrantAlias(handoffSnap, `goal:${goal.id}`, "goal")?.grant : undefined;
+      const ownerId = grant?.ownerId ?? goal?.owner ?? "kulo";
       const claimedGen = record.pendingExecution?.claimedGeneration ?? record.generation;
       const summary = earlySettlement?.summary
         ? `单次复查提前达成（${record.title}）：${earlySettlement.summary}`
         : `单次复查到期（${record.title}）：请核验停止条件「${record.stopCondition}」`;
-      const ownerTopicId = ownerId === "kulo" ? "root" : (stateSnap?.workspaceAgents?.[ownerId]?.topicId ?? record.topicId);
-      const ownerConvId = stateSnap?.topics?.[ownerTopicId]?.conversationId ?? record.conversationId;
+      const ownerTopicId = ownerId === "kulo" ? "root" : stateSnap?.workspaceAgents?.[ownerId]?.topicId;
+      if (ownerId !== "kulo" && !ownerTopicId) {
+        throw scheduleAuthorityDenied("单次复查当前负责人会话不存在或不可用。");
+      }
+      const ownerConvId = (ownerTopicId ? stateSnap?.topics?.[ownerTopicId]?.conversationId : undefined) ?? record.conversationId;
       const caller = ownerId === "kulo"
         ? undefined
         : resolveScheduleCallerFromState(stateSnap, { conversationId: ownerConvId, topicId: ownerTopicId, isAutomaticTurn: false });
@@ -568,7 +561,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         targetKind: goal ? "goal" : undefined,
         expectedGeneration: record.goalGeneration ?? goal?.generation,
         expectedAuthEpoch: record.goalAuthEpoch ?? goal?.authEpoch,
-        topicId: record.topicId,
+        topicId: ownerId === "kulo" ? undefined : ownerTopicId,
         caller,
         priority: true,
         summary,

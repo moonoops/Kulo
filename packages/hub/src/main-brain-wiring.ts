@@ -744,7 +744,8 @@ export function createMainBrainWiring(d: {
       return d.harness.commit(async tx => {
         const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
         const caller = resolveScheduleCallerFromState(st, { conversationId: turn.conversationId, topicId: turn.topicId, isAutomaticTurn: false });
-        const raw = taskId.trim(), stripped = raw.replace(/^(?:ticket|goal|topic):/, "");
+        const raw = taskId.trim(), stripped = raw.replace(/^(?:ticket|goal|topic):/, "").trim();
+        if (!stripped) fail("workspace_scope_denied", "移交目标标识不能为空。");
         let kind: "ticket" | "goal" | "topic";
         if (raw.startsWith("topic:")) kind = "topic";
         else if (raw.startsWith("goal:")) kind = "goal";
@@ -752,7 +753,8 @@ export function createMainBrainWiring(d: {
         else {
           const hits: Array<"ticket" | "goal" | "topic"> = [];
           if (st.tickets?.[stripped] && st.tickets[stripped]!.status !== "closed") hits.push("ticket");
-          if (resolveGoalInContinuityDoc(cont, stripped)?.status && resolveGoalInContinuityDoc(cont, stripped)!.status !== "cancelled") hits.push("goal");
+          const gHit = resolveGoalInContinuityDoc(cont, stripped);
+          if (gHit?.status && gHit.status !== "cancelled") hits.push("goal");
           const tp = stripped !== "root" ? st.topics?.[stripped] : undefined;
           if (tp && tp.deletedAt === undefined && !tp.archived && !tp.archivedFromRoot) hits.push("topic");
           if (hits.length !== 1) fail("workspace_scope_denied", "无法唯一确定移交目标类型或目标不存在，请使用明确前缀的目标标识。");
