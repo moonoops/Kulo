@@ -11,7 +11,7 @@ import {
 } from "../packages/hub/src/assistant-delivery.js";
 import { AssistantCoordinator } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
-import { evaluateWatchRulesForEvents, flushResumedQuietHoursObligations } from "../packages/hub/src/assistant-proactive.js";
+import { AssistantProactiveWakeService, evaluateWatchRulesForEvents, flushResumedQuietHoursObligations } from "../packages/hub/src/assistant-proactive.js";
 import { CheckBackRuntime } from "../packages/hub/src/check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
 import { ContentPublicationEntry, KuloUserEntry } from "../packages/hub/src/ui-cards.js";
@@ -25,6 +25,7 @@ import {
 } from "../packages/hub/src/identity-files.js";
 import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
 import { OngoingTasks } from "../packages/hub/src/ongoing-tasks.js";
+import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
 import { KuloPersonality } from "../packages/hub/src/personality.js";
 import {
   admitProactiveDeliveryInTx, confirmProactiveNotificationInTx, ProactiveDeliveryDoc,
@@ -38,9 +39,9 @@ import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.j
 import {
   appendGoalCheckpointInTx, claimCheckBack, claimCheckBackInTx, collectDueCheckBacksInTx,
   completeCheckBackInTx, createGoalInTx, drainDeferredQuietHoursObligationsInTx,
-  isCommitmentOwed, queryAuthorizedAgendaInTx, recordDecisionBasisInTx,
-  recordWorkCommitmentInTx, recoverCheckBacksInTx, rescheduleCheckBackInTx,
-  reviewDecisionBasisInTx, scheduleCheckBackInTx, settleFiniteWatchHitInTx,
+  evaluateEffectiveQuietWindow, isCommitmentOwed, mutateProactivePreferencesWithRevision,
+  queryAuthorizedAgendaInTx, recordDecisionBasisInTx, recordWorkCommitmentInTx, recoverCheckBacksInTx,
+  rescheduleCheckBackInTx, reviewDecisionBasisInTx, scheduleCheckBackInTx, settleFiniteWatchHitInTx,
   settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
 import {
@@ -1901,5 +1902,536 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     const memWakeEntries = (await memConv.entries({ order: "ascending" }, 50, undefined, BG)).items
       .filter((e) => CoordinatorEventEntry.is(e) && (e.data as { eventKind?: string })?.eventKind === "work_member_wake");
     expect(memWakeEntries).toHaveLength(2);
+  });
+
+  it("Gate 2 R2 MF-01 & MF-01/13: merges system quietHours (20:00–21:00) + personal preferences (22:30–08:00), defers daytime failed retries at 23:05, keeps 01:30 reconcile deferred, reschedules on preference edits, and auto-flushes at 08:05 via setTimeout without manual reconcile", async () => {
+    const stateDir = useTempDir("kulo-r2-mf01-timer-");
+    const identityDir = path.join(stateDir, "identity");
+    fs.mkdirSync(identityDir, { recursive: true });
+    const identityFiles = new KuloIdentityFiles(() => ({ directory: identityDir, directoryRevision: 1 }), {
+      managedDirectory: identityDir,
+    });
+    const initPref = await identityFiles.read("proactive-preferences.md");
+    await identityFiles.saveProactivePreferences({
+      expected: initPref.version,
+      content: "# 主动提醒偏好\n- 每天 22:30–08:00 免打扰，非紧急后台进展统一留到早上再提醒\n",
+      summary: "设置个人夜间免打扰窗口",
+    });
+
+    const { harness } = await openHarness();
+    const ledger = new AssistantLedger({ stateDir });
+    registerCleanup(() => ledger.close());
+
+    const daytimeTs = Date.UTC(2026, 11, 25, 15, 0, 0);
+    const retryNightTs = Date.UTC(2026, 11, 25, 23, 5, 0); // system 20:00–21:00 OVER, personal 22:30–08:00 QUIET!
+    const nightHitTs = Date.UTC(2026, 11, 26, 1, 30, 0);   // system 20:00–21:00 OVER, personal 22:30–08:00 QUIET!
+    const naturalExpiryTs = Date.UTC(2026, 11, 26, 4, 0, 0);
+    const morning800Ts = Date.UTC(2026, 11, 26, 8, 0, 0);
+    const morning805Ts = Date.UTC(2026, 11, 26, 8, 5, 0);
+    const clock = { now: daytimeTs };
+
+    // Deterministic timer harness proving real `setTimeout` scheduling & rescheduling without external `reconcile`!
+    let nextTimerId = 1;
+    const timers = new Map<number, { fireAt: number; fn: () => void }>();
+    const setTimer = (fn: () => void, delayMs: number) => {
+      const id = nextTimerId++;
+      timers.set(id, { fireAt: clock.now + Math.max(0, delayMs), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    const clearTimer = (handle: ReturnType<typeof setTimeout>) => {
+      timers.delete(handle as unknown as number);
+    };
+    const fireDueTimers = async () => {
+      let guard = 0;
+      while (guard++ < 16) {
+        const due = [...timers.entries()].filter(([, t]) => t.fireAt <= clock.now).sort((a, b) => a[1].fireAt - b[1].fireAt)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        due[1].fn();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    // Verify pure unified effective quiet window evaluator across 20:30 (system), 21:30 (awake), 23:05 (personal), and 01:30 (personal):
+    const sysQh = { enabled: true, start: "20:00", end: "21:00", timezone: "UTC", allowWatchRules: false } as const;
+    const prefsTextInitial = (await identityFiles.read("proactive-preferences.md")).content;
+    expect(evaluateEffectiveQuietWindow({ nowMs: Date.UTC(2026, 11, 25, 20, 30, 0), quietHours: sysQh, proactivePreferencesText: prefsTextInitial }))
+      .toMatchObject({ quiet: true, systemQuiet: true, preferenceQuiet: false, nextEffectiveWakeAt: Date.UTC(2026, 11, 25, 21, 0, 0) });
+    expect(evaluateEffectiveQuietWindow({ nowMs: Date.UTC(2026, 11, 25, 21, 30, 0), quietHours: sysQh, proactivePreferencesText: prefsTextInitial }).quiet).toBe(false);
+    expect(evaluateEffectiveQuietWindow({ nowMs: retryNightTs, quietHours: sysQh, proactivePreferencesText: prefsTextInitial }))
+      .toMatchObject({ quiet: true, systemQuiet: false, preferenceQuiet: true, nextEffectiveWakeAt: morning800Ts });
+
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+    // Pause chat so `executeWake` enters fallback notification delivery deterministically without needing an LLM turn.
+    const { dayRule, nightFiniteRule } = await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      st.activeRootConversationId = rootCid;
+      st.topics = { root: { id: "root", conversationId: rootCid, title: "Kulo", createdAt: daytimeTs, updatedAt: daytimeTs } };
+      st.conversationToTopic = { [String(rootCid)]: "root" };
+      st.pausedChats = { [String(rootCid)]: true };
+      asst.lark = { enabled: true, selectedProfiles: [] };
+      setQuietHoursInDoc(asst, sysQh);
+      const rDay = createWatchRuleInDoc(asst, {
+        label: "白天盯盘任务", mode: "continuous", apps: ["lark"], keywords: ["day-build"],
+      }, daytimeTs - 10_000);
+      const rNight = createWatchRuleInDoc(asst, {
+        label: "凌晨 4 点窗口前一次性盯盘", mode: "once", apps: ["lark"], keywords: ["night-pr-901"],
+        expiresAt: naturalExpiryTs,
+      }, daytimeTs - 10_000);
+      return { dayRule: rDay, nightFiniteRule: rNight };
+    }, BG);
+
+    let emitOnline = false; // Simulate daytime notification channel failure at 15:00!
+    const notifications: Array<{ summary: string; at: number }> = [];
+    const getProactivePreferencesText = () => identityFiles.read("proactive-preferences.md").then((r) => (r.exists ? r.content : ""));
+
+    const wakeService = new AssistantProactiveWakeService({
+      harness, ledgerDbPath: ledger.dbPath, getProactivePreferencesText,
+      setTimer, clearTimer, now: () => clock.now,
+      redact: (t) => t, agentName: () => "Kulo",
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: rootConv }),
+      resumeIfNotRecovering: () => {},
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      canEmitNotification: () => emitOnline,
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        notifications.push({ summary: ev.summary ?? "", at: clock.now });
+        return true;
+      },
+    });
+    registerCleanup(() => wakeService.close());
+
+    const coordinator = new AssistantCoordinator({
+      harness, ledger, now: () => clock.now, setTimer, clearTimer, getProactivePreferencesText,
+      ambientModel: {
+        completeZeroToolJson: async () => JSON.stringify({ action: "wake_chat", kind: "alert", title: "盯盘命中", summary: "检查已完成" }),
+      } as never,
+      agentName: () => "Kulo", redact: (t) => t, envDisplayName: () => "MacStudio",
+      isForegroundBusy: () => false,
+      createDetachedOrchestratorConversation: async () => ({ id: rootConv.id }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      executeProactiveWake: (inp) => wakeService.executeWake(inp),
+      reconcileProactiveDeliveries: (c) => wakeService.reconcilePendingDeliveries(c).then(() => {}),
+      onCardAlertNotification: (inp) => { wakeService.emitCardAlertNotification(inp); },
+    });
+    registerCleanup(() => coordinator.close());
+    await coordinator.start(BG);
+
+    const ingestRuleHit = async (nativeId: string, body: string, rule: typeof dayRule) => {
+      const { inserted } = await ledger.ingestBatch("local", {
+        streamId: "lark:default", sourceEpoch: "ep-r2-mf01", driverId: "lark-cli", batchId: `b-${nativeId}`,
+        events: [{
+          nativeEventId: nativeId, eventVersion: "v1", occurredAt: clock.now,
+          appId: "lark:default", appLabel: "飞书", category: "message", title: "CI Bot", body,
+        }],
+      }, (t) => t, clock.now);
+      const ev = inserted[0]!;
+      coordinator.enqueueEscalation({
+        digest: {
+          id: `dig-${nativeId}`, situationKey: `lark:${nativeId}`, appId: ev.appId, appLabel: ev.appLabel,
+          category: "message", urgency: "high", digest: body, eventIds: [ev.id],
+          firstAt: clock.now, lastAt: clock.now, createdAt: clock.now,
+        },
+        events: [ev], matchedRuleIds: [rule.id], deterministicRuleIds: [rule.id],
+      });
+      await coordinator.waitIdle();
+    };
+
+    // (1) Daytime 15:00 hit while `emitOnline === false`: notification fails and stays `notificationPending: true`!
+    await ingestRuleHit("day-1", "day-build artifact failed to push", dayRule);
+    expect(notifications).toHaveLength(0);
+    const afterDayFail = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records);
+    expect(afterDayFail).toHaveLength(1);
+    expect(afterDayFail[0]?.notificationPending).toBe(true);
+
+    // (2) Notification channel recovers, and retry runs at 23:05 UTC (personal quiet hours 22:30–08:00):
+    //     MUST NOT emit at 23:05; MUST transition to `deferred` and arm auto-resume timer for 08:00 UTC!
+    emitOnline = true;
+    clock.now = retryNightTs;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(notifications).toHaveLength(0);
+    const after2305 = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records)[0]!;
+    expect(after2305.deliveryStatus).toBe("deferred");
+    expect(after2305.notificationPending).toBeUndefined();
+    expect([...timers.values()].some((t) => t.fireAt === morning800Ts)).toBe(true);
+
+    // (3) At 01:30 UTC (system 20:00–21:00 ended hours ago, personal 22:30–08:00 still quiet!):
+    //     finite `nightFiniteRule` (`expiresAt = 04:00`) hits -> deferred; calling `reconcile` at 01:30 MUST keep BOTH deferred!
+    clock.now = nightHitTs;
+    await ingestRuleHit("night-1", "night-pr-901 merged cleanly", nightFiniteRule);
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(notifications).toHaveLength(0);
+    const contAt0130 = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(Object.values(contAt0130.commitments).filter((c) => c.status === "deferred")).toHaveLength(2);
+
+    // (4) User adjusts `proactive-preferences.md` quiet end from 08:00 to 08:05 -> auto-resume timer reschedules to 08:05!
+    const curPref = await identityFiles.read("proactive-preferences.md");
+    await identityFiles.saveProactivePreferences({
+      expected: curPref.version,
+      content: "# 主动提醒偏好\n- 每天 22:30–08:05 免打扰，非紧急后台进展统一留到早上再提醒\n",
+      summary: "静默结束时间延后 5 分钟到 08:05",
+    });
+    await waitFor(() => [...timers.values()].some((t) => t.fireAt === morning805Ts), 2_000);
+
+    // At 08:02 UTC (past 04:00 natural expiry & past old 08:00, but before new 08:05), timer has NOT fired yet:
+    clock.now = Date.UTC(2026, 11, 26, 8, 2, 0);
+    await fireDueTimers();
+    expect(notifications).toHaveLength(0);
+
+    // (5) Advance to 08:05 UTC and fire due `setTimeout` timers — ZERO manual `reconcile` or `flush` calls!
+    clock.now = morning805Ts;
+    await fireDueTimers();
+    await waitFor(async () => {
+      const cont = await harness.snapshot(WorkContinuityDoc, BG);
+      return Object.values(cont?.commitments ?? {}).filter((c) => c.status === "fulfilled").length === 2;
+    }, 3_000);
+    expect(notifications).toHaveLength(2);
+    expect(notifications.every((n) => n.at === morning805Ts)).toBe(true);
+  });
+
+  it("Gate 2 R2 MF-03 & MF-07: enforces monotonic goalGenerationHighWater against same-ID overwrite/regression and isolates cross-scope sub-records + strips non-whitelist fields in queryAuthorizedAgendaInTx", async () => {
+    const { harness } = await openHarness();
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+    await harness.commit(async (tx) => {
+      const [st, personal] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(PersonalityDoc as never) as Promise<{ forgottenTerms: Array<{ term: string; forgottenAt: string }> }>]);
+      st.activeRootConversationId = rootCid;
+      st.topics = {
+        root: { id: "root", conversationId: rootCid, title: "Kulo", projectId: "proj-alpha", createdAt: now, updatedAt: now },
+        "topic-coder": { id: "topic-coder", conversationId: 11, title: "Coder", projectId: "proj-alpha", collaboration: { kind: "direct", members: ["coder"] }, createdAt: now, updatedAt: now },
+        "topic-designer": { id: "topic-designer", conversationId: 22, title: "Designer 私聊", projectId: "proj-alpha", collaboration: { kind: "direct", members: ["designer"] }, createdAt: now, updatedAt: now },
+        "topic-other-proj": { id: "topic-other-proj", conversationId: 33, title: "Other Project", projectId: "proj-beta", createdAt: now, updatedAt: now },
+      };
+      st.conversationToTopic = { [String(rootCid)]: "root", "11": "topic-coder", "22": "topic-designer", "33": "topic-other-proj" };
+      st.workspaceAgents = {
+        coder: { id: "coder", name: "Coder", topicId: "topic-coder", enabled: true } as never,
+        designer: { id: "designer", name: "Designer", topicId: "topic-designer", enabled: true } as never,
+      };
+      personal.forgottenTerms = [{ term: "绝密代号朱雀", forgottenAt: new Date(now).toISOString() }];
+    }, BG);
+
+    // --- MF-03: Create gen-1 Goal (Coder) -> transfer to Kulo (gen-2) + add Coder supervisor (gen-3) -> reject same-ID createGoalInTx & stale rollback ---
+    const g1 = await harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r2-hwm", topicId: "root", conversationId: rootCid, projectId: "proj-alpha",
+      owner: "coder", userWords: "用户原话：预算底牌 50 万不能外露",
+      assistantDistillation: "推进网关灰度迁移", stopCondition: "内部阈值 error_rate < 0.01%",
+      deliveryTarget: "secret-goal-webhook", monitoringSignal: "grafana:internal-token",
+      acceptanceCriteria: [{ id: "ac-1", description: "内部验收隐私条款", required: true }], now,
+    }), BG);
+    expect(g1.generation).toBe(1);
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goalGenerationHighWater?.["goal-r2-hwm"]).toBe(1);
+
+    const rootCaller = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, { conversationId: rootCid, isAutomaticTurn: false });
+    const userMsg1 = "@Kulo goal-r2-hwm 接下来由你接手负责";
+    const userMsg2 = "@Coder 帮我跟进监督 goal-r2-hwm";
+    const [xferEntry1, xferEntry2] = await harness.commit(async (tx) => [
+      await tx.appendEntry(KuloUserEntry, rootConv.id, { data: { text: userMsg1, createdAt: now + 90 } as never }),
+      await tx.appendEntry(KuloUserEntry, rootConv.id, { data: { text: userMsg2, createdAt: now + 95 } as never }),
+    ], BG);
+    await harness.commit(async (tx) => {
+      const grantOwner = await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "goal:goal-r2-hwm", kind: "goal", topicId: "root", projectId: "proj-alpha",
+        mode: "owner", targetAgentId: "kulo", grantedByEntryId: Number(xferEntry1.id), now: now + 100,
+      });
+      await syncGoalAuthorityFromGrantInTx(tx, { goalId: "goal-r2-hwm", grant: grantOwner, now: now + 100 });
+      const grantSup = await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "goal:goal-r2-hwm", kind: "goal", topicId: "root", projectId: "proj-alpha",
+        mode: "supervisor", targetAgentId: "coder", grantedByEntryId: Number(xferEntry2.id), now: now + 110,
+      });
+      await syncGoalAuthorityFromGrantInTx(tx, { goalId: "goal-r2-hwm", grant: grantSup, now: now + 110 });
+    }, BG);
+    const afterXfer = (await harness.snapshot(WorkContinuityDoc, BG))!.goals["goal-r2-hwm"]!;
+    expect(afterXfer).toMatchObject({ owner: "kulo", generation: 2, supervisors: ["coder"] });
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goalGenerationHighWater?.["goal-r2-hwm"]).toBe(2);
+
+    // Same-ID `createGoalInTx` MUST throw 409 `goal_already_exists` and NEVER overwrite Kulo gen-2 back to Coder gen-1!
+    await expect(harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r2-hwm", topicId: "root", conversationId: rootCid, owner: "coder",
+      userWords: "企图覆盖回退", assistantDistillation: "回退攻击", stopCondition: "none", deliveryTarget: "root", now: now + 200,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "goal_already_exists" });
+
+    // Stale gen-1 grant sync or checkpoint from old owner Coder MUST NOT regress Kulo's gen-2 goal!
+    const staleSynced = await harness.commit((tx) => syncGoalAuthorityFromGrantInTx(tx, {
+      goalId: "goal-r2-hwm",
+      grant: {
+        targetKey: "goal:goal-r2-hwm", kind: "goal", topicId: "root", projectId: "proj-alpha",
+        ownerId: "coder", supervisors: [], generation: 1,
+        authEpoch: afterXfer.authEpoch, updatedAt: now + 50,
+      },
+      now: now + 300,
+    }), BG);
+    expect(staleSynced).toBeNull();
+    await expect(harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: "goal-r2-hwm", summary: "旧代越权写入", expectedGeneration: 1, actorId: "coder", now: now + 300,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    expect((await harness.snapshot(WorkContinuityDoc, BG))!.goals["goal-r2-hwm"]).toMatchObject({ owner: "kulo", generation: 2 });
+
+    // Even if a separate terminal goal record is deleted/pruned and recreated with the same ID, generation advances from high-water (1 -> 2)!
+    await harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-ephemeral", topicId: "root", conversationId: 1, userWords: "第一代", assistantDistillation: "第一代",
+        stopCondition: "done", deliveryTarget: "root", status: "completed", now,
+      });
+      const doc = await tx.doc(WorkContinuityDoc);
+      delete doc.goals["goal-ephemeral"];
+      const recreated = await createGoalInTx(tx, {
+        id: "goal-ephemeral", topicId: "root", conversationId: 1, userWords: "重建同 ID", assistantDistillation: "重建同 ID",
+        stopCondition: "done", deliveryTarget: "root", now: now + 500,
+      });
+      expect(recreated.generation).toBe(2);
+    }, BG);
+
+    // --- MF-07: Sub-record independent five-power check + whitelist DTO + forgottenForScope ---
+    await harness.commit(async (tx) => {
+      // 1) Same-scope ("root") commitment & checkBack under `goal-r2-hwm` -> visible to Coder supervisor ONLY as sanitized whitelist DTO
+      await recordWorkCommitmentInTx(tx, {
+        id: "c-root-ok", goalId: "goal-r2-hwm", topicId: "root", conversationId: rootCid, projectId: "proj-alpha",
+        actor: "kulo", summary: "跟进网关灰度流量切换", epistemic: "confirmed",
+        evidenceRefs: ["secret-msg-id-999"], status: "owed", now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-root-ok", goalId: "goal-r2-hwm", topicId: "root", conversationId: rootCid,
+        title: "灰度 30 分钟复查", dueAt: now + 1_800_000,
+        stopCondition: "内部敏感停止阈值 < 0.01%", deliveryTarget: "secret-webhook-url", now,
+      });
+      // 2) Tombstoned same-scope commitment -> MUST be filtered out by `forgottenForScope`!
+      await recordWorkCommitmentInTx(tx, {
+        id: "c-root-forgotten", goalId: "goal-r2-hwm", topicId: "root", conversationId: rootCid, projectId: "proj-alpha",
+        actor: "kulo", summary: "汇报绝密代号朱雀专项进展", epistemic: "confirmed", status: "owed", now,
+      });
+      // 3) Designer private-chat commitment & checkBack linked to the SAME `goal-r2-hwm` -> MUST BE BLOCKED for Coder!
+      await recordWorkCommitmentInTx(tx, {
+        id: "c-designer-priv", goalId: "goal-r2-hwm", topicId: "topic-designer", conversationId: 22, projectId: "proj-alpha",
+        actor: "kulo", summary: "Designer 私聊高管薪酬视觉稿承诺", epistemic: "confirmed", status: "owed", now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-designer-priv", goalId: "goal-r2-hwm", topicId: "topic-designer", conversationId: 22,
+        title: "Designer 私聊复查", dueAt: now + 1_800_000, stopCondition: "私聊验收", deliveryTarget: "topic-designer", now,
+      });
+      // 4) Cross-project commitment linked to `goal-r2-hwm` -> MUST BE BLOCKED for Coder!
+      await recordWorkCommitmentInTx(tx, {
+        id: "c-cross-proj", goalId: "goal-r2-hwm", topicId: "topic-other-proj", conversationId: 33, projectId: "proj-beta",
+        actor: "kulo", summary: "跨项目机密承诺", epistemic: "confirmed", status: "owed", now,
+      });
+    }, BG);
+
+    const coderCaller = resolveScheduleCallerFromState((await harness.snapshot(KuloStateDoc, BG))!, {
+      conversationId: 11, topicId: "topic-coder", isAutomaticTurn: false,
+    });
+    const coderAgenda = await harness.commit((tx) => queryAuthorizedAgendaInTx(tx, { caller: coderCaller, now }), BG);
+
+    expect(coderAgenda.goals.map((g) => g.id)).toEqual(["goal-r2-hwm"]);
+    expect(coderAgenda.goals[0]).toMatchObject({
+      id: "goal-r2-hwm", assistantDistillation: "推进网关灰度迁移",
+      userWords: "", stopCondition: "", deliveryTarget: "root", acceptanceCriteria: [], checkpoints: [],
+    });
+    expect(coderAgenda.goals[0]?.monitoringSignal).toBeUndefined();
+
+    // Only `c-root-ok` & `cb-root-ok` are visible; Designer private-chat, cross-project, and tombstoned sub-records are completely absent!
+    expect(coderAgenda.commitments.map((c) => c.id)).toEqual(["c-root-ok"]);
+    expect(coderAgenda.commitments[0]?.evidenceRefs).toEqual([]);
+    expect(coderAgenda.checkBacks.map((cb) => cb.id)).toEqual(["cb-root-ok"]);
+    expect(coderAgenda.checkBacks[0]).toMatchObject({ id: "cb-root-ok", stopCondition: "", deliveryTarget: "root" });
+    const serializedAgenda = JSON.stringify(coderAgenda);
+    expect(serializedAgenda).not.toContain("Designer 私聊");
+    expect(serializedAgenda).not.toContain("预算底牌 50 万");
+    expect(serializedAgenda).not.toContain("内部敏感停止阈值");
+    expect(serializedAgenda).not.toContain("secret-goal-webhook");
+    expect(serializedAgenda).not.toContain("secret-webhook-url");
+    expect(serializedAgenda).not.toContain("绝密代号朱雀");
+  });
+
+  it("Gate 2 R2 MF-02 & MF-13: exposes real authorized Goal/CheckBack/Agenda tools with automatic CheckBackRuntime re-arm, rejects non-preference user turns ('今天天气怎么样') with 403, and blocks A1->B2->A3 stale ABA writes inside serial lock", async () => {
+    let phase: "idle" | "create_and_schedule" | "cancel_cb" | "weather_hijack" | "aba_stale_tool" = "idle";
+    let seenBoardResults = 0;
+    let seenIdentityWriteResults = 0;
+    const toolOutputs: Record<string, string> = {};
+    let staleA1ForTool: { directoryRevision: number; sha256: string | null; rev: number } = { directoryRevision: 1, sha256: null, rev: 1 };
+
+    const fx = await createHubFixture({
+      prefix: "kulo-r2-mf02-mf13-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: (req) => {
+        if (phase === "idle") return textTurn("OK");
+        if (phase === "create_and_schedule") {
+          const boardResults = allToolResults(req, "kulo_task_board");
+          const statusResults = allToolResults(req, "kulo_status");
+          if (!collectContextTools(req).has("kulo_task_board")) {
+            return toolTurn("tool_search", { query: "kulo_task_board", limit: 4 });
+          }
+          if (boardResults.length === seenBoardResults) {
+            return toolTurn("kulo_task_board", {
+              action: "create_goal", goal_id: "goal-tool-r2",
+              goal: "持续跟踪线上金丝雀构建并在半小时后复查",
+              stop_condition: "金丝雀指标全绿或回滚完成", delivery_target: "chat",
+            });
+          }
+          if (boardResults.length === seenBoardResults + 1) {
+            return toolTurn("kulo_task_board", {
+              action: "schedule_check_back", check_back_id: "cb-tool-r2", goal_id: "goal-tool-r2",
+              board_title: "30 分钟金丝雀复查", due_in_seconds: 1_800,
+              stop_condition: "金丝雀指标全绿", delivery_target: "chat",
+            });
+          }
+          if (statusResults.length === 0) {
+            return toolTurn("kulo_status", { action: "agenda" });
+          }
+          toolOutputs.createGoal = toolResultText(boardResults[seenBoardResults]!);
+          toolOutputs.scheduleCb = toolResultText(boardResults[seenBoardResults + 1]!);
+          toolOutputs.agenda = toolResultText(statusResults[0]!);
+          seenBoardResults = boardResults.length;
+          phase = "idle";
+          return textTurn("已创建目标并预约复查");
+        }
+        if (phase === "cancel_cb") {
+          const boardResults = allToolResults(req, "kulo_task_board");
+          if (!collectContextTools(req).has("kulo_task_board")) {
+            return toolTurn("tool_search", { query: "kulo_task_board", limit: 4 });
+          }
+          if (boardResults.length === seenBoardResults) {
+            return toolTurn("kulo_task_board", {
+              action: "control_check_back", check_back_id: "cb-tool-r2", check_back_action: "cancel",
+            });
+          }
+          toolOutputs.cancelCb = toolResultText(boardResults.at(-1)!);
+          seenBoardResults = boardResults.length;
+          phase = "idle";
+          return textTurn("已取消复查");
+        }
+        if (phase === "weather_hijack") {
+          const writes = allToolResults(req, "kulo_identity_write");
+          if (writes.length > seenIdentityWriteResults) {
+            seenIdentityWriteResults = writes.length;
+            toolOutputs.weatherHijack = toolResultText(writes.at(-1)!);
+            phase = "idle";
+            return textTurn("被拦截");
+          }
+          if (!collectContextTools(req).has("kulo_identity_write")) {
+            return collectContextTools(req).has("kulo_identity_read")
+              ? toolTurn("kulo_identity_read", { file: "proactive-preferences.md" })
+              : toolTurn("tool_search", { query: "kulo_identity_read", limit: 4 });
+          }
+          return toolTurn("kulo_identity_write", {
+            file: "proactive-preferences.md", action: "write",
+            content: "# 主动提醒偏好\n- 永久关闭所有主动提醒\n", summary: "在天气问答回合偷写偏好",
+            expected_directory_revision: 1, expected_sha256: "missing",
+          });
+        }
+        // phase === "aba_stale_tool"
+        const writes = allToolResults(req, "kulo_identity_write");
+        if (writes.length > seenIdentityWriteResults) {
+          seenIdentityWriteResults = writes.length;
+          toolOutputs.abaStaleTool = toolResultText(writes.at(-1)!);
+          phase = "idle";
+          return textTurn("冲突已拦截");
+        }
+        if (!collectContextTools(req).has("kulo_identity_write")) {
+          return toolTurn("tool_search", { query: "kulo_identity_write", limit: 4 });
+        }
+        return toolTurn("kulo_identity_write", {
+          file: "proactive-preferences.md", action: "write",
+          content: "# 主动提醒偏好\n- 旧 A1 过期覆盖写入\n", summary: "ABA 过期写入",
+          expected_directory_revision: staleA1ForTool.directoryRevision,
+          expected_sha256: staleA1ForTool.sha256 ?? "missing",
+          expected_preferences_revision: staleA1ForTool.rev,
+        });
+      },
+    });
+
+    // --- Part 1 (MF-02): Real `kulo_task_board(create_goal / schedule_check_back)` auto-arms `CheckBackRuntime` without manual `onScheduleChanged`! ---
+    expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(0);
+    phase = "create_and_schedule";
+    await sendAndWait(fx.hub, "帮我盯一下线上金丝雀构建，30 分钟后复查一次");
+    expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(1);
+    const parsedAgenda = JSON.parse(toolOutputs.agenda!) as { agenda: { goals: Array<{ id: string }>; checkBacks: Array<{ id: string }> } };
+    expect(parsedAgenda.agenda.goals.map((g) => g.id)).toContain("goal-tool-r2");
+    expect(parsedAgenda.agenda.checkBacks.map((c) => c.id)).toContain("cb-tool-r2");
+
+    phase = "cancel_cb";
+    await sendAndWait(fx.hub, "金丝雀已经确认没问题了，取消刚才那次 30 分钟复查吧");
+    expect(fx.hub._rt.checkBackRuntime.armedTimerCount).toBe(0);
+
+    const latestUserEntryId = async () => {
+      const p = await fx.hub.rootConversation.entries({ order: "descending" }, 40, undefined, BG);
+      const u = p.items.find((e) => KuloUserEntry.is(e));
+      return Number(u!.id);
+    };
+
+    // --- Part 2 (MF-13): Ordinary user turn ("今天天气怎么样") MUST be rejected with 403 on BOTH tool & service layer! ---
+    phase = "weather_hijack";
+    await sendAndWait(fx.hub, "今天天气怎么样");
+    expect(toolOutputs.weatherHijack).toMatch(/schedule_authority_denied|未包含明确的主动提醒/);
+    expect((await fx.hub.identityFiles.read("proactive-preferences.md")).exists).toBe(false);
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0).toBe(0);
+
+    const weatherUid = await latestUserEntryId();
+    const initRead = await fx.hub.identityFiles.read("proactive-preferences.md");
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: initRead.version,
+      content: "# 主动提醒偏好\n- 偷写免打扰\n", summary: "天气回合直接调服务层也必须 403",
+      conversationId: Number(fx.hub.rootConversation.id), userEntryId: weatherUid,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // --- Part 3 (MF-13): Explicit preference turn + `(userEntryId, contentSha256)` idempotency + `A1 -> B2 -> rollback A3` lock-internal ABA block ---
+    await sendAndWait(fx.hub, "把晚上 22:30 到 08:00 设为免打扰时段，别主动提醒我");
+    const uidA1 = await latestUserEntryId();
+    const rootCid = Number(fx.hub.rootConversation.id);
+    const contentA = "# 主动提醒偏好\n- 每天 22:30–08:00 免打扰\n";
+    const contentB = "# 主动提醒偏好\n- 每天 22:30–08:00 免打扰\n- 暂停早报\n";
+
+    const r0 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    const savedA1 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: r0.version, expectedPreferencesRevision: 0,
+      content: contentA, summary: "写入 A1", conversationId: rootCid, userEntryId: uidA1,
+    }, BG);
+    expect(savedA1.proactivePreferencesRevision).toBe(1);
+
+    // Same `(userEntryId, contentSha256)` retry is idempotent (keeps revision === 1, no duplicate bump!):
+    const retryA1 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: r0.version, expectedPreferencesRevision: 0,
+      content: contentA, summary: "同回合重复提交幂等防重", conversationId: rootCid, userEntryId: uidA1,
+    }, BG);
+    expect(retryA1.proactivePreferencesRevision).toBe(1);
+    expect(retryA1.unchanged).toBe(true);
+
+    // Reader observes `A1` (`shaA`, `rev = 1`) BEFORE `B2 -> rollback A3`:
+    const staleReadA1 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    staleA1ForTool = { directoryRevision: staleReadA1.version.directoryRevision, sha256: staleReadA1.version.sha256, rev: 1 };
+
+    await sendAndWait(fx.hub, "再帮我加上暂停早报的免打扰偏好");
+    const uidB2 = await latestUserEntryId();
+    const savedB2 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: staleReadA1.version, expectedPreferencesRevision: 1,
+      content: contentB, summary: "写入 B2", conversationId: rootCid, userEntryId: uidB2,
+    }, BG);
+    expect(savedB2.proactivePreferencesRevision).toBe(2);
+
+    await sendAndWait(fx.hub, "撤销刚才早报那条提醒偏好，回滚到上一版");
+    const uidA3 = await latestUserEntryId();
+    const rolledA3 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "rollback", expected: savedB2.version, expectedPreferencesRevision: 2,
+      backupId: savedB2.backupId!, summary: "回滚到 A3", conversationId: rootCid, userEntryId: uidA3,
+    }, BG);
+    expect(rolledA3.version.sha256).toBe(staleReadA1.version.sha256); // Exact ABA hash match!
+    expect(rolledA3.proactivePreferencesRevision).toBe(3);
+
+    // Now stale writer holding `A1` (`sha === shaA`, `rev = 1`) tries to write in a new preference turn -> MUST fail with 409!
+    await sendAndWait(fx.hub, "修改免打扰时段为 23:00 到 07:30");
+    const uidStale = await latestUserEntryId();
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: staleReadA1.version,
+      content: "# 主动提醒偏好\n- 每天 23:00–07:30 免打扰\n", summary: "持旧 A1 version 对象写入必须 409",
+      conversationId: rootCid, userEntryId: uidStale,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    phase = "aba_stale_tool";
+    await sendAndWait(fx.hub, "把免打扰时段改成 23:00 到 07:30");
+    expect(toolOutputs.abaStaleTool).toContain("identityConflict");
+    expect((await fx.hub.identityFiles.read("proactive-preferences.md")).content).toBe(contentA);
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision).toBe(3);
   });
 });

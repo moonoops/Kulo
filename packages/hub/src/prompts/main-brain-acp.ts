@@ -34,7 +34,11 @@ export interface MainBrainMessageMeta {
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const MAX_IDENTITY_DOC_CHARS = 8_000;
 const MAX_PROACTIVE_PREFS_PROMPT_CHARS = 320;
+const MAX_SEED_NO_SUMMARY_CHARS = 1_400;
+const MAX_SEED_WITH_SUMMARY_CHARS = 2_600;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
+const MAX_COMBINED_ZH_CHARS = 2_200;
+const MAX_COMBINED_EN_CHARS = 3_800;
 const MAX_TOTAL_APPEND_CHARS = 32_000;
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
@@ -43,6 +47,13 @@ const PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
   [KULO_IDENTITY_TEMPLATES["proactive-preferences.md"], KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]]
     .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
 );
+
+const clipEllipsis = (text: string, maxChars: number): string => {
+  const clean = text.trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  return maxChars === 1 ? "…" : `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+};
 
 function formatIdentityDocumentBody(file: IdentityFile | string, rawText: string, redact: (v: string) => string): string {
   if (file !== "proactive-preferences.md") return truncateText(redact(rawText), MAX_IDENTITY_DOC_CHARS);
@@ -57,7 +68,69 @@ function formatIdentityDocumentBody(file: IdentityFile | string, rawText: string
     .join("\n")
     .trim();
   const safe = redact(stripped || rawText.trim());
-  return safe.length <= MAX_PROACTIVE_PREFS_PROMPT_CHARS ? safe : `${safe.slice(0, MAX_PROACTIVE_PREFS_PROMPT_CHARS - 1)}…`;
+  return clipEllipsis(safe, MAX_PROACTIVE_PREFS_PROMPT_CHARS);
+}
+
+function formatDynamicPersonalSections(
+  docs: ReadonlyArray<{ file: IdentityFile | string; text: string }>,
+  redact: (v: string) => string,
+  maxTotalChars: number,
+): string[] {
+  const items = docs
+    .map((d) => ({ file: d.file, header: `## ${d.file}\n`, body: formatIdentityDocumentBody(d.file, d.text, redact) }))
+    .filter((it) => Boolean(it.body));
+  if (!items.length || maxTotalChars <= 0) return [];
+  const fullLen = items.reduce((s, it) => s + it.header.length + it.body.length, 0) + (items.length - 1) * 2;
+  if (fullLen <= maxTotalChars) return items.map((it) => `${it.header}${it.body}`);
+
+  const overhead = items.reduce((s, it) => s + it.header.length, 0) + (items.length - 1) * 2;
+  if (maxTotalChars <= overhead + items.length) {
+    const out: string[] = [];
+    let rem = maxTotalChars;
+    const ordered = [...items].sort((a, b) => (a.file === "proactive-preferences.md" ? -1 : b.file === "proactive-preferences.md" ? 1 : 0));
+    for (const it of ordered) {
+      const sep = out.length ? 2 : 0;
+      const avail = rem - sep - it.header.length;
+      if (avail < 1) continue;
+      const body = clipEllipsis(it.body, avail);
+      out.push(`${it.header}${body}`);
+      rem -= sep + it.header.length + body.length;
+    }
+    return out;
+  }
+
+  const availBody = maxTotalChars - overhead;
+  if (items.length === 1) {
+    return [`${items[0]!.header}${clipEllipsis(items[0]!.body, availBody)}`];
+  }
+  const caps = new Map<string, number>();
+  const prefs = items.find((it) => it.file === "proactive-preferences.md");
+  const others = items.filter((it) => it !== prefs);
+  if (prefs && others.length === 1) {
+    const other = others[0]!;
+    let prefsCap = Math.min(prefs.body.length, Math.max(Math.min(120, Math.floor(availBody / 2)), Math.floor(availBody * 0.4)));
+    let otherCap = Math.min(other.body.length, Math.max(1, availBody - prefsCap));
+    if (otherCap < availBody - prefsCap) prefsCap = Math.min(prefs.body.length, availBody - otherCap);
+    if (prefsCap < availBody - otherCap) otherCap = Math.min(other.body.length, availBody - prefsCap);
+    caps.set(prefs.file, prefsCap);
+    caps.set(other.file, otherCap);
+  } else {
+    const each = Math.max(1, Math.floor(availBody / items.length));
+    items.forEach((it, idx) => caps.set(it.file, idx === items.length - 1 ? availBody - each * (items.length - 1) : each));
+  }
+  return items.map((it) => `${it.header}${clipEllipsis(it.body, caps.get(it.file) ?? 1)}`);
+}
+
+function formatSeedLivingSummarySection(rawSummary: string | undefined, redact: (v: string) => string): string {
+  const trimmed = rawSummary?.trim() ? redact(rawSummary).trim() : "";
+  if (!trimmed) return "";
+  const heading = "# Living Summary\n";
+  const maxBodyWithSuffix = MAX_SEED_LIVING_SUMMARY_CHARS - heading.length - 2;
+  const truncSuffix = "\n…(truncated)";
+  const body = trimmed.length <= maxBodyWithSuffix
+    ? trimmed
+    : `${trimmed.slice(0, Math.max(1, maxBodyWithSuffix - truncSuffix.length))}${truncSuffix}`;
+  return `${heading}${body}`;
 }
 export function formatMainBrainLocalTimestamp(ms: number): string {
   const d = new Date(ms);
@@ -202,6 +275,7 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
   const joined = sections.join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
 }
+export const buildMainBrainStaticSystemPrompt = buildMainBrainStaticPrompt;
 
 /** Builds Plane 3 identity document & user preferred name delta section (omits unedited placeholders). */
 export function buildMainBrainIdentityDelta(
@@ -269,8 +343,10 @@ export function buildMainBrainBindingDelta(
   return `${isEn ? "# Topic Binding Updated" : "# 话题绑定已更新"}\n${lines.join("\n")}`;
 }
 
-/** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
-export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
+function buildSessionSeedWithBudget(
+  ctx: MainBrainPromptContext & { livingSummary?: string },
+  opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number },
+): string {
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
   const t = <T>(en: T, zh: T) => (isEn ? en : zh);
@@ -300,22 +376,48 @@ export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { living
     lines.push(`${t("- Projects: ", "- 项目：")}${shown.join(t(", ", "、"))}${more}`);
   }
 
-
-  const sections: string[] = [];
   const dynamicDocs = (ctx.identityDocuments ?? []).filter(
     (d) => DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
   );
-  for (const d of dynamicDocs) sections.push(`## ${d.file}\n${formatIdentityDocumentBody(d.file, d.text, redact)}`);
+  let sessionContextSection = "";
   if (lines.length) {
     if (!ctx.scoped && (ctx.enabledMcpTools === undefined || ctx.enabledMcpTools.includes("kulo_tasks"))) lines.push(t(
       "Call kulo_tasks(action=\"environment\") for full live devices and project paths.",
       "完整实时设备与项目路径请调 kulo_tasks(action=\"environment\")。",
     ));
-    sections.push(`${t("# Session Context", "# 会话环境索引")}\n${lines.join("\n")}`);
+    sessionContextSection = `${t("# Session Context", "# 会话环境索引")}\n${lines.join("\n")}`;
   }
-  const cleanSummary = ctx.livingSummary?.trim() ? truncateText(redact(ctx.livingSummary), MAX_SEED_LIVING_SUMMARY_CHARS) : "";
-  if (cleanSummary) sections.push(`# Living Summary\n${cleanSummary}`);
+  const livingSummarySection = formatSeedLivingSummarySection(ctx.livingSummary, redact);
+  const defaultSeedCap = livingSummarySection ? MAX_SEED_WITH_SUMMARY_CHARS : MAX_SEED_NO_SUMMARY_CHARS;
+  const seedCap = opts?.maxSeedChars !== undefined ? Math.min(defaultSeedCap, Math.max(0, opts.maxSeedChars)) : defaultSeedCap;
+  const afterSummaryBudget = livingSummarySection
+    ? Math.max(0, seedCap - livingSummarySection.length - (dynamicDocs.length || sessionContextSection ? 2 : 0))
+    : seedCap;
+  const nonSummaryBudget = opts?.maxDynamicAndContextChars !== undefined
+    ? Math.min(afterSummaryBudget, Math.max(0, opts.maxDynamicAndContextChars))
+    : afterSummaryBudget;
+
+  const minDocsReserve = dynamicDocs.length
+    ? dynamicDocs.reduce((s, d) => s + d.file.length + 5, 0) + (dynamicDocs.length - 1) * 2 + 20
+    : 0;
+  if (dynamicDocs.length && sessionContextSection && sessionContextSection.length + 2 + minDocsReserve > nonSummaryBudget) {
+    const reserveForDocs = Math.min(Math.max(minDocsReserve, Math.floor(nonSummaryBudget * 0.55)), nonSummaryBudget);
+    const ctxCap = Math.max(0, nonSummaryBudget - (reserveForDocs > 0 ? reserveForDocs + 2 : 0));
+    sessionContextSection = ctxCap >= 20 ? clipEllipsis(sessionContextSection, ctxCap) : "";
+  }
+
+  const dynamicBudget = Math.max(0, nonSummaryBudget - (sessionContextSection ? sessionContextSection.length + (dynamicDocs.length ? 2 : 0) : 0));
+  const sections: string[] = [
+    ...formatDynamicPersonalSections(dynamicDocs, redact, dynamicBudget),
+    ...(sessionContextSection ? [sessionContextSection] : []),
+    ...(livingSummarySection ? [livingSummarySection] : []),
+  ];
   return sections.join("\n\n");
+}
+
+/** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
+export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
+  return buildSessionSeedWithBudget(ctx);
 }
 
 /** Builds full live environment payload returned on-demand by `kulo_tasks(action="environment")`. */
@@ -353,6 +455,23 @@ export function buildMainBrainEnvironmentView(ctx: MainBrainPromptContext & { li
 
 /** Backward-compatible combined prompt builder (Plane 1 static + Plane 2 compact seed). */
 export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
-  const joined = [buildMainBrainStaticPrompt(ctx), buildMainBrainSessionSeed(ctx)].filter(Boolean).join("\n\n");
+  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
+  const staticPrompt = buildMainBrainStaticPrompt(ctx);
+  const hasDynamicDocs = Boolean(ctx.identityDocuments?.some(
+    (d) => DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
+  ));
+  let seed: string;
+  if (hasDynamicDocs) {
+    const baseStaticPrompt = buildMainBrainStaticPrompt({ ...ctx, userName: undefined, identityDocuments: undefined });
+    const combinedBaseCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
+    const remNonSummary = Math.max(0, combinedBaseCap - baseStaticPrompt.length - 2);
+    seed = buildSessionSeedWithBudget(ctx, {
+      maxDynamicAndContextChars: remNonSummary,
+      ...(!ctx.livingSummary?.trim() ? { maxSeedChars: remNonSummary } : {}),
+    });
+  } else {
+    seed = buildMainBrainSessionSeed(ctx);
+  }
+  const joined = [staticPrompt, seed].filter(Boolean).join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
 }

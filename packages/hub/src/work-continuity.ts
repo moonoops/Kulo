@@ -1,43 +1,23 @@
+import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import type { EntryId, Harness, Tx } from "@earendil-works/pi-durable";
-import type { AssistantQuietHours, AssistantWatchRule, IdentitySaved, IdentityVersion, OngoingTaskAction, TicketRecord } from "@kulo/protocol";
+import { UserEntry, type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
+import type { AssistantQuietHours, AssistantWatchRule, IdentitySaved, IdentityVersion, OngoingTaskAction } from "@kulo/protocol";
 import { computeWatchRuleVersion } from "./assistant-matter.js";
 import { AssistantDoc, ensureAssistantState, isAssistantAppActive, recordWatchRulesTriggeredInDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
-import {
-  evaluateProactivePreferencesText, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles,
-  type ProactivePreferenceCandidate, type ProactivePreferenceEvaluation,
-} from "./identity-files.js";
+import { evaluateProactivePreferencesText, getObservedProactivePreferencesRevision, hasExplicitProactivePreferenceIntent, IdentityFilesError, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles, type ProactivePreferenceCandidate, type ProactivePreferenceEvaluation } from "./identity-files.js";
 import { watchSources } from "./ongoing-plan.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
-import {
-  admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch,
-  ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
-} from "./proactive-delivery.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord } from "./proactive-delivery.js";
+import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
 import { KuloMainCheckinsDoc } from "./recurring-calendar.js";
-import {
-  canInspectScheduleTarget, evaluateCrossAgentWorkAuthority,
-  type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
-} from "./schedule-authority.js";
-import { isTicketUnfinished, KuloStateDoc } from "./state.js";
-import { ContentPublicationEntry } from "./ui-cards.js";
-import {
-  advanceCheckBackGenerationInDoc, appendGoalCheckpointInDoc, applyGoalAuthorityGrantInDoc,
-  bumpProactivePreferencesRevisionInDoc, cloneContinuity as clone, computeQuietHoursEndAfter,
-  controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState, isCommitmentOwed, isWithinQuietHours,
-  projectCrossAgentGoalSummary, projectCrossAgentTicketSummary, recordDecisionBasisInDoc,
-  recordWorkCommitmentInDoc, redactContinuitySummary as redactSummary, reqContinuityText as reqText,
-  rescheduleCheckBackInDoc, resolveRecordTopicId, scheduleCheckBackInDoc, updateGoalStatusInDoc, WorkContinuityDoc,
-  type AgendaSummaryItem, type AuthorizedAgendaView, type CheckBackClaimant, type CheckBackRecord,
-  type ClaimCheckBackResult, type CreateGoalInput, type DecisionBasisRecord, type GoalRecord, type GoalStatus,
-  type QueryAuthorizedAgendaOptions, type RecordDecisionBasisInput, type RecordWorkCommitmentInput,
-  type ScheduleCheckBackInput, type WorkCommitmentRecord, type WorkCommitmentStatus,
-} from "./work-continuity-doc.js";
-import {
-  ensureWorkHandoffState, getWorkAuthorityGrantInTx, resolveProactivePreferencesTextInTx, WorkHandoffDoc, type WorkHandoffDurableState,
-} from "./work-handoff.js";
+import { computeWorkTargetAuthEpoch, detectAutomaticTurnFromDescendingEntries, extractUserEntryPlainText, isAutomaticScheduleTurnEntry, resolveScheduleCallerFromState, scheduleAuthorityDenied, type ScheduleCaller, type WorkAuthorityGrant } from "./schedule-authority.js";
+import { isActiveRootConversation, KuloStateDoc } from "./state.js";
+import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
+import { appendGoalCheckpointInDoc, applyGoalAuthorityGrantInDoc, authorizeControlCheckBackInDocs, authorizeCreateGoalInDocs, authorizeScheduleCheckBackInDocs, buildAuthorizedAgendaFromDocs, bumpProactivePreferencesRevisionInDoc, claimCheckBackInDoc, cloneContinuity as clone, completeCheckBackInDoc, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState, isCommitmentOwed, notifyCheckBackScheduleChanged, recordDecisionBasisInDoc, recordWorkCommitmentInDoc, recoverCheckBacksInDoc, reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc, scheduleCheckBackInDoc, updateGoalStatusInDoc, WorkContinuityDoc, type AuthorizedAgendaView, type CheckBackClaimant, type CheckBackRecord, type CheckBackScheduleListener, type ClaimCheckBackResult, type CreateGoalInput, type DecisionBasisRecord, type GoalRecord, type GoalStatus, type QueryAuthorizedAgendaOptions, type RecordDecisionBasisInput, type RecordWorkCommitmentInput, type ScheduleCheckBackInput, type WorkCommitmentRecord, type WorkCommitmentStatus } from "./work-continuity-doc.js";
+import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, resolveProactivePreferencesTextInTx, WorkHandoffDoc } from "./work-handoff.js";
 export * from "./work-continuity-doc.js";
 
 const PUB_REF_RE = /^pub:([1-9]\d*):([1-9]\d*)$/;
@@ -48,11 +28,13 @@ export const createGoalInTx = async (tx: Tx, input: CreateGoalInput): Promise<Go
 export async function syncGoalAuthorityFromGrantInTx(
   tx: Tx, input: { goalId?: string; targetKey?: string; grant?: WorkAuthorityGrant; now?: number },
 ): Promise<GoalRecord | null> {
-  const continuity = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(continuity);
+  const [continuity, stateDoc, asstDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+  ensureWorkContinuityState(continuity);
   const key = input.grant?.targetKey ?? input.targetKey ?? (input.goalId ? `goal:${input.goalId}` : undefined);
-  const grant = input.grant ?? (key ? await getWorkAuthorityGrantInTx(tx, key) : undefined) ?? (input.goalId ? await getWorkAuthorityGrantInTx(tx, input.goalId) : undefined);
-  if (!grant) return null;
-  const synced = applyGoalAuthorityGrantInDoc(continuity, grant, input.now ?? grant.updatedAt);
+  const stored = (key ? await getWorkAuthorityGrantInTx(tx, key) : undefined) ?? (input.goalId ? await getWorkAuthorityGrantInTx(tx, input.goalId) : undefined);
+  const grant = input.grant ?? stored;
+  if (!grant || !grant.authEpoch.startsWith("wa1:") || grant.authEpoch !== computeWorkTargetAuthEpoch(stateDoc, asstDoc, grant)) return null;
+  const synced = applyGoalAuthorityGrantInDoc(continuity, grant, input.now ?? grant.updatedAt, { authoritativeGrant: stored });
   return synced ? clone(synced) : null;
 }
 
@@ -69,20 +51,10 @@ export const updateGoalStatusInTx = async (
 export const recordDecisionBasisInTx = async (tx: Tx, input: RecordDecisionBasisInput): Promise<DecisionBasisRecord> =>
   recordDecisionBasisInDoc(await tx.doc(WorkContinuityDoc), input);
 
-export async function reviewDecisionBasisInTx(
+export const reviewDecisionBasisInTx = async (
   tx: Tx, input: { id: string; status: "challenged" | "revised"; revisedBy?: string; replacement?: Omit<RecordDecisionBasisInput, "topicId" | "conversationId" | "goalId">; now?: number },
-): Promise<{ previous: DecisionBasisRecord; replacement?: DecisionBasisRecord }> {
-  const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-  const cur = doc.decisionBases[input.id];
-  if (!cur) throw new KuloHttpError(404, "decision_basis_not_found", "决定依据不存在。");
-  const now = input.now ?? Date.now();
-  const replacement = input.status === "revised" && input.replacement
-    ? recordDecisionBasisInDoc(doc, { ...input.replacement, goalId: cur.goalId, topicId: cur.topicId, conversationId: cur.conversationId, now }) : undefined;
-  cur.status = input.status;
-  if (replacement?.id || input.revisedBy?.trim()) cur.revisedBy = replacement?.id ?? input.revisedBy!.trim();
-  cur.updatedAt = now; doc.revision++;
-  return compact({ previous: clone(cur), replacement });
-}
+): Promise<{ previous: DecisionBasisRecord; replacement?: DecisionBasisRecord }> =>
+  reviewDecisionBasisInDoc(await tx.doc(WorkContinuityDoc), input);
 
 export const recordWorkCommitmentInTx = async (tx: Tx, input: RecordWorkCommitmentInput): Promise<WorkCommitmentRecord> =>
   recordWorkCommitmentInDoc(await tx.doc(WorkContinuityDoc), input);
@@ -133,11 +105,24 @@ export interface SettleFiniteWatchHitInput {
   ruleId: string; now: number; wakeId?: string; goalId?: string; topicId?: string; conversationId?: number;
   projectId?: string | null; situationId?: string; situationKey?: string; sourceApp?: string; sourceLabel?: string;
   title: string; summary: string; evidenceRefs?: readonly string[]; sourceEventIds?: readonly string[];
-  isCritical?: boolean; quietHours?: AssistantQuietHours;
+  isCritical?: boolean; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string;
 }
 export type SettleFiniteWatchHitResult =
   | { settled: true; quietDeferred: boolean; quietEndsAt?: number; rule: AssistantWatchRule; commitment: WorkCommitmentRecord; delivery: ProactiveDeliveryRecord }
   | { settled: false; reason: "rule_not_found" | "rule_inactive" | "already_triggered" | "not_finite_watch" };
+
+async function evaluateWatchQuietInTx(
+  tx: Tx, opts: { now: number; topicId: string; projectId?: string | null; isCritical?: boolean; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string },
+) {
+  const st = await tx.doc(KuloStateDoc), tp = st.topics?.[opts.topicId];
+  const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
+    explicitText: opts.proactivePreferencesText, ledgerDbPath: opts.ledgerDbPath, projectId: opts.projectId ?? tp?.projectId,
+  });
+  return evaluateEffectiveQuietWindow({
+    nowMs: opts.now, quietHours: opts.quietHours, proactivePreferencesText: prefsText,
+    isCritical: opts.isCritical, isWatchRule: true, timezone: opts.quietHours?.timezone,
+  });
+}
 
 async function recordQuietWatchObligationInTx(
   tx: Tx, rule: AssistantWatchRule, input: SettleFiniteWatchHitInput, quietDeferred: boolean, quietEndsAt?: number,
@@ -182,9 +167,12 @@ export async function settleFiniteWatchHitInTx(tx: Tx, input: SettleFiniteWatchH
   }
   Object.assign(rule, { status: "triggered" as const, lastTriggeredAt: input.now, triggerCount: (rule.triggerCount ?? 0) + 1, updatedAt: input.now });
   asstDoc.revision++;
-  const qh = input.quietHours ?? asstDoc.quietHours;
-  const quietDeferred = !input.isCritical && qh?.allowWatchRules !== true && isWithinQuietHours(qh, input.now);
-  const quietEndsAt = quietDeferred ? (computeQuietHoursEndAfter(qh, input.now) ?? undefined) : undefined;
+  const qh = input.quietHours ?? asstDoc.quietHours, topicId = input.topicId ?? rule.targetTopicId ?? "root";
+  const effQuiet = await evaluateWatchQuietInTx(tx, {
+    now: input.now, topicId, projectId: input.projectId, isCritical: input.isCritical,
+    quietHours: qh, proactivePreferencesText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath,
+  });
+  const quietDeferred = effQuiet.quiet, quietEndsAt = quietDeferred ? (effQuiet.nextEffectiveWakeAt ?? undefined) : undefined;
   const { commitment, delivery } = await recordQuietWatchObligationInTx(tx, rule, input, quietDeferred, quietEndsAt);
   return { settled: true, quietDeferred, quietEndsAt, rule: clone(rule), commitment, delivery };
 }
@@ -195,10 +183,11 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
     rules: readonly Pick<AssistantWatchRule, "id">[]; now: number; topicId?: string; conversationId?: number;
     situationId?: string; situationKey?: string; sourceApp?: string; sourceLabel?: string;
     title: string; summary: string; eventIds?: readonly string[]; quietHours?: AssistantQuietHours;
+    proactivePreferencesText?: string; ledgerDbPath?: string;
   },
 ): Promise<Array<{ rule: AssistantWatchRule; commitment: WorkCommitmentRecord; delivery: ProactiveDeliveryRecord }>> {
   const asstDoc = await tx.doc(AssistantDoc); ensureAssistantState(asstDoc);
-  const qh = input.quietHours ?? asstDoc.quietHours, quietEndsAt = computeQuietHoursEndAfter(qh, input.now) ?? undefined;
+  const qh = input.quietHours ?? asstDoc.quietHours;
   const out: Array<{ rule: AssistantWatchRule; commitment: WorkCommitmentRecord; delivery: ProactiveDeliveryRecord }> = [];
   for (const cand of input.rules) {
     const live = asstDoc.watchRules?.find((r) => r.id === cand.id);
@@ -208,17 +197,21 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
         ruleId: live.id, now: input.now, topicId: input.topicId, conversationId: input.conversationId,
         situationId: input.situationId, situationKey: input.situationKey, sourceApp: input.sourceApp,
         sourceLabel: input.sourceLabel, title: input.title, summary: input.summary,
-        sourceEventIds: input.eventIds, quietHours: qh,
+        sourceEventIds: input.eventIds, quietHours: qh, proactivePreferencesText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath,
       });
       if (res.settled) out.push({ rule: res.rule, commitment: res.commitment, delivery: res.delivery });
     } else {
+      const eff = await evaluateWatchQuietInTx(tx, {
+        now: input.now, topicId: input.topicId ?? live.targetTopicId ?? "root", quietHours: qh,
+        proactivePreferencesText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath,
+      });
       recordWatchRulesTriggeredInDoc(asstDoc, [live.id], input.now, input.situationId);
       const { commitment, delivery } = await recordQuietWatchObligationInTx(tx, live, {
         ruleId: live.id, now: input.now, wakeId: `watch-quiet:${live.id}:${input.situationId ?? input.now}`,
         topicId: input.topicId, conversationId: input.conversationId, situationId: input.situationId,
         situationKey: input.situationKey, sourceApp: input.sourceApp, sourceLabel: input.sourceLabel,
         title: input.title, summary: input.summary, sourceEventIds: input.eventIds, quietHours: qh,
-      }, true, quietEndsAt);
+      }, true, eff.nextEffectiveWakeAt ?? undefined);
       out.push({ rule: clone(live), commitment, delivery });
     }
   }
@@ -228,46 +221,171 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
 export const bumpProactivePreferencesRevisionInTx = async (tx: Tx, snapshotText?: string): Promise<number> =>
   bumpProactivePreferencesRevisionInDoc(await tx.doc(WorkContinuityDoc), snapshotText);
 
+async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explicitEntryId: number | undefined, ctx: Context): Promise<EntryRecord> {
+  const conv = await harness.conversation(cid as ConversationId, ctx).catch(() => undefined);
+  const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
+  if (!page?.items.length || (explicitEntryId === undefined && detectAutomaticTurnFromDescendingEntries(page.items))) {
+    throw scheduleAuthorityDenied("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。");
+  }
+  const cand = explicitEntryId !== undefined
+    ? (page.items.find((e) => Number(e.id) === explicitEntryId) ?? await harness.commit((tx) => tx.entry(explicitEntryId as EntryId), ctx).catch(() => undefined))
+    : page.items.find((e) => (KuloUserEntry.is(e) || UserEntry.is(e)) && !isAutomaticScheduleTurnEntry(e));
+  if (!cand || Number(cand.conversationId) !== cid || !(KuloUserEntry.is(cand) || UserEntry.is(cand)) || isAutomaticScheduleTurnEntry(cand)) {
+    throw scheduleAuthorityDenied("仅允许在真实用户发言回合修改主动提醒偏好。");
+  }
+  return cand;
+}
+
 export async function mutateProactivePreferencesWithRevision(
   harness: Harness, identityFiles: KuloIdentityFiles,
-  input: { action?: "write" | "rollback"; expected: IdentityVersion; content?: string; backupId?: string; summary: string; commandId?: string },
+  input: {
+    action?: "write" | "rollback"; expected: IdentityVersion; expectedPreferencesRevision?: number;
+    content?: string; backupId?: string; summary: string; commandId?: string; conversationId?: number; userEntryId?: number;
+  },
   ctx: Context = BG,
 ): Promise<IdentitySaved & { proactivePreferencesRevision: number }> {
-  if (input.commandId) {
-    const existingRev = (await harness.snapshot(WorkContinuityDoc, ctx))?.proactivePreferencesCommands?.[input.commandId];
-    if (existingRev !== undefined) {
-      const cur = await identityFiles.read(PROACTIVE_PREFERENCES_FILE);
-      return {
-        file: PROACTIVE_PREFERENCES_FILE, version: cur.version, backupId: cur.lastBackup?.backupId ?? null,
-        unchanged: true, proactivePreferencesRevision: existingRev,
-        metadata: { operation: input.action === "rollback" ? "rollback" : "save", summary: input.summary, savedAt: new Date().toISOString(), restoredMissing: !cur.exists },
-      };
-    }
+  const stSnap = await harness.snapshot(KuloStateDoc, ctx);
+  const cid = Number(input.conversationId ?? stSnap?.activeRootConversationId ?? stSnap?.topics?.root?.conversationId ?? 1);
+  if ((stSnap && !isActiveRootConversation(cid, stSnap)) || stSnap?.conversationToTicket?.[String(cid)] || stSnap?.conversationToSubagent?.[String(cid)]) {
+    throw scheduleAuthorityDenied("仅允许在 Kulo 主会话中更新主动提醒偏好。");
   }
-  const saved = input.action === "rollback"
-    ? await identityFiles.rollbackProactivePreferences({ expected: input.expected, backupId: input.backupId, summary: input.summary })
-    : await identityFiles.saveProactivePreferences({ expected: input.expected, content: input.content, summary: input.summary });
-  const latestRead = !saved.unchanged ? await identityFiles.read(PROACTIVE_PREFERENCES_FILE).catch(() => undefined) : undefined;
-  const proactivePreferencesRevision = await harness.commit(async (tx) => {
-    const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-    const rev = saved.unchanged ? (doc.proactivePreferencesRevision ?? 0) : bumpProactivePreferencesRevisionInDoc(doc, latestRead?.content ?? input.content ?? "");
-    if (input.commandId) { doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesCommands[input.commandId] = rev; }
-    return rev;
-  }, ctx);
-  return { ...saved, proactivePreferencesRevision };
+  const act = input.action ?? "write";
+  const userEntry = await resolveCurrentUserTurnEntry(harness, cid, input.userEntryId, ctx);
+  if (!hasExplicitProactivePreferenceIntent(extractUserEntryPlainText(userEntry).trim(), act)) {
+    throw scheduleAuthorityDenied("当前用户消息未包含明确的主动提醒或静默免打扰偏好设置意图，禁止永久改写偏好。");
+  }
+  const uid = Number(userEntry.id);
+  const opDigest = createHash("sha256").update(act === "rollback" ? `rollback:${input.backupId?.trim() ?? ""}` : `write:${input.content ?? ""}`, "utf8").digest("hex");
+  const idempKey = `pref:${uid}:${opDigest}`, cmdKey = input.commandId ? `cmd:${uid}:${input.commandId}` : undefined;
+  const expRev = input.expectedPreferencesRevision ?? getObservedProactivePreferencesRevision(input.expected);
+
+  const lockHooks = {
+    expectedPreferencesRevision: expRev,
+    beforeCommitInLock: async (info: { currentRevision: number; currentVersion: IdentityVersion; exists: boolean; lastBackupId: string | null }) => {
+      const snap = await harness.snapshot(WorkContinuityDoc, ctx);
+      const authRev = Math.max(snap?.proactivePreferencesRevision ?? 0, info.currentRevision);
+      identityFiles.syncProactivePreferencesRevisionFloor(authRev);
+      if (cmdKey && snap?.proactivePreferencesCommandDigests?.[cmdKey] && snap.proactivePreferencesCommandDigests[cmdKey] !== opDigest) {
+        throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+      }
+      const existingRev = snap?.proactivePreferencesCommands?.[idempKey] ?? (cmdKey ? snap?.proactivePreferencesCommands?.[cmdKey] : undefined);
+      if (existingRev !== undefined) {
+        return {
+          shortCircuit: {
+            file: PROACTIVE_PREFERENCES_FILE, version: info.currentVersion, backupId: info.lastBackupId,
+            unchanged: true, proactivePreferencesRevision: existingRev,
+            metadata: { operation: act === "rollback" ? "rollback" as const : "save" as const, summary: input.summary, savedAt: new Date().toISOString(), restoredMissing: !info.exists },
+          },
+        };
+      }
+      if (expRev !== undefined && expRev !== authRev) {
+        throw new IdentityFilesError(409, "identityConflict", "主动提醒偏好版本已发生变更（ABA 冲突），请重新读取后再保存。");
+      }
+    },
+    commitInLock: ({ unchanged, nextContent, proposedRevision }: { unchanged: boolean; nextContent: string; proposedRevision: number }) =>
+      harness.commit(async (tx) => {
+        const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
+        if (!unchanged && proposedRevision > (doc.proactivePreferencesRevision ?? 0) + 1) doc.proactivePreferencesRevision = proposedRevision - 1;
+        const rev = unchanged ? Math.max(doc.proactivePreferencesRevision ?? 0, proposedRevision) : bumpProactivePreferencesRevisionInDoc(doc, nextContent);
+        doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesCommands[idempKey] = rev;
+        if (cmdKey) {
+          doc.proactivePreferencesCommands[cmdKey] = rev;
+          doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[cmdKey] = opDigest;
+        }
+        const keys = Object.keys(doc.proactivePreferencesCommands);
+        if (keys.length > 256) for (const k of keys.slice(0, keys.length - 256)) delete doc.proactivePreferencesCommands[k];
+        return rev;
+      }, ctx),
+  };
+  const saved = act === "rollback"
+    ? await identityFiles.rollbackProactivePreferences({ expected: input.expected, expectedPreferencesRevision: expRev, backupId: input.backupId, summary: input.summary }, lockHooks)
+    : await identityFiles.saveProactivePreferences({ expected: input.expected, expectedPreferencesRevision: expRev, content: input.content, summary: input.summary }, lockHooks);
+  const rev = (saved as { proactivePreferencesRevision?: number }).proactivePreferencesRevision
+    ?? (await harness.snapshot(WorkContinuityDoc, ctx))?.proactivePreferencesRevision ?? identityFiles.proactivePreferencesRevision;
+  return { ...saved, proactivePreferencesRevision: rev };
 }
 
 export async function evaluateAssistantProactiveAdmission(
   harness: Harness,
   input: ProactivePreferenceCandidate & { ledgerDbPath?: string; getPreferencesText?: () => string | undefined | Promise<string | undefined> },
   ctx: Context = BG,
-): Promise<{ evaluation: ProactivePreferenceEvaluation; revision: number }> {
+): Promise<{ evaluation: ProactivePreferenceEvaluation; revision: number; effectiveQuiet: ReturnType<typeof evaluateEffectiveQuietWindow> }> {
   const explicitText = input.getPreferencesText ? await input.getPreferencesText() : undefined;
-  const { text, revision } = await harness.commit(async (tx) => {
-    const st = await tx.doc(KuloStateDoc), topic = input.topicId ? st.topics?.[input.topicId] : undefined;
-    return resolveProactivePreferencesTextInTx(tx, { explicitText, ledgerDbPath: input.ledgerDbPath, projectId: topic?.projectId });
+  const { text, revision, qh } = await harness.commit(async (tx) => {
+    const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+    const resolved = await resolveProactivePreferencesTextInTx(tx, {
+      explicitText, ledgerDbPath: input.ledgerDbPath, projectId: input.topicId ? st.topics?.[input.topicId]?.projectId : undefined,
+    });
+    return { ...resolved, qh: asst.quietHours ? clone(asst.quietHours) : undefined };
   }, ctx);
-  return { evaluation: evaluateProactivePreferencesText(text, input), revision };
+  const effectiveQuiet = evaluateEffectiveQuietWindow({
+    nowMs: input.nowMs ?? Date.now(), quietHours: qh, proactivePreferencesText: text,
+    isCritical: input.isCritical, isWatchRule: input.track === "requested", timezone: input.timezone ?? qh?.timezone,
+  });
+  return { evaluation: evaluateProactivePreferencesText(text, input), revision, effectiveQuiet };
+}
+
+export async function deferProactiveDeliveryForQuietWindowInTx(
+  tx: Tx, input: { recKey: string; now: number; quietEndsAt?: number | null },
+): Promise<boolean> {
+  const [doc, deliveryDoc, stateDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc)]);
+  ensureWorkContinuityState(doc); ensureProactiveDeliveryState(deliveryDoc);
+  const rec = deliveryDoc.records[input.recKey];
+  if (!rec || rec.reviewOutcome === "cancelled" || (rec.deliveryStatus === "published" && !rec.notificationPending)) return false;
+  Object.assign(rec, { deliveryStatus: "deferred" as const, reviewOutcome: "prepared" as const, outcomeReason: "quiet_hours_deferred", updatedAt: input.now });
+  delete rec.notificationPending; delete rec.compensatedAt;
+  let linkedFound = false;
+  for (const c of Object.values(doc.commitments)) {
+    if (c.deliveryRecordKey === input.recKey && isCommitmentOwed(c)) {
+      c.status = "deferred"; c.dueAt = input.quietEndsAt ?? c.dueAt; c.updatedAt = input.now; linkedFound = true;
+    }
+  }
+  if (!linkedFound && rec.track === "requested") {
+    recordWorkCommitmentInDoc(doc, {
+      topicId: rec.target, conversationId: rec.conversationId, projectId: stateDoc.topics?.[rec.target]?.projectId, actor: "kulo",
+      summary: rec.summary || rec.title, epistemic: "confirmed",
+      evidenceRefs: rec.ruleIds.length ? rec.ruleIds.map((r) => `watch:${r}`) : [`wake:${rec.wakeId}`],
+      recordedAt: rec.createdAt, dueAt: input.quietEndsAt ?? undefined, status: "deferred", deliveryRecordKey: rec.key, now: input.now,
+    });
+  } else if (linkedFound) doc.revision++;
+  return true;
+}
+
+export async function inspectDeferredQuietWakeScheduleInTx(
+  tx: Tx, input: { now: number; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string },
+): Promise<{ hasDue: boolean; nextWakeAt: number | null }> {
+  const [doc, asstDoc, stateDoc, deliveryDoc] = await Promise.all([
+    tx.doc(WorkContinuityDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc),
+  ]);
+  ensureWorkContinuityState(doc); ensureAssistantState(asstDoc); ensureProactiveDeliveryState(deliveryDoc);
+  const qh = input.quietHours ?? asstDoc.quietHours, seenDeliv = new Set<string>();
+  let hasDue = false, earliest: number | null = null;
+  const noteWake = (at: number | null) => { if (at !== null) earliest = earliest === null ? at : Math.min(earliest, at); };
+  for (const c of Object.values(doc.commitments)) {
+    if (c.status !== "deferred" || c.actor !== "kulo") continue;
+    if (c.deliveryRecordKey) seenDeliv.add(c.deliveryRecordKey);
+    const linked = c.deliveryRecordKey ? deliveryDoc.records[c.deliveryRecordKey] : undefined, topic = stateDoc.topics?.[c.topicId];
+    if (linked?.outcomeReason !== "quiet_hours_deferred" && c.dueAt !== undefined && c.dueAt > input.now) { noteWake(c.dueAt); continue; }
+    const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
+      explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
+    });
+    const isWatch = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
+    const eff = evaluateEffectiveQuietWindow({
+      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: linked?.isCritical, isWatchRule: isWatch, timezone: qh?.timezone,
+    });
+    if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
+  }
+  for (const rec of Object.values(deliveryDoc.records)) {
+    if (rec.deliveryStatus !== "deferred" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key)) continue;
+    const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
+      explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
+    });
+    const eff = evaluateEffectiveQuietWindow({
+      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: rec.ruleIds.length > 0, timezone: qh?.timezone,
+    });
+    if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
+  }
+  return { hasDue, nextWakeAt: earliest };
 }
 
 export async function drainDeferredQuietHoursObligationsInTx(
@@ -277,26 +395,31 @@ export async function drainDeferredQuietHoursObligationsInTx(
     tx.doc(WorkContinuityDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc),
   ]);
   ensureWorkContinuityState(doc); ensureAssistantState(asstDoc); ensureProactiveDeliveryState(deliveryDoc);
-  const qh = input.quietHours ?? asstDoc.quietHours;
-  if (qh?.allowWatchRules !== true && isWithinQuietHours(qh, input.now)) return { stillQuiet: true, drained: [], cancelledIds: [] };
-
+  const qh = input.quietHours ?? asstDoc.quietHours, seenDeliv = new Set<string>();
   const drained: Array<{ commitment: WorkCommitmentRecord; delivery?: ProactiveDeliveryRecord }> = [], cancelledIds: string[] = [];
-  let dirty = false, deferredByPrefs = false;
+  let dirty = false, deferredByQuiet = false;
   for (const c of Object.values(doc.commitments)) {
     if (c.status !== "deferred" || c.actor !== "kulo" || (input.topicId && c.topicId !== input.topicId)) continue;
+    if (c.deliveryRecordKey) seenDeliv.add(c.deliveryRecordKey);
     const linked = c.deliveryRecordKey ? deliveryDoc.records[c.deliveryRecordKey] : undefined, topic = stateDoc.topics?.[c.topicId];
     if (linked?.outcomeReason !== "quiet_hours_deferred" && c.dueAt !== undefined && c.dueAt > input.now) continue;
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
-    const track = linked?.track ?? (c.evidenceRefs.some((r) => r.startsWith("watch:")) ? "requested" : "unrequested");
+    const isWatch = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
+    const track = linked?.track ?? (isWatch ? "requested" : "unrequested");
+    const effQuiet = evaluateEffectiveQuietWindow({
+      nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText,
+      isCritical: linked?.isCritical, isWatchRule: isWatch, timezone: qh?.timezone,
+    });
+    if (effQuiet.quiet) {
+      if (effQuiet.nextEffectiveWakeAt && c.dueAt !== effQuiet.nextEffectiveWakeAt) { c.dueAt = effQuiet.nextEffectiveWakeAt; dirty = true; }
+      deferredByQuiet = true; continue;
+    }
     const prefEval = evaluateProactivePreferencesText(prefsText, {
       track, isCritical: linked?.isCritical, topicId: c.topicId, topicTitle: topic?.title,
       sourceApp: linked?.sourceApp, title: linked?.title, summary: c.summary, nowMs: input.now, timezone: qh?.timezone,
     });
-    if (!prefEval.allowed && prefEval.action === "defer_quiet_hours" && !(track === "requested" && qh?.allowWatchRules === true)) {
-      deferredByPrefs = true; continue;
-    }
     const srcOff = Boolean(linked && !isAssistantAppActive(asstDoc, linked.sourceApp));
     const goalCancelled = Boolean(c.goalId && doc.goals[c.goalId]?.status === "cancelled");
     const prefSuppressed = !prefEval.allowed && prefEval.action !== "defer_quiet_hours";
@@ -325,198 +448,120 @@ export async function drainDeferredQuietHoursObligationsInTx(
     }
     Object.assign(c, { status: "owed" as const, updatedAt: input.now });
     if (linked && linked.deliveryStatus !== "published") {
+      delete linked.compensatedAt;
       Object.assign(linked, { deliveryStatus: "owed" as const, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: input.now });
     }
     drained.push(compact({ commitment: clone(c), delivery: linked ? clone(linked) : undefined }));
     dirty = true;
   }
-  if (dirty) doc.revision++;
-  return { stillQuiet: deferredByPrefs && !drained.length && !cancelledIds.length, drained, cancelledIds };
-}
-
-export const scheduleCheckBackInTx = async (tx: Tx, input: ScheduleCheckBackInput): Promise<CheckBackRecord> =>
-  scheduleCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
-
-export const rescheduleCheckBackInTx = async (tx: Tx, input: { id: string; dueAt: number; now?: number }): Promise<CheckBackRecord> =>
-  rescheduleCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
-
-export const controlCheckBackInTx = async (
-  tx: Tx, input: { id: string; action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">; at?: number; pauseReason?: string; now?: number },
-): Promise<CheckBackRecord> => controlCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
-
-export async function claimCheckBackInTx(
-  tx: Tx, input: { id: string; expectedGeneration: number; claimant: CheckBackClaimant; now: number },
-): Promise<ClaimCheckBackResult> {
-  const [doc, stateDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc)]);
-  ensureWorkContinuityState(doc);
-  const cb = doc.checkBacks[input.id];
-  if (!cb) return { claimed: false, reason: "not_found" };
-  const topic = stateDoc.topics?.[cb.topicId], parentGoal = doc.goals[cb.goalId];
-  const topicInvalid = Boolean(topic && (topic.deletedAt !== undefined || topic.archivedFromRoot || topic.archived || Number(topic.conversationId) !== cb.conversationId));
-  if (parentGoal?.status === "cancelled" || topicInvalid) {
-    if (cb.status === "pending" || cb.status === "paused") {
-      cb.status = "cancelled"; delete cb.pendingExecution; advanceCheckBackGenerationInDoc(doc, cb); cb.revision++; cb.updatedAt = input.now; doc.revision++;
-    }
-    return { claimed: false, reason: "cancelled", record: clone(cb) };
-  }
-  if (parentGoal && ((cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch))) {
-    if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
-      cb.status = "cancelled"; cb.lastOutcome = "stale_goal_generation"; delete cb.pendingExecution;
-      advanceCheckBackGenerationInDoc(doc, cb); cb.revision++; cb.updatedAt = input.now; doc.revision++;
-    }
-    return { claimed: false, reason: "stale_generation", record: clone(cb) };
-  }
-  if (cb.status === "pending" && input.claimant === "timer" && cb.dueAt > input.now) return { claimed: false, reason: "not_yet_due", record: clone(cb) };
-  if (cb.status === "pending" && cb.generation === input.expectedGeneration) {
-    const claimedGeneration = advanceCheckBackGenerationInDoc(doc, cb);
-    Object.assign(cb, {
-      status: "claimed" as const, claimedBy: input.claimant, claimedAt: input.now,
-      pendingExecution: { claimedGeneration, claimant: input.claimant, claimedAt: input.now }, updatedAt: input.now,
+  for (const rec of Object.values(deliveryDoc.records)) {
+    if (rec.deliveryStatus !== "deferred" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key) || (input.topicId && rec.target !== input.topicId)) continue;
+    const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
+      explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
-    cb.revision++; doc.revision++;
-    return { claimed: true, record: clone(cb) };
+    if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: rec.ruleIds.length > 0, timezone: qh?.timezone }).quiet) {
+      deferredByQuiet = true; continue;
+    }
+    delete rec.compensatedAt;
+    Object.assign(rec, { deliveryStatus: "owed" as const, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: input.now });
   }
-  if (cb.status === "claimed") return { claimed: false, reason: "already_claimed", record: clone(cb) };
-  if (cb.status === "cancelled") {
-    return { claimed: false, reason: cb.lastOutcome === "stale_goal_generation" && cb.generation !== input.expectedGeneration ? "stale_generation" : "cancelled", record: clone(cb) };
-  }
-  if (cb.status === "paused") return { claimed: false, reason: "paused", record: clone(cb) };
-  if (cb.status === "completed") return { claimed: false, reason: cb.claimedBy && cb.generation === input.expectedGeneration + 1 ? "already_claimed" : "completed", record: clone(cb) };
-  return { claimed: false, reason: "stale_generation", record: clone(cb) };
+  if (dirty) doc.revision++;
+  const defaultQuietNow = qh?.allowWatchRules !== true && evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
+  return { stillQuiet: (deferredByQuiet || defaultQuietNow) && !drained.length && !cancelledIds.length, drained, cancelledIds };
 }
 
-export const claimCheckBack = (
-  harness: Harness, input: { id: string; expectedGeneration: number; claimant: CheckBackClaimant; now: number }, ctx: Context = BG,
-) => harness.commit((tx) => claimCheckBackInTx(tx, input), ctx);
-
-export async function completeCheckBackInTx(
-  tx: Tx, input: { id: string; expectedGeneration: number; outcome?: string; now?: number },
-): Promise<CheckBackRecord | null> {
-  const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-  const cb = doc.checkBacks[input.id], parentGoal = cb ? doc.goals[cb.goalId] : undefined;
-  if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) return null;
-  if (parentGoal && cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation) return null;
-  delete cb.pendingExecution;
-  Object.assign(cb, { status: "completed" as const, lastOutcome: input.outcome?.trim() || "已完成单次复查", updatedAt: input.now ?? Date.now() });
-  cb.revision++; doc.revision++;
-  return clone(cb);
-}
-
-export async function recoverCheckBacksInTx(
-  tx: Tx, now: number,
-): Promise<{ due: CheckBackRecord[]; upcoming: CheckBackRecord[]; interruptedClaimed: CheckBackRecord[] }> {
-  const [doc, stateDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc)]);
-  ensureWorkContinuityState(doc);
-  const hasTopics = Boolean(stateDoc.topics && Object.keys(stateDoc.topics).length > 0);
-  const due: CheckBackRecord[] = [], upcoming: CheckBackRecord[] = [], interruptedClaimed: CheckBackRecord[] = [];
-  for (const cb of Object.values(doc.checkBacks)) {
-    const isCrashClaimed = cb.status === "claimed" && cb.pendingExecution !== undefined;
-    if (cb.status !== "pending" && !isCrashClaimed) continue;
-    const tp = stateDoc.topics?.[cb.topicId], g = doc.goals[cb.goalId];
-    if (hasTopics && (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== cb.conversationId)) continue;
-    if (g && (g.status === "cancelled" || (cb.goalGeneration !== undefined && cb.goalGeneration !== g.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== g.authEpoch))) continue;
-    if (isCrashClaimed) interruptedClaimed.push(clone(cb));
-    else (cb.dueAt <= now ? due : upcoming).push(clone(cb));
-  }
-  due.sort((a, b) => a.dueAt - b.dueAt); upcoming.sort((a, b) => a.dueAt - b.dueAt);
-  interruptedClaimed.sort((a, b) => (a.pendingExecution?.claimedAt ?? a.dueAt) - (b.pendingExecution?.claimedAt ?? b.dueAt));
-  return { due, upcoming, interruptedClaimed };
-}
+export const scheduleCheckBackInTx = async (tx: Tx, input: ScheduleCheckBackInput): Promise<CheckBackRecord> => scheduleCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
+export const rescheduleCheckBackInTx = async (tx: Tx, input: { id: string; dueAt: number; now?: number }): Promise<CheckBackRecord> => rescheduleCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
+export const controlCheckBackInTx = async (tx: Tx, input: { id: string; action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">; at?: number; pauseReason?: string; now?: number }): Promise<CheckBackRecord> => controlCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
+export const claimCheckBackInTx = async (tx: Tx, input: { id: string; expectedGeneration: number; claimant: CheckBackClaimant; now: number }): Promise<ClaimCheckBackResult> => claimCheckBackInDoc(await tx.doc(WorkContinuityDoc), await tx.doc(KuloStateDoc), input);
+export const claimCheckBack = (harness: Harness, input: { id: string; expectedGeneration: number; claimant: CheckBackClaimant; now: number }, ctx: Context = BG) => harness.commit((tx) => claimCheckBackInTx(tx, input), ctx);
+export const completeCheckBackInTx = async (tx: Tx, input: { id: string; expectedGeneration: number; outcome?: string; now?: number }): Promise<CheckBackRecord | null> => completeCheckBackInDoc(await tx.doc(WorkContinuityDoc), input);
+export const recoverCheckBacksInTx = async (tx: Tx, now: number): Promise<{ due: CheckBackRecord[]; upcoming: CheckBackRecord[]; interruptedClaimed: CheckBackRecord[] }> => recoverCheckBacksInDoc(await tx.doc(WorkContinuityDoc), await tx.doc(KuloStateDoc), now);
 export const collectDueCheckBacksInTx = async (tx: Tx, now: number): Promise<CheckBackRecord[]> => (await recoverCheckBacksInTx(tx, now)).due;
-
-const findAgendaTopicGrant = (h: Readonly<WorkHandoffDurableState>, tid: string): WorkAuthorityGrant | undefined =>
-  h.grants[`topic:${tid}`] ?? (h.grants[tid]?.kind === "topic" ? h.grants[tid] : undefined);
 
 export async function queryAuthorizedAgendaInTx(
   tx: Tx, callerOrInput: ScheduleCaller | ({ caller: ScheduleCaller } & QueryAuthorizedAgendaOptions), opts?: QueryAuthorizedAgendaOptions,
 ): Promise<AuthorizedAgendaView> {
   const caller = "caller" in callerOrInput ? callerOrInput.caller : callerOrInput;
   const options: QueryAuthorizedAgendaOptions = "caller" in callerOrInput ? callerOrInput : (opts ?? {});
-  const includeDone = options.includeCompleted === true;
   const [continuity, stateDoc, asstDoc, checkinsDoc, handoffDoc, personal] = await Promise.all([
     tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc), tx.doc(WorkHandoffDoc), tx.doc(PersonalityDoc),
   ]);
   ensureWorkContinuityState(continuity); ensureWorkHandoffState(handoffDoc);
-  const resolveValidTopic = (tid: string | undefined, cid?: number): string | null => {
-    const mapped = cid !== undefined && cid > 0 ? stateDoc.conversationToTopic?.[String(cid)] : undefined, explicit = tid?.trim();
-    return explicit && mapped && explicit !== mapped ? null : (mapped || explicit || "root");
-  };
-  const canRead = (tid: string | undefined, cid?: number) => {
-    const resolved = resolveValidTopic(tid, cid);
-    return resolved !== null && canInspectScheduleTarget(stateDoc, caller, { topicId: resolved });
-  };
-  const checkGrant = (
-    tid: string | undefined, cid: number | undefined, kind: "ticket" | "goal" | "topic",
-    projectId: string | null | undefined, grant: WorkAuthorityGrant | undefined,
-  ): WorkAuthorityGrant | null => {
-    const resolved = resolveValidTopic(tid, cid);
-    if (!resolved || !grant?.authEpoch || caller.isWorker || !caller.topicId || (caller.isAutomaticTurn && resolved !== caller.topicId)) return null;
-    const tp = resolved !== "root" ? stateDoc.topics?.[resolved] : stateDoc.topics?.root;
-    if (resolved !== "root" && (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot)) return null;
-    const auth = evaluateCrossAgentWorkAuthority(stateDoc, asstDoc, caller as CrossAgentWorkCaller, {
-      targetKey: grant.targetKey, kind, topicId: resolved, projectId,
-    }, grant);
-    return auth.grantValid && (auth.role === "owner" || auth.role === "supervisor") && auth.exists && auth.summary ? grant : null;
-  };
-  const goalGrantFor = (g: Readonly<GoalRecord>): WorkAuthorityGrant | null => {
-    const cand = handoffDoc.grants[`goal:${g.id}`] ?? handoffDoc.grants[g.id] ?? findAgendaTopicGrant(handoffDoc, g.topicId);
-    if (!cand || (cand.kind === "goal" && g.generation > cand.generation)) return null;
-    return checkGrant(g.topicId, g.conversationId, cand.kind, g.projectId, cand);
-  };
-  const ticketGrantFor = (t: Readonly<TicketRecord>): WorkAuthorityGrant | null => {
-    const resolved = resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId);
-    const cand = handoffDoc.grants[`ticket:${t.id}`] ?? handoffDoc.grants[t.id] ?? findAgendaTopicGrant(handoffDoc, resolved);
-    return checkGrant(t.originTopicId, t.originConversationId, cand?.kind ?? "ticket", t.projectId ?? t.originProjectId, cand);
-  };
-  const matchProj = (pid?: string | null) => options.projectId === undefined || (pid ?? null) === options.projectId;
-  const safeCrossText = (raw: string, max: number, pid?: string | null) => {
-    const clean = redactSummary(raw, max);
-    return findMatchingForgottenTerm(clean, forgottenForScope(personal, pid)) ? "" : clean;
-  };
-  const goals: GoalRecord[] = [];
-  for (const g of Object.values(continuity.goals)) {
-    if ((!includeDone && (g.status === "completed" || g.status === "cancelled")) || !matchProj(g.projectId)) continue;
-    const direct = canRead(g.topicId, g.conversationId), grant = direct ? null : goalGrantFor(g);
-    if (!direct && !grant) continue;
-    const projected = !direct && grant ? projectCrossAgentGoalSummary(g, grant, (s, m) => safeCrossText(s, m, g.projectId)) : clone(g);
-    if (projected) goals.push(projected);
-  }
-  const commitments = Object.values(continuity.commitments).filter((c) =>
-    (includeDone || isCommitmentOwed(c)) && matchProj(c.projectId)
-    && (canRead(c.topicId, c.conversationId) || Boolean(c.goalId && continuity.goals[c.goalId] && goalGrantFor(continuity.goals[c.goalId]!))),
-  ).flatMap((c) => {
-    if (canRead(c.topicId, c.conversationId)) return [clone(c)];
-    const sum = safeCrossText(c.summary, 240, c.projectId);
-    return sum ? [{ ...clone(c), summary: sum, evidenceRefs: [] }] : [];
+  return buildAuthorizedAgendaFromDocs({
+    continuity, stateDoc, asstDoc, checkins: checkinsDoc.checkins, grants: handoffDoc.grants, caller, options,
+    hasTombstone: (raw, pid) => Boolean(findMatchingForgottenTerm(raw, forgottenForScope(personal, pid))),
   });
-  const checkBacks = Object.values(continuity.checkBacks).filter((cb) =>
-    (includeDone || (cb.status !== "completed" && cb.status !== "cancelled"))
-    && (canRead(cb.topicId, cb.conversationId) || Boolean(continuity.goals[cb.goalId] && goalGrantFor(continuity.goals[cb.goalId]!))),
-  ).flatMap((cb) => {
-    if (canRead(cb.topicId, cb.conversationId)) return [clone(cb)];
-    const title = safeCrossText(cb.title, 200, continuity.goals[cb.goalId]?.projectId);
-    return title ? [{ ...clone(cb), title }] : [];
-  });
-  const checkins = Object.values(checkinsDoc.checkins ?? {}).filter((c) => (includeDone || (!c.plan?.cancelledAt && !c.work?.completed)) && canRead(c.topicId, c.boundConversationId)).map((c) => (c.domain === "health" ? { ...clone(c), title: "健康检查" } : clone(c)));
-  const watchRules = (asstDoc.watchRules ?? []).filter((w) => (includeDone || (!w.plan?.cancelledAt && (w.status === "active" || w.status === "paused"))) && canRead(w.targetTopicId || "root")).map((w) => (watchSources(w).includes("apple-health") ? { ...clone(w), label: "健康关注" } : clone(w)));
-  const tickets: TicketRecord[] = [], ticketGrantOwners = new Map<string, string>();
-  for (const t of Object.values(stateDoc.tickets ?? {})) {
-    if ((!includeDone && !isTicketUnfinished(t) && !Boolean(t.schedule && !t.schedule.deletedAt && !t.schedule.plan?.cancelledAt)) || !matchProj(t.projectId ?? t.originProjectId)) continue;
-    const direct = canRead(t.originTopicId, t.originConversationId), grant = direct ? null : ticketGrantFor(t);
-    if (!direct && !grant) continue;
-    if (!direct && grant) {
-      const pid = t.projectId ?? t.originProjectId, projected = projectCrossAgentTicketSummary(t, (s, m) => safeCrossText(s, m, pid));
-      if (!projected) continue;
-      ticketGrantOwners.set(t.id, grant.ownerId); tickets.push(projected);
-    } else tickets.push(clone(t));
-  }
-  const items: AgendaSummaryItem[] = [
-    ...goals.map((g) => compact({ kind: "goal" as const, id: g.id, topicId: g.topicId, title: g.assistantDistillation, status: g.status, owner: g.owner })),
-    ...commitments.map((c) => compact({ kind: "commitment" as const, id: c.id, topicId: c.topicId, title: c.summary, status: c.status, dueAt: c.dueAt, owner: c.actor })),
-    ...checkBacks.map((cb) => compact({ kind: "check_back" as const, id: cb.id, topicId: cb.topicId, title: cb.title, status: cb.status, dueAt: cb.dueAt })),
-    ...checkins.map((c) => compact({ kind: "checkin" as const, id: c.id, topicId: c.topicId, title: c.title, status: c.enabled ? "active" : "paused", dueAt: c.nextRunAt ?? undefined })),
-    ...watchRules.map((w) => compact({ kind: "watch" as const, id: w.id, topicId: w.targetTopicId ?? "root", title: w.label, status: w.status, dueAt: w.expiresAt })),
-    ...tickets.map((t) => compact({ kind: "ticket" as const, id: t.id, topicId: resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId), title: t.title, status: t.status, dueAt: t.schedule?.nextRunAt ?? undefined, owner: ticketGrantOwners.get(t.id) ?? t.role })),
-  ];
-  return { goals, commitments, checkBacks, checkins, watchRules, tickets, items };
+}
+
+async function resolveLiveContinuityCaller(harness: Harness, cid: number, explicitCaller: ScheduleCaller | undefined, ctx: Context) {
+  const conv = await harness.conversation(cid as ConversationId, ctx).catch(() => undefined);
+  const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
+  const isAuto = page?.items.length ? detectAutomaticTurnFromDescendingEntries(page.items) : false;
+  const userEntry = !isAuto ? page?.items.find((e) => (KuloUserEntry.is(e) || UserEntry.is(e)) && !isAutomaticScheduleTurnEntry(e)) : undefined;
+  const st = await harness.snapshot(KuloStateDoc, ctx);
+  return {
+    caller: explicitCaller ?? resolveScheduleCallerFromState(st, { conversationId: cid, isAutomaticTurn: isAuto }),
+    userText: userEntry ? extractUserEntryPlainText(userEntry).trim() : "",
+  };
+}
+
+export async function createAuthorizedGoal(
+  harness: Harness,
+  input: Omit<CreateGoalInput, "topicId" | "conversationId" | "userWords"> & {
+    conversationId: number; topicId?: string; userWords?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
+  },
+  ctx: Context = BG,
+): Promise<GoalRecord> {
+  const { caller, userText } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
+  if (caller.isAutomaticTurn || caller.isWorker || !caller.topicId) throw scheduleAuthorityDenied("仅允许在真实前台用户回合创建长期目标（Goal）。");
+  const goal = await harness.commit(async (tx) =>
+    authorizeCreateGoalInDocs(await tx.doc(WorkContinuityDoc), await tx.doc(KuloStateDoc), await tx.doc(AssistantDoc), caller, input, userText), ctx);
+  await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
+  return goal;
+}
+
+export async function scheduleAuthorizedCheckBack(
+  harness: Harness,
+  input: Omit<ScheduleCheckBackInput, "topicId" | "conversationId"> & {
+    conversationId: number; topicId?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
+  },
+  ctx: Context = BG,
+): Promise<CheckBackRecord> {
+  const { caller } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
+  if (caller.isAutomaticTurn || caller.isWorker || !caller.topicId) throw scheduleAuthorityDenied("仅允许在真实前台用户回合预约单次复查（check_back）。");
+  const record = await harness.commit(async (tx) => {
+    const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
+    ensureWorkHandoffState(handoff);
+    return authorizeScheduleCheckBackInDocs(cont, st, asst, handoff.grants, caller, input);
+  }, ctx);
+  await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
+  return record;
+}
+
+export async function controlAuthorizedCheckBack(
+  harness: Harness,
+  input: {
+    conversationId: number; id: string;
+    action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">;
+    at?: number; now?: number; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
+  },
+  ctx: Context = BG,
+): Promise<CheckBackRecord> {
+  const { caller } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
+  if (caller.isAutomaticTurn || caller.isWorker || !caller.topicId) throw scheduleAuthorityDenied("自动回合或后台工单禁止修改单次复查计划。");
+  const record = await harness.commit(async (tx) => {
+    const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
+    ensureWorkHandoffState(handoff);
+    return authorizeControlCheckBackInDocs(cont, st, asst, handoff.grants, caller, input);
+  }, ctx);
+  await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
+  return record;
+}
+
+export async function queryAuthorizedAgenda(
+  harness: Harness, input: ({ conversationId: number; caller?: ScheduleCaller } & QueryAuthorizedAgendaOptions), ctx: Context = BG,
+): Promise<AuthorizedAgendaView> {
+  const { caller } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
+  return harness.commit((tx) => queryAuthorizedAgendaInTx(tx, { caller, now: input.now, includeCompleted: input.includeCompleted, projectId: input.projectId }), ctx);
 }

@@ -87,11 +87,35 @@ function parseMutationBase(value: unknown, kind: "write" | "rollback", directFil
     file = value.file;
   }
   const v = value.expected;
-  if (!isRecord(v) || typeof v.directoryRevision !== "number" || !Number.isSafeInteger(v.directoryRevision) || v.directoryRevision < 0 || (v.sha256 !== null && !isValidHash(v.sha256))) throw invalid();
+  let parsedSha: string | null = null;
+  let embeddedPrefsRev: number | undefined;
+  if (isRecord(v)) {
+    if (v.sha256 === null) {
+      parsedSha = null;
+    } else if (typeof v.sha256 === "string") {
+      const m = /^([a-f0-9]{64}|missing|null)(?:[@:](\d+))?$/.exec(v.sha256.trim());
+      if (!m) throw invalid();
+      parsedSha = m[1] === "missing" || m[1] === "null" ? null : m[1]!;
+      if (m[2] !== undefined) embeddedPrefsRev = Number(m[2]);
+    } else {
+      throw invalid();
+    }
+  }
+  if (!isRecord(v) || typeof v.directoryRevision !== "number" || !Number.isSafeInteger(v.directoryRevision) || v.directoryRevision < 0) throw invalid();
+  const rawExpPrefsRev = value.expectedPreferencesRevision ?? (isRecord(v) ? v.preferencesRevision : undefined) ?? embeddedPrefsRev;
+  if (rawExpPrefsRev !== undefined && (typeof rawExpPrefsRev !== "number" || !Number.isSafeInteger(rawExpPrefsRev) || rawExpPrefsRev < 0)) {
+    throw invalid("无效的主动提醒偏好版本号（expectedPreferencesRevision）。");
+  }
+  const expectedVersionObj = v as unknown as IdentityVersion;
+  const observedPrefsRev = directFile === PROACTIVE_PREFERENCES_FILE ? observedPrefsRevisionByVersion.get(expectedVersionObj) : undefined;
+  const expectedPreferencesRevision = typeof rawExpPrefsRev === "number" ? rawExpPrefsRev : observedPrefsRev;
   if (typeof value.summary !== "string" || !wellFormedUtf8(value.summary)) throw invalid("请填写有效的修改说明。");
   const summary = value.summary.trim();
   if (!summary || [...summary].length > 500) throw invalid("修改说明不能为空且不超过 500 字。");
-  return { obj: value, file, expected: { directoryRevision: v.directoryRevision, sha256: v.sha256 } as IdentityVersion, summary };
+  return {
+    obj: value, file, expected: { directoryRevision: v.directoryRevision, sha256: parsedSha } as IdentityVersion,
+    expectedPreferencesRevision, summary,
+  };
 }
 
 function parseBackupRecord(r: unknown): BackupRecord {
@@ -103,8 +127,22 @@ function parseBackupRecord(r: unknown): BackupRecord {
 
 const locks = new Map<string, Promise<void>>();
 let lastBackupTime = 0;
-let globalProactivePrefsRevision = 0;
 const lastActivePrefsByDir = new Map<string, { revision: number; content: string }>();
+const observedPrefsRevisionByVersion = new WeakMap<IdentityVersion, number>();
+const globalProactivePrefsListeners = new Set<() => void>();
+
+export const onGlobalProactivePreferencesChanged = (fn: () => void): (() => void) =>
+  (globalProactivePrefsListeners.add(fn), () => { globalProactivePrefsListeners.delete(fn); });
+export const getObservedProactivePreferencesRevision = (v: IdentityVersion | undefined): number | undefined =>
+  v ? observedPrefsRevisionByVersion.get(v) : undefined;
+
+export interface ProactivePreferencesLockHooks {
+  expectedPreferencesRevision?: number;
+  beforeCommitInLock?: (i: { currentRevision: number; currentVersion: IdentityVersion; currentContent: string; exists: boolean; lastBackupId: string | null }) =>
+    Promise<{ shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void> | { shortCircuit?: IdentitySaved & { proactivePreferencesRevision: number } } | void;
+  commitInLock?: (i: { operation: "save" | "rollback"; unchanged: boolean; nextContent: string; nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number }) =>
+    Promise<number | undefined> | number | undefined;
+}
 
 export function getLatestProactivePreferencesDirectorySnapshot(directory?: string): { revision: number; content: string } | undefined {
   if (directory) {
@@ -144,6 +182,11 @@ export class KuloIdentityFiles {
   }
   setOnWrite(hook: (() => void) | undefined): void { this.#onWrite = hook; }
   get proactivePreferencesRevision(): number { return this.#proactivePrefsRevision; }
+  syncProactivePreferencesRevisionFloor(revision: number): void {
+    if (Number.isSafeInteger(revision) && revision > this.#proactivePrefsRevision) {
+      this.#proactivePrefsRevision = revision;
+    }
+  }
   setOnProactivePreferencesChange(
     hook: ((info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>) | undefined,
   ): void {
@@ -385,13 +428,17 @@ export class KuloIdentityFiles {
       if (!state.directory) {
         const content = getIdentityTemplate(value, lang);
         this.#assertState(state);
-        return { file: value, content, exists: false, configured: false, version: { directoryRevision: state.directoryRevision, sha256: null }, lastBackup: null };
+        const version: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: null };
+        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, this.#proactivePrefsRevision);
+        return { file: value, content, exists: false, configured: false, version, lastBackup: null };
       }
       return this.#withRoot(state, async (root) => {
         const cur = await this.#snapshot(root, value), lastBackup = await this.#lastBackup(root, value);
         const content = cur.exists ? decodeUtf8(cur.bytes) : getIdentityTemplate(value, lang);
         await this.#assertRoot(root);
-        return { file: value, content, exists: cur.exists, configured: true, version: { directoryRevision: state.directoryRevision, sha256: cur.sha256 }, lastBackup };
+        const version: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: cur.sha256 };
+        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, this.#proactivePrefsRevision);
+        return { file: value, content, exists: cur.exists, configured: true, version, lastBackup };
       });
     });
   }
@@ -418,32 +465,41 @@ export class KuloIdentityFiles {
 
   save = (value: unknown) => this.#saveInternal(value);
   saveRelationship = (value: unknown) => this.#saveInternal(value, "relationship.md");
-  saveProactivePreferences = (value: unknown) => this.#saveInternal(value, "proactive-preferences.md");
+  saveProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) =>
+    this.#saveInternal(value, "proactive-preferences.md", lockHooks);
   rollback = (value: unknown) => this.#rollbackInternal(value);
   rollbackRelationship = (value: unknown) => this.#rollbackInternal(value, "relationship.md");
-  rollbackProactivePreferences = (value: unknown) => this.#rollbackInternal(value, "proactive-preferences.md");
+  rollbackProactivePreferences = (value: unknown, lockHooks?: ProactivePreferencesLockHooks) =>
+    this.#rollbackInternal(value, "proactive-preferences.md", lockHooks);
 
-  async #saveInternal(value: unknown, directFile?: DirectSaveIdentityFile): Promise<IdentitySaved> {
-    const { obj, file, expected, summary } = parseMutationBase(value, "write", directFile);
+  async #saveInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
+    const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "write", directFile);
     if (typeof obj.content !== "string" || !wellFormedUtf8(obj.content)) throw invalid();
     const bytes = Buffer.from(obj.content, "utf8");
     if (bytes.length > LIMIT) throw mkErr(413, "identityTooLarge", "单份文档大小不能超过 64 KiB。");
-    return this.#change({ file, expected, content: obj.content, summary, dualSignConfirmed: true }, "save", async () => ({ bytes, exists: true }));
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE
+      ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision }
+      : undefined;
+    return this.#change({ file, expected, content: obj.content, summary, dualSignConfirmed: true }, "save", async () => ({ bytes, exists: true }), mergedHooks);
   }
 
-  async #rollbackInternal(value: unknown, directFile?: DirectSaveIdentityFile): Promise<IdentitySaved> {
-    const { obj, file, expected, summary } = parseMutationBase(value, "rollback", directFile);
+  async #rollbackInternal(value: unknown, directFile?: DirectSaveIdentityFile, lockHooks?: ProactivePreferencesLockHooks): Promise<IdentitySaved> {
+    const { obj, file, expected, expectedPreferencesRevision, summary } = parseMutationBase(value, "rollback", directFile);
     if (!isValidBackupId(file, obj.backupId)) throw invalid();
     const backupId = obj.backupId;
+    const mergedHooks = file === PROACTIVE_PREFERENCES_FILE
+      ? { ...lockHooks, expectedPreferencesRevision: lockHooks?.expectedPreferencesRevision ?? expectedPreferencesRevision }
+      : undefined;
     return this.#change({ file, expected, backupId, summary, dualSignConfirmed: true }, "rollback", async (root) => {
       try { const { record, bytes } = await this.#loadBackup(root, file, backupId); return { bytes, exists: !record.previouslyMissing }; }
       catch (err) { if (err instanceof InvalidBackup) throw mkErr(400, "invalidIdentityBackup", "所选文档备份无效或已不存在。"); throw err; }
-    });
+    }, mergedHooks);
   }
 
   async #change(
     input: IdentityWriteRequest | IdentityRollbackRequest, operation: "save" | "rollback",
     target: (root: Root) => Promise<{ bytes: Buffer; exists: boolean }>,
+    lockHooks?: ProactivePreferencesLockHooks,
   ): Promise<IdentitySaved> {
     return this.#safe(async () => {
       const state = this.#state();
@@ -452,11 +508,46 @@ export class KuloIdentityFiles {
       let committed = false;
       try {
         return await serial(root.path, async () => {
+          const dirRev = Math.max(this.#proactivePrefsRevision, lastActivePrefsByDir.get(root.path)?.revision ?? 0);
+          this.#proactivePrefsRevision = dirRev;
+          if (input.file === PROACTIVE_PREFERENCES_FILE && lockHooks?.beforeCommitInLock) {
+            const curSnap = await this.#snapshot(root, input.file);
+            const curBackup = await this.#lastBackup(root, input.file);
+            const curVer: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: curSnap.sha256 };
+            const pre = await lockHooks.beforeCommitInLock({
+              currentRevision: this.#proactivePrefsRevision,
+              currentVersion: curVer,
+              currentContent: curSnap.exists ? decodeUtf8(curSnap.bytes) : "",
+              exists: curSnap.exists,
+              lastBackupId: curBackup?.backupId ?? null,
+            });
+            if (pre?.shortCircuit) {
+              observedPrefsRevisionByVersion.set(pre.shortCircuit.version, pre.shortCircuit.proactivePreferencesRevision);
+              return pre.shortCircuit;
+            }
+          }
+          if (input.file === PROACTIVE_PREFERENCES_FILE && lockHooks?.expectedPreferencesRevision !== undefined) {
+            if (lockHooks.expectedPreferencesRevision !== this.#proactivePrefsRevision) throw conflict();
+          }
           const old = await this.#checked(root, input.file, input.expected), next = await target(root);
           const metadata = { operation, summary: input.summary, savedAt: new Date().toISOString(), restoredMissing: !next.exists };
           if (old.exists === next.exists && old.bytes.equals(next.bytes)) {
             await this.#checked(root, input.file, input.expected);
-            return { file: input.file, version: input.expected, backupId: null, unchanged: true, metadata };
+            const unchangedVer: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: old.sha256 };
+            let unchangedRev: number | undefined;
+            if (input.file === PROACTIVE_PREFERENCES_FILE) {
+              const committedRev = await lockHooks?.commitInLock?.({
+                operation, unchanged: true, nextContent: old.exists ? decodeUtf8(old.bytes) : "",
+                nextVersion: unchangedVer, backupId: null, proposedRevision: this.#proactivePrefsRevision,
+              });
+              if (committedRev !== undefined) this.syncProactivePreferencesRevisionFloor(committedRev);
+              unchangedRev = this.#proactivePrefsRevision;
+              observedPrefsRevisionByVersion.set(unchangedVer, unchangedRev);
+            }
+            return {
+              file: input.file, version: unchangedVer, backupId: null, unchanged: true, metadata,
+              ...(unchangedRev !== undefined ? { proactivePreferencesRevision: unchangedRev } : {}),
+            };
           }
           const backupId = await this.#createBackup(root, input.file, old, input.summary);
           const created: string[] = [], temp = join(root.path, `.${input.file}.${randomUUID()}.tmp`);
@@ -468,16 +559,25 @@ export class KuloIdentityFiles {
             else await fs.unlink(join(root.path, input.file));
             committed = true;
             await this.#syncDir(root.path);
+            const nextVersion: IdentityVersion = { directoryRevision: state.directoryRevision, sha256: next.exists ? digest(next.bytes) : null };
             let proactivePreferencesRevision: number | undefined;
             if (input.file === PROACTIVE_PREFERENCES_FILE) {
-              globalProactivePrefsRevision += 1;
-              this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision + 1, globalProactivePrefsRevision);
-              proactivePreferencesRevision = this.#proactivePrefsRevision;
+              const proposed = this.#proactivePrefsRevision + 1;
               const nextText = next.exists ? decodeUtf8(next.bytes) : "";
+              const committedRev = await lockHooks?.commitInLock?.({
+                operation, unchanged: false, nextContent: nextText, nextVersion, backupId, proposedRevision: proposed,
+              });
+              this.#proactivePrefsRevision = Math.max(proposed, committedRev ?? 0);
+              proactivePreferencesRevision = this.#proactivePrefsRevision;
+              observedPrefsRevisionByVersion.set(nextVersion, proactivePreferencesRevision);
               lastActivePrefsByDir.set(root.path, { revision: proactivePreferencesRevision, content: nextText });
+              if (lastActivePrefsByDir.size > 128) lastActivePrefsByDir.delete(lastActivePrefsByDir.keys().next().value!);
               await Promise.resolve(this.#onProactivePreferencesChange?.({
                 operation, revision: proactivePreferencesRevision, content: nextText,
               })).catch(() => {});
+              for (const listener of globalProactivePrefsListeners) {
+                try { listener(); } catch { /* ignore */ }
+              }
             }
             this.#onWrite?.();
             try { await this.#pruneBackups(root, [backupId, ...(operation === "rollback" ? [(input as IdentityRollbackRequest).backupId] : [])]); }
@@ -485,7 +585,7 @@ export class KuloIdentityFiles {
             return {
               file: input.file, backupId, unchanged: false, metadata,
               ...(proactivePreferencesRevision !== undefined ? { proactivePreferencesRevision } : {}),
-              version: { directoryRevision: state.directoryRevision, sha256: next.exists ? digest(next.bytes) : null },
+              version: nextVersion,
             };
           } catch (err) {
             await this.#cleanup(created);
@@ -575,6 +675,30 @@ export function shouldPersistProactivePreferenceForCardAction(
   return action === "explicit_unsubscribe";
 }
 
+/**
+ * Verifies whether a live user message explicitly instructs Kulo to set, update, mute/unsubscribe,
+ * or roll back durable proactive reminder / quiet-hours preferences (`MF-13`).
+ */
+export function hasExplicitProactivePreferenceIntent(rawText: string, _action: "write" | "rollback" = "write"): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.startsWith('{"type":"kulo.ui.action"') || /^\[KULO_[A-Z0-9_]+\]/.test(trimmed)) return false;
+  const clean = trimmed
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/(?:^|\n)\s*>[^\n]*/g, " ")
+    .trim();
+  if (!clean) return false;
+  return (
+    /(?:免打扰|静默时段|静默免打扰|安静时段|勿扰|退订|打扰偏好|提醒偏好|主动提醒偏好|打扰边界)/iu.test(clean)
+    || /(?:别(?:再)?|不要(?:再)?|不用(?:再)?|不再|停止|取消|关闭|暂停|恢复|开启|打开|加上|加入|设为|设置|改成|修改|调整|记录|记住|更新).{0,20}(?:主动)?(?:提醒|打扰|通知|推送|早报|晨报|静音|免打扰|静默|偏好)/iu.test(clean)
+    || /(?:早报|晨报|主动提醒|提醒偏好|免打扰|静默).{0,16}(?:暂停|关闭|取消|停止|开启|恢复|改成|修改|调整|别发|不要发|去掉|删掉)/iu.test(clean)
+    || /(?:\d{1,2}\s*(?:[:：]\d{2}|点|时)).{0,20}(?:别打扰|不要打扰|别提醒|不要提醒|免打扰|静默|勿扰|留到早)/iu.test(clean)
+    || /(?:撤销|回滚|回退|还原|恢复).{0,20}(?:刚才|上一版|之前|早报|晨报|偏好|免打扰|静默|提醒|那条)/iu.test(clean)
+    || /\b(?:quiet\s+hours?|do\s+not\s+disturb|\bdnd\b|mute(?:d)?\s+topics?|unsubscribe|morning\s+brief(?:ing)?s?|proactive\s+(?:preferences?|reminders?|notifications?|check-?ins?))\b/iu.test(clean)
+    || /\b(?:stop|don't|do\s+not|never|disable|pause|turn\s+off|enable|resume|update|change|set|roll\s*back|undo|revert)\b.{0,28}\b(?:remind(?:ing|ers?)?|interrupt(?:ing)?|notif(?:y|ications?)|brief(?:ing)?s?|preferences?|quiet|mute)\b/iu.test(clean)
+  );
+}
+
 const STOP_TOPIC_WORDS = new Set([
   "这种", "这类", "这些", "那个", "这个", "以后", "之后", "再也", "所有", "全部", "主动", "提醒",
   "this", "that", "these", "those", "all", "any", "future", "proactive", "reminders", "reminder",
@@ -603,7 +727,7 @@ function parseQuietWindowFromLine(line: string): { startMin: number; endMin: num
     if (sh * 60 + sm === eh * 60 + em) return undefined;
     return { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
   }
-  const zh = /(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})\s*(?:点|时)(半|[0-5]?\d分?)?\s*(?:[-~–—至到]|to)\s*(?:次日|第二天)?\s*(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})\s*(?:点|时)(半|[0-5]?\d分?)?/.exec(line);
+  const zh = /(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})(?:\s*(?:点|时)(半|[0-5]?\d分?)?)?\s*(?:[-~–—至到]|to)\s*(?:次日|第二天)?\s*(晚上|夜间|夜里|下午|凌晨|早上|上午)?\s*(\d{1,2})\s*(?:点|时)(半|[0-5]?\d分?)?/.exec(line);
   if (!zh) return undefined;
   const toHour = (period: string | undefined, rawH: number) => {
     if (rawH > 23) return null;
@@ -617,6 +741,22 @@ function parseQuietWindowFromLine(line: string): { startMin: number; endMin: num
   return { startMin: sh * 60 + sm, endMin: eh * 60 + em, start: `${pad(sh)}:${pad(sm)}`, end: `${pad(eh)}:${pad(em)}` };
 }
 
+export interface ParsedPreferenceQuietWindow { startMin: number; endMin: number; start: string; end: string; line: string }
+
+function cleanPreferenceDirectiveLines(prefsText: string): string[] {
+  return prefsText.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim())
+    .filter((l) => Boolean(l && !PROACTIVE_BOILERPLATE_LINES.has(l) && !l.startsWith("#") && !l.startsWith("<!--") && !/^[-*]\s*~~.+~~$/.test(l) && !/^~~.+~~$/.test(l)))
+    .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim()).filter(Boolean);
+}
+
+export function extractProactivePreferenceQuietWindows(prefsText: string | undefined | null): ParsedPreferenceQuietWindow[] {
+  if (!prefsText || isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, prefsText)) return [];
+  return cleanPreferenceDirectiveLines(prefsText).flatMap((line) => {
+    const qw = parseQuietWindowFromLine(line);
+    return qw ? [{ ...qw, line }] : [];
+  });
+}
+
 function isTimestampInWindow(nowMs: number, startMin: number, endMin: number, timezone?: string): boolean {
   const base: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
   let fmt: Intl.DateTimeFormat;
@@ -627,10 +767,7 @@ function isTimestampInWindow(nowMs: number, startMin: number, endMin: number, ti
   return startMin < endMin ? cur >= startMin && cur < endMin : cur >= startMin || cur < endMin;
 }
 
-/**
- * Pure plain-language evaluator for `proactive-preferences.md` (§3.3).
- * Never mutates disk state; single-card `dismiss` flags (`dismissedOnce` / `dismissCount`) never imply unsubscribe.
- */
+/** Pure plain-language evaluator for `proactive-preferences.md` (§3.3). */
 export function evaluateProactivePreferencesText(
   prefsText: string | undefined | null,
   candidate: ProactivePreferenceCandidate,
@@ -638,40 +775,23 @@ export function evaluateProactivePreferencesText(
   if (!prefsText || isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, prefsText)) {
     return { allowed: true, action: "allow", morningBriefDisabled: false, mutedTopics: [] };
   }
-  const lines = prefsText.replace(/\r\n?/g, "\n").split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l && !PROACTIVE_BOILERPLATE_LINES.has(l) && !l.startsWith("#") && !l.startsWith("<!--") && !/^[-*]\s*~~.+~~$/.test(l) && !/^~~.+~~$/.test(l));
-
-  let morningBriefDisabled = false, morningLine: string | undefined;
-  let globalMuted = false, globalLine: string | undefined;
-  const quietWindows: Array<{ startMin: number; endMin: number; start: string; end: string; line: string }> = [];
-  const mutedEntries: Array<{ term: string; line: string }> = [];
+  let morningBriefDisabled = false, morningLine: string | undefined, globalMuted = false, globalLine: string | undefined;
+  const quietWindows: ParsedPreferenceQuietWindow[] = [], mutedEntries: Array<{ term: string; line: string }> = [];
   const addMuted = (raw: string, line: string) => {
     for (const part of raw.split(/[、,，;；/]/)) {
       const cleaned = cleanMutedTerm(part);
-      if (cleaned && !mutedEntries.some((e) => e.term.toLowerCase() === cleaned.toLowerCase())) {
-        mutedEntries.push({ term: cleaned, line });
-      }
+      if (cleaned && !mutedEntries.some((e) => e.term.toLowerCase() === cleaned.toLowerCase())) mutedEntries.push({ term: cleaned, line });
     }
   };
-
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/^[-*•\d.)\s]+/, "").trim();
-    if (!line) continue;
+  for (const line of cleanPreferenceDirectiveLines(prefsText)) {
     const qw = parseQuietWindowFromLine(line);
     if (qw) quietWindows.push({ ...qw, line });
     if (/(?:关闭|取消|不要|停止|别发|暂停).{0,8}(?:晨报|早报)|(?:晨报|早报).{0,8}(?:关闭|取消|不要|停止|别发|暂停)|(?:disable|turn\s+off|no|skip|stop)\s+(?:the\s+)?morning\s+brief(?:ing)?s?/i.test(line)) {
-      morningBriefDisabled = true;
-      morningLine ??= line;
-      continue;
+      morningBriefDisabled = true; morningLine ??= line; continue;
     }
-    if (
-      !/(?:关于|有关|针对|[「『"“'])/.test(line)
-      && /(?:暂停|关闭|停止|不要|禁止|别)(?:再)?(?:所有|全部|一切)?(?:自发|主动)(?:提醒|打扰|消息|通知)|(?:disable|pause|stop|no)\s+(?:all\s+)?(?:unrequested|proactive)\s+(?:reminders?|notifications?|check-?ins?)/i.test(line)
-    ) {
-      globalMuted = true;
-      globalLine ??= line;
-      continue;
+    if (!/(?:关于|有关|针对|[「『"“'])/.test(line)
+      && /(?:暂停|关闭|停止|不要|禁止|别)(?:再)?(?:所有|全部|一切)?(?:自发|主动)(?:提醒|打扰|消息|通知)|(?:disable|pause|stop|no)\s+(?:all\s+)?(?:unrequested|proactive)\s+(?:reminders?|notifications?|check-?ins?)/i.test(line)) {
+      globalMuted = true; globalLine ??= line; continue;
     }
     const listHdr = /^(?:免打扰(?:话题|主题|关键词|来源)?|退订(?:话题|主题)?|不再(?:自发|主动)?提醒|muted?\s+topics?|unsubscribed?(?:\s+topics?)?)\s*[:：]\s*(.+)$/i.exec(line);
     if (listHdr) { addMuted(listHdr[1]!, line); continue; }
