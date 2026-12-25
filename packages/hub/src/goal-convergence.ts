@@ -9,10 +9,10 @@ import { compact } from "./core/validation.js";
 import {
   assertAuthorizedSource, assertWavePrerequisitesCompleted, BACKUP_RESTORE_PAUSE_REASON, buildHubWaveEvidenceVerifier,
   bumpEpochInMemory, computeCombinedContinuityDigest, computeCombinedContinuityEpoch, computePersistedRecoveryCount,
-  ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier, GoalConvergenceDoc,
+  doesTextMatchGoalTarget, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier, GoalConvergenceDoc,
   hasExplicitGoalReconfirmIntent, hasPendingGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx,
-  isLiveGoalAuthValidInTx, isPlanBackupFrozen, locateWaveAndStep, markAttemptHistoryOutcome, MAX_STEP_AUTO_RETRIES,
-  measureRealGoalProgress, mkStepAttachment, NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, readContinuityHighwater,
+  isBatchReconfirmAllGoalsIntent, isLiveGoalAuthValidInTx, isPlanBackupFrozen, locateWaveAndStep, markAttemptHistoryOutcome,
+  MAX_STEP_AUTO_RETRIES, measureRealGoalProgress, mkStepAttachment, NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, readContinuityHighwater,
   runProductionHubWaveStep, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, verifyForegroundUserEntryInTx,
   type CircuitBreakerTriggerKind, type ExecutedGoalWaveStep, type ExternalEffectVerificationOutcome,
   type FreezableCheckBackRecord, type FreezableGoalRecord, type FreezableWorkContinuityState, type GoalWave,
@@ -25,18 +25,9 @@ import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-d
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import type { KuloUploadStore } from "./uploads.js";
-import {
-  advanceCheckBackGenerationInDoc, appendGoalCheckpointInDoc, assertGoalAuthorityCurrent, cleanContinuityRefs,
-  cloneContinuity as clone, continuityUid, ensureWorkContinuityState, MAX_CHECKPOINT_SUMMARY_CHARS,
-  normalizeContinuityTicketId, redactContinuitySummary, reqContinuityText, validateGoalCheckpoint,
-  WorkContinuityDoc, type GoalRecord, type WorkContinuityDurableState,
-} from "./work-continuity-doc.js";
+import { advanceCheckBackGenerationInDoc, appendGoalCheckpointInDoc, assertGoalAuthorityCurrent, cleanContinuityRefs, cloneContinuity as clone, continuityUid, ensureWorkContinuityState, MAX_CHECKPOINT_SUMMARY_CHARS, normalizeContinuityTicketId, redactContinuitySummary, reqContinuityText, validateGoalCheckpoint, WorkContinuityDoc, type GoalRecord, type WorkContinuityDurableState } from "./work-continuity-doc.js";
 import { ensureWorkHandoffState, lookupGrantAlias, WorkHandoffDoc } from "./work-handoff.js";
-import {
-  assertAuthorizationCapableSource, computeDeliverableRevision, detectUntrustedDelegationInjection,
-  formatBoundEvidenceRef, sanitizeUntrustedDeliverableText,
-  type RequiredVerificationCriterionInput, type VerificationContentSourceKind,
-} from "./work-verification.js";
+import { assertAuthorizationCapableSource, computeDeliverableRevision, detectUntrustedDelegationInjection, formatBoundEvidenceRef, sanitizeUntrustedDeliverableText, type RequiredVerificationCriterionInput, type VerificationContentSourceKind } from "./work-verification.js";
 
 export * from "./goal-convergence-helpers.js";
 
@@ -157,8 +148,7 @@ export interface ReserveGoalWaveStepInput {
   ticketId?: string; evidenceIds?: readonly string[]; assetIds?: readonly string[];
   expectedGeneration?: number; expectedAuthEpoch?: string; externalEffectKey?: string;
   /** Ignored for budget accounting: Hub independently derives `recoveryCount` from persisted `attemptHistory`. */
-  isRecoveryAttempt?: boolean;
-  isSourceLive?: (source: string) => boolean | Promise<boolean>; stateDir?: string; now?: number;
+  isRecoveryAttempt?: boolean; isSourceLive?: (source: string) => boolean | Promise<boolean>; stateDir?: string; now?: number;
 }
 
 export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStepInput): Promise<ReservedGoalWaveStep> {
@@ -206,11 +196,15 @@ export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStep
   step.attemptHistory.push({ attemptNumber, generation: goal.generation, reservationId: reservation.reservationId, activeSource: step.activeSource, reservedAt: now, outcome: "in_flight" });
   Object.assign(step, { attemptCount: attemptNumber, status: "in_flight" as const, inFlight: reservation });
   if (extKey) {
-    doc.externalEffects[extKey] = {
-      externalEffectKey: extKey, goalId: goal.id, planRevision: plan.planRevision, waveId: wave.id, stepId: step.id,
-      reservationId: reservation.reservationId, reservedGeneration: goal.generation, reservedAuthEpoch: goal.authEpoch,
-      source: step.activeSource, status: "in_flight", createdAt: doc.externalEffects[extKey]?.createdAt ?? now, updatedAt: now,
-    };
+    const effTid = normalizeContinuityTicketId(step.ticketId ?? goal.ticketId);
+    const effEpoch = step.ticketRunEpoch ?? (effTid === normalizeContinuityTicketId(goal.ticketId) ? goal.ticketRunEpoch : undefined) ?? (effTid ? plan.pinnedTicketRunEpochs?.[effTid] : undefined);
+    doc.externalEffects[extKey] = compact({
+      externalEffectKey: extKey, goalId: goal.id, goalGeneration: goal.generation, goalAuthEpoch: goal.authEpoch,
+      planRevision: plan.planRevision, waveId: wave.id, stepId: step.id, reservationId: reservation.reservationId,
+      reservedGeneration: goal.generation, reservedAuthEpoch: goal.authEpoch, activeSource: step.activeSource, source: step.activeSource,
+      ticketId: effTid, ticketRunEpoch: effEpoch, topicId: goal.topicId, conversationId: goal.conversationId,
+      status: "in_flight" as const, createdAt: doc.externalEffects[extKey]?.createdAt ?? now, updatedAt: now,
+    });
   }
   if (wave.status === "pending") wave.status = "running";
   plan.updatedAt = now; bumpEpochInMemory(doc);
@@ -346,8 +340,7 @@ async function tripCircuitBreakerInTx(
 }
 
 export interface SettleGoalWaveStepInput {
-  goalId: string; waveId: string; stepId: string; reservationId: string;
-  executed: Omit<ExecutedGoalWaveStep, "reserved">; authExpired?: boolean;
+  goalId: string; waveId: string; stepId: string; reservationId: string; executed: Omit<ExecutedGoalWaveStep, "reserved">; authExpired?: boolean;
   isEvidenceReadable?: (idOrRef: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
   isSourceLive?: (source: string) => boolean | Promise<boolean>; stateDir?: string; now?: number;
 }
@@ -363,8 +356,9 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
   if (!goal || !plan) throw new KuloHttpError(404, "wave_plan_not_found", "目标或波次计划不存在。");
   const { wave, step } = locateWaveAndStep(plan, input.waveId, input.stepId), inFlight = step.inFlight;
   if (!inFlight || inFlight.reservationId !== input.reservationId) throw new KuloHttpError(409, "stale_step_reservation", "步骤预留凭据不存在或已失效。");
-  const usedSource = plan.authorizedSources.includes(input.executed.usedSource) ? input.executed.usedSource : inFlight.activeSource;
-  const illegalSource = !plan.authorizedSources.includes(input.executed.usedSource) || input.executed.triedSources.some((s) => !plan.authorizedSources.includes(s));
+  const isStepSrcAllowed = (s: string) => plan.authorizedSources.includes(s) && (s === step.primarySource || step.authorizedFallbackSources.includes(s));
+  const usedSource = isStepSrcAllowed(input.executed.usedSource) ? input.executed.usedSource : inFlight.activeSource;
+  const illegalSource = !isStepSrcAllowed(input.executed.usedSource) || input.executed.triedSources.some((s) => !isStepSrcAllowed(s));
   const extKey = inFlight.externalEffectKey;
   const updateExtLedger = (st: "reconcile_required" | "applied" | "not_applied", reason?: string) => {
     if (!extKey || !doc.externalEffects[extKey]) return;
@@ -391,10 +385,7 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     plan.updatedAt = now; bumpEpochInMemory(doc);
     return { outcome: "discarded_stale_generation", madeProgress: false, waveCompleted: false, goalCompleted: false, goal: clone(goal), plan: clone(plan) };
   }
-  const breakerAlreadyTripped = Boolean(
-    plan.circuitBreaker?.triggered || plan.status === "blocked" || goal.status === "blocked"
-    || (inFlight.reservedBreakerEpoch !== undefined && (plan.breakerEpoch ?? 0) !== inFlight.reservedBreakerEpoch),
-  );
+  const breakerAlreadyTripped = Boolean(plan.circuitBreaker?.triggered || plan.status === "blocked" || goal.status === "blocked" || (inFlight.reservedBreakerEpoch !== undefined && (plan.breakerEpoch ?? 0) !== inFlight.reservedBreakerEpoch));
   if (illegalSource || input.authExpired || input.executed.authExpired || isPlanBackupFrozen(doc, plan, memDoc.unverifiedReplica, goal)
       || !(await isLiveGoalAuthValidInTx(tx, goal, { plan, step, activeSource: usedSource, isSourceLive: input.isSourceLive }))) {
     if (extKey) updateExtLedger(input.executed.effectVerified === true ? "applied" : (input.executed.effectAttempted === false ? "not_applied" : "reconcile_required"), "auth_expired");
@@ -402,7 +393,7 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     return settleBreaker("circuit_broken", "auth_expired", illegalSource ? "检测到超出原始授权域的信息源切换" : `授权已失效或被撤回（source=${usedSource}）`, "blocked", false);
   }
   step.activeSource = usedSource;
-  for (const s of input.executed.triedSources) if (plan.authorizedSources.includes(s) && !step.triedSources.includes(s)) step.triedSources.push(s);
+  for (const s of input.executed.triedSources) if (isStepSrcAllowed(s) && !step.triedSources.includes(s)) step.triedSources.push(s);
   const extPending = Boolean(extKey && input.executed.effectVerified !== true && input.executed.effectAttempted !== false);
   const pendingEffects = [...input.executed.pendingEffects, ...(extPending ? [`unverified_external_effect:${extKey}`] : [])];
   const receipt = evaluateStepAcceptance({
@@ -418,20 +409,16 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
   }
   if (extKey) updateExtLedger(input.executed.effectVerified === true ? "applied" : "not_applied");
   delete step.inFlight;
-
   if (breakerAlreadyTripped) {
     const accepted = receipt.verdict === "accepted";
     markAttemptHistoryOutcome(step, inFlight.reservationId, accepted ? "accepted" : "circuit_broken", now);
     if (accepted) {
       Object.assign(step, { status: "accepted" as const, deliverableRevision: receipt.deliverableRevision, assetId: input.executed.assetId, checkpointSummary: input.executed.checkpointSummary, verifiedEvidenceRefs: receipt.criteria.flatMap((c) => c.evidenceRefs) });
       delete step.lastError;
-    } else {
-      step.status = "blocked"; step.lastError = receipt.summary ?? input.executed.error ?? `步骤 ${step.id} 未通过验收`;
-    }
+    } else { step.status = "blocked"; step.lastError = receipt.summary ?? input.executed.error ?? `步骤 ${step.id} 未通过验收`; }
     goal.status = "blocked"; plan.status = "blocked"; wave.status = "blocked"; plan.updatedAt = now; bumpEpochInMemory(doc);
     return compact({ outcome: "circuit_broken" as const, madeProgress: false, waveCompleted: false, goalCompleted: false, receipt, circuitBreakerReason: plan.circuitBreakerReason, goal: clone(goal), plan: clone(plan) });
   }
-
   const madeProgress = measureRealGoalProgress(plan, wave, step, receipt, input.executed, input.isEvidenceReadable);
   if (receipt.verdict === "accepted") {
     markAttemptHistoryOutcome(step, inFlight.reservationId, "accepted", now);
@@ -465,7 +452,7 @@ export async function freezeOnBackupRestoreInTx(
   const [{ doc, continuityDoc }, handoffDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoffDoc);
   const now = input.now ?? Date.now(), frozenGoalIds: string[] = [], frozenPlanIds: string[] = [];
-  delete doc.reconfirmedGoalIds;
+  delete doc.reconfirmedGoalIds; delete doc.consumedGoalReconfirmEntries;
   for (const plan of Object.values(doc.plans)) {
     if (plan.status === "completed" || plan.status === "cancelled") continue;
     const preserveBreaker = Boolean(plan.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect");
@@ -476,10 +463,7 @@ export async function freezeOnBackupRestoreInTx(
         if (s.status === "reconcile_required" || (extKey && !s.inFlight?.effectVerified)) {
           s.status = "reconcile_required"; hasUnknownEffect = true;
           if (extKey && doc.externalEffects[extKey]?.status === "in_flight") { doc.externalEffects[extKey]!.status = "reconcile_required"; doc.externalEffects[extKey]!.updatedAt = now; }
-        } else if (!preserveBreaker) {
-          markAttemptHistoryOutcome(s, s.inFlight?.reservationId, "backup_frozen_reset", now);
-          delete s.inFlight; s.status = "paused";
-        }
+        } else if (!preserveBreaker) { markAttemptHistoryOutcome(s, s.inFlight?.reservationId, "backup_frozen_reset", now); delete s.inFlight; s.status = "paused"; }
       }
       if (!preserveBreaker) w.status = hasUnknownEffect ? "blocked" : "paused";
     }
@@ -500,12 +484,19 @@ export async function freezeOnBackupRestoreInTx(
     if (goal.status === "active" || goal.status === "waiting" || (goal.status === "paused" && (goal as FreezableGoalRecord).backupFrozen)) {
       const fGoal = goal as FreezableGoalRecord, freezeEid = await getLatestEid(goal.conversationId);
       delete fGoal.reconfirmedByEntryId; goal.status = "paused"; fGoal.backupFrozen = true; fGoal.frozenAfterEntryId = freezeEid;
+      fGoal.frozenAtGeneration = goal.generation; fGoal.frozenReason = BACKUP_RESTORE_PAUSE_REASON;
+      if (input.highwaterMaxEpoch !== undefined) fGoal.frozenHighwaterEpoch = input.highwaterMaxEpoch;
       doc.frozenAfterEntryIdByConv[String(goal.conversationId)] = freezeEid;
       goal.revision += 1; goal.updatedAt = now; frozenGoalIds.push(goal.id);
     }
   }
   const frozenCheckBackIds = pauseOpenCheckBacksInDoc(continuityDoc, BACKUP_RESTORE_PAUSE_REASON, now, undefined, true);
-  const shouldMarkGlobal = input.markGlobalFrozen !== false || frozenGoalIds.length > 0 || frozenPlanIds.length > 0 || frozenCheckBackIds.length > 0;
+  let frozenWakeCount = 0;
+  for (const [wk, w] of Object.entries(handoffDoc.pendingWakes ?? {})) {
+    if (w && w.status !== "dispatched") { doc.frozenPendingWakes ??= {}; doc.frozenPendingWakes[wk] = clone(w); delete handoffDoc.pendingWakes![wk]; frozenWakeCount++; }
+  }
+  if (frozenWakeCount > 0) handoffDoc.grantRevisionSeq = (handoffDoc.grantRevisionSeq ?? 0) + 1;
+  const shouldMarkGlobal = input.markGlobalFrozen !== false || frozenGoalIds.length > 0 || frozenPlanIds.length > 0 || frozenCheckBackIds.length > 0 || frozenWakeCount > 0;
   if (shouldMarkGlobal) { doc.backupFrozen = true; doc.backupFreezeReason = BACKUP_RESTORE_PAUSE_REASON; (continuityDoc as FreezableWorkContinuityState).backupRestoreFrozen = true; }
   if (frozenGoalIds.length || frozenCheckBackIds.length || shouldMarkGlobal) continuityDoc.revision += 1;
   if (input.highwaterMaxEpoch !== undefined && Number.isSafeInteger(input.highwaterMaxEpoch)) {
@@ -518,6 +509,7 @@ export async function freezeOnBackupRestoreInTx(
 
 export interface ReconcileGoalConvergenceOptions {
   stateDir: string; unverifiedReplica?: boolean; now?: number;
+  assistantLedger?: AssistantLedger; uploads?: KuloUploadStore; redact?: (s: string) => string;
   isEvidenceReadable?: (idOrRef: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
   isSourceLive?: (source: string) => boolean | Promise<boolean>;
   verifyExternalEffect?: (probe: { goalId: string; waveId: string; stepId: string; externalEffectKey: string; reservedGeneration: number; reservedAuthEpoch: string }) => Promise<ExternalEffectVerificationOutcome>;
@@ -576,16 +568,43 @@ export async function reconcileGoalConvergenceOnStartup(
       try { verified = await options.verifyExternalEffect(p); }
       catch (err) { verified = { status: "unknown", reason: err instanceof Error ? err.message : String(err) }; }
     }
+    const [snapConv, snapCont] = await Promise.all([harness.snapshot(GoalConvergenceDoc, ctx), harness.snapshot(WorkContinuityDoc, ctx)]);
+    const snapStep = snapConv?.plans[p.goalId]?.waves.find((w) => w.id === p.waveId)?.waveSteps.find((s) => s.id === p.stepId);
+    const snapGoal = snapCont?.goals[p.goalId];
+    const autoVerifier = !options.isEvidenceReadable && verified.status === "applied" && options.assistantLedger && options.uploads && snapStep && snapGoal && snapGoal.status !== "cancelled" && snapGoal.status !== "completed"
+      ? await buildHubWaveEvidenceVerifier({
+          harness, assistantLedger: options.assistantLedger, uploads: options.uploads, goalId: p.goalId, waveId: p.waveId, stepId: p.stepId,
+          conversationId: snapGoal.conversationId, activeSource: snapStep.activeSource, isSourceLive: options.isSourceLive,
+          candidateIds: [...(verified.assetId ? [verified.assetId] : []), ...(verified.criteria ?? []).flatMap((c) => c.evidenceIds ?? []), ...(snapStep.evidenceIds ?? []), ...(snapStep.assetIds ?? [])],
+          redact: options.redact ?? ((s) => s), ctx,
+        }) : undefined;
     const outcome = await harness.commit(async (tx) => {
-      const { doc, continuityDoc } = await loadConvergenceDocsInTx(tx), goal = continuityDoc.goals[p.goalId], plan = doc.plans[p.goalId];
-      const led = doc.externalEffects[p.externalEffectKey];
+      const [{ doc, continuityDoc }, stateDoc, memDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(BuiltinMemoryDoc)]);
+      const goal = continuityDoc.goals[p.goalId], plan = doc.plans[p.goalId], led = doc.externalEffects[p.externalEffectKey];
+      const outKind = verified.status === "applied" ? ("applied" as const) : verified.status === "not_applied" ? ("not_applied" as const) : ("unknown_blocked" as const);
       if (!goal || !plan) {
         if (led) { led.status = verified.status === "applied" ? "applied" : verified.status === "not_applied" ? "not_applied" : "reconcile_required"; led.updatedAt = now; bumpEpochInMemory(doc); }
-        return verified.status === "applied" ? "applied" as const : verified.status === "not_applied" ? "not_applied" as const : "unknown_blocked" as const;
+        return outKind;
       }
-      const stillBackupFrozen = Boolean(plan.backupFrozen || (goal as FreezableGoalRecord).backupFrozen);
       let wave: GoalWave | undefined, step: GoalWaveStep | undefined;
       try { ({ wave, step } = locateWaveAndStep(plan, p.waveId, p.stepId)); } catch { /* step absent */ }
+      if (goal.status === "cancelled" || goal.status === "completed") {
+        if (led) {
+          Object.assign(led, {
+            status: verified.status === "applied" ? ("applied" as const) : verified.status === "not_applied" ? ("not_applied" as const) : ("reconcile_required" as const),
+            ...(verified.status === "applied" ? { verifiedSummary: redactContinuitySummary(verified.summary ?? `已结束/已取消目标审计记录外部动作 ${p.externalEffectKey} 已生效`, 300), verifiedAssetId: verified.assetId } : {}),
+            ...(verified.status === "unknown" && verified.reason ? { lastReason: verified.reason } : {}), updatedAt: now,
+          });
+        }
+        if (step) {
+          markAttemptHistoryOutcome(step, step.inFlight?.reservationId, "stale_generation", now);
+          delete step.inFlight;
+          if (goal.status === "cancelled" && step.status !== "accepted" && step.status !== "failed") step.status = "paused";
+        }
+        if (goal.status === "cancelled" && plan.status !== "cancelled") { plan.status = "cancelled"; plan.updatedAt = now; }
+        bumpEpochInMemory(doc); return outKind;
+      }
+      const stillBackupFrozen = Boolean(plan.backupFrozen || (goal as FreezableGoalRecord).backupFrozen || isPlanBackupFrozen(doc, plan, memDoc.unverifiedReplica, goal));
       if (verified.status === "not_applied") {
         if (led) { led.status = "not_applied"; led.updatedAt = now; }
         if (step && wave) {
@@ -604,6 +623,21 @@ export async function reconcileGoalConvergenceOnStartup(
         const sum = redactContinuitySummary(verified.summary ?? `崩溃对账确认外部写入 ${p.externalEffectKey} 已生效`, 300);
         if (led) Object.assign(led, { status: "applied" as const, verifiedSummary: sum, verifiedAssetId: verified.assetId, updatedAt: now });
         if (!step || !wave) { bumpEpochInMemory(doc); return "applied" as const; }
+        const srcLive = options.isSourceLive ? Boolean(await options.isSourceLive(step.activeSource)) : true;
+        const liveAuth = await inspectLiveGoalAndSourceAuthInTx(tx, goal, { plan, step, activeSource: step.activeSource, isSourceLive: () => srcLive });
+        const staleOrRevoked = goal.generation !== p.reservedGeneration || Boolean(p.reservedAuthEpoch && goal.authEpoch !== p.reservedAuthEpoch)
+          || Boolean(led?.planRevision !== undefined && plan.planRevision !== led.planRevision) || !liveAuth.goalValid || !liveAuth.sourceValid || !srcLive;
+        const boundTid = normalizeContinuityTicketId(step.ticketId), boundTk = boundTid ? stateDoc.tickets?.[boundTid] : undefined;
+        const boundTkNotReady = Boolean(boundTid && (!boundTk || boundTk.status !== "ready" || boundTk.latestReport?.state !== "ready"));
+        delete step.inFlight;
+        if (staleOrRevoked || boundTkNotReady) {
+          markAttemptHistoryOutcome(step, undefined, "circuit_broken", now);
+          const why = !srcLive || !liveAuth.sourceValid ? `信息源 '${step.activeSource}' 离线或授权已失效` : boundTkNotReady ? `关联工单 '${boundTid}' 未处于就绪终态` : "启动对账期间目标或关联工单代次授权已失效";
+          step.lastError = `外部动作 ${p.externalEffectKey} 已生效，但${why}，需人工确认`;
+          await tripCircuitBreakerInTx(tx, goal, plan, wave, step, { kind: "auth_expired", missing: step.lastError, stepStatus: "blocked", now });
+          bumpEpochInMemory(doc); return "applied" as const;
+        }
+        const priorHardBreaker = Boolean(plan.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect");
         const tid = `${goal.id}:${wave.id}:${step.id}`, ep = Math.max(1, step.attemptCount);
         const rep: P.WorkerReportRecord = compact({ state: "ready" as const, summary: sum, deliverable: verified.deliverable, attachments: verified.assetId ? [mkStepAttachment(verified.assetId, step.id)] : undefined, at: now });
         const dRev = computeDeliverableRevision({ id: tid, runEpoch: ep, latestReport: rep }, rep);
@@ -615,11 +649,11 @@ export async function reconcileGoalConvergenceOnStartup(
         const receipt = evaluateStepAcceptance({
           goal, plan, waveId: wave.id, step, attemptNumber: ep, usedSource: step.activeSource, state: "ready",
           summary: sum, deliverable: verified.deliverable, assetId: verified.assetId, explicitCriteria, pendingEffects: [],
-          isEvidenceReadable: options.isEvidenceReadable, readEvidenceText: options.readEvidenceText, now,
+          isEvidenceReadable: options.isEvidenceReadable ?? autoVerifier?.isEvidenceReadable, readEvidenceText: options.readEvidenceText ?? autoVerifier?.readEvidenceText, now,
         });
-        step.latestReceipt = receipt; delete step.inFlight;
-        if (plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
-        if (receipt.verdict === "accepted") {
+        step.latestReceipt = receipt;
+        if (!priorHardBreaker && plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
+        if (receipt.verdict === "accepted" && !priorHardBreaker) {
           markAttemptHistoryOutcome(step, undefined, "accepted", now);
           Object.assign(step, { status: "accepted" as const, checkpointSummary: sum, assetId: verified.assetId, deliverableRevision: receipt.deliverableRevision, verifiedEvidenceRefs: receipt.criteria.flatMap((c) => c.evidenceRefs) });
           delete step.lastError;
@@ -629,8 +663,8 @@ export async function reconcileGoalConvergenceOnStartup(
           appendGoalCheckpointInDoc(continuityDoc, { goalId: goal.id, summary: sum, assetId: verified.assetId, madeProgress: true, status: goalCompleted ? "completed" : (stillBackupFrozen ? "paused" : "active"), now });
         } else {
           markAttemptHistoryOutcome(step, undefined, "circuit_broken", now);
-          step.lastError = receipt.summary ?? `外部动作 ${p.externalEffectKey} 已生效，但其余验收条件尚未满足`;
-          await tripCircuitBreakerInTx(tx, goal, plan, wave, step, { kind: "consecutive_no_progress", missing: step.lastError, stepStatus: "blocked", now });
+          step.lastError = receipt.summary ?? plan.circuitBreakerReason ?? `外部动作 ${p.externalEffectKey} 已生效，但其余验收条件尚未满足`;
+          await tripCircuitBreakerInTx(tx, goal, plan, wave, step, { kind: priorHardBreaker ? plan.circuitBreaker!.triggerKind : "consecutive_no_progress", missing: step.lastError, stepStatus: "blocked", now });
         }
         bumpEpochInMemory(doc); return "applied" as const;
       }
@@ -659,7 +693,7 @@ export async function reconfirmRestoredGoalInTx(
   const goal = continuityDoc.goals[input.goalId] as FreezableGoalRecord | undefined;
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "目标记录不存在。");
   if (verifiedEntry.conversationId !== goal.conversationId) throw scheduleAuthorityDenied("禁止跨会话确认恢复旧备份后的历史目标。");
-  if (!hasExplicitGoalReconfirmIntent(verifiedEntry.text, goal.id)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或继续该目标的正向确认意图，拒绝解冻。");
+  if (!hasExplicitGoalReconfirmIntent(verifiedEntry.text, goal.id, goal)) throw scheduleAuthorityDenied("用户消息未包含明确的恢复或解冻该目标的正向确认意图，拒绝解冻。");
   if (goal.status === "completed" || goal.status === "cancelled") throw new KuloHttpError(409, "goal_not_restorable", "已结束或已取消的 Goal 严禁通过恢复重确认复活。");
   const now = input.now ?? Date.now(), plan = doc.plans[goal.id];
   if (hasPendingGoalExternalEffectInDoc(doc, goal.id)) throw new KuloHttpError(409, "external_effect_reconcile_required", "该目标仍存在未完成对账的外部写入步骤，请先完成外部对账。");
@@ -667,15 +701,25 @@ export async function reconfirmRestoredGoalInTx(
   if ((goal.status === "blocked" && !resolvedExtOnlyBreaker) || (plan?.circuitBreaker?.triggered && plan.circuitBreaker.triggerKind !== "unknown_external_effect")) {
     throw new KuloHttpError(409, "goal_circuit_broken", "因无进展或授权熔断受阻的 Goal 严禁通过备份恢复重确认直接清除熔断。");
   }
-  const hasFrozenCb = Object.values(continuityDoc.checkBacks).some((cb) => cb.goalId === goal.id && ((cb as FreezableCheckBackRecord).backupFrozen || cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON));
-  const isGoalBackupFrozen = Boolean(
-    goal.backupFrozen || hasFrozenCb || (plan && isPlanBackupFrozen(doc, plan, memDoc.unverifiedReplica, goal))
-    || ((doc.backupFrozen || doc.unverifiedReplica || memDoc.unverifiedReplica) && goal.status === "paused"),
-  );
-  if (!isGoalBackupFrozen) throw new KuloHttpError(409, "goal_not_backup_frozen", "该目标未处于旧备份恢复冻结状态，不可调用恢复重确认。");
+  const isCandidateFrozen = (g: Readonly<GoalRecord>) => {
+    const fg = g as Readonly<FreezableGoalRecord>, pl = doc.plans[g.id];
+    const hasCb = Object.values(continuityDoc.checkBacks).some((cb) => cb.goalId === g.id && ((cb as FreezableCheckBackRecord).backupFrozen || cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON));
+    return Boolean(fg.backupFrozen || hasCb || (pl && isPlanBackupFrozen(doc, pl, memDoc.unverifiedReplica, g)) || ((doc.backupFrozen || doc.unverifiedReplica || memDoc.unverifiedReplica) && g.status === "paused"));
+  };
+  if (!isCandidateFrozen(goal)) throw new KuloHttpError(409, "goal_not_backup_frozen", "该目标未处于旧备份恢复冻结状态，不可调用恢复重确认。");
   const minAfterEid = goal.frozenAfterEntryId ?? doc.frozenAfterEntryIdByConv?.[String(goal.conversationId)] ?? 0;
   if (input.confirmedByEntryId <= minAfterEid) throw scheduleAuthorityDenied("恢复重确认必须使用备份冻结之后产生的新前台用户确认消息。");
-
+  const convGoals = Object.values(continuityDoc.goals).filter((g) => g.conversationId === goal.conversationId && g.status !== "completed" && g.status !== "cancelled");
+  const frozenOrCyclePeers = convGoals.filter((g) => isCandidateFrozen(g) || Boolean(doc.reconfirmedGoalIds?.[g.id]));
+  const allowBatchAll = isBatchReconfirmAllGoalsIntent(verifiedEntry.text);
+  const matchedSelf = doesTextMatchGoalTarget(verifiedEntry.text, goal, frozenOrCyclePeers);
+  const matchedOther = frozenOrCyclePeers.some((o) => o.id !== goal.id && doesTextMatchGoalTarget(verifiedEntry.text, o, frozenOrCyclePeers));
+  if (!allowBatchAll && matchedOther && !matchedSelf) throw scheduleAuthorityDenied("用户确认消息指向其他冻结目标，拒绝串单恢复当前目标。");
+  if (!allowBatchAll && frozenOrCyclePeers.length > 1 && !matchedSelf) throw scheduleAuthorityDenied("存在多个备份冻结目标时，用户消息必须明确指定目标 ID、唯一标题或声明“恢复全部冻结目标”。");
+  const eidKey = String(input.confirmedByEntryId), priorConsume = doc.consumedGoalReconfirmEntries?.[eidKey];
+  if (priorConsume && !priorConsume.goalIds.includes(goal.id) && !priorConsume.allowBatchAll && !matchedSelf) {
+    throw scheduleAuthorityDenied("单条单目标恢复确认消息仅限一次性绑定消费，禁止复用同一条消息批量解冻多个独立 Goal。");
+  }
   goal.generation = Math.max(goal.generation, continuityDoc.goalGenerationHighWater?.[goal.id] ?? 0) + 1;
   continuityDoc.goalGenerationHighWater![goal.id] = goal.generation;
   const grant = lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant, supervisors = grant?.supervisors ?? goal.supervisors;
@@ -689,8 +733,29 @@ export async function reconfirmRestoredGoalInTx(
   if (grant) Object.assign(grant, { generation: goal.generation, revision: nextGrantRev, authEpoch: goal.authEpoch, updatedAt: now });
   if (!(await isLiveGoalAuthValidInTx(tx, goal, { plan, isSourceLive: input.isSourceLive }))) throw scheduleAuthorityDenied("目标关联会话、工单代次或负责人授权已失效，无法恢复。");
 
-  delete goal.backupFrozen; delete goal.frozenAfterEntryId; goal.reconfirmedByEntryId = input.confirmedByEntryId;
+  delete goal.backupFrozen; delete goal.frozenAfterEntryId; delete goal.frozenAtGeneration; delete goal.frozenReason; delete goal.frozenHighwaterEpoch;
+  goal.reconfirmedByEntryId = input.confirmedByEntryId;
   doc.reconfirmedGoalIds ??= {}; doc.reconfirmedGoalIds[goal.id] = input.confirmedByEntryId;
+  doc.consumedGoalReconfirmEntries ??= {};
+  doc.consumedGoalReconfirmEntries[eidKey] = { goalIds: [...new Set([...(priorConsume?.goalIds ?? []), goal.id])], allowBatchAll: Boolean(priorConsume?.allowBatchAll || allowBatchAll) };
+  const anyOtherFrozen = Object.values(doc.plans).some((p) => p.goalId !== goal.id && (p.backupFrozen || p.pauseReason === BACKUP_RESTORE_PAUSE_REASON))
+    || Object.values(continuityDoc.checkBacks).some((cb) => cb.goalId !== goal.id && ((cb as FreezableCheckBackRecord).backupFrozen || cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON))
+    || Object.values(continuityDoc.goals).some((g) => g.id !== goal.id && Boolean((g as FreezableGoalRecord).backupFrozen));
+  const patchWakeEpoch = (w: NonNullable<typeof handoffDoc.pendingWakes>[string]) => {
+    w.authEpoch = goal.authEpoch; if (w.backstageEvent) w.backstageEvent.authEpoch = goal.authEpoch; if (w.wakeInstruction) w.wakeInstruction.authEpoch = goal.authEpoch;
+  };
+  handoffDoc.pendingWakes ??= {};
+  for (const lw of Object.values(handoffDoc.pendingWakes)) if (lw && lw.status !== "dispatched" && (lw.targetKey === `goal:${goal.id}` || lw.targetKey === goal.id)) patchWakeEpoch(lw);
+  if (doc.frozenPendingWakes) {
+    for (const [wk, fw] of Object.entries(doc.frozenPendingWakes)) {
+      const hitsGoal = fw.targetKey === `goal:${goal.id}` || fw.targetKey === goal.id;
+      if (!hitsGoal && (fw.targetKey || anyOtherFrozen)) continue;
+      const rest = clone(fw); rest.status = "pending"; delete rest.dispatchLeaseId; delete rest.dispatchClaimedAt;
+      if (hitsGoal) patchWakeEpoch(rest);
+      handoffDoc.pendingWakes[wk] = rest; delete doc.frozenPendingWakes[wk];
+    }
+    if (!Object.keys(doc.frozenPendingWakes).length) delete doc.frozenPendingWakes;
+  }
   Object.assign(goal, { status: "active" as const, revision: goal.revision + 1, updatedAt: now });
   if (plan) {
     if (plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
@@ -712,7 +777,8 @@ export async function reconfirmRestoredGoalInTx(
   delete doc.unverifiedReplica;
   const anyStillFrozen = Object.values(doc.plans).some((p) => p.backupFrozen || p.pauseReason === BACKUP_RESTORE_PAUSE_REASON)
     || Object.values(continuityDoc.checkBacks).some((cb) => (cb as FreezableCheckBackRecord).backupFrozen || cb.pauseReason === BACKUP_RESTORE_PAUSE_REASON)
-    || Object.values(continuityDoc.goals).some((g) => Boolean((g as FreezableGoalRecord).backupFrozen));
+    || Object.values(continuityDoc.goals).some((g) => Boolean((g as FreezableGoalRecord).backupFrozen))
+    || Object.keys(doc.frozenPendingWakes ?? {}).length > 0;
   if (!anyStillFrozen) { delete doc.backupFrozen; delete doc.backupFreezeReason; delete (continuityDoc as FreezableWorkContinuityState).backupRestoreFrozen; }
   continuityDoc.revision += 1; bumpEpochInMemory(doc);
   return compact({ goal: clone(goal), plan: plan ? clone(plan) : undefined });
@@ -742,28 +808,46 @@ export async function advanceHubGoalWaveStep(opts: {
       externalEffectKey: inp.externalEffectKey, isSourceLive: opts.isSourceLive, now: inp.now,
     });
   }, ctx);
-  await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
-  let stepSettled = false;
+  let stepSettled = false, runnerInvoked = false, settlingPromise: Promise<void> | undefined;
   const settleFailure = async (failedExec: ExecutedGoalWaveStep) => {
     if (stepSettled) return;
-    stepSettled = true;
-    const s = await harness.commit((tx) => settleGoalWaveStepInTx(tx, { goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, reservationId: reserved.reservation.reservationId, executed: failedExec, isSourceLive: opts.isSourceLive, now: inp.now }), ctx);
-    await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
-    if (s.outcome === "circuit_broken" || s.outcome === "reconcile_required" || s.goalCompleted) await opts.onScheduleChanged?.(ctx);
+    if (settlingPromise) { await settlingPromise; return; }
+    const normalizedExec: ExecutedGoalWaveStep = runnerInvoked
+      ? failedExec
+      : { ...failedExec, effectAttempted: false, effectVerified: undefined, pendingEffects: [] };
+    settlingPromise = (async () => {
+      const s = await harness.commit((tx) => settleGoalWaveStepInTx(tx, {
+        goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId,
+        reservationId: reserved.reservation.reservationId, executed: normalizedExec, isSourceLive: opts.isSourceLive, now: inp.now,
+      }), BG);
+      stepSettled = true;
+      await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, BG).catch(() => {});
+      if (s.outcome === "circuit_broken" || s.outcome === "reconcile_required" || s.goalCompleted) await opts.onScheduleChanged?.(BG).catch(() => {});
+    })().finally(() => { settlingPromise = undefined; });
+    await settlingPromise;
   };
   try {
+    await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
     const executed = await executeGoalWaveStep({
       reserved, redact, now: inp.now, onUnhandledError: async (failedExec) => { await settleFailure(failedExec); },
       verifyLiveAuthority: (src) => harness.commit(async (tx) => {
-        const cont = await tx.doc(WorkContinuityDoc), g = cont.goals[reserved.goalId];
-        if (!g || g.generation !== reserved.reservation.reservedGeneration || g.authEpoch !== reserved.reservation.reservedAuthEpoch) return { goalValid: false, sourceValid: false };
-        return inspectLiveGoalAndSourceAuthInTx(tx, g, { activeSource: src, isSourceLive: opts.isSourceLive });
+        const [{ doc: conv, continuityDoc: cont }, mem] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(BuiltinMemoryDoc)]);
+        const g = cont.goals[reserved.goalId], pl = conv.plans[reserved.goalId];
+        if (!g || !pl || g.generation !== reserved.reservation.reservedGeneration || g.authEpoch !== reserved.reservation.reservedAuthEpoch
+            || pl.planRevision !== reserved.planRevision || isPlanBackupFrozen(conv, pl, mem.unverifiedReplica, g)) {
+          return { goalValid: false, sourceValid: false };
+        }
+        let stp: GoalWaveStep | undefined;
+        try { ({ step: stp } = locateWaveAndStep(pl, reserved.waveId, reserved.stepId)); } catch { return { goalValid: false, sourceValid: false }; }
+        if (src !== stp.primarySource && !stp.authorizedFallbackSources.includes(src)) return { goalValid: true, sourceValid: false };
+        return inspectLiveGoalAndSourceAuthInTx(tx, g, { plan: pl, step: stp, activeSource: src, isSourceLive: opts.isSourceLive });
       }, ctx),
       saveAsset: async (art) => ({ assetId: uploads.saveUpload({ name: art.filename, mimeType: art.mimeType, bytes: Buffer.from(art.content, "utf8"), ownerId: `conversation:${inp.conversationId}`, idempotencyKey: `wave:${art.goalId}:${art.waveId}:${art.stepId}:${reserved.reservation.attemptNumber}` }).id }),
       runStep: async (rc) => {
+        runnerInvoked = true;
         const out: StepRunnerOutput = opts.waveRunner
           ? await opts.waveRunner({ goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, ...rc })
-          : await runProductionHubWaveStep({ harness, assistantLedger, uploads, goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, conversationId: inp.conversationId, source: rc.source, redact, ctx });
+          : await runProductionHubWaveStep({ harness, assistantLedger, uploads, goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, conversationId: inp.conversationId, source: rc.source, isSourceLive: opts.isSourceLive, redact, ctx });
         if (rc.externalEffectKey) {
           const verifier = opts.extVerifier ?? ((p) => verifyExternalEffectInHub(harness, p, ctx));
           const eff = await verifier({ goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, externalEffectKey: rc.externalEffectKey, reservedGeneration: reserved.reservation.reservedGeneration, reservedAuthEpoch: reserved.reservation.reservedAuthEpoch });
@@ -772,8 +856,11 @@ export async function advanceHubGoalWaveStep(opts: {
         return { ...out, effectVerified: undefined };
       },
     });
-    const candidateIds = [...(executed.assetId ? [executed.assetId] : []), ...executed.criteria.flatMap((c) => c.rawEvidenceIds ?? [])];
-    const evVerifier = await buildHubWaveEvidenceVerifier({ harness, assistantLedger, uploads, goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, conversationId: inp.conversationId, candidateIds, redact, ctx });
+    const candidateIds = [...(executed.assetId ? [executed.assetId] : []), ...(inp.evidenceIds ?? []), ...(inp.assetIds ?? []), ...executed.criteria.flatMap((c) => c.rawEvidenceIds ?? [])];
+    const evVerifier = await buildHubWaveEvidenceVerifier({
+      harness, assistantLedger, uploads, goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId,
+      conversationId: inp.conversationId, activeSource: executed.usedSource, isSourceLive: opts.isSourceLive, candidateIds, redact, ctx,
+    });
     const settled = await harness.commit((tx) => settleGoalWaveStepInTx(tx, {
       goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId, reservationId: reserved.reservation.reservationId,
       executed, isEvidenceReadable: evVerifier.isEvidenceReadable, readEvidenceText: evVerifier.readEvidenceText, isSourceLive: opts.isSourceLive, now: inp.now,
@@ -787,7 +874,8 @@ export async function advanceHubGoalWaveStep(opts: {
       await settleFailure({
         reserved, usedSource: reserved.reservation.activeSource, triedSources: [reserved.reservation.activeSource],
         state: "failed", checkpointSummary: redact(err instanceof Error ? err.message : String(err)).slice(0, 300) || "步骤执行异常",
-        pendingEffects: reserved.reservation.externalEffectKey ? [`unverified_external_effect:${reserved.reservation.externalEffectKey}`] : [],
+        effectAttempted: runnerInvoked,
+        pendingEffects: runnerInvoked && reserved.reservation.externalEffectKey ? [`unverified_external_effect:${reserved.reservation.externalEffectKey}`] : [],
         delegationInjectionIgnored: false, criteria: [], logicalEvidenceKeys: [],
       });
     }

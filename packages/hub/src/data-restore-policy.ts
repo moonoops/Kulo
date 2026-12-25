@@ -42,7 +42,10 @@ export async function restorationScope(tx: Tx) {
     || Object.keys(convergence.plans ?? {}).length > 0
     || Object.keys(convergence.externalEffects ?? {}).length > 0
     || Object.keys(convergence.relationshipProposals ?? {}).length > 0
-    || Object.keys(handoff.grants ?? {}).length > 0;
+    || Object.keys(convergence.frozenPendingWakes ?? {}).length > 0
+    || Object.keys(handoff.grants ?? {}).length > 0
+    || Object.keys(handoff.pendingWakes ?? {}).length > 0
+    || Object.keys(handoff.deferredMailbox ?? {}).length > 0;
   return createHash("sha256").update(JSON.stringify([
     st.workspaceAgents, st.workspacePreferences, st.workspaceMemory, st.workspaceAssignments, st.workspaceModelsMigrated,
     topics, st.conversationToTopic, st.tickets, st.subagents, cfg.revisions, cfg.externalClients,

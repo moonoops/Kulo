@@ -12,7 +12,7 @@ import type { createWorkerTicketTask } from "./scheduler.js";
 import { KuloStateDoc, transitionTicketStatus } from "./state.js";
 import { computeNextRepeatRunAt, spawnWorkerTaskInTx } from "./ticket-dispatch.js";
 import { admitTicketStopInTx, finalizeTicketStop, type AdmittedTicketStop, type FinalizeTicketStopDeps } from "./ticket-stop.js";
-import { controlCheckBackInTx, WorkContinuityDoc } from "./work-continuity.js";
+import { controlCheckBackInTx, notifyCheckBackScheduleChanged, WorkContinuityDoc } from "./work-continuity.js";
 
 interface Host extends TaskListHost {
   harness: Harness; scheduler: MainCheckinScheduler; workerTask: ReturnType<typeof createWorkerTicketTask>;
@@ -30,7 +30,10 @@ export class OngoingTasks {
   constructor(private readonly host: Host) {
     host.scheduler.pauses.listener = {
       resume: (tx, input, now, denied) => this.#resumeTemporary(tx, input, now, denied),
-      changed: () => host.changed(),
+      changed: async () => {
+        await notifyCheckBackScheduleChanged(host.harness, undefined, BG);
+        await host.changed();
+      },
     };
   }
 
@@ -93,6 +96,7 @@ export class OngoingTasks {
       return this.#change(tx, row, input, now);
     }, BG);
     await this.#finish(effect);
+    await notifyCheckBackScheduleChanged(this.host.harness, undefined, BG);
     await this.host.changed();
     return this.list();
   }
@@ -145,6 +149,7 @@ export class OngoingTasks {
       return pending;
     }, BG);
     await Promise.all(effects.map(e => this.#finish(e)));
+    await notifyCheckBackScheduleChanged(this.host.harness, undefined, BG);
     await this.host.changed();
     return this.list();
   }
@@ -185,6 +190,7 @@ export class OngoingTasks {
     }, BG);
     if (effects.length) {
       await Promise.all(effects.map((e) => this.#finish(e)));
+      await notifyCheckBackScheduleChanged(this.host.harness, undefined, BG);
       await this.host.changed();
     }
     return effects.length;
