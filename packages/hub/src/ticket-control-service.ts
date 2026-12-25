@@ -82,9 +82,9 @@ type SteerTicketInput = SteerTicketParams & {
 };
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
 export type StopTicketOrigin =
-  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot }
-  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot }
-  | { conversationId?: number; expectedControl: TicketControlCasSnapshot };
+  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string }
+  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string }
+  | { conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
@@ -283,7 +283,10 @@ export class TicketControlService {
       const stopReason = TS.resolveSteerDirectStopReason(t, linked, p.decisionOptionId, p.text);
       if (stopReason) {
         if (TS.canDirectStopTicket(t)) {
-          const directOrigin = p.expectedControl ? { expectedControl: p.expectedControl } : undefined;
+          const expWaitId = p.expectedWaitingRequestId ?? t.waiting?.requestId;
+          const directOrigin: StopTicketOrigin | undefined = (p.expectedControl || expWaitId)
+            ? compact({ expectedControl: p.expectedControl, expectedWaitingRequestId: expWaitId })
+            : undefined;
           return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, directOrigin, intent, prior);
         }
         if (linked && isPendingConf(linked.status)) {
@@ -335,7 +338,7 @@ export class TicketControlService {
             if (live.status !== "waiting" || live.waiting?.requestId !== pend.id) {
               fail(409, "ticket_authority_changed", "任务等待状态或关联确认请求已变更，手动说明已失效。");
             }
-            if (pay.runEpoch !== undefined && live.runEpoch !== pay.runEpoch) {
+            if (pay.runEpoch !== undefined && live.runEpoch !== pay.runEpoch && live.runEpoch !== pay.runEpoch + 1) {
               fail(409, "ticket_authority_changed", "任务运行代次已变更，手动说明已失效。");
             }
             if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
@@ -606,8 +609,13 @@ export class TicketControlService {
       fail(409, "automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
     }
     const expectedControl = origin?.expectedControl;
-    const authorizeStopInTx = (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) =>
-      assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
+    const expectedWaitingReqId = origin?.expectedWaitingRequestId;
+    const authorizeStopInTx = async (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) => {
+      await assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
+      if (!ignoreRunEpoch && expectedWaitingReqId !== undefined && live.waiting?.requestId !== expectedWaitingReqId) {
+        fail(409, "ticket_authority_changed", "任务等待确认请求已变更，旧停止指令已失效。");
+      }
+    };
     const snap = await this.#snap(ctx);
     const t = snap?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
