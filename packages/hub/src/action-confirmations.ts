@@ -396,7 +396,7 @@ function* iterRecords(doc: ActionConfirmationsState | undefined) {
 export async function resolveCardConfirmationDeniedInTx(tx: Tx, cardId: string, actionId: string): Promise<PendingActionConfirmation | undefined> {
   const doc = await tx.doc(ActionConfirmationsDoc);
   const hit = pendingCardAction(doc, cardId, actionId);
-  if (!hit) return undefined;
+  if (!hit || hit.record.executed || (hit.record.effect !== undefined && hit.record.effect !== "none")) return undefined;
   Object.assign(hit.record, { status: "denied", selectedChoiceId: hit.logical, resolvedAt: Date.now(), executed: true, effect: "confirmed" });
   writeRecord(doc, hit.record);
   return clone(hit.record);
@@ -603,21 +603,31 @@ export class KuloActionConfirmations {
     await this.#uiCards.settle(cardId, { status: status === "approved" ? "submitted" : "cancelled", resultSummary });
   }
 
-  async markPreDispatchRejected(idOrCardId: string, reason: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+  async markPreDispatchRejected(
+    idOrCardId: string,
+    reason: string,
+    ctx: Context = BACKGROUND_CONTEXT,
+    cas?: { expectedCardRevision?: number },
+  ): Promise<boolean> {
     const clean = reason.slice(0, 400);
-    await this.#commit(async (doc, tx) => {
+    const settledCard = await this.#commit(async (doc, tx) => {
       const r = findRecord(doc, idOrCardId);
-      if (!r) return;
-      Object.assign(r, { status: "denied", resolvedAt: Date.now(), executed: false, effect: "failed_pre_dispatch", lastError: clean });
-      writeRecord(doc, r);
+      if (!r || r.status !== "pending" || r.executed === true || (r.effect !== undefined && r.effect !== "none")) {
+        return undefined;
+      }
       if (r.cardId) {
         const uiDoc = await tx.doc(UiCardsDoc);
         const cur = uiDoc.cards?.[r.cardId];
-        if (cur) {
-          uiDoc.cards[r.cardId] = { ...clone(cur), revision: cur.revision + 1, status: "cancelled", resultSummary: clean };
+        if (!cur || cur.status !== "ready" || (cas?.expectedCardRevision !== undefined && cur.revision !== cas.expectedCardRevision)) {
+          return undefined;
         }
       }
+      Object.assign(r, { status: "denied", resolvedAt: Date.now(), executed: false, effect: "failed_pre_dispatch", lastError: clean });
+      writeRecord(doc, r);
+      return r.cardId ? await this.#uiCards.settleInTx(tx, r.cardId, { status: "cancelled", resultSummary: clean }) : null;
     }, ctx);
+    if (settledCard) await this.#uiCards.notifyCardChanged(settledCard);
+    return settledCard !== undefined;
   }
 
   async resolveProgrammatically(
@@ -651,6 +661,7 @@ export class KuloActionConfirmations {
 
   async markOutcome(idOrCardId: string, effect: Exclude<ActionEffectState, "none" | "dispatched">, lastError?: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
     await this.#mutate<void>(idOrCardId, (r) => {
+      if (effect === "failed_pre_dispatch" && (r.executed === true || r.effect === "confirmed" || r.effect === "unknown")) return;
       r.effect = effect;
       if (effect === "confirmed" || effect === "unknown") r.executed = true;
       if (lastError) r.lastError = lastError.slice(0, 400);

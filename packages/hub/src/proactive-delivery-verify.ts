@@ -25,6 +25,94 @@ export function resolveDeliveryObligationId(input: {
   return `obl:wake:${input.target}:${input.wakeId}`;
 }
 
+export interface PriorDeliveryLineageRecord {
+  key: string; wakeId: string; target: string; conversationId: number; generation: number;
+  obligationId?: string; sourceEventIds?: string[]; submissionId?: number; wakeEntryId?: number;
+  requestId: string; publicationRef?: string; deliveryStatus?: string;
+}
+
+export function bindProactiveRequestIdToGeneration(
+  rawRequestId: string | undefined, wakeId: string, target: string, generation: number,
+  existingRecords: Iterable<Pick<PriorDeliveryLineageRecord, "key" | "requestId">>, selfKey: string,
+): string {
+  const base = rawRequestId?.trim() || `kulo:proactive:${wakeId}:${target}`;
+  const usedIds = new Set<string>();
+  for (const r of existingRecords) if (r.key !== selfKey && r.requestId?.trim()) usedIds.add(r.requestId.trim());
+  const okAsIs = generation <= 1
+    ? !usedIds.has(base)
+    : (!usedIds.has(base) && new RegExp(`(?::g|:)${generation}$`).test(base));
+  if (okAsIs) return base;
+  const stripped = base.replace(/:g[1-9]\d*$/, "");
+  let cand = `${stripped}:g${generation}`;
+  if (usedIds.has(cand)) cand = `${stripped}:${target}:g${generation}`;
+  let salt = 2;
+  while (usedIds.has(cand)) cand = `${stripped}:${target}:g${generation}_${salt++}`;
+  return cand;
+}
+
+export interface PriorGenerationClaimSet {
+  hasPriorGeneration: boolean;
+  claimedWakeEntryIds: Set<number>;
+  claimedSubmissionIds: Set<number>;
+  claimedRequestIds: Set<string>;
+  claimedAnswerEntryIds: Set<number>;
+  claimedPubRefs: Set<string>;
+  priorLineageRecords: PriorDeliveryLineageRecord[];
+}
+
+export function collectPriorGenerationClaims(
+  records: Iterable<PriorDeliveryLineageRecord>,
+  self: {
+    key?: string; conversationId: number; wakeId?: string; target?: string;
+    obligationId?: string; generation?: number; submissionId?: number; requestId?: string;
+  },
+): PriorGenerationClaimSet {
+  const all = [...records].filter((o): o is PriorDeliveryLineageRecord => Boolean(o && o.conversationId === self.conversationId));
+  let effKey = self.key;
+  let effGen = self.generation;
+  if (!effKey) {
+    const byGen = effGen !== undefined && self.wakeId
+      ? all.find((o) => o.wakeId === self.wakeId && (!self.target || o.target === self.target) && o.generation === effGen)
+      : undefined;
+    const bySub = !byGen && effGen === undefined && self.submissionId !== undefined
+      ? all.filter((o) => o.submissionId === self.submissionId).sort((a, b) => b.generation - a.generation)[0]
+      : undefined;
+    const byReq = !byGen && !bySub && effGen === undefined && self.requestId?.trim()
+      ? all.filter((o) => o.requestId?.trim() === self.requestId!.trim()).sort((a, b) => b.generation - a.generation)[0]
+      : undefined;
+    const byWake = !byGen && !bySub && !byReq && effGen === undefined && self.wakeId
+      ? all.filter((o) => o.wakeId === self.wakeId && (!self.target || o.target === self.target)).sort((a, b) => b.generation - a.generation)[0]
+      : undefined;
+    const resolvedSelf = byGen ?? bySub ?? byReq ?? byWake;
+    if (resolvedSelf) {
+      effKey = resolvedSelf.key;
+      effGen ??= resolvedSelf.generation;
+    }
+  } else if (effGen === undefined) {
+    effGen = all.find((o) => o.key === effKey)?.generation;
+  }
+  const claimedWakeEntryIds = new Set<number>(), claimedSubmissionIds = new Set<number>();
+  const claimedRequestIds = new Set<string>(), claimedAnswerEntryIds = new Set<number>(), claimedPubRefs = new Set<string>();
+  const priorLineageRecords: PriorDeliveryLineageRecord[] = [];
+  let hasPriorGeneration = (effGen ?? 1) > 1;
+  for (const o of all) {
+    if (effKey && o.key === effKey) continue;
+    const sameWake = Boolean(self.wakeId && o.wakeId === self.wakeId && (!self.target || o.target === self.target));
+    const sameObl = Boolean(self.obligationId && resolveDeliveryObligationId(o) === self.obligationId);
+    const sameLineage = sameWake || sameObl;
+    if (sameLineage && effGen !== undefined && o.generation < effGen) {
+      hasPriorGeneration = true;
+      priorLineageRecords.push(o);
+    }
+    if (sameLineage && effGen !== undefined && o.generation > effGen) continue;
+    if (o.wakeEntryId !== undefined) claimedWakeEntryIds.add(o.wakeEntryId);
+    if (o.submissionId !== undefined) claimedSubmissionIds.add(o.submissionId);
+    if (o.requestId?.trim()) claimedRequestIds.add(o.requestId.trim());
+    if (o.publicationRef && o.deliveryStatus === "published") claimedPubRefs.add(o.publicationRef);
+  }
+  return { hasPriorGeneration, claimedWakeEntryIds, claimedSubmissionIds, claimedRequestIds, claimedAnswerEntryIds, claimedPubRefs, priorLineageRecords };
+}
+
 export function assertAttachNextSessionMapping(
   stateDoc: Readonly<KuloDurableState> | undefined, topicId: string, conversationId: number,
 ): void {
@@ -95,6 +183,7 @@ export function verifyAttributedPublicationPayload(opts: {
   data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number; baselineEntryId?: number;
   expKey?: string; expObl?: string; expWake?: string; expReq?: string; commitmentId?: string;
   linkedCommitmentIds?: readonly string[]; verifiedWakeToolCall?: boolean; floorAt: number;
+  allowSharedObligationFallback?: boolean; excludedRequestIds?: ReadonlySet<string>;
 }): boolean {
   const meta = asRecord(opts.data);
   const src = asRecord(meta?.source);
@@ -120,34 +209,50 @@ export function verifyAttributedPublicationPayload(opts: {
     ...(opts.linkedCommitmentIds ?? []),
   ]);
 
+  if (opts.excludedRequestIds) {
+    if ((pubWakeReq && opts.excludedRequestIds.has(pubWakeReq))
+        || (pubReq && opts.excludedRequestIds.has(pubReq))
+        || (pRefStr && opts.excludedRequestIds.has(pRefStr))) {
+      return false;
+    }
+  }
+  const ownReqValid = Boolean(opts.expReq && !opts.excludedRequestIds?.has(opts.expReq));
+
   if (pubKey && (!opts.expKey || pubKey !== opts.expKey)) return false;
   if (pubObl && (!opts.expObl || pubObl !== opts.expObl)) return false;
   if (pubWake && (!opts.expWake || pubWake !== opts.expWake)) return false;
-  if (pubWakeReq && (!opts.expReq || pubWakeReq !== opts.expReq)) return false;
-  if (pubReq && (!opts.expReq || pubReq !== opts.expReq)) return false;
+  if (pubWakeReq && (!ownReqValid || pubWakeReq !== opts.expReq)) return false;
+  if (pubReq && (!ownReqValid || pubReq !== opts.expReq)) return false;
   if (pubCommit && (!allowedCommits.size || !allowedCommits.has(pubCommit))) return false;
   if (pRefStr) {
     const matchesPRef = Boolean(
       (opts.expKey && pRefStr === opts.expKey)
       || (opts.expObl && pRefStr === opts.expObl)
       || (opts.expWake && pRefStr === opts.expWake)
-      || (opts.expReq && pRefStr === opts.expReq)
+      || (ownReqValid && pRefStr === opts.expReq)
       || [...allowedCommits].some((cid) => pRefStr === cid || pRefStr === `commit:${cid}`),
     );
     if (!matchesPRef) return false;
   }
 
-  const explicitMatch = Boolean(
+  const allowShared = opts.allowSharedObligationFallback ?? true;
+  const genSpecificMatch = Boolean(
     (pubKey && opts.expKey && pubKey === opts.expKey)
-    || (pubObl && opts.expObl && pubObl === opts.expObl)
-    || (pubWake && opts.expWake && pubWake === opts.expWake)
-    || (pubWakeReq && opts.expReq && pubWakeReq === opts.expReq)
-    || (pubReq && opts.expReq && pubReq === opts.expReq)
-    || (pubCommit && allowedCommits.has(pubCommit))
-    || Boolean(pRefStr)
+    || (ownReqValid && ((pubWakeReq && pubWakeReq === opts.expReq) || (pubReq && pubReq === opts.expReq)))
+    || (pRefStr && ((opts.expKey && pRefStr === opts.expKey) || (ownReqValid && pRefStr === opts.expReq)))
     || opts.verifiedWakeToolCall === true,
   );
-  if (!explicitMatch) return false;
+  const sharedMatch = Boolean(
+    (pubObl && opts.expObl && pubObl === opts.expObl)
+    || (pubWake && opts.expWake && pubWake === opts.expWake)
+    || (pubCommit && allowedCommits.has(pubCommit))
+    || (pRefStr && (
+      (opts.expObl && pRefStr === opts.expObl)
+      || (opts.expWake && pRefStr === opts.expWake)
+      || [...allowedCommits].some((cid) => pRefStr === cid || pRefStr === `commit:${cid}`)
+    )),
+  );
+  if (!genSpecificMatch && !(allowShared && sharedMatch)) return false;
 
   if (opts.wakeEntryId !== undefined && opts.entryId <= opts.wakeEntryId) return false;
   if (opts.baselineEntryId !== undefined && opts.entryId <= opts.baselineEntryId) return false;
@@ -225,6 +330,9 @@ export interface WakeTurnInspectableRecord {
   baselineEntryId?: number;
   generation?: number;
   key?: string;
+  target?: string;
+  obligationId?: string;
+  sourceEventIds?: string[];
   requestId: string;
   contextOnly?: boolean;
   wakeId?: string;
@@ -269,18 +377,23 @@ export function isPublicationAttributedToWake(
   entry: EntryRecord,
   rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number },
   turnToolCallIds: ReadonlySet<string>,
-  opts?: { allowSharedWakeId?: boolean },
+  opts?: { allowSharedWakeId?: boolean; excludedRequestIds?: ReadonlySet<string>; excludedPubRefs?: ReadonlySet<string> },
 ): entry is TypedEntry<ContentPublicationData & JsonObject> {
   if (!ContentPublicationEntry.is(entry)) return false;
+  if (opts?.excludedPubRefs?.has(publicationRef(rec.conversationId, Number(entry.id)))) return false;
   const meta = asRecord(entry.data);
   const pubKey = typeof meta?.deliveryKey === "string" && meta.deliveryKey.trim() ? meta.deliveryKey.trim() : undefined;
   const pubWakeReq = typeof meta?.wakeRequestId === "string" && meta.wakeRequestId.trim() ? meta.wakeRequestId.trim() : undefined;
   const pubReq = typeof meta?.requestId === "string" && meta.requestId.trim() ? meta.requestId.trim() : undefined;
+  if (opts?.excludedRequestIds && ((pubWakeReq && opts.excludedRequestIds.has(pubWakeReq)) || (pubReq && opts.excludedRequestIds.has(pubReq)))) {
+    return false;
+  }
+  const ownReqValid = Boolean(rec.requestId && !opts?.excludedRequestIds?.has(rec.requestId));
   if (pubKey && rec.key && pubKey !== rec.key) return false;
-  if (pubWakeReq && pubWakeReq !== rec.requestId) return false;
-  if (pubReq && pubReq !== rec.requestId) return false;
+  if (pubWakeReq && (!ownReqValid || pubWakeReq !== rec.requestId)) return false;
+  if (pubReq && (!ownReqValid || pubReq !== rec.requestId)) return false;
   if (pubKey && rec.key && pubKey === rec.key) return true;
-  if (pubWakeReq === rec.requestId || pubReq === rec.requestId) return true;
+  if (ownReqValid && (pubWakeReq === rec.requestId || pubReq === rec.requestId)) return true;
   const allowWakeFallback = opts?.allowSharedWakeId ?? ((rec.generation ?? 1) <= 1);
   if (allowWakeFallback && rec.wakeId && meta?.wakeId === rec.wakeId) return true;
   const src = entry.data.source;
@@ -346,45 +459,110 @@ export async function verifyWakeTurnToolCallAttributionInTx(
 export async function inspectWakeTurnOutcome(
   harness: Harness,
   rec: WakeTurnInspectableRecord,
-  opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {},
+  opts: {
+    timedOut?: boolean;
+    allowInFlight?: boolean;
+    isContextOnlyInFlight?: () => boolean;
+    readPriorRecords?: () => Promise<Record<string, PriorDeliveryLineageRecord> | undefined>;
+  } = {},
   ctx: Context = BG,
 ): Promise<WakeTurnInspection> {
   let readFailed = false;
   const tryRead = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
     try { return await fn(); } catch { readFailed = true; return undefined; }
   };
+  const parsedKey = rec.key && rec.key.includes(":") ? rec.key.split(":") : undefined;
+  const inferredTarget = rec.target ?? (parsedKey && parsedKey.length >= 3 ? parsedKey.slice(1, -1).join(":") : undefined);
+  const inferredObl = rec.obligationId ?? (rec.wakeId && inferredTarget
+    ? resolveDeliveryObligationId({ target: inferredTarget, wakeId: rec.wakeId, sourceEventIds: rec.sourceEventIds })
+    : undefined);
+  let priorClaims: PriorGenerationClaimSet = {
+    hasPriorGeneration: (rec.generation ?? 1) > 1,
+    claimedWakeEntryIds: new Set<number>(),
+    claimedSubmissionIds: new Set<number>(),
+    claimedRequestIds: new Set<string>(),
+    claimedAnswerEntryIds: new Set<number>(),
+    claimedPubRefs: new Set<string>(),
+    priorLineageRecords: [],
+  };
+  if (opts.readPriorRecords) {
+    const recordsMap = await tryRead(opts.readPriorRecords);
+    if (recordsMap) {
+      priorClaims = collectPriorGenerationClaims(Object.values(recordsMap), {
+        key: rec.key, conversationId: rec.conversationId, wakeId: rec.wakeId,
+        target: inferredTarget, obligationId: inferredObl, generation: rec.generation,
+        submissionId: rec.submissionId, requestId: rec.requestId,
+      });
+      for (const pRec of priorClaims.priorLineageRecords) {
+        if (pRec.submissionId !== undefined) {
+          const pSt = await tryRead(async () => (await harness.submission(pRec.submissionId as SubmissionId, ctx))?.status(ctx));
+          if (pSt?.entry != null) priorClaims.claimedWakeEntryIds.add(Number(pSt.entry));
+          if (pSt && "answer" in pSt && pSt.answer != null) priorClaims.claimedAnswerEntryIds.add(Number(pSt.answer));
+        }
+      }
+    }
+  }
   const conv = await tryRead(() => harness.conversation(rec.conversationId as ConversationId, ctx));
-  let wakeEntryId = rec.wakeEntryId, subStatus: string | undefined, subType: string | undefined, subAnswerId: number | undefined, subReason: string | undefined;
-  let hasPositiveGenWake = Boolean(rec.wakeEntryId !== undefined && (rec.baselineEntryId === undefined || rec.wakeEntryId > rec.baselineEntryId || (rec.generation ?? 1) <= 1));
+  const ownReqValid = Boolean(rec.requestId && !priorClaims.claimedRequestIds.has(rec.requestId));
+  let wakeEntryId = rec.wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(rec.wakeEntryId) ? rec.wakeEntryId : undefined;
+  let subStatus: string | undefined, subType: string | undefined, subAnswerId: number | undefined, subReason: string | undefined;
+  let hasPositiveGenWake = Boolean(
+    wakeEntryId !== undefined && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || (!priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1)),
+  );
   let acpAnswerEntryId: number | undefined;
-  let st = rec.submissionId !== undefined
-    ? await tryRead(async () => (await harness.submission(rec.submissionId as SubmissionId, ctx))?.status(ctx))
+  const ownSubmissionId = rec.submissionId !== undefined && !priorClaims.claimedSubmissionIds.has(rec.submissionId)
+    ? rec.submissionId
     : undefined;
+  let st = ownSubmissionId !== undefined
+    ? await tryRead(async () => (await harness.submission(ownSubmissionId as SubmissionId, ctx))?.status(ctx))
+    : undefined;
+  if (st?.entry != null && priorClaims.claimedWakeEntryIds.has(Number(st.entry))) st = undefined;
   const fromOwnSubmissionId = Boolean(st);
-  if (rec.requestId) {
+  if (rec.requestId || priorClaims.priorLineageRecords.length > 0) {
     const looked = await tryRead(() => harness.commit(async (tx) => {
       const cid = rec.conversationId as ConversationId;
-      const wakeSub = !st ? await tx.submissionByRequest(cid, rec.requestId) : undefined;
-      const acpSub = await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${rec.requestId}`);
-      return { wakeSub, acpEntry: acpSub?.entry != null ? Number(acpSub.entry) : undefined };
+      const priorWakeEids: number[] = [], priorAnsEids: number[] = [];
+      for (const pRec of priorClaims.priorLineageRecords) {
+        if (!pRec.requestId) continue;
+        const pSub = await tx.submissionByRequest(cid, pRec.requestId);
+        if (pSub?.entry != null) priorWakeEids.push(Number(pSub.entry));
+        if (pSub && "answer" in pSub && pSub.answer != null) priorAnsEids.push(Number(pSub.answer));
+        const pAcp = await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${pRec.requestId}`);
+        if (pAcp?.entry != null) priorAnsEids.push(Number(pAcp.entry));
+      }
+      const wakeSub = !st && ownReqValid ? await tx.submissionByRequest(cid, rec.requestId) : undefined;
+      const acpSub = ownReqValid ? await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${rec.requestId}`) : undefined;
+      return { wakeSub, acpEntry: acpSub?.entry != null ? Number(acpSub.entry) : undefined, priorWakeEids, priorAnsEids };
     }, ctx));
+    for (const id of looked?.priorWakeEids ?? []) priorClaims.claimedWakeEntryIds.add(id);
+    for (const id of looked?.priorAnsEids ?? []) priorClaims.claimedAnswerEntryIds.add(id);
+    if (wakeEntryId !== undefined && priorClaims.claimedWakeEntryIds.has(wakeEntryId)) {
+      wakeEntryId = undefined;
+      hasPositiveGenWake = false;
+    }
     if (!st && looked?.wakeSub) {
       const candEid = looked.wakeSub.entry != null ? Number(looked.wakeSub.entry) : undefined;
-      if (rec.baselineEntryId === undefined || candEid === undefined || candEid > rec.baselineEntryId || (rec.generation ?? 1) <= 1) {
+      const unclaimed = candEid === undefined || !priorClaims.claimedWakeEntryIds.has(candEid);
+      if (unclaimed && (rec.baselineEntryId === undefined || candEid === undefined || candEid > rec.baselineEntryId
+          || (ownReqValid && candEid === rec.baselineEntryId) || (!priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1))) {
         st = looked.wakeSub;
       }
     }
-    acpAnswerEntryId = looked?.acpEntry;
+    acpAnswerEntryId = looked?.acpEntry !== undefined && !priorClaims.claimedAnswerEntryIds.has(looked.acpEntry)
+      ? looked.acpEntry
+      : undefined;
   }
   if (st) {
     subType = st.type; subStatus = st.status;
-    if (st.entry != null) {
+    if (st.entry != null && !priorClaims.claimedWakeEntryIds.has(Number(st.entry))) {
       wakeEntryId = Number(st.entry);
-      if (fromOwnSubmissionId || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || (rec.generation ?? 1) <= 1) {
+      if (fromOwnSubmissionId || ownReqValid || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || (!priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1)) {
         hasPositiveGenWake = true;
       }
     }
-    if ("answer" in st && st.answer != null) subAnswerId = Number(st.answer);
+    if ("answer" in st && st.answer != null && !priorClaims.claimedAnswerEntryIds.has(Number(st.answer))) {
+      subAnswerId = Number(st.answer);
+    }
     if ("reason" in st && typeof st.reason === "string") subReason = st.reason;
   }
   if (rec.baselineEntryId !== undefined) {
@@ -404,17 +582,19 @@ export async function inspectWakeTurnOutcome(
       const match = tail.items.find((e) => {
         if (!CoordinatorEventEntry.is(e)) return false;
         const eid = Number(e.id);
+        if (priorClaims.claimedWakeEntryIds.has(eid)) return false;
         const eReq = asRecord(e.data)?.requestId;
-        const exactReq = Boolean(typeof eReq === "string" && eReq && rec.requestId && eReq === rec.requestId);
+        if (typeof eReq === "string" && eReq && priorClaims.claimedRequestIds.has(eReq)) return false;
+        const exactReq = Boolean(ownReqValid && typeof eReq === "string" && eReq && eReq === rec.requestId);
         if (rec.baselineEntryId !== undefined && (exactReq ? eid < rec.baselineEntryId : eid <= rec.baselineEntryId)) return false;
-        if ((rec.generation ?? 1) > 1 && rec.baselineEntryId === undefined && !exactReq) return false;
-        if (typeof eReq === "string" && eReq && rec.requestId) return eReq === rec.requestId;
+        if ((priorClaims.hasPriorGeneration || (rec.generation ?? 1) > 1) && rec.baselineEntryId === undefined && !exactReq) return false;
+        if (typeof eReq === "string" && eReq) return exactReq;
         return Boolean(rec.wakeId && e.data.wakeId === rec.wakeId);
       });
       if (match) {
         wakeEntryId = Number(match.id);
         const mReq = asRecord(match.data)?.requestId;
-        if ((typeof mReq === "string" && mReq && mReq === rec.requestId) || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId) {
+        if ((ownReqValid && typeof mReq === "string" && mReq === rec.requestId) || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId) {
           hasPositiveGenWake = true;
         }
         wakeLookupExhausted = true;
@@ -433,8 +613,15 @@ export async function inspectWakeTurnOutcome(
   ) || undefined;
 
   const allowSharedWakeId = Boolean(
-    (rec.generation ?? 1) <= 1 || (wakeEntryId !== undefined && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)),
+    (!priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1)
+    || (wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(wakeEntryId)
+      && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)),
   );
+  const pubAttrOpts = {
+    allowSharedWakeId,
+    excludedRequestIds: priorClaims.claimedRequestIds,
+    excludedPubRefs: priorClaims.claimedPubRefs,
+  };
 
   const findAttributedPubBetween = async (minId: number | undefined, maxId: number): Promise<{ pubRef?: string; exhausted: boolean }> => {
     if (!conv) return { exhausted: false };
@@ -451,10 +638,11 @@ export async function inspectWakeTurnOutcome(
         if (rec.baselineEntryId !== undefined && Number(entry.id) <= rec.baselineEntryId) continue;
         if (Number(entry.id) === maxId) break;
         const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
-        if (AssistantEntry.is(entry) && (typeof entryWakeReq !== "string" || entryWakeReq === rec.requestId)) {
+        if (AssistantEntry.is(entry) && !priorClaims.claimedAnswerEntryIds.has(Number(entry.id))
+            && (typeof entryWakeReq !== "string" || (ownReqValid && entryWakeReq === rec.requestId))) {
           for (const tcId of collectAssistantToolCallIds(entry)) nearToolIds.add(tcId);
         }
-        if (isPublicationAttributedToWake(entry, rec, nearToolIds, { allowSharedWakeId })
+        if (isPublicationAttributedToWake(entry, rec, nearToolIds, pubAttrOpts)
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
           return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
         }
@@ -477,8 +665,12 @@ export async function inspectWakeTurnOutcome(
       for (const entry of span.items) {
         if (rec.baselineEntryId !== undefined && Number(entry.id) <= rec.baselineEntryId) continue;
         if (Number(entry.id) === maxId) return { exhausted: true };
-        for (const tcId of collectAssistantToolCallIds(entry)) toolCallIds.add(tcId);
-        if (isPublicationAttributedToWake(entry, rec, toolCallIds, { allowSharedWakeId })
+        const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
+        if (AssistantEntry.is(entry) && !priorClaims.claimedAnswerEntryIds.has(Number(entry.id))
+            && (typeof entryWakeReq !== "string" || (ownReqValid && entryWakeReq === rec.requestId))) {
+          for (const tcId of collectAssistantToolCallIds(entry)) toolCallIds.add(tcId);
+        }
+        if (isPublicationAttributedToWake(entry, rec, toolCallIds, pubAttrOpts)
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
           return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
         }
@@ -541,16 +733,18 @@ export async function inspectWakeTurnOutcome(
       }
       for (const entry of page.items) {
         if (rec.baselineEntryId !== undefined && Number(entry.id) <= rec.baselineEntryId) continue;
+        if (priorClaims.claimedAnswerEntryIds.has(Number(entry.id))) continue;
         const d = asRecord(entry.data);
         const entryWakeReq = typeof d?.wakeRequestId === "string" ? d.wakeRequestId : undefined;
+        if (entryWakeReq && priorClaims.claimedRequestIds.has(entryWakeReq)) continue;
         const relIds = Array.isArray(d?.relayRequestIds) ? d.relayRequestIds : undefined;
-        const matchesReq = entryWakeReq === rec.requestId || Boolean(relIds?.includes(rec.requestId));
+        const matchesReq = ownReqValid && (entryWakeReq === rec.requestId || Boolean(relIds?.includes(rec.requestId)));
         if (AssistantEntry.is(entry) && !isNonToolCallAssistantEntry(entry)) {
           if (matchesReq) for (const tcId of collectAssistantToolCallIds(entry)) boundToolCallIds.add(tcId);
           continue;
         }
         if (ContentPublicationEntry.is(entry)) {
-          if (isPublicationAttributedToWake(entry, rec, boundToolCallIds, { allowSharedWakeId })
+          if (isPublicationAttributedToWake(entry, rec, boundToolCallIds, pubAttrOpts)
               && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
             boundPubRef ??= publicationRef(rec.conversationId, Number(entry.id));
           }
@@ -567,7 +761,7 @@ export async function inspectWakeTurnOutcome(
       return { kind: "published", reason: "content_published", publicationRef: boundPubRef, wakeEntryId };
     }
 
-    if (!readFailed && !rec.contextOnly && wakeEntryId !== undefined && startId !== undefined
+    if (!readFailed && !rec.contextOnly && wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(wakeEntryId) && startId !== undefined
         && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)) {
       try {
         const turnToolCallIds = new Set<string>();
@@ -581,14 +775,15 @@ export async function inspectWakeTurnOutcome(
               hitBoundary = true;
               break;
             }
+            if (priorClaims.claimedAnswerEntryIds.has(Number(entry.id))) continue;
             if (AssistantEntry.is(entry) && !isNonToolCallAssistantEntry(entry)) {
               const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
-              if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
+              if (typeof entryWakeReq === "string" && (!ownReqValid || entryWakeReq !== rec.requestId)) continue;
               for (const tcId of collectAssistantToolCallIds(entry)) turnToolCallIds.add(tcId);
               continue;
             }
             if (ContentPublicationEntry.is(entry)) {
-              if (isPublicationAttributedToWake(entry, rec, turnToolCallIds, { allowSharedWakeId })
+              if (isPublicationAttributedToWake(entry, rec, turnToolCallIds, pubAttrOpts)
                   && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
                 return { kind: "published", reason: "content_published", publicationRef: publicationRef(rec.conversationId, Number(entry.id)), wakeEntryId };
               }
@@ -596,7 +791,7 @@ export async function inspectWakeTurnOutcome(
             }
             if (AssistantEntry.is(entry) && isNonToolCallAssistantEntry(entry)) {
               const entryWakeReq = asRecord(entry.data)?.wakeRequestId;
-              if (typeof entryWakeReq === "string" && entryWakeReq !== rec.requestId) continue;
+              if (typeof entryWakeReq === "string" && (!ownReqValid || entryWakeReq !== rec.requestId)) continue;
               return classifyWakeAssistantEntry(entry, rec.conversationId, wakeEntryId);
             }
           }

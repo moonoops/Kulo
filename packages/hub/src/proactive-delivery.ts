@@ -7,7 +7,7 @@ import {
 import * as P from "@kulo/protocol";
 import { computeWatchRuleVersion, isHealthAppId } from "./assistant-matter.js";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
-import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
+import { AssistantDoc, isAssistantAppActive, type AssistantDurableState } from "./assistant-state.js";
 import { marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -15,12 +15,15 @@ import { asRecord, compact, isRecord } from "./core/validation.js";
 import { DeliveryReceiptDoc } from "./delivery-receipts.js";
 import { entryProjectScope } from "./main-brain-relay.js";
 import { memoryScopedHistory, nativeMemoryScope } from "./native-memory-scope.js";
+import { findMatchingForgottenTerm } from "./personality.js";
+import { forgottenForScope, PersonalityDoc, type PersonalityState } from "./personality-doc.js";
 import {
-  assertAttachNextSessionMapping, classifyWakeAssistantEntry, computeAttachNextReceiverAuthEpoch,
-  extractPublicationPlainText, findSafeTurnUserInsertionIndex, formatShortUtcHm,
-  inspectWakeTurnOutcome, proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId,
-  resolveValidAttachNextTopic, summarizeContentPublicationData, verifyAttributedPublicationPayload,
-  verifyWakeTurnToolCallAttributionInTx, wakeConsumptionRef, type WakeTurnInspection,
+  assertAttachNextSessionMapping, bindProactiveRequestIdToGeneration, classifyWakeAssistantEntry,
+  collectPriorGenerationClaims, computeAttachNextReceiverAuthEpoch, extractPublicationPlainText,
+  findSafeTurnUserInsertionIndex, formatShortUtcHm, inspectWakeTurnOutcome as inspectWakeTurnOutcomeCore,
+  proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId, resolveValidAttachNextTopic,
+  summarizeContentPublicationData, verifyAttributedPublicationPayload, verifyWakeTurnToolCallAttributionInTx,
+  wakeConsumptionRef, type PriorDeliveryLineageRecord, type WakeTurnInspectableRecord, type WakeTurnInspection,
 } from "./proactive-delivery-verify.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { isNaturalForegroundUserTurnEntries } from "./schedule-authority.js";
@@ -55,12 +58,23 @@ export interface ProactiveDeliveryRecord {
   outcomeReason?: string; whyEvidence?: string; publicationRef?: string; compensatedAt?: number;
   wakeSettledAt?: number; matterObligationPreserved?: boolean;
   notificationPending?: boolean; notificationId?: string; notifiedAt?: number;
+  activeSendToken?: string; sendingLeaseUntil?: number;
   createdAt: number; updatedAt: number;
 }
 
 export interface PrivateAttachNextItem {
   id: string; revision?: number; conversationId: number; topicId: string; summary: string;
-  why?: string; projectScope?: string | null; receiverAuthEpoch?: string; createdAt: number;
+  why?: string; projectScope?: string | null; receiverAuthEpoch?: string;
+  deliveryRecordKey?: string; sourceApp?: string; sourceEventIds?: string[];
+  situationId?: string; authEpoch?: string;
+  createdAt: number;
+}
+
+export interface PrivateAttachLiveAuthContext {
+  assistantDoc?: Readonly<AssistantDurableState>; personalityDoc?: Readonly<PersonalityState>; projectId?: string | null;
+}
+export interface ConfirmProactiveNotificationOptions {
+  expectedSendToken?: string; expectedGeneration?: number; expectedNotificationId?: string; expectedObligationId?: string;
 }
 
 export interface PrivateAttachConsumeToken {
@@ -74,10 +88,21 @@ export interface ProactiveDeliveryDurableState {
 }
 
 export {
-  computeAttachNextReceiverAuthEpoch, extractPublicationPlainText, findSafeTurnUserInsertionIndex,
-  inspectWakeTurnOutcome, proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId,
-  summarizeContentPublicationData, wakeConsumptionRef, type WakeTurnInspection,
+  bindProactiveRequestIdToGeneration, computeAttachNextReceiverAuthEpoch, extractPublicationPlainText,
+  findSafeTurnUserInsertionIndex, proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId,
+  summarizeContentPublicationData, wakeConsumptionRef, type WakeTurnInspectableRecord, type WakeTurnInspection,
 };
+
+export const inspectWakeTurnOutcome = (
+  harness: Harness,
+  rec: WakeTurnInspectableRecord,
+  opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {},
+  ctx: Context = BG,
+): Promise<WakeTurnInspection> =>
+  inspectWakeTurnOutcomeCore(harness, rec, {
+    ...opts,
+    readPriorRecords: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records,
+  }, ctx);
 
 const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4;
 const MAX_GENERATION_KEYS = 320;
@@ -100,8 +125,17 @@ export function ensureProactiveDeliveryState(doc: ProactiveDeliveryDurableState)
 export function computeProactiveAuthEpoch(
   doc: Readonly<AssistantDurableState> | undefined, state: Readonly<KuloDurableState> | undefined, target: string, sourceApp: string,
 ): string {
-  const convId = state?.topics?.[target]?.conversationId ?? 0, provEpoch = doc?.providerEpochs?.[sourceApp] ?? 0;
-  const healthEpoch = isHealthAppId(sourceApp) ? (doc?.appleHealthExt?.consentRevision ?? 0) : 0;
+  const rawApp = sourceApp.trim(), normApp = rawApp.toLowerCase();
+  const convId = state?.topics?.[target]?.conversationId ?? 0, provEpoch = doc?.providerEpochs?.[rawApp] ?? 0;
+  const healthEpoch = isHealthAppId(rawApp) ? (doc?.appleHealthExt?.consentRevision ?? 0) : 0;
+  if (normApp === "lark" || normApp.startsWith("lark:")) {
+    const larkEpoch = doc?.providerEpochs?.["lark"] ?? 0, enabled = doc?.lark?.enabled ? 1 : 0;
+    const muted = Boolean(doc?.mutedApps?.includes(rawApp) || doc?.mutedApps?.includes("lark")) ? 1 : 0;
+    const profiles = doc?.lark?.enabled
+      ? (doc.lark.selectedProfiles?.length ? [...new Set(doc.lark.selectedProfiles.map((p) => p.trim()).filter(Boolean))].sort().join(",") : "*")
+      : "off";
+    return `${target}:${convId}:p${provEpoch}:lp${larkEpoch}:le${enabled}:m${muted}:sp[${profiles}]:h${healthEpoch}`;
+  }
   return `${target}:${convId}:p${provEpoch}:h${healthEpoch}`;
 }
 
@@ -140,7 +174,11 @@ const isProtectedProactiveObligation = (r: Readonly<ProactiveDeliveryRecord>): b
 function pruneDeliveryRecords(doc: ProactiveDeliveryDurableState): void {
   const all = Object.values(doc.records);
   if (all.length <= MAX_RECORDS) return;
-  all.filter((r) => !isProtectedProactiveObligation(r))
+  const referencedByAttach = new Set(
+    Object.values(doc.attachNext).flatMap((items) => (Array.isArray(items) ? items : []))
+      .map((it) => it.deliveryRecordKey).filter((k): k is string => Boolean(k)),
+  );
+  all.filter((r) => !isProtectedProactiveObligation(r) && !referencedByAttach.has(r.key))
     .sort((a, b) => a.updatedAt - b.updatedAt)
     .slice(0, all.length - MAX_RECORDS)
     .forEach((r) => delete doc.records[r.key]);
@@ -202,8 +240,17 @@ export async function admitProactiveDeliveryInTx(
     .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
   const baselineEntryId = baseEids.length ? Math.max(...baseEids) : curLatestEid;
   const authEpoch = input.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.target, input.sourceApp);
+  const existingValues = Object.values(doc.records);
+  const requestId = bindProactiveRequestIdToGeneration(input.requestId, input.wakeId, input.target, input.generation, existingValues, key);
+  const priorSubClaimed = input.submissionId !== undefined && existingValues.some((o) => o.key !== key && o.conversationId === input.conversationId && o.submissionId === input.submissionId);
+  const priorWakeClaimed = input.wakeEntryId !== undefined && (
+    existingValues.some((o) => o.key !== key && o.conversationId === input.conversationId && o.wakeEntryId === input.wakeEntryId)
+    || ((input.generation > 1 || supersededRecords.length > 0) && baselineEntryId !== undefined && input.wakeEntryId <= baselineEntryId)
+  );
   const record: ProactiveDeliveryRecord = compact({
-    ...input, key, obligationId, ruleVersions, authEpoch,
+    ...input, key, obligationId, ruleVersions, authEpoch, requestId,
+    submissionId: priorSubClaimed ? undefined : input.submissionId,
+    wakeEntryId: priorWakeClaimed ? undefined : input.wakeEntryId,
     baselineEntryId,
     sourceEventIds: cleanEventIds?.length ? cleanEventIds : undefined,
     sourceEventVersions: cleanMap(input.sourceEventVersions), sourceEpochs: cleanMap(input.sourceEpochs),
@@ -238,12 +285,12 @@ export async function admitProactiveDeliveryInTx(
 }
 
 export async function verifyRealPublicationOrReceiptInTx(
-  tx: Pick<Tx, "doc" | "entry"> & Partial<Pick<Tx, "scanEntries">>,
+  tx: Pick<Tx, "doc" | "entry"> & Partial<Pick<Tx, "scanEntries" | "submissionByRequest">>,
   opts: {
     conversationId: number; targetTopicId?: string; publicationRef?: string;
     deliveryRecord?: Readonly<ProactiveDeliveryRecord>; deliveryKey?: string; obligationId?: string;
     wakeId?: string; requestId?: string; commitmentId?: string; minCreatedAt?: number; baselineEntryId?: number; claim?: boolean;
-    outcomeReason?: string; wakeEntryId?: number; notifiedAt?: number;
+    outcomeReason?: string; wakeEntryId?: number; notifiedAt?: number; generation?: number;
   },
 ): Promise<boolean> {
   const [stateDoc, deliveryDoc, continuityDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc)]);
@@ -262,8 +309,8 @@ export async function verifyRealPublicationOrReceiptInTx(
     if (!explicitCommit) return false;
     if (explicitCommit.deliveryRecordKey && expKey && explicitCommit.deliveryRecordKey !== expKey) {
       const cRec = deliveryDoc.records[explicitCommit.deliveryRecordKey];
-      const eRec = deliveryDoc.records[expKey];
-      if (!cRec || !eRec || resolveDeliveryObligationId(cRec) !== resolveDeliveryObligationId(eRec)) {
+      const eRec = deliveryDoc.records[expKey], eObl = eRec ? resolveDeliveryObligationId(eRec) : expObl;
+      if (!cRec || !eObl || resolveDeliveryObligationId(cRec) !== eObl) {
         throw new KuloHttpError(409, "conflicting_obligation_selector", "承诺已绑定的交付记录与传入的 deliveryKey 属于不同义务。");
       }
     } else if (!explicitCommit.deliveryRecordKey && expKey) {
@@ -288,7 +335,27 @@ export async function verifyRealPublicationOrReceiptInTx(
   if (ref) {
     const m = /^pub:([1-9]\d*):([1-9]\d*)$/.exec(ref), cid = m ? Number(m[1]) : NaN, eid = m ? Number(m[2]) : NaN;
     if (cid !== opts.conversationId || !Number.isSafeInteger(eid) || eid <= 0) return false;
-    const wakeEid = opts.wakeEntryId ?? rec?.wakeEntryId;
+    const parsedGen = expKey && expKey.includes(":") ? Number(expKey.split(":").at(-1)) : undefined;
+    const curGen = opts.generation ?? rec?.generation ?? (Number.isSafeInteger(parsedGen) && (parsedGen ?? 0) > 0 ? parsedGen : undefined);
+    const priorClaims = collectPriorGenerationClaims(Object.values(deliveryDoc.records) as PriorDeliveryLineageRecord[], {
+      key: expKey, conversationId: opts.conversationId, wakeId: expWake,
+      target: expTopicId, obligationId: expObl, generation: curGen,
+    });
+    if (typeof tx.submissionByRequest === "function") {
+      for (const pRec of priorClaims.priorLineageRecords) {
+        if (!pRec.requestId) continue;
+        const pSub = await tx.submissionByRequest(opts.conversationId as ConversationId, pRec.requestId);
+        if (pSub?.entry != null) priorClaims.claimedWakeEntryIds.add(Number(pSub.entry));
+        if (pSub && "answer" in pSub && pSub.answer != null) priorClaims.claimedAnswerEntryIds.add(Number(pSub.answer));
+        const pAcp = await tx.submissionByRequest(opts.conversationId as ConversationId, `acp:${opts.conversationId}:${pRec.requestId}`);
+        if (pAcp?.entry != null) priorClaims.claimedAnswerEntryIds.add(Number(pAcp.entry));
+      }
+    }
+    if (priorClaims.claimedAnswerEntryIds.has(eid) || priorClaims.claimedPubRefs.has(ref)) return false;
+    if (opts.wakeEntryId !== undefined && priorClaims.claimedWakeEntryIds.has(opts.wakeEntryId)) return false;
+    const wakeEid = opts.wakeEntryId !== undefined
+      ? opts.wakeEntryId
+      : (rec?.wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(rec.wakeEntryId) ? rec.wakeEntryId : undefined);
     if (effBaselineEid !== undefined && eid <= effBaselineEid) return false;
     if (wakeEid !== undefined && eid <= wakeEid) return false;
     const claimedBy = deliveryDoc.claimedPublications?.[ref];
@@ -302,26 +369,59 @@ export async function verifyRealPublicationOrReceiptInTx(
     }
     const entry = await tx.entry(eid as EntryId);
     if (!entry || Number(entry.conversationId) !== opts.conversationId) return false;
+    const ownReqValid = Boolean(expReq && !priorClaims.claimedRequestIds.has(expReq));
+    let hasVerifiedOwnWake = false;
+    if (wakeEid !== undefined && !priorClaims.claimedWakeEntryIds.has(wakeEid)) {
+      const wakeEntry = await tx.entry(wakeEid as EntryId);
+      const wakeDataReq = wakeEntry && CoordinatorEventEntry.is(wakeEntry) && typeof asRecord(wakeEntry.data)?.requestId === "string"
+        ? String(asRecord(wakeEntry.data)!.requestId).trim()
+        : "";
+      const conflictsWakeReq = Boolean(
+        wakeDataReq && (priorClaims.claimedRequestIds.has(wakeDataReq) || (expReq && wakeDataReq !== expReq)),
+      );
+      if (!conflictsWakeReq) {
+        if (effBaselineEid === undefined || wakeEid > effBaselineEid) {
+          hasVerifiedOwnWake = true;
+        } else if (wakeEid === effBaselineEid) {
+          const hasExplicitWakeReq = Boolean(ownReqValid && wakeDataReq && wakeDataReq === expReq);
+          const subMatchesWake = ownReqValid && expReq && typeof tx.submissionByRequest === "function"
+            ? Number((await tx.submissionByRequest(opts.conversationId as ConversationId, expReq))?.entry) === wakeEid
+            : false;
+          const ownedGen1AtAdmission = Boolean(
+            !priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1 && rec
+            && ((rec.submissionId !== undefined && !priorClaims.claimedSubmissionIds.has(rec.submissionId)) || rec.wakeEntryId === wakeEid),
+          );
+          hasVerifiedOwnWake = hasExplicitWakeReq || subMatchesWake || ownedGen1AtAdmission;
+        }
+      }
+    }
+    const allowSharedObligationFallback = Boolean(
+      (!priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1)
+      || (hasVerifiedOwnWake && wakeEid !== undefined && eid > wakeEid),
+    );
     const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
     if (ContentPublicationEntry.is(entry)) {
       if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
-      const verifiedWakeToolCall = entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId
+      const verifiedWakeToolCall = hasVerifiedOwnWake && wakeEid !== undefined
+        && entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId
         ? await verifyWakeTurnToolCallAttributionInTx(tx, {
             conversationId: opts.conversationId, publicationEntryId: eid, wakeEntryId: wakeEid,
-            baselineEntryId: effBaselineEid, expectedRequestId: expReq, callId: entry.data.source.callId,
+            baselineEntryId: effBaselineEid, expectedRequestId: ownReqValid ? expReq : undefined, callId: entry.data.source.callId,
           })
         : false;
       return verifyAttributedPublicationPayload({
         data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid,
         baselineEntryId: effBaselineEid,
-        expKey, expObl, expWake, expReq, commitmentId: opts.commitmentId,
+        expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
         linkedCommitmentIds: linked.map((c) => c.id),
         verifiedWakeToolCall,
         floorAt: effFloorAt,
+        allowSharedObligationFallback,
+        excludedRequestIds: priorClaims.claimedRequestIds,
       }) ? claimPub() : false;
     }
     if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied"
-        || wakeEid === undefined
+        || wakeEid === undefined || !hasVerifiedOwnWake
         || (effBaselineEid !== undefined && wakeEid < effBaselineEid)
         || !AssistantEntry.is(entry)
         || !isNonToolCallAssistantEntry(entry)) {
@@ -330,23 +430,8 @@ export async function verifyRealPublicationOrReceiptInTx(
     const entryMeta = asRecord(entry.data);
     const entryWakeReq = typeof entryMeta?.wakeRequestId === "string" ? entryMeta.wakeRequestId.trim() : "";
     const relIds = Array.isArray(entryMeta?.relayRequestIds) ? entryMeta.relayRequestIds : undefined;
-    if (entryWakeReq && expReq && entryWakeReq !== expReq && !relIds?.includes(expReq)) return false;
-    const hasExplicitReplyReq = Boolean(expReq && (entryWakeReq === expReq || relIds?.includes(expReq)));
-    if (effBaselineEid !== undefined && wakeEid <= effBaselineEid && !hasExplicitReplyReq) {
-      const wakeEntry = await tx.entry(wakeEid as EntryId);
-      const wakeDataReq = wakeEntry && CoordinatorEventEntry.is(wakeEntry) && typeof asRecord(wakeEntry.data)?.requestId === "string"
-        ? String(asRecord(wakeEntry.data)!.requestId).trim()
-        : "";
-      const hasExplicitWakeReq = Boolean(expReq && wakeDataReq && wakeDataReq === expReq);
-      const claimedByPriorGen = Boolean(rec && Object.values(deliveryDoc.records).some((o) =>
-        o.key !== rec.key && o.conversationId === opts.conversationId
-        && (o.wakeEntryId === wakeEid || (rec.submissionId !== undefined && o.submissionId === rec.submissionId))));
-      const ownedAtAdmission = Boolean(
-        rec && !claimedByPriorGen
-        && (rec.submissionId !== undefined || (rec.wakeEntryId === wakeEid && rec.generation <= 1)),
-      );
-      if (!hasExplicitWakeReq && !ownedAtAdmission) return false;
-    }
+    if (entryWakeReq && priorClaims.claimedRequestIds.has(entryWakeReq)) return false;
+    if (entryWakeReq && (!ownReqValid || (entryWakeReq !== expReq && !relIds?.includes(expReq)))) return false;
     return classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
   }
   if (!rec || rec.notificationPending === true) return false;
@@ -391,7 +476,10 @@ export async function settleProactiveDeliveryInTx(
         deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
       })
     : false;
-  if (patch.wakeEntryId !== undefined && (rec.baselineEntryId === undefined || patch.wakeEntryId > rec.baselineEntryId || verifiedPublished)) {
+  const wakeClaimedByOther = patch.wakeEntryId !== undefined && Object.values(doc.records).some(
+    (o) => o.key !== rec.key && o.conversationId === rec.conversationId && o.wakeEntryId === patch.wakeEntryId,
+  );
+  if (patch.wakeEntryId !== undefined && !wakeClaimedByOther && (rec.baselineEntryId === undefined || patch.wakeEntryId > rec.baselineEntryId || verifiedPublished)) {
     rec.wakeEntryId = patch.wakeEntryId;
   }
   if (patch.publicationRef && verifiedPublished) rec.publicationRef = patch.publicationRef;
@@ -413,7 +501,7 @@ export async function settleProactiveDeliveryInTx(
       ? "owed"
       : (nextDelivery ?? (patch.reviewOutcome === "uncertain" ? "uncertain" : "failed"));
   } else if (patch.reviewOutcome === "publish_requested") {
-    delete rec.notificationPending;
+    if (patch.notificationPending !== true) delete rec.notificationPending;
     if (verifiedPublished) {
       rec.wakeSettledAt = patch.now;
       nextDelivery = "published";
@@ -430,6 +518,7 @@ export async function settleProactiveDeliveryInTx(
   if (nextDelivery) rec.deliveryStatus = nextDelivery;
   rec.updatedAt = patch.now;
   if (rec.reviewOutcome === "cancelled") {
+    purgeAttachNextForRevocationsInDoc(doc, { cancelledKeys: new Set([key]) });
     await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "cancelled", patch.now, patch.outcomeReason === "source_event_deleted");
   } else if (rec.deliveryStatus === "published" && !rec.notificationPending) {
     await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", patch.now);
@@ -446,38 +535,81 @@ async function syncLinkedCommitmentsForDeliveryKeyInTx(
   for (const c of Object.values(continuityDoc.commitments)) {
     if (c.deliveryRecordKey !== deliveryKey) continue;
     if (targetStatus === "fulfilled" && isCommitmentOwed(c)) {
-      c.status = "fulfilled";
-      c.updatedAt = Math.max(c.updatedAt, now);
-      dirty = true;
+      c.status = "fulfilled"; c.updatedAt = Math.max(c.updatedAt, now); dirty = true;
     } else if (targetStatus === "cancelled" && c.status !== "fulfilled" && c.status !== "cancelled") {
       c.status = "cancelled";
       if (scrubSummary) c.summary = "[已删除]";
-      c.updatedAt = Math.max(c.updatedAt, now);
-      dirty = true;
+      c.updatedAt = Math.max(c.updatedAt, now); dirty = true;
     }
   }
   if (dirty) continuityDoc.revision++;
 }
 
-export async function confirmProactiveNotificationInTx(tx: Tx, key: string, now: number): Promise<boolean> {
+export async function confirmProactiveNotificationInTx(
+  tx: Tx, key: string, now: number, opts?: ConfirmProactiveNotificationOptions,
+): Promise<boolean> {
   const doc = await tx.doc(ProactiveDeliveryDoc);
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
-  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.notificationPending !== true) {
-    if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined)) delete rec.notificationPending;
+  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined
+      || rec.title === "[已删除]" || rec.notificationPending !== true) {
+    if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined)) {
+      delete rec.notificationPending; delete rec.activeSendToken; delete rec.sendingLeaseUntil;
+    }
     return false;
   }
-  delete rec.notificationPending;
+  if ((opts?.expectedGeneration !== undefined && rec.generation !== opts.expectedGeneration)
+      || (opts?.expectedNotificationId !== undefined && rec.notificationId !== opts.expectedNotificationId)
+      || (opts?.expectedObligationId !== undefined && resolveDeliveryObligationId(rec) !== opts.expectedObligationId)
+      || (opts?.expectedSendToken !== undefined && rec.activeSendToken !== opts.expectedSendToken)
+      || (rec.sendingLeaseUntil !== undefined && now > rec.sendingLeaseUntil)) return false;
+  delete rec.notificationPending; delete rec.activeSendToken; delete rec.sendingLeaseUntil;
   rec.notifiedAt ??= now;
-  if (rec.compensatedAt !== undefined && rec.deliveryStatus === "owed") {
-    rec.deliveryStatus = "published";
-  }
-  rec.wakeSettledAt ??= now;
-  rec.updatedAt = now;
-  if (rec.deliveryStatus === "published") {
-    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", now);
-  }
+  if (rec.compensatedAt !== undefined && rec.deliveryStatus === "owed") rec.deliveryStatus = "published";
+  rec.wakeSettledAt ??= now; rec.updatedAt = now;
+  if (rec.deliveryStatus === "published") await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", now);
   return true;
+}
+
+function purgeAttachNextForRevocationsInDoc(
+  doc: ProactiveDeliveryDurableState,
+  opts: { cancelledKeys?: ReadonlySet<string>; removedEvents?: ReadonlySet<string>; removedSits?: ReadonlySet<string> },
+): number {
+  let removed = 0;
+  for (const [ck, items] of Object.entries(doc.attachNext)) {
+    if (!Array.isArray(items) || !items.length) continue;
+    const next = items.filter((item) => {
+      const rec = item.deliveryRecordKey ? doc.records[item.deliveryRecordKey] : undefined;
+      const byKey = Boolean(item.deliveryRecordKey && (opts.cancelledKeys?.has(item.deliveryRecordKey)
+        || rec?.reviewOutcome === "cancelled" || rec?.supersededAt !== undefined || rec?.title === "[已删除]"));
+      const evs = item.sourceEventIds ?? rec?.sourceEventIds, sitId = item.situationId ?? rec?.situationId;
+      const byEvent = Boolean(opts.removedEvents?.size && evs?.some((id) => opts.removedEvents!.has(id)));
+      const bySit = Boolean(sitId && (!opts.removedEvents?.size || !evs?.length) && opts.removedSits?.has(sitId));
+      if (byKey || byEvent || bySit) { removed++; return false; }
+      return true;
+    });
+    if (next.length) doc.attachNext[ck] = next; else delete doc.attachNext[ck];
+  }
+  return removed;
+}
+
+function isAttachNextItemRevokedInDocs(
+  item: Readonly<PrivateAttachNextItem>, doc: Readonly<ProactiveDeliveryDurableState> | undefined,
+  state: Readonly<KuloDurableState> | undefined, live?: PrivateAttachLiveAuthContext,
+): boolean {
+  const rec = item.deliveryRecordKey ? doc?.records?.[item.deliveryRecordKey] : undefined;
+  if (item.deliveryRecordKey && (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.title === "[已删除]")) return true;
+  const effSourceApp = item.sourceApp ?? rec?.sourceApp, effAuthEpoch = item.authEpoch ?? rec?.authEpoch;
+  if (effSourceApp && live?.assistantDoc) {
+    if (!isAssistantAppActive(live.assistantDoc, effSourceApp)) return true;
+    if (effAuthEpoch !== undefined && computeProactiveAuthEpoch(live.assistantDoc, state, item.topicId, effSourceApp) !== effAuthEpoch) return true;
+  }
+  if (live?.personalityDoc) {
+    const projId = live.projectId !== undefined ? live.projectId : (state?.topics?.[item.topicId]?.projectId ?? null);
+    const terms = forgottenForScope(live.personalityDoc, projId);
+    if (terms.length > 0 && (Boolean(findMatchingForgottenTerm(item.summary, terms)) || Boolean(item.why && findMatchingForgottenTerm(item.why, terms)))) return true;
+  }
+  return false;
 }
 
 export function listRecoverableProactiveDeliveries(doc: Readonly<ProactiveDeliveryDurableState> | undefined): ProactiveDeliveryRecord[] {
@@ -525,64 +657,63 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
     cancelled++;
   }
   if (commitmentDirty) continuityDoc.revision++;
+  cancelled += purgeAttachNextForRevocationsInDoc(doc, { cancelledKeys, removedEvents, removedSits });
   return cancelled;
 }
 
-export async function enqueuePrivateAttachNextInTx(
-  tx: Tx, input: Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision"> & { id?: string; createdAt?: number },
-): Promise<PrivateAttachNextItem> {
-  const [doc, stateDoc, settingsDoc] = await Promise.all([
-    tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc),
+export type EnqueuePrivateAttachNextInput = Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision" | "sourceEventIds"> & {
+  id?: string; createdAt?: number; sourceEventIds?: readonly string[];
+};
+
+export async function enqueuePrivateAttachNextInTx(tx: Tx, input: EnqueuePrivateAttachNextInput): Promise<PrivateAttachNextItem> {
+  const [doc, stateDoc, settingsDoc, asstDoc, personalDoc] = await Promise.all([
+    tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc),
   ]);
   ensureProactiveDeliveryState(doc);
   assertAttachNextSessionMapping(stateDoc, input.topicId, input.conversationId);
-  const receiverAuthEpoch = input.receiverAuthEpoch
-    ?? computeAttachNextReceiverAuthEpoch(stateDoc, input.topicId, input.conversationId, settingsDoc?.model);
+  const receiverAuthEpoch = input.receiverAuthEpoch ?? computeAttachNextReceiverAuthEpoch(stateDoc, input.topicId, input.conversationId, settingsDoc?.model);
+  const linkedRec = input.deliveryRecordKey ? doc.records[input.deliveryRecordKey] : undefined;
+  const cleanEventIds = input.sourceEventIds?.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim());
+  const sourceApp = input.sourceApp?.trim() || linkedRec?.sourceApp, situationId = input.situationId?.trim() || linkedRec?.situationId;
+  const sourceEventIds = cleanEventIds?.length ? cleanEventIds : linkedRec?.sourceEventIds;
+  const authEpoch = input.authEpoch?.trim() || (sourceApp ? (linkedRec?.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.topicId, sourceApp)) : undefined);
   const ck = String(input.conversationId), nextRevision = (doc.attachSeq ?? 0) + 1;
   doc.attachSeq = nextRevision;
   const item: PrivateAttachNextItem = {
     ...compact({
       id: input.id?.trim() || `attach-${input.conversationId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       revision: nextRevision, conversationId: input.conversationId, topicId: input.topicId,
-      summary: input.summary.trim().slice(0, 800), why: input.why?.trim().slice(0, 300),
-      receiverAuthEpoch,
+      summary: input.summary.trim().slice(0, 800), why: input.why?.trim().slice(0, 300), receiverAuthEpoch,
+      deliveryRecordKey: input.deliveryRecordKey?.trim() || undefined, sourceApp,
+      sourceEventIds: sourceEventIds?.length ? [...sourceEventIds] : undefined, situationId, authEpoch,
       createdAt: input.createdAt ?? Date.now(),
     }),
     projectScope: input.projectScope ?? null,
   };
+  if (isAttachNextItemRevokedInDocs(item, doc, stateDoc, { assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: stateDoc.topics?.[input.topicId]?.projectId ?? null })) return item;
   doc.attachNext[ck] = [...(doc.attachNext[ck] ?? []).filter((x) => x.id !== item.id), item].slice(-MAX_ATTACH_PER_CONV);
   return item;
 }
 
-export const enqueuePrivateAttachNext = (
-  harness: Harness, input: Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision"> & { id?: string; createdAt?: number }, ctx: Context = BG,
-) => harness.commit((tx) => enqueuePrivateAttachNextInTx(tx, input), ctx);
+export const enqueuePrivateAttachNext = (harness: Harness, input: EnqueuePrivateAttachNextInput, ctx: Context = BG) =>
+  harness.commit((tx) => enqueuePrivateAttachNextInTx(tx, input), ctx);
 
 export function selectPendingAttachNext(
-  doc: Readonly<ProactiveDeliveryDurableState> | undefined, conversationId: number,
-  currentProjectScope: string | null | undefined, redact: (t: string) => string,
-  state?: Readonly<KuloDurableState>,
-  fallbackModel?: P.TopicAssistant,
+  doc: Readonly<ProactiveDeliveryDurableState> | undefined, conversationId: number, currentProjectScope: string | null | undefined,
+  redact: (t: string) => string, state?: Readonly<KuloDurableState>, fallbackModel?: P.TopicAssistant, liveAuth?: PrivateAttachLiveAuthContext,
 ): { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string } {
   const list = doc?.attachNext?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], block: "" };
   const liveTp = resolveValidAttachNextTopic(state, conversationId);
   if (!liveTp.valid) return { ids: [], tokens: [], block: "" };
   const targetScope = currentProjectScope ?? null;
-  const liveReceiverEpoch = liveTp.hasTopics && liveTp.expectedTid
-    ? computeAttachNextReceiverAuthEpoch(state, liveTp.expectedTid, conversationId, fallbackModel)
-    : undefined;
+  const liveReceiverEpoch = liveTp.hasTopics && liveTp.expectedTid ? computeAttachNextReceiverAuthEpoch(state, liveTp.expectedTid, conversationId, fallbackModel) : undefined;
   const matching = list.filter((item) => {
     if (Number(item.conversationId) !== Number(conversationId) || (item.projectScope ?? null) !== targetScope) return false;
+    if (isAttachNextItemRevokedInDocs(item, doc, state, liveAuth)) return false;
     if (liveTp.hasTopics) {
-      if (item.topicId !== liveTp.expectedTid || Number(state!.topics?.[item.topicId]?.conversationId) !== Number(conversationId)) {
-        return false;
-      }
-      // Fail-Closed (MF-06/07/11 #19): missing or mismatched `receiverAuthEpoch` is NEVER wildcard-allowed into active sessions.
-      if (!item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:")
-          || !liveReceiverEpoch || item.receiverAuthEpoch !== liveReceiverEpoch) {
-        return false;
-      }
+      if (item.topicId !== liveTp.expectedTid || Number(state!.topics?.[item.topicId]?.conversationId) !== Number(conversationId)) return false;
+      if (!item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:") || !liveReceiverEpoch || item.receiverAuthEpoch !== liveReceiverEpoch) return false;
     }
     return true;
   });
@@ -590,16 +721,9 @@ export function selectPendingAttachNext(
   const lines = matching.map((item) => `- [${formatShortUtcHm(item.createdAt)}] ${P.redactSensitiveText(redact(item.summary)).trim()}`);
   return {
     ids: matching.map((m) => m.id),
-    tokens: matching.map((m) => (
-      liveTp.hasTopics
-        ? {
-            id: m.id,
-            revision: m.revision ?? 1,
-            projectScope: m.projectScope ?? null,
-            ...(m.receiverAuthEpoch ? { receiverAuthEpoch: m.receiverAuthEpoch } : {}),
-          }
-        : { id: m.id, revision: m.revision ?? 1, projectScope: m.projectScope ?? null }
-    )),
+    tokens: matching.map((m) => liveTp.hasTopics
+      ? { id: m.id, revision: m.revision ?? 1, projectScope: m.projectScope ?? null, ...(m.receiverAuthEpoch ? { receiverAuthEpoch: m.receiverAuthEpoch } : {}) }
+      : { id: m.id, revision: m.revision ?? 1, projectScope: m.projectScope ?? null }),
     block: `<kulo_attached_notes>\n以下为幕后暂存的待顺带提示事项（仅在与当前话题自然相关时顺带提及，勿生硬播报内部标记）：\n${lines.join("\n")}\n</kulo_attached_notes>`,
   };
 }
@@ -610,38 +734,31 @@ export async function consumePrivateAttachNextInTx(
   if (!targets.length) return 0;
   const legacyIds = new Set<string>(), tokenMap = new Map<string, PrivateAttachConsumeToken>();
   for (const t of targets) typeof t === "string" ? legacyIds.add(t) : tokenMap.set(t.id, t);
-  const [doc, stateDoc, settingsDoc] = await Promise.all([
-    tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc),
+  const [doc, stateDoc, settingsDoc, asstDoc, personalDoc] = await Promise.all([
+    tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc),
   ]);
   ensureProactiveDeliveryState(doc);
   const ck = String(conversationId), prev = doc.attachNext[ck];
   if (!prev?.length) return 0;
   const liveTp = resolveValidAttachNextTopic(stateDoc, conversationId);
-  const liveEpoch = liveTp.hasTopics && liveTp.expectedTid
-    ? computeAttachNextReceiverAuthEpoch(stateDoc, liveTp.expectedTid, conversationId, settingsDoc?.model)
-    : undefined;
+  const liveEpoch = liveTp.hasTopics && liveTp.expectedTid ? computeAttachNextReceiverAuthEpoch(stateDoc, liveTp.expectedTid, conversationId, settingsDoc?.model) : undefined;
+  const liveAuth: PrivateAttachLiveAuthContext = {
+    assistantDoc: asstDoc, personalityDoc: personalDoc,
+    projectId: liveTp.expectedTid ? (stateDoc.topics?.[liveTp.expectedTid]?.projectId ?? null) : undefined,
+  };
+  let consumed = 0;
   const next = prev.filter((item) => {
-    if (liveTp.hasTopics) {
-      if (!liveTp.valid || item.topicId !== liveTp.expectedTid) return true;
-      if (!item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:")
-          || !liveEpoch || item.receiverAuthEpoch !== liveEpoch) {
-        return true;
-      }
-    }
-    if (legacyIds.has(item.id)) return false;
+    if (isAttachNextItemRevokedInDocs(item, doc, stateDoc, liveAuth)) return false;
+    if (liveTp.hasTopics && (!liveTp.valid || item.topicId !== liveTp.expectedTid
+        || !item.receiverAuthEpoch || !item.receiverAuthEpoch.startsWith("an1:") || !liveEpoch || item.receiverAuthEpoch !== liveEpoch)) return true;
+    if (legacyIds.has(item.id)) { consumed++; return false; }
     const tok = tokenMap.get(item.id);
-    if (!tok) return true;
-    if ((item.revision ?? 1) !== tok.revision || (item.projectScope ?? null) !== tok.projectScope) return true;
-    if (tok.receiverAuthEpoch !== undefined && item.receiverAuthEpoch !== tok.receiverAuthEpoch) {
-      return true;
-    }
-    if (tok.receiverAuthEpoch !== undefined && liveEpoch !== undefined && tok.receiverAuthEpoch !== liveEpoch) {
-      return true;
-    }
-    return false;
+    if (!tok || (item.revision ?? 1) !== tok.revision || (item.projectScope ?? null) !== tok.projectScope) return true;
+    if (tok.receiverAuthEpoch !== undefined && (item.receiverAuthEpoch !== tok.receiverAuthEpoch || (liveEpoch !== undefined && tok.receiverAuthEpoch !== liveEpoch))) return true;
+    consumed++; return false;
   });
   if (next.length) doc.attachNext[ck] = next; else delete doc.attachNext[ck];
-  return prev.length - next.length;
+  return consumed;
 }
 
 export const consumePrivateAttachNext = (
@@ -659,9 +776,10 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         const harness = messages.length ? deps.getHarness() : undefined;
         if (!harness) return undefined;
         const cid = Number(api.conversationId);
-        const [state, settingsDoc, kuloSettings, deliveryDoc] = await Promise.all([
+        const [state, settingsDoc, kuloSettings, deliveryDoc, asstDoc, personalDoc] = await Promise.all([
           api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx),
           api.snapshot(KuloSettingsDoc, ctx), api.snapshot(ProactiveDeliveryDoc, ctx),
+          api.snapshot(AssistantDoc, ctx), api.snapshot(PersonalityDoc, ctx),
         ]);
         if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
         const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
@@ -702,7 +820,9 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         const currentTurnEntries = windowAsc.slice(lastFinalAsstIdx + 1);
         const isForegroundUserTurn = isNaturalForegroundUserTurnEntries(currentTurnEntries);
         const attach = isForegroundUserTurn
-          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model)
+          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, {
+              assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null,
+            })
           : { ids: [], tokens: [], block: "" };
 
         const sections: string[] = [];

@@ -327,7 +327,9 @@ export async function askUserForTicket(
 }
 
 const isPreDispatchTicketRejection = (err: unknown): boolean =>
-  (err instanceof ProjectError || err instanceof KuloHttpError) && (err.status === 403 || err.status === 404 || err.status === 409);
+  (err instanceof ProjectError || err instanceof KuloHttpError)
+  && (err.status === 403 || err.status === 404 || err.status === 409)
+  && (err as { code?: unknown }).code !== "request_intent_conflict";
 
 export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Promise<P.UiActionReceipt> {
   const card = await rt.uiCards.get(input.cardId);
@@ -337,7 +339,8 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   if (!isNativeInputCard(input.cardId) && !modelCfg.defaultModel.trim() && !P.isMainBrainProviderId(modelCfg.mainBrain?.provider)) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
   const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
   const request = await rt.actionConfirmations.getByCardId(input.cardId);
-  const directStop = resolveDirectStopCardTarget(request, input.actionId);
+  const rawDirectStop = resolveDirectStopCardTarget(request, input.actionId);
+  const directStop = rawDirectStop && !rawDirectStop.ticketId.startsWith("chat:") ? rawDirectStop : undefined;
   if (!isOrchestratorConversation(cid, st)) {
     if (!isActiveSettingsConversation(cid, await rt.harness.snapshot(SettingsAssistantDoc, BG))) {
       throw new UiCardError("content_scope_denied", "请在主对话中提交卡片。", 403);
@@ -365,8 +368,12 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
             beforeConversationSubmit: async (tx, ctx) => {
               if (ticketId) {
                 const tk = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-                if ("runEpoch" in p && typeof p.runEpoch === "number" && (!tk || tk.runEpoch !== p.runEpoch)) {
-                  throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
+                if ("runEpoch" in p && typeof p.runEpoch === "number") {
+                  const parkedSameWait = (p.kind === "computer_handoff" || p.kind === "host_action")
+                    && tk?.status === "waiting" && tk.waiting?.requestId === request.id && tk.runEpoch === p.runEpoch + 1;
+                  if (!tk || (tk.runEpoch !== p.runEpoch && !parkedSameWait)) {
+                    throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
+                  }
                 }
                 await assertTicketOperationInTx(tx, ticketId, undefined, p.kind === "ticket_decision" ? p.expectedControl : undefined);
                 if ((p.kind === "ticket_decision" || p.kind === "host_action" || p.kind === "computer_handoff")
@@ -397,7 +404,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
         } catch (e) {
           if (!txCommitted && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
             const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或代次已变更，确认已失效。");
-            await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG);
+            await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
             warnSkip("Manual confirmation submission rejected", e);
           }
           throw e;
@@ -450,7 +457,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       } catch (e) {
         if (!txCommitted && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
           const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或代次已变更，确认已失效。");
-          await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG);
+          await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
           warnSkip("Ticket decision resume rejected", e);
         }
         throw e;
@@ -482,40 +489,77 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   const { ticketId, reason } = directStop;
   return rt._rt.delivery.queueTicket(ticketId, async () => {
     let admitted: AdmittedTicketStop | undefined;
-    return rt.uiCards.submit(input, { conversationId: cid }, {
-      directStop: true,
-      beforeConversationSubmit: async (tx, ctx) => {
-        await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
-        const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-        const liveHandoffWait = request?.payload.kind === "computer_handoff" && t?.waiting?.requestId === request.id;
-        if (t && request && !liveHandoffWait && "runEpoch" in request.payload && typeof request.payload.runEpoch === "number" && t.runEpoch !== request.payload.runEpoch) {
-          return { resultSummary: "任务控制代次已变更", systemEffect: { kind: "ticket_already_settled", ticketId, status: t.status } as JsonObject };
-        }
-        if (t && request?.payload.kind === "ticket_decision" && request.payload.expectedControl) {
-          await assertTicketControlCasInTx(tx, t, request.payload.expectedControl);
-        }
-        if (t && canDirectStopTicket(t)) {
-          admitted = await admitTicketStopInTx(tx, { ticketId, reason });
-          return { resultSummary: "已停止任务", systemEffect: { kind: "ticket_stopped", ticketId, reason: admitted.stoppedReason } as JsonObject };
-        }
-        const status = t?.status ?? "missing";
-        const resultSummary = status === "stopped" ? "任务已停止" : status === "closed" ? "任务已关闭" : "任务已完成";
-        return { resultSummary, systemEffect: { kind: "ticket_already_settled", ticketId, status } as JsonObject };
-      },
-      afterSubmitBeforeAcpTurn: async (receipt) => {
-        if (admitted) {
-          const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
-          if (tk) {
-            await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
-              ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
-              ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
-            }, BG);
+    let txCommitted = false;
+    try {
+      const receipt = await rt.uiCards.submit(input, { conversationId: cid }, {
+        directStop: true,
+        beforeConversationSubmit: async (tx, ctx) => {
+          const [acDoc, stDoc] = await Promise.all([tx.doc(AC.ActionConfirmationsDoc), tx.doc(KuloStateDoc)]);
+          const pend = acDoc.byCardId?.[ctx.card.cardId] ?? (request ? acDoc.byId?.[request.id] : undefined);
+          if (!pend || pend.status !== "pending" || pend.executed === true || (pend.effect !== undefined && pend.effect !== "none")) {
+            throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已结算或已失效。");
           }
-        } else if (receipt.deduplicated && (await rt.harness.snapshot(KuloProjectsDoc, BG))?.cancellations?.[ticketId]) {
-          await rt._rt.ticketControl.stopTicketDirect(ticketId, reason, BG);
-        }
-      },
-    });
+          if (pend.payload.kind === "computer_handoff" && Date.now() >= pend.payload.expiresAt) {
+            throw new ProjectError(409, "ticket_authority_changed", "人工接管确认卡片已过期。");
+          }
+          const t = stDoc.tickets[ticketId];
+          if (!t) {
+            throw new ProjectError(404, "ticket_not_found", "任务不存在。");
+          }
+          if ("runEpoch" in pend.payload && typeof pend.payload.runEpoch === "number") {
+            const parkedSameWait = (pend.payload.kind === "computer_handoff" || pend.payload.kind === "host_action")
+              && t.status === "waiting" && t.waiting?.requestId === pend.id && t.runEpoch === pend.payload.runEpoch + 1;
+            if (t.runEpoch !== pend.payload.runEpoch && !parkedSameWait) {
+              throw new ProjectError(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
+            }
+          }
+          if (pend.payload.kind === "ticket_decision" && pend.payload.expectedControl) {
+            await assertTicketControlCasInTx(tx, t, pend.payload.expectedControl);
+          }
+          if (canDirectStopTicket(t)) {
+            if (t.waiting?.requestId !== pend.id || (pend.cardId && t.waiting?.cardId && t.waiting.cardId !== pend.cardId)) {
+              throw new ProjectError(409, "ticket_authority_changed", "任务等待确认请求已变更，旧确认卡片无法停止当前任务。");
+            }
+            const resolvedDenied = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
+            if (!resolvedDenied) {
+              throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已被其他操作处理。");
+            }
+            admitted = await admitTicketStopInTx(tx, { ticketId, reason });
+            return { resultSummary: "已停止任务", systemEffect: { kind: "ticket_stopped", ticketId, reason: admitted.stoppedReason } as JsonObject };
+          }
+          const resolvedSettled = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
+          if (!resolvedSettled) {
+            throw new ProjectError(409, "ticket_authority_changed", "该确认卡片已被其他操作处理。");
+          }
+          const status = t.status;
+          const resultSummary = status === "stopped" ? "任务已停止" : status === "closed" ? "任务已关闭" : "任务已完成";
+          return { resultSummary, systemEffect: { kind: "ticket_already_settled", ticketId, status } as JsonObject };
+        },
+        afterSubmitBeforeAcpTurn: async (rcpt) => {
+          txCommitted = true;
+          if (admitted) {
+            const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
+            if (tk) {
+              await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
+                ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
+                ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
+              }, BG);
+            }
+          } else if (rcpt.deduplicated && (await rt.harness.snapshot(KuloProjectsDoc, BG))?.cancellations?.[ticketId]) {
+            await rt._rt.ticketControl.stopTicketDirect(ticketId, reason, BG);
+          }
+        },
+      });
+      txCommitted = true;
+      return receipt;
+    } catch (e) {
+      if (!txCommitted && request && !(e instanceof UiCardError) && isPreDispatchTicketRejection(e)) {
+        const msg = rt.connectionManager.redact(e instanceof Error ? e.message : "任务控制权或等待请求已变更，确认已失效。");
+        await rt.actionConfirmations.markPreDispatchRejected(request.id, msg, BG, { expectedCardRevision: input.revision });
+        warnSkip("Direct stop confirmation submission rejected", e);
+      }
+      throw e;
+    }
   });
 }
 

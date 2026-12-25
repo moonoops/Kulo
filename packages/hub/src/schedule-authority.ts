@@ -412,85 +412,105 @@ export function hasExplicitProactivePreferenceWriteIntent(rawText: string): bool
 const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export interface KnownWorkTransferTarget {
-  kind: "ticket" | "goal" | "topic";
-  id: string;
-  topicId: string;
-  ownerId?: string;
-  title?: string;
-  secondaryText?: string;
+  kind: "ticket" | "goal" | "topic"; id: string; topicId: string; ownerId?: string; title?: string; secondaryText?: string;
 }
 
 const GENERIC_TITLE_STOPWORDS = new Set([
-  "任务", "工单", "目标", "项目", "话题", "会话", "对话", "私聊", "群聊",
-  "测试", "进行", "工作", "处理", "负责", "接手", "接管", "跟进", "监督", "这个", "那个",
+  "任务", "工单", "目标", "项目", "话题", "会话", "对话", "私聊", "群聊", "测试", "进行", "工作", "事项", "处理", "排查", "调试",
+  "检查", "修复", "解决", "优化", "负责", "接手", "接管", "转交", "移交", "跟进", "监督", "帮我", "帮忙", "麻烦", "拜托",
+  "这个", "这张", "那个", "那张", "当前", "目前", "手头", "问题", "方案", "计划",
 ]);
 
+const TRANSFER_BOILERPLATE_WORDS_RE = /(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|麻烦|拜托|负责|处理|排查|调试|检查|修复|解决|优化|跟进|监督|管理|推进|执行|完成|看看|一下|整个|全部|所有|上面|刚才|当前|目前|手头|这个|这张|那个|那张|任务|工单|目标|工作|事项|项目|话题|会话|对话|私聊|群聊|测试|进行|问题|方案|计划|进度|情况|状态)/gu;
+const MATCHED_TITLE_ACTION_SUFFIX_RE = /(?:设计|开发|实现|构建|编译|部署|发布|上线|联调|评审|验收|评估|配置|调研|制作|排版)/gu;
+const TRANSFER_BOILERPLATE_CHARS_RE = /[请让把将给由你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该]/gu;
+const TRANSFER_BOILERPLATE_EN_RE = /\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|the|this|that|current|recent|ticket|task|goal|work|progress|status)\b/giu;
 const DEICTIC_WORK_RE = /(?:这个|这张|该|此|当前|目前|手头(?:这个|的)?|刚才(?:那个|这个)?|上面(?:那个|这个)?)\s*(?:任务|工单|目标|工作|事项)|\b(?:this|current|the\s+current|that\s+recent)\s+(?:ticket|task|goal)\b/iu;
+const QUALIFIED_DEICTIC_RE = /(?:这个|这张|该|此|当前|目前|手头(?:的)?)\s*([\p{Script=Han}A-Za-z0-9_-]{2,20}?)\s*(?:任务|工单|目标|工作|事项)/gu;
+
+function stripTransferBoilerplate(raw: string, agentAliases?: readonly string[]): string {
+  let rest = raw;
+  const allAliases = [...new Set((agentAliases ?? []).map((a) => a.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (allAliases.length) rest = rest.replace(new RegExp(`@?\\s*(?:${allAliases.map(escRe).join("|")})(?![A-Za-z0-9_-])`, "giu"), " ");
+  return rest.replace(/@\s*[A-Za-z][A-Za-z0-9_-]*/gu, " ").replace(/(?:转交给?|移交给?|交由|改由|交给|让|请)\s*@?\s*[A-Za-z][A-Za-z0-9_-]*/giu, " ")
+    .replace(TRANSFER_BOILERPLATE_EN_RE, " ").replace(TRANSFER_BOILERPLATE_WORDS_RE, " ").replace(TRANSFER_BOILERPLATE_CHARS_RE, " ");
+}
 
 export function hasUnconflictedDeicticTransferRef(
-  rawText: string,
-  opts?: { agentAliases?: readonly string[]; namedOwnerAliases?: readonly string[] },
+  rawText: string, opts?: { agentAliases?: readonly string[]; namedOwnerAliases?: readonly string[] },
 ): boolean {
-  const clean = rawText
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`[^`]*`/g, " ")
-    .replace(/(?:^|\n)\s*>[^\n]*/g, " ")
-    .replace(/[“「『"][^”」』"]*[”」』"]/g, " UNMATCHED_QUOTED_TOPIC ")
-    .trim();
+  const clean = rawText.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ")
+    .replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " UNMATCHED_QUOTED_TOPIC ").trim();
   if (!clean || clean.includes("UNMATCHED_QUOTED_TOPIC")) return false;
   const ownerAliases = (opts?.namedOwnerAliases ?? []).map((a) => a.trim()).filter(Boolean);
   const ownerPossessiveRe = ownerAliases.length
     ? new RegExp(`(?:${ownerAliases.map(escRe).join("|")})\\s*(?:的\\s*(?:这个|这张|当前|目前|那个)?\\s*(?:任务|工单|目标|工作|事项)|'s\\s+(?:current\\s+)?(?:ticket|task|goal))`, "iu")
     : null;
   if (!DEICTIC_WORK_RE.test(clean) && !(ownerPossessiveRe && ownerPossessiveRe.test(clean))) return false;
-  let rest = clean;
-  if (ownerPossessiveRe) rest = rest.replace(new RegExp(ownerPossessiveRe.source, "giu"), " ");
+  let rest = ownerPossessiveRe ? clean.replace(new RegExp(ownerPossessiveRe.source, "giu"), " ") : clean;
   rest = rest.replace(new RegExp(DEICTIC_WORK_RE.source, "giu"), " ");
-  const allAliases = [...new Set([...(opts?.agentAliases ?? []), ...ownerAliases].map((a) => a.trim()).filter(Boolean))]
-    .sort((a, b) => b.length - a.length);
-  if (allAliases.length) {
-    rest = rest.replace(new RegExp(`@?\\s*(?:${allAliases.map(escRe).join("|")})(?![A-Za-z0-9_-])`, "giu"), " ");
-  }
-  rest = rest
-    .replace(/\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|the|this|that|current|recent|ticket|task|goal|work|progress|status)\b/giu, " ")
-    .replace(/(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|麻烦|拜托|负责|处理|跟进|监督|管理|推进|执行|完成|看看|一下|整个|全部|所有|上面|刚才|当前|目前|手头|这个|这张|那个|那张|任务|工单|目标|工作|事项|进度|情况|状态)/gu, " ")
-    .replace(/[请让把将给由你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该]/gu, " ")
-    .replace(/[\s\p{P}\p{S}@]+/gu, "");
+  rest = stripTransferBoilerplate(rest, [...(opts?.agentAliases ?? []), ...ownerAliases]).replace(/[\s\p{P}\p{S}@]+/gu, "");
   return !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(rest);
 }
 
-export function extractTargetPhraseHits(cleanText: string, targets: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] {
+export function extractTargetPhraseHits(
+  cleanText: string,
+  targets: readonly KnownWorkTransferTarget[],
+  opts?: { agentAliases?: readonly string[] },
+): KnownWorkTransferTarget[] {
   const norm = cleanText.toLowerCase();
+  const deicticQualifiers = [...cleanText.matchAll(QUALIFIED_DEICTIC_RE)]
+    .map((m) => stripTransferBoilerplate(m[1]!, opts?.agentAliases).replace(/[\s\p{P}\p{S}@]+/gu, ""))
+    .filter((q) => q.length >= 2 && !GENERIC_TITLE_STOPWORDS.has(q));
+  const hasCompetingTopicOutsideMatches = (rawTitle: string, matchedPieces: readonly string[]): boolean => {
+    let rem = cleanText.replaceAll(rawTitle, " ");
+    for (const p of [...matchedPieces].sort((a, b) => b.length - a.length)) {
+      if (p) rem = rem.replace(new RegExp(escRe(p), "giu"), " ");
+    }
+    rem = stripTransferBoilerplate(rem, opts?.agentAliases).replace(MATCHED_TITLE_ACTION_SUFFIX_RE, " ");
+    return /[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(rem.replace(/[\s\p{P}\p{S}@]+/gu, ""));
+  };
   const scored: Array<{ target: KnownWorkTransferTarget; maxLen: number }> = [];
   for (const t of targets) {
+    const rawTitle = t.title?.trim();
+    if (!rawTitle || rawTitle.length < 2 || GENERIC_TITLE_STOPWORDS.has(rawTitle)) continue;
+    const strippedTitle = stripTransferBoilerplate(rawTitle, opts?.agentAliases);
+    if (strippedTitle.replace(/[\s\p{P}\p{S}@]+/gu, "").length < 2) continue;
     let best = 0;
-    for (const rawField of [t.title, t.secondaryText]) {
-      const f = rawField?.trim();
-      if (!f || f.length < 2) continue;
-      if (!GENERIC_TITLE_STOPWORDS.has(f) && norm.includes(f.toLowerCase())) {
-        best = Math.max(best, f.length);
-      }
-      const cjkRuns = f.match(/[\p{Script=Han}]{2,}/gu) ?? [];
-      for (const run of cjkRuns) {
-        for (let len = run.length; len >= 2; len--) {
-          if (len <= best) break;
-          for (let i = 0; i + len <= run.length; i++) {
-            const sub = run.slice(i, i + len);
-            if (!GENERIC_TITLE_STOPWORDS.has(sub) && cleanText.includes(sub)) {
-              best = Math.max(best, len);
-              break;
-            }
+    const matchedPieces: string[] = [];
+    if (norm.includes(rawTitle.toLowerCase())) {
+      best = Math.max(best, rawTitle.length);
+      matchedPieces.push(rawTitle);
+    }
+    for (const run of strippedTitle.match(/[\p{Script=Han}]{3,}/gu) ?? []) {
+      for (let len = run.length; len >= 3; len--) {
+        let hit = false;
+        for (let i = 0; i + len <= run.length; i++) {
+          const sub = run.slice(i, i + len);
+          if (!GENERIC_TITLE_STOPWORDS.has(sub) && cleanText.includes(sub)) {
+            best = Math.max(best, len);
+            matchedPieces.push(sub);
+            hit = true;
           }
         }
-      }
-      const asciiTokens = f.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? [];
-      for (const tok of asciiTokens) {
-        if (!GENERIC_TITLE_STOPWORDS.has(tok.toLowerCase()) && norm.includes(tok.toLowerCase())) {
-          best = Math.max(best, tok.length);
-        }
+        if (hit) break;
       }
     }
-    if (best >= 2) scored.push({ target: t, maxLen: best });
+    for (const tok of strippedTitle.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? []) {
+      if (!GENERIC_TITLE_STOPWORDS.has(tok.toLowerCase()) && norm.includes(tok.toLowerCase())) {
+        best = Math.max(best, tok.length);
+        matchedPieces.push(tok);
+      }
+    }
+    for (const q of deicticQualifiers) {
+      if (rawTitle.toLowerCase().includes(q.toLowerCase())) {
+        best = Math.max(best, Math.max(3, q.length));
+        matchedPieces.push(q);
+      }
+    }
+    if (best >= 2 && matchedPieces.length > 0 && !hasCompetingTopicOutsideMatches(rawTitle, matchedPieces)) {
+      scored.push({ target: t, maxLen: best });
+    }
   }
   if (!scored.length) return [];
   const topLen = Math.max(...scored.map((s) => s.maxLen));
@@ -517,7 +537,7 @@ function buildKnownTransferCatalog(
     map.set(k, {
       kind: "ticket", id: tk.id, topicId: origTid,
       ownerId: tk.memberExecution?.memberId ?? directMember,
-      title: tk.title, secondaryText: tk.goal,
+      title: tk.title,
     });
   }
   for (const gid of options?.knownTargetIds ?? []) {
@@ -681,10 +701,11 @@ function assertExplicitWorkTransferBindings(
     return [...items];
   };
 
+  const allAgentAliases = candidates.flatMap((c) => c.aliases);
   const workPool = filterByNamedOwner(catalog.filter((t) => t.kind !== "topic"));
   const topicPool = filterByNamedOwner(catalog.filter((t) => t.kind === "topic" && t.id !== "root"));
   const phraseText = noCode.replace(/`[^`]*`/g, " ").trim();
-  const rawWorkPhraseHits = extractTargetPhraseHits(phraseText, workPool);
+  const rawWorkPhraseHits = extractTargetPhraseHits(phraseText, workPool, { agentAliases: allAgentAliases });
   const workPhraseHits = rawWorkPhraseHits.length > 1 ? narrowWorkByNoun(rawWorkPhraseHits) : rawWorkPhraseHits;
   if (workPhraseHits.length === 1) {
     const onlyHit = workPhraseHits[0]!;
@@ -701,7 +722,7 @@ function assertExplicitWorkTransferBindings(
     if (hasTaskNoun || hasGoalNoun) {
       throw scheduleAuthorityDenied("用户原话指向具体任务或目标，严禁整话题（topic）越权移交。");
     }
-    const topicPhraseHits = extractTargetPhraseHits(phraseText, topicPool);
+    const topicPhraseHits = extractTargetPhraseHits(phraseText, topicPool, { agentAliases: allAgentAliases });
     if (topicPhraseHits.length === 1) {
       if (topicPhraseHits[0]!.id !== strippedTarget) {
         throw scheduleAuthorityDenied("用户原话描述的话题与请求移交的话题不一致，已拒绝串授。");
