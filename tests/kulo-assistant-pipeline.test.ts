@@ -49,9 +49,12 @@ import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
     type LarkExecRunner, type LarkSyncCursorRecord,} from "../packages/hub/src/connectors/lark-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { reviewRelationship } from "../packages/hub/src/core/hub-confirmations.js";
-import { CoordinatorEventEntry, KuloStateDoc,
+import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { createQuietResumeScheduler } from "../packages/hub/src/quiet-window.js";
+import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc,
   WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { createAssistantToolsExtension} from "../packages/hub/src/tools-assistant.js";
+import { WorkContinuityDoc } from "../packages/hub/src/work-continuity.js";
 import { createTestVault, makeAssistantEvent, makeConnectorBatch,
   makeConnectorEvent } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
@@ -2211,3 +2214,337 @@ describe.skipIf(process.platform !== "darwin")("macOS notification center sensor
     is(mkSensor("kulo-macos-b-",
       "CREATE TABLE weird (id INTEGER PRIMARY KEY);").sensor.status.permission,
       "unsupported_schema");});});
+
+describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial rule survival, and pre-send CAS", () => {
+  it("MF-01/13: persists once-rule obligation in trigger tx, converts to deferred when crossing 23:00 before final emit, drains immediately at 0ms when hasDue & nextWakeAt=null, and coalesces concurrent sync()", async () => {
+    // 1. Direct scheduler checks: hasDue=true + nextWakeAt=null on sync(false) arms 0ms drain; concurrent sync() during in-flight pass re-runs cleanly
+    let schedClock = Date.UTC(2026, 11, 26, 8, 0, 5);
+    const schedTimers = new Map<number, { delayMs: number; fn: () => void }>();
+    let timerSeq = 1;
+    let wakeDueCalls = 0;
+    let dueFlag = true;
+    const sched = createQuietResumeScheduler({
+      now: () => schedClock,
+      isBlocked: () => false,
+      computeNextWakeAt: async () => ({ hasDue: dueFlag, nextWakeAt: null }),
+      onWakeDue: async () => { wakeDueCalls += 1; dueFlag = false; },
+      setTimer: (fn, delayMs) => { const id = timerSeq++; schedTimers.set(id, { delayMs, fn }); return id as unknown as ReturnType<typeof setTimeout>; },
+      clearTimer: (h) => { schedTimers.delete(h as unknown as number); },
+    });
+    registerCleanup(() => sched.close());
+
+    await sched.sync(false);
+    expect(schedTimers.size).toBe(1);
+    const [firstTimer] = [...schedTimers.values()];
+    expect(firstTimer!.delayMs).toBe(0);
+    firstTimer!.fn();
+    await vi.waitFor(() => expect(wakeDueCalls).toBe(1));
+    expect(schedTimers.size).toBe(0);
+
+    // Concurrent sync() while first sync(false) is awaiting computeNextWakeAt must NOT drop newly added schedule!
+    let releaseFirstCompute!: () => void;
+    let computePass = 0;
+    const target805 = Date.UTC(2026, 11, 26, 8, 5, 0);
+    const coalescingSched = createQuietResumeScheduler({
+      now: () => Date.UTC(2026, 11, 26, 7, 50, 0),
+      isBlocked: () => false,
+      computeNextWakeAt: async () => {
+        computePass += 1;
+        if (computePass === 1) {
+          await new Promise<void>((r) => { releaseFirstCompute = r; });
+          return { hasDue: false, nextWakeAt: null };
+        }
+        return { hasDue: false, nextWakeAt: target805 };
+      },
+      onWakeDue: async () => {},
+      setTimer: (fn, delayMs) => { const id = timerSeq++; schedTimers.set(id, { delayMs, fn }); return id as unknown as ReturnType<typeof setTimeout>; },
+      clearTimer: (h) => { schedTimers.delete(h as unknown as number); },
+    });
+    registerCleanup(() => coalescingSched.close());
+    const p1 = coalescingSched.sync(false);
+    await vi.waitFor(() => expect(computePass).toBe(1));
+    const p2 = coalescingSched.sync(false);
+    releaseFirstCompute();
+    const [armed1, armed2] = await Promise.all([p1, p2]);
+    expect(computePass).toBe(2);
+    expect(armed1).toBe(target805);
+    expect(armed2).toBe(target805);
+
+    // 2. End-to-end AssistantCoordinator once-rule commit at 22:59:58 -> clock crosses 23:00:02 before final notification -> deferred -> resumed at 08:00:01!
+    const ledger = mkLed("kulo-r3-2300-");
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const t2259 = Date.UTC(2026, 11, 25, 22, 59, 58);
+    const t2300 = Date.UTC(2026, 11, 25, 23, 0, 2);
+    const t0800 = Date.UTC(2026, 11, 26, 8, 0, 1);
+    let clock = t2259;
+
+    await harness.commit(async (tx) => {
+      const [doc, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      ensureAssistantState(doc);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.topics!.root!.conversationId = Number(rootConv.id);
+      st.conversationToTopic![String(rootConv.id)] = "root";
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC" };
+      doc.watchRules = [makeRule({ id: "wr_once_cross", label: "一次性审批盯盘", mode: "once", apps: ["飞书"], keywords: ["合同定稿"] })];
+    }, BG);
+
+    const cardAlerts: Array<{ summary: string; at: number }> = [];
+    let prefCalls = 0;
+    const coord = reg(new AssistantCoordinator({
+      harness, ledger,
+      now: () => clock,
+      getProactivePreferencesText: async () => {
+        prefCalls += 1;
+        // Simulate clock crossing 23:00 right after card commit and before final alert emission!
+        if (prefCalls === 2) clock = t2300;
+        return "";
+      },
+      ambientModel: {
+        completeZeroToolJson: async () => JSON.stringify({ action: "upsert_card", kind: "alert", title: "合同定稿", summary: "法务已发合同定稿" }),
+      } as never,
+      agentName: () => "Kulo", redact: idFn, envDisplayName: () => "Mac",
+      isForegroundBusy: () => false,
+      createDetachedOrchestratorConversation: async () => ({ id: rootConv.id }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      onCardAlertNotification: (ev) => { cardAlerts.push({ summary: ev.summary, at: clock }); return true; },
+    }));
+    await coord.start(BG);
+
+    const ing = await ingEvents(ledger, "local", "b-2259", [
+      makeConnectorEvent({ nativeEventId: "ev-2259", appId: "lark:default", appLabel: "飞书", sender: "法务", title: "法务", body: "合同定稿请查收", occurredAt: t2259 }),
+    ], { driverId: "lark-cli", now: t2259 });
+    const ev = ing.inserted[0]!;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-2259", situationKey: "lark:legal", appId: ev.appId, appLabel: ev.appLabel,
+        category: "work", urgency: "high", digest: ev.body, eventIds: [ev.id],
+        firstAt: t2259, lastAt: t2259, createdAt: t2259,
+      } as never,
+      events: [ev], matchedRuleIds: ["wr_once_cross"], deterministicRuleIds: ["wr_once_cross"],
+    });
+    await coord.waitIdle();
+
+    // At 23:00:02: rule is triggered, alert notification was suppressed, AND obligation was persisted & converted to deferred!
+    expect(cardAlerts).toHaveLength(0);
+    expect((await snapAsst(harness))?.watchRules?.[0]?.status).toBe("triggered");
+    const delivAt2300 = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {});
+    const commitAt2300 = Object.values((await harness.snapshot(WorkContinuityDoc, BG))?.commitments ?? {});
+    expect(delivAt2300).toHaveLength(1);
+    expect(delivAt2300[0]?.deliveryStatus).toBe("deferred");
+    expect(commitAt2300).toHaveLength(1);
+    expect(commitAt2300[0]?.status).toBe("deferred");
+
+    // Advance past 08:00 UTC -> syncQuietResumeTimer(false) arms immediate 0ms drain and delivers the resumed notification!
+    clock = t0800;
+    await coord.syncQuietResumeTimer(false);
+    await vi.waitFor(() => expect(cardAlerts).toHaveLength(1));
+    expect(cardAlerts[0]?.summary).toContain("合同定稿");
+    expect(Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records)[0]?.deliveryStatus).toBe("published");
+    expect(Object.values((await harness.snapshot(WorkContinuityDoc, BG))!.commitments)[0]?.status).toBe("fulfilled");
+  });
+
+  it("MF-01/13, MF-01/09, MF-09: suppresses non-critical wake reply_completed after crossing into quiet hours, isolates 01:30 & 01:32 builds sharing wakeId, preserves surviving rule B when rule A is deleted, and blocks stale emit after concurrent forgetEvents", async () => {
+    const ledger = mkLed("kulo-r3-wake-");
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+
+    const t0130 = Date.UTC(2026, 11, 26, 1, 30, 0);
+    const t0132 = Date.UTC(2026, 11, 26, 1, 32, 0);
+    const t0805 = Date.UTC(2026, 11, 26, 8, 5, 0);
+    let clock = t0130;
+    let prefsHook: (() => Promise<string>) | undefined;
+
+    await harness.commit(async (tx) => {
+      const [doc, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      ensureAssistantState(doc);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.topics!.root!.conversationId = rootCid;
+      st.conversationToTopic![String(rootCid)] = "root";
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC" };
+      doc.watchRules = [
+        makeRule({ id: "wr_ci_cont", label: "CI 持续盯盘", mode: "continuous", apps: ["飞书"], keywords: ["构建失败"] }),
+        makeRule({ id: "wr_merge_a", label: "规则 A", mode: "continuous", apps: ["飞书"], keywords: ["部署异常"] }),
+        makeRule({ id: "wr_merge_b", label: "规则 B", mode: "continuous", apps: ["飞书"], keywords: ["部署异常"] }),
+        makeRule({ id: "wr_forget", label: "撤回测试规则", mode: "continuous", apps: ["飞书"], keywords: ["机密撤回"] }),
+      ];
+    }, BG);
+
+    const emitted: P.MainSessionNotificationEvent[] = [];
+    let emitOnline = true;
+    const wakeService = reg(new AssistantProactiveWakeService({
+      harness, redact: idFn, agentName: () => "Kulo",
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async () => ({ topicId: "root", conversation: rootConv }),
+      resumeIfNotRecovering: () => {},
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        emitted.push(ev);
+        return true;
+      },
+      verifySourceEvents: (ids, versions) => ledger.verifySourceEvents(ids, versions),
+      ledgerDbPath: ledger.dbPath,
+      getProactivePreferencesText: () => (prefsHook ? prefsHook() : ""),
+      now: () => clock,
+    }));
+    const coord = reg(new AssistantCoordinator({
+      harness, ledger, now: () => clock,
+      getProactivePreferencesText: () => (prefsHook ? prefsHook() : ""),
+      ambientModel: { completeZeroToolJson: async () => JSON.stringify({ action: "wake_chat", kind: "alert", title: "告警" }) } as never,
+      agentName: () => "Kulo", redact: idFn, envDisplayName: () => "Mac",
+      isForegroundBusy: () => false,
+      createDetachedOrchestratorConversation: async () => ({ id: rootConv.id }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      executeProactiveWake: (inp) => wakeService.executeWake(inp),
+      reconcileProactiveDeliveries: (c) => wakeService.reconcilePendingDeliveries(c).then(() => {}),
+      onCardAlertNotification: (inp) => wakeService.emitCardAlertNotification(inp),
+    }));
+
+    // (A) MF-01/13: Automatic wake started before 23:00, finishes (`reply_completed`) at 01:30 inside quiet hours -> MUST NOT emit high-urgency / soundOverride notification!
+    await wakeService.syncQuietResumeTimer(false);
+    const wakeEntry = fakeEntry(21, CoordinatorEventEntry.kind, {
+      eventKind: "assistant_proactive_wake", wakeId: "wake-late-night",
+      situationId: "sit_late", wakeUrgency: "high", suppressReplyNotification: false, createdAt: t0130 - 3 * 3_600_000,
+    });
+    const replyEntry = fakeEntry(22, AssistantEntry.kind, undefined, [{ role: "assistant", content: [{ type: "text", text: "后台核查完毕" }] }]);
+    const quietDecorated = wakeService.decorateTopicNotification(
+      { id: "n-late", kind: "reply_completed", topicId: "root", summary: "后台核查完毕", createdAt: t0130 },
+      [wakeEntry, replyEntry],
+      22,
+    );
+    expect(quietDecorated).toBeNull();
+
+    // Critical safety wake still breaks through quiet hours
+    const critWakeEntry = fakeEntry(23, CoordinatorEventEntry.kind, {
+      eventKind: "assistant_proactive_wake", wakeId: "wake-crit-night",
+      situationId: "sit_crit", wakeUrgency: "critical", suppressReplyNotification: false, createdAt: t0130,
+    });
+    const critReplyEntry = fakeEntry(24, AssistantEntry.kind, undefined, [{ role: "assistant", content: [{ type: "text", text: "烟雾告警" }] }]);
+    const critDecorated = wakeService.decorateTopicNotification(
+      { id: "n-crit", kind: "reply_completed", topicId: "root", summary: "烟雾告警", createdAt: t0130 },
+      [critWakeEntry, critReplyEntry],
+      24,
+    );
+    expect(critDecorated?.urgency).toBe("critical");
+
+    // (B) MF-01/09 (Part 1): Continuous rule hits two independent builds at 01:30 and 01:32 on the SAME situationKey (sharing wakeId)
+    const pushHit = async (nid: string, sitKey: string, body: string, ruleIds: string[], at: number) => {
+      clock = at;
+      const { inserted } = await ingEvents(ledger, "local", `b-${nid}`, [
+        makeConnectorEvent({ nativeEventId: nid, appId: "lark:default", appLabel: "飞书", sender: "CI", title: "CI", body, occurredAt: at }),
+      ], { driverId: "lark-cli", now: at });
+      const ev = inserted[0]!;
+      coord.enqueueEscalation({
+        digest: {
+          id: `dig-${nid}`, situationKey: sitKey, appId: ev.appId, appLabel: ev.appLabel,
+          category: "work", urgency: "high", digest: body, eventIds: [ev.id],
+          firstAt: at, lastAt: at, createdAt: at,
+        } as never,
+        events: [ev], matchedRuleIds: ruleIds, deterministicRuleIds: ruleIds,
+      });
+      await coord.waitIdle();
+      return ev;
+    };
+
+    await pushHit("build-1", "lark:ci_pipeline", "构建失败 Build #101", ["wr_ci_cont"], t0130);
+    await pushHit("build-2", "lark:ci_pipeline", "构建失败 Build #102", ["wr_ci_cont"], t0132);
+    expect(emitted).toHaveLength(0);
+
+    // Advance to 08:05 UTC: BOTH Build #101 and Build #102 MUST independently notify and independently settle to published + fulfilled!
+    clock = t0805;
+    await wakeService.reconcilePendingDeliveries(BG);
+    const summariesAt0805 = emitted.map((e) => e.summary ?? "");
+    expect(summariesAt0805.some((s) => s.includes("Build #101"))).toBe(true);
+    expect(summariesAt0805.some((s) => s.includes("Build #102"))).toBe(true);
+    expect(emitted).toHaveLength(2);
+    expect(Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).filter((r) => r.deliveryStatus === "published")).toHaveLength(2);
+    expect(Object.values((await harness.snapshot(WorkContinuityDoc, BG))!.commitments).filter((c) => c.status === "fulfilled")).toHaveLength(2);
+
+    // (C) MF-01/09 (Part 2): Same event hits [wr_merge_a, wr_merge_b], user deletes ONLY wr_merge_a while wr_merge_b remains active -> surviving rule B recovers & notifies!
+    emitted.length = 0;
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.pausedChats ??= {};
+      st.pausedChats[String(rootCid)] = { pausedAt: t0805, pendingInputs: [] };
+    }, BG);
+    emitOnline = false;
+    await pushHit("deploy-ab", "lark:deploy_ab", "部署异常 canary-eu", ["wr_merge_a", "wr_merge_b"], t0805 + 500);
+    expect(emitted).toHaveLength(0);
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = (doc.watchRules ?? []).filter((r) => r.id !== "wr_merge_a");
+    });
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.summary).toContain("canary-eu");
+    const abRec = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records)
+      .find((r) => r.summary.includes("canary-eu"))!;
+    expect(abRec.deliveryStatus).toBe("published");
+    expect(abRec.ruleIds).toEqual(["wr_merge_b"]);
+
+    // Conversely, deleting ALL remaining rules on another merged obligation cancels it with 0 notifications!
+    emitted.length = 0;
+    emitOnline = false;
+    await pushHit("deploy-b-only", "lark:deploy_b_only", "部署异常 region-west", ["wr_merge_b"], t0805 + 6 * 60_000);
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = (doc.watchRules ?? []).filter((r) => r.id !== "wr_merge_b");
+    });
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+    const revokedRec = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records)
+      .find((r) => r.situationKey === "lark:deploy_b_only")!;
+    expect(revokedRec.reviewOutcome).toBe("cancelled");
+
+    // (D) MF-09: Compensation commits `notificationPending: true`, then `forgetEvents` runs DURING the post-commit async preference check before `emitNotification`!
+    emitted.length = 0;
+
+    let forgetTargetId: string | undefined;
+    prefsHook = async () => {
+      if (forgetTargetId) {
+        const pendingNow = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {})
+          .find((r) => r.sourceEventIds?.includes(forgetTargetId!) && r.notificationPending === true);
+        if (pendingNow) {
+          const idToForget = forgetTargetId;
+          forgetTargetId = undefined;
+          await coord.forgetEvents([idToForget]);
+        }
+      }
+      return "";
+    };
+
+    const tForget = t0805 + 12 * 60_000;
+    const { inserted: insForget } = await ingEvents(ledger, "local", "b-forget", [
+      makeConnectorEvent({ nativeEventId: "ev-secret-del", appId: "lark:default", appLabel: "飞书", sender: "HR", title: "HR", body: "机密撤回薪资表", occurredAt: tForget }),
+    ], { driverId: "lark-cli", now: tForget });
+    const evForget = insForget[0]!;
+    forgetTargetId = evForget.id;
+
+    clock = tForget;
+    coord.enqueueEscalation({
+      digest: {
+        id: "dig-forget", situationKey: "lark:hr_secret", appId: evForget.appId, appLabel: evForget.appLabel,
+        category: "work", urgency: "high", digest: evForget.body, eventIds: [evForget.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [evForget], matchedRuleIds: ["wr_forget"], deterministicRuleIds: ["wr_forget"],
+    });
+    await coord.waitIdle();
+
+    // Must NOT emit any notification with the deleted event's stale summary!
+    expect(emitted).toHaveLength(0);
+    const forgottenRec = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records)
+      .find((r) => r.situationKey === "lark:hr_secret")!;
+    expect(forgottenRec.reviewOutcome).toBe("cancelled");
+    expect(forgottenRec.notificationPending).toBeUndefined();
+  });
+});

@@ -16,8 +16,17 @@ import { KuloProjectsDoc } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "../settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "../state.js";
 
+const MAX_ORCHESTRATOR_RELATIONSHIP_SECTION_CHARS = 1_200;
 const MAX_ORCHESTRATOR_PROACTIVE_PREFS_SECTION_CHARS = 400;
+const ORCHESTRATOR_RELATIONSHIP_PREFIX = "Private to you (shapes tone and defaults; current user requests take precedence):\n\n";
 const ORCHESTRATOR_PROACTIVE_PREFS_HEADING = "## proactive-preferences.md\n";
+
+const clipOrchestratorText = (text: string, maxChars: number): string => {
+  const clean = text.trim();
+  if (maxChars <= 0 || !clean) return "";
+  if (clean.length <= maxChars) return clean;
+  return maxChars === 1 ? "…" : `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+};
 const ORCHESTRATOR_PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
   [KULO_IDENTITY_TEMPLATES["proactive-preferences.md"], KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]]
     .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
@@ -191,13 +200,37 @@ export function createOrchestratorSections(options: {
     if (isScopedWorkspace(state, Number(input.conversationId))) return;
     const topicId = state?.conversationToTopic?.[String(input.conversationId)];
     const { relationship, proactivePreferences } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
+    const relClean = isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship.trim();
     const prefsBlock = formatOrchestratorProactivePreferencesSection(proactivePreferences);
-    const text = [
-      isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship,
-      prefsBlock,
-      await options.getPreferences?.(Number(input.conversationId)),
-    ].filter(Boolean).join("\n\n");
-    return text ? `Private to you (shapes tone and defaults; current user requests take precedence):\n\n${text}` : undefined;
+    const convPrefsRaw = (await options.getPreferences?.(Number(input.conversationId)))?.trim() ?? "";
+    if (!relClean && !prefsBlock && !convPrefsRaw) return;
+    const maxBody = MAX_ORCHESTRATOR_RELATIONSHIP_SECTION_CHARS - ORCHESTRATOR_RELATIONSHIP_PREFIX.length;
+    let rem = maxBody;
+    const tailParts: string[] = [];
+    if (prefsBlock) {
+      const p = clipOrchestratorText(prefsBlock, Math.min(MAX_ORCHESTRATOR_PROACTIVE_PREFS_SECTION_CHARS, rem));
+      if (p) { tailParts.push(p); rem -= p.length; }
+    }
+    if (convPrefsRaw) {
+      const sep = tailParts.length ? 2 : 0;
+      const avail = rem - sep - (relClean ? 64 : 0);
+      if (avail >= 1) {
+        const cp = clipOrchestratorText(convPrefsRaw, relClean ? Math.min(240, avail) : rem - sep);
+        if (cp) { tailParts.push(cp); rem -= sep + cp.length; }
+      }
+    }
+    const parts: string[] = [];
+    if (relClean) {
+      const relCap = rem - (tailParts.length ? 2 : 0);
+      if (relCap >= 1) parts.push(clipOrchestratorText(relClean, relCap));
+    }
+    parts.push(...tailParts);
+    const text = parts.filter(Boolean).join("\n\n");
+    if (!text) return;
+    const full = `${ORCHESTRATOR_RELATIONSHIP_PREFIX}${text}`;
+    return full.length <= MAX_ORCHESTRATOR_RELATIONSHIP_SECTION_CHARS
+      ? full
+      : clipOrchestratorText(full, MAX_ORCHESTRATOR_RELATIONSHIP_SECTION_CHARS);
   });
 
   const memoryGuideSection = orchSection("kulo_memory", ({ state, input }) => {

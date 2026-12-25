@@ -796,7 +796,7 @@ export function planMainBrainTurnInstructions(opts: {
     { emitClearedWhenEmpty: true },
   );
   const identityHash = shortPromptHash(identityDelta);
-  const sessionSeed = reanchor ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }) || undefined) : undefined;
+  const sessionSeed = reanchor ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }, { staticPromptLength: staticPrompt.length }) || undefined) : undefined;
   const deltaParts: string[] = [];
   if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
   if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) {

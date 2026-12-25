@@ -106,10 +106,11 @@ export function createQuietResumeScheduler(opts: {
 }): QuietResumeScheduler {
   const setT = opts.setTimer ?? ((fn, ms) => { const h = setTimeout(fn, ms); (h as { unref?: () => void }).unref?.(); return h; });
   const clrT = opts.clearTimer ?? ((h) => clearTimeout(h));
-  let handle: ReturnType<typeof setTimeout> | undefined, armedAt: number | null = null, closed = false, syncing = false;
+  let handle: ReturnType<typeof setTimeout> | undefined, armedAt: number | null = null, closed = false;
+  let inFlight: Promise<number | null> | null = null, dirty = false, dirtyForceFlush = false;
   const clear = () => { if (handle !== undefined) { clrT(handle); handle = undefined; } armedAt = null; };
   const arm = (wakeAt: number) => {
-    if (closed || armedAt === wakeAt) return;
+    if (closed || (handle !== undefined && armedAt === wakeAt)) return;
     clear();
     armedAt = wakeAt;
     const delay = Math.min(Math.max(0, wakeAt - opts.now()), MAX_TIMEOUT_MS);
@@ -117,32 +118,59 @@ export function createQuietResumeScheduler(opts: {
       clear();
       if (closed) return;
       if (opts.now() < wakeAt) { arm(wakeAt); return; }
+      if (opts.isBlocked()) { arm(opts.now() + 1_000); return; }
       void fireAndSync();
     }, delay);
   };
-  const fireAndSync = async () => {
-    if (closed || opts.isBlocked()) return;
-    await opts.onWakeDue().catch(() => {});
-    await sync(false);
+  const scheduleNext = (res: { hasDue: boolean; nextWakeAt: number | null }, justFlushed: boolean) => {
+    if (res.hasDue) {
+      const dueWakeAt = opts.isBlocked() || justFlushed ? opts.now() + 1_000 : opts.now();
+      arm(res.nextWakeAt !== null ? Math.min(dueWakeAt, res.nextWakeAt) : dueWakeAt);
+      return;
+    }
+    if (res.nextWakeAt !== null) arm(res.nextWakeAt); else clear();
   };
-  const sync = async (forceFlushIfDue = true): Promise<number | null> => {
-    if (closed) return null;
-    if (syncing) return armedAt;
-    syncing = true;
-    try {
+  const runSync = async (initialForce: boolean, initialJustFlushed: boolean): Promise<number | null> => {
+    let force = initialForce, justFlushed = initialJustFlushed;
+    while (!closed) {
+      dirty = false;
+      dirtyForceFlush = false;
       const res = await opts.computeNextWakeAt(opts.now()).catch(() => ({ hasDue: false, nextWakeAt: null }));
       if (closed) return null;
-      if (res.hasDue && forceFlushIfDue && !opts.isBlocked()) {
+      if (res.hasDue && force && !opts.isBlocked()) {
         clear();
         await opts.onWakeDue().catch(() => {});
+        if (closed) return null;
         const post = await opts.computeNextWakeAt(opts.now()).catch(() => ({ hasDue: false, nextWakeAt: null }));
-        if (post.nextWakeAt !== null) arm(post.nextWakeAt); else clear();
-        return armedAt;
+        if (closed) return null;
+        scheduleNext(post, true);
+      } else {
+        scheduleNext(res, justFlushed);
       }
-      if (res.nextWakeAt !== null) arm(res.nextWakeAt); else clear();
-      return armedAt;
-    } finally { syncing = false; }
+      if (!dirty || closed) break;
+      force = dirtyForceFlush;
+      justFlushed = false;
+    }
+    return armedAt;
   };
+  const syncImpl = (forceFlushIfDue = true, justFlushed = false): Promise<number | null> => {
+    if (closed) return Promise.resolve(null);
+    if (inFlight) {
+      dirty = true;
+      if (forceFlushIfDue) dirtyForceFlush = true;
+      return inFlight;
+    }
+    const p = runSync(forceFlushIfDue, justFlushed).finally(() => { if (inFlight === p) inFlight = null; });
+    inFlight = p;
+    return p;
+  };
+  const fireAndSync = async () => {
+    if (closed) return;
+    if (opts.isBlocked()) { arm(opts.now() + 1_000); return; }
+    await opts.onWakeDue().catch(() => {});
+    await syncImpl(false, true);
+  };
+  const sync = (forceFlushIfDue = true): Promise<number | null> => syncImpl(forceFlushIfDue, false);
   const unsub = onGlobalProactivePreferencesChanged(() => { void sync(true); });
   return { sync, close: () => { closed = true; unsub(); clear(); } };
 }

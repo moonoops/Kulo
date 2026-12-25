@@ -442,7 +442,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     ];
 
     for (const posture of ["isolated_brain", "federated_os"] as const) {
-      for (const kind of ["antigravity", "claude-code", "codex", "hermes"] as const) {
+      for (const kind of ["antigravity", "pi", "claude-code", "codex", "hermes"] as const) {
         const zhBaseCtx = {
           agentName: "Kulo", language: "zh" as const, kind, posture,
           localEnvId: "local", envs, topicProjectId: "proj-core", projects,
@@ -460,36 +460,53 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           ],
         };
 
-        for (const [lang, baseCtx, staticMax, combinedMax] of [
-          ["zh", zhBaseCtx, PROMPT_BUDGETS.mainBrainStaticZhMax, PROMPT_BUDGETS.mainBrainZhMax] as const,
-          ["en", enBaseCtx, PROMPT_BUDGETS.mainBrainStaticEnMax, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        for (const [lang, baseCtx, userName, staticMax, combinedMax] of [
+          ["zh", zhBaseCtx, "阿卡", PROMPT_BUDGETS.mainBrainStaticZhMax, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", enBaseCtx, "Alex", PROMPT_BUDGETS.mainBrainStaticEnMax, PROMPT_BUDGETS.mainBrainEnMax] as const,
         ]) {
           const staticPrompt = buildMainBrainStaticSystemPrompt(baseCtx);
           const seedNoSummary = buildMainBrainSessionSeed(baseCtx);
           const appendNoSummary = buildMainBrainSystemPromptAppend(baseCtx);
+          const planNoSummary = planMainBrainTurnInstructions({ promptCtx: baseCtx, reanchor: true });
+          const sentCombinedNoSummary = [planNoSummary.staticPrompt, planNoSummary.sessionSeed].filter(Boolean).join("\n\n");
+
+          const withUserCtx = { ...baseCtx, userName };
+          const planWithUser = planMainBrainTurnInstructions({ promptCtx: withUserCtx, reanchor: true });
+          const sentCombinedWithUser = [planWithUser.staticPrompt, planWithUser.sessionSeed].filter(Boolean).join("\n\n");
+          const appendWithUser = buildMainBrainSystemPromptAppend(withUserCtx);
 
           const withSummaryCtx = { ...baseCtx, livingSummary: livingSummary1600 };
           const seedWithSummary = buildMainBrainSessionSeed(withSummaryCtx);
           const appendWithSummary = buildMainBrainSystemPromptAppend(withSummaryCtx);
+          const planWithSummary = planMainBrainTurnInstructions({
+            promptCtx: baseCtx, reanchor: true, livingSummary: livingSummary1600,
+          });
+          const sentCombinedWithSummary = [planWithSummary.staticPrompt, planWithSummary.sessionSeed].filter(Boolean).join("\n\n");
 
           expect(staticPrompt.length, `static ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(staticMax);
           expect(seedNoSummary.length, `seed (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedMax);
           expect(seedWithSummary.length, `seed (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedWithSummaryMax);
-          expect(appendNoSummary.length, `append (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
-          expect(appendWithSummary.length, `append (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax + 1_200);
 
-          expect(seedNoSummary).toContain("## relationship.md");
-          expect(seedNoSummary).toContain("## proactive-preferences.md");
-          expect(appendNoSummary).toContain("## relationship.md");
-          expect(appendNoSummary).toContain("## proactive-preferences.md");
+          // Gate 2 R3 MF-14: directly assert real assembled `[staticPrompt, sessionSeed].filter(Boolean).join("\n\n")` <= 2200 ZH / <= 3800 EN
+          expect(sentCombinedNoSummary.length, `plan combined (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(sentCombinedWithUser.length, `plan combined (with userName) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(sentCombinedWithSummary.length, `plan combined (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(appendNoSummary.length, `append (no summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(appendWithUser.length, `append (with userName) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+          expect(appendWithSummary.length, `append (with summary) ${lang} ${posture} ${kind}`).toBeLessThanOrEqual(combinedMax);
+
+          for (const doc of [seedNoSummary, appendNoSummary, planNoSummary.sessionSeed!, sentCombinedWithUser, planWithSummary.sessionSeed!]) {
+            expect(doc).toContain("## relationship.md");
+            expect(doc).toContain("## proactive-preferences.md");
+          }
           expect(seedWithSummary).toContain("# Living Summary");
-          expect(seedWithSummary).toContain("## relationship.md");
-          expect(seedWithSummary).toContain("## proactive-preferences.md");
+          expect(planWithSummary.sessionSeed).toContain("# Living Summary");
+          expect(appendWithSummary).toContain("# Living Summary");
         }
       }
     }
 
-    // Built-in `prompts/orchestrator.ts` MUST cap the `## proactive-preferences.md` block to <= 400 chars!
+    // Built-in `prompts/orchestrator.ts` MUST cap the entire `kulo_relationship` section <= 1200 chars AND `## proactive-preferences.md` <= 400 chars!
     const oversizedPrefs = `# 主动提醒偏好\n${"- 每天 22:30–08:00 静默免打扰；关于营销周刊、促销弹窗、非紧急群聊投票一律不主动打扰。\n".repeat(30)}`;
     const sections = createOrchestratorSections({
       getAgentName: () => "Kulo",
@@ -497,22 +514,26 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       getLanguage: () => "zh-CN",
       getEnvs: () => envs,
       getExecutionTrustMode: () => "trusted",
+      getIdentityDir: () => "/nonexistent",
       getBuiltinMemoryState: () => ({ active: true, sharedActive: false }),
-      getMediaCapabilities: async () => ({ imageInput: false, audioInput: false, imageGeneration: false, speechSynthesis: false }),
+      getMediaCapabilities: async () => ({ capabilities: [] }),
       getPersonalityContext: async () => ({
         identityAgreement: "# 身份约定\n你是 Kulo。",
         relationship: relationshipZh1150,
         proactivePreferences: oversizedPrefs,
-        livingSummary: "",
-        forgottenCount: 0,
+        recentWorkEnabled: false,
       }),
+      getPreferences: async () => "补充偏好：部署前始终先给回滚方案与影响范围说明。",
     });
     const relSec = sections.find((s) => s.key === "kulo_relationship")!;
     const rendered = await relSec.render({ conversationId: ROOT_CONVERSATION_ID, read: { snapshot: async () => undefined } } as never, ctx);
+    expect(rendered).toBeDefined();
+    expect(rendered!.length).toBeLessThanOrEqual(1_200);
+    expect(rendered).toContain("# 协作关系");
     expect(rendered).toContain("## proactive-preferences.md\n");
     const prefsIdx = rendered!.indexOf("## proactive-preferences.md\n");
     expect(prefsIdx).toBeGreaterThanOrEqual(0);
-    const prefsSection = rendered!.slice(prefsIdx);
+    const prefsSection = rendered!.slice(prefsIdx).split("\n\n补充偏好")[0]!;
     expect(prefsSection.length).toBeLessThanOrEqual(400);
   });
 });

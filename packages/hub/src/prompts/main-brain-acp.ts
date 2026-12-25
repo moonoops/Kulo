@@ -121,15 +121,22 @@ function formatDynamicPersonalSections(
   return items.map((it) => `${it.header}${clipEllipsis(it.body, caps.get(it.file) ?? 1)}`);
 }
 
-function formatSeedLivingSummarySection(rawSummary: string | undefined, redact: (v: string) => string): string {
+function formatSeedLivingSummarySection(
+  rawSummary: string | undefined,
+  redact: (v: string) => string,
+  maxSectionChars = MAX_SEED_LIVING_SUMMARY_CHARS,
+): string {
   const trimmed = rawSummary?.trim() ? redact(rawSummary).trim() : "";
-  if (!trimmed) return "";
+  if (!trimmed || maxSectionChars <= 0) return "";
   const heading = "# Living Summary\n";
-  const maxBodyWithSuffix = MAX_SEED_LIVING_SUMMARY_CHARS - heading.length - 2;
+  if (maxSectionChars <= heading.length + 1) return clipEllipsis(`${heading}${trimmed}`, maxSectionChars);
+  const maxBodyWithSuffix = maxSectionChars - heading.length - (maxSectionChars >= MAX_SEED_LIVING_SUMMARY_CHARS ? 2 : 0);
   const truncSuffix = "\n…(truncated)";
   const body = trimmed.length <= maxBodyWithSuffix
     ? trimmed
-    : `${trimmed.slice(0, Math.max(1, maxBodyWithSuffix - truncSuffix.length))}${truncSuffix}`;
+    : maxBodyWithSuffix > truncSuffix.length + 10
+    ? `${trimmed.slice(0, maxBodyWithSuffix - truncSuffix.length)}${truncSuffix}`
+    : clipEllipsis(trimmed, maxBodyWithSuffix);
   return `${heading}${body}`;
 }
 export function formatMainBrainLocalTimestamp(ms: number): string {
@@ -291,8 +298,8 @@ export function buildMainBrainIdentityDelta(
   if (cleanUserName) {
     blocks.push(
       isEn
-        ? `- User preferred name: ${truncateText(redact(cleanUserName), 120)} (address the user naturally by this name when appropriate; no need to repeat it every message).`
-        : `- 用户约定称呼：${truncateText(redact(cleanUserName), 120)}（日常交流中自然使用此称呼即可，不必每条刻意重复）。`,
+        ? `- User preferred name: ${clipEllipsis(redact(cleanUserName), 80)} (use naturally when appropriate; do not repeat every turn).`
+        : `- 用户约定称呼：${clipEllipsis(redact(cleanUserName), 80)}（日常自然使用即可，不必每条重复）。`,
     );
   }
   for (const d of docs) blocks.push(`## ${d.file}\n${formatIdentityDocumentBody(d.file, d.text, redact)}`);
@@ -343,6 +350,20 @@ export function buildMainBrainBindingDelta(
   return `${isEn ? "# Topic Binding Updated" : "# 话题绑定已更新"}\n${lines.join("\n")}`;
 }
 
+function computeRemainingCombinedSeedBudget(ctx: MainBrainPromptContext, staticPromptLength: number): number {
+  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
+  const combinedCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
+  const sepLen = staticPromptLength > 0 ? 2 : 0;
+  const directRem = combinedCap - staticPromptLength - sepLen;
+  if (directRem >= 180) return directRem;
+  const hasStaticDocs = Boolean(ctx.identityDocuments?.some(
+    (d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
+  ));
+  if (!hasStaticDocs) return Math.max(0, directRem);
+  const staticWithoutDocsLen = buildMainBrainStaticPrompt({ ...ctx, identityDocuments: undefined }).length;
+  return Math.max(0, directRem, combinedCap - staticWithoutDocsLen - (staticWithoutDocsLen > 0 ? 2 : 0));
+}
+
 function buildSessionSeedWithBudget(
   ctx: MainBrainPromptContext & { livingSummary?: string },
   opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number },
@@ -387,23 +408,32 @@ function buildSessionSeedWithBudget(
     ));
     sessionContextSection = `${t("# Session Context", "# 会话环境索引")}\n${lines.join("\n")}`;
   }
-  const livingSummarySection = formatSeedLivingSummarySection(ctx.livingSummary, redact);
-  const defaultSeedCap = livingSummarySection ? MAX_SEED_WITH_SUMMARY_CHARS : MAX_SEED_NO_SUMMARY_CHARS;
+  const hasSummary = Boolean(ctx.livingSummary?.trim());
+  const defaultSeedCap = hasSummary ? MAX_SEED_WITH_SUMMARY_CHARS : MAX_SEED_NO_SUMMARY_CHARS;
   const seedCap = opts?.maxSeedChars !== undefined ? Math.min(defaultSeedCap, Math.max(0, opts.maxSeedChars)) : defaultSeedCap;
+  if (seedCap <= 0) return "";
+  const hasNonSummary = dynamicDocs.length > 0 || Boolean(sessionContextSection);
+  const summaryCap = !hasSummary ? 0
+    : hasNonSummary && seedCap < MAX_SEED_WITH_SUMMARY_CHARS
+    ? Math.min(MAX_SEED_LIVING_SUMMARY_CHARS, Math.max(45, Math.floor(seedCap * 0.34)))
+    : Math.min(MAX_SEED_LIVING_SUMMARY_CHARS, seedCap);
+  const livingSummarySection = hasSummary ? formatSeedLivingSummarySection(ctx.livingSummary, redact, summaryCap) : "";
   const afterSummaryBudget = livingSummarySection
-    ? Math.max(0, seedCap - livingSummarySection.length - (dynamicDocs.length || sessionContextSection ? 2 : 0))
+    ? Math.max(0, seedCap - livingSummarySection.length - (hasNonSummary ? 2 : 0))
     : seedCap;
   const nonSummaryBudget = opts?.maxDynamicAndContextChars !== undefined
     ? Math.min(afterSummaryBudget, Math.max(0, opts.maxDynamicAndContextChars))
     : afterSummaryBudget;
 
   const minDocsReserve = dynamicDocs.length
-    ? dynamicDocs.reduce((s, d) => s + d.file.length + 5, 0) + (dynamicDocs.length - 1) * 2 + 20
+    ? dynamicDocs.reduce((s, d) => s + d.file.length + 5, 0) + (dynamicDocs.length - 1) * 2 + dynamicDocs.length * 8
     : 0;
   if (dynamicDocs.length && sessionContextSection && sessionContextSection.length + 2 + minDocsReserve > nonSummaryBudget) {
-    const reserveForDocs = Math.min(Math.max(minDocsReserve, Math.floor(nonSummaryBudget * 0.55)), nonSummaryBudget);
+    const reserveForDocs = Math.min(Math.max(minDocsReserve, Math.floor(nonSummaryBudget * 0.62)), nonSummaryBudget);
     const ctxCap = Math.max(0, nonSummaryBudget - (reserveForDocs > 0 ? reserveForDocs + 2 : 0));
     sessionContextSection = ctxCap >= 20 ? clipEllipsis(sessionContextSection, ctxCap) : "";
+  } else if (!dynamicDocs.length && sessionContextSection && sessionContextSection.length > nonSummaryBudget) {
+    sessionContextSection = nonSummaryBudget >= 1 ? clipEllipsis(sessionContextSection, nonSummaryBudget) : "";
   }
 
   const dynamicBudget = Math.max(0, nonSummaryBudget - (sessionContextSection ? sessionContextSection.length + (dynamicDocs.length ? 2 : 0) : 0));
@@ -412,11 +442,19 @@ function buildSessionSeedWithBudget(
     ...(sessionContextSection ? [sessionContextSection] : []),
     ...(livingSummarySection ? [livingSummarySection] : []),
   ];
-  return sections.join("\n\n");
+  const joined = sections.join("\n\n");
+  return joined.length <= seedCap ? joined : clipEllipsis(joined, seedCap);
 }
 
 /** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
-export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
+export function buildMainBrainSessionSeed(
+  ctx: MainBrainPromptContext & { livingSummary?: string },
+  opts?: { staticPromptLength?: number },
+): string {
+  if (opts?.staticPromptLength !== undefined) {
+    const rem = computeRemainingCombinedSeedBudget(ctx, opts.staticPromptLength);
+    return buildSessionSeedWithBudget(ctx, { maxSeedChars: rem, maxDynamicAndContextChars: rem });
+  }
   return buildSessionSeedWithBudget(ctx);
 }
 
@@ -455,23 +493,8 @@ export function buildMainBrainEnvironmentView(ctx: MainBrainPromptContext & { li
 
 /** Backward-compatible combined prompt builder (Plane 1 static + Plane 2 compact seed). */
 export function buildMainBrainSystemPromptAppend(ctx: MainBrainPromptContext & { livingSummary?: string }): string {
-  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
   const staticPrompt = buildMainBrainStaticPrompt(ctx);
-  const hasDynamicDocs = Boolean(ctx.identityDocuments?.some(
-    (d) => DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
-  ));
-  let seed: string;
-  if (hasDynamicDocs) {
-    const baseStaticPrompt = buildMainBrainStaticPrompt({ ...ctx, userName: undefined, identityDocuments: undefined });
-    const combinedBaseCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
-    const remNonSummary = Math.max(0, combinedBaseCap - baseStaticPrompt.length - 2);
-    seed = buildSessionSeedWithBudget(ctx, {
-      maxDynamicAndContextChars: remNonSummary,
-      ...(!ctx.livingSummary?.trim() ? { maxSeedChars: remNonSummary } : {}),
-    });
-  } else {
-    seed = buildMainBrainSessionSeed(ctx);
-  }
+  const seed = buildMainBrainSessionSeed(ctx, { staticPromptLength: staticPrompt.length });
   const joined = [staticPrompt, seed].filter(Boolean).join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
 }
