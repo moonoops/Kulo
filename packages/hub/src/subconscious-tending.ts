@@ -533,7 +533,7 @@ async function reconcileDailyUnrequestedQuotaInTx(
   return bucket;
 }
 export async function confirmUnrequestedPublicationQuotaInTx(
-  tx: Tx, input: { candidateKey: string; publicationRef: string; deliveryKey?: string; timeSensitive?: boolean; blockerKey?: string; timezone?: string; now?: number },
+  tx: Tx, input: { candidateKey: string; publicationRef: string; deliveryKey?: string; timeSensitive?: boolean; blockerKey?: string; timezone?: string; now?: number; skipHistoricalScan?: boolean },
 ): Promise<boolean> {
   const now = input.now ?? Date.now(), { tendingDoc, asstDoc, deliveryDoc } = await loadTendingDocsInTx(tx);
   const key = input.candidateKey.trim();
@@ -553,7 +553,10 @@ export async function confirmUnrequestedPublicationQuotaInTx(
   }
   if (whyRec?.track === "requested") { tendingDoc.revision++; return true; }
   const tz = input.timezone ?? asstDoc.quietHours?.timezone ?? "UTC", dayKey = formatDayKey(now, tz);
-  const bucket = await reconcileDailyUnrequestedQuotaInTx(tx, tendingDoc, deliveryDoc, dayKey, tz, now);
+  const bucket = input.skipHistoricalScan
+    ? (tendingDoc.dailyQuota[dayKey] ??= { dayKey, normalCount: 0, timeSensitiveCount: 0, deliveredKeys: [], shadowNormalCount: 0, shadowTimeSensitiveCount: 0 })
+    : await reconcileDailyUnrequestedQuotaInTx(tx, tendingDoc, deliveryDoc, dayKey, tz, now);
+  if (!Array.isArray(bucket.deliveredKeys)) bucket.deliveredKeys = [];
   if (!bucket.deliveredKeys.includes(key)) {
     bucket.deliveredKeys.push(key);
     const ts = input.timeSensitive ?? whyRec?.deliveryChain.quotaSnapshot?.timeSensitive ?? false;
@@ -600,6 +603,7 @@ export async function evaluateUnrequestedDeliveryGateInTx(tx: Tx, candidate: Sub
       if (g && g.status !== "cancelled" && g.status !== "completed") return true;
     }
     const pw = handoffDoc.pendingWakes?.[selfWakeId];
+    if (pw?.priority === true) return true;
     if (pw?.targetKey) {
       const g = resolveGoalInContinuityDoc(continuityDoc, pw.targetKey);
       if (g && g.status !== "cancelled" && g.status !== "completed") return true;

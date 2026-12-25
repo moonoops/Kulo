@@ -226,7 +226,11 @@ async function inspectBackstageInferenceAuthorization(
     }
   }
   const ambientReady = Boolean(ambientStatus && ambientStatus.mode !== "off" && ambientStatus.running && !ambientStatus.error);
-  const explicitGrant = (host.subscriptionGrant ?? liveBudget?.subscriptionGrant)?.consent === "granted";
+  const subConsent = (host.subscriptionGrant ?? liveBudget?.subscriptionGrant)?.consent;
+  if (subConsent === "declined" || asstSnap?.backgroundModel.consent === "declined") {
+    return { authorized: false, errorCode: "backstage_model_declined", message: "后台模型或幕后推理授权已被拒绝" };
+  }
+  const explicitGrant = subConsent === "granted";
   const activeRuntime = liveTending?.mode === "active";
   if (!ambientReady && !explicitGrant && !activeRuntime) {
     return { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型已关闭且未授予幕后推理权限" };

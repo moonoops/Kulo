@@ -11,7 +11,7 @@ import {
 } from "./assistant-delivery.js";
 import * as Pr from "./assistant-proactive.js";
 import { isCriticalSafetyAlert } from "./assistant-proactive-guard.js";
-import { cancelProactiveDeliveriesForDeletedEventsInTx } from "./proactive-delivery.js";
+import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "./proactive-delivery.js";
 import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
 import * as S from "./assistant-state.js";
 import { ChatAttachmentGrantsDoc } from "./chat-attachment-deliveries.js";
@@ -42,7 +42,7 @@ interface CoordinatorHost {
   getProactivePreferencesText?: () => string | undefined | Promise<string | undefined>;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
-  isForegroundBusy(): boolean; canMutateState?(): boolean;
+  isForegroundBusy(): boolean; canMutateState?(): boolean; canEmitNotification?(): boolean;
   createDetachedOrchestratorConversation(ctx: Context): Promise<{ id: ConversationId }>;
   onItemsChanged(rev: number, items: P.AssistantItemView[]): void;
   onTopicsChanged(topics: P.TopicSummary[]): void; onTopicContentChanged?(id: string): void;
@@ -103,6 +103,12 @@ export class AssistantCoordinator {
     const urgent = input.digest.urgency === "high" || Boolean(input.matchedRuleIds?.length);
     if (this.#gated() || (!urgent && this.host.isForegroundBusy())) return this.#defer(key, input);
     this.#start(key, input);
+  }
+  async #isQueuedWithoutListener(pending: readonly { recKey: string }[]): Promise<boolean> {
+    if (!this.host.canEmitNotification || this.host.canEmitNotification()) return false;
+    if (!pending.length) return true;
+    const doc = await this.host.harness.snapshot(ProactiveDeliveryDoc, BG).catch(() => undefined);
+    return pending.every((p) => { const r = doc?.records?.[p.recKey]; return Boolean(r && r.reviewOutcome !== "cancelled" && r.notificationPending === true); });
   }
   async waitIdle() {
     while (this.#inFlight.size || this.#pending.size || this.#pruneInFlight)
@@ -339,12 +345,12 @@ export class AssistantCoordinator {
           syncQuietTimer: () => this.#quietTimer.sync(false), onCardAlertNotification: (ev) => h.onCardAlertNotification?.(ev),
           now: () => this.#now(),
         });
-        if (res === "rejected") {
+        if (res === "rejected" && !(await this.#isQueuedWithoutListener(committedPromise.settled.pendingDeliveries))) {
           if (recipient) { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
           return false;
         }
         if (res === "delivered") this.#surface(sitId, "alert", d, pTitle, pSummary);
-        else if (recipient && res === "deferred") recipient.reason = "quiet_card";
+        else if (recipient) recipient.reason = res === "deferred" ? "quiet_card" : "card";
       }
       return true;
     }
@@ -572,11 +578,12 @@ export class AssistantCoordinator {
       syncQuietTimer: () => this.#quietTimer.sync(false), onCardAlertNotification: (ev) => h.onCardAlertNotification?.(ev),
       now: () => this.#now(),
     });
+    const queuedNoListener = postAlert === "rejected" && (await this.#isQueuedWithoutListener(committed.pendingDeliveries));
     if (recipient) {
-      if (postAlert === "rejected") { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
+      if (postAlert === "rejected" && !queuedNoListener) { recipient.outcome = "invalid"; recipient.reason = "source_revoked"; }
       else recipient.reason = postAlert === "deferred" ? "quiet_card" : "card";
     }
-    if (postAlert !== "delivered") return postAlert === "deferred";
+    if (postAlert !== "delivered") return postAlert === "deferred" || queuedNoListener;
     this.#surface(committed.sitId, committed.kind, d, title, summary);
     return true;
   }

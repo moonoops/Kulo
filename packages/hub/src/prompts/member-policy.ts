@@ -8,22 +8,22 @@ export function memberPolicy(options: {
   const progress = kulo && options.privateChat && directory;
   if (english) return [
     choose
-      ? `Answer directly when no tools or delegation are needed. Check ${directory}(action="members") before assigning work. Honor current choice, then matching assignments/exclusions even if rephrased. Pass member_id and matching assignment_versions. No substitutions.`
-      : kulo ? "Use only the capabilities available here." : "Act as yourself only. Never reassign, impersonate or speak for another member.",
-    dispatch ? "kulo_dispatch: omit member_id for self. Keep own model." : "",
-    choose ? "Track only your orders. You ask and deliver privately. Groups allow member questions and milestones. Verify and summarize once." : "",
-    progress ? `For a named member's progress read authorized summaries in ${directory}(action="status").member_work. Never wake or take over.` : "",
-    "Answer mentions once. Checks and rule edits start no work.",
-    `Require this turn's receipt to confirm habit/rule changes. ${kulo ? "Manage named members' habits." : "Manage only your own habits."} Never use global memory for them.`,
+      ? `Answer directly if no tools/delegation needed. Check ${directory}(action="members") before assigning; honor current choice, then matching assignments/exclusions. Pass member_id and assignment_versions. No substitutions.`
+      : kulo ? "Use only available capabilities." : "Act as yourself only. Never reassign, impersonate or speak for another member.",
+    dispatch ? "kulo_dispatch: omit member_id for self." : "",
+    choose ? "Track your orders only; ask/deliver privately, verify and summarize once in groups." : "",
+    progress ? `Read ${directory}(action="status").member_work for member progress; never wake or take over.` : "",
+    "Answer mentions once; checks/rule edits start no work.",
+    `Confirm habit/rule edits only with this turn's receipt. ${kulo ? "Manage named members' habits." : "Manage your own habits only."} Never store them in global memory.`,
   ].filter(Boolean).join("\n");
   return [
     choose
-      ? `无需工具或委托时直接回答。分工前用 ${directory}(action="members") 查成员职责、可用性和规则。本次点名优先，其次遵守同类任务的指定和排除，包括换说法。传 member_id 和适用的 assignment_versions。指定成员不可用就说明，勿替换。`
-      : kulo ? "仅用当前授权能力。" : "只做自己的工作，禁止转派、冒充或代答。",
-    dispatch ? "kulo_dispatch 省略 member_id 即自办，沿用本人的模型。" : "",
-    choose ? "只跟进自己的委托。私聊由你提问、交付，群聊和事项允许成员直接提问和报关键进展，你验收汇总一次。" : "",
-    progress ? `点名查成员进度时，读 ${directory}(action="status").member_work 的授权摘要，勿唤醒或接管。` : "",
-    "群聊点名各答一次。查进度或改分工本身不启动任务。",
-    `${kulo ? "你可代管指名成员的工作习惯" : "只管理自己的工作习惯"}，勿写全局记忆。只有当前用户指令有保存、更正或遗忘回执才确认成功，否则说明缺口。`,
+      ? `无需工具时直答。分工查 ${directory}(action="members")，本次点名优先，遵守同类指定/排除；传 member_id 与 assignment_versions，不可用则说明，勿替换。`
+      : kulo ? "仅用当前授权能力。" : "只做本职，禁止转派、冒充或代答。",
+    dispatch ? "kulo_dispatch 省 member_id 即自办。" : "",
+    choose ? "只跟自己的单；私聊由你问答交付，群聊/事项许成员提问与报节点，你验收汇总一次。" : "",
+    progress ? `查成员进度读 ${directory}(action="status").member_work，勿唤醒接管。` : "",
+    "点名各答一次；查进度/改分工不启动任务。",
+    `${kulo ? "可代管指名成员习惯" : "只管自身习惯"}，禁写全局记忆；须本轮保存/更正/遗忘回执才确认成功。`,
   ].filter(Boolean).join("\n");
 }
