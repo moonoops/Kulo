@@ -160,10 +160,7 @@ export class KuloUiCards {
   #upsertCard(s: Src, fp: string, build: (tx: Tx, doc: UiCardsState) => Promise<Card>): Promise<Card> {
     const k = srcKey(s);
     return this.#commitCard(async (tx, doc, mark) => {
-      if (doc.operations[k]) {
-        const prior = this.#prior(doc.operations[k], fp, "card");
-        return clone(doc.cards[prior.cardId] ?? prior);
-      }
+      if (doc.operations[k]) return clone(this.#prior(doc.operations[k], fp, "card"));
       const card = await build(tx, doc);
       doc.cards[card.cardId] = clone(card);
       doc.operations[k] = { fingerprint: fp, result: { kind: "card", card: clone(card) } };

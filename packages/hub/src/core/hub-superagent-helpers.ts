@@ -14,7 +14,7 @@ import {
 import { verifyForegroundUserEntryInTx } from "../goal-convergence.js";
 import { publicationMemoryScopeInTx } from "../native-memory-scope.js";
 import { forgottenForScope, type PersonalityState } from "../personality-doc.js";
-import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef } from "../proactive-delivery.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef, type ProactiveDeliveryRecord } from "../proactive-delivery.js";
 import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import { KuloSettingsDoc, type KuloDurableSettings } from "../settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-doc.js";
@@ -451,26 +451,21 @@ export const collectBackstageForgottenTerms = (
   projScope: string | null | undefined,
 ) => [...forgottenForScope(personalDoc, projScope ?? null, "relationship"), ...forgottenForScope(personalDoc, null, "relationship")];
 
-export type DeferredBackstageDeliveryFields = {
-  deferredDraftText?: string;
-  deferredDisposition?: "deliver" | "attach_next";
-  deferredReviewOutcome?: "publish_requested" | "prepared";
-  deferredWhyEvidence?: string;
-  deferredWhyDelivery?: string;
-  deferredUsedEvidenceSources?: CapturedEvidenceSource[];
-  deferredSupplementaryEventIds?: string[];
-};
+export type DeferredBackstageDeliveryFields = Pick<
+  ProactiveDeliveryRecord,
+  | "deferredDraftText" | "deferredDisposition" | "deferredReviewOutcome"
+  | "deferredWhyEvidence" | "deferredWhyDelivery" | "deferredUsedEvidenceSources" | "deferredSupplementaryEventIds"
+>;
 
-export function clearDeferredBackstageDraftOnRec(rec: unknown): void {
-  if (!rec || typeof rec !== "object") return;
-  const d = rec as DeferredBackstageDeliveryFields;
-  delete d.deferredDraftText;
-  delete d.deferredDisposition;
-  delete d.deferredReviewOutcome;
-  delete d.deferredWhyEvidence;
-  delete d.deferredWhyDelivery;
-  delete d.deferredUsedEvidenceSources;
-  delete d.deferredSupplementaryEventIds;
+export function clearDeferredBackstageDraftOnRec(rec: DeferredBackstageDeliveryFields | undefined): void {
+  if (!rec) return;
+  delete rec.deferredDraftText;
+  delete rec.deferredDisposition;
+  delete rec.deferredReviewOutcome;
+  delete rec.deferredWhyEvidence;
+  delete rec.deferredWhyDelivery;
+  delete rec.deferredUsedEvidenceSources;
+  delete rec.deferredSupplementaryEventIds;
 }
 
 export async function persistQuietDeferredBackstageDraftInTx(
@@ -485,11 +480,11 @@ export async function persistQuietDeferredBackstageDraftInTx(
   const [budgetDoc, delivDoc] = await Promise.all([tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc)]);
   ensureBackstageBudgetState(budgetDoc);
   await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: p.now, quietEndsAt: p.quietEndsAt });
-  const curRec = delivDoc.records?.[p.recKey] as (Record<string, unknown> & DeferredBackstageDeliveryFields) | undefined;
+  const curRec = delivDoc.records?.[p.recKey];
   const revOutcome = p.disposition === "attach_next" ? ("prepared" as const) : ("publish_requested" as const);
   if (curRec) {
     Object.assign(curRec, {
-      deliveryStatus: "deferred",
+      deliveryStatus: "deferred" as const,
       outcomeReason: "quiet_hours_deferred",
       disposition: p.disposition,
       deferredDraftText: p.draftText,
@@ -530,7 +525,7 @@ export async function persistQuietDeferredBackstageDraftInTx(
 export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBackstageDeliveryRec, now: number) {
   const [budgetDoc, delivDoc] = await Promise.all([tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc)]);
   ensureBackstageBudgetState(budgetDoc);
-  const curRec = delivDoc.records?.[rec.key] as ((typeof delivDoc.records)[string] & DeferredBackstageDeliveryFields) | undefined;
+  const curRec = delivDoc.records?.[rec.key];
   const hasDeferredRecDraft = Boolean(curRec && (curRec.deferredDraftText !== undefined || curRec.deferredDisposition !== undefined));
   if (!curRec || curRec.deliveryStatus === "published" || Boolean(curRec.publicationRef) || curRec.reviewOutcome === "cancelled"
       || curRec.reviewOutcome === "silent_decided"

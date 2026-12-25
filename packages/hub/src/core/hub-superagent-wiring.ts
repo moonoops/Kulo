@@ -9,7 +9,7 @@ import { collectIncomingMessageIds } from "../assistant-matter.js";
 import type { AssistantProactiveWakeService, ExecuteProactiveWakeInput, ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, mergeOutgoingResolutionIntoSituationInDoc, plainJson, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, upsertAssistantCardInDoc } from "../assistant-state.js";
 import { filterAuthorizedRecordedRuleIds, hasAuthorizedQuietExemptRecordedRule, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
-import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, runBackstageReview, settleBackstageReviewTaskInTx, type BackstageReviewHost, type BackstageReviewTaskRecord } from "../backstage-review.js";
+import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, inspectBackstageWakePolicy, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, runBackstageReview, settleBackstageReviewTaskInTx, type BackstageReviewHost, type BackstageReviewTaskRecord } from "../backstage-review.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../delivery-receipts.js";
 import { advanceHubGoalWaveStep, applyConfirmedRelationshipEvolution, BACKUP_RESTORE_PAUSE_REASON, cancelFrozenPendingWakeInTx, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, proposeRelationshipEvolutionInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, reconfirmRestoredWakeInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type RelationshipFactInput, type StepRunnerOutput } from "../goal-convergence.js";
@@ -626,18 +626,18 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     if (!deps.canMutateState()) return { status: "deferred_by_gate" };
     if (input.privateContext || isHealthAppId(input.digest.appId) || input.snapshotRef || deps.isVoiceCallActive()) return proactiveWake.executeWake(input);
     const effHost = await resolveEffectiveBackstageHost();
-    const [tending, budget, st, asst, authReady, infAuthorized] = await Promise.all([
+    const [tending, budget, st, asst, authReady] = await Promise.all([
       harness.snapshot(SubconsciousTendingDoc, BG), harness.snapshot(BackstageBudgetDoc, BG),
       harness.snapshot(KuloStateDoc, BG), harness.snapshot(AssistantDoc, BG),
       checkBackstageReadyAndAuthorized({ harness, ambientModel, defaultProviderId: deps.defaultProviderId }),
-      isBackstageInferenceAuthorized(effHost),
     ]);
+    const wakePolicy = await inspectBackstageWakePolicy(effHost, budget, tending);
     const topicId = input.targetTopicId ?? input.matchedRules.find((r) => r.targetTopicId)?.targetTopicId ?? asst?.situations?.[input.situationId]?.linkedTopicId ?? "root";
     const tp = topicId === "root" ? st?.topics?.root : st?.topics?.[topicId], convId = tp?.conversationId ?? deps.getRootConversationId();
-    const backstageEnabled = tending?.mode === "active", localOnlyRestricted = budget?.localOnly === true;
-    if (!backstageEnabled && !localOnlyRestricted) return proactiveWake.executeWake(input);
+    const backstageEnabled = wakePolicy.mode === "active", localOnlyRestricted = wakePolicy.localOnly;
+    if (!backstageEnabled && !localOnlyRestricted && !wakePolicy.restrictiveBlock) return proactiveWake.executeWake(input);
     if (topicId !== "root" && (!tp || tp.deletedAt !== undefined || tp.archivedFromRoot)) return { status: "skipped" };
-    const skipBackstageInference = !backstageEnabled || !authReady.ready || !infAuthorized || Boolean(st?.pausedChats?.[String(convId)]);
+    const skipBackstageInference = !backstageEnabled || !authReady.ready || !wakePolicy.authorized || Boolean(st?.pausedChats?.[String(convId)]);
 
     const ruleIds = input.matchedRules.map((r) => r.id), track = classifyProactiveTrack({ matchedRuleCount: ruleIds.length, isCritical: input.isCritical, requested: input.requested });
     const wakeId = `wake-bs-${randomUUID().replaceAll("-", "").slice(0, 12)}`, taskCandKey = `wake:assistant_wake:${wakeId}`, now0 = Date.now();
@@ -686,9 +686,9 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
     let res;
     if (skipBackstageInference) {
       const unavailableReason = !authReady.ready
-        ? (authReady.reason ?? "backstage_model_unavailable")
-        : !infAuthorized
-          ? "backstage_model_ungranted"
+        ? (authReady.reason ?? wakePolicy.errorCode ?? "backstage_model_unavailable")
+        : !wakePolicy.authorized
+          ? (wakePolicy.errorCode ?? "backstage_model_ungranted")
           : !backstageEnabled
             ? "backstage_local_only_shadow"
             : "chat_paused";

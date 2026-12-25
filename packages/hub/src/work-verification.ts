@@ -46,7 +46,7 @@ const ACCEPTANCE_REQUIRES_TEST_RE =
 const ACCEPTANCE_NEGATED_TEST_RE =
   /(?:无需|不用|不必|不需要|免除|不跑)(?:运行|执行)?(?:测试|单测|单元测试|类型检查|静态检查|代码检查)|\b(?:no|without|skip)\s+(?:unit\s+)?(?:tests?|typecheck|lint)\b/iu;
 const NON_EXECUTION_TEST_APPROVAL_RE =
-  /(?:审批|审核|批准|评审|签字|签署|表决|立项|报备|排期|(?:测试|单测)(?:的)?\s*(?:通知|消息|提醒|卡片|邮件|推送|申请|方案|计划|环境|账号|权限|群|频道)|\b(?:approval|approved|sign[-_ ]?off|notification)\b)/iu;
+  /(?:审批|审核|批准|评审|签字|签署|表决|立项|报备|排期|(?:测试|单测)(?:的)?\s*(?:通知|消息|提醒|卡片|邮件|推送|申请|方案|计划(?!数)|环境|账号|权限|群|频道)|\b(?:approval|approved|sign[-_ ]?off|notification)\b)/iu;
 const SPEC_REQUIRES_UNIT_TEST_RE = /(?:单元测试|单测|\bunit[\s_-]*tests?\b)/iu;
 const NON_UNIT_TEST_STATIC_TOOL_RE = /(?:静态检查|代码检查|代码规范检查|类型检查|语法检查|格式检查|\b(?:eslint|biome|prettier|stylelint|tsc|typecheck|type[-_ ]check|lint(?:er|ing)?)\b)/iu;
 const INTEGRATION_ONLY_TEST_RE = /(?:集成测试|端到端测试|\b(?:integration|e2e)[\s_-]*tests?\b|\b(?:playwright|cypress)\b)/iu;
@@ -98,7 +98,7 @@ function isDisqualifiedEvidenceClause(rawClause: string): boolean {
     || /\b0\s+(?:(?:tests?|specs?|suites?|files?|cases?|assertions?)\s+)?(?:pass(?:ed|ing)?|run|executed|completed)\b/iu.test(c)
     || /(?:^|[^\d])0\s*(?:个|条|项)\s*(?:测试|单测|用例|断言|套件|构建)/u.test(c)
     || /零执行/u.test(c)
-    || /(?:验收(?:条件|标准|要求)|任务要求|冻结验收|(?:^|\s)(?:要求|目标|标准)\s*[:：]|(?:必须|需(?:要)?|应当|应该|务必|请(?:先|务必)?|待办|下一步|计划|预计)(?:[^，,。；;\n]{0,16}?)(?:通过|跑通|运行|执行|完成|构建|编译|打包|提供|包含|给出|附带|对比|测试|单测))/u.test(c)
+    || /(?:验收(?:条件|标准|要求)|任务要求|冻结验收|(?:^|\s)(?:要求|目标|标准)\s*[:：]|(?:必须|需(?:要)?|应当|应该|务必|请(?:先|务必)?|待办|下一步|计划(?!数)|预计)(?:[^，,。；;\n]{0,16}?)(?:通过|跑通|运行|执行|完成|构建|编译|打包|提供|包含|给出|附带|对比|测试|单测))/u.test(c)
     || /\b(?:acceptance\s+(?:criteria|requirements?)|must|should|shall|need(?:s)?\s+to|required\s+to|please\s+(?:run|pass|build|provide)|todo\s*:)\b/iu.test(c)
   ) {
     return true;
@@ -168,8 +168,10 @@ function hasVerifiedTestEvidence(scrubbed: string, acceptanceRaw?: string): bool
     if (INTEGRATION_ONLY_TEST_RE.test(clean) && !SPEC_REQUIRES_UNIT_TEST_RE.test(clean)) return false;
     return POSITIVE_UNIT_TEST_EVIDENCE_RE.test(clean);
   };
-  const okRuntime = !reqRuntime || statements.some(isRuntimeStmtOk);
-  const okUnit = !reqUnit || statements.some(isUnitStmtOk);
+  const hasExplicitRuntimeSubject = (c: string) =>
+    /(?:单元测试|集成测试|回归测试|端到端测试|验收测试|单测|测试用例|\b(?:vitest|jest|pytest|mocha|ava|tap|cargo\s+test|go\s+test|node:test|(?:unit|integration|regression|e2e)\s+tests?)\b)/iu.test(c);
+  const okRuntime = !reqRuntime || statements.some(isRuntimeStmtOk) || clauses.some((c) => hasExplicitRuntimeSubject(c) && isRuntimeStmtOk(c));
+  const okUnit = !reqUnit || statements.some(isUnitStmtOk) || clauses.some((c) => SPEC_REQUIRES_UNIT_TEST_RE.test(c) && isUnitStmtOk(c));
   const okTypecheck = !reqTypecheck || clauses.some((c) => POSITIVE_TYPECHECK_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
   const okLint = !reqLint || clauses.some((c) => POSITIVE_LINT_EVIDENCE_RE.test(sanitizeBenignZeroFailureTokens(c)));
   return okRuntime && okUnit && okTypecheck && okLint;

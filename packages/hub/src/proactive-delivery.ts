@@ -59,7 +59,8 @@ export interface ProactiveDeliveryRecord {
   requestId: string; contextOnly?: boolean;
   reviewOutcome: BackstageReviewOutcome; disposition: HandoffDisposition; deliveryStatus: ProactiveDeliveryStatus;
   outcomeReason?: string; whyEvidence?: string; publicationRef?: string; compensatedAt?: number;
-  deferredDraftText?: string; deferredDisposition?: "deliver" | "attach_next";
+  deferredDraftText?: string; deferredDisposition?: "deliver" | "attach_next"; deferredReviewOutcome?: "publish_requested" | "prepared";
+  deferredWhyEvidence?: string; deferredWhyDelivery?: string;
   deferredUsedEvidenceSources?: Array<{ sourceApp: string; authEpoch: string; observedEpoch: string }>;
   deferredSupplementaryEventIds?: string[];
   wakeSettledAt?: number; matterObligationPreserved?: boolean;
@@ -530,7 +531,8 @@ export async function settleProactiveDeliveryInTx(
   }
   if (nextDelivery) rec.deliveryStatus = nextDelivery;
   if (rec.deliveryStatus !== "deferred") {
-    delete rec.deferredDraftText; delete rec.deferredDisposition; delete rec.deferredUsedEvidenceSources; delete rec.deferredSupplementaryEventIds;
+    delete rec.deferredDraftText; delete rec.deferredDisposition; delete rec.deferredReviewOutcome;
+    delete rec.deferredWhyEvidence; delete rec.deferredWhyDelivery; delete rec.deferredUsedEvidenceSources; delete rec.deferredSupplementaryEventIds;
   }
   rec.updatedAt = patch.now;
   if (rec.reviewOutcome === "cancelled") {
