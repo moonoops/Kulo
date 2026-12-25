@@ -247,7 +247,7 @@ const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
   od("kulo_inspect", "r"), od("kulo_close", "w"), t("kulo_task_board", CH, D, "r"),
   ...g(pfx("kulo_", "external_permission ticket_ask_user host_action_decide connection_decide"), O, E, "c"),
   t("kulo_inspect_staged_diff", O, E, "r"), t("kulo_apply_staged_changes", O, E, "w"),
-  od("kulo_identity_read", "r", TI), od("kulo_identity_propose", "c", TI), od("kulo_relationship_update", undefined, TI),
+  od("kulo_identity_read", "r", TI), od("kulo_identity_propose", "c", TI), od("kulo_identity_write", undefined, TI), od("kulo_relationship_update", undefined, TI),
   od("kulo_memory_forget", "mf", TI),
   od("kulo_expression"), t("kulo_device_invite", CH, D, undefined, { requires: (s) => s.deviceInviteAvailable }),
   ...g(["kulo_report", "kulo_wait"], PAR, R),

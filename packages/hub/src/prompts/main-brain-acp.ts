@@ -5,7 +5,9 @@ import {
 } from "@kulo/protocol";
 import { resolveEffectiveMainBrainPosture } from "../main-brain-posture.js";
 import { memberPolicy } from "./member-policy.js";
-import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
+import {
+  KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, isUneditedIdentityPlaceholder,
+} from "./identity-templates.js";
 
 /** Legacy marker kept exported for backward compatibility with `InstructionDeltaTracker`. */
 export const MAIN_BRAIN_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->" as const;
@@ -31,10 +33,32 @@ export interface MainBrainMessageMeta {
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const MAX_IDENTITY_DOC_CHARS = 8_000;
+const MAX_PROACTIVE_PREFS_PROMPT_CHARS = 320;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
 const MAX_TOTAL_APPEND_CHARS = 32_000;
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
+const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set(["relationship.md", "proactive-preferences.md"]);
+const PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
+  [KULO_IDENTITY_TEMPLATES["proactive-preferences.md"], KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]]
+    .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
+);
+
+function formatIdentityDocumentBody(file: IdentityFile | string, rawText: string, redact: (v: string) => string): string {
+  if (file !== "proactive-preferences.md") return truncateText(redact(rawText), MAX_IDENTITY_DOC_CHARS);
+  const stripped = rawText
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => {
+      const t = l.trim();
+      return Boolean(t) && !PROACTIVE_PREF_TEMPLATE_LINES.has(t);
+    })
+    .join("\n")
+    .trim();
+  const safe = redact(stripped || rawText.trim());
+  return safe.length <= MAX_PROACTIVE_PREFS_PROMPT_CHARS ? safe : `${safe.slice(0, MAX_PROACTIVE_PREFS_PROMPT_CHARS - 1)}…`;
+}
 export function formatMainBrainLocalTimestamp(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -172,7 +196,8 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
     ctx.scoped ? "仅限关联目录。" : "默认在线本机/常驻主机；「我的电脑/屏幕」指发消息设备。",
     "目标歧义或离线时先确认。",
   ]).join("\n"));
-  const identitySection = buildMainBrainIdentityDelta(ctx);
+  const staticIdentityDocs = ctx.identityDocuments?.filter((d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file));
+  const identitySection = buildMainBrainIdentityDelta({ ...ctx, identityDocuments: staticIdentityDocs });
   if (identitySection) sections.push(identitySection);
   const joined = sections.join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
@@ -196,7 +221,7 @@ export function buildMainBrainIdentityDelta(
         : `- 用户约定称呼：${truncateText(redact(cleanUserName), 120)}（日常交流中自然使用此称呼即可，不必每条刻意重复）。`,
     );
   }
-  for (const d of docs) blocks.push(`## ${d.file}\n${truncateText(redact(d.text), MAX_IDENTITY_DOC_CHARS)}`);
+  for (const d of docs) blocks.push(`## ${d.file}\n${formatIdentityDocumentBody(d.file, d.text, redact)}`);
   if (!blocks.length) return opts?.emitClearedWhenEmpty ? `${heading}\n${isEn ? "(cleared)" : "（已清空）"}` : "";
   return `${heading}\n${blocks.join("\n\n")}`;
 }
@@ -277,6 +302,10 @@ export function buildMainBrainSessionSeed(ctx: MainBrainPromptContext & { living
 
 
   const sections: string[] = [];
+  const dynamicDocs = (ctx.identityDocuments ?? []).filter(
+    (d) => DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
+  );
+  for (const d of dynamicDocs) sections.push(`## ${d.file}\n${formatIdentityDocumentBody(d.file, d.text, redact)}`);
   if (lines.length) {
     if (!ctx.scoped && (ctx.enabledMcpTools === undefined || ctx.enabledMcpTools.includes("kulo_tasks"))) lines.push(t(
       "Call kulo_tasks(action=\"environment\") for full live devices and project paths.",
