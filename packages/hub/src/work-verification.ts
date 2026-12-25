@@ -375,6 +375,14 @@ function isGrantCriterionId(id: string): boolean {
   return SYSTEM_GRANT_CRITERIA.has(id) || id.startsWith("grant:") || id.startsWith("hub:");
 }
 
+export function isReservedBuiltinCriterionId(id: string): boolean {
+  const clean = id.trim();
+  return isGrantCriterionId(clean)
+    || clean === "deliverable_evidence"
+    || clean === "acceptance_criteria"
+    || clean.startsWith("acceptance:");
+}
+
 function grantCriterion(
   id: string,
   result: P.VerificationCriterionStatus,
@@ -472,9 +480,19 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
     || attEvidenceTexts.some((a) => hasFailedBuildEvidence(a.scrubbed));
 
   const deliverableCriterion = criteria[criteria.length - 1]!;
-  const explicitIds = new Set((input.requiredCriteria ?? []).map((c) => c.id.trim()));
-  for (const frozen of readFrozenAcceptanceRequirements(ticket)) {
-    if (explicitIds.has(frozen.id)) continue;
+  const frozenList = [...readFrozenAcceptanceRequirements(ticket)];
+  const frozenIds = new Set(frozenList.map((f) => f.id));
+  for (const req of input.requiredCriteria ?? []) {
+    const cid = req.id.trim();
+    if (!cid.startsWith("acceptance:") || frozenIds.has(cid)) continue;
+    frozenIds.add(cid);
+    const kind: FrozenAcceptanceRequirement["kind"] = cid === "acceptance:test_evidence" ? "test"
+      : cid === "acceptance:build_evidence" ? "build"
+        : (cid === "acceptance:artifact_evidence" || cid === "acceptance:artifact_readable") ? "artifact"
+          : cid === "acceptance:comparison_evidence" ? "comparison" : "baseline";
+    if (kind !== "baseline") frozenList.push({ id: cid, kind, label: `内置验收项 ${cid}` });
+  }
+  for (const frozen of frozenList) {
     if (deliverableCriterion.result !== "passed") {
       criteria.push(compact({
         id: frozen.id,
@@ -557,8 +575,26 @@ export function evaluateWorkVerification(input: EvaluateWorkVerificationInput): 
 
   for (const req of input.requiredCriteria ?? []) {
     const id = req.id.trim() || "required_criterion";
-    const trustLevel: P.VerificationEvidenceTrust =
-      isGrantCriterionId(id) && req.trustLevel === "authorization_capable" ? "authorization_capable" : "untrusted";
+    if (isReservedBuiltinCriterionId(id)) {
+      const existingIdx = criteria.findIndex((c) => c.id === id);
+      if (existingIdx >= 0) {
+        const cur = criteria[existingIdx]!;
+        if (cur.result === "passed" && req.result && req.result !== "passed") {
+          criteria[existingIdx] = compact({ ...cur, result: req.result, evidenceRefs: [], gap: req.gap ?? `内置验收项 ${id} 未通过（${req.result}）。` });
+        }
+      } else if (id === "acceptance:external_effect") {
+        const extOk = pendingEffects.length === 0 && deliverableCriterion.result === "passed";
+        criteria.push(compact({
+          id, result: extOk ? ("passed" as const) : ("unverifiable" as const),
+          evidenceRefs: extOk ? [ref("criterion", "external_effect"), ...evidenceRefs] : [],
+          trustLevel: "untrusted" as const, gap: extOk ? undefined : (req.gap ?? "外部副作用验收项尚未获得已核实凭据。"),
+        }));
+      } else {
+        criteria.push({ id, result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap: `保留内置验收项 ${id} 严禁由外部报告直接覆盖通过。` });
+      }
+      continue;
+    }
+    const trustLevel: P.VerificationEvidenceTrust = "untrusted";
     const rawRefs = [...(req.evidenceRefs ?? [])];
     const allBound = rawRefs.length > 0 && rawRefs.every((r) =>
       isEvidenceRefBoundToCurrent(r, ticket.id, ticket.runEpoch, planRevision, deliverableRevision),

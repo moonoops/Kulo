@@ -7,8 +7,8 @@ import { EXTERNAL_AGENT_NODE_CAPABILITIES } from "../packages/env/src/external-a
 import * as P from "@kulo/protocol";
 import { ActionConfirmationsDoc } from "../packages/hub/src/action-confirmations.js";
 import { AssistantDoc, createWatchRuleInDoc, setQuietHoursInDoc, situationIdFromKey, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
-import { BackstageBudgetDoc } from "../packages/hub/src/backstage-review.js";
-import { checkBackstageReadyAndAuthorized } from "../packages/hub/src/core/hub-superagent-wiring.js";
+import { BackstageBudgetDoc, observeAssistantConnectorEpochs } from "../packages/hub/src/backstage-review.js";
+import { checkBackstageReadyAndAuthorized, hasExplicitBackstageConfigIntent } from "../packages/hub/src/core/hub-superagent-wiring.js";
 import { DeliveryReceiptDoc } from "../packages/hub/src/delivery-receipts.js";
 import { CONTINUITY_HIGHWATER_FILENAME, GoalConvergenceDoc, readContinuityHighwater, verifyExternalEffectInHub } from "../packages/hub/src/goal-convergence.js";
 import { cancelProactiveDeliveriesForDeletedEventsInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
@@ -422,7 +422,17 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
 
     await hub.harness.commit(async (tx) => {
       const dr = await tx.doc(DeliveryReceiptDoc, "ext-deliv-ok", { action: "lark.append", fingerprint: "fp" });
-      Object.assign(dr, { phase: "complete", ack: { ok: true }, updatedAt: now });
+      Object.assign(dr, {
+        phase: "complete",
+        ack: {
+          ok: true, effectKind: "lark.append", canonicalTarget: "lark:doc-ok", operationDigest: "sha256:op-ok",
+          reservationId: "resv-real-pass-1", goalId: "goal-real-pass", waveId: "w1", stepId: "s1", goalGeneration: 1,
+          topicId: "root", conversationId: rootCid,
+        },
+        updatedAt: now,
+      });
+      const drUnattrib = await tx.doc(DeliveryReceiptDoc, "ext-deliv-unattributed", { action: "lark.append", fingerprint: "fp-u" });
+      Object.assign(drUnattrib, { phase: "complete", ack: { ok: true }, updatedAt: now });
       const ac = await tx.doc(ActionConfirmationsDoc);
       ac.byId["conf-approved"] = { id: "conf-approved", cardId: "card-1", conversationId: rootCid, fingerprint: "fp-1", status: "approved", effect: "confirmed", payload: { kind: "host_action", requestId: "req-host-1" } as never, createdAt: now, updatedAt: now };
       ac.byId["conf-denied"] = { id: "conf-denied", cardId: "card-2", conversationId: rootCid, fingerprint: "fp-2", status: "denied", effect: "none", payload: { kind: "host_action", requestId: "req-host-2" } as never, createdAt: now, updatedAt: now };
@@ -430,6 +440,7 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
       st.tickets["tk-outward"] = { ...mkReadyWorkerTicket("tk-outward", "已发飞书回执", "ok"), outwardActions: [{ kind: "connector_write", label: "lark-post-777", at: now }] };
     }, BG);
     expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ext-deliv-ok"))).status).toBe("applied");
+    expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ext-deliv-unattributed"))).status).toBe("unknown");
     expect((await verifyExternalEffectInHub(hub.harness, mkProbe("conf-approved"))).status).toBe("applied");
     expect((await verifyExternalEffectInHub(hub.harness, mkProbe("conf-denied"))).status).toBe("not_applied");
     expect((await verifyExternalEffectInHub(hub.harness, mkProbe("ticket:tk-outward:connector_write:lark-post-777"))).status).toBe("applied");
@@ -885,5 +896,448 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     } finally {
       await hubOt3.close(BG);
     }
+  });
+
+  it("7. R6 Wiring Astra Counterexamples (R4-03, P2-01..P2-04, P3-02 isSourceLive & R4-18): 23:00 expired once-rule quiet defer, shadow/fee-forbid 403 & 0-call shadow guard & quota rollback, [a,b]->[a]->[a,b] epoch rotation block, atomic reviewTasks/attach_next/supplementary Spark revocation, multi-retry check_back publish without submissionByRequest crash, live connector check, and cardless wait requestId", async () => {
+    expect(hasExplicitBackstageConfigIntent("请将后台审议设置为影子模式，禁止收费", { subconsciousMode: "active", subscriptionConsent: "granted" })).toBe(false);
+    expect(hasExplicitBackstageConfigIntent("请将后台审议设置为影子模式，禁止收费", { subconsciousMode: "active" })).toBe(false);
+    expect(hasExplicitBackstageConfigIntent("请将后台审议设置为影子模式，禁止收费", { subscriptionConsent: "granted" })).toBe(false);
+    expect(hasExplicitBackstageConfigIntent("请将后台审议设置为影子模式，禁止收费", { subconsciousMode: "shadow", subscriptionConsent: "declined" })).toBe(true);
+
+    let llmCalls = 0;
+    let askCardPhase: "card_a" | "cardless_b" | "idle" = "idle";
+    let askTicketId = "";
+    let seenAskResults = 0;
+    const wakeScript = new Map<string, (callIdx: number) => Promise<Record<string, unknown>> | Record<string, unknown>>();
+    const perTitleCalls = new Map<string, number>();
+    let defaultVerdict: Record<string, unknown> = {
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "核验完毕，指标正常可推进。",
+      whyEvidence: "飞书消息核实通过", whyDelivery: "影响下一步操作",
+    };
+
+    const fx = await createHubFixture({
+      prefix: "kulo-r6-wiring-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: async (req) => {
+        const full = JSON.stringify(req);
+        if (full.includes("无会话零工具幕后审议引擎") || full.includes("isolated zero-tool backstage review engine") || full.includes("L1 潜意识整理器")) {
+          llmCalls++;
+          for (const [marker, handler] of wakeScript.entries()) {
+            if (full.includes(marker)) {
+              const idx = (perTitleCalls.get(marker) ?? 0) + 1;
+              perTitleCalls.set(marker, idx);
+              return textTurn(JSON.stringify(await handler(idx)));
+            }
+          }
+          return textTurn(JSON.stringify(defaultVerdict));
+        }
+        if (askCardPhase !== "idle") {
+          const toolsSet = collectContextTools(req);
+          if (!toolsSet.has("kulo_ticket_ask_user")) return toolTurn("tool_search", { query: "kulo_ticket_ask_user", limit: 4 });
+          const results = allToolResults(req, "kulo_ticket_ask_user").slice(seenAskResults);
+          if (results.length === 0) {
+            if (askCardPhase === "card_a") {
+              return toolTurn("kulo_ticket_ask_user", {
+                ticket_id: askTicketId, question: "是否继续第一阶段？",
+                options: [{ id: "stop_a", label: "停止任务", tone: "danger", action: "stop" }],
+                show_card: true,
+              });
+            }
+            return toolTurn("kulo_ticket_ask_user", {
+              ticket_id: askTicketId, question: "第二阶段无卡片口头追问", show_card: false,
+            });
+          }
+          seenAskResults += results.length;
+          askCardPhase = "idle";
+          return textTurn("已发起询问");
+        }
+        return textTurn("OK");
+      },
+    });
+
+    const { hub } = fx;
+    vi.spyOn(hub._rt.models, "checkAuth").mockResolvedValue({ type: "oauth" });
+    const rootCid = Number(hub.rootConversation.id), now0 = Date.now();
+    const emittedNotifs: unknown[] = [];
+    const unsubNotif = hub.subscribe({ onNotification: (n) => emittedNotifs.push(n) });
+    const alertCount = () => emittedNotifs.filter((n) => (n as { kind?: unknown }).kind === "assistant_alert").length;
+    const pubCount = async () => (await hub.rootConversation.entries({ order: "ascending" }, 300, undefined, BG)).items.filter(ContentPublicationEntry.is).length;
+
+    // --- (1) P2-01: `"请将后台审议设置为影子模式，禁止收费"` with `active + granted` throws 403; switching back to `shadow` after cost grant makes 0 model calls! ---
+    const { shadowForbidEid, grantActiveEid, backToShadowEid } = await hub.harness.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] };
+      (await tx.doc(AssistantDoc)).spark = { enabled: true };
+      const mkEntry = (text: string, reqId: string) => tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { kuloContentVersion: 1, text, attachments: [], requestId: reqId, createdAt: now0 },
+        model: [{ role: "user", content: text, timestamp: now0 }],
+      });
+      const e1 = await mkEntry("请将后台审议设置为影子模式，禁止收费", "req-r6-forbid");
+      const e2 = await mkEntry("同意授权付费并开启后台审议主动模式", "req-r6-grant");
+      const e3 = await mkEntry("请将后台审议切回影子模式", "req-r6-shadow");
+      return { shadowForbidEid: Number(e1.id as EntryId), grantActiveEid: Number(e2.id as EntryId), backToShadowEid: Number(e3.id as EntryId) };
+    }, BG);
+
+    await expect(hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: shadowForbidEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now0,
+    })).rejects.toMatchObject({ status: 403 });
+
+    await hub.ambientModel.configure({ mode: "kulo-provider", providerId: "openai", modelId: "test-model" });
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: grantActiveEid,
+      subconsciousMode: "active", subscriptionConsent: "granted", now: now0 + 1,
+    });
+    // Now switch mode back to `shadow` while keeping cost grant + configured `backgroundModel`: MUST make 0 LLM calls!
+    await hub._rt.superagent.handleTool({
+      action: "configure_backstage", conversationId: rootCid, userEntryId: backToShadowEid,
+      subconsciousMode: "shadow", now: now0 + 2,
+    });
+    const callsAtShadow = llmCalls;
+    expect(await hub._rt.superagent.handleKuloBackstageWake({
+      key: "shadow-after-grant", summary: "影子模式禁止调用模型", at: now0 + 3, generation: 1, idempotencyKey: "shadow-after-grant:1",
+    })).toBe(false);
+    expect(await hub._rt.superagent.runQuietSubconsciousPass({ topicId: "root", minQuietGapMs: 0 })).toBeUndefined();
+    hub._rt.superagent.maybeScheduleQuietTending("root");
+    expect(llmCalls).toBe(callsAtShadow);
+
+    // --- (2) P2-04: Claimed one-shot `check_back` fails unauthorized TWICE in `shadow`, reuses generation 1, and once `active` + `deliver` publishes without `Tx.submissionByRequest()` error! ---
+    const cbClaimedGen = await hub.harness.commit(async (tx) => {
+      await createGoalInTx(tx, {
+        id: "goal-r6-p204", topicId: "root", conversationId: rootCid,
+        userWords: "多次未授权重试后发布", assistantDistillation: "多次未授权重试后发布", stopCondition: "完成", deliveryTarget: "root", now: now0 + 10,
+      });
+      const cb = await scheduleCheckBackInTx(tx, {
+        id: "cb-r6-p204", goalId: "goal-r6-p204", topicId: "root", conversationId: rootCid,
+        title: "复查发布", dueAt: now0 + 20_000, stopCondition: "完成", deliveryTarget: "root", now: now0 + 10,
+      });
+      const cl = await claimCheckBackInTx(tx, { id: "cb-r6-p204", expectedGeneration: cb.generation, claimant: "timer", now: now0 + 20_001 });
+      return cl.claimed ? cl.record.generation : 0;
+    }, BG);
+    const cbWakeId = `checkback:cb-r6-p204:${cbClaimedGen}:1`;
+    const cbEv = { key: `checkback:cb-r6-p204:${cbClaimedGen}`, summary: "复查到期请向用户汇报结论", at: now0 + 20_002, generation: 1, idempotencyKey: cbWakeId };
+    expect(await hub._rt.superagent.handleKuloBackstageWake(cbEv)).toBe(false);
+    expect(await hub._rt.superagent.handleKuloBackstageWake(cbEv)).toBe(false);
+    const recsAfter2Fails = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).filter((r) => r.wakeId === cbWakeId);
+    expect(recsAfter2Fails).toHaveLength(1);
+    expect(recsAfter2Fails[0]?.generation).toBe(1);
+
+    await hub.harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+    const pubsBeforeCbPub = await pubCount();
+    defaultVerdict = {
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "单次复查核验通过，所有前置条件均已满足。",
+      whyEvidence: "复查目标状态正常", whyDelivery: "按约定时间主动回报",
+    };
+    expect(await hub._rt.superagent.handleKuloBackstageWake(cbEv)).toBe(true);
+    expect(await pubCount()).toBe(pubsBeforeCbPub + 1);
+
+    // --- (3) R4-03: Quiet hours 23:00-08:00 UTC (`allowWatchRules: true`), trigger at 22:59:30, rule expires at 23:00:00, review returns at 23:01:00 ---
+    const t225930 = Date.UTC(2026, 11, 25, 22, 59, 30);
+    const t230000 = Date.UTC(2026, 11, 25, 23, 0, 0);
+    const t230100 = Date.UTC(2026, 11, 25, 23, 1, 0);
+    const t233000 = Date.UTC(2026, 11, 25, 23, 30, 0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(t225930);
+      let rOnceExp!: P.AssistantWatchRule, rContExp!: P.AssistantWatchRule, rOnceValid!: P.AssistantWatchRule;
+      await hub.harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true });
+        rOnceExp = createWatchRuleInDoc(asst, { label: "一次性23点过期", mode: "once", apps: ["lark"], keywords: ["MARKER_ONCE_EXP"], expiresAt: t230000, targetTopicId: "root" }, t225930);
+        rContExp = createWatchRuleInDoc(asst, { label: "持续23点过期", mode: "continuous", apps: ["lark"], keywords: ["MARKER_CONT_EXP"], expiresAt: t230000, targetTopicId: "root" }, t225930);
+        rOnceValid = createWatchRuleInDoc(asst, { label: "一次性23点半有效", mode: "once", apps: ["lark"], keywords: ["MARKER_ONCE_VALID"], expiresAt: t233000, targetTopicId: "root" }, t225930);
+      }, BG);
+
+      const mkTimedWake = async (marker: string, rule: P.AssistantWatchRule) => {
+        const b = await hub.assistantLedger.ingestBatch("local", {
+          batchId: `b-${marker}`, streamId: "s", sourceEpoch: "ep", driverId: "lark-cli",
+          events: [{ nativeEventId: `ne-${marker}`, eventVersion: "1", appId: "lark:a", appLabel: "飞书", title: marker, body: `${marker} 命中提醒`, occurredAt: t225930 }],
+        }, (s) => s, t225930);
+        const ev = b.inserted[0]!;
+        return {
+          situationId: situationIdFromKey(`sit:${marker}`), situationKey: `sit:${marker}`, title: marker, summary: `${marker} 命中提醒`,
+          matchedRules: [rule], isCritical: false, requested: true, priorUpdatedAt: 0, receiptKeys: [`rk-${marker}`],
+          digest: { id: 30, createdAt: t225930, appId: "lark:a", appLabel: "飞书", category: "work" as const, disposition: "notify_brain" as const, urgency: "normal" as const, digest: marker, eventIds: [ev.id], situationKey: `sit:${marker}` },
+          events: [ev],
+        };
+      };
+
+      for (const m of ["MARKER_ONCE_EXP", "MARKER_CONT_EXP", "MARKER_ONCE_VALID"]) {
+        wakeScript.set(m, async () => {
+          vi.setSystemTime(t230100);
+          return { outcome: "publish_requested", disposition: "deliver", draftText: `${m} 夜间审议完成提醒`, whyEvidence: "命中规则", whyDelivery: "交付" };
+        });
+      }
+
+      const pubs0 = await pubCount(), alerts0 = alertCount();
+      vi.setSystemTime(t225930);
+      const outOnceExp = await hub._rt.superagent.executeCoordinatorWake(await mkTimedWake("MARKER_ONCE_EXP", rOnceExp));
+      expect(outOnceExp.status).toBe("skipped");
+      expect(await pubCount()).toBe(pubs0);
+      expect(alertCount()).toBe(alerts0);
+      const recOnceExp = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:MARKER_ONCE_EXP");
+      expect(recOnceExp?.deliveryStatus).toBe("deferred");
+
+      vi.setSystemTime(t225930);
+      const outContExp = await hub._rt.superagent.executeCoordinatorWake(await mkTimedWake("MARKER_CONT_EXP", rContExp));
+      expect(outContExp.status).toBe("skipped");
+      expect(await pubCount()).toBe(pubs0);
+      expect(alertCount()).toBe(alerts0);
+      const recContExp = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:MARKER_CONT_EXP");
+      expect(recContExp?.reviewOutcome).toBe("cancelled");
+
+      vi.setSystemTime(t225930);
+      const outOnceValid = await hub._rt.superagent.executeCoordinatorWake(await mkTimedWake("MARKER_ONCE_VALID", rOnceValid));
+      expect(outOnceValid.status).toBe("woken");
+      expect(await pubCount()).toBe(pubs0 + 1);
+      expect(alertCount()).toBe(alerts0 + 1);
+      const recOnceValid = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:MARKER_ONCE_VALID");
+      expect(recOnceValid?.deliveryStatus).toBe("published");
+    } finally {
+      vi.useRealTimers();
+    }
+    await hub.harness.commit(async (tx) => {
+      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: false, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+    }, BG);
+
+    // --- (4) P2-02: `fetchAuthorizedEvidence` with omitted `sourceApps` while Lark rotates `[a,b] -> [a] -> [a,b]` during `searchDigests` blocks old `lark:b` digest! ---
+    const bDigestEv = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-rot-larkb", streamId: "s-b", sourceEpoch: "ep-b1", driverId: "lark-cli",
+      events: [{ nativeEventId: "ne-rot-b1", eventVersion: "1", appId: "lark:b", appLabel: "飞书B", title: "B账号机密", body: "旋转前旧账号 B 财报摘要", occurredAt: Date.now() }],
+    }, (s) => s, Date.now());
+    await hub.assistantLedger.recordDigest({
+      createdAt: Date.now(), appId: "lark:b", appLabel: "飞书B", category: "work", disposition: "archive", urgency: "low",
+      situationKey: "sit:rot-b", digest: "旋转前旧账号 B 财报摘要", eventIds: bDigestEv.inserted.map((e) => e.id),
+    }, (s) => s);
+
+    const [asstBeforeRot, stBeforeRot] = await Promise.all([hub.harness.snapshot(AssistantDoc, BG), hub.harness.snapshot(KuloStateDoc, BG)]);
+    observeAssistantConnectorEpochs(hub.harness, asstBeforeRot);
+    const origSearchDigests = hub.assistantLedger.searchDigests.bind(hub.assistantLedger);
+    const searchSpy = vi.spyOn(hub.assistantLedger, "searchDigests").mockImplementation((async (q) => {
+      const rows = await origSearchDigests(q);
+      // Oscillate `[a,b] -> [a] -> [a,b]` mid-query!
+      await hub.harness.commit(async (tx) => { (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a"] }; }, BG);
+      observeAssistantConnectorEpochs(hub.harness, await hub.harness.snapshot(AssistantDoc, BG));
+      await hub.harness.commit(async (tx) => { (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["a", "b"] }; }, BG);
+      observeAssistantConnectorEpochs(hub.harness, await hub.harness.snapshot(AssistantDoc, BG));
+      return rows;
+    }) as typeof hub.assistantLedger.searchDigests);
+
+    const { computeProactiveAuthEpoch } = await import("../packages/hub/src/proactive-delivery.js");
+    const primaryEpochA = computeProactiveAuthEpoch(asstBeforeRot, stBeforeRot, "root", "lark:a");
+    const rotFetchOut = await hub._rt.superagent.backstageHost.fetchAuthorizedEvidence!({
+      topicId: "root", projectId: null, sourceApp: "lark:a", authEpoch: primaryEpochA,
+      query: { query: "财报摘要" }, maxItems: 5,
+    });
+    searchSpy.mockRestore();
+    expect(rotFetchOut.authorized).toBe(false);
+    expect(rotFetchOut.reason).toBe("evidence_source_revoked");
+
+    // --- (5) P2-03 (#4/#1/#2) & P2-01 quota rollback: atomic `reviewTasks` in `admitted`, concurrent `attach_next` A & B isolation, supplementary Spark revocation & `supp_auth:spark` persistence ---
+    const mkSimpleWake = async (marker: string, requested = false) => {
+      const nowW = Date.now();
+      const b = await hub.assistantLedger.ingestBatch("local", {
+        batchId: `b-${marker}`, streamId: "s", sourceEpoch: "ep", driverId: "lark-cli",
+        events: [{ nativeEventId: `ne-${marker}`, eventVersion: "1", appId: "lark:a", appLabel: "飞书A", title: marker, body: `${marker} 内容`, occurredAt: nowW }],
+      }, (s) => s, nowW);
+      const ev = b.inserted[0]!;
+      return {
+        ev,
+        wake: {
+          situationId: situationIdFromKey(`sit:${marker}`), situationKey: `sit:${marker}`, title: marker, summary: `${marker} 内容`,
+          matchedRules: [], isCritical: false, requested, priorUpdatedAt: 0, receiptKeys: [`rk-${marker}`],
+          digest: { id: 40, createdAt: nowW, appId: "lark:a", appLabel: "飞书A", category: "work" as const, disposition: "notify_brain" as const, urgency: "normal" as const, digest: marker, eventIds: [ev.id], situationKey: `sit:${marker}` },
+          events: [ev],
+        },
+      };
+    };
+
+    // Concurrent `attach_next` A & B in same conversation + check (#4) `reviewTasks` already `in_flight` during inference!
+    let sawInFlightReviewTaskBeforeModel = false;
+    let releaseBarrier!: () => void;
+    const bothInFlight = new Promise<void>((r) => { releaseBarrier = r; });
+    let enteredCount = 0;
+    for (const m of ["CONC_ATTACH_A", "CONC_ATTACH_B"]) {
+      wakeScript.set(m, async () => {
+        const bSnap = await hub.harness.snapshot(BackstageBudgetDoc, BG);
+        if (Object.values(bSnap?.reviewTasks ?? {}).some((t) => t.status === "in_flight" && Boolean(t.deliveryRecordKey))) {
+          sawInFlightReviewTaskBeforeModel = true;
+        }
+        enteredCount++;
+        if (enteredCount >= 2) releaseBarrier();
+        await bothInFlight;
+        return { outcome: "prepared", disposition: "attach_next", draftText: `顺带提醒 ${m}`, whyEvidence: "相关", whyDelivery: "下次顺带提" };
+      });
+    }
+    const [concA, concB] = await Promise.all([mkSimpleWake("CONC_ATTACH_A", true), mkSimpleWake("CONC_ATTACH_B", true)]);
+    const [resConcA, resConcB] = await Promise.all([
+      hub._rt.superagent.executeCoordinatorWake(concA.wake),
+      hub._rt.superagent.executeCoordinatorWake(concB.wake),
+    ]);
+    expect([resConcA.status, resConcB.status]).toEqual(["skipped", "skipped"]);
+    expect(sawInFlightReviewTaskBeforeModel).toBe(true);
+
+    const delivAfterConc = await hub.harness.snapshot(ProactiveDeliveryDoc, BG);
+    const recConcA = Object.values(delivAfterConc?.records ?? {}).find((r) => r.situationKey === "sit:CONC_ATTACH_A")!;
+    const recConcB = Object.values(delivAfterConc?.records ?? {}).find((r) => r.situationKey === "sit:CONC_ATTACH_B")!;
+    const attachItems = delivAfterConc?.attachNext?.[String(rootCid)] ?? [];
+    const itemA = attachItems.find((x) => x.summary.includes("CONC_ATTACH_A")) as { deliveryRecordKey?: string; sourceEventIds?: string[] } | undefined;
+    const itemB = attachItems.find((x) => x.summary.includes("CONC_ATTACH_B")) as { deliveryRecordKey?: string; sourceEventIds?: string[] } | undefined;
+    expect(itemA?.deliveryRecordKey).toBe(recConcA.key);
+    expect(itemA?.sourceEventIds).toEqual([concA.ev.id]);
+    expect(itemB?.deliveryRecordKey).toBe(recConcB.key);
+    expect(itemB?.sourceEventIds).toEqual([concB.ev.id]);
+
+    // Deleting ONLY `ev-B` + `cancelProactiveDeliveriesForDeletedEventsInTx` purges B's `attach_next` while A's survives!
+    await hub.assistantLedger.deleteEvents([concB.ev.id]);
+    await hub.harness.commit((tx) => cancelProactiveDeliveriesForDeletedEventsInTx(tx, { eventIds: [concB.ev.id], now: Date.now() }), BG);
+    const attachAfterPurgeB = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext?.[String(rootCid)] ?? [];
+    expect(attachAfterPurgeB.some((x) => x.summary.includes("CONC_ATTACH_A"))).toBe(true);
+    expect(attachAfterPurgeB.some((x) => x.summary.includes("CONC_ATTACH_B"))).toBe(false);
+
+    // Supplementary Spark evidence (`P2-03 #2`):
+    // 1) Surviving Spark stamps `supp_auth:spark` and `supp_obs:spark` on `curRec.sourceEpochs`;
+    // 2) Disabling Spark right after Pass-2 model response (before `pubStage`) cancels with `0` publications & `0` notifications!
+    const sparkEv = await hub.assistantLedger.ingestBatch("local", {
+      batchId: "b-spark-supp", streamId: "s-spark", sourceEpoch: "ep-sp1", driverId: "spark-mail",
+      events: [{ nativeEventId: "ne-spark-1", eventVersion: "1", appId: "spark", appLabel: "Spark", title: "供应商合同", body: "Spark 邮件确认合同附录已签署", occurredAt: Date.now() }],
+    }, (s) => s, Date.now());
+    await hub.assistantLedger.recordDigest({
+      createdAt: Date.now(), appId: "spark", appLabel: "Spark", category: "work", disposition: "archive", urgency: "normal",
+      situationKey: "sit:spark-contract", digest: "Spark 邮件确认合同附录已签署", eventIds: sparkEv.inserted.map((e) => e.id),
+    }, (s) => s);
+
+    wakeScript.set("SUPP_SPARK_SURVIVE", async (idx) => idx === 1
+      ? { outcome: "needs_evidence", disposition: "record", whyEvidence: "查邮件", whyDelivery: "待查", evidenceQuery: { query: "合同附录", sourceApps: ["spark"] } }
+      : { outcome: "publish_requested", disposition: "deliver", draftText: "合同附录已在邮件确认签署。", whyEvidence: "Spark 证实", whyDelivery: "提醒推进" });
+    const suppSurviveWake = await mkSimpleWake("SUPP_SPARK_SURVIVE", true);
+    const outSuppSurvive = await hub._rt.superagent.executeCoordinatorWake(suppSurviveWake.wake);
+    expect(outSuppSurvive.status).toBe("woken");
+    const recSuppSurvive = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:SUPP_SPARK_SURVIVE");
+    expect(recSuppSurvive?.sourceEpochs?.["supp_auth:spark"]).toBeTruthy();
+    expect(recSuppSurvive?.sourceEpochs?.["supp_obs:spark"]).toBeTruthy();
+
+    wakeScript.set("SUPP_SPARK_REVOKED", async (idx) => idx === 1
+      ? { outcome: "needs_evidence", disposition: "record", whyEvidence: "查邮件", whyDelivery: "待查", evidenceQuery: { query: "合同附录", sourceApps: ["spark"] } }
+      : { outcome: "publish_requested", disposition: "deliver", draftText: "不应发布的已禁用邮件摘要。", whyEvidence: "Spark", whyDelivery: "交付" });
+    const origInspectOutgoing = hub.assistantLedger.inspectOutgoingResolution.bind(hub.assistantLedger);
+    const inspectSpy = vi.spyOn(hub.assistantLedger, "inspectOutgoingResolution").mockImplementationOnce((async (arg) => {
+      // Disable Spark AFTER Pass-2 backstage review finishes and RIGHT BEFORE `pubStage` commits!
+      await hub.harness.commit(async (tx) => { (await tx.doc(AssistantDoc)).spark = { enabled: false }; }, BG);
+      observeAssistantConnectorEpochs(hub.harness, await hub.harness.snapshot(AssistantDoc, BG));
+      return origInspectOutgoing(arg);
+    }) as typeof hub.assistantLedger.inspectOutgoingResolution);
+    const pubsBeforeSparkRevoke = await pubCount(), alertsBeforeSparkRevoke = alertCount();
+    const suppRevokedWake = await mkSimpleWake("SUPP_SPARK_REVOKED", false);
+    const outSuppRevoked = await hub._rt.superagent.executeCoordinatorWake(suppRevokedWake.wake);
+    inspectSpy.mockRestore();
+    expect(outSuppRevoked.status).toBe("skipped");
+    expect(await pubCount()).toBe(pubsBeforeSparkRevoke);
+    expect(alertCount()).toBe(alertsBeforeSparkRevoke);
+    const recSuppRevoked = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:SUPP_SPARK_REVOKED");
+    expect(recSuppRevoked?.reviewOutcome).toBe("cancelled");
+    expect(recSuppRevoked?.outcomeReason).toBe("supplementary_evidence_revoked");
+
+    // P2-01 quota confirmation abort (`confirmUnrequestedPublicationQuotaInTx` returning `false`): rolls back `ContentPublicationEntry` (`0` publications)!
+    wakeScript.set("QUOTA_CONFIRM_REJECT", () => ({
+      outcome: "publish_requested", disposition: "deliver",
+      draftText: "配额复核拒绝时必须整体回滚且绝不残留公开条目。",
+      whyEvidence: "非请求提醒", whyDelivery: "配额边界验证",
+    }));
+    const origCommitForQuota = hub.harness.commit.bind(hub.harness);
+    let injectedQuotaDuplicate = false;
+    const quotaCommitSpy = vi.spyOn(hub.harness, "commit").mockImplementation(((fn: Parameters<typeof origCommitForQuota>[0], ctxArg?: Parameters<typeof origCommitForQuota>[1]) => {
+      return origCommitForQuota(async (tx) => {
+        const origAppend = tx.appendEntry.bind(tx);
+        const proxyTx = new Proxy(tx, {
+          get(target, prop) {
+            if (prop === "appendEntry") {
+              return async (...a: Parameters<typeof origAppend>) => {
+                const entry = await origAppend(...a);
+                if (!injectedQuotaDuplicate && a[0] === ContentPublicationEntry) {
+                  injectedQuotaDuplicate = true;
+                  const td = await target.doc(SubconsciousTendingDoc);
+                  td.whyRecords["dup-pub-claim"] = {
+                    candidateKey: "dup-pub-claim", topicId: "root", conversationId: rootCid, track: "requested",
+                    title: "dup", summary: "dup", publicationRef: `pub:${rootCid}:${Number(entry.id)}`,
+                    whyEvidence: "dup", whyDelivery: "dup", coverage: "complete",
+                    deliveryChain: { mode: "active", wouldDisposition: "deliver", finalDisposition: "deliver", suppressed: false, publicationRef: `pub:${rootCid}:${Number(entry.id)}` },
+                    createdAt: Date.now(), updatedAt: Date.now(),
+                  };
+                }
+                return entry;
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+        return fn(proxyTx);
+      }, ctxArg);
+    }) as typeof hub.harness.commit);
+    const pubsBeforeQuotaReject = await pubCount(), alertsBeforeQuotaReject = alertCount();
+    const quotaRejectWake = await mkSimpleWake("QUOTA_CONFIRM_REJECT", false);
+    const outQuotaReject = await hub._rt.superagent.executeCoordinatorWake(quotaRejectWake.wake);
+    quotaCommitSpy.mockRestore();
+    expect(injectedQuotaDuplicate).toBe(true);
+    expect(outQuotaReject.status).toBe("skipped");
+    expect(await pubCount()).toBe(pubsBeforeQuotaReject);
+    expect(alertCount()).toBe(alertsBeforeQuotaReject);
+    const recQuotaReject = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).find((r) => r.situationKey === "sit:QUOTA_CONFIRM_REJECT");
+    expect(recQuotaReject?.outcomeReason).toBe("quota_confirm_rejected");
+    expect(recQuotaReject?.publicationRef).toBeUndefined();
+
+    // --- (6) P3-02 (`isSourceLive` in `hub-assistant-wiring.ts`): unselected `lark:finance` and disabled `spark` rejected by live connector check! ---
+    await hub.harness.commit((tx) => createGoalInTx(tx, {
+      id: "goal-r6-liveness", topicId: "root", conversationId: rootCid,
+      userWords: "实时连接器存活核验", assistantDistillation: "实时连接器存活核验", stopCondition: "完成", deliveryTarget: "root", now: Date.now(),
+    }), BG);
+    // `AssistantDoc.lark.selectedProfiles` is `["a", "b"]` (NOT `"finance"`) and `AssistantDoc.spark.enabled` is `false`!
+    await expect(hub._rt.superagent.handleTool({
+      action: "create_wave_plan", conversationId: rootCid, now: Date.now(), goalId: "goal-r6-liveness",
+      authorizedSources: ["lark:finance"], waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "财务", primarySource: "lark:finance" }] }],
+    })).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(hub._rt.superagent.handleTool({
+      action: "create_wave_plan", conversationId: rootCid, now: Date.now(), goalId: "goal-r6-liveness",
+      authorizedSources: ["spark"], waves: [{ id: "w1", waveSteps: [{ id: "s1", title: "邮件", primarySource: "spark" }] }],
+    })).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // --- (7) R4-18 (`tools-router.ts` `kulo_ticket_ask_user` with `show_card: false`): generates unique `waiting.requestId` so old card A's `directStop` cannot stop wait B! ---
+    askTicketId = "tk-r418-cardless";
+    await hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets[askTicketId] = {
+        id: askTicketId, commandId: "cmd:r418", title: "双阶段询问任务", goal: "验证无卡等待", role: "kulo", status: "waiting",
+        originConversationId: rootCid, envId: "local", workspaceDir: "", workerConversationId: 0, projectRevision: 1, runEpoch: 1,
+        createdAt: Date.now(), updatedAt: Date.now(),
+        delegation: { id: "d:r418", fingerprint: "fp", rootTicketId: askTicketId, mode: "standard", reworkCount: 0, owner: { provider: "kulo" }, executor: { envId: "local", role: "kulo", bindingKey: "local" } },
+      };
+    }, BG);
+
+    askCardPhase = "card_a";
+    await sendAndWait(hub, "先弹决策卡片 A 询问第一阶段");
+    const tkAfterCardA = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[askTicketId];
+    const cardAId = tkAfterCardA?.waiting?.cardId;
+    const reqAId = tkAfterCardA?.waiting?.requestId;
+    expect(cardAId).toBeTruthy();
+    expect(reqAId).toBeTruthy();
+
+    // Ticket enters second wait B with `show_card: false` (same `runEpoch: 1`, card A still pending in `ActionConfirmationsDoc`)!
+    askCardPhase = "cardless_b";
+    await sendAndWait(hub, "进入第二阶段无卡片等待 B");
+    const tkAfterWaitB = (await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[askTicketId];
+    expect(tkAfterWaitB?.waiting?.cardId).toBeUndefined();
+    expect(tkAfterWaitB?.waiting?.requestId).toMatch(/^req-wait-/);
+    expect(tkAfterWaitB?.waiting?.requestId).not.toBe(reqAId);
+
+    // Clicking `stop_a` on old card A MUST be rejected with 409 (`ticket_authority_changed`) and MUST NOT stop `tk-r418-cardless`!
+    const cardA = (await hub.uiCards.get(cardAId!))!;
+    const stopActionId = cardA.actions.find((a) => a.id.includes("stop_a") || a.label.includes("停止"))?.id ?? "opt:stop_a";
+    await expect(hub.submitUiAction({
+      cardId: cardA.cardId, revision: cardA.revision, actionId: stopActionId, values: {}, commandId: "ui-stop-stale-card-a",
+    })).rejects.toMatchObject({ status: 409 });
+    expect((await hub.harness.snapshot(KuloStateDoc, BG))?.tickets[askTicketId]?.status).toBe("waiting");
+
+    unsubNotif();
   });
 });
