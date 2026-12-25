@@ -223,6 +223,8 @@ export interface WakeTurnInspectableRecord {
   submissionId?: number;
   wakeEntryId?: number;
   baselineEntryId?: number;
+  generation?: number;
+  key?: string;
   requestId: string;
   contextOnly?: boolean;
   wakeId?: string;
@@ -264,11 +266,23 @@ export function classifyWakeAssistantEntry(
 }
 
 export function isPublicationAttributedToWake(
-  entry: EntryRecord, rec: { conversationId: number; requestId: string; wakeId?: string }, turnToolCallIds: ReadonlySet<string>,
+  entry: EntryRecord,
+  rec: { conversationId: number; requestId: string; wakeId?: string; key?: string; generation?: number },
+  turnToolCallIds: ReadonlySet<string>,
+  opts?: { allowSharedWakeId?: boolean },
 ): entry is TypedEntry<ContentPublicationData & JsonObject> {
   if (!ContentPublicationEntry.is(entry)) return false;
   const meta = asRecord(entry.data);
-  if (meta?.wakeRequestId === rec.requestId || meta?.requestId === rec.requestId || (rec.wakeId && meta?.wakeId === rec.wakeId)) return true;
+  const pubKey = typeof meta?.deliveryKey === "string" && meta.deliveryKey.trim() ? meta.deliveryKey.trim() : undefined;
+  const pubWakeReq = typeof meta?.wakeRequestId === "string" && meta.wakeRequestId.trim() ? meta.wakeRequestId.trim() : undefined;
+  const pubReq = typeof meta?.requestId === "string" && meta.requestId.trim() ? meta.requestId.trim() : undefined;
+  if (pubKey && rec.key && pubKey !== rec.key) return false;
+  if (pubWakeReq && pubWakeReq !== rec.requestId) return false;
+  if (pubReq && pubReq !== rec.requestId) return false;
+  if (pubKey && rec.key && pubKey === rec.key) return true;
+  if (pubWakeReq === rec.requestId || pubReq === rec.requestId) return true;
+  const allowWakeFallback = opts?.allowSharedWakeId ?? ((rec.generation ?? 1) <= 1);
+  if (allowWakeFallback && rec.wakeId && meta?.wakeId === rec.wakeId) return true;
   const src = entry.data.source;
   return Boolean(src && src.conversationId === rec.conversationId && src.callId && turnToolCallIds.has(src.callId));
 }
@@ -341,10 +355,12 @@ export async function inspectWakeTurnOutcome(
   };
   const conv = await tryRead(() => harness.conversation(rec.conversationId as ConversationId, ctx));
   let wakeEntryId = rec.wakeEntryId, subStatus: string | undefined, subType: string | undefined, subAnswerId: number | undefined, subReason: string | undefined;
+  let hasPositiveGenWake = Boolean(rec.wakeEntryId !== undefined && (rec.baselineEntryId === undefined || rec.wakeEntryId > rec.baselineEntryId || (rec.generation ?? 1) <= 1));
   let acpAnswerEntryId: number | undefined;
   let st = rec.submissionId !== undefined
     ? await tryRead(async () => (await harness.submission(rec.submissionId as SubmissionId, ctx))?.status(ctx))
     : undefined;
+  const fromOwnSubmissionId = Boolean(st);
   if (rec.requestId) {
     const looked = await tryRead(() => harness.commit(async (tx) => {
       const cid = rec.conversationId as ConversationId;
@@ -352,17 +368,29 @@ export async function inspectWakeTurnOutcome(
       const acpSub = await tx.submissionByRequest(cid, `acp:${rec.conversationId}:${rec.requestId}`);
       return { wakeSub, acpEntry: acpSub?.entry != null ? Number(acpSub.entry) : undefined };
     }, ctx));
-    if (!st && looked?.wakeSub) st = looked.wakeSub;
+    if (!st && looked?.wakeSub) {
+      const candEid = looked.wakeSub.entry != null ? Number(looked.wakeSub.entry) : undefined;
+      if (rec.baselineEntryId === undefined || candEid === undefined || candEid > rec.baselineEntryId || (rec.generation ?? 1) <= 1) {
+        st = looked.wakeSub;
+      }
+    }
     acpAnswerEntryId = looked?.acpEntry;
   }
   if (st) {
     subType = st.type; subStatus = st.status;
-    if (st.entry != null) wakeEntryId = Number(st.entry);
+    if (st.entry != null) {
+      wakeEntryId = Number(st.entry);
+      if (fromOwnSubmissionId || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || (rec.generation ?? 1) <= 1) {
+        hasPositiveGenWake = true;
+      }
+    }
     if ("answer" in st && st.answer != null) subAnswerId = Number(st.answer);
     if ("reason" in st && typeof st.reason === "string") subReason = st.reason;
   }
   if (rec.baselineEntryId !== undefined) {
-    if (wakeEntryId !== undefined && wakeEntryId < rec.baselineEntryId) wakeEntryId = undefined;
+    if (wakeEntryId !== undefined && (wakeEntryId < rec.baselineEntryId || (wakeEntryId === rec.baselineEntryId && !hasPositiveGenWake))) {
+      wakeEntryId = undefined;
+    }
     if (subAnswerId !== undefined && subAnswerId <= rec.baselineEntryId) subAnswerId = undefined;
     if (acpAnswerEntryId !== undefined && acpAnswerEntryId <= rec.baselineEntryId) acpAnswerEntryId = undefined;
   }
@@ -375,12 +403,23 @@ export async function inspectWakeTurnOutcome(
       if (!tail) break;
       const match = tail.items.find((e) => {
         if (!CoordinatorEventEntry.is(e)) return false;
-        if (rec.baselineEntryId !== undefined && Number(e.id) < rec.baselineEntryId) return false;
+        const eid = Number(e.id);
         const eReq = asRecord(e.data)?.requestId;
+        const exactReq = Boolean(typeof eReq === "string" && eReq && rec.requestId && eReq === rec.requestId);
+        if (rec.baselineEntryId !== undefined && (exactReq ? eid < rec.baselineEntryId : eid <= rec.baselineEntryId)) return false;
+        if ((rec.generation ?? 1) > 1 && rec.baselineEntryId === undefined && !exactReq) return false;
         if (typeof eReq === "string" && eReq && rec.requestId) return eReq === rec.requestId;
         return Boolean(rec.wakeId && e.data.wakeId === rec.wakeId);
       });
-      if (match) { wakeEntryId = Number(match.id); wakeLookupExhausted = true; break; }
+      if (match) {
+        wakeEntryId = Number(match.id);
+        const mReq = asRecord(match.data)?.requestId;
+        if ((typeof mReq === "string" && mReq && mReq === rec.requestId) || rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId) {
+          hasPositiveGenWake = true;
+        }
+        wakeLookupExhausted = true;
+        break;
+      }
       if (!tail.next) { wakeLookupExhausted = true; break; }
       tCur = tail.next;
     }
@@ -392,6 +431,10 @@ export async function inspectWakeTurnOutcome(
     wakeEntryId !== undefined ? wakeEntryId + 1 : 0,
     rec.baselineEntryId !== undefined ? rec.baselineEntryId + 1 : 0,
   ) || undefined;
+
+  const allowSharedWakeId = Boolean(
+    (rec.generation ?? 1) <= 1 || (wakeEntryId !== undefined && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)),
+  );
 
   const findAttributedPubBetween = async (minId: number | undefined, maxId: number): Promise<{ pubRef?: string; exhausted: boolean }> => {
     if (!conv) return { exhausted: false };
@@ -411,7 +454,7 @@ export async function inspectWakeTurnOutcome(
         if (AssistantEntry.is(entry) && (typeof entryWakeReq !== "string" || entryWakeReq === rec.requestId)) {
           for (const tcId of collectAssistantToolCallIds(entry)) nearToolIds.add(tcId);
         }
-        if (isPublicationAttributedToWake(entry, rec, nearToolIds)
+        if (isPublicationAttributedToWake(entry, rec, nearToolIds, { allowSharedWakeId })
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
           return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
         }
@@ -435,7 +478,7 @@ export async function inspectWakeTurnOutcome(
         if (rec.baselineEntryId !== undefined && Number(entry.id) <= rec.baselineEntryId) continue;
         if (Number(entry.id) === maxId) return { exhausted: true };
         for (const tcId of collectAssistantToolCallIds(entry)) toolCallIds.add(tcId);
-        if (isPublicationAttributedToWake(entry, rec, toolCallIds)
+        if (isPublicationAttributedToWake(entry, rec, toolCallIds, { allowSharedWakeId })
             && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
           return { pubRef: publicationRef(rec.conversationId, Number(entry.id)), exhausted: true };
         }
@@ -507,7 +550,7 @@ export async function inspectWakeTurnOutcome(
           continue;
         }
         if (ContentPublicationEntry.is(entry)) {
-          if (isPublicationAttributedToWake(entry, rec, boundToolCallIds)
+          if (isPublicationAttributedToWake(entry, rec, boundToolCallIds, { allowSharedWakeId })
               && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
             boundPubRef ??= publicationRef(rec.conversationId, Number(entry.id));
           }
@@ -524,7 +567,8 @@ export async function inspectWakeTurnOutcome(
       return { kind: "published", reason: "content_published", publicationRef: boundPubRef, wakeEntryId };
     }
 
-    if (!readFailed && !rec.contextOnly && wakeEntryId !== undefined && startId !== undefined) {
+    if (!readFailed && !rec.contextOnly && wakeEntryId !== undefined && startId !== undefined
+        && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)) {
       try {
         const turnToolCallIds = new Set<string>();
         let turnCursor: Cursor | undefined;
@@ -544,7 +588,7 @@ export async function inspectWakeTurnOutcome(
               continue;
             }
             if (ContentPublicationEntry.is(entry)) {
-              if (isPublicationAttributedToWake(entry, rec, turnToolCallIds)
+              if (isPublicationAttributedToWake(entry, rec, turnToolCallIds, { allowSharedWakeId })
                   && summarizeContentPublicationData(entry.data, { conversationId: rec.conversationId, entryId: Number(entry.id) })) {
                 return { kind: "published", reason: "content_published", publicationRef: publicationRef(rec.conversationId, Number(entry.id)), wakeEntryId };
               }

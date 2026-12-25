@@ -95,11 +95,8 @@ export function isMaintenanceRecordDigested(doc: Readonly<WorkHandoffDurableStat
   return Boolean(key && Array.isArray(doc?.maintenanceLog) && doc.maintenanceLog.some((e) => e.key === key));
 }
 
-export function normalizeWorkTargetKey(
-  targetKey: string, kind: "ticket" | "goal" | "topic",
-): { strippedId: string; canonicalKey: string } {
-  const trimmed = targetKey.trim();
-  const strippedId = trimmed.replace(/^(?:ticket|goal|topic):/, "");
+export function normalizeWorkTargetKey(targetKey: string, kind: "ticket" | "goal" | "topic"): { strippedId: string; canonicalKey: string } {
+  const strippedId = targetKey.trim().replace(/^(?:ticket|goal|topic):/, "");
   return { strippedId, canonicalKey: `${kind}:${strippedId}` };
 }
 
@@ -109,58 +106,72 @@ export function lookupGrantAlias(
   if (!targetKey) return undefined;
   if (doc.grants[targetKey]) return { key: targetKey, grant: doc.grants[targetKey]! };
   const stripped = targetKey.replace(/^(?:ticket|goal|topic):/, "");
-  const inferredKind = kind ?? (
-    targetKey.startsWith("goal:") ? "goal"
-      : targetKey.startsWith("ticket:") ? "ticket"
-        : targetKey.startsWith("topic:") ? "topic" : undefined
-  );
+  const inferredKind = kind ?? (targetKey.startsWith("goal:") ? "goal" : targetKey.startsWith("ticket:") ? "ticket" : targetKey.startsWith("topic:") ? "topic" : undefined);
   for (const cand of [inferredKind ? `${inferredKind}:${stripped}` : "", stripped]) {
-    if (cand && doc.grants[cand] && (!inferredKind || doc.grants[cand]!.kind === inferredKind)) {
-      return { key: cand, grant: doc.grants[cand]! };
-    }
+    if (cand && doc.grants[cand] && (!inferredKind || doc.grants[cand]!.kind === inferredKind)) return { key: cand, grant: doc.grants[cand]! };
   }
   return undefined;
 }
 
-export function isSelfOwnerTransferredGrant(g: Readonly<WorkAuthorityGrant> | undefined): boolean {
-  return Boolean(g && (g.ownerSource !== undefined ? g.ownerSource === "self" : g.ownerTransferred === true));
+export function hasDirectOwnerTransferReceipt(
+  doc: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">> | undefined, g: Readonly<WorkAuthorityGrant>,
+): boolean {
+  const normKey = normalizeWorkTargetKey(g.targetKey, g.kind).canonicalKey;
+  return Object.values(doc?.transferReceipts ?? {}).some(
+    (r) => Boolean(r && normalizeWorkTargetKey(r.normalizedTargetKey, g.kind).canonicalKey === normKey && r.mode === "owner" && r.targetAgentId === g.ownerId),
+  );
 }
 
-export function findTicketWorkGrant(
-  doc: Readonly<WorkHandoffDurableState>, ticket: Readonly<P.TicketRecord>,
-): WorkAuthorityGrant | undefined {
+export function isSelfOwnerTransferredGrant(
+  g: Readonly<WorkAuthorityGrant> | undefined, doc?: Readonly<Pick<WorkHandoffDurableState, "transferReceipts">>,
+): boolean {
+  if (!g) return false;
+  if (g.kind === "topic") return Boolean(g.ownerTransferred);
+  if (g.ownerSource !== undefined) return g.ownerSource === "self";
+  return Boolean(g.ownerTransferred && hasDirectOwnerTransferReceipt(doc, g));
+}
+
+export function isWorkGrantLiveInDocs(
+  doc: Readonly<WorkHandoffDurableState>, state: Readonly<KuloDurableState>,
+  asstDoc: Readonly<Pick<AssistantDurableState, "providerEpochs">> | undefined, g: Readonly<WorkAuthorityGrant> | undefined,
+): boolean {
+  if (!g || !g.authEpoch.startsWith("wa1:") || g.authEpoch !== computeWorkTargetAuthEpoch(state, asstDoc, g)) return false;
+  if (g.kind !== "topic" && (g.ownerSource === "topic" || (g.ownerSource === undefined && g.ownerTransferred === true)) && !isSelfOwnerTransferredGrant(g, doc)) {
+    const tid = g.topicId || "root", parent = lookupGrantAlias(doc, tid, "topic")?.grant;
+    if (parent) {
+      if (!parent.authEpoch.startsWith("wa1:") || parent.authEpoch !== computeWorkTargetAuthEpoch(state, asstDoc, parent)) return false;
+      return g.ownerId === parent.ownerId;
+    }
+    const nativeOwner = tid === "root" ? "kulo" : directMemberOfTopic(state, tid);
+    return Boolean(nativeOwner && g.ownerId === nativeOwner);
+  }
+  return true;
+}
+
+export function findTicketWorkGrant(doc: Readonly<WorkHandoffDurableState>, ticket: Readonly<P.TicketRecord>): WorkAuthorityGrant | undefined {
   const ticketGrant = doc.grants[ticket.id] ?? doc.grants[`ticket:${ticket.id}`];
   const topicGrant = ticket.originTopicId ? (doc.grants[ticket.originTopicId] ?? doc.grants[`topic:${ticket.originTopicId}`]) : undefined;
-  if (ticketGrant && topicGrant && !isSelfOwnerTransferredGrant(ticketGrant) && topicGrant.ownerTransferred) {
-    if (!ticketGrant.ownerTransferred || ticketGrant.ownerId !== topicGrant.ownerId) return topicGrant;
+  if (ticketGrant && !isSelfOwnerTransferredGrant(ticketGrant, doc)) {
+    if (topicGrant && topicGrant.ownerTransferred && (!ticketGrant.ownerTransferred || ticketGrant.ownerId !== topicGrant.ownerId)) return topicGrant;
+    if (ticketGrant.ownerTransferred && (!topicGrant || !topicGrant.ownerTransferred || topicGrant.ownerId !== ticketGrant.ownerId)) {
+      return { ...ticketGrant, ownerSource: "topic", authEpoch: "wa1:invalid_inherited_owner" };
+    }
   }
   return ticketGrant ?? topicGrant;
 }
 
-export function resolveAgentActiveConversation(
-  state: Readonly<KuloDurableState> | undefined, agentId: string,
-): { topicId: string; conversationId: number } | undefined {
+export function resolveAgentActiveConversation(state: Readonly<KuloDurableState> | undefined, agentId: string): { topicId: string; conversationId: number } | undefined {
   if (agentId === "kulo") {
     const root = state?.topics?.root;
-    if (!root || root.deletedAt !== undefined || root.archived) return undefined;
-    return { topicId: "root", conversationId: root.conversationId };
+    return root && root.deletedAt === undefined && !root.archived ? { topicId: "root", conversationId: root.conversationId } : undefined;
   }
-  const agent = state?.workspaceAgents?.[agentId];
-  if (!agent || agent.enabled === false || !agent.topicId) return undefined;
-  const tp = state.topics?.[agent.topicId];
-  if (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot) return undefined;
-  return { topicId: tp.id, conversationId: tp.conversationId };
+  const agent = state?.workspaceAgents?.[agentId], tp = agent && agent.enabled !== false && agent.topicId ? state?.topics?.[agent.topicId] : undefined;
+  return tp && tp.deletedAt === undefined && !tp.archived && !tp.archivedFromRoot ? { topicId: tp.id, conversationId: tp.conversationId } : undefined;
 }
 
-function isOwnerTransferredTicketGrant(
-  state: Readonly<KuloDurableState>,
-  ticket: Readonly<P.TicketRecord>,
-  grant: Readonly<WorkAuthorityGrant>,
-): boolean {
+function isOwnerTransferredTicketGrant(state: Readonly<KuloDurableState>, ticket: Readonly<P.TicketRecord>, grant: Readonly<WorkAuthorityGrant>): boolean {
   if (grant.ownerTransferred !== undefined) return grant.ownerTransferred;
-  const origTid = ticket.originTopicId
-    ?? (ticket.originConversationId !== undefined ? state.conversationToTopic?.[String(ticket.originConversationId)] : undefined)
-    ?? "root";
+  const origTid = ticket.originTopicId ?? (ticket.originConversationId !== undefined ? state.conversationToTopic?.[String(ticket.originConversationId)] : undefined) ?? "root";
   const origDirect = origTid === "root" ? "kulo" : directMemberOfTopic(state, origTid);
   return grant.generation > 1 || (origDirect !== undefined && grant.ownerId !== origDirect);
 }
@@ -172,12 +183,11 @@ export async function resolveTicketControlConversationInTx(
   ensureWorkHandoffState(handoffDoc);
   const grant = findTicketWorkGrant(handoffDoc, ticket);
   if (!grant) return { effectiveConversationId: ticket.originConversationId, transferredOwner: false, grantValid: false };
-  const grantValid = Boolean(grant.authEpoch.startsWith("wa1:") && grant.authEpoch === computeWorkTargetAuthEpoch(state, asstDoc, grant));
+  const grantValid = isWorkGrantLiveInDocs(handoffDoc, state, asstDoc, grant);
   const ownerTransferred = isOwnerTransferredTicketGrant(state, ticket, grant);
   if (!ownerTransferred) return { effectiveConversationId: ticket.originConversationId, transferredOwner: false, grant, grantValid };
   if (!grantValid) return { effectiveConversationId: undefined, transferredOwner: true, grant, grantValid: false };
-  const ownerConv = resolveAgentActiveConversation(state, grant.ownerId);
-  return { effectiveConversationId: ownerConv?.conversationId, transferredOwner: true, grant, grantValid: true };
+  return { effectiveConversationId: resolveAgentActiveConversation(state, grant.ownerId)?.conversationId, transferredOwner: true, grant, grantValid: true };
 }
 
 export function pruneTransferReceiptsInDoc(doc: WorkHandoffDurableState): void {
@@ -299,8 +309,7 @@ export function validateAndVoidPendingWakeInDocs(
     const g = lookupGrantAlias(doc, guard.targetKey, guard.targetKind)?.grant;
     const goal = resolveGoalInContinuityDoc(cont, guard.targetKey);
     if (g && ((g.ownerId !== guard.ownerId && !g.supervisors.includes(guard.ownerId))
-        || (guard.authEpoch && g.authEpoch !== guard.authEpoch)
-        || g.authEpoch !== computeWorkTargetAuthEpoch(st, asst, g))) return voidWake("stale_goal_generation");
+        || (guard.authEpoch && g.authEpoch !== guard.authEpoch) || !isWorkGrantLiveInDocs(doc, st, asst, g))) return voidWake("stale_goal_generation");
     if (goal) {
       const liveGoalEpoch = computeWorkTargetAuthEpoch(st, asst, {
         targetKey: g?.targetKey ?? `goal:${goal.id}`, topicId: g?.topicId ?? goal.topicId,
@@ -366,83 +375,55 @@ function formatTimeShort(ts?: number): string {
 }
 
 export interface DeferredMailboxLiveContext {
-  state?: Readonly<KuloDurableState>;
-  assistantDoc?: Readonly<Pick<AssistantDurableState, "providerEpochs">>;
-  continuityDoc?: Readonly<WorkContinuityDurableState>;
+  state?: Readonly<KuloDurableState>; assistantDoc?: Readonly<Pick<AssistantDurableState, "providerEpochs">>; continuityDoc?: Readonly<WorkContinuityDurableState>;
 }
 
 export function selectPendingDeferredMailbox(
-  doc: Readonly<WorkHandoffDurableState> | undefined,
-  conversationId: number,
-  currentProjectScope: string | null | undefined,
-  redact: (t: string) => string,
-  targetAgentId?: string,
-  live?: DeferredMailboxLiveContext,
+  doc: Readonly<WorkHandoffDurableState> | undefined, conversationId: number, currentProjectScope: string | null | undefined,
+  redact: (t: string) => string, targetAgentId?: string, live?: DeferredMailboxLiveContext,
 ): { ids: string[]; tokens: DeferredMailboxConsumeToken[]; items: DeferredMailboxItem[]; block: string } {
   const list = doc?.deferredMailbox?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], items: [], block: "" };
-  const expectedScope = currentProjectScope ?? null;
-  const effectiveTarget = targetAgentId?.trim() || "kulo";
-  if (live?.state && Object.keys(live.state.topics ?? {}).length > 0) {
-    const mappedTid = live.state.conversationToTopic?.[String(conversationId)]
-      ?? (isActiveRootConversation(conversationId, live.state) ? "root" : undefined);
-    const tp = mappedTid ? live.state.topics?.[mappedTid] : undefined;
-    if (!mappedTid || !tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== Number(conversationId)) {
+  const expectedScope = currentProjectScope ?? null, effectiveTarget = targetAgentId?.trim() || "kulo";
+  const hasTopics = Boolean(live?.state && Object.keys(live.state.topics ?? {}).length > 0);
+  const expectedMappedTid = hasTopics
+    ? (live!.state!.conversationToTopic?.[String(conversationId)] ?? (isActiveRootConversation(conversationId, live!.state) ? "root" : undefined))
+    : undefined;
+  if (hasTopics) {
+    const tp = expectedMappedTid ? live!.state!.topics?.[expectedMappedTid] : undefined;
+    if (!expectedMappedTid || !tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== Number(conversationId)) {
       return { ids: [], tokens: [], items: [], block: "" };
     }
-    if (effectiveTarget !== "kulo") {
-      if (mappedTid === "root" || isActiveRootConversation(conversationId, live.state)) return { ids: [], tokens: [], items: [], block: "" };
-      if (live.state.workspaceAgents?.[effectiveTarget]?.enabled === false) return { ids: [], tokens: [], items: [], block: "" };
-      if (tp.collaboration && !tp.collaboration.members.includes(effectiveTarget)) return { ids: [], tokens: [], items: [], block: "" };
+    if (effectiveTarget !== "kulo" && (expectedMappedTid === "root" || isActiveRootConversation(conversationId, live!.state)
+        || live!.state!.workspaceAgents?.[effectiveTarget]?.enabled === false || (tp.collaboration && !tp.collaboration.members.includes(effectiveTarget)))) {
+      return { ids: [], tokens: [], items: [], block: "" };
     }
   }
-  const expectedMappedTid = live?.state && Object.keys(live.state.topics ?? {}).length > 0
-    ? (live.state.conversationToTopic?.[String(conversationId)] ?? (isActiveRootConversation(conversationId, live.state) ? "root" : undefined))
-    : undefined;
   const matching = list.filter((item) => {
-    if (Number(item.conversationId) !== Number(conversationId)) return false;
-    if (expectedMappedTid !== undefined && item.topicId !== expectedMappedTid) return false;
+    if (Number(item.conversationId) !== Number(conversationId) || (expectedMappedTid !== undefined && item.topicId !== expectedMappedTid)) return false;
     if ((item.projectScope ?? null) !== expectedScope || item.targetAgentId !== effectiveTarget) return false;
-    const g = doc
-      ? ((item.targetKey ? lookupGrantAlias(doc, item.targetKey)?.grant : undefined)
-        ?? lookupGrantAlias(doc, item.topicId, "topic")?.grant)
-      : undefined;
+    const g = doc ? ((item.targetKey ? lookupGrantAlias(doc, item.targetKey)?.grant : undefined) ?? lookupGrantAlias(doc, item.topicId, "topic")?.grant) : undefined;
     if (g) {
       if (g.ownerId !== effectiveTarget && !g.supervisors.includes(effectiveTarget)) return false;
-      if (item.generation !== undefined && item.generation > 0 && g.generation !== item.generation) return false;
-      if (item.authEpoch && g.authEpoch !== item.authEpoch) return false;
-      if (live?.state && (!g.authEpoch.startsWith("wa1:") || g.authEpoch !== computeWorkTargetAuthEpoch(live.state, live.assistantDoc, g))) {
-        return false;
-      }
+      if ((item.generation !== undefined && item.generation > 0 && g.generation !== item.generation) || (item.authEpoch && g.authEpoch !== item.authEpoch)) return false;
+      if (live?.state && !isWorkGrantLiveInDocs(doc!, live.state, live.assistantDoc, g)) return false;
     }
     if (live?.continuityDoc && item.targetKey) {
       const goal = resolveGoalInContinuityDoc(live.continuityDoc as WorkContinuityDurableState, item.targetKey);
       if (goal) {
-        if (goal.status === "cancelled") return false;
-        if (goal.owner !== effectiveTarget && !goal.supervisors.includes(effectiveTarget)) return false;
-        if (item.generation !== undefined && item.generation > 0 && goal.generation !== item.generation) return false;
-        if (item.authEpoch && goal.authEpoch !== item.authEpoch) return false;
-        if (live.state && !g) {
-          const liveGoalEpoch = computeWorkTargetAuthEpoch(live.state, live.assistantDoc, {
-            targetKey: `goal:${goal.id}`, topicId: goal.topicId, projectId: goal.projectId,
-            ownerId: goal.owner, supervisors: goal.supervisors, generation: goal.generation,
-          });
-          if (goal.authEpoch !== liveGoalEpoch) return false;
-        }
+        if (goal.status === "cancelled" || (goal.owner !== effectiveTarget && !goal.supervisors.includes(effectiveTarget))) return false;
+        if ((item.generation !== undefined && item.generation > 0 && goal.generation !== item.generation) || (item.authEpoch && goal.authEpoch !== item.authEpoch)) return false;
+        if (live.state && !g && goal.authEpoch !== computeWorkTargetAuthEpoch(live.state, live.assistantDoc, {
+          targetKey: `goal:${goal.id}`, topicId: goal.topicId, projectId: goal.projectId, ownerId: goal.owner, supervisors: goal.supervisors, generation: goal.generation,
+        })) return false;
       }
     }
     return true;
   });
   if (!matching.length) return { ids: [], tokens: [], items: [], block: "" };
-  const lines = matching.map((item) => {
-    const sender = P.redactSensitiveText(redact(item.fromAgentId)).trim() || "peer";
-    const body = P.redactSecrets(P.redactSensitiveText(redact(item.summary))).trim();
-    return `- [${formatTimeShort(item.createdAt)} | from=${sender}] ${body}`;
-  });
+  const lines = matching.map((item) => `- [${formatTimeShort(item.createdAt)} | from=${P.redactSensitiveText(redact(item.fromAgentId)).trim() || "peer"}] ${P.redactSecrets(P.redactSensitiveText(redact(item.summary))).trim()}`);
   return {
-    ids: matching.map((m) => m.id),
-    tokens: matching.map((m) => ({ id: m.id, revision: m.revision, projectScope: m.projectScope ?? null })),
-    items: matching,
+    ids: matching.map((m) => m.id), tokens: matching.map((m) => ({ id: m.id, revision: m.revision, projectScope: m.projectScope ?? null })), items: matching,
     block: `<kulo_deferred_updates>\n以下为成员间暂存的异步状态同步（仅在相关时自然参考，严禁就收到本同步反向发送回执或触发回执乒乓，勿复述内部标记）：\n${lines.join("\n")}\n</kulo_deferred_updates>`,
   };
 }
@@ -755,19 +736,17 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   }
 
   const prevMatch = lookupGrantAlias(doc, input.targetKey, input.kind), prev = prevMatch?.grant;
-  const hasSelfOwner = isSelfOwnerTransferredGrant(prev);
+  const hasSelfOwner = isSelfOwnerTransferredGrant(prev, doc);
   const parentTopicGrant = input.kind !== "topic" ? lookupGrantAlias(doc, authTopicId, "topic")?.grant : undefined;
   const parentDirect = authTopicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, authTopicId);
   const parentOwnerTransferred = Boolean(
     parentTopicGrant && (parentTopicGrant.ownerTransferred === true
       || (parentTopicGrant.ownerTransferred === undefined && (parentTopicGrant.generation > 1
-        || (parentDirect !== undefined && parentTopicGrant.ownerId !== parentDirect)
-        || (authTopicId === "root" && parentTopicGrant.ownerId !== "kulo")))),
+        || (parentDirect !== undefined && parentTopicGrant.ownerId !== parentDirect) || (authTopicId === "root" && parentTopicGrant.ownerId !== "kulo")))),
   );
-  const isGrantLive = (g: Readonly<WorkAuthorityGrant> | undefined): boolean => Boolean(
-    g && g.authEpoch.startsWith("wa1:") && g.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, g),
-  );
-  const prevValid = isGrantLive(prev), parentValid = isGrantLive(parentTopicGrant);
+  const prevEpochLive = Boolean(prev && prev.authEpoch.startsWith("wa1:") && prev.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, prev));
+  const parentValid = isWorkGrantLiveInDocs(doc, stateDoc, asstDoc, parentTopicGrant);
+  const prevValid = prevEpochLive && (hasSelfOwner || !prev?.ownerTransferred || Boolean(parentTopicGrant && parentOwnerTransferred && parentValid));
 
   if (input.mode === "supervisor") {
     if (prev && !prevValid) {
@@ -778,9 +757,8 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     }
     if (!prev && !parentOwnerTransferred && existingGoal) {
       const liveGoalEpoch = computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
-        targetKey: `goal:${existingGoal.id}`, topicId: existingGoal.topicId,
-        projectId: existingGoal.projectId, ownerId: existingGoal.owner,
-        supervisors: existingGoal.supervisors, generation: existingGoal.generation,
+        targetKey: `goal:${existingGoal.id}`, topicId: existingGoal.topicId, projectId: existingGoal.projectId,
+        ownerId: existingGoal.owner, supervisors: existingGoal.supervisors, generation: existingGoal.generation,
       });
       if (existingGoal.authEpoch !== liveGoalEpoch) {
         throw new KuloHttpError(409, "stale_owner_grant", "当前 Goal 负责人的授权指纹已失效，禁止借新增 supervisor 复活失效负责人，请先重新确认负责人。");
@@ -795,23 +773,20 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
     ? [...new Set([...(prev?.supervisors ?? []), ...(existingGoal?.supervisors ?? []), ...inheritedParent.supervisors])].filter((s) => s && s !== effSeedOwner)
     : (prev?.supervisors ?? (existingGoal ? [...existingGoal.supervisors] : undefined));
   const effSeedGen = inheritedParent
-    ? ((existingGoal && existingGoal.owner !== effSeedOwner)
-        ? Math.max(prev?.generation ?? 0, existingGoal.generation + 1, inheritedParent.generation)
-        : (prev && prev.ownerId !== effSeedOwner)
-          ? Math.max((prev.generation ?? 0) + 1, inheritedParent.generation)
+    ? ((existingGoal && existingGoal.owner !== effSeedOwner) ? Math.max(prev?.generation ?? 0, existingGoal.generation + 1, inheritedParent.generation)
+        : (prev && prev.ownerId !== effSeedOwner) ? Math.max((prev.generation ?? 0) + 1, inheritedParent.generation)
           : Math.max(prev?.generation ?? 0, existingGoal?.generation ?? 0, inheritedParent.generation, 1))
     : (Math.max(prev?.generation ?? 0, existingGoal?.generation ?? 0) || undefined);
   const seedTargetKey = prev?.targetKey ?? input.targetKey, seedTopicId = prev?.topicId ?? authTopicId;
   const seedProjId = prev?.projectId !== undefined ? prev.projectId : authProjectId;
   const seedGrant: Partial<WorkAuthorityGrant> | undefined = prev || existingGoal || inheritedParent ? {
-    ...(prev ?? {}),
-    targetKey: seedTargetKey, kind: prev?.kind ?? input.kind, topicId: seedTopicId, projectId: seedProjId,
+    ...(prev ?? {}), targetKey: seedTargetKey, kind: prev?.kind ?? input.kind, topicId: seedTopicId, projectId: seedProjId,
     ownerId: effSeedOwner, supervisors: effSeedSups, generation: effSeedGen, revision: prev?.revision,
     authEpoch: inheritedParent
       ? computeWorkTargetAuthEpoch(stateDoc, asstDoc, { targetKey: seedTargetKey, topicId: seedTopicId, projectId: seedProjId, ownerId: effSeedOwner, supervisors: effSeedSups, generation: effSeedGen ?? 1 })
       : prev?.authEpoch,
     ownerTransferred: inheritedParent ? true : prev?.ownerTransferred,
-    ownerSource: inheritedParent ? "topic" : prev?.ownerSource,
+    ownerSource: inheritedParent ? "topic" : (hasSelfOwner ? "self" : prev?.ownerSource),
     ownerGrantRevision: inheritedParent ? inheritedParent.revision : prev?.ownerGrantRevision,
   } : undefined;
 
@@ -848,15 +823,13 @@ export async function transferWorkAuthorityInTx(tx: Tx, input: TransferWorkAutho
   const cascaded: Array<[string, WorkAuthorityGrant]> = [];
   if (next.kind === "topic" && input.mode === "owner") {
     for (const [gk, cg] of Object.entries(doc.grants)) {
-      if (!cg || cg.kind === "topic" || cg.topicId !== authTopicId || isSelfOwnerTransferredGrant(cg)) continue;
+      if (!cg || cg.kind === "topic" || cg.topicId !== authTopicId || isSelfOwnerTransferredGrant(cg, doc)) continue;
       const cGoal = cg.kind === "goal" ? resolveGoalInContinuityDoc(continuityDoc, cg.targetKey) : undefined;
       const gHighGen = cGoal ? (continuityDoc.goalGenerationHighWater?.[cGoal.id] ?? 0) : 0;
       const gHighRev = cGoal ? Math.max(cGoal.lastGrantRevision ?? 0, continuityDoc.goalGrantRevisionHighWater?.[cGoal.id] ?? 0) : 0;
       const cSups = cg.supervisors.filter((s) => s && s !== next.ownerId);
       const cGen = cGoal
-        ? (cGoal.owner !== next.ownerId
-            ? Math.max(cg.generation + 1, cGoal.generation + 1, gHighGen + 1, next.generation)
-            : Math.max(cg.generation, cGoal.generation, gHighGen, next.generation))
+        ? (cGoal.owner !== next.ownerId ? Math.max(cg.generation + 1, cGoal.generation + 1, gHighGen + 1, next.generation) : Math.max(cg.generation, cGoal.generation, gHighGen, next.generation))
         : (cg.ownerId !== next.ownerId ? Math.max(cg.generation + 1, next.generation) : Math.max(cg.generation, next.generation));
       const cRev = (nextGrantRevision = Math.max(nextGrantRevision, gHighRev) + 1);
       const updatedChild: WorkAuthorityGrant = {

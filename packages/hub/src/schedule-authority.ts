@@ -425,7 +425,41 @@ const GENERIC_TITLE_STOPWORDS = new Set([
   "测试", "进行", "工作", "处理", "负责", "接手", "接管", "跟进", "监督", "这个", "那个",
 ]);
 
-function extractTargetPhraseHits(cleanText: string, targets: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] {
+const DEICTIC_WORK_RE = /(?:这个|这张|该|此|当前|目前|手头(?:这个|的)?|刚才(?:那个|这个)?|上面(?:那个|这个)?)\s*(?:任务|工单|目标|工作|事项)|\b(?:this|current|the\s+current|that\s+recent)\s+(?:ticket|task|goal)\b/iu;
+
+export function hasUnconflictedDeicticTransferRef(
+  rawText: string,
+  opts?: { agentAliases?: readonly string[]; namedOwnerAliases?: readonly string[] },
+): boolean {
+  const clean = rawText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/(?:^|\n)\s*>[^\n]*/g, " ")
+    .replace(/[“「『"][^”」』"]*[”」』"]/g, " UNMATCHED_QUOTED_TOPIC ")
+    .trim();
+  if (!clean || clean.includes("UNMATCHED_QUOTED_TOPIC")) return false;
+  const ownerAliases = (opts?.namedOwnerAliases ?? []).map((a) => a.trim()).filter(Boolean);
+  const ownerPossessiveRe = ownerAliases.length
+    ? new RegExp(`(?:${ownerAliases.map(escRe).join("|")})\\s*(?:的\\s*(?:这个|这张|当前|目前|那个)?\\s*(?:任务|工单|目标|工作|事项)|'s\\s+(?:current\\s+)?(?:ticket|task|goal))`, "iu")
+    : null;
+  if (!DEICTIC_WORK_RE.test(clean) && !(ownerPossessiveRe && ownerPossessiveRe.test(clean))) return false;
+  let rest = clean;
+  if (ownerPossessiveRe) rest = rest.replace(new RegExp(ownerPossessiveRe.source, "giu"), " ");
+  rest = rest.replace(new RegExp(DEICTIC_WORK_RE.source, "giu"), " ");
+  const allAliases = [...new Set([...(opts?.agentAliases ?? []), ...ownerAliases].map((a) => a.trim()).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  if (allAliases.length) {
+    rest = rest.replace(new RegExp(`@?\\s*(?:${allAliases.map(escRe).join("|")})(?![A-Za-z0-9_-])`, "giu"), " ");
+  }
+  rest = rest
+    .replace(/\b(?:please|kindly|can|could|would|will|you|let|have|make|ask|hand\s+over|transfer\s+ownership|transfer|take\s+over|assign|own|keep\s+an\s+eye\s+on|follow\s+up\s+on|follow\s+up|supervise|monitor|manage|handle|from\s+now\s+on|going\s+forward|next|now|to|on|for|of|the|this|that|current|recent|ticket|task|goal|work|progress|status)\b/giu, " ")
+    .replace(/(?:全权负责|持续跟进|帮我监督|监督一下|帮我跟进|帮我盯一下|帮我盯着|帮我盯|盯一下|盯着|盯紧|盯好|转交给|移交给|转交|移交|交由|改由|交给|接手|接管|接下来|从现在起|以后|后续|继续|重新|由你来|由你|你来|你们|帮我|帮忙|麻烦|拜托|负责|处理|跟进|监督|管理|推进|执行|完成|看看|一下|整个|全部|所有|上面|刚才|当前|目前|手头|这个|这张|那个|那张|任务|工单|目标|工作|事项|进度|情况|状态)/gu, " ")
+    .replace(/[请让把将给由你我他她它的了着吧呢吗啊呀哦哈和与及或来去在到对向从跟盯管接此该]/gu, " ")
+    .replace(/[\s\p{P}\p{S}@]+/gu, "");
+  return !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(rest);
+}
+
+export function extractTargetPhraseHits(cleanText: string, targets: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] {
   const norm = cleanText.toLowerCase();
   const scored: Array<{ target: KnownWorkTransferTarget; maxLen: number }> = [];
   for (const t of targets) {
@@ -649,7 +683,8 @@ function assertExplicitWorkTransferBindings(
 
   const workPool = filterByNamedOwner(catalog.filter((t) => t.kind !== "topic"));
   const topicPool = filterByNamedOwner(catalog.filter((t) => t.kind === "topic" && t.id !== "root"));
-  const rawWorkPhraseHits = extractTargetPhraseHits(clean, workPool);
+  const phraseText = noCode.replace(/`[^`]*`/g, " ").trim();
+  const rawWorkPhraseHits = extractTargetPhraseHits(phraseText, workPool);
   const workPhraseHits = rawWorkPhraseHits.length > 1 ? narrowWorkByNoun(rawWorkPhraseHits) : rawWorkPhraseHits;
   if (workPhraseHits.length === 1) {
     const onlyHit = workPhraseHits[0]!;
@@ -666,7 +701,7 @@ function assertExplicitWorkTransferBindings(
     if (hasTaskNoun || hasGoalNoun) {
       throw scheduleAuthorityDenied("用户原话指向具体任务或目标，严禁整话题（topic）越权移交。");
     }
-    const topicPhraseHits = extractTargetPhraseHits(clean, topicPool);
+    const topicPhraseHits = extractTargetPhraseHits(phraseText, topicPool);
     if (topicPhraseHits.length === 1) {
       if (topicPhraseHits[0]!.id !== strippedTarget) {
         throw scheduleAuthorityDenied("用户原话描述的话题与请求移交的话题不一致，已拒绝串授。");
@@ -683,6 +718,14 @@ function assertExplicitWorkTransferBindings(
       return;
     }
     throw scheduleAuthorityDenied("未显式表达整话题（topic）移交意图，严禁以 topic:root 或话题范围覆盖具体工作项。");
+  }
+
+  const hasDeictic = hasUnconflictedDeicticTransferRef(noCode, {
+    agentAliases: candidates.flatMap((c) => c.aliases),
+    namedOwnerAliases: ownerMentions.length === 1 ? ownerMentions[0]!.aliases : undefined,
+  });
+  if (!hasDeictic) {
+    throw new KuloHttpError(409, "unmatched_transfer_target", "用户原话未指定匹配的目标 ID、明确当前任务指代词或正向匹配标题，拒绝盲目移交无关工单。");
   }
 
   const candidateWork = narrowWorkByNoun(workPool);

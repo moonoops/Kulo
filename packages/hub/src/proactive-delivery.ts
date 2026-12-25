@@ -26,7 +26,7 @@ import { KuloProjectsDoc } from "./projects.js";
 import { isNaturalForegroundUserTurnEntries } from "./schedule-authority.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
-import { isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 import { ensureWorkContinuityState, isCommitmentOwed, WorkContinuityDoc } from "./work-continuity-doc.js";
@@ -322,7 +322,7 @@ export async function verifyRealPublicationOrReceiptInTx(
     }
     if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied"
         || wakeEid === undefined
-        || (rec?.baselineEntryId !== undefined && wakeEid < rec.baselineEntryId)
+        || (effBaselineEid !== undefined && wakeEid < effBaselineEid)
         || !AssistantEntry.is(entry)
         || !isNonToolCallAssistantEntry(entry)) {
       return false;
@@ -331,6 +331,22 @@ export async function verifyRealPublicationOrReceiptInTx(
     const entryWakeReq = typeof entryMeta?.wakeRequestId === "string" ? entryMeta.wakeRequestId.trim() : "";
     const relIds = Array.isArray(entryMeta?.relayRequestIds) ? entryMeta.relayRequestIds : undefined;
     if (entryWakeReq && expReq && entryWakeReq !== expReq && !relIds?.includes(expReq)) return false;
+    const hasExplicitReplyReq = Boolean(expReq && (entryWakeReq === expReq || relIds?.includes(expReq)));
+    if (effBaselineEid !== undefined && wakeEid <= effBaselineEid && !hasExplicitReplyReq) {
+      const wakeEntry = await tx.entry(wakeEid as EntryId);
+      const wakeDataReq = wakeEntry && CoordinatorEventEntry.is(wakeEntry) && typeof asRecord(wakeEntry.data)?.requestId === "string"
+        ? String(asRecord(wakeEntry.data)!.requestId).trim()
+        : "";
+      const hasExplicitWakeReq = Boolean(expReq && wakeDataReq && wakeDataReq === expReq);
+      const claimedByPriorGen = Boolean(rec && Object.values(deliveryDoc.records).some((o) =>
+        o.key !== rec.key && o.conversationId === opts.conversationId
+        && (o.wakeEntryId === wakeEid || (rec.submissionId !== undefined && o.submissionId === rec.submissionId))));
+      const ownedAtAdmission = Boolean(
+        rec && !claimedByPriorGen
+        && (rec.submissionId !== undefined || (rec.wakeEntryId === wakeEid && rec.generation <= 1)),
+      );
+      if (!hasExplicitWakeReq && !ownedAtAdmission) return false;
+    }
     return classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
   }
   if (!rec || rec.notificationPending === true) return false;
@@ -363,7 +379,6 @@ export async function settleProactiveDeliveryInTx(
   if (patch.disposition) rec.disposition = patch.disposition;
   if (patch.outcomeReason) rec.outcomeReason = patch.outcomeReason;
   if (patch.compensatedAt !== undefined) rec.compensatedAt = patch.compensatedAt;
-  if (patch.wakeEntryId !== undefined) rec.wakeEntryId = patch.wakeEntryId;
   if (patch.notificationId) rec.notificationId = patch.notificationId;
   if (patch.notifiedAt !== undefined) rec.notifiedAt = patch.notifiedAt;
   if (patch.notificationPending === true) rec.notificationPending = true;
@@ -376,6 +391,9 @@ export async function settleProactiveDeliveryInTx(
         deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
       })
     : false;
+  if (patch.wakeEntryId !== undefined && (rec.baselineEntryId === undefined || patch.wakeEntryId > rec.baselineEntryId || verifiedPublished)) {
+    rec.wakeEntryId = patch.wakeEntryId;
+  }
   if (patch.publicationRef && verifiedPublished) rec.publicationRef = patch.publicationRef;
 
   let nextDelivery = patch.deliveryStatus === "published" && !verifiedPublished ? undefined : patch.deliveryStatus;

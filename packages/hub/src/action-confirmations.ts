@@ -529,30 +529,58 @@ export class KuloActionConfirmations {
     return { confirmation: record, card };
   }
 
+  async resolveFromUiSubmitInTx(
+    tx: Tx, cardId: string, actionId: string, values?: UiValues, opts?: { markExecuted?: boolean },
+  ): Promise<PendingActionConfirmation | undefined> {
+    const doc = await tx.doc(ActionConfirmationsDoc);
+    const hit = pendingCardAction(doc, cardId, actionId);
+    if (!hit) return undefined;
+    const { record, logical } = hit;
+    const now = Date.now();
+    if (logical === "manual") {
+      const manualInstruction = typeof values?.instruction === "string" ? values.instruction.trim() : "";
+      const base = clone(record);
+      doc.byCardId[cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
+      const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
+      delete live.cardId;
+      delete live.resolvedAt;
+      if (!doc.byId) doc.byId = {};
+      doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
+      return clone(live);
+    }
+    const stopDecision = record.payload.kind === "ticket_decision" && record.payload.options.find((o) => o.id === logical)?.action === "stop";
+    const status = record.kind === "external_permission" ? "approved"
+      : record.kind === "ticket_decision" ? (stopDecision ? "denied" : "approved") : (logical === "confirm" ? "approved" : "denied");
+    Object.assign(record, {
+      resolvedAt: now, selectedChoiceId: logical, status,
+      ...(opts?.markExecuted ? { executed: true, effect: "confirmed" as const } : {}),
+    });
+    writeRecord(doc, record);
+    return clone(record);
+  }
+
+  async resolveManualByIdInTx(tx: Tx, idOrCardId: string, manualInstruction: string): Promise<PendingActionConfirmation | undefined> {
+    const doc = await tx.doc(ActionConfirmationsDoc);
+    const record = findRecord(doc, idOrCardId);
+    if (!record || !isPending(record.status)) return undefined;
+    if (record.cardId && record.status === "pending") {
+      const manualAct = Object.entries(record.actionMap).find(([, v]) => v === "manual")?.[0];
+      if (manualAct) return this.resolveFromUiSubmitInTx(tx, record.cardId, manualAct, { instruction: manualInstruction });
+    }
+    const now = Date.now(), base = clone(record);
+    if (record.cardId) {
+      doc.byCardId[record.cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
+    }
+    const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
+    delete live.cardId;
+    delete live.resolvedAt;
+    if (!doc.byId) doc.byId = {};
+    doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
+    return clone(live);
+  }
+
   resolveFromUiSubmit(cardId: string, actionId: string, values?: UiValues, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
-    return this.#commit((doc) => {
-      const hit = pendingCardAction(doc, cardId, actionId);
-      if (!hit) return undefined;
-      const { record, logical } = hit;
-      const now = Date.now();
-      if (logical === "manual") {
-        const manualInstruction = typeof values?.instruction === "string" ? values.instruction.trim() : "";
-        const base = clone(record);
-        doc.byCardId[cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
-        const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
-        delete live.cardId;
-        delete live.resolvedAt;
-        if (!doc.byId) doc.byId = {};
-        doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
-        return clone(live);
-      }
-      const stopDecision = record.payload.kind === "ticket_decision" && record.payload.options.find((o) => o.id === logical)?.action === "stop";
-      const status = record.kind === "external_permission" ? "approved"
-        : record.kind === "ticket_decision" ? (stopDecision ? "denied" : "approved") : (logical === "confirm" ? "approved" : "denied");
-      Object.assign(record, { resolvedAt: now, selectedChoiceId: logical, status });
-      writeRecord(doc, record);
-      return clone(record);
-    }, ctx);
+    return this.#harness.commit((tx) => this.resolveFromUiSubmitInTx(tx, cardId, actionId, values), ctx);
   }
 
   async resolveProgrammaticallyInTx(
@@ -597,11 +625,17 @@ export class KuloActionConfirmations {
     resolution: { status: "approved" | "denied"; selectedChoiceId?: string; resultSummary: string; markExecuted?: boolean },
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<PendingActionConfirmation | undefined> {
-    const out = await this.#harness.commit(
-      (tx) => this.resolveProgrammaticallyInTx(tx, idOrCardId, resolution),
-      ctx,
-    );
-    if (out?.openCardId) await this.settleCardAfterTx(out.openCardId, resolution.status, resolution.resultSummary);
+    const out = await this.#harness.commit(async (tx) => {
+      const res = await this.resolveProgrammaticallyInTx(tx, idOrCardId, resolution);
+      const settledCard = res?.openCardId
+        ? await this.#uiCards.settleInTx(tx, res.openCardId, {
+            status: resolution.status === "approved" ? "submitted" : "cancelled",
+            resultSummary: resolution.resultSummary,
+          })
+        : undefined;
+      return res ? { ...res, settledCard } : undefined;
+    }, ctx);
+    if (out?.settledCard) await this.#uiCards.notifyCardChanged(out.settledCard);
     return out?.resolved;
   }
 
@@ -641,10 +675,11 @@ export class KuloActionConfirmations {
     ticketId: string, resultSummary: string, options: { excludeKinds?: readonly ActionConfirmationKind[] } = {}, ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<number> {
     const excluded = new Set(options.excludeKinds ?? []);
-    const openCards = new Set<string>();
+    const settledCards: UiCardSnapshot[] = [];
     const settled = new Set<string>();
     await this.#commit(async (doc, tx) => {
       const uiDoc = await tx.doc(UiCardsDoc);
+      const openCards = new Set<string>();
       const now = Date.now();
       for (const r of iterRecords(doc)) {
         if ((!("ticketId" in r.payload) || r.payload.ticketId !== ticketId) || excluded.has(r.kind)) continue;
@@ -659,8 +694,12 @@ export class KuloActionConfirmations {
         settled.add(r.id);
         writeRecord(doc, r);
       }
+      for (const cardId of openCards) {
+        const sc = await this.#uiCards.settleInTx(tx, cardId, { status: "cancelled", resultSummary });
+        if (sc) settledCards.push(sc);
+      }
     }, ctx);
-    for (const cardId of openCards) await this.#uiCards.settle(cardId, { status: "cancelled", resultSummary });
+    for (const sc of settledCards) await this.#uiCards.notifyCardChanged(sc);
     return settled.size;
   }
 

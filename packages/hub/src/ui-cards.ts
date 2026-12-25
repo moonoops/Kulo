@@ -33,7 +33,8 @@ export const ContentPublicationEntry = defineEntry<ContentPublicationData & Json
 export const UiActionEntry = defineEntry<JsonObject>("kulo.ui_action");
 export { KuloUserEntry };
 type Op = { fingerprint: string; result: { kind: "card"; card: Card } | { kind: "asset"; asset: Att } | { kind: "device-invitation" } };
-type Outcome = { ok: true; receipt: P.UiActionReceipt } | { ok: false; error: { code: string; message: string; status: number; card: Card } };
+export type UiSubmitOutcome = { ok: true; receipt: P.UiActionReceipt } | { ok: false; error: { code: string; message: string; status: number; card: Card } };
+type Outcome = UiSubmitOutcome;
 export interface UiCardsState {
   namespace?: string; cards: Record<string, Card>; operations: Record<string, Op>;
   projectScopes?: Record<string, string>;
@@ -116,6 +117,7 @@ export interface UiSubmitOptions {
   directStop?: true;
   beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject; settledLocally?: true } | void>;
   afterSubmitBeforeAcpTurn?: (receipt: P.UiActionReceipt) => Promise<void>;
+  commitRunner?: (work: (tx: Tx) => Promise<UiSubmitOutcome>) => Promise<UiSubmitOutcome>;
 }
 export interface AcpMainBrainCardTurnInput {
   topicId: string; conversationId: number; inputEntryId?: number; promptText: string; requestId?: string; whenBusy?: "steer" | "followUp"; receivedAt?: number;
@@ -207,6 +209,28 @@ export class KuloUiCards {
       return card;
     });
   }
+  async canSubmitPreflight(raw: P.UiActionInput, actor: { conversationId: number }): Promise<"ready" | "fallback"> {
+    const p = P.UiActionInputSchema.safeParse(raw);
+    if (!p.success || isServiceCard(p.data.cardId) || isNativeInputCard(p.data.cardId)) return "fallback";
+    const { cardId, commandId, revision, actionId, values } = p.data, cid = actor.conversationId;
+    const doc = await this.#snap(), cur = doc?.cards[cardId];
+    if (!cur || cur.originConversationId !== cid || doc?.receipts[`command_${hash([cid, commandId])}`]) return "fallback";
+    if (cur.revision !== revision || cur.status !== "ready") return "fallback";
+    const act = cur.actions.find((i) => i.id === actionId);
+    return act && P.validateUiActionValues(act, values).success ? "ready" : "fallback";
+  }
+  async notifyCardChanged(card: Card | undefined): Promise<void> {
+    if (!card) return;
+    await Promise.resolve(this.#h.onChange?.(clone(card))).catch(() => {});
+  }
+  async settleInTx(tx: Tx, id: string, r: { status: "submitted" | "cancelled"; resultSummary: string; committedState?: P.UiValues }): Promise<Card | undefined> {
+    const doc = await tx.doc(UiCardsDoc), cur = doc.cards[id];
+    if (!cur || (cur.status !== "ready" && cur.status !== "failed")) return cur ? clone(cur) : undefined;
+    const cs = r.committedState ? P.validateUiValues(P.getUiSpecFields(cur.spec), r.committedState, false) : clone(cur.committedState);
+    const card: Card = { ...clone(cur), revision: cur.revision + 1, status: r.status, committedState: cs, resultSummary: r.resultSummary };
+    doc.cards[id] = clone(card);
+    return clone(card);
+  }
   async submit(raw: P.UiActionInput, actor: { conversationId: number }, opts?: UiSubmitOptions): Promise<P.UiActionReceipt> {
     const p = P.UiActionInputSchema.safeParse(raw);
     if (!p.success) fail("invalid_ui_action", "卡片操作格式无效。");
@@ -220,7 +244,8 @@ export class KuloUiCards {
     const cmdKey = `command_${hash([cid, commandId])}`;
     let chg = false;
     let acp: { topicId: string; subId: SubmissionId; promptText: string; requestId: string; receivedAt: number; projectScope: string | null; assistantRevision: number } | undefined;
-    const out = await this.#tx<Outcome>(async (tx) => {
+    const runCommit = opts?.commitRunner ?? ((fn: (tx: Tx) => Promise<Outcome>) => this.#tx<Outcome>(fn));
+    const out = await runCommit(async (tx) => {
       const [doc, st] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
       const cur = this.#scope(doc.cards[cardId], cid);
       const pr = doc.receipts[cmdKey];
@@ -277,26 +302,25 @@ export class KuloUiCards {
       return { ok: true, receipt };
     });
     if (!out.ok) fail(out.error.code, out.error.message, out.error.status, out.error.card);
-    if (chg && out.receipt.card) await this.#h.onChange?.(clone(out.receipt.card));
+    if (chg && out.receipt.card) await this.notifyCardChanged(out.receipt.card);
     if (opts?.afterSubmitBeforeAcpTurn) await opts.afterSubmitBeforeAcpTurn(clone(out.receipt));
     if (acp) {
-      const rec = await (await this.#h.harness.submission(acp.subId, BG))?.status(BG);
-      this.#h.onAcpMainBrainCardTurn?.(compact({
-        topicId: acp.topicId, conversationId: cid, inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
-        promptText: acp.promptText, requestId: acp.requestId, whenBusy: "followUp" as const, receivedAt: acp.receivedAt,
-        expectedProjectScope: acp.projectScope, expectedAssistantRevision: acp.assistantRevision,
-      }));
+      const rec = await (await this.#h.harness.submission(acp.subId, BG).catch(() => undefined))?.status(BG).catch(() => undefined);
+      try {
+        this.#h.onAcpMainBrainCardTurn?.(compact({
+          topicId: acp.topicId, conversationId: cid, inputEntryId: rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined,
+          promptText: acp.promptText, requestId: acp.requestId, whenBusy: "followUp" as const, receivedAt: acp.receivedAt,
+          expectedProjectScope: acp.projectScope, expectedAssistantRevision: acp.assistantRevision,
+        }));
+      } catch { /* post-commit notification failure must never revert committed UI card */ }
     }
     return clone(out.receipt);
   }
   settle(id: string, r: { status: "submitted" | "cancelled"; resultSummary: string; committedState?: P.UiValues }): Promise<Card | undefined> {
-    return this.#commitCard(async (_tx, doc, mark) => {
-      const cur = doc.cards[id];
-      if (!cur || (cur.status !== "ready" && cur.status !== "failed")) return cur ? clone(cur) : undefined;
-      const cs = r.committedState ? P.validateUiValues(P.getUiSpecFields(cur.spec), r.committedState, false) : clone(cur.committedState);
-      const card: Card = { ...clone(cur), revision: cur.revision + 1, status: r.status, committedState: cs, resultSummary: r.resultSummary };
-      doc.cards[id] = clone(card);
-      mark();
+    return this.#commitCard(async (tx, doc, mark) => {
+      const prevRev = doc.cards[id]?.revision;
+      const card = await this.settleInTx(tx, id, r);
+      if (card && prevRev !== undefined && card.revision !== prevRev) mark();
       return card;
     });
   }
