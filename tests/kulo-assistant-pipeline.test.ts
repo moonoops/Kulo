@@ -5122,7 +5122,7 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     const origHttpCommit = r8HttpFx.hub.harness.commit.bind(r8HttpFx.hub.harness);
     let failNextDurablePrefs = true;
     const httpCommitSpy = vi.spyOn(r8HttpFx.hub.harness, "commit").mockImplementation((async (fn: Parameters<typeof r8HttpFx.hub.harness.commit>[0], c?: Parameters<typeof r8HttpFx.hub.harness.commit>[1]) => {
-      if (failNextDurablePrefs && fs.existsSync(r8PendingPath)) {
+      if (failNextDurablePrefs && fs.existsSync(r8PendingPath) && fn.toString().includes("commitProactivePreferencesOperationInTx")) {
         failNextDurablePrefs = false;
         throw new Error("SQLITE_FULL: durable commit failed during keyless Web save");
       }

@@ -8,6 +8,7 @@ import * as P from "@kulo/protocol";
 import { computeWatchRuleVersion, isHealthAppId } from "./assistant-matter.js";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { AssistantDoc, isAssistantAppActive, type AssistantDurableState } from "./assistant-state.js";
+import { getObservedConnectorEpoch } from "./connector-epochs.js";
 import { marksPrivateHealthTurn, privateEntryIds } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -754,7 +755,7 @@ export function selectPendingAttachNext(
 }
 
 export async function consumePrivateAttachNextInTx(
-  tx: Tx, conversationId: number, targets: readonly (string | PrivateAttachConsumeToken)[],
+  tx: Tx, conversationId: number, targets: readonly (string | PrivateAttachConsumeToken)[], harness?: Harness,
 ): Promise<number> {
   if (!targets.length) return 0;
   const legacyIds = new Set<string>(), tokenMap = new Map<string, PrivateAttachConsumeToken>();
@@ -770,6 +771,7 @@ export async function consumePrivateAttachNextInTx(
   const liveAuth: PrivateAttachLiveAuthContext = {
     assistantDoc: asstDoc, personalityDoc: personalDoc,
     projectId: liveTp.expectedTid ? (stateDoc.topics?.[liveTp.expectedTid]?.projectId ?? null) : undefined,
+    ...(harness ? { observedConnectorEpoch: (src) => getObservedConnectorEpoch(harness, asstDoc, src) } : {}),
   };
   let consumed = 0;
   const next = prev.filter((item) => {
@@ -788,7 +790,7 @@ export async function consumePrivateAttachNextInTx(
 
 export const consumePrivateAttachNext = (
   harness: Harness, conversationId: number, targets: readonly (string | PrivateAttachConsumeToken)[], ctx: Context = BG,
-): Promise<number> => (targets.length ? harness.commit((tx) => consumePrivateAttachNextInTx(tx, conversationId, targets), ctx) : Promise.resolve(0));
+): Promise<number> => (targets.length ? harness.commit((tx) => consumePrivateAttachNextInTx(tx, conversationId, targets, harness), ctx) : Promise.resolve(0));
 
 // --- Built-in `pi-durable` Request Context Extension (`core/hub-extensions.ts`) ---
 
@@ -835,7 +837,7 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         }
         const lastFinalAsstIdx = windowAsc.findLastIndex((e) => AssistantEntry.is(e) && isNonToolCallAssistantEntry(e));
         const attach = isNaturalForegroundUserTurnEntries(windowAsc.slice(lastFinalAsstIdx + 1))
-          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, { assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null })
+          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, { assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null, observedConnectorEpoch: (src) => getObservedConnectorEpoch(harness, asstDoc, src) })
           : { ids: [], tokens: [], block: "" };
         const sections: string[] = [];
         if (pubSummariesRev.length) sections.push(`<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`);

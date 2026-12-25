@@ -8,6 +8,7 @@ import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { projectScope } from "./chat-project-scope.js";
+import { getObservedConnectorEpoch } from "./connector-epochs.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
@@ -66,7 +67,7 @@ export async function tryApplyExplicitWorkTransferFromTurnInTx(
 
 export async function prepareMainBrainNaturalTurnInTx(
   tx: Tx,
-  opts: { cid: number; inputEntryIds: readonly number[]; projectScope: string | null; scoped: boolean; authorId: string; redact: (t: string) => string },
+  opts: { cid: number; inputEntryIds: readonly number[]; projectScope: string | null; scoped: boolean; authorId: string; redact: (t: string) => string; harness?: Harness },
 ): Promise<{ pendingAttach: { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string }; pendingMailbox: { tokens: DeferredMailboxConsumeToken[]; block: string } } | undefined> {
   if (!opts.inputEntryIds.length) return undefined;
   const entries: EntryRecord[] = [];
@@ -87,6 +88,7 @@ export async function prepareMainBrainNaturalTurnInTx(
   const pendingAttach = !opts.scoped
     ? selectPendingAttachNext(freshDelivery, opts.cid, opts.projectScope, opts.redact, state, settingsDoc?.model, {
         assistantDoc, personalityDoc: personalDoc, projectId: state.topics?.[mappedTid]?.projectId ?? null,
+        ...(opts.harness ? { observedConnectorEpoch: (src) => getObservedConnectorEpoch(opts.harness, assistantDoc, src) } : {}),
       })
     : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
   const mbx = selectPendingDeferredMailbox(handoffDoc, opts.cid, opts.projectScope, opts.redact, opts.authorId, { state, assistantDoc, continuityDoc });

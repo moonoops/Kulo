@@ -379,7 +379,7 @@ export const effectiveConfirmationEffect = (r: Readonly<PendingActionConfirmatio
 const findRecord = (doc: ActionConfirmationsState | undefined, idOrCardId: string) =>
   doc ? (doc.byId?.[idOrCardId] ?? doc.byCardId?.[idOrCardId] ?? Object.values(doc.byCardId ?? {}).find((r) => r.id === idOrCardId)) : undefined;
 const writeRecord = (doc: ActionConfirmationsState, record: PendingActionConfirmation) => {
-  const stored = record as PendingActionConfirmation & JsonObject;
+  const stored = compact({ ...record, payload: compact(record.payload as Record<string, unknown>) as unknown as ActionConfirmationPayload }) as PendingActionConfirmation & JsonObject;
   if (!doc.byId) doc.byId = {};
   doc.byId[record.id] = stored;
   if (record.cardId) doc.byCardId[record.cardId] = stored;
@@ -524,11 +524,12 @@ export class KuloActionConfirmations {
       const doc = await tx.doc(ActionConfirmationsDoc);
       const live = findRecord(doc, existing.id);
       if (!live || live.status !== "pending_orchestrator") return;
-      Object.assign(live, {
+      delete live.manualInstruction;
+      Object.assign(live, compact({
         callId: params.callId || live.callId, cardId: snapshot.cardId, cardInstanceId, cardRevision: snapshot.revision,
         cardRevisionHighWater: Math.max(live.cardRevisionHighWater ?? 0, snapshot.revision),
-        cardMountSeq: nextMountSeq, actionMap, status: "pending", manualInstruction: undefined,
-      });
+        cardMountSeq: nextMountSeq, actionMap, status: "pending" as const,
+      }));
       writeRecord(doc, live);
       doc.byScopeFingerprint[scopeKey(live.conversationId, live.kind, live.fingerprint)] = live.id;
       const tId = params.ticketId ?? ("ticketId" in live.payload ? live.payload.ticketId : undefined);
@@ -605,7 +606,7 @@ export class KuloActionConfirmations {
     const [acSnap, uiSnap] = params.supersedeTicketWait && tId && !tId.startsWith("chat:")
       ? await Promise.all([this.#snap(ctx), this.#harness.snapshot(UiCardsDoc, ctx)])
       : [undefined, undefined];
-    let priorHighWater = Math.max(existing?.cardRevisionHighWater ?? 0, existing?.cardRevision ?? 0);
+    let priorHighWater = isTicketWaitKind ? Math.max(existing?.cardRevisionHighWater ?? 0, existing?.cardRevision ?? 0) : 0;
     if (acSnap && tId) {
       priorHighWater = Math.max(priorHighWater, acSnap.ticketCardRevisionHighWater?.[tId] ?? 0);
       for (const r of iterRecords(acSnap)) {

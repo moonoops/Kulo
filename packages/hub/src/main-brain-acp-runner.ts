@@ -7,6 +7,7 @@ import * as P from "@kulo/protocol";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
 import type { AmbientModelService } from "./ambient-model-service.js";
 import { AssistantDoc } from "./assistant-state.js";
+import { getObservedConnectorEpoch } from "./connector-epochs.js";
 import { checkedNativeAnswer } from "./attachment-delivery.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -606,6 +607,7 @@ export class MainBrainAcpRunner {
           const pendingAttach = !profile.scoped && freshDelivery && liveState
             ? selectPendingAttachNext(freshDelivery, cid, projectScope ?? null, this.#redact, liveState, settingsDoc?.model, {
                 assistantDoc, personalityDoc: personalDoc, projectId: liveState.topics?.[mappedTid]?.projectId ?? null,
+                observedConnectorEpoch: (src) => getObservedConnectorEpoch(harness, assistantDoc, src),
               })
             : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
           const mbx = handoffDoc

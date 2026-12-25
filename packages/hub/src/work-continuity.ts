@@ -555,6 +555,9 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
+    if ((qh?.enabled || prefsText) && input.now < Math.max(c.updatedAt, linked?.updatedAt ?? 0)) {
+      noteWake(c.dueAt ?? Math.max(c.updatedAt, linked?.updatedAt ?? 0)); continue;
+    }
     const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
     const eff = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
@@ -568,6 +571,7 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
+    if ((qh?.enabled || prefsText) && input.now < rec.updatedAt) { noteWake(rec.updatedAt); continue; }
     const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
     const eff = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
@@ -596,6 +600,9 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
+    if ((qh?.enabled || prefsText) && input.now < Math.max(c.updatedAt, linked?.updatedAt ?? 0)) {
+      deferredByQuiet = true; continue;
+    }
     const hasWatchRef = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
     const track = linked?.track ?? (hasWatchRef ? "requested" : "unrequested");
     const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
@@ -662,6 +669,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
+    if ((qh?.enabled || prefsText) && input.now < rec.updatedAt) { deferredByQuiet = true; continue; }
     const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
     if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone }).quiet) {
       deferredByQuiet = true; continue;
