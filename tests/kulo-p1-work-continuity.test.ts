@@ -15,7 +15,7 @@ import {
 } from "../packages/hub/src/identity-files.js";
 import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
 import { OngoingTasks } from "../packages/hub/src/ongoing-tasks.js";
-import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, proactiveDeliveryKey, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
 import { buildMainBrainIdentityDelta, buildMainBrainSystemPromptAppend } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
@@ -25,8 +25,12 @@ import {
   isCommitmentOwed, queryAuthorizedAgendaInTx, recordDecisionBasisInTx,
   recordWorkCommitmentInTx, recoverCheckBacksInTx, rescheduleCheckBackInTx,
   reviewDecisionBasisInTx, scheduleCheckBackInTx, settleFiniteWatchHitInTx,
-  settleWorkCommitmentInTx, WorkContinuityDoc,
+  settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx, WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
+import {
+  executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx,
+  transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
+} from "../packages/hub/src/work-handoff.js";
 import { makeAssistantEvent } from "./helpers/domain-fixtures.js";
 import { autoCleanup, registerCleanup, useTempDir, writeTree } from "./helpers/temp-env.js";
 
@@ -614,5 +618,313 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     });
     expect(rolled.unchanged).toBe(false);
     expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+  });
+
+  it("Cross-module 1 (Agenda explicit handoff visibility + Counterexample #14): surfaces sanitized summaries only for valid explicit supervisor/owner grants and revokes on authEpoch drift", async () => {
+    const { harness } = await openHarness();
+    const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.activeRootConversationId = 1;
+      st.workspaceAgents = {
+        kulo: { id: "kulo", name: "Kulo", enabled: true, revision: 1, bindingRevision: 1 } as never,
+        coder: { id: "coder", name: "Coder", enabled: true, topicId: "topic-coder-dm", revision: 1, bindingRevision: 1 } as never,
+      };
+      st.topics = {
+        root: { id: "root", title: "Kulo", conversationId: 1, createdAt: now, updatedAt: now },
+        "topic-coder-dm": {
+          id: "topic-coder-dm", title: "Coder 私聊", conversationId: 99, createdAt: now, updatedAt: now,
+          collaboration: { kind: "direct", members: ["coder"], revision: 1 },
+        },
+      };
+      st.conversationToTopic = { "1": "root", "99": "topic-coder-dm" };
+      st.tickets = {
+        "T-CODER-GRANTED": {
+          id: "T-CODER-GRANTED", commandId: "cmd-1", title: "网关连接池调优", goal: "降低连接超时率",
+          scope: "write", role: "coder", status: "running", envId: "local", workspaceDir: "/tmp",
+          workerConversationId: 201, runEpoch: 1, createdAt: now, updatedAt: now,
+          originTopicId: "topic-coder-dm", originConversationId: 99,
+          contextSummary: "私聊敏感背景：王五绩效复议细节与未公开薪酬包",
+          memberUpdates: ["私聊草稿含敏感人事讨论"],
+          memberExecution: {
+            version: 1, memberId: "coder", name: "Coder", authorId: "coder", mode: "self", scope: "private",
+            instructions: "私聊原始指令：勿外传王五调薪数据", grantKey: "gk-1", assistant: { provider: "openai", modelId: "m" },
+          },
+          latestReport: { state: "progress", summary: "连接池压测完成，密钥 sk-secret1234567890abcdef 已轮换", at: now + 10 },
+        } as never,
+        "T-CODER-PRIVATE": {
+          id: "T-CODER-PRIVATE", commandId: "cmd-2", title: "未公开并购代号 Project-Vesper 测算", goal: "私密测算",
+          scope: "read", role: "coder", status: "running", envId: "local", workspaceDir: "/tmp",
+          workerConversationId: 202, runEpoch: 1, createdAt: now, updatedAt: now,
+          originTopicId: "topic-coder-dm", originConversationId: 99,
+        } as never,
+      };
+
+      await createGoalInTx(tx, {
+        id: "goal-coder-granted", topicId: "topic-coder-dm", conversationId: 99,
+        userWords: "私聊原话：顺便记一下赵六期权包，先把支付网关灰度验证盯完",
+        assistantDistillation: "完成支付网关灰度验证",
+        owner: "coder", stopCondition: "灰度零错误", deliveryTarget: "topic-coder-dm", now,
+      });
+      await createGoalInTx(tx, {
+        id: "goal-coder-unshared", topicId: "topic-coder-dm", conversationId: 99,
+        userWords: "私聊保密：独立私募条款对比", assistantDistillation: "Coder 私聊保密条款对比",
+        owner: "coder", stopCondition: "仅私聊可见", deliveryTarget: "topic-coder-dm", now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-coder-unshared", topicId: "topic-coder-dm", conversationId: 99,
+        actor: "kulo", summary: "Coder 私聊独立承诺绝不进入 Kulo Agenda", epistemic: "confirmed",
+        evidenceRefs: ["chat:99:8"], recordedAt: now, now,
+      });
+
+      const rootCaller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "goal:goal-coder-granted", kind: "goal", topicId: "topic-coder-dm",
+        initialOwnerId: "coder", mode: "supervisor", targetAgentId: "kulo",
+        userText: "@Kulo 支付网关灰度这个目标帮我盯一下", now: now + 20,
+      });
+      await transferWorkAuthorityInTx(tx, {
+        caller: rootCaller, targetKey: "ticket:T-CODER-GRANTED", kind: "ticket", topicId: "topic-coder-dm",
+        initialOwnerId: "coder", mode: "owner", targetAgentId: "kulo",
+        userText: "@Kulo 网关连接池调优这个任务接下来你来接手负责", now: now + 30,
+      });
+    }, BG);
+
+    const { liveAgenda, autoAgenda } = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const liveRoot = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      const autoRoot = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: true });
+      return {
+        liveAgenda: await queryAuthorizedAgendaInTx(tx, { caller: liveRoot, now }),
+        autoAgenda: await queryAuthorizedAgendaInTx(tx, { caller: autoRoot, now }),
+      };
+    }, BG);
+
+    expect(liveAgenda.goals.map((g) => g.id)).toEqual(["goal-coder-granted"]);
+    expect(liveAgenda.tickets.map((t) => t.id)).toEqual(["T-CODER-GRANTED"]);
+    expect(liveAgenda.commitments).toEqual([]);
+    expect(liveAgenda.items.find((i) => i.id === "T-CODER-GRANTED")?.owner).toBe("kulo");
+    expect(liveAgenda.items.find((i) => i.id === "goal-coder-granted")?.owner).toBe("coder");
+
+    // Minimal summary guarantee + Counterexample #14: raw private dialogue & un-transferred items NEVER leak!
+    const dumped = JSON.stringify(liveAgenda);
+    expect(dumped).not.toContain("赵六");
+    expect(dumped).not.toContain("期权包");
+    expect(dumped).not.toContain("王五");
+    expect(dumped).not.toContain("薪酬包");
+    expect(dumped).not.toContain("sk-secret1234567890abcdef");
+    expect(dumped).not.toContain("Project-Vesper");
+    expect(dumped).not.toContain("goal-coder-unshared");
+    expect(dumped).not.toContain("commit-coder-unshared");
+
+    // Automatic wake turn on root never cross-reads another member's direct topic even with grants
+    expect(autoAgenda.goals).toEqual([]);
+    expect(autoAgenda.tickets).toEqual([]);
+
+    // Once topic state / collaboration revision changes (invalidating `grant.authEpoch`), cross-agent visibility immediately revokes!
+    const afterEpochDrift = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics!["topic-coder-dm"]!.collaboration!.revision = 2;
+      const liveRoot = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      return queryAuthorizedAgendaInTx(tx, { caller: liveRoot, now });
+    }, BG);
+    expect(afterEpochDrift.goals).toEqual([]);
+    expect(afterEpochDrift.tickets).toEqual([]);
+  });
+
+  it("Cross-module 2 (Goal authority transfer sync): keeps GoalRecord aligned with WorkHandoffDoc.grants and invalidates stale-generation check_backs & in-flight advancements", async () => {
+    const { harness } = await openHarness();
+    const now = Date.UTC(2026, 11, 25, 14, 0, 0);
+
+    const { initialGoal, cbGen1 } = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.activeRootConversationId = 1;
+      st.workspaceAgents = {
+        kulo: { id: "kulo", name: "Kulo", enabled: true, revision: 1, bindingRevision: 1 } as never,
+        coder: { id: "coder", name: "Coder", enabled: true, topicId: "topic-coder", revision: 1, bindingRevision: 1 } as never,
+      };
+      st.topics = {
+        root: { id: "root", title: "Kulo", conversationId: 1, createdAt: now, updatedAt: now },
+        "topic-coder": {
+          id: "topic-coder", title: "Coder", conversationId: 50, createdAt: now, updatedAt: now,
+          collaboration: { kind: "direct", members: ["coder"], revision: 1 },
+        },
+      };
+      st.conversationToTopic = { "1": "root", "50": "topic-coder" };
+      const g = await createGoalInTx(tx, {
+        id: "goal-sync-1", topicId: "topic-coder", conversationId: 50, projectId: "proj-sync",
+        userWords: "持续跟进索引重建直至零慢查询", assistantDistillation: "索引重建与慢查询清零",
+        owner: "coder", stopCondition: "慢查询归零", deliveryTarget: "topic-coder", now,
+      });
+      const cb = await scheduleCheckBackInTx(tx, {
+        id: "cb-old-gen", goalId: g.id, topicId: "topic-coder", conversationId: 50,
+        title: "旧负责人第一代复查", dueAt: now + 30_000, stopCondition: "done", deliveryTarget: "topic-coder", now,
+      });
+      return { initialGoal: g, cbGen1: cb };
+    }, BG);
+    expect(initialGoal.generation).toBe(1);
+    expect(cbGen1.goalGeneration).toBe(1);
+
+    // 1. `"supervisor"` ("帮我盯"): preserves owner="coder" & generation=1, syncs supervisors & authEpoch, keeps gen-1 check_back pending.
+    const supGrant = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      return transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
+        mode: "supervisor", targetAgentId: "kulo", userText: "@Kulo 帮我盯着这个索引重建目标", now: now + 100,
+      });
+    }, BG);
+    const afterSup = (await harness.snapshot(WorkContinuityDoc, BG))!.goals["goal-sync-1"]!;
+    expect(afterSup).toMatchObject({
+      owner: "coder", supervisors: ["kulo"], generation: 1, authEpoch: supGrant.authEpoch,
+    });
+    expect((await harness.snapshot(WorkContinuityDoc, BG))!.checkBacks["cb-old-gen"]!.status).toBe("pending");
+
+    // 2. `"owner"` ("你来接手"): atomically transfers owner="kulo", bumps generation 1 -> 2, refreshes authEpoch, and invalidates gen-1 check_back!
+    const oldEpoch = afterSup.authEpoch;
+    const ownerGrant = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const caller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      return transferWorkAuthorityInTx(tx, {
+        caller, targetKey: "goal:goal-sync-1", kind: "goal", topicId: "topic-coder",
+        mode: "owner", targetAgentId: "kulo", userText: "@Kulo 这个索引重建目标接下来你来接手负责", now: now + 200,
+      });
+    }, BG);
+    expect(ownerGrant.ownerId).toBe("kulo");
+    expect(ownerGrant.generation).toBe(2);
+    expect(ownerGrant.authEpoch).not.toBe(oldEpoch);
+
+    const syncedGoal = (await harness.snapshot(WorkContinuityDoc, BG))!.goals["goal-sync-1"]!;
+    expect(syncedGoal).toMatchObject({
+      owner: ownerGrant.ownerId, supervisors: ownerGrant.supervisors,
+      generation: ownerGrant.generation, authEpoch: ownerGrant.authEpoch,
+    });
+    // Explicit helper `syncGoalAuthorityFromGrantInTx` remains idempotently aligned with `WorkHandoffDoc.grants`.
+    const explicitResync = await harness.commit((tx) => syncGoalAuthorityFromGrantInTx(tx, { goalId: "goal-sync-1", now: now + 210 }), BG);
+    expect(explicitResync).toMatchObject({
+      owner: "kulo", supervisors: [], generation: 2, authEpoch: ownerGrant.authEpoch,
+    });
+
+    // Old-generation check_back is automatically invalidated: due scan ignores it & CAS claim rejects with `stale_generation`!
+    const dueAfterTransfer = await harness.commit((tx) => collectDueCheckBacksInTx(tx, now + 60_000), BG);
+    expect(dueAfterTransfer).toEqual([]);
+    const staleClaim = await claimCheckBack(harness, {
+      id: "cb-old-gen", expectedGeneration: cbGen1.generation, claimant: "timer", now: now + 30_000,
+    });
+    expect(staleClaim).toMatchObject({ claimed: false, reason: "stale_generation" });
+
+    // Stale in-flight goal checkpoint / status updates & stale-generation `wake_owner` handoffs are rejected with 403!
+    await expect(harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: "goal-sync-1", summary: "旧代次在途推进", expectedGeneration: 1, now: now + 300,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: "goal-sync-1", summary: "旧负责人越权推进", actorId: "coder", now: now + 300,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(harness.commit((tx) => updateGoalStatusInTx(tx, {
+      goalId: "goal-sync-1", status: "completed", expectedAuthEpoch: oldEpoch, now: now + 300,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(executeWorkHandoff(harness, {
+      disposition: "wake_owner", key: "stale-goal-step", targetKey: "goal:goal-sync-1", targetKind: "goal",
+      expectedGeneration: 1, summary: "旧代次幕后唤醒", now: now + 300,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // Current-generation owner `"kulo"` advances cleanly!
+    const validAdvance = await harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: "goal-sync-1", summary: "新负责人 Kulo 完成第二阶段慢查询核验",
+      expectedGeneration: 2, expectedAuthEpoch: ownerGrant.authEpoch, actorId: "kulo", now: now + 400,
+    }), BG);
+    expect(validAdvance.checkpoints).toHaveLength(1);
+  });
+
+  it("Cross-module 3 (Unified owed commitment ledger sync): record, attach_next, wake_owner, and un-published deliver never clear owed; only real publication fulfills commitments", async () => {
+    const { harness } = await openHarness();
+    const now = Date.UTC(2026, 11, 25, 16, 0, 0);
+    const sharedDeliveryKey = proactiveDeliveryKey("wake-shared-commit", "root", 1);
+
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.activeRootConversationId = 1;
+      st.topics = { root: { id: "root", title: "Kulo", conversationId: 1, createdAt: now, updatedAt: now } };
+      st.conversationToTopic = { "1": "root" };
+
+      await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-shared-commit", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-commit-shared", situationKey: "sit:shared-owed",
+        sourceApp: "lark:default", sourceLabel: "飞书", title: "承诺回传报告", summary: "压测完成后回传给用户",
+        ruleIds: ["r-1"], requestId: "req-shared-1", deliveryStatus: "owed",
+        createdAt: now, updatedAt: now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-by-id", topicId: "root", conversationId: 1,
+        actor: "kulo", summary: "傍晚前向用户交付网关核验结论", epistemic: "confirmed",
+        evidenceRefs: ["chat:1:10"], recordedAt: now, status: "owed", now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-by-dkey", topicId: "root", conversationId: 1,
+        actor: "kulo", summary: "监控命中后交付飞书汇总", epistemic: "confirmed",
+        evidenceRefs: ["watch:r-1"], recordedAt: now, status: "owed", deliveryRecordKey: sharedDeliveryKey, now,
+      });
+    }, BG);
+
+    // 1. `record` + `attach_next` + `wake_owner`: NEVER settle `owed` commitments (neither by `commitmentId` nor by `deliveryRecordKey`)!
+    const rec1 = await executeWorkHandoff(harness, {
+      disposition: "record", key: "handoff-commit-1", commitmentId: "commit-by-id",
+      deliveryKey: sharedDeliveryKey, summary: "内部阶段性对账落盘", now: now + 100,
+    }, BG);
+    expect(rec1.preservedCommitmentIds?.sort()).toEqual(["commit-by-dkey", "commit-by-id"]);
+    expect(rec1.preservedOwedKeys).toContain(sharedDeliveryKey);
+
+    await executeWorkHandoff(harness, {
+      disposition: "attach_next", key: "handoff-commit-1", commitmentId: "commit-by-id",
+      deliveryKey: sharedDeliveryKey, conversationId: 1, topicId: "root",
+      summary: "顺带准备的草稿备注", now: now + 200,
+    }, BG);
+
+    await executeWorkHandoff(harness, {
+      disposition: "wake_owner", key: "handoff-commit-1", ownerId: "kulo",
+      commitmentId: "commit-by-id", deliveryKey: sharedDeliveryKey,
+      summary: "唤醒 Kulo 幕后补齐最后一项指标", now: now + 300,
+    }, BG);
+
+    let contSnap = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contSnap.commitments["commit-by-id"]!.status).toBe("owed");
+    expect(contSnap.commitments["commit-by-dkey"]!.status).toBe("owed");
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[sharedDeliveryKey]!.deliveryStatus).toBe("owed");
+
+    // 2. `deliver` admission (even on the SAME key `"handoff-commit-1"` already recorded in `maintenanceLog`, and even if caller omits publicationRef!):
+    //    - Must NOT be suppressed as digested because `commit-by-id` is `owed`;
+    //    - Links `deliveryRecordKey` onto `commit-by-id`, while keeping `status === "owed"` until real publication lands!
+    const admittedDeliver = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "handoff-commit-1", commitmentId: "commit-by-id",
+      deliveryStatus: "published", // without `publicationRef`, cannot forge fulfillment!
+      title: "网关核验结论待发", summary: "已进入渠道投递队列", now: now + 400,
+    }, BG);
+    expect(admittedDeliver.suppressedAsDigested).toBeUndefined();
+    expect(admittedDeliver.deliveryRecord?.deliveryStatus).toBe("owed");
+    contSnap = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contSnap.commitments["commit-by-id"]!.status).toBe("owed");
+    expect(contSnap.commitments["commit-by-id"]!.deliveryRecordKey).toBe(admittedDeliver.deliveryRecord!.key);
+
+    // 3. ONLY real publication completion transitions `owed` -> `fulfilled` across both paths!
+    const realPubDeliver = await executeWorkHandoff(harness, {
+      disposition: "deliver", key: "handoff-commit-1", commitmentId: "commit-by-id",
+      deliveryStatus: "published", publicationRef: "pub:1:501",
+      title: "网关核验结论", summary: "真实发布已落库", now: now + 500,
+    }, BG);
+    expect(realPubDeliver.deliveryRecord?.deliveryStatus).toBe("published");
+    expect(realPubDeliver.syncedCommitmentIds).toEqual(["commit-by-id"]);
+
+    await harness.commit((tx) => settleProactiveDeliveryInTx(tx, sharedDeliveryKey, {
+      reviewOutcome: "publish_requested", disposition: "deliver",
+      deliveryStatus: "published", publicationRef: "pub:1:502", now: now + 600,
+    }), BG);
+
+    const finalCont = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    const finalDeliv = (await harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(finalCont.commitments["commit-by-id"]!.status).toBe("fulfilled");
+    expect(finalCont.commitments["commit-by-dkey"]!.status).toBe("fulfilled");
+    expect(finalDeliv.records[admittedDeliver.deliveryRecord!.key]!.deliveryStatus).toBe("published");
+    expect(finalDeliv.records[sharedDeliveryKey]!.deliveryStatus).toBe("published");
   });
 });

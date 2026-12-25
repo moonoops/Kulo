@@ -1,108 +1,35 @@
-import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import type { Harness, Tx } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
 import type { AssistantQuietHours, AssistantWatchRule, OngoingTaskAction, TicketRecord } from "@kulo/protocol";
 import { computeQuietHoursEndAfter, isWithinQuietHours } from "./assistant-proactive.js";
 import { computeWatchRuleVersion } from "./assistant-matter.js";
 import { AssistantDoc, ensureAssistantState, isAssistantAppActive } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
-import { compact, isRecord } from "./core/validation.js";
+import { compact } from "./core/validation.js";
 import { planError, reasonText, sourceEnabled, watchSources } from "./ongoing-plan.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch,
   ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { KuloMainCheckinsDoc, type StoredCheckin } from "./recurring-calendar.js";
-import { canInspectScheduleTarget, computeScheduleTargetAuthEpoch, type ScheduleCaller } from "./schedule-authority.js";
+import {
+  canInspectScheduleTarget, computeScheduleTargetAuthEpoch, evaluateCrossAgentWorkAuthority,
+  type CrossAgentWorkCaller, type ScheduleCaller, type WorkAuthorityGrant,
+} from "./schedule-authority.js";
 import { isTicketUnfinished, KuloStateDoc, type KuloDurableState } from "./state.js";
-
-export interface GoalAcceptanceCriterion { id: string; description: string; required: boolean }
-export interface GoalCheckpoint { id: string; summary: string; assetId?: string; at: number }
-export type GoalStatus = "active" | "waiting" | "paused" | "blocked" | "completed" | "cancelled";
-export interface GoalRecord {
-  id: string; topicId: string; conversationId: number; projectId?: string | null;
-  userWords: string; assistantDistillation: string; owner: string; supervisors: string[];
-  acceptanceCriteria: ReadonlyArray<GoalAcceptanceCriterion>; stopCondition: string; deliveryTarget: string;
-  monitoringSignal?: string; researchOutputFingerprint?: string;
-  checkpoints: ReadonlyArray<GoalCheckpoint>; status: GoalStatus;
-  revision: number; generation: number; authEpoch: string; consecutiveNoProgress: number;
-  createdAt: number; updatedAt: number;
-}
-
-export type DecisionBasisStatus = "active" | "challenged" | "revised";
-export interface DecisionBasisRecord {
-  id: string; goalId?: string; topicId: string; conversationId: number;
-  claim: string; assumptions: string[]; evidenceRefs: string[];
-  sourceWatermarks?: Record<string, string>; status: DecisionBasisStatus; revisedBy?: string;
-  createdAt: number; updatedAt: number;
-}
-
-export type WorkCommitmentActor = "kulo" | "user";
-export type WorkCommitmentEpistemic = "confirmed" | "inferred";
-export type WorkCommitmentStatus = "owed" | "deferred" | "fulfilled" | "cancelled";
-export interface WorkCommitmentRecord {
-  id: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
-  actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
-  evidenceRefs: string[]; recordedAt: number; dueAt?: number;
-  status: WorkCommitmentStatus; deliveryRecordKey?: string; updatedAt: number;
-}
-
-export type CheckBackStatus = "pending" | "paused" | "claimed" | "completed" | "cancelled";
-export type CheckBackClaimant = "timer" | "receipt";
-export interface CheckBackRecord {
-  id: string; goalId: string; topicId: string; conversationId: number; title: string;
-  revision: number; generation: number; dueAt: number; stopCondition: string; deliveryTarget: string;
-  status: CheckBackStatus; claimedBy?: CheckBackClaimant; claimedAt?: number; lastOutcome?: string;
-  archived?: boolean; pauseReason?: string; pausedUntil?: number; createdAt: number; updatedAt: number;
-}
-
-export interface WorkContinuityDurableState {
-  revision: number; goals: Record<string, GoalRecord>; decisionBases: Record<string, DecisionBasisRecord>;
-  commitments: Record<string, WorkCommitmentRecord>; checkBacks: Record<string, CheckBackRecord>;
-}
-
-const MAX_CHECKPOINTS_PER_GOAL = 32, MAX_CHECKPOINT_SUMMARY_CHARS = 1_000, MAX_TERMINAL_RECORDS = 160;
-const BARE_HOST_PATH_RE = /(?:^|[\s"'`(])(?:file:\/\/|\/(?:Users|home|private|var|tmp|etc|opt|srv)\/[^\s"'`)]+|[A-Za-z]:\\[^\s"'`)]+)/i;
-
-export const WorkContinuityDoc = defineDoc<WorkContinuityDurableState & JsonObject>({
-  kind: "kulo.work_continuity", version: 1, scope: "session",
-  initial: () => ({ revision: 0, goals: {}, decisionBases: {}, commitments: {}, checkBacks: {} }) as unknown as WorkContinuityDurableState & JsonObject,
-  checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
-});
-
+import {
+  applyGoalAuthorityGrantInDoc, assertGoalAuthorityCurrent, cleanContinuityRefs as cleanRefs,
+  continuityUid as uid, ensureWorkContinuityState, isCommitmentOwed, MAX_CHECKPOINTS_PER_GOAL,
+  pruneContinuityTerminalMap as pruneTerminalMap, reqContinuityText as reqText,
+  validateGoalCheckpoint as validateCheckpoint, WorkContinuityDoc,
+  type CheckBackClaimant, type CheckBackRecord, type DecisionBasisRecord, type DecisionBasisStatus,
+  type GoalAcceptanceCriterion, type GoalRecord, type GoalStatus, type WorkCommitmentActor,
+  type WorkCommitmentEpistemic, type WorkCommitmentRecord, type WorkCommitmentStatus,
+} from "./work-continuity-doc.js";
+import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, WorkHandoffDoc, type WorkHandoffDurableState } from "./work-handoff.js";
+export * from "./work-continuity-doc.js";
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-const uid = (prefix: string) => `${prefix}-${randomUUID().replaceAll("-", "").slice(0, 10)}`;
-const reqText = (raw: string | undefined, field: string, max = 2_000): string => {
-  const v = typeof raw === "string" ? raw.trim() : "";
-  if (!v) throw new KuloHttpError(400, "invalid_work_continuity", `${field} 不能为空。`);
-  return v.slice(0, max);
-};
-const cleanRefs = (refs: readonly string[] | undefined): string[] =>
-  Array.isArray(refs) ? [...new Set(refs.map((r) => (typeof r === "string" ? r.trim() : "")).filter(Boolean))] : [];
-
-export function ensureWorkContinuityState(doc: WorkContinuityDurableState): void {
-  if (typeof doc.revision !== "number" || !Number.isFinite(doc.revision)) doc.revision = 0;
-  if (!isRecord(doc.goals)) doc.goals = {};
-  if (!isRecord(doc.decisionBases)) doc.decisionBases = {};
-  if (!isRecord(doc.commitments)) doc.commitments = {};
-  if (!isRecord(doc.checkBacks)) doc.checkBacks = {};
-}
-function validateCheckpoint(cp: { id?: string; summary: string; assetId?: string; at: number }): GoalCheckpoint {
-  const summary = reqText(cp.summary, "checkpoint.summary", MAX_CHECKPOINT_SUMMARY_CHARS + 1);
-  if (summary.length > MAX_CHECKPOINT_SUMMARY_CHARS) throw new KuloHttpError(400, "checkpoint_too_long", "长产物请存入托管 Asset Store 并仅在检查点保存 assetId 引用。");
-  if (BARE_HOST_PATH_RE.test(summary)) throw new KuloHttpError(400, "bare_path_forbidden", "Goal 检查点摘要严禁暴露裸文件系统路径。");
-  let assetId: string | undefined;
-  if (cp.assetId !== undefined) {
-    const raw = cp.assetId.trim();
-    if (!raw || /[\\/~\0]|\.\.|^file:/i.test(raw)) throw new KuloHttpError(400, "bare_path_forbidden", "检查点长产物仅允许托管 assetId 引用，严禁传入裸文件系统路径。");
-    assetId = raw.slice(0, 128);
-  }
-  return compact({ id: cp.id?.trim() || uid("cp"), summary, assetId, at: cp.at });
-}
-function pruneTerminalMap<T extends { id: string; updatedAt: number }>(map: Record<string, T>, isTerminal: (item: T) => boolean): void {
-  const all = Object.values(map);
-  if (all.length > MAX_TERMINAL_RECORDS) all.filter(isTerminal).sort((a, b) => a.updatedAt - b.updatedAt).slice(0, all.length - MAX_TERMINAL_RECORDS).forEach((item) => delete map[item.id]);
-}
 
 export interface CreateGoalInput {
   id?: string; topicId: string; conversationId: number; projectId?: string | null;
@@ -136,13 +63,26 @@ export async function createGoalInTx(tx: Tx, input: CreateGoalInput): Promise<Go
   return clone(record);
 }
 
+export async function syncGoalAuthorityFromGrantInTx(
+  tx: Tx, input: { goalId?: string; targetKey?: string; grant?: WorkAuthorityGrant; now?: number },
+): Promise<GoalRecord | null> {
+  const continuity = await tx.doc(WorkContinuityDoc);
+  ensureWorkContinuityState(continuity);
+  const key = input.grant?.targetKey ?? input.targetKey ?? (input.goalId ? `goal:${input.goalId}` : undefined);
+  const grant = input.grant ?? (key ? await getWorkAuthorityGrantInTx(tx, key) : undefined) ?? (input.goalId ? await getWorkAuthorityGrantInTx(tx, input.goalId) : undefined);
+  if (!grant) return null;
+  const synced = applyGoalAuthorityGrantInDoc(continuity, grant, input.now ?? grant.updatedAt);
+  return synced ? clone(synced) : null;
+}
+
 export async function appendGoalCheckpointInTx(
-  tx: Tx, input: { goalId: string; id?: string; summary: string; assetId?: string; madeProgress?: boolean; researchOutputFingerprint?: string; status?: GoalStatus; now?: number },
+  tx: Tx,
+  input: { goalId: string; id?: string; summary: string; assetId?: string; madeProgress?: boolean; researchOutputFingerprint?: string; status?: GoalStatus; expectedGeneration?: number; expectedAuthEpoch?: string; actorId?: string; now?: number },
 ): Promise<GoalRecord> {
-  const doc = await tx.doc(WorkContinuityDoc);
-  ensureWorkContinuityState(doc);
+  const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const goal = doc.goals[input.goalId];
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "目标记录不存在。");
+  assertGoalAuthorityCurrent(goal, input);
   const now = input.now ?? Date.now();
   goal.checkpoints = [...goal.checkpoints, validateCheckpoint({ id: input.id, summary: input.summary, assetId: input.assetId, at: now })].slice(-MAX_CHECKPOINTS_PER_GOAL);
   goal.consecutiveNoProgress = input.madeProgress === false ? goal.consecutiveNoProgress + 1 : 0;
@@ -153,18 +93,23 @@ export async function appendGoalCheckpointInTx(
 }
 
 export async function updateGoalStatusInTx(
-  tx: Tx, input: { goalId: string; status: GoalStatus; bumpGeneration?: boolean; authEpoch?: string; now?: number },
+  tx: Tx,
+  input: { goalId: string; status: GoalStatus; bumpGeneration?: boolean; authEpoch?: string; expectedGeneration?: number; expectedAuthEpoch?: string; actorId?: string; now?: number },
 ): Promise<GoalRecord> {
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const goal = doc.goals[input.goalId];
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "目标记录不存在。");
+  assertGoalAuthorityCurrent(goal, input);
   const now = input.now ?? Date.now();
   goal.status = input.status; goal.revision++;
-  if (input.bumpGeneration || input.status === "cancelled") goal.generation++;
+  const genAdvanced = Boolean(input.bumpGeneration || input.status === "cancelled");
+  if (genAdvanced) goal.generation++;
   if (input.authEpoch) goal.authEpoch = input.authEpoch;
-  if (input.status === "cancelled") {
-    for (const cb of Object.values(doc.checkBacks)) if (cb.goalId === goal.id && (cb.status === "pending" || cb.status === "paused")) {
-      cb.status = "cancelled"; delete cb.pauseReason; delete cb.pausedUntil; cb.generation++; cb.revision++; cb.updatedAt = now;
+  if (genAdvanced) {
+    for (const cb of Object.values(doc.checkBacks)) if (cb.goalId === goal.id && (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed")) {
+      cb.status = "cancelled"; delete cb.pauseReason; delete cb.pausedUntil;
+      if (input.status !== "cancelled") cb.lastOutcome = "stale_goal_generation";
+      cb.generation++; cb.revision++; cb.updatedAt = now;
     }
   }
   goal.updatedAt = now; doc.revision++;
@@ -208,7 +153,6 @@ export async function reviewDecisionBasisInTx(
   cur.updatedAt = now; doc.revision++;
   return compact({ previous: clone(cur), replacement });
 }
-export const isCommitmentOwed = (c: Pick<WorkCommitmentRecord, "status">): boolean => c.status === "owed" || c.status === "deferred";
 export interface RecordWorkCommitmentInput {
   id?: string; goalId?: string; topicId: string; conversationId: number; projectId?: string | null;
   actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
@@ -236,8 +180,7 @@ export async function recordWorkCommitmentInTx(tx: Tx, input: RecordWorkCommitme
 export async function settleWorkCommitmentInTx(
   tx: Tx, input: { id: string; status: WorkCommitmentStatus; publicationRef?: string; outcomeReason?: string; now?: number },
 ): Promise<WorkCommitmentRecord> {
-  const doc = await tx.doc(WorkContinuityDoc);
-  ensureWorkContinuityState(doc);
+  const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const rec = doc.commitments[input.id];
   if (!rec) throw new KuloHttpError(404, "commitment_not_found", "承诺记录不存在。");
   const now = input.now ?? Date.now();
@@ -256,14 +199,11 @@ export async function settleWorkCommitmentInTx(
       if (linked && linked.reviewOutcome !== "cancelled" && linked.deliveryStatus !== "published") { linked.deliveryStatus = input.status; linked.updatedAt = now; }
     }
   }
-  doc.revision++;
-  return clone(rec);
+  doc.revision++; return clone(rec);
 }
-
 export interface SettleFiniteWatchHitInput {
-  ruleId: string; now: number; wakeId?: string; goalId?: string;
-  topicId?: string; conversationId?: number; projectId?: string | null;
-  situationId?: string; situationKey?: string; sourceApp?: string; sourceLabel?: string;
+  ruleId: string; now: number; wakeId?: string; goalId?: string; topicId?: string; conversationId?: number;
+  projectId?: string | null; situationId?: string; situationKey?: string; sourceApp?: string; sourceLabel?: string;
   title: string; summary: string; evidenceRefs?: readonly string[]; sourceEventIds?: readonly string[];
   isCritical?: boolean; quietHours?: AssistantQuietHours;
 }
@@ -365,12 +305,15 @@ export async function scheduleCheckBackInTx(tx: Tx, input: ScheduleCheckBackInpu
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const now = input.now ?? Date.now(), id = input.id?.trim() || uid("cb");
   if (typeof input.dueAt !== "number" || !Number.isFinite(input.dueAt) || input.dueAt <= 0) throw planError("请选择有效的复查时间。");
-  const record: CheckBackRecord = {
-    id, goalId: reqText(input.goalId, "goalId", 128), topicId: reqText(input.topicId, "topicId", 128),
+  const goalId = reqText(input.goalId, "goalId", 128), parentGoal = doc.goals[goalId];
+  const record: CheckBackRecord = compact({
+    id, goalId, topicId: reqText(input.topicId, "topicId", 128),
     conversationId: input.conversationId, title: reqText(input.title, "title", 200),
-    revision: 1, generation: 1, dueAt: input.dueAt, stopCondition: reqText(input.stopCondition, "stopCondition", 500),
-    deliveryTarget: reqText(input.deliveryTarget, "deliveryTarget", 256), status: "pending", createdAt: now, updatedAt: now,
-  };
+    revision: 1, generation: 1,
+    goalGeneration: parentGoal?.generation, goalAuthEpoch: parentGoal?.authEpoch,
+    dueAt: input.dueAt, stopCondition: reqText(input.stopCondition, "stopCondition", 500),
+    deliveryTarget: reqText(input.deliveryTarget, "deliveryTarget", 256), status: "pending" as const, createdAt: now, updatedAt: now,
+  });
   doc.checkBacks[id] = record; doc.revision++;
   pruneTerminalMap(doc.checkBacks, (cb) => cb.status === "completed" || cb.status === "cancelled");
   return clone(record);
@@ -425,10 +368,16 @@ export async function claimCheckBackInTx(
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id];
   if (!cb) return { claimed: false, reason: "not_found" };
-  const topic = stateDoc.topics?.[cb.topicId];
-  if (doc.goals[cb.goalId]?.status === "cancelled" || (topic && (topic.deletedAt !== undefined || topic.archivedFromRoot))) {
+  const topic = stateDoc.topics?.[cb.topicId], parentGoal = doc.goals[cb.goalId];
+  if (parentGoal?.status === "cancelled" || (topic && (topic.deletedAt !== undefined || topic.archivedFromRoot))) {
     if (cb.status === "pending" || cb.status === "paused") { cb.status = "cancelled"; cb.generation++; cb.revision++; cb.updatedAt = input.now; doc.revision++; }
     return { claimed: false, reason: "cancelled", record: clone(cb) };
+  }
+  if (parentGoal && ((cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch))) {
+    if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
+      cb.status = "cancelled"; cb.lastOutcome = "stale_goal_generation"; cb.generation++; cb.revision++; cb.updatedAt = input.now; doc.revision++;
+    }
+    return { claimed: false, reason: "stale_generation", record: clone(cb) };
   }
   if (cb.status === "pending" && cb.generation === input.expectedGeneration) {
     Object.assign(cb, { status: "claimed" as const, claimedBy: input.claimant, claimedAt: input.now, updatedAt: input.now });
@@ -436,7 +385,9 @@ export async function claimCheckBackInTx(
     return { claimed: true, record: clone(cb) };
   }
   if (cb.status === "claimed") return { claimed: false, reason: "already_claimed", record: clone(cb) };
-  if (cb.status === "cancelled") return { claimed: false, reason: "cancelled", record: clone(cb) };
+  if (cb.status === "cancelled") {
+    return { claimed: false, reason: cb.lastOutcome === "stale_goal_generation" && cb.generation !== input.expectedGeneration ? "stale_generation" : "cancelled", record: clone(cb) };
+  }
   if (cb.status === "paused") return { claimed: false, reason: "paused", record: clone(cb) };
   if (cb.status === "completed") return { claimed: false, reason: cb.claimedBy && cb.generation === input.expectedGeneration + 1 ? "already_claimed" : "completed", record: clone(cb) };
   return { claimed: false, reason: "stale_generation", record: clone(cb) };
@@ -449,7 +400,9 @@ export async function completeCheckBackInTx(
 ): Promise<CheckBackRecord | null> {
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id];
+  const parentGoal = cb ? doc.goals[cb.goalId] : undefined;
   if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) return null;
+  if (parentGoal && cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation) return null;
   Object.assign(cb, { status: "completed" as const, lastOutcome: input.outcome?.trim() || "已完成单次复查", updatedAt: input.now ?? Date.now() });
   cb.revision++; doc.revision++;
   return clone(cb);
@@ -480,35 +433,102 @@ export interface QueryAuthorizedAgendaOptions { now?: number; includeCompleted?:
 const resolveRecordTopicId = (state: Readonly<KuloDurableState>, topicId: string | undefined, cid?: number): string =>
   (cid !== undefined && cid > 0 ? state.conversationToTopic?.[String(cid)] : undefined) || topicId?.trim() || "root";
 
+const redactSummary = (s: string, max: number) =>
+  P.redactSecrets(P.redactSensitiveText(s)).replace(/\s+/g, " ").trim().slice(0, max);
+const findAgendaTopicGrant = (h: Readonly<WorkHandoffDurableState>, tid: string): WorkAuthorityGrant | undefined =>
+  h.grants[`topic:${tid}`] ?? (h.grants[tid]?.kind === "topic" ? h.grants[tid] : undefined);
+
 export async function queryAuthorizedAgendaInTx(
   tx: Tx, callerOrInput: ScheduleCaller | ({ caller: ScheduleCaller } & QueryAuthorizedAgendaOptions), opts?: QueryAuthorizedAgendaOptions,
 ): Promise<AuthorizedAgendaView> {
   const caller = "caller" in callerOrInput ? callerOrInput.caller : callerOrInput;
   const options: QueryAuthorizedAgendaOptions = "caller" in callerOrInput ? callerOrInput : (opts ?? {});
   const includeDone = options.includeCompleted === true;
-  const [continuity, stateDoc, asstDoc, checkinsDoc] = await Promise.all([
-    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc),
+  const [continuity, stateDoc, asstDoc, checkinsDoc, handoffDoc] = await Promise.all([
+    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc), tx.doc(WorkHandoffDoc),
   ]);
-  ensureWorkContinuityState(continuity);
-  const canRead = (tid: string | undefined, cid?: number) => {
+  ensureWorkContinuityState(continuity); ensureWorkHandoffState(handoffDoc);
+  const resolveValidTopic = (tid: string | undefined, cid?: number): string | null => {
     const mapped = cid !== undefined && cid > 0 ? stateDoc.conversationToTopic?.[String(cid)] : undefined, explicit = tid?.trim();
-    if (explicit && mapped && explicit !== mapped) return false;
-    return canInspectScheduleTarget(stateDoc, caller, { topicId: mapped || explicit || "root" });
+    return explicit && mapped && explicit !== mapped ? null : (mapped || explicit || "root");
+  };
+  const canRead = (tid: string | undefined, cid?: number) => {
+    const resolved = resolveValidTopic(tid, cid);
+    return resolved !== null && canInspectScheduleTarget(stateDoc, caller, { topicId: resolved });
+  };
+  const checkGrant = (
+    tid: string | undefined, cid: number | undefined, kind: "ticket" | "goal" | "topic",
+    projectId: string | null | undefined, grant: WorkAuthorityGrant | undefined,
+  ): WorkAuthorityGrant | null => {
+    const resolved = resolveValidTopic(tid, cid);
+    if (!resolved || !grant?.authEpoch || caller.isWorker || !caller.topicId) return null;
+    if (caller.isAutomaticTurn && resolved !== caller.topicId) return null;
+    const tp = resolved !== "root" ? stateDoc.topics?.[resolved] : stateDoc.topics?.root;
+    if (resolved !== "root" && (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot)) return null;
+    const auth = evaluateCrossAgentWorkAuthority(stateDoc, asstDoc, caller as CrossAgentWorkCaller, {
+      targetKey: grant.targetKey, kind, topicId: resolved, projectId,
+    }, grant);
+    return auth.grantValid && (auth.role === "owner" || auth.role === "supervisor") && auth.exists && auth.summary ? grant : null;
+  };
+  const goalGrantFor = (g: Readonly<GoalRecord>): WorkAuthorityGrant | null => {
+    const cand = handoffDoc.grants[`goal:${g.id}`] ?? handoffDoc.grants[g.id] ?? findAgendaTopicGrant(handoffDoc, g.topicId);
+    if (!cand || (cand.kind === "goal" && g.generation > cand.generation)) return null;
+    return checkGrant(g.topicId, g.conversationId, cand.kind, g.projectId, cand);
+  };
+  const ticketGrantFor = (t: Readonly<TicketRecord>): WorkAuthorityGrant | null => {
+    const resolved = resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId);
+    const cand = handoffDoc.grants[`ticket:${t.id}`] ?? handoffDoc.grants[t.id] ?? findAgendaTopicGrant(handoffDoc, resolved);
+    return checkGrant(t.originTopicId, t.originConversationId, cand?.kind ?? "ticket", t.projectId ?? t.originProjectId, cand);
   };
   const matchProj = (pid?: string | null) => options.projectId === undefined || (pid ?? null) === options.projectId;
-  const goals = Object.values(continuity.goals).filter((g) => (includeDone || (g.status !== "completed" && g.status !== "cancelled")) && matchProj(g.projectId) && canRead(g.topicId, g.conversationId)).map(clone);
-  const commitments = Object.values(continuity.commitments).filter((c) => (includeDone || isCommitmentOwed(c)) && matchProj(c.projectId) && canRead(c.topicId, c.conversationId)).map(clone);
-  const checkBacks = Object.values(continuity.checkBacks).filter((cb) => (includeDone || (cb.status !== "completed" && cb.status !== "cancelled")) && canRead(cb.topicId, cb.conversationId)).map(clone);
+
+  const goals: GoalRecord[] = [];
+  for (const g of Object.values(continuity.goals)) {
+    if ((!includeDone && (g.status === "completed" || g.status === "cancelled")) || !matchProj(g.projectId)) continue;
+    const direct = canRead(g.topicId, g.conversationId), grant = direct ? null : goalGrantFor(g);
+    if (!direct && !grant) continue;
+    const copy = clone(g);
+    if (!direct && grant) {
+      copy.owner = grant.ownerId; copy.supervisors = [...grant.supervisors];
+      copy.assistantDistillation = redactSummary(copy.assistantDistillation, 240);
+      copy.userWords = copy.assistantDistillation;
+      copy.checkpoints = copy.checkpoints.map((cp) => ({ ...cp, summary: redactSummary(cp.summary, 240) }));
+    }
+    goals.push(copy);
+  }
+  const commitments = Object.values(continuity.commitments).filter((c) =>
+    (includeDone || isCommitmentOwed(c)) && matchProj(c.projectId)
+    && (canRead(c.topicId, c.conversationId) || Boolean(c.goalId && continuity.goals[c.goalId] && goalGrantFor(continuity.goals[c.goalId]!))),
+  ).map((c) => (canRead(c.topicId, c.conversationId) ? clone(c) : { ...clone(c), summary: redactSummary(c.summary, 240), evidenceRefs: [] }));
+  const checkBacks = Object.values(continuity.checkBacks).filter((cb) =>
+    (includeDone || (cb.status !== "completed" && cb.status !== "cancelled"))
+    && (canRead(cb.topicId, cb.conversationId) || Boolean(continuity.goals[cb.goalId] && goalGrantFor(continuity.goals[cb.goalId]!))),
+  ).map((cb) => (canRead(cb.topicId, cb.conversationId) ? clone(cb) : { ...clone(cb), title: redactSummary(cb.title, 200) }));
   const checkins = Object.values(checkinsDoc.checkins ?? {}).filter((c) => (includeDone || (!c.plan?.cancelledAt && !c.work?.completed)) && canRead(c.topicId, c.boundConversationId)).map((c) => (c.domain === "health" ? { ...clone(c), title: "健康检查" } : clone(c)));
   const watchRules = (asstDoc.watchRules ?? []).filter((w) => (includeDone || (!w.plan?.cancelledAt && (w.status === "active" || w.status === "paused"))) && canRead(w.targetTopicId || "root")).map((w) => (watchSources(w).includes("apple-health") ? { ...clone(w), label: "健康关注" } : clone(w)));
-  const tickets = Object.values(stateDoc.tickets ?? {}).filter((t) => (includeDone || isTicketUnfinished(t) || Boolean(t.schedule && !t.schedule.deletedAt && !t.schedule.plan?.cancelledAt)) && matchProj(t.projectId ?? t.originProjectId) && canRead(t.originTopicId, t.originConversationId)).map(clone);
+  const tickets: TicketRecord[] = [], ticketGrantOwners = new Map<string, string>();
+  for (const t of Object.values(stateDoc.tickets ?? {})) {
+    if ((!includeDone && !isTicketUnfinished(t) && !Boolean(t.schedule && !t.schedule.deletedAt && !t.schedule.plan?.cancelledAt)) || !matchProj(t.projectId ?? t.originProjectId)) continue;
+    const direct = canRead(t.originTopicId, t.originConversationId), grant = direct ? null : ticketGrantFor(t);
+    if (!direct && !grant) continue;
+    const copy = clone(t);
+    if (!direct && grant) {
+      ticketGrantOwners.set(copy.id, grant.ownerId);
+      copy.title = redactSummary(copy.title, 120); copy.goal = redactSummary(copy.goal, 200);
+      if (copy.userSummary) copy.userSummary = redactSummary(copy.userSummary, 200);
+      if (copy.latestReport) copy.latestReport = { ...copy.latestReport, summary: redactSummary(copy.latestReport.summary, 240) };
+      delete copy.contextSummary; delete copy.assignment; delete copy.memberUpdates; delete copy.inputAttachmentIds;
+      if (copy.memberExecution) copy.memberExecution = { ...copy.memberExecution, instructions: "" };
+    }
+    tickets.push(copy);
+  }
   const items: AgendaSummaryItem[] = [
     ...goals.map((g) => compact({ kind: "goal" as const, id: g.id, topicId: g.topicId, title: g.assistantDistillation, status: g.status, owner: g.owner })),
     ...commitments.map((c) => compact({ kind: "commitment" as const, id: c.id, topicId: c.topicId, title: c.summary, status: c.status, dueAt: c.dueAt, owner: c.actor })),
     ...checkBacks.map((cb) => compact({ kind: "check_back" as const, id: cb.id, topicId: cb.topicId, title: cb.title, status: cb.status, dueAt: cb.dueAt })),
     ...checkins.map((c) => compact({ kind: "checkin" as const, id: c.id, topicId: c.topicId, title: c.title, status: c.enabled ? "active" : "paused", dueAt: c.nextRunAt ?? undefined })),
     ...watchRules.map((w) => compact({ kind: "watch" as const, id: w.id, topicId: w.targetTopicId ?? "root", title: w.label, status: w.status, dueAt: w.expiresAt })),
-    ...tickets.map((t) => compact({ kind: "ticket" as const, id: t.id, topicId: resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId), title: t.title, status: t.status, dueAt: t.schedule?.nextRunAt ?? undefined, owner: t.role })),
+    ...tickets.map((t) => compact({ kind: "ticket" as const, id: t.id, topicId: resolveRecordTopicId(stateDoc, t.originTopicId, t.originConversationId), title: t.title, status: t.status, dueAt: t.schedule?.nextRunAt ?? undefined, owner: ticketGrantOwners.get(t.id) ?? t.role })),
   ];
   return { goals, commitments, checkBacks, checkins, watchRules, tickets, items };
 }

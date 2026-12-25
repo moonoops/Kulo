@@ -19,6 +19,7 @@ import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-d
 import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "./ui-cards.js";
+import { ensureWorkContinuityState, isCommitmentOwed, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { withoutRevokedEntries } from "./workspace-memory-replay.js";
 
 // --- Three Independent Dimensions (Stage 1 P0-C / §4.2) ---
@@ -235,7 +236,33 @@ export async function settleProactiveDeliveryInTx(
   }
   if (nextDelivery) rec.deliveryStatus = nextDelivery;
   rec.updatedAt = patch.now;
+  if (rec.reviewOutcome === "cancelled") {
+    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "cancelled", patch.now);
+  } else if (rec.deliveryStatus === "published" && !rec.notificationPending) {
+    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", patch.now);
+  }
   return rec;
+}
+
+async function syncLinkedCommitmentsForDeliveryKeyInTx(
+  tx: Tx, deliveryKey: string, targetStatus: "fulfilled" | "cancelled", now: number,
+): Promise<void> {
+  const continuityDoc = await tx.doc(WorkContinuityDoc);
+  ensureWorkContinuityState(continuityDoc);
+  let dirty = false;
+  for (const c of Object.values(continuityDoc.commitments)) {
+    if (c.deliveryRecordKey !== deliveryKey) continue;
+    if (targetStatus === "fulfilled" && isCommitmentOwed(c)) {
+      c.status = "fulfilled";
+      c.updatedAt = Math.max(c.updatedAt, now);
+      dirty = true;
+    } else if (targetStatus === "cancelled" && c.status !== "fulfilled" && c.status !== "cancelled") {
+      c.status = "cancelled";
+      c.updatedAt = Math.max(c.updatedAt, now);
+      dirty = true;
+    }
+  }
+  if (dirty) continuityDoc.revision++;
 }
 
 export async function confirmProactiveNotificationInTx(tx: Tx, key: string, now: number): Promise<boolean> {
@@ -253,6 +280,9 @@ export async function confirmProactiveNotificationInTx(tx: Tx, key: string, now:
   }
   rec.wakeSettledAt ??= now;
   rec.updatedAt = now;
+  if (rec.deliveryStatus === "published") {
+    await syncLinkedCommitmentsForDeliveryKeyInTx(tx, key, "fulfilled", now);
+  }
   return true;
 }
 
