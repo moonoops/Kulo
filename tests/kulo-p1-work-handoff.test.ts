@@ -5347,4 +5347,140 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     }, BG);
     void rootConv;
   });
+
+  it("22. Gate 2-4 R10 (#398 Astra R9 P2-03 #3.1 & #3.2: ProactiveDeliveryRecord durable deferredDraftText/deferredDisposition metadata & project-topic personal relationship forgottenTerms union on attach_next)", async () => {
+    const { harness, rootCid } = await openBareHarness();
+    const projConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const projCid = Number(projConv.id);
+    const now = 1_950_000_000_000;
+
+    // --- 1. P2-03 #3.1: Durable deferred draft & evidence metadata on ProactiveDeliveryRecord + supplementary event deletion scrubbing ---
+    let defKeyA = "", defKeyB = "";
+    await harness.commit(async (tx) => {
+      const recA = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-r10-def-a", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit-r10-def-a", situationKey: "sit:r10-def-a", sourceApp: "lark:ops", sourceLabel: "飞书",
+        title: "静默期暂存草稿", summary: "原始事项", ruleIds: ["rule-r10-1"], sourceEventIds: ["ev-r10-prim-a"],
+        requestId: "req-r10-def-a", deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred",
+        deferredDraftText: "经核实飞书与 Spark 补证后的正式草稿全文",
+        deferredDisposition: "deliver",
+        deferredUsedEvidenceSources: [{ sourceApp: "spark", authEpoch: "root:1:p1:h0", observedEpoch: "p1:o1" }],
+        deferredSupplementaryEventIds: ["ev-r10-supp-a"],
+        createdAt: now, updatedAt: now,
+      });
+      defKeyA = recA.key;
+      const recB = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "w-r10-def-b", target: "root", conversationId: rootCid, generation: 1, track: "unrequested",
+        situationId: "sit-r10-def-b", situationKey: "sit:r10-def-b", sourceApp: "lark:ops", sourceLabel: "飞书",
+        title: "静默期暂存顺带提醒", summary: "原始事项 B", ruleIds: [], sourceEventIds: ["ev-r10-prim-b"],
+        requestId: "req-r10-def-b", deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred",
+        deferredDraftText: "跨静默期保留的 attach_next 草稿",
+        deferredDisposition: "attach_next",
+        deferredSupplementaryEventIds: ["ev-r10-supp-delete"],
+        createdAt: now + 1, updatedAt: now + 1,
+      });
+      defKeyB = recB.key;
+    }, BG);
+
+    const defSnap1 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(defSnap1.records[defKeyA]).toMatchObject({
+      deliveryStatus: "deferred",
+      deferredDraftText: "经核实飞书与 Spark 补证后的正式草稿全文",
+      deferredDisposition: "deliver",
+      deferredUsedEvidenceSources: [{ sourceApp: "spark", authEpoch: "root:1:p1:h0", observedEpoch: "p1:o1" }],
+      deferredSupplementaryEventIds: ["ev-r10-supp-a"],
+    });
+    expect(defSnap1.records[defKeyB]).toMatchObject({
+      deliveryStatus: "deferred",
+      deferredDraftText: "跨静默期保留的 attach_next 草稿",
+      deferredDisposition: "attach_next",
+      deferredSupplementaryEventIds: ["ev-r10-supp-delete"],
+    });
+
+    // Settling `recA` clears deferred draft fields; deleting supplementary event `ev-r10-supp-delete` cancels & scrubs `recB`:
+    await harness.commit(async (tx) => {
+      await settleProactiveDeliveryInTx(tx, defKeyA, {
+        reviewOutcome: "prepared", disposition: "attach_next", deliveryStatus: "none", outcomeReason: "attach_next_enqueued", now: now + 10,
+      });
+      await cancelProactiveDeliveriesForDeletedEventsInTx(tx, { eventIds: ["ev-r10-supp-delete"], now: now + 11 });
+    }, BG);
+    const defSnap2 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!;
+    expect(defSnap2.records[defKeyA]?.deferredDraftText).toBeUndefined();
+    expect(defSnap2.records[defKeyA]?.deferredDisposition).toBeUndefined();
+    expect(defSnap2.records[defKeyB]?.reviewOutcome).toBe("cancelled");
+    expect(defSnap2.records[defKeyB]?.deferredDraftText).toBeUndefined();
+    expect(defSnap2.records[defKeyB]?.deferredSupplementaryEventIds).toBeUndefined();
+
+    // --- 2. P2-03 #3.2: Project topic (`projectId !== null`) MUST revoke `attach_next` items matching personal (`projectId = null`, relationship.md) `forgottenPreferences` across `summary` AND `why`! ---
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const projDoc = await tx.doc(KuloProjectsDoc);
+      const asst = await tx.doc(AssistantDoc);
+      asst.enabled = true;
+      asst.lark = { enabled: true, selectedProfiles: ["ops"] } as never;
+      projDoc.projects["proj-r10-dolphin"] = {
+        id: "proj-r10-dolphin", name: "海豚网关项目", deviceId: "local", workspaceDir: "/proj-dolphin", directoryId: "dir-dolphin",
+        revision: 1, grantRevision: 1, notes: "", createdAt: now, updatedAt: now,
+      };
+      st.topics!["t-proj-r10"] = {
+        id: "t-proj-r10", title: "海豚项目会话", conversationId: projCid, projectId: "proj-r10-dolphin",
+        createdAt: now, updatedAt: now,
+      };
+      st.conversationToTopic![String(projCid)] = "t-proj-r10";
+    }, BG);
+
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r10-proj-summary", conversationId: projCid, topicId: "t-proj-r10", projectScope: "proj:proj-r10-dolphin",
+      summary: "顺带提醒：已按你的通知偏好蓝色海豚整理完部署清单", why: "项目状态同步",
+      sourceApp: "lark:ops", createdAt: now + 20,
+    }, BG);
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r10-proj-why", conversationId: projCid, topicId: "t-proj-r10", projectScope: "proj:proj-r10-dolphin",
+      summary: "顺带提醒：阶段构建产物已归档", why: "命中个人协作偏好：通知偏好蓝色海豚",
+      sourceApp: "lark:ops", createdAt: now + 21,
+    }, BG);
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r10-proj-clean", conversationId: projCid, topicId: "t-proj-r10", projectScope: "proj:proj-r10-dolphin",
+      summary: "顺带提醒：普通压测报告已归档", why: "常规巡检同步",
+      sourceApp: "lark:ops", createdAt: now + 22,
+    }, BG);
+
+    const [stBeforeForget, asstSnap, pBeforeForget] = await Promise.all([
+      harness.snapshot(KuloStateDoc, BG), harness.snapshot(AssistantDoc, BG), harness.snapshot(PersonalityDoc, BG),
+    ]);
+    const selBeforeForget = selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), projCid, "proj:proj-r10-dolphin", idFn, stBeforeForget, undefined,
+      { assistantDoc: asstSnap, personalityDoc: pBeforeForget, projectId: "proj-r10-dolphin" },
+    );
+    expect(selBeforeForget.ids).toEqual(["att-r10-proj-summary", "att-r10-proj-why", "att-r10-proj-clean"]);
+
+    // Delete personal preference from `relationship.md` -> writes `forgottenPreferences` with `projectId: null` (while `forgottenTerms` is empty and project `proj-r10-dolphin` has no project-scoped forgotten preference):
+    await harness.commit(async (tx) => {
+      const pDoc = await tx.doc(PersonalityDoc);
+      pDoc.forgottenTerms = [];
+      pDoc.forgottenPreferences = [{
+        term: "通知偏好蓝色海豚", normalized: "通知偏好蓝色海豚", projectId: null, addedAt: now + 30,
+      }];
+    }, BG);
+
+    const pAfterForget = await harness.snapshot(PersonalityDoc, BG);
+    const selAfterForget = selectPendingAttachNext(
+      await harness.snapshot(ProactiveDeliveryDoc, BG), projCid, "proj:proj-r10-dolphin", idFn, stBeforeForget, undefined,
+      { assistantDoc: asstSnap, personalityDoc: pAfterForget, projectId: "proj-r10-dolphin" },
+    );
+    expect(selAfterForget.ids).toEqual(["att-r10-proj-clean"]);
+    expect(selAfterForget.block).not.toContain("通知偏好蓝色海豚");
+
+    // `consumePrivateAttachNext` purges the two revoked items (counting ONLY `att-r10-proj-clean` as consumed = 1!):
+    const consumedCount = await consumePrivateAttachNext(harness, projCid, selBeforeForget.tokens, BG);
+    expect(consumedCount).toBe(1);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[String(projCid)]).toBeUndefined();
+
+    // Subsequent `enqueuePrivateAttachNext` on project topic with personal forgotten term `"通知偏好蓝色海豚"` is blocked immediately at enqueue:
+    await enqueuePrivateAttachNext(harness, {
+      id: "att-r10-proj-post-forget", conversationId: projCid, topicId: "t-proj-r10", projectScope: "proj:proj-r10-dolphin",
+      summary: "再次尝试入队通知偏好蓝色海豚", sourceApp: "lark:ops", createdAt: now + 40,
+    }, BG);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[String(projCid)]).toBeUndefined();
+  });
 });

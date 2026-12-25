@@ -6,7 +6,7 @@ import {
   mobileDeviceLabel, resolveEffectiveExecutionMode, type TicketRecord,
 } from "@kulo/protocol";
 import {
-  buildHostActionConfirmCard, effectiveConfirmationEffect, hostActionFingerprint,
+  ActionConfirmationsDoc, buildHostActionConfirmCard, effectiveConfirmationEffect, hostActionFingerprint,
   type KuloActionConfirmations, type PendingActionConfirmation,
 } from "./action-confirmations.js";
 import {
@@ -21,7 +21,7 @@ import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
 import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts/events-and-jobs.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { CoordinatorEventEntry, KuloStateDoc, isTicketUnfinished } from "./state.js";
+import { CoordinatorEventEntry, KuloStateDoc } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type { HostActionCaller, HostActionDecideOutcome, HostActionRunOutcome } from "./tools-host-action.js";
 
@@ -131,8 +131,15 @@ export class HubHostActions {
   async #setTicketWaiting(ticketId: string, guard: (t: TicketRecord) => boolean, waiting: TicketRecord["waiting"], context: Context) {
     const now = Date.now();
     await this.#d.harness.commit(async (tx) => {
-      const ticket = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+      const [stateDoc, acDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ActionConfirmationsDoc)]);
+      const ticket = stateDoc.tickets[ticketId];
       if (!ticket || !guard(ticket)) return;
+      const reqId = waiting?.requestId;
+      if (reqId) {
+        const req = acDoc.byId?.[reqId];
+        if (!req || (req.status !== "pending_orchestrator" && req.status !== "pending") || req.executed || req.supersededByWait) return;
+        if (ticket.waiting?.requestId !== undefined && ticket.waiting.requestId !== reqId) return;
+      }
       ticket.waiting = waiting;
       ticket.updatedAt = now;
     }, context);
@@ -320,25 +327,41 @@ export class HubHostActions {
       const topicId = (await harness.snapshot(KuloStateDoc, context))?.conversationToTopic?.[String(caller.conversationId)];
       const summary = this.#redact(payload.summary);
       const reason = input.reason ? this.#redact(input.reason) : undefined;
+      const detail = reason ? `${summary}（${reason}）` : summary;
       const built = buildHostActionConfirmCard({
         envName: payload.envName, summary, commands: payload.commands.map(this.#redact), cwd: payload.cwd, reason,
       });
       const { confirmation } = await actionConfirmations.attachCardToRequest(
-        pending.id, compact({ topicId, ticketId: payload.ticketId, callId: caller.callId, cardInput: built.input, logicalIds: built.logicalIds }), context,
+        pending.id,
+        compact({
+          topicId, ticketId: payload.ticketId, callId: caller.callId, expectedRunEpoch: payload.runEpoch,
+          cardInput: built.input, logicalIds: built.logicalIds,
+          bindInTx: payload.ticketId ? async (tx: Tx, live: PendingActionConfirmation) => {
+            const tk = (await tx.doc(KuloStateDoc)).tickets[payload.ticketId!];
+            const epochOk = payload.runEpoch === undefined || tk?.runEpoch === payload.runEpoch
+              || (tk?.runEpoch === payload.runEpoch + 1 && tk.waiting?.requestId === live.id);
+            if (!tk || tk.status !== "waiting" || !epochOk || live.executed || live.supersededByWait) return;
+            if (tk.waiting?.requestId !== undefined && tk.waiting.requestId !== live.id) return;
+            const now = Date.now();
+            tk.waiting = {
+              reason: "user", since: now, detail,
+              waitToken: `host-action:${live.cardId}`, cardId: live.cardId, requestId: live.id, options: CONFIRM_OPTIONS,
+            };
+            tk.updatedAt = now;
+          } : undefined,
+        }),
+        context,
       );
-      if (payload.ticketId) {
-        await this.#setTicketWaiting(payload.ticketId, isTicketUnfinished, {
-          reason: "user", since: Date.now(), detail: reason ? `${summary}（${reason}）` : summary,
-          waitToken: `host-action:${confirmation.cardId}`, cardId: confirmation.cardId, requestId: confirmation.id, options: CONFIRM_OPTIONS,
-        }, context);
-        await runtimeGates.broadcastTickets(context);
+      if (confirmation.status !== "pending" || !confirmation.cardId || confirmation.supersededByWait) {
+        return { status: "already_resolved", requestId: pending.id, message: ALREADY_RESOLVED_MSG };
       }
+      if (payload.ticketId) await runtimeGates.broadcastTickets(context);
       const cfgSnap = await harness.snapshot(KuloSettingsDoc, context);
       const decideTool = isMainBrainProviderId(cfgSnap?.model?.mainBrain?.provider)
         ? `kulo_tasks(action="decide_host_action", request_id="${confirmation.id}", decision="approve"|"deny")`
         : "kulo_host_action_decide";
       return {
-        status: "awaiting_user_confirmation", requestId: confirmation.id, cardId: confirmation.cardId!, envId: payload.envId, envName: payload.envName,
+        status: "awaiting_user_confirmation", requestId: confirmation.id, cardId: confirmation.cardId, envId: payload.envId, envName: payload.envName,
         message: `已向用户弹出本机操作确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中回复，你可以再次调用 ${decideTool} 直接执行并自动收口该卡片。`,
       };
     }

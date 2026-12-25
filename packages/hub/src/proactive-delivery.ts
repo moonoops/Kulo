@@ -59,10 +59,12 @@ export interface ProactiveDeliveryRecord {
   requestId: string; contextOnly?: boolean;
   reviewOutcome: BackstageReviewOutcome; disposition: HandoffDisposition; deliveryStatus: ProactiveDeliveryStatus;
   outcomeReason?: string; whyEvidence?: string; publicationRef?: string; compensatedAt?: number;
+  deferredDraftText?: string; deferredDisposition?: "deliver" | "attach_next";
+  deferredUsedEvidenceSources?: Array<{ sourceApp: string; authEpoch: string; observedEpoch: string }>;
+  deferredSupplementaryEventIds?: string[];
   wakeSettledAt?: number; matterObligationPreserved?: boolean;
   notificationPending?: boolean; notificationId?: string; notifiedAt?: number;
-  activeSendToken?: string; sendingLeaseUntil?: number;
-  createdAt: number; updatedAt: number;
+  activeSendToken?: string; sendingLeaseUntil?: number; createdAt: number; updatedAt: number;
 }
 
 export interface PrivateAttachNextItem {
@@ -527,6 +529,9 @@ export async function settleProactiveDeliveryInTx(
     nextDelivery ??= "none";
   }
   if (nextDelivery) rec.deliveryStatus = nextDelivery;
+  if (rec.deliveryStatus !== "deferred") {
+    delete rec.deferredDraftText; delete rec.deferredDisposition; delete rec.deferredUsedEvidenceSources; delete rec.deferredSupplementaryEventIds;
+  }
   rec.updatedAt = patch.now;
   if (rec.reviewOutcome === "cancelled") {
     purgeAttachNextForRevocationsInDoc(doc, { cancelledKeys: new Set([key]) });
@@ -639,8 +644,9 @@ function isAttachNextItemRevokedInDocs(
     }
   }
   if (live?.personalityDoc) {
-    const projId = live.projectId !== undefined ? live.projectId : (state?.topics?.[item.topicId]?.projectId ?? null);
-    const terms = forgottenForScope(live.personalityDoc, projId);
+    const rawScopeProj = typeof item.projectScope === "string" && item.projectScope.startsWith("proj:") ? item.projectScope.slice(5).split(":")[0] || null : null;
+    const projId = live.projectId !== undefined ? live.projectId : (state?.topics?.[item.topicId]?.projectId ?? rawScopeProj);
+    const terms = [...forgottenForScope(live.personalityDoc, projId, "relationship"), ...forgottenForScope(live.personalityDoc, null, "relationship")];
     if (terms.length > 0 && (Boolean(findMatchingForgottenTerm(item.summary, terms)) || Boolean(item.why && findMatchingForgottenTerm(item.why, terms)))) return true;
   }
   return false;
@@ -660,7 +666,7 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
   let cancelled = 0;
   const cancelledKeys = new Set<string>();
   for (const rec of Object.values(doc.records)) {
-    const matchesEvent = Boolean(rec.sourceEventIds?.some((id) => matchesRemovedAttachEventId(id, removedEvents)));
+    const matchesEvent = Boolean(rec.sourceEventIds?.some((id) => matchesRemovedAttachEventId(id, removedEvents)) || rec.deferredSupplementaryEventIds?.some((id) => matchesRemovedAttachEventId(id, removedEvents)));
     const matchesSit = (!removedEvents.size || !rec.sourceEventIds?.length) && removedSits.has(rec.situationId);
     if (!matchesEvent && !matchesSit) continue;
     cancelledKeys.add(rec.key);
@@ -668,7 +674,7 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
       reviewOutcome: "cancelled" as const, disposition: "record" as const, deliveryStatus: "none" as const,
       outcomeReason: "source_event_deleted", title: "[已删除]", summary: "", wakeSettledAt: input.now, updatedAt: Math.max(rec.updatedAt, input.now),
     });
-    delete rec.notificationPending; delete rec.preExistingOwed;
+    delete rec.notificationPending; delete rec.preExistingOwed; delete rec.deferredDraftText; delete rec.deferredDisposition; delete rec.deferredUsedEvidenceSources; delete rec.deferredSupplementaryEventIds;
     for (const rk of rec.receiptKeys ?? []) {
       const receipt = await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk });
       const ackWake = (receipt.ack as { wakeId?: unknown })?.wakeId;
@@ -684,15 +690,11 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
     const matchesEvidence = removedEvents.size > 0 && c.evidenceRefs.some((ref) => removedEvents.has(ref));
     if (!matchesDelivery && !matchesEvidence) continue;
     if (c.status !== "fulfilled") c.status = "cancelled";
-    c.summary = "[已删除]";
-    c.evidenceRefs = c.status === "cancelled" ? [] : c.evidenceRefs.filter((ref) => !removedEvents.has(ref));
-    c.updatedAt = Math.max(c.updatedAt, input.now);
-    commitmentDirty = true;
-    cancelled++;
+    c.summary = "[已删除]"; c.evidenceRefs = c.status === "cancelled" ? [] : c.evidenceRefs.filter((ref) => !removedEvents.has(ref));
+    c.updatedAt = Math.max(c.updatedAt, input.now); commitmentDirty = true; cancelled++;
   }
   if (commitmentDirty) continuityDoc.revision++;
-  cancelled += purgeAttachNextForRevocationsInDoc(doc, { cancelledKeys, removedEvents, removedSits });
-  return cancelled;
+  return cancelled + purgeAttachNextForRevocationsInDoc(doc, { cancelledKeys, removedEvents, removedSits });
 }
 
 export type EnqueuePrivateAttachNextInput = Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision" | "sourceEventIds" | "supplementaryEventIds"> & {
@@ -816,16 +818,15 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         if (!harness) return undefined;
         const cid = Number(api.conversationId);
         const [state, settingsDoc, kuloSettings, deliveryDoc, asstDoc, personalDoc] = await Promise.all([
-          api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx),
-          api.snapshot(KuloSettingsDoc, ctx), api.snapshot(ProactiveDeliveryDoc, ctx),
-          api.snapshot(AssistantDoc, ctx), api.snapshot(PersonalityDoc, ctx),
+          api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx), api.snapshot(KuloSettingsDoc, ctx),
+          api.snapshot(ProactiveDeliveryDoc, ctx), api.snapshot(AssistantDoc, ctx), api.snapshot(PersonalityDoc, ctx),
         ]);
         if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
         const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
         if (!topic || topic.deletedAt || topic.archived || topic.assistant?.mainBrain) return undefined;
         const currentScope = topic.projectId ? projectScope(topic, await api.snapshot(KuloProjectsDoc, ctx)) : null;
-        const memScope = await nativeMemoryScope(api, ctx);
-        const page = await api.entries({ order: "descending" }, 48, undefined, ctx);
+        const extForgotten = [...forgottenForScope(personalDoc, topic.projectId ?? null, "relationship"), ...forgottenForScope(personalDoc, null, "relationship")];
+        const memScope = await nativeMemoryScope(api, ctx), page = await api.entries({ order: "descending" }, 48, undefined, ctx);
         const windowDesc: EntryRecord[] = [];
         for (const e of page.items) { if (e.kind === "kulo.topic.handover" || CompactionEntry.is(e)) break; windowDesc.push(e); }
         const windowAsc = windowDesc.reverse();
@@ -843,7 +844,7 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
           const pubProj = asRecord(e.data)?.projectScope;
           if (pubProj !== undefined && pubProj !== currentScope) continue;
           const summary = summarizeContentPublicationData(e.data, { conversationId: cid, entryId: Number(e.id), redact: deps.redact });
-          if (!summary) continue;
+          if (!summary || (extForgotten.length > 0 && findMatchingForgottenTerm(summary, extForgotten))) continue;
           if (pubSummariesRev.length >= MAX_INJECTED_PUBS || usedChars + summary.length > MAX_TOTAL_PUB_CHARS) break;
           pubSummariesRev.push(summary); usedChars += summary.length;
         }
@@ -867,11 +868,8 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         const pending = pendingAttachByTask.get(api.taskId);
         pendingAttachByTask.delete(api.taskId);
         if (!pending || ctx.abortSignal?.aborted) return undefined;
-        const harness = deps.getHarness();
-        const committedAnswer = harness ? await api.entry(run.answer, ctx).catch(() => undefined) : undefined;
-        if (harness && committedAnswer) {
-          await consumePrivateAttachNext(harness, pending.cid, pending.tokens, ctx).catch(() => {});
-        }
+        const harness = deps.getHarness(), committed = harness ? await api.entry(run.answer, ctx).catch(() => undefined) : undefined;
+        if (harness && committed) await consumePrivateAttachNext(harness, pending.cid, pending.tokens, ctx).catch(() => {});
         return undefined;
       },
     })],

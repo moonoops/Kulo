@@ -1100,5 +1100,155 @@ describe("Host action authority, settlement & routing", () => {
     expect(await h.actionConfirmations.getById(gen2.requestId, ctx)).toMatchObject({
       status: "denied", executed: false, effect: "failed_pre_dispatch",
     });
+
+    // --- 6. Astra R9 R4-18 Race 1: Entrant A captures `epoch 1` and pauses -> ticket moves to `epoch 2` and B mounts card -> A resumes and rejects 409 without cancelling B ---
+    for (const showCardA of [true, false] as const) {
+      const tid = showCardA ? "T-R10-EPOCH-CARD" : "T-R10-EPOCH-NOCARD";
+      await seedKuloTicket(h, "local", tid, {
+        title: "Epoch 1 vs Epoch 2 Wait Fence", workspaceDir: fx.localEnvRoot, workerConversationId: showCardA ? 985 : 986,
+        originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+        waiting: { reason: "coordinator", since: 1, detail: "epoch-1-blocked" },
+      });
+      const origSnap = h.harness.snapshot.bind(h.harness);
+      const aCapturedEpoch1 = createDeferred<void>();
+      const releaseStaleA = createDeferred<void>();
+      let interceptOnce = true;
+      const snapSpy = vi.spyOn(h.harness, "snapshot").mockImplementation((async (...args: Parameters<typeof origSnap>) => {
+        const res = await origSnap(...args);
+        if (interceptOnce && args[0] === KuloStateDoc) {
+          interceptOnce = false;
+          aCapturedEpoch1.resolve();
+          await releaseStaleA.promise;
+        }
+        return res;
+      }) as typeof origSnap);
+
+      const staleAPromise = askUserForTicket(h as never, {
+        ticketId: tid, question: "Epoch 1 stale question?", options: sameOptions, showCard: showCardA,
+      }, { conversationId: rootCid, callId: `call-r10-e1-a-${String(showCardA)}` }, ctx);
+      await aCapturedEpoch1.promise;
+
+      await h.harness.commit(async (tx) => {
+        const live = (await tx.doc(KuloStateDoc)).tickets[tid]!;
+        live.runEpoch = 2;
+        live.status = "waiting";
+        live.waiting = { reason: "coordinator", since: 2, detail: "epoch-2-blocked" };
+      }, ctx);
+      const activeB = await askUserForTicket(h as never, {
+        ticketId: tid, question: "Epoch 2 active question?", options: sameOptions, showCard: true,
+      }, { conversationId: rootCid, callId: `call-r10-e2-b-${String(showCardA)}` }, ctx);
+
+      releaseStaleA.resolve();
+      await failCode(staleAPromise, "ticket_epoch_changed", { status: 409 });
+      snapSpy.mockRestore();
+
+      const tkAfterEpochRace = (await tkt(h, tid))!;
+      expect(tkAfterEpochRace.runEpoch).toBe(2);
+      expect(tkAfterEpochRace.status).toBe("waiting");
+      expect(tkAfterEpochRace.waiting?.requestId).toBe(activeB.requestId);
+      expect(tkAfterEpochRace.waiting?.cardId).toBe(activeB.cardId);
+      expect((await h.uiCards.get(activeB.cardId!))?.status).toBe("ready");
+      const cfmB = (await h.actionConfirmations.getById(activeB.requestId, ctx))!;
+      expect(cfmB.status).toBe("pending");
+      expect(cfmB.payload).toMatchObject({ kind: "ticket_decision", runEpoch: 2, expectedControl: { expectedRunEpoch: 2 } });
+    }
+
+    // --- 7. Astra R9 R4-18 Race 2: Paused `host_action` A card presentation released AFTER B mounted new ticket wait NEVER overwrites `ticket.waiting` back to cancelled A ---
+    await seedKuloTicket(h, "local", "T-R10-HOST-RACE", {
+      title: "Host Action Delayed Card Fence", workspaceDir: fx.localEnvRoot, workerConversationId: 987,
+      originConversationId: rootCid, originTopicId: "root", status: "running", runEpoch: 1,
+    });
+    const haRunOut = await h._rt.hostActions.run({
+      kind: "worker", conversationId: 987, callId: "call-r10-ha-worker-a",
+      ticketId: "T-R10-HOST-RACE", runEpoch: 1, envId: "local", readOnly: false, isSubagent: false, originConversationId: rootCid,
+    }, { envId: "local", summary: "Clean temp build cache", commands: ["echo clean"] }, ctx);
+    expect(haRunOut.status).toBe("awaiting_orchestrator_decision");
+    const haReqIdA = (haRunOut as { requestId: string }).requestId;
+    await h.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).tickets["T-R10-HOST-RACE"]!.status = "waiting";
+    }, ctx);
+
+    const haEnteredShow = createDeferred<void>();
+    const releaseHaShow = createDeferred<void>();
+    const haShowSpy = vi.spyOn(h.uiCards, "show").mockImplementation(async (raw, s, assertOrigin) => {
+      if (s.toolCallId === "call-r10-ha-decide-a") {
+        haEnteredShow.resolve();
+        await releaseHaShow.promise;
+      }
+      return origShow(raw, s, assertOrigin);
+    });
+
+    const haDecidePromise = h._rt.hostActions.decide(
+      { kind: "orchestrator", conversationId: rootCid, callId: "call-r10-ha-decide-a" },
+      { requestId: haReqIdA, decision: "ask_user", reason: "Verify cache path" },
+      ctx,
+    );
+    await haEnteredShow.promise;
+
+    const newWaitB = await askUserForTicket(h as never, {
+      ticketId: "T-R10-HOST-RACE", question: "New wait B supersedes host_action A?", options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r10-ha-new-wait-b" }, ctx);
+
+    releaseHaShow.resolve();
+    const haDecideOut = await haDecidePromise;
+    haShowSpy.mockRestore();
+
+    expect(haDecideOut.status).toBe("already_resolved");
+    const tkAfterHaRace = (await tkt(h, "T-R10-HOST-RACE"))!;
+    expect(tkAfterHaRace.status).toBe("waiting");
+    expect(tkAfterHaRace.waiting?.requestId).toBe(newWaitB.requestId);
+    expect(tkAfterHaRace.waiting?.cardId).toBe(newWaitB.cardId);
+    expect((await h.uiCards.get(newWaitB.cardId!))?.status).toBe("ready");
+    expect((await h.actionConfirmations.getById(newWaitB.requestId, ctx))?.status).toBe("pending");
+    expect((await h.actionConfirmations.getById(haReqIdA, ctx))?.status).toBe("denied");
+
+    // --- 8. Astra R9 R4-18 Race 3: Concurrent same-`callId` & same-question invocations where 2nd mounts first -> 1st reuses UI deduplication WITHOUT cancelling active card ---
+    await seedKuloTicket(h, "local", "T-R10-SAME-CALL", {
+      title: "Same CallId Concurrent Replay", workspaceDir: fx.localEnvRoot, workerConversationId: 988,
+      originConversationId: rootCid, originTopicId: "root", status: "waiting", runEpoch: 1,
+      waiting: { reason: "coordinator", since: 1, detail: "init" },
+    });
+    const firstEnteredDupShow = createDeferred<void>();
+    const releaseFirstDupShow = createDeferred<void>();
+    let sameCallShowEntries = 0;
+    const dupShowSpy = vi.spyOn(h.uiCards, "show").mockImplementation(async (raw, s, assertOrigin) => {
+      if (s.toolCallId === "call-r10-dup-same") {
+        sameCallShowEntries += 1;
+        if (sameCallShowEntries === 1) {
+          firstEnteredDupShow.resolve();
+          await releaseFirstDupShow.promise;
+        }
+      }
+      return origShow(raw, s, assertOrigin);
+    });
+
+    const dupFirstPromise = askUserForTicket(h as never, {
+      ticketId: "T-R10-SAME-CALL", question: sameQuestion, options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r10-dup-same" }, ctx);
+    await firstEnteredDupShow.promise;
+
+    const dupSecond = await askUserForTicket(h as never, {
+      ticketId: "T-R10-SAME-CALL", question: sameQuestion, options: sameOptions, showCard: true,
+    }, { conversationId: rootCid, callId: "call-r10-dup-same" }, ctx);
+    expect((await h.uiCards.get(dupSecond.cardId!))?.status).toBe("ready");
+
+    releaseFirstDupShow.resolve();
+    const dupFirst = await dupFirstPromise;
+    dupShowSpy.mockRestore();
+
+    expect(dupFirst.requestId).toBe(dupSecond.requestId);
+    expect(dupFirst.cardId).toBe(dupSecond.cardId);
+    const tkAfterSameCall = (await tkt(h, "T-R10-SAME-CALL"))!;
+    expect(tkAfterSameCall.status).toBe("waiting");
+    expect(tkAfterSameCall.waiting?.requestId).toBe(dupSecond.requestId);
+    expect(tkAfterSameCall.waiting?.cardId).toBe(dupSecond.cardId);
+    expect((await h.actionConfirmations.getById(dupSecond.requestId, ctx))?.status).toBe("pending");
+    const activeDupCard = (await h.uiCards.get(dupSecond.cardId!))!;
+    expect(activeDupCard.status).toBe("ready");
+    const dupStopBtn = activeDupCard.actions.find((a) => a.label === "Stop Task")!;
+    await h.submitUiAction({
+      cardId: activeDupCard.cardId, revision: activeDupCard.revision, actionId: dupStopBtn.id, values: {}, commandId: "cmd-r10-dup-same-stop",
+    });
+    expect((await tkt(h, "T-R10-SAME-CALL"))?.status).toBe("stopped");
   });
 });
