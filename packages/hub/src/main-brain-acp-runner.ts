@@ -20,6 +20,9 @@ import {
   consumePrivateAttachNext, ensureProactiveDeliveryState, ProactiveDeliveryDoc,
   selectPendingAttachNext, wakeConsumptionRef, type PrivateAttachConsumeToken,
 } from "./proactive-delivery.js";
+import {
+  consumeDeferredMailbox, selectPendingDeferredMailbox, WorkHandoffDoc, type DeferredMailboxConsumeToken,
+} from "./work-handoff.js";
 import { MainBrainLiveUpdates } from "./main-brain-live.js";
 import { assertMainBrainScopeCurrent, assertPinnedChatClient, assertSpecialistTurn, mainBrainWorkspace, MainBrainScopeError, readMainBrainScope, type MainBrainTopicMeta } from "./main-brain-scope.js";
 import { assertOngoingWakeCurrent } from "./main-checkin-scheduler.js";
@@ -323,6 +326,7 @@ export class MainBrainAcpRunner {
   async #commitAssistant(
     a: ActiveTurn, text: string, suffix: string, usage: DS.MainBrainReplyUsage,
     consumeAttachTokens?: readonly PrivateAttachConsumeToken[],
+    consumeMailboxTokens?: readonly DeferredMailboxConsumeToken[],
   ) {
     const trimmed = text.trim(), cid = a.conversationId;
     const conv = trimmed ? await this.#conv(cid) : undefined;
@@ -350,11 +354,12 @@ export class MainBrainAcpRunner {
       }
       return conv.admit(tx, { type: "write", requestId, entry });
     }, BG);
-    if (!a.detached && admittedSubId !== undefined && consumeAttachTokens?.length) {
+    if (!a.detached && admittedSubId !== undefined && (consumeAttachTokens?.length || consumeMailboxTokens?.length)) {
       const sub = await this.#d.harness.submission(admittedSubId, BG).catch(() => undefined);
       const st = await sub?.status(BG).catch(() => undefined);
       if (st?.status === "done" && st.entry !== undefined) {
-        await consumePrivateAttachNext(this.#d.harness, cid, consumeAttachTokens, BG).catch(() => {});
+        if (consumeAttachTokens?.length) await consumePrivateAttachNext(this.#d.harness, cid, consumeAttachTokens, BG).catch(() => {});
+        if (consumeMailboxTokens?.length) await consumeDeferredMailbox(this.#d.harness, cid, consumeMailboxTokens, BG).catch(() => {});
       }
     }
     if (!a.detached && trimmed !== "[COORDINATOR_OK]") {
@@ -549,6 +554,10 @@ export class MainBrainAcpRunner {
       const pendingAttach = attachSnap
         ? selectPendingAttachNext(attachSnap, cid, projectScope ?? null, this.#redact)
         : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
+      const handoffSnap = !a.detached && !a.isWake ? await harness.snapshot(WorkHandoffDoc, BG).catch(() => undefined) : undefined;
+      const pendingMailbox = handoffSnap
+        ? selectPendingDeferredMailbox(handoffSnap, cid, projectScope ?? null, this.#redact, profile.author?.id)
+        : { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
       if (stopped()) return;
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
       const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
@@ -592,7 +601,7 @@ export class MainBrainAcpRunner {
       a.runEpoch = this.#nextEpoch(cid);
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
-        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
+        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
@@ -755,7 +764,7 @@ export class MainBrainAcpRunner {
       }
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
-      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens);
+      await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens);
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
       await syncOutOfOrderInputs(sessionId);
       if (!profile.scoped && this.#d.updateLivingSummary && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
