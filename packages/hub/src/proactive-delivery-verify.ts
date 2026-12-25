@@ -394,8 +394,10 @@ export function isPublicationAttributedToWake(
   if (pubReq && (!ownReqValid || pubReq !== rec.requestId)) return false;
   if (pubKey && rec.key && pubKey === rec.key) return true;
   if (ownReqValid && (pubWakeReq === rec.requestId || pubReq === rec.requestId)) return true;
-  const allowWakeFallback = opts?.allowSharedWakeId ?? ((rec.generation ?? 1) <= 1);
-  if (allowWakeFallback && rec.wakeId && meta?.wakeId === rec.wakeId) return true;
+  const pubWake = typeof meta?.wakeId === "string" && meta.wakeId.trim() ? meta.wakeId.trim() : undefined;
+  if (pubWake && rec.wakeId && pubWake !== rec.wakeId) return false;
+  const allowWakeFallback = Boolean((opts?.allowSharedWakeId ?? true) && (rec.generation ?? 1) <= 1);
+  if (allowWakeFallback && rec.wakeId && pubWake === rec.wakeId) return true;
   const src = entry.data.source;
   return Boolean(src && src.conversationId === rec.conversationId && src.callId && turnToolCallIds.has(src.callId));
 }
@@ -409,6 +411,8 @@ export async function verifyWakeTurnToolCallAttributionInTx(
     baselineEntryId?: number;
     expectedRequestId?: string;
     callId?: string;
+    excludedRequestIds?: ReadonlySet<string>;
+    excludedEntryIds?: ReadonlySet<number>;
   },
 ): Promise<boolean> {
   if (!opts.callId || opts.wakeEntryId === undefined || opts.publicationEntryId <= opts.wakeEntryId) return false;
@@ -423,9 +427,10 @@ export async function verifyWakeTurnToolCallAttributionInTx(
       crossedUnboundBoundary = true;
       return false;
     }
-    if (!AssistantEntry.is(e)) return false;
+    if (!AssistantEntry.is(e) || opts.excludedEntryIds?.has(Number(e.id))) return false;
     const d = asRecord(e.data);
     const entryWakeReq = typeof d?.wakeRequestId === "string" ? d.wakeRequestId : undefined;
+    if (entryWakeReq && opts.excludedRequestIds?.has(entryWakeReq)) return false;
     const relIds = Array.isArray(d?.relayRequestIds) ? d.relayRequestIds : undefined;
     const explicitReqMatch = Boolean(
       opts.expectedRequestId && (entryWakeReq === opts.expectedRequestId || relIds?.includes(opts.expectedRequestId)),
@@ -612,11 +617,7 @@ export async function inspectWakeTurnOutcome(
     rec.baselineEntryId !== undefined ? rec.baselineEntryId + 1 : 0,
   ) || undefined;
 
-  const allowSharedWakeId = Boolean(
-    (!priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1)
-    || (wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(wakeEntryId)
-      && (rec.baselineEntryId === undefined || wakeEntryId > rec.baselineEntryId || hasPositiveGenWake)),
-  );
+  const allowSharedWakeId = !priorClaims.hasPriorGeneration && (rec.generation ?? 1) <= 1;
   const pubAttrOpts = {
     allowSharedWakeId,
     excludedRequestIds: priorClaims.claimedRequestIds,

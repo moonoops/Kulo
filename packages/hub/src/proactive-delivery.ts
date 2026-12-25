@@ -234,8 +234,7 @@ export async function admitProactiveDeliveryInTx(
   if (typeof tx.latestEntryId === "function" && input.conversationId > 0) {
     try { curLatestEid = Number((await tx.latestEntryId(input.conversationId as ConversationId)) ?? 0); } catch { curLatestEid = undefined; }
   }
-  const alreadyVerifiedInline = supersededRecords.length === 0 && input.generation === 1
-    && input.deliveryStatus === "published" && Boolean(input.publicationRef);
+  const alreadyVerifiedInline = input.deliveryStatus === "published" && Boolean(input.publicationRef);
   const baseEids = (alreadyVerifiedInline ? [input.baselineEntryId] : [input.baselineEntryId, curLatestEid])
     .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
   const baselineEntryId = baseEids.length ? Math.max(...baseEids) : curLatestEid;
@@ -291,6 +290,7 @@ export async function verifyRealPublicationOrReceiptInTx(
     deliveryRecord?: Readonly<ProactiveDeliveryRecord>; deliveryKey?: string; obligationId?: string;
     wakeId?: string; requestId?: string; commitmentId?: string; minCreatedAt?: number; baselineEntryId?: number; claim?: boolean;
     outcomeReason?: string; wakeEntryId?: number; notifiedAt?: number; generation?: number;
+    skipHistoricalScan?: boolean; verifiedDeliveryKey?: string;
   },
 ): Promise<boolean> {
   const [stateDoc, deliveryDoc, continuityDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc)]);
@@ -341,23 +341,7 @@ export async function verifyRealPublicationOrReceiptInTx(
       key: expKey, conversationId: opts.conversationId, wakeId: expWake,
       target: expTopicId, obligationId: expObl, generation: curGen,
     });
-    if (typeof tx.submissionByRequest === "function") {
-      for (const pRec of priorClaims.priorLineageRecords) {
-        if (!pRec.requestId) continue;
-        const pSub = await tx.submissionByRequest(opts.conversationId as ConversationId, pRec.requestId);
-        if (pSub?.entry != null) priorClaims.claimedWakeEntryIds.add(Number(pSub.entry));
-        if (pSub && "answer" in pSub && pSub.answer != null) priorClaims.claimedAnswerEntryIds.add(Number(pSub.answer));
-        const pAcp = await tx.submissionByRequest(opts.conversationId as ConversationId, `acp:${opts.conversationId}:${pRec.requestId}`);
-        if (pAcp?.entry != null) priorClaims.claimedAnswerEntryIds.add(Number(pAcp.entry));
-      }
-    }
-    if (priorClaims.claimedAnswerEntryIds.has(eid) || priorClaims.claimedPubRefs.has(ref)) return false;
-    if (opts.wakeEntryId !== undefined && priorClaims.claimedWakeEntryIds.has(opts.wakeEntryId)) return false;
-    const wakeEid = opts.wakeEntryId !== undefined
-      ? opts.wakeEntryId
-      : (rec?.wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(rec.wakeEntryId) ? rec.wakeEntryId : undefined);
-    if (effBaselineEid !== undefined && eid <= effBaselineEid) return false;
-    if (wakeEid !== undefined && eid <= wakeEid) return false;
+    if (priorClaims.claimedPubRefs.has(ref) || effBaselineEid !== undefined && eid <= effBaselineEid) return false;
     const claimedBy = deliveryDoc.claimedPublications?.[ref];
     if ((claimedBy && ownerIdentity && claimedBy !== ownerIdentity)
         || Object.values(deliveryDoc.records).some((o) =>
@@ -370,54 +354,83 @@ export async function verifyRealPublicationOrReceiptInTx(
     const entry = await tx.entry(eid as EntryId);
     if (!entry || Number(entry.conversationId) !== opts.conversationId) return false;
     const ownReqValid = Boolean(expReq && !priorClaims.claimedRequestIds.has(expReq));
+    const allowSharedObligationFallback = !priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1;
+    const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
+
+    if (ContentPublicationEntry.is(entry)) {
+      if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
+      const eMeta = asRecord(entry.data), eSrc = asRecord(eMeta?.source), pRaw = eMeta?.proactiveRef ?? eSrc?.proactiveRef;
+      const pRec = isRecord(pRaw) ? pRaw : undefined;
+      const sField = (a: unknown, b?: unknown, c?: unknown) => [a, b, c].find((v): v is string => typeof v === "string" && v.trim().length > 0)?.trim();
+      const pubKey = sField(eMeta?.deliveryKey, eSrc?.deliveryKey, pRec?.deliveryKey) ?? opts.verifiedDeliveryKey?.trim();
+      const pubWakeReq = sField(eMeta?.wakeRequestId, eSrc?.wakeRequestId, pRec?.wakeRequestId), pubReq = sField(eMeta?.requestId, eSrc?.requestId, pRec?.requestId);
+      const effPubData = opts.verifiedDeliveryKey && !sField(eMeta?.deliveryKey, eSrc?.deliveryKey, pRec?.deliveryKey)
+        ? ({ ...entry.data, deliveryKey: opts.verifiedDeliveryKey } as unknown as Readonly<typeof entry.data>)
+        : entry.data;
+      const directGenVerified = Boolean((expKey && pubKey === expKey) || (ownReqValid && (pubWakeReq === expReq || pubReq === expReq)));
+      const hasToolCallRef = Boolean(entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId);
+      if (directGenVerified || opts.skipHistoricalScan || (!allowSharedObligationFallback && !hasToolCallRef)) {
+        if (opts.wakeEntryId !== undefined && priorClaims.claimedWakeEntryIds.has(opts.wakeEntryId)) return false;
+        const fastWakeEid = opts.wakeEntryId ?? (rec?.wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(rec.wakeEntryId) ? rec.wakeEntryId : undefined);
+        if (fastWakeEid !== undefined && eid <= fastWakeEid) return false;
+        return verifyAttributedPublicationPayload({
+          data: effPubData, conversationId: opts.conversationId, entryId: eid, wakeEntryId: fastWakeEid, baselineEntryId: effBaselineEid,
+          expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
+          linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall: false, floorAt: effFloorAt,
+          allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds,
+        }) ? claimPub() : false;
+      }
+    } else if (opts.skipHistoricalScan) return false;
+
+    const isPostWriteReadErr = (e: unknown) => e instanceof Error && e.message.includes("cannot read tables after the first table write");
+    if (typeof tx.submissionByRequest === "function") {
+      try {
+        for (const pRec of priorClaims.priorLineageRecords) {
+          if (!pRec.requestId) continue;
+          const pSub = await tx.submissionByRequest(opts.conversationId as ConversationId, pRec.requestId);
+          if (pSub?.entry != null) priorClaims.claimedWakeEntryIds.add(Number(pSub.entry));
+          if (pSub && "answer" in pSub && pSub.answer != null) priorClaims.claimedAnswerEntryIds.add(Number(pSub.answer));
+          const pAcp = await tx.submissionByRequest(opts.conversationId as ConversationId, `acp:${opts.conversationId}:${pRec.requestId}`);
+          if (pAcp?.entry != null) priorClaims.claimedAnswerEntryIds.add(Number(pAcp.entry));
+        }
+      } catch (err) { if (isPostWriteReadErr(err)) return false; throw err; }
+    }
+    if (priorClaims.claimedAnswerEntryIds.has(eid) || (opts.wakeEntryId !== undefined && priorClaims.claimedWakeEntryIds.has(opts.wakeEntryId))) return false;
+    const wakeEid = opts.wakeEntryId ?? (rec?.wakeEntryId !== undefined && !priorClaims.claimedWakeEntryIds.has(rec.wakeEntryId) ? rec.wakeEntryId : undefined);
+    if (wakeEid !== undefined && eid <= wakeEid) return false;
     let hasVerifiedOwnWake = false;
     if (wakeEid !== undefined && !priorClaims.claimedWakeEntryIds.has(wakeEid)) {
-      const wakeEntry = await tx.entry(wakeEid as EntryId);
-      const wakeDataReq = wakeEntry && CoordinatorEventEntry.is(wakeEntry) && typeof asRecord(wakeEntry.data)?.requestId === "string"
-        ? String(asRecord(wakeEntry.data)!.requestId).trim()
-        : "";
-      const conflictsWakeReq = Boolean(
-        wakeDataReq && (priorClaims.claimedRequestIds.has(wakeDataReq) || (expReq && wakeDataReq !== expReq)),
-      );
+      let wakeEntry: EntryRecord | undefined;
+      try { wakeEntry = await tx.entry(wakeEid as EntryId); } catch (err) { if (isPostWriteReadErr(err)) return false; throw err; }
+      const wakeDataReq = wakeEntry && CoordinatorEventEntry.is(wakeEntry) && typeof asRecord(wakeEntry.data)?.requestId === "string" ? String(asRecord(wakeEntry.data)!.requestId).trim() : "";
+      const conflictsWakeReq = Boolean(wakeDataReq && (priorClaims.claimedRequestIds.has(wakeDataReq) || (expReq && wakeDataReq !== expReq)));
       if (!conflictsWakeReq) {
-        if (effBaselineEid === undefined || wakeEid > effBaselineEid) {
-          hasVerifiedOwnWake = true;
-        } else if (wakeEid === effBaselineEid) {
+        if (effBaselineEid === undefined || wakeEid > effBaselineEid) hasVerifiedOwnWake = true;
+        else if (wakeEid === effBaselineEid) {
           const hasExplicitWakeReq = Boolean(ownReqValid && wakeDataReq && wakeDataReq === expReq);
-          const subMatchesWake = ownReqValid && expReq && typeof tx.submissionByRequest === "function"
-            ? Number((await tx.submissionByRequest(opts.conversationId as ConversationId, expReq))?.entry) === wakeEid
-            : false;
-          const ownedGen1AtAdmission = Boolean(
-            !priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1 && rec
-            && ((rec.submissionId !== undefined && !priorClaims.claimedSubmissionIds.has(rec.submissionId)) || rec.wakeEntryId === wakeEid),
-          );
+          let subMatchesWake = false;
+          if (!hasExplicitWakeReq && ownReqValid && expReq && typeof tx.submissionByRequest === "function") {
+            try { subMatchesWake = Number((await tx.submissionByRequest(opts.conversationId as ConversationId, expReq))?.entry) === wakeEid; }
+            catch (err) { if (!isPostWriteReadErr(err)) throw err; }
+          }
+          const ownedGen1AtAdmission = Boolean(!priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1 && rec && ((rec.submissionId !== undefined && !priorClaims.claimedSubmissionIds.has(rec.submissionId)) || rec.wakeEntryId === wakeEid));
           hasVerifiedOwnWake = hasExplicitWakeReq || subMatchesWake || ownedGen1AtAdmission;
         }
       }
     }
-    const allowSharedObligationFallback = Boolean(
-      (!priorClaims.hasPriorGeneration && (curGen ?? 1) <= 1)
-      || (hasVerifiedOwnWake && wakeEid !== undefined && eid > wakeEid),
-    );
-    const claimPub = () => { if (opts.claim && ownerIdentity) (deliveryDoc.claimedPublications ??= {})[ref] = ownerIdentity; return true; };
     if (ContentPublicationEntry.is(entry)) {
-      if (!summarizeContentPublicationData(entry.data, { conversationId: opts.conversationId, entryId: eid })) return false;
-      const verifiedWakeToolCall = hasVerifiedOwnWake && wakeEid !== undefined
-        && entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId
+      const verifiedWakeToolCall = hasVerifiedOwnWake && wakeEid !== undefined && entry.data.source?.conversationId === opts.conversationId && entry.data.source.callId
         ? await verifyWakeTurnToolCallAttributionInTx(tx, {
-            conversationId: opts.conversationId, publicationEntryId: eid, wakeEntryId: wakeEid,
-            baselineEntryId: effBaselineEid, expectedRequestId: ownReqValid ? expReq : undefined, callId: entry.data.source.callId,
+            conversationId: opts.conversationId, publicationEntryId: eid, wakeEntryId: wakeEid, baselineEntryId: effBaselineEid,
+            expectedRequestId: ownReqValid ? expReq : undefined, callId: entry.data.source.callId,
+            excludedRequestIds: priorClaims.claimedRequestIds, excludedEntryIds: priorClaims.claimedAnswerEntryIds,
           })
         : false;
       return verifyAttributedPublicationPayload({
-        data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid,
-        baselineEntryId: effBaselineEid,
+        data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid, baselineEntryId: effBaselineEid,
         expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
-        linkedCommitmentIds: linked.map((c) => c.id),
-        verifiedWakeToolCall,
-        floorAt: effFloorAt,
-        allowSharedObligationFallback,
-        excludedRequestIds: priorClaims.claimedRequestIds,
+        linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall, floorAt: effFloorAt,
+        allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds,
       }) ? claimPub() : false;
     }
     if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied"
@@ -449,6 +462,7 @@ export interface SettleProactiveDeliveryPatch {
   disposition?: HandoffDisposition; deliveryStatus?: ProactiveDeliveryStatus;
   outcomeReason?: string; publicationRef?: string; compensatedAt?: number; wakeEntryId?: number;
   notificationPending?: boolean; notificationId?: string; notifiedAt?: number; now: number;
+  skipHistoricalScan?: boolean; verifiedDeliveryKey?: string;
 }
 
 export async function settleProactiveDeliveryInTx(
@@ -474,6 +488,7 @@ export async function settleProactiveDeliveryInTx(
     ? await verifyRealPublicationOrReceiptInTx(tx, {
         conversationId: rec.conversationId, targetTopicId: rec.target, publicationRef: patch.publicationRef ?? rec.publicationRef,
         deliveryRecord: rec, claim: true, outcomeReason: patch.outcomeReason, wakeEntryId: patch.wakeEntryId, notifiedAt: patch.notifiedAt,
+        skipHistoricalScan: patch.skipHistoricalScan, verifiedDeliveryKey: patch.verifiedDeliveryKey,
       })
     : false;
   const wakeClaimedByOther = patch.wakeEntryId !== undefined && Object.values(doc.records).some(
@@ -562,7 +577,7 @@ export async function confirmProactiveNotificationInTx(
       || (opts?.expectedNotificationId !== undefined && rec.notificationId !== opts.expectedNotificationId)
       || (opts?.expectedObligationId !== undefined && resolveDeliveryObligationId(rec) !== opts.expectedObligationId)
       || (opts?.expectedSendToken !== undefined && rec.activeSendToken !== opts.expectedSendToken)
-      || (rec.sendingLeaseUntil !== undefined && now > rec.sendingLeaseUntil)) return false;
+      || (rec.sendingLeaseUntil !== undefined && now >= rec.sendingLeaseUntil)) return false;
   delete rec.notificationPending; delete rec.activeSendToken; delete rec.sendingLeaseUntil;
   rec.notifiedAt ??= now;
   if (rec.compensatedAt !== undefined && rec.deliveryStatus === "owed") rec.deliveryStatus = "published";

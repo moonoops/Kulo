@@ -23,6 +23,7 @@ export const isNativeInputCard = (id: string) => id.startsWith("uic_input_");
 export const isServiceCard = (id: string) => id.startsWith("uic_service_");
 export interface UiCardSource {
   nativeInput?: true; conversationId: number; callId: string; toolCallId?: string; topicId?: string; ticketId?: string;
+  initialRevision?: number;
   registerDecision?: (tx: Tx, card: Card) => Promise<void>;
   registerConfirmation?: (tx: Tx, card: Card) => Promise<void>;
 }
@@ -182,8 +183,9 @@ export class KuloUiCards {
       }
       const vs = normalize(i, cardId);
       this.#h.validateAssetReferences?.(vs.spec, s);
+      const initialRevision = s.initialRevision !== undefined && safeInt(s.initialRevision, 1) ? s.initialRevision : 1;
       const card: Card = compact({
-        cardId, schemaVersion: 1 as const, catalogVersion: 1 as const, revision: 1, ...vs,
+        cardId, schemaVersion: 1 as const, catalogVersion: 1 as const, revision: initialRevision, ...vs,
         status: "ready" as const, originConversationId: s.conversationId, topicId: s.topicId, ticketId: s.ticketId,
       });
       const fb = i.fallbackText?.trim() || i.title;

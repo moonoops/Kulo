@@ -77,14 +77,15 @@ type SteerTicketInput = SteerTicketParams & {
   expectedControl?: TicketControlCasSnapshot;
   expectedRunEpoch?: number;
   expectedWaitingRequestId?: string;
+  expectedWaitingCardId?: string;
   atomicUiCommit?: (tx: Tx) => Promise<{ proceed: boolean }>;
   onWorkspaceResponse?(tx: Tx): Promise<void>;
 };
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
 export type StopTicketOrigin =
-  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string }
-  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string }
-  | { conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string };
+  | { conversationId: number; toolTaskId: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
+  | { conversationId?: number; originTurn: TD.ModelOriginTurn; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string }
+  | { conversationId?: number; expectedControl?: TicketControlCasSnapshot; expectedWaitingRequestId?: string; expectedWaitingCardId?: string };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
@@ -227,8 +228,11 @@ export class TicketControlService {
       if (p.expectedRunEpoch !== undefined && live.runEpoch !== p.expectedRunEpoch) {
         fail(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
       }
-      if (p.expectedWaitingRequestId !== undefined && (live.status !== "waiting" || live.waiting?.requestId !== p.expectedWaitingRequestId)) {
+      if (p.expectedWaitingRequestId !== undefined && (live.status !== "waiting" || !live.waiting?.requestId || live.waiting.requestId !== p.expectedWaitingRequestId)) {
         fail(409, "ticket_authority_changed", "任务等待确认请求已变更，旧确认卡片已失效。");
+      }
+      if (p.expectedWaitingCardId !== undefined && live.waiting?.cardId !== p.expectedWaitingCardId) {
+        fail(409, "ticket_authority_changed", "任务等待确认卡片已更换，旧确认卡片已失效。");
       }
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
       const member = live.memberExecution;
@@ -284,9 +288,11 @@ export class TicketControlService {
       if (stopReason) {
         if (TS.canDirectStopTicket(t)) {
           const expWaitId = p.expectedWaitingRequestId ?? t.waiting?.requestId;
-          const directOrigin: StopTicketOrigin | undefined = (p.expectedControl || expWaitId)
-            ? compact({ expectedControl: p.expectedControl, expectedWaitingRequestId: expWaitId })
-            : undefined;
+          if (!expWaitId) fail(409, "ticket_authority_changed", "任务缺少有效等待确认请求标识，旧停止指令已失效。");
+          const expCardId = p.expectedWaitingCardId ?? t.waiting?.cardId;
+          const directOrigin: StopTicketOrigin = compact({
+            expectedControl: p.expectedControl, expectedWaitingRequestId: expWaitId, expectedWaitingCardId: expCardId,
+          });
           return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, directOrigin, intent, prior);
         }
         if (linked && isPendingConf(linked.status)) {
@@ -477,7 +483,7 @@ export class TicketControlService {
         const uiStep = await p.atomicUiCommit(tx);
         if (!uiStep.proceed) return { card: this.#card(live), created: false, injected: false };
       } else if (deferredConfResolution) {
-        if (t.waiting?.requestId && live.waiting?.requestId !== deferredConfResolution.id) {
+        if (!live.waiting?.requestId || live.waiting.requestId !== deferredConfResolution.id) {
           fail(409, "ticket_authority_changed", "任务等待确认请求已变更。");
         }
         const resolvedInTx = await conf.resolveProgrammaticallyInTx(tx, deferredConfResolution.id, {
@@ -610,10 +616,14 @@ export class TicketControlService {
     }
     const expectedControl = origin?.expectedControl;
     const expectedWaitingReqId = origin?.expectedWaitingRequestId;
+    const expectedWaitingCardId = origin?.expectedWaitingCardId;
     const authorizeStopInTx = async (tx: Tx, live: Readonly<P.TicketRecord>, ignoreRunEpoch = false) => {
       await assertTicketStopAuthorityInTx(tx, live, callerConvId, expectedControl, ignoreRunEpoch ? { ignoreRunEpoch: true } : undefined);
-      if (!ignoreRunEpoch && expectedWaitingReqId !== undefined && live.waiting?.requestId !== expectedWaitingReqId) {
+      if (!ignoreRunEpoch && expectedWaitingReqId !== undefined && (live.status !== "waiting" || !live.waiting?.requestId || live.waiting.requestId !== expectedWaitingReqId)) {
         fail(409, "ticket_authority_changed", "任务等待确认请求已变更，旧停止指令已失效。");
+      }
+      if (!ignoreRunEpoch && expectedWaitingCardId !== undefined && live.waiting?.cardId !== expectedWaitingCardId) {
+        fail(409, "ticket_authority_changed", "任务等待确认卡片已更换，旧停止指令已失效。");
       }
     };
     const snap = await this.#snap(ctx);
