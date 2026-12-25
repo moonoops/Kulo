@@ -587,9 +587,26 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const closeHealthBridge = healthBridgeBinding.close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
+  const isSourceLive = (source: string): boolean => {
+    const clean = source.trim();
+    if (/^(?:env|device):/i.test(clean)) {
+      const envId = clean.replace(/^(?:env|device):/i, "").trim();
+      return Boolean(envId && em.getEnvDescriptor(envId)?.online);
+    }
+    if (/^spark(?::|-mail$|$)/i.test(clean)) {
+      const list = envs();
+      return list.length === 0 || list.some((e) => e.online);
+    }
+    return true;
+  };
+
   const superagent = createHubSuperagentAssembly({
     stateDir: config.stateDir, defaultProviderId: providerId, harness, ambientModel, assistantLedger, identityFiles: p.identityFiles, uploads,
     proactiveWake: assistantProactiveWake, checkBackRuntime, redactAsst,
+    available,
+    canEmitNotification: asstShared.canEmitNotification,
+    isSourceLive,
+    reconcileOwnerWakes: (ctx) => reconcileOwnerWakes(ctx),
     canMutateState: asstShared.canMutateState,
     isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
     isVoiceCallActive: asstShared.isVoiceCallActive,

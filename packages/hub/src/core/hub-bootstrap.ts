@@ -1,5 +1,6 @@
 import { DataProtection } from "../data-protection.js";
 import { pauseRestoredAutomation, restorationScope } from "../data-restore-policy.js";
+import { syncContinuityHighwaterAfterCommit } from "../goal-convergence.js";
 import { retireUnverifiedContexts } from "../topic-api-handover.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "../cluster-sync-extras.js";
 import { quarantineReplicaMemory } from "../native-memory-scope.js";
@@ -435,6 +436,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   }
   await rt.topics.stopAllWatches(finish);
   await finish(() => rt.delivery.close());
+  await finish(() => syncContinuityHighwaterAfterCommit(hub.harness, hub.config.stateDir, Date.now(), withoutAbortSignal(ctx)));
   await finish(() => hub.dataProtection?.captureLatestScope(() => hub.harness.commit(restorationScope, withoutAbortSignal(ctx))));
   await finish(() => hub.harness.close(withoutAbortSignal(ctx)));
   for (const tail of [() => hub.history.close(), () => hub.envManager.close(), () => hub.search.close(), () => rt.releaseProxy()]) {

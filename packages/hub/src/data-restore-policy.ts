@@ -2,6 +2,10 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
 import { AssistantDoc } from "./assistant-state.js";
 import { EvolverDoc } from "./evolver-state.js";
+import {
+  computeCombinedContinuityDigest, computeCombinedContinuityEpoch,
+  freezeOnBackupRestoreInTx, GoalConvergenceDoc,
+} from "./goal-convergence.js";
 import { KuloMainCheckinsDoc } from "./main-checkin-scheduler.js";
 import { revisePlan } from "./ongoing-plan.js";
 import { controlApproved } from "./recurring-run.js";
@@ -10,24 +14,35 @@ import { KuloProjectsDoc } from "./projects.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { isTicketUnfinished, KuloStateDoc, releaseSlot, transitionTicketStatus } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { WorkContinuityDoc } from "./work-continuity-doc.js";
+import { WorkHandoffDoc } from "./work-handoff.js";
 
 /** Compared once across a same-installation restore. Changing an authorization
- * after archive verification must also make that archive require review. */
+ * or continuity goal/check-back/handoff state after archive verification must
+ * also make that archive require review. */
 export async function restorationScope(tx: Tx) {
-  const st = await tx.doc(KuloStateDoc);
-  const cfg = await tx.doc(KuloSettingsDoc);
-  const projects = await tx.doc(KuloProjectsDoc);
-  const memory = await tx.doc(BuiltinMemoryDoc);
-  const personality = await tx.doc(PersonalityDoc);
-  const assistant = await tx.doc(AssistantDoc);
-  const activePolicies = (await tx.doc(EvolverDoc)).active;
+  const [st, cfg, projects, memory, personality, assistant, evolver, mainCheckins, continuity, convergence, handoff] = await Promise.all([
+    tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc), tx.doc(KuloProjectsDoc),
+    tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc), tx.doc(AssistantDoc),
+    tx.doc(EvolverDoc), tx.doc(KuloMainCheckinsDoc),
+    tx.doc(WorkContinuityDoc), tx.doc(GoalConvergenceDoc), tx.doc(WorkHandoffDoc),
+  ]);
+  const activePolicies = evolver.active;
   // Progress and preview updates are deliberately independent of authority.
   const topics = Object.values(st.topics ?? {}).map(t => [
     t.id, t.conversationId, t.collaboration, t.deletedAt, t.archived, t.draft, t.assistant, t.assistantRevision, t.projectId,
   ]);
-  const approved = Object.values((await tx.doc(KuloMainCheckinsDoc)).checkins).flatMap(r => r.work ? [[
+  const approved = Object.values(mainCheckins.checkins).flatMap(r => r.work ? [[
     r.id, r.version, r.work.request, r.work.grants, r.work.account, r.work.revoked, r.plan, r.onceFor,
   ]] : []);
+  const hasContinuityState = computeCombinedContinuityEpoch(convergence, continuity, handoff) > 0
+    || Object.keys(continuity.goals ?? {}).length > 0
+    || Object.keys(continuity.checkBacks ?? {}).length > 0
+    || Object.keys(continuity.commitments ?? {}).length > 0
+    || Object.keys(convergence.plans ?? {}).length > 0
+    || Object.keys(convergence.externalEffects ?? {}).length > 0
+    || Object.keys(convergence.relationshipProposals ?? {}).length > 0
+    || Object.keys(handoff.grants ?? {}).length > 0;
   return createHash("sha256").update(JSON.stringify([
     st.workspaceAgents, st.workspacePreferences, st.workspaceMemory, st.workspaceAssignments, st.workspaceModelsMigrated,
     topics, st.conversationToTopic, st.tickets, st.subagents, cfg.revisions, cfg.externalClients,
@@ -36,6 +51,7 @@ export async function restorationScope(tx: Tx) {
     ...(assistant.backgroundModel.mode !== "off" || assistant.backgroundModel.consent || assistant.providerEpochs
       ? [assistant.backgroundModel, assistant.providerEpochs] : []),
     ...(Object.keys(activePolicies).length ? [activePolicies] : []),
+    ...(hasContinuityState ? [computeCombinedContinuityDigest(convergence, continuity, handoff)] : []),
   ])).digest("hex");
 }
 
@@ -44,6 +60,7 @@ export async function restorationScope(tx: Tx) {
 export async function pauseRestoredAutomation(tx: Tx, unverified: boolean) {
   const now = Date.now();
   const reason = "数据已恢复，请确认后继续。";
+  await freezeOnBackupRestoreInTx(tx, { markGlobalFrozen: unverified, now });
   const projects = await tx.doc(KuloProjectsDoc);
   for (const [id, project] of Object.entries(projects.projects)) {
     projects.needsAuthorization[id] = true;

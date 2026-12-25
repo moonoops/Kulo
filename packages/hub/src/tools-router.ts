@@ -3,8 +3,10 @@ import { defineExtension, defineTool, UserEntry, type Harness, type ToolExecutio
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
+import { KuloHttpError } from "./core/errors.js";
 import type { SuperagentToolInput } from "./core/hub-superagent-wiring.js";
 import { compact } from "./core/validation.js";
+import { BACKUP_RESTORE_PAUSE_REASON, GoalConvergenceDoc } from "./goal-convergence.js";
 import { hasExplicitProactivePreferenceIntent, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
 import { relationshipForModel, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
@@ -667,16 +669,16 @@ export function createOrchestratorToolsExtension(
     name: "kulo_task_board", deferred: true,
     description:
       "Search, read, or update coordinator-verified Task Boards ('search' | 'read' | 'write'), or manage authorized "
-      + "Work Continuity Goals, one-shot CheckBacks, unified Agenda, proactive why traces, Goal convergence waves, "
+      + "Work Continuity Goals, one-shot CheckBacks, unified Agenda, backstage review configuration, proactive why traces, Goal convergence waves, "
       + "restored backup goal reconfirmation, and confirmed relationship.md evolution ('agenda' | 'create_goal' | "
-      + "'schedule_check_back' | 'control_check_back' | 'explain_proactive_why' | 'create_wave_plan' | "
+      + "'schedule_check_back' | 'control_check_back' | 'configure_backstage' | 'explain_proactive_why' | 'create_wave_plan' | "
       + "'advance_wave_step' | 'reconfirm_restored_goal' | 'propose_relationship_evolution' | 'confirm_relationship_evolution'). "
-      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 提醒原因 多波次收敛 备份恢复确认 协作关系演进 goal check_back agenda wave why relationship",
+      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 幕后审议授权 提醒原因 多波次收敛 备份恢复确认 协作关系演进 goal check_back agenda wave why relationship backstage",
     parameters: toolObj({
       action: strEnum([
         "search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back",
-        "explain_proactive_why", "create_wave_plan", "advance_wave_step", "reconfirm_restored_goal",
-        "propose_relationship_evolution", "confirm_relationship_evolution",
+        "configure_backstage", "explain_proactive_why", "create_wave_plan", "advance_wave_step",
+        "reconfirm_restored_goal", "propose_relationship_evolution", "confirm_relationship_evolution",
       ] as const),
       query: optStr("Search query."), include_archived: optBool("Include archived boards."),
       board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
@@ -696,6 +698,9 @@ export function createOrchestratorToolsExtension(
       expected_revision: optNum("Expected CheckBack revision for reschedule/control."),
       expected_generation: optNum("Expected CheckBack generation for reschedule/control."),
       include_completed: optBool("Include completed items in agenda."),
+      subconscious_mode: optEnum(["shadow", "active"] as const, { description: "Subconscious runtime mode for configure_backstage." }),
+      subscription_consent: optEnum(["granted", "declined"] as const, { description: "Backstage subscription consent for configure_backstage." }),
+      backstage_role: optEnum(["kulo", "orchestrator"] as const, { description: "Target role for configure_backstage." }),
       candidate_key: optStr("Proactive why candidateKey."), delivery_key: optStr("Proactive deliveryKey."),
       publication_ref: optStr("Proactive publicationRef."),
       authorized_sources: optStrArr("Authorized sources for create_wave_plan."),
@@ -703,18 +708,20 @@ export function createOrchestratorToolsExtension(
       wave_id: optStr("Wave ID for advance_wave_step."), step_id: optStr("Step ID for advance_wave_step."),
       fallback_source: optStr("Authorized fallback source for advance_wave_step."),
       external_effect_key: optStr("External effect key for advance_wave_step."),
-      is_recovery_attempt: optBool("Whether advance_wave_step is a recovery attempt."),
-      step_output_json: optStr("Optional JSON StepRunnerOutput for advance_wave_step."),
+      evidence_ids: optStrArr("Persisted ledger/ticket evidence IDs for Hub verification in advance_wave_step."),
+      asset_ids: optStrArr("Managed upload asset IDs for Hub verification in advance_wave_step."),
       facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
       proposed_content: optStr("Optional full markdown for propose_relationship_evolution."),
       proposal_id: optStr("Proposal ID for confirm_relationship_evolution."),
       expected_payload_hash: optStr("Optional expected payloadHash for confirm_relationship_evolution."),
+      confirm_token: optStr("Optional one-time confirmToken for confirm_relationship_evolution."),
     }),
     execute: async (a, api, ctx) => {
       const cid = Number(api.conversationId);
       if (
-        a.action === "explain_proactive_why" || a.action === "create_wave_plan" || a.action === "advance_wave_step"
-        || a.action === "reconfirm_restored_goal" || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
+        a.action === "configure_backstage" || a.action === "explain_proactive_why" || a.action === "create_wave_plan"
+        || a.action === "advance_wave_step" || a.action === "reconfirm_restored_goal"
+        || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
       ) {
         if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
         const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
@@ -727,19 +734,21 @@ export function createOrchestratorToolsExtension(
           action: a.action, conversationId: cid, now: api.now(),
           automaticTurn: turnInfo ? turnInfo.automatic : undefined,
           userEntryId: turnInfo && !turnInfo.automatic ? Number(turnInfo.entry.id) : undefined,
+          subconsciousMode: a.subconscious_mode, subscriptionConsent: a.subscription_consent, backstageRole: a.backstage_role,
           candidateKey: a.candidate_key?.trim() || undefined, deliveryKey: a.delivery_key?.trim() || undefined,
           publicationRef: a.publication_ref?.trim() || undefined, topicId: a.topic_id?.trim() || undefined,
           projectId: a.project_id === "null" ? null : a.project_id?.trim() || undefined,
-          goalId: a.goal_id?.trim() || undefined, authorizedSources: a.authorized_sources,
+          goalId: a.goal_id?.trim() || undefined, ticketId: a.ticket_id?.trim() || undefined,
+          authorizedSources: a.authorized_sources,
           waves: parseJsonField<SuperagentToolInput["waves"]>(a.waves_json, "waves_json"),
           waveId: a.wave_id?.trim() || undefined, stepId: a.step_id?.trim() || undefined,
           fallbackSource: a.fallback_source?.trim() || undefined, externalEffectKey: a.external_effect_key?.trim() || undefined,
-          isRecoveryAttempt: a.is_recovery_attempt,
-          stepOutput: parseJsonField<SuperagentToolInput["stepOutput"]>(a.step_output_json, "step_output_json"),
+          evidenceIds: a.evidence_ids, assetIds: a.asset_ids,
           resumeCheckBackDueAt: dueAt,
           facts: parseJsonField<SuperagentToolInput["facts"]>(a.facts_json, "facts_json"),
           proposedContent: a.proposed_content, summary: a.note?.trim() || a.goal?.trim() || undefined,
           proposalId: a.proposal_id?.trim() || undefined, expectedPayloadHash: a.expected_payload_hash?.trim() || undefined,
+          confirmToken: a.confirm_token?.trim() || undefined,
         }), ctx);
       }
       if (a.action === "search" || a.action === "read" || a.action === "write") {
@@ -785,6 +794,13 @@ export function createOrchestratorToolsExtension(
         if (!a.goal_id?.trim() || dueAt === undefined || !a.stop_condition?.trim()) {
           return H.rawToolResult(H.toolErrorResult("schedule_check_back 必须提供 goal_id、有效的 due_at/due_at_ms/due_in_seconds 与 stop_condition。"));
         }
+        const [contSnap, convSnap] = await Promise.all([harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(GoalConvergenceDoc, ctx)]);
+        const gid = a.goal_id.trim();
+        const targetGoal = contSnap?.goals[gid] as { backupFrozen?: boolean; reconfirmedByEntryId?: number } | undefined;
+        const reconfirmed = Boolean(targetGoal?.reconfirmedByEntryId || convSnap?.reconfirmedGoalIds?.[gid] || convSnap?.plans[gid]?.reconfirmedByEntryId);
+        if (targetGoal?.backupFrozen || convSnap?.plans[gid]?.backupFrozen || (convSnap?.unverifiedReplica && !reconfirmed)) {
+          throw new KuloHttpError(409, "backup_restore_frozen", BACKUP_RESTORE_PAUSE_REASON);
+        }
         return {
           checkBack: await scheduleAuthorizedCheckBack(harness, {
             id: a.check_back_id?.trim() || undefined, goalId: a.goal_id.trim(), ticketId: a.ticket_id?.trim() || undefined,
@@ -797,6 +813,17 @@ export function createOrchestratorToolsExtension(
       }
       if (!a.check_back_id?.trim() || !a.check_back_action) {
         return H.rawToolResult(H.toolErrorResult("control_check_back 必须提供 check_back_id 与 check_back_action。"));
+      }
+      if (a.check_back_action === "resume" || a.check_back_action === "reschedule") {
+        const [contSnap, convSnap] = await Promise.all([harness.snapshot(WorkContinuityDoc, ctx), harness.snapshot(GoalConvergenceDoc, ctx)]);
+        const cbRec = contSnap?.checkBacks[a.check_back_id.trim()] as { goalId?: string; pauseReason?: string; backupFrozen?: boolean } | undefined;
+        const gid = cbRec?.goalId ?? "";
+        const parentGoal = gid ? (contSnap?.goals[gid] as { backupFrozen?: boolean; reconfirmedByEntryId?: number } | undefined) : undefined;
+        const reconfirmed = Boolean(parentGoal?.reconfirmedByEntryId || convSnap?.reconfirmedGoalIds?.[gid] || convSnap?.plans[gid]?.reconfirmedByEntryId);
+        if (cbRec?.backupFrozen || cbRec?.pauseReason === BACKUP_RESTORE_PAUSE_REASON || parentGoal?.backupFrozen || convSnap?.plans[gid]?.backupFrozen
+            || (convSnap?.unverifiedReplica && !reconfirmed)) {
+          throw new KuloHttpError(409, "backup_restore_frozen", BACKUP_RESTORE_PAUSE_REASON);
+        }
       }
       return {
         checkBack: await controlAuthorizedCheckBack(harness, {
