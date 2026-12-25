@@ -122,7 +122,7 @@ export interface ExecuteWorkHandoffInput {
   ownerId?: string; targetKey?: string; targetKind?: "ticket" | "goal" | "topic"; delegatedById?: string;
   expectedAuthEpoch?: string; caller?: CrossAgentWorkCaller; explicitTransferMode?: WorkTransferMode; grantedByEntryId?: number;
   priority?: boolean; isMailboxAck?: boolean; sourceKind?: "normal" | "deferred_mailbox_consumption";
-  obligationId?: string; sourceEventIds?: string[];
+  obligationId?: string; sourceEventIds?: string[]; supplementaryEventIds?: string[]; sourceEpochs?: Record<string, string>;
   skipHistoricalScan?: boolean; verifiedDeliveryKey?: string;
   onKuloBackstageWake?: (event: KuloBackstageWakeEvent) => OwnerWakeCallbackResult;
   onMemberImmediateWake?: (instruction: MemberImmediateWakeInstruction) => OwnerWakeCallbackResult;
@@ -202,6 +202,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       why: input.why ? sanitizeText(input.why, 300, input.redact) : undefined,
       projectScope: resolvedScope, deliveryRecordKey: input.deliveryKey,
       sourceApp: input.sourceApp, sourceEventIds: input.sourceEventIds,
+      supplementaryEventIds: input.supplementaryEventIds, sourceEpochs: input.sourceEpochs,
       situationId: input.situationId, authEpoch: input.expectedAuthEpoch, createdAt: now,
     });
     return compact({ disposition: "attach_next" as const, attachedItem, ...(await captureOwedPatch(input.situationKey)) });
@@ -445,14 +446,26 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
     obligationId?: string; wakeId?: string; deliveryKey?: string; commitmentIds: string[]; topicId?: string;
   }
   const selectorBindings: ObligationSelectorBinding[] = [];
-  const boundRecOfExplicit = explicitCommitment?.deliveryRecordKey ? deliveryDoc.records[explicitCommitment.deliveryRecordKey] : undefined;
+  const followSupersedingRec = (start: ProactiveDeliveryRecord | undefined): ProactiveDeliveryRecord | undefined => {
+    let cur = start;
+    const seen = new Set<string>();
+    while (cur?.supersededByKey && !seen.has(cur.key)) {
+      seen.add(cur.key);
+      const next = deliveryDoc.records[cur.supersededByKey];
+      if (!next || next.target !== cur.target || resolveDeliveryObligationId(next) !== resolveDeliveryObligationId(cur)) break;
+      cur = next;
+    }
+    return cur;
+  };
+  const rawBoundRecOfExplicit = explicitCommitment?.deliveryRecordKey ? deliveryDoc.records[explicitCommitment.deliveryRecordKey] : undefined;
+  const boundRecOfExplicit = followSupersedingRec(rawBoundRecOfExplicit);
   const boundOblOfExplicit = boundRecOfExplicit ? resolveDeliveryObligationId(boundRecOfExplicit) : undefined;
   if (explicitCommitment) {
     selectorBindings.push({
       source: "commitmentId",
       obligationId: boundOblOfExplicit ?? (explicitCommitment.deliveryRecordKey ? `dkey:${explicitCommitment.deliveryRecordKey}` : undefined),
       wakeId: boundRecOfExplicit?.wakeId,
-      deliveryKey: explicitCommitment.deliveryRecordKey,
+      deliveryKey: boundRecOfExplicit?.key ?? explicitCommitment.deliveryRecordKey,
       commitmentIds: [explicitCommitment.id],
       topicId: explicitCommitment.topicId,
     });
@@ -467,7 +480,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   }
   if (input.wakeId !== undefined) {
     const wk = input.wakeId.trim();
-    const wRecs = Object.values(deliveryDoc.records).filter((r) => r.target === targetTopicId && r.wakeId === wk && r.reviewOutcome !== "cancelled");
+    const wRecs = Object.values(deliveryDoc.records).filter((r) => r.target === targetTopicId && r.wakeId === wk && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined);
     const wRec = (input.generation !== undefined ? deliveryDoc.records[proactiveDeliveryKey(wk, targetTopicId, input.generation)] : undefined)
       ?? wRecs.sort((a, b) => b.generation - a.generation)[0];
     const obl = wRec ? resolveDeliveryObligationId(wRec)
@@ -481,8 +494,8 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   if (input.obligationId !== undefined) {
     const oid = input.obligationId.trim();
     const oRec = Object.values(deliveryDoc.records)
-      .filter((r) => r.target === targetTopicId && r.reviewOutcome !== "cancelled" && resolveDeliveryObligationId(r) === oid)
-      .sort((a, b) => b.generation - a.generation)[0];
+      .filter((r) => r.target === targetTopicId && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined && resolveDeliveryObligationId(r) === oid)
+      .sort((a, b) => b.generation - a.generation || b.updatedAt - a.updatedAt)[0];
     const cIds = [...new Set(commitsByObligation(oid).map((c) => c.id))];
     selectorBindings.push({ source: "obligationId", obligationId: oid, wakeId: oRec?.wakeId, deliveryKey: oRec?.key, commitmentIds: cIds, topicId: oRec?.target });
   }
@@ -514,11 +527,11 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   }
   const keyIdCommit = continuityDoc.commitments[rawKey];
   if (keyIdCommit && keyIdCommit.status !== "cancelled") {
-    const idRec = keyIdCommit.deliveryRecordKey ? deliveryDoc.records[keyIdCommit.deliveryRecordKey] : undefined;
+    const idRec = followSupersedingRec(keyIdCommit.deliveryRecordKey ? deliveryDoc.records[keyIdCommit.deliveryRecordKey] : undefined);
     const cObl = keyIdCommit.deliveryRecordKey
       ? (idRec ? resolveDeliveryObligationId(idRec) : `dkey:${keyIdCommit.deliveryRecordKey}`)
       : `obl:commit:${keyIdCommit.topicId}:${keyIdCommit.id}`;
-    selectorBindings.push({ source: "key", obligationId: cObl, wakeId: idRec?.wakeId, deliveryKey: keyIdCommit.deliveryRecordKey, commitmentIds: [keyIdCommit.id], topicId: keyIdCommit.topicId });
+    selectorBindings.push({ source: "key", obligationId: cObl, wakeId: idRec?.wakeId, deliveryKey: idRec?.key ?? keyIdCommit.deliveryRecordKey, commitmentIds: [keyIdCommit.id], topicId: keyIdCommit.topicId });
   }
 
   const distinctObls = new Set(selectorBindings.map((b) => b.obligationId).filter((v): v is string => Boolean(v)));
@@ -566,7 +579,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   const latestRec = latestKey ? deliveryDoc.records[latestKey] : undefined;
   const canReuse = (k: string | undefined) => {
     const r = k ? deliveryDoc.records[k] : undefined;
-    return Boolean(r && r.target === targetTopicId && r.conversationId === conversationId && r.supersededAt === undefined && r.reviewOutcome !== "cancelled");
+    return Boolean(r && r.target === targetTopicId && r.conversationId === conversationId && r.supersededAt === undefined && r.supersededByKey === undefined && r.reviewOutcome !== "cancelled");
   };
   if (input.deliveryKey && deliveryDoc.records[input.deliveryKey] && !canReuse(input.deliveryKey)) {
     throw new KuloHttpError(409, "unverified_commitment_fulfillment", "指定 deliveryKey 与目标会话不匹配或已被取代。");
@@ -623,7 +636,8 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       );
   const isRealPublished = await verifyRealPublicationOrReceiptInTx(tx, {
     conversationId, targetTopicId, publicationRef: pubRef, deliveryRecord: existingDelivery,
-    deliveryKey: existingDelivery?.key ?? input.deliveryKey ?? plannedKey, obligationId: input.obligationId ?? existingDelivery?.obligationId,
+    deliveryKey: existingDelivery?.key ?? input.deliveryKey ?? plannedKey,
+    obligationId: input.obligationId ?? existingDelivery?.obligationId ?? [...distinctObls][0],
     wakeId: logicalWakeId, requestId: plannedRequestId, generation: plannedGen,
     commitmentId: input.commitmentId ?? (scopedCommitments.length === 1 ? scopedCommitments[0]!.id : undefined),
     minCreatedAt, baselineEntryId, claim: true,
@@ -677,9 +691,10 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   for (const c of scopedCommitments) {
     if (c.status === "cancelled") continue;
     if (c.deliveryRecordKey && c.deliveryRecordKey !== deliveryRecord.key) {
-      const prevRec = deliveryDoc.records[c.deliveryRecordKey];
+      const prevRec = deliveryDoc.records[c.deliveryRecordKey], latestPrev = followSupersedingRec(prevRec);
+      const supersededSameObl = Boolean(prevRec && (latestPrev?.key === deliveryRecord.key || prevRec.supersededAt !== undefined || prevRec.supersededByKey !== undefined));
       if (!prevRec || resolveDeliveryObligationId(prevRec) !== resolveDeliveryObligationId(deliveryRecord)
-          || prevRec.wakeId !== deliveryRecord.wakeId || prevRec.target !== deliveryRecord.target) {
+          || prevRec.target !== deliveryRecord.target || (!supersededSameObl && prevRec.wakeId !== deliveryRecord.wakeId)) {
         throw new KuloHttpError(409, "conflicting_obligation_selector", "禁止将已绑定承诺跨义务改绑到其他交付记录。");
       }
     }

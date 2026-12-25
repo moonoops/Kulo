@@ -211,6 +211,9 @@ export class KuloUiCards {
       return card;
     });
   }
+  async hasCommandReceipt(cid: number, commandId: string): Promise<boolean> {
+    return Boolean((await this.#snap())?.receipts[`command_${hash([cid, commandId])}`]);
+  }
   async canSubmitPreflight(raw: P.UiActionInput, actor: { conversationId: number }): Promise<"ready" | "fallback"> {
     const p = P.UiActionInputSchema.safeParse(raw);
     if (!p.success || isServiceCard(p.data.cardId) || isNativeInputCard(p.data.cardId)) return "fallback";

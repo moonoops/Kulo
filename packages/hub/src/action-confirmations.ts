@@ -344,24 +344,21 @@ export type ActionConfirmationPayload =
   | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: ComputerUseTool; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };
 
 export interface ActionConfirmationCardCas {
-  requestId?: string;
-  cardId?: string;
-  expectedCardRevision?: number;
-  expectedCardInstanceId?: string;
+  requestId?: string; cardId?: string; expectedCardRevision?: number; expectedCardInstanceId?: string;
+  expectedWaitingRequestId?: string; rejectedWhileNotActiveWait?: boolean;
 }
 
 export interface PendingActionConfirmation {
-  id: string; cardId?: string; cardInstanceId?: string; cardRevision?: number; cardRevisionHighWater?: number; cardMountSeq?: number;
-  conversationId: number; kind: ActionConfirmationKind; fingerprint: string;
+  id: string; callId?: string; cardId?: string; cardInstanceId?: string; cardRevision?: number; cardRevisionHighWater?: number; cardMountSeq?: number;
+  supersededByWait?: boolean; conversationId: number; kind: ActionConfirmationKind; fingerprint: string;
   status: "pending_orchestrator" | "pending" | "approved" | "denied"; actionMap: Record<string, string>;
   createdAt: number; resolvedAt?: number; selectedChoiceId?: string; manualInstruction?: string;
   executed?: boolean; effect?: ActionEffectState; dispatchedAt?: number; lastError?: string;
   payload: ActionConfirmationPayload;
 }
 export interface ActionConfirmationsState {
-  byCardId: Record<string, PendingActionConfirmation>;
-  byScopeFingerprint: Record<string, string>;
-  byId?: Record<string, PendingActionConfirmation>;
+  byCardId: Record<string, PendingActionConfirmation>; byScopeFingerprint: Record<string, string>;
+  byId?: Record<string, PendingActionConfirmation>; ticketCardRevisionHighWater?: Record<string, number>;
 }
 export const ActionConfirmationsDoc = defineDoc<ActionConfirmationsState & JsonObject>({
   kind: "kulo.action-confirmations", version: 1, scope: "session",
@@ -504,8 +501,17 @@ export class KuloActionConfirmations {
   ): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const existing = await this.getById(idOrCardId, ctx);
     if (!existing) throw new Error("未找到对应的待处理请求。");
-    if (existing.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
+    const tId0 = params.ticketId ?? ("ticketId" in existing.payload ? existing.payload.ticketId : undefined);
+    const tk0 = tId0 && !tId0.startsWith("chat:") ? (await this.#harness.snapshot(KuloStateDoc, ctx))?.tickets?.[tId0] : undefined;
+    if (existing.status === "pending" && existing.cardId) {
+      if (!tId0 || tId0.startsWith("chat:") || (Boolean(params.callId && existing.callId === params.callId)
+          && tk0?.status === "waiting" && tk0.waiting?.requestId === existing.id && tk0.waiting?.cardId === existing.cardId)) {
+        return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
+      }
+      throw new Error("该确认请求对应的等待状态已变更。");
+    }
     if (existing.status !== "pending_orchestrator") throw new Error("该权限请求已经处理完成。");
+    if (tk0?.waiting?.requestId && tk0.waiting.requestId !== existing.id) throw new Error("任务已切换至新的等待请求，旧权限请求已失效。");
     const nextMountSeq = (existing.cardMountSeq ?? 0) + 1;
     const nextCardRevision = Math.max(existing.cardRevisionHighWater ?? 0, existing.cardRevision ?? 0, (existing.cardMountSeq ?? 0) > 0 ? 1 : 0) + 1;
     const cardInstanceId = mintCardInstanceId(existing.id, nextMountSeq);
@@ -519,7 +525,7 @@ export class KuloActionConfirmations {
       const live = findRecord(doc, existing.id);
       if (!live || live.status !== "pending_orchestrator") return;
       Object.assign(live, {
-        cardId: snapshot.cardId, cardInstanceId, cardRevision: snapshot.revision,
+        callId: params.callId || live.callId, cardId: snapshot.cardId, cardInstanceId, cardRevision: snapshot.revision,
         cardRevisionHighWater: Math.max(live.cardRevisionHighWater ?? 0, snapshot.revision),
         cardMountSeq: nextMountSeq, actionMap, status: "pending", manualInstruction: undefined,
       });
@@ -527,6 +533,8 @@ export class KuloActionConfirmations {
       doc.byScopeFingerprint[scopeKey(live.conversationId, live.kind, live.fingerprint)] = live.id;
       const tId = params.ticketId ?? ("ticketId" in live.payload ? live.payload.ticketId : undefined);
       if (tId && !tId.startsWith("chat:")) {
+        doc.ticketCardRevisionHighWater ??= {};
+        doc.ticketCardRevisionHighWater[tId] = Math.max(doc.ticketCardRevisionHighWater[tId] ?? 0, snapshot.revision);
         const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
         if (tk && tk.status === "waiting" && tk.waiting && (!tk.waiting.requestId || tk.waiting.requestId === live.id)) {
           tk.waiting.requestId = live.id;
@@ -541,41 +549,110 @@ export class KuloActionConfirmations {
     return { confirmation: updated ?? existing, card: await this.#uiCards.get(card.cardId) };
   }
 
+  async supersedePendingForTicketInTx(
+    tx: Tx, ticketId: string, resultSummary: string, excludeRequestId?: string,
+  ): Promise<{ settledCards: UiCardSnapshot[]; highWaterRevision: number }> {
+    const [doc, uiDoc] = await Promise.all([tx.doc(ActionConfirmationsDoc), tx.doc(UiCardsDoc)]);
+    const settledCards: UiCardSnapshot[] = [];
+    const openCards = new Set<string>();
+    const now = Date.now();
+    let highWater = doc.ticketCardRevisionHighWater?.[ticketId] ?? 0;
+    for (const r of iterRecords(doc)) {
+      if (!("ticketId" in r.payload) || r.payload.ticketId !== ticketId || r.id === excludeRequestId) continue;
+      if (r.kind !== "ticket_decision" && r.kind !== "computer_handoff" && r.kind !== "host_action") continue;
+      const uiRev = r.cardId ? (uiDoc.cards?.[r.cardId]?.revision ?? 0) : 0;
+      highWater = Math.max(highWater, r.cardRevisionHighWater ?? 0, r.cardRevision ?? 0, uiRev);
+      if (!isPending(r.status) || r.executed || effectiveConfirmationEffect(r) !== "none") continue;
+      const nextRev = Math.max(r.cardRevisionHighWater ?? 0, (r.cardRevision ?? uiRev) + (r.cardId ? 1 : 0));
+      highWater = Math.max(highWater, nextRev);
+      Object.assign(r, {
+        status: "denied", resolvedAt: now, executed: false, effect: "failed_pre_dispatch" as const,
+        supersededByWait: true, lastError: resultSummary,
+        ...(r.cardId ? { cardRevision: nextRev, cardRevisionHighWater: nextRev } : {}),
+      });
+      if (r.cardId) openCards.add(r.cardId);
+      writeRecord(doc, r);
+    }
+    for (const cardId of openCards) {
+      const sc = await this.#uiCards.settleInTx(tx, cardId, { status: "cancelled", resultSummary });
+      if (sc) { settledCards.push(sc); highWater = Math.max(highWater, sc.revision); }
+    }
+    doc.ticketCardRevisionHighWater ??= {};
+    doc.ticketCardRevisionHighWater[ticketId] = Math.max(doc.ticketCardRevisionHighWater[ticketId] ?? 0, highWater);
+    return { settledCards, highWaterRevision: doc.ticketCardRevisionHighWater[ticketId]! };
+  }
+
   async ensurePendingCard(params: {
     conversationId: number; topicId?: string; ticketId?: string; callId: string; kind: ActionConfirmationKind;
     fingerprint: string; cardInput: UiCardInput; logicalIds: readonly string[]; payload: ActionConfirmationPayload;
+    supersedeTicketWait?: boolean;
     bindInTx?: (tx: Tx, request: PendingActionConfirmation) => Promise<void>;
   }, ctx: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
     const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, ctx);
-    if (existing?.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
-    if (existing?.status === "pending_orchestrator") return this.attachCardToRequest(existing.id, params, ctx);
+    const tId = params.ticketId ?? ("ticketId" in params.payload ? params.payload.ticketId : undefined);
+    const isTicketWaitKind = Boolean(tId && !tId.startsWith("chat:") && (params.kind === "ticket_decision" || params.kind === "computer_handoff" || params.kind === "host_action"));
+    const liveTk = isTicketWaitKind ? (await this.#harness.snapshot(KuloStateDoc, ctx))?.tickets?.[tId!] : undefined;
+    if (existing?.status === "pending" && existing.cardId) {
+      const canReuseTicketWait = !isTicketWaitKind || (
+        Boolean(params.callId && existing.callId === params.callId)
+        && liveTk?.status === "waiting" && liveTk.waiting?.requestId === existing.id && liveTk.waiting?.cardId === existing.cardId
+      );
+      if (canReuseTicketWait) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
+    }
+    if (existing?.status === "pending_orchestrator" && (!isTicketWaitKind || !liveTk?.waiting?.requestId || liveTk.waiting.requestId === existing.id)) {
+      return this.attachCardToRequest(existing.id, params, ctx);
+    }
+    const [acSnap, uiSnap] = params.supersedeTicketWait && tId && !tId.startsWith("chat:")
+      ? await Promise.all([this.#snap(ctx), this.#harness.snapshot(UiCardsDoc, ctx)])
+      : [undefined, undefined];
+    let priorHighWater = Math.max(existing?.cardRevisionHighWater ?? 0, existing?.cardRevision ?? 0);
+    if (acSnap && tId) {
+      priorHighWater = Math.max(priorHighWater, acSnap.ticketCardRevisionHighWater?.[tId] ?? 0);
+      for (const r of iterRecords(acSnap)) {
+        if (!("ticketId" in r.payload) || r.payload.ticketId !== tId) continue;
+        const cRev = r.cardId ? (uiSnap?.cards?.[r.cardId]?.revision ?? 0) : 0;
+        const bump = r.cardId && isPending(r.status) ? 1 : 0;
+        priorHighWater = Math.max(priorHighWater, r.cardRevisionHighWater ?? 0, (r.cardRevision ?? cRev) + bump, cRev + bump);
+      }
+    }
+    const initialRevision = priorHighWater + 1;
     const id = makeId(params.conversationId, params.kind, params.fingerprint, existing);
     const cardInstanceId = mintCardInstanceId(id, 1);
     const make = (cardId: string, cardRevision: number, actionMap: Record<string, string>): PendingActionConfirmation => ({
-      id, cardId, cardInstanceId, cardRevision, cardRevisionHighWater: cardRevision, cardMountSeq: 1,
+      id, callId: params.callId || undefined, cardId, cardInstanceId, cardRevision, cardRevisionHighWater: cardRevision, cardMountSeq: 1,
       conversationId: params.conversationId, kind: params.kind,
       fingerprint: params.fingerprint, status: "pending", actionMap, createdAt: Date.now(), payload: clone(params.payload),
     });
     const bind = params.bindInTx;
+    let supersededCards: UiCardSnapshot[] = [];
     const { card } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
       conversationId: params.conversationId, callId: `confirm:${id}`,
-      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId, initialRevision: 1,
+      toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId, initialRevision,
     }, async (tx, snapshot, map) => {
+      if (params.supersedeTicketWait && tId && !tId.startsWith("chat:")) {
+        const sup = await this.supersedePendingForTicketInTx(tx, tId, "任务已进入新的等待确认请求", id);
+        supersededCards = sup.settledCards;
+        if (snapshot.revision <= sup.highWaterRevision) snapshot.revision = sup.highWaterRevision + 1;
+      }
       // Do not expose a clickable card before its version, instance ID, and action map are durable.
       const record = make(snapshot.cardId, snapshot.revision, map);
       if (bind) await bind(tx, record);
       const doc = await tx.doc(ActionConfirmationsDoc);
       writeRecord(doc, record);
       doc.byScopeFingerprint[scopeKey(record.conversationId, record.kind, record.fingerprint)] = record.id;
-      const tId = params.ticketId ?? ("ticketId" in record.payload ? record.payload.ticketId : undefined);
-      if (tId && !tId.startsWith("chat:") && (record.kind === "ticket_decision" || record.kind === "computer_handoff")) {
-        const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
-        if (tk && tk.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
-          tk.waiting.requestId = record.id;
-          tk.waiting.cardId = snapshot.cardId;
+      if (tId && !tId.startsWith("chat:")) {
+        doc.ticketCardRevisionHighWater ??= {};
+        doc.ticketCardRevisionHighWater[tId] = Math.max(doc.ticketCardRevisionHighWater[tId] ?? 0, snapshot.revision);
+        if (record.kind === "ticket_decision" || record.kind === "computer_handoff") {
+          const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
+          if (tk && tk.status === "waiting" && tk.waiting && !tk.waiting.requestId && !tk.waiting.cardId) {
+            tk.waiting.requestId = record.id;
+            tk.waiting.cardId = snapshot.cardId;
+          }
         }
       }
     });
+    for (const sc of supersededCards) await this.#uiCards.notifyCardChanged(sc);
     const confirmation = await this.getById(id, ctx);
     if (!confirmation || confirmation.cardId !== card.cardId) throw new Error("无法核对卡片对应的确认请求。");
     return { confirmation, card };
@@ -674,37 +751,29 @@ export class KuloActionConfirmations {
   }
 
   async markPreDispatchRejected(
-    idOrCardId: string,
-    reason: string,
-    ctx: Context = BACKGROUND_CONTEXT,
-    cas?: ActionConfirmationCardCas,
+    idOrCardId: string, reason: string, ctx: Context = BACKGROUND_CONTEXT, cas?: ActionConfirmationCardCas,
   ): Promise<boolean> {
     const clean = reason.slice(0, 400);
     const settledCard = await this.#commit(async (doc, tx) => {
-      const byCard = doc.byCardId?.[idOrCardId];
-      const r = byCard ?? findRecord(doc, idOrCardId);
-      if (!r || r.status !== "pending" || r.executed === true || (r.effect !== undefined && r.effect !== "none")) {
-        return undefined;
-      }
+      const r = doc.byCardId?.[idOrCardId] ?? findRecord(doc, idOrCardId);
+      if (!r || r.status !== "pending" || r.executed === true || (r.effect !== undefined && r.effect !== "none")) return undefined;
       const liveById = doc.byId?.[r.id];
-      if (liveById && (liveById.status !== "pending" || liveById.cardId !== r.cardId || liveById.cardInstanceId !== r.cardInstanceId)) {
-        return undefined;
-      }
-      if (cas?.requestId !== undefined && r.id !== cas.requestId) return undefined;
-      if (cas?.cardId !== undefined && r.cardId !== cas.cardId) return undefined;
-      if (cas?.expectedCardInstanceId !== undefined && r.cardInstanceId !== cas.expectedCardInstanceId) return undefined;
+      if (liveById && (liveById.status !== "pending" || liveById.cardId !== r.cardId || liveById.cardInstanceId !== r.cardInstanceId)) return undefined;
+      if ((cas?.requestId !== undefined && r.id !== cas.requestId) || (cas?.cardId !== undefined && r.cardId !== cas.cardId)
+          || (cas?.expectedCardInstanceId !== undefined && r.cardInstanceId !== cas.expectedCardInstanceId)) return undefined;
       if (r.cardId) {
-        if (!byCard && (!cas || (cas.cardId === undefined && cas.expectedCardRevision === undefined && cas.expectedCardInstanceId === undefined))) {
-          return undefined;
-        }
-        if (cas?.expectedCardRevision !== undefined && r.cardRevision !== undefined && r.cardRevision !== cas.expectedCardRevision) {
-          return undefined;
-        }
-        const uiDoc = await tx.doc(UiCardsDoc);
-        const cur = uiDoc.cards?.[r.cardId];
-        if (!cur || cur.status !== "ready" || (cas?.expectedCardRevision !== undefined && cur.revision !== cas.expectedCardRevision)) {
-          return undefined;
-        }
+        if (!cas || cas.requestId !== r.id || cas.cardId !== r.cardId || cas.expectedCardRevision === undefined
+            || (r.cardRevision !== undefined && r.cardRevision !== cas.expectedCardRevision)
+            || (r.cardInstanceId !== undefined && cas.expectedCardInstanceId !== r.cardInstanceId)) return undefined;
+        const cur = (await tx.doc(UiCardsDoc)).cards?.[r.cardId];
+        if (!cur || cur.status !== "ready" || cur.revision !== cas.expectedCardRevision) return undefined;
+      }
+      const tId = "ticketId" in r.payload ? r.payload.ticketId : undefined;
+      if (tId && !tId.startsWith("chat:") && (r.kind === "ticket_decision" || r.kind === "computer_handoff" || r.kind === "host_action")) {
+        const tk = (await tx.doc(KuloStateDoc)).tickets?.[tId];
+        if (cas?.expectedWaitingRequestId !== undefined && tk?.waiting?.requestId !== cas.expectedWaitingRequestId) return undefined;
+        if (cas?.rejectedWhileNotActiveWait && tk?.status === "waiting" && tk.waiting?.requestId === r.id) return undefined;
+        if (tk?.status === "waiting" && tk.waiting?.requestId === r.id && r.cardId && tk.waiting.cardId !== r.cardId) return undefined;
       }
       const nextRev = (r.cardRevision ?? 1) + 1;
       Object.assign(r, {
@@ -712,25 +781,21 @@ export class KuloActionConfirmations {
         ...(r.cardId ? { cardRevision: nextRev, cardRevisionHighWater: Math.max(r.cardRevisionHighWater ?? 0, nextRev) } : {}),
       });
       writeRecord(doc, r);
-      return r.cardId ? await this.#uiCards.settleInTx(tx, r.cardId, { status: "cancelled", resultSummary: clean }) : null;
+      const settled = r.cardId ? await this.#uiCards.settleInTx(tx, r.cardId, { status: "cancelled", resultSummary: clean }) : null;
+      if (tId && !tId.startsWith("chat:")) (doc.ticketCardRevisionHighWater ??= {})[tId] = Math.max(doc.ticketCardRevisionHighWater[tId] ?? 0, settled?.revision ?? nextRev);
+      return settled;
     }, ctx);
     if (settledCard) await this.#uiCards.notifyCardChanged(settledCard);
     return settledCard !== undefined;
   }
 
   async resolveProgrammatically(
-    idOrCardId: string,
-    resolution: { status: "approved" | "denied"; selectedChoiceId?: string; resultSummary: string; markExecuted?: boolean },
+    idOrCardId: string, resolution: { status: "approved" | "denied"; selectedChoiceId?: string; resultSummary: string; markExecuted?: boolean },
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<PendingActionConfirmation | undefined> {
     const out = await this.#harness.commit(async (tx) => {
       const res = await this.resolveProgrammaticallyInTx(tx, idOrCardId, resolution);
-      const settledCard = res?.openCardId
-        ? await this.#uiCards.settleInTx(tx, res.openCardId, {
-            status: resolution.status === "approved" ? "submitted" : "cancelled",
-            resultSummary: resolution.resultSummary,
-          })
-        : undefined;
+      const settledCard = res?.openCardId ? await this.#uiCards.settleInTx(tx, res.openCardId, { status: resolution.status === "approved" ? "submitted" : "cancelled", resultSummary: resolution.resultSummary }) : undefined;
       return res ? { ...res, settledCard } : undefined;
     }, ctx);
     if (out?.settledCard) await this.#uiCards.notifyCardChanged(out.settledCard);

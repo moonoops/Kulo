@@ -21,9 +21,10 @@ import {
   assertAttachNextSessionMapping, bindProactiveRequestIdToGeneration, classifyWakeAssistantEntry,
   collectPriorGenerationClaims, computeAttachNextReceiverAuthEpoch, extractPublicationPlainText,
   findSafeTurnUserInsertionIndex, formatShortUtcHm, inspectWakeTurnOutcome as inspectWakeTurnOutcomeCore,
-  proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId, resolveValidAttachNextTopic,
-  summarizeContentPublicationData, verifyAttributedPublicationPayload, verifyWakeTurnToolCallAttributionInTx,
-  wakeConsumptionRef, type PriorDeliveryLineageRecord, type WakeTurnInspectableRecord, type WakeTurnInspection,
+  matchesRemovedAttachEventId, proactiveDeliveryKey, publicationRef, resolveDeliveryObligationId,
+  resolveValidAttachNextTopic, summarizeContentPublicationData, verifyAttributedPublicationPayload,
+  verifyWakeTurnToolCallAttributionInTx, wakeConsumptionRef,
+  type PriorDeliveryLineageRecord, type WakeTurnInspectableRecord, type WakeTurnInspection,
 } from "./proactive-delivery-verify.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { isNaturalForegroundUserTurnEntries } from "./schedule-authority.js";
@@ -65,13 +66,14 @@ export interface ProactiveDeliveryRecord {
 export interface PrivateAttachNextItem {
   id: string; revision?: number; conversationId: number; topicId: string; summary: string;
   why?: string; projectScope?: string | null; receiverAuthEpoch?: string;
-  deliveryRecordKey?: string; sourceApp?: string; sourceEventIds?: string[];
-  situationId?: string; authEpoch?: string;
+  deliveryRecordKey?: string; sourceApp?: string; sourceEventIds?: string[]; supplementaryEventIds?: string[];
+  sourceEpochs?: Record<string, string>; situationId?: string; authEpoch?: string;
   createdAt: number;
 }
 
 export interface PrivateAttachLiveAuthContext {
   assistantDoc?: Readonly<AssistantDurableState>; personalityDoc?: Readonly<PersonalityState>; projectId?: string | null;
+  observedConnectorEpoch?: (sourceApp: string) => string | number | undefined;
 }
 export interface ConfirmProactiveNotificationOptions {
   expectedSendToken?: string; expectedGeneration?: number; expectedNotificationId?: string; expectedObligationId?: string;
@@ -94,18 +96,12 @@ export {
 };
 
 export const inspectWakeTurnOutcome = (
-  harness: Harness,
-  rec: WakeTurnInspectableRecord,
-  opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {},
-  ctx: Context = BG,
+  harness: Harness, rec: WakeTurnInspectableRecord,
+  opts: { timedOut?: boolean; allowInFlight?: boolean; isContextOnlyInFlight?: () => boolean } = {}, ctx: Context = BG,
 ): Promise<WakeTurnInspection> =>
-  inspectWakeTurnOutcomeCore(harness, rec, {
-    ...opts,
-    readPriorRecords: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records,
-  }, ctx);
+  inspectWakeTurnOutcomeCore(harness, rec, { ...opts, readPriorRecords: async () => (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records }, ctx);
 
-const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4;
-const MAX_GENERATION_KEYS = 320;
+const MAX_RECORDS = 160, MAX_ATTACH_PER_CONV = 8, MAX_TOTAL_PUB_CHARS = 3_200, MAX_INJECTED_PUBS = 4, MAX_GENERATION_KEYS = 320;
 
 export const ProactiveDeliveryDoc = defineDoc<ProactiveDeliveryDurableState & JsonObject>({
   kind: "kulo.proactive_delivery", version: 1, scope: "session",
@@ -157,18 +153,16 @@ export const classifyProactiveTrack = (opts: { matchedRuleCount: number; isCriti
   opts.matchedRuleCount > 0 || opts.isCritical === true || opts.requested === true ? "requested" : "unrequested";
 
 export function isRecoverableProactiveDelivery(r: Readonly<ProactiveDeliveryRecord>): boolean {
-  if (r.reviewOutcome === "cancelled" || r.supersededAt !== undefined) return false;
+  if (r.reviewOutcome === "cancelled" || r.supersededAt !== undefined || r.supersededByKey !== undefined) return false;
   if (r.notificationPending && r.notifiedAt === undefined) return true;
   if (r.reviewOutcome === "pending" || r.reviewOutcome === "needs_evidence") return true;
   if (r.reviewOutcome === "publish_requested" && r.deliveryStatus === "owed" && r.compensatedAt === undefined) return true;
   return (r.reviewOutcome === "failed" || r.reviewOutcome === "uncertain")
-    && r.track === "requested"
-    && r.deliveryStatus === "owed"
-    && r.compensatedAt === undefined;
+    && r.track === "requested" && r.deliveryStatus === "owed" && r.compensatedAt === undefined;
 }
 
 const isProtectedProactiveObligation = (r: Readonly<ProactiveDeliveryRecord>): boolean =>
-  r.reviewOutcome !== "cancelled" && r.supersededAt === undefined
+  r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined
   && (isRecoverableProactiveDelivery(r) || r.deliveryStatus === "owed" || r.deliveryStatus === "deferred");
 
 function pruneDeliveryRecords(doc: ProactiveDeliveryDurableState): void {
@@ -215,7 +209,8 @@ export async function admitProactiveDeliveryInTx(
   if (doc.records[key]) return mergeRulesInto(doc.records[key]!);
   if (cleanEventIds?.length) {
     const dup = Object.values(doc.records).find((r) =>
-      r.target === input.target && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && resolveDeliveryObligationId(r) === obligationId
+      r.target === input.target && r.reviewOutcome !== "cancelled" && r.supersededAt === undefined && r.supersededByKey === undefined
+      && resolveDeliveryObligationId(r) === obligationId
       && r.reviewOutcome !== "failed" && r.reviewOutcome !== "uncertain" && (input.wakeId !== r.wakeId || input.generation <= r.generation));
     if (dup) return mergeRulesInto(dup);
   }
@@ -227,8 +222,8 @@ export async function admitProactiveDeliveryInTx(
     return out && Object.keys(out).length ? out : undefined;
   };
   const supersededRecords = Object.values(doc.records)
-    .filter((p) => p.key !== key && p.supersededAt === undefined && resolveDeliveryObligationId(p) === obligationId
-      && (p.generation < input.generation || p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain"));
+    .filter((p) => p.key !== key && p.supersededAt === undefined && p.supersededByKey === undefined && resolveDeliveryObligationId(p) === obligationId
+      && (p.generation < input.generation || p.reviewOutcome === "failed" || p.reviewOutcome === "uncertain" || (p.wakeId !== input.wakeId && p.reviewOutcome === "blocked")));
   const supersededKeys = new Set(supersededRecords.map((p) => p.key));
   let curLatestEid: number | undefined;
   if (typeof tx.latestEntryId === "function" && input.conversationId > 0) {
@@ -295,8 +290,8 @@ export async function verifyRealPublicationOrReceiptInTx(
 ): Promise<boolean> {
   const [stateDoc, deliveryDoc, continuityDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc)]);
   ensureProactiveDeliveryState(deliveryDoc); ensureWorkContinuityState(continuityDoc);
-  const rec = opts.deliveryRecord;
-  if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.conversationId !== opts.conversationId)) return false;
+  const rec = opts.deliveryRecord ?? (opts.deliveryKey ? deliveryDoc.records[opts.deliveryKey] : undefined);
+  if (rec && (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined || rec.conversationId !== opts.conversationId)) return false;
   const expTopicId = opts.targetTopicId ?? rec?.target;
   if (expTopicId && stateDoc.topics && Object.keys(stateDoc.topics).length > 0) {
     const tp = stateDoc.topics[expTopicId];
@@ -324,31 +319,25 @@ export async function verifyRealPublicationOrReceiptInTx(
   const linked = opts.commitmentId
     ? (continuityDoc.commitments[opts.commitmentId] ? [continuityDoc.commitments[opts.commitmentId]!] : [])
     : Object.values(continuityDoc.commitments).filter((c) => expKey !== undefined && c.deliveryRecordKey === expKey);
-  const floorCands = [opts.minCreatedAt, rec?.createdAt, ...linked.map((c) => c.recordedAt)]
-    .filter((v): v is number => typeof v === "number" && v > 0);
-  const baseCands = [opts.baselineEntryId, rec?.baselineEntryId, ...linked.map((c) => c.baselineEntryId)]
-    .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
-  const effFloorAt = floorCands.length ? Math.max(...floorCands) : 0;
-  const effBaselineEid = baseCands.length ? Math.max(...baseCands) : undefined;
-  const ownerIdentity = expObl ?? expKey ?? (opts.commitmentId ? `commit:${opts.commitmentId}` : undefined);
-  const ref = opts.publicationRef?.trim();
+  const floorCands = [opts.minCreatedAt, rec?.createdAt, ...linked.map((c) => c.recordedAt)].filter((v): v is number => typeof v === "number" && v > 0);
+  const baseCands = [opts.baselineEntryId, rec?.baselineEntryId, ...linked.map((c) => c.baselineEntryId)].filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+  const effFloorAt = floorCands.length ? Math.max(...floorCands) : 0, effBaselineEid = baseCands.length ? Math.max(...baseCands) : undefined;
+  const ownerIdentity = expObl ?? expKey ?? (opts.commitmentId ? `commit:${opts.commitmentId}` : undefined), ref = opts.publicationRef?.trim();
   if (ref) {
     const m = /^pub:([1-9]\d*):([1-9]\d*)$/.exec(ref), cid = m ? Number(m[1]) : NaN, eid = m ? Number(m[2]) : NaN;
     if (cid !== opts.conversationId || !Number.isSafeInteger(eid) || eid <= 0) return false;
     const parsedGen = expKey && expKey.includes(":") ? Number(expKey.split(":").at(-1)) : undefined;
     const curGen = opts.generation ?? rec?.generation ?? (Number.isSafeInteger(parsedGen) && (parsedGen ?? 0) > 0 ? parsedGen : undefined);
     const priorClaims = collectPriorGenerationClaims(Object.values(deliveryDoc.records) as PriorDeliveryLineageRecord[], {
-      key: expKey, conversationId: opts.conversationId, wakeId: expWake,
-      target: expTopicId, obligationId: expObl, generation: curGen,
+      key: expKey, conversationId: opts.conversationId, wakeId: expWake, target: expTopicId, obligationId: expObl,
+      situationId: rec?.situationId, sourceEventIds: rec?.sourceEventIds, receiptKeys: rec?.receiptKeys, generation: curGen, createdAt: rec?.createdAt ?? opts.minCreatedAt,
     });
-    if (priorClaims.claimedPubRefs.has(ref) || effBaselineEid !== undefined && eid <= effBaselineEid) return false;
+    if (priorClaims.claimedPubRefs.has(ref) || (effBaselineEid !== undefined && eid <= effBaselineEid)) return false;
     const claimedBy = deliveryDoc.claimedPublications?.[ref];
     if ((claimedBy && ownerIdentity && claimedBy !== ownerIdentity)
-        || Object.values(deliveryDoc.records).some((o) =>
-          o.publicationRef === ref && o.deliveryStatus === "published" && o.key !== expKey)
+        || Object.values(deliveryDoc.records).some((o) => o.publicationRef === ref && o.deliveryStatus === "published" && o.key !== expKey)
         || (opts.commitmentId !== undefined && Object.values(continuityDoc.commitments).some((o) =>
-          o.id !== opts.commitmentId && o.status === "fulfilled" && o.deliveryRecordKey
-          && deliveryDoc.records[o.deliveryRecordKey]?.publicationRef === ref))) {
+          o.id !== opts.commitmentId && o.status === "fulfilled" && o.deliveryRecordKey && deliveryDoc.records[o.deliveryRecordKey]?.publicationRef === ref))) {
       return false;
     }
     const entry = await tx.entry(eid as EntryId);
@@ -377,7 +366,7 @@ export async function verifyRealPublicationOrReceiptInTx(
           data: effPubData, conversationId: opts.conversationId, entryId: eid, wakeEntryId: fastWakeEid, baselineEntryId: effBaselineEid,
           expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
           linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall: false, floorAt: effFloorAt,
-          allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds,
+          allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds, excludedWakeIds: priorClaims.claimedWakeIds,
         }) ? claimPub() : false;
       }
     } else if (opts.skipHistoricalScan) return false;
@@ -430,29 +419,23 @@ export async function verifyRealPublicationOrReceiptInTx(
         data: entry.data, conversationId: opts.conversationId, entryId: eid, wakeEntryId: wakeEid, baselineEntryId: effBaselineEid,
         expKey, expObl, expWake, expReq: ownReqValid ? expReq : undefined, commitmentId: opts.commitmentId,
         linkedCommitmentIds: linked.map((c) => c.id), verifiedWakeToolCall, floorAt: effFloorAt,
-        allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds,
+        allowSharedObligationFallback, excludedRequestIds: priorClaims.claimedRequestIds, excludedWakeIds: priorClaims.claimedWakeIds,
       }) ? claimPub() : false;
     }
-    if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied"
-        || wakeEid === undefined || !hasVerifiedOwnWake
-        || (effBaselineEid !== undefined && wakeEid < effBaselineEid)
-        || !AssistantEntry.is(entry)
-        || !isNonToolCallAssistantEntry(entry)) {
-      return false;
-    }
-    const entryMeta = asRecord(entry.data);
-    const entryWakeReq = typeof entryMeta?.wakeRequestId === "string" ? entryMeta.wakeRequestId.trim() : "";
+    if ((opts.outcomeReason ?? rec?.outcomeReason) !== "assistant_replied" || wakeEid === undefined || !hasVerifiedOwnWake
+        || (effBaselineEid !== undefined && wakeEid < effBaselineEid) || !AssistantEntry.is(entry) || !isNonToolCallAssistantEntry(entry)) return false;
+    const entryMeta = asRecord(entry.data), entryWakeReq = typeof entryMeta?.wakeRequestId === "string" ? entryMeta.wakeRequestId.trim() : "";
     const relIds = Array.isArray(entryMeta?.relayRequestIds) ? entryMeta.relayRequestIds : undefined;
-    if (entryWakeReq && priorClaims.claimedRequestIds.has(entryWakeReq)) return false;
-    if (entryWakeReq && (!ownReqValid || (entryWakeReq !== expReq && !relIds?.includes(expReq)))) return false;
+    if (entryWakeReq && (priorClaims.claimedRequestIds.has(entryWakeReq) || !ownReqValid || (entryWakeReq !== expReq && !relIds?.includes(expReq)))) return false;
     return classifyWakeAssistantEntry(entry, opts.conversationId, wakeEid).kind === "published" ? claimPub() : false;
   }
   if (!rec || rec.notificationPending === true) return false;
-  const effNotified = opts.notifiedAt ?? rec.notifiedAt;
-  const minReceiptAt = Math.max(rec.createdAt, effFloorAt);
+  const effNotified = opts.notifiedAt ?? rec.notifiedAt, minReceiptAt = Math.max(rec.createdAt, effFloorAt);
   if (typeof effNotified !== "number" || !Number.isFinite(effNotified) || effNotified <= 0 || effNotified < minReceiptAt) return false;
   for (const rk of rec.receiptKeys ?? []) {
-    if ((await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk })).phase === "complete") return true;
+    const rDoc = await tx.doc(DeliveryReceiptDoc, rk, { action: "assistant.event", fingerprint: rk });
+    const ackWake = (rDoc.ack as { wakeId?: unknown } | undefined)?.wakeId;
+    if (rDoc.phase === "complete" && (!ackWake || ackWake === rec.wakeId)) return true;
   }
   return Boolean(rec.compensatedAt !== undefined || rec.notificationId);
 }
@@ -471,7 +454,7 @@ export async function settleProactiveDeliveryInTx(
   const doc = await tx.doc(ProactiveDeliveryDoc);
   ensureProactiveDeliveryState(doc);
   const rec = doc.records[key];
-  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
+  if (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined || (rec.deliveryStatus === "published" && !rec.notificationPending)) return rec;
 
   const prevOwed = rec.deliveryStatus === "owed" || rec.deliveryStatus === "deferred";
   rec.reviewOutcome = patch.reviewOutcome;
@@ -596,10 +579,11 @@ function purgeAttachNextForRevocationsInDoc(
     const next = items.filter((item) => {
       const rec = item.deliveryRecordKey ? doc.records[item.deliveryRecordKey] : undefined;
       const byKey = Boolean(item.deliveryRecordKey && (opts.cancelledKeys?.has(item.deliveryRecordKey)
-        || rec?.reviewOutcome === "cancelled" || rec?.supersededAt !== undefined || rec?.title === "[已删除]"));
-      const evs = item.sourceEventIds ?? rec?.sourceEventIds, sitId = item.situationId ?? rec?.situationId;
-      const byEvent = Boolean(opts.removedEvents?.size && evs?.some((id) => opts.removedEvents!.has(id)));
-      const bySit = Boolean(sitId && (!opts.removedEvents?.size || !evs?.length) && opts.removedSits?.has(sitId));
+        || rec?.reviewOutcome === "cancelled" || rec?.supersededAt !== undefined || rec?.supersededByKey !== undefined || rec?.title === "[已删除]"));
+      const evs = [...(item.sourceEventIds ?? []), ...(item.supplementaryEventIds ?? []), ...(rec?.sourceEventIds ?? [])];
+      const sitId = item.situationId ?? rec?.situationId;
+      const byEvent = Boolean(opts.removedEvents?.size && evs.some((id) => matchesRemovedAttachEventId(id, opts.removedEvents!)));
+      const bySit = Boolean(sitId && (!opts.removedEvents?.size || !evs.length) && opts.removedSits?.has(sitId));
       if (byKey || byEvent || bySit) { removed++; return false; }
       return true;
     });
@@ -613,11 +597,33 @@ function isAttachNextItemRevokedInDocs(
   state: Readonly<KuloDurableState> | undefined, live?: PrivateAttachLiveAuthContext,
 ): boolean {
   const rec = item.deliveryRecordKey ? doc?.records?.[item.deliveryRecordKey] : undefined;
-  if (item.deliveryRecordKey && (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.title === "[已删除]")) return true;
+  if (item.deliveryRecordKey && (!rec || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined || rec.title === "[已删除]")) return true;
   const effSourceApp = item.sourceApp ?? rec?.sourceApp, effAuthEpoch = item.authEpoch ?? rec?.authEpoch;
-  if (effSourceApp && live?.assistantDoc) {
-    if (!isAssistantAppActive(live.assistantDoc, effSourceApp)) return true;
-    if (effAuthEpoch !== undefined && computeProactiveAuthEpoch(live.assistantDoc, state, item.topicId, effSourceApp) !== effAuthEpoch) return true;
+  if (live?.assistantDoc) {
+    const asst = live.assistantDoc;
+    if (effSourceApp && (!isAssistantAppActive(asst, effSourceApp) || (effAuthEpoch !== undefined && computeProactiveAuthEpoch(asst, state, item.topicId, effSourceApp) !== effAuthEpoch))) return true;
+    const effSourceEpochs = item.sourceEpochs ?? rec?.sourceEpochs;
+    if (effSourceEpochs) {
+      for (const [k, expectedVal] of Object.entries(effSourceEpochs)) {
+        const isAuth = k.startsWith("supp_auth:"), isObs = !isAuth && k.startsWith("supp_obs:");
+        if (!isAuth && !isObs) continue;
+        const src = k.slice(isAuth ? 10 : 9).trim();
+        if (!src) continue;
+        const base = src.includes(":") ? src.split(":")[0]! : src;
+        if (!src.toLowerCase().startsWith("kulo:") && (isHealthAppId(src) || !isAssistantAppActive(asst, src) || asst.mutedApps?.includes(src) || asst.mutedApps?.includes(base))) return true;
+        if (isAuth && computeProactiveAuthEpoch(asst, state, item.topicId, src) !== expectedVal) return true;
+        if (isObs) {
+          if (live.observedConnectorEpoch) { if (String(live.observedConnectorEpoch(src) ?? "") !== expectedVal) return true; continue; }
+          const pe = asst.providerEpochs, oe = (asst as { connectorObservedEpochs?: Record<string, number> }).connectorObservedEpochs;
+          const curP = src === "spark" || src === "spark-mail" ? Math.max(pe?.spark ?? 0, pe?.["spark-mail"] ?? 0)
+            : src === "lark" ? (pe?.lark ?? 0) : src.startsWith("lark:") ? (pe?.[src] ?? 0) + (pe?.lark ?? 0)
+            : src === "home-assistant" ? (pe?.["home-assistant"] ?? 0) : (pe?.[src] ?? 0) + (pe?.["macos-notifications"] ?? 0);
+          const curO = src === "lark" ? (oe?.lark ?? 0) : src.startsWith("lark:") ? (oe?.[src] ?? 0) + (oe?.__lark_all__ ?? 0) : (oe?.[src] ?? 0);
+          const pm = /^p(\d+):o(\d+)$/.exec(expectedVal), em = !pm ? /^e?(\d+)$/.exec(expectedVal) : null;
+          if (pm ? (Number(pm[1]) !== curP || Number(pm[2]) !== curO) : em ? Number(em[1]) !== curP + curO : expectedVal !== "internal:0") return true;
+        }
+      }
+    }
   }
   if (live?.personalityDoc) {
     const projId = live.projectId !== undefined ? live.projectId : (state?.topics?.[item.topicId]?.projectId ?? null);
@@ -641,7 +647,7 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
   let cancelled = 0;
   const cancelledKeys = new Set<string>();
   for (const rec of Object.values(doc.records)) {
-    const matchesEvent = Boolean(rec.sourceEventIds?.some((id) => removedEvents.has(id)));
+    const matchesEvent = Boolean(rec.sourceEventIds?.some((id) => matchesRemovedAttachEventId(id, removedEvents)));
     const matchesSit = (!removedEvents.size || !rec.sourceEventIds?.length) && removedSits.has(rec.situationId);
     if (!matchesEvent && !matchesSit) continue;
     cancelledKeys.add(rec.key);
@@ -676,8 +682,8 @@ export async function cancelProactiveDeliveriesForDeletedEventsInTx(
   return cancelled;
 }
 
-export type EnqueuePrivateAttachNextInput = Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision" | "sourceEventIds"> & {
-  id?: string; createdAt?: number; sourceEventIds?: readonly string[];
+export type EnqueuePrivateAttachNextInput = Omit<PrivateAttachNextItem, "id" | "createdAt" | "revision" | "sourceEventIds" | "supplementaryEventIds"> & {
+  id?: string; createdAt?: number; sourceEventIds?: readonly string[]; supplementaryEventIds?: readonly string[];
 };
 
 export async function enqueuePrivateAttachNextInTx(tx: Tx, input: EnqueuePrivateAttachNextInput): Promise<PrivateAttachNextItem> {
@@ -688,9 +694,11 @@ export async function enqueuePrivateAttachNextInTx(tx: Tx, input: EnqueuePrivate
   assertAttachNextSessionMapping(stateDoc, input.topicId, input.conversationId);
   const receiverAuthEpoch = input.receiverAuthEpoch ?? computeAttachNextReceiverAuthEpoch(stateDoc, input.topicId, input.conversationId, settingsDoc?.model);
   const linkedRec = input.deliveryRecordKey ? doc.records[input.deliveryRecordKey] : undefined;
-  const cleanEventIds = input.sourceEventIds?.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim());
+  const cleanIds = (ids?: readonly string[]) => ids?.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim());
+  const cleanEventIds = cleanIds(input.sourceEventIds), cleanSuppIds = cleanIds(input.supplementaryEventIds);
   const sourceApp = input.sourceApp?.trim() || linkedRec?.sourceApp, situationId = input.situationId?.trim() || linkedRec?.situationId;
-  const sourceEventIds = cleanEventIds?.length ? cleanEventIds : linkedRec?.sourceEventIds;
+  const sourceEventIds = cleanEventIds?.length ? [...new Set(cleanEventIds)] : linkedRec?.sourceEventIds;
+  const mergedEpochs = Object.fromEntries(Object.entries({ ...(linkedRec?.sourceEpochs ?? {}), ...(input.sourceEpochs ?? {}) }).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0));
   const authEpoch = input.authEpoch?.trim() || (sourceApp ? (linkedRec?.authEpoch ?? computeProactiveAuthEpoch(asstDoc, stateDoc, input.topicId, sourceApp)) : undefined);
   const ck = String(input.conversationId), nextRevision = (doc.attachSeq ?? 0) + 1;
   doc.attachSeq = nextRevision;
@@ -700,7 +708,9 @@ export async function enqueuePrivateAttachNextInTx(tx: Tx, input: EnqueuePrivate
       revision: nextRevision, conversationId: input.conversationId, topicId: input.topicId,
       summary: input.summary.trim().slice(0, 800), why: input.why?.trim().slice(0, 300), receiverAuthEpoch,
       deliveryRecordKey: input.deliveryRecordKey?.trim() || undefined, sourceApp,
-      sourceEventIds: sourceEventIds?.length ? [...sourceEventIds] : undefined, situationId, authEpoch,
+      sourceEventIds: sourceEventIds?.length ? [...sourceEventIds] : undefined,
+      supplementaryEventIds: cleanSuppIds?.length ? [...new Set(cleanSuppIds)] : undefined,
+      sourceEpochs: Object.keys(mergedEpochs).length ? mergedEpochs : undefined, situationId, authEpoch,
       createdAt: input.createdAt ?? Date.now(),
     }),
     projectScope: input.projectScope ?? null,
@@ -803,10 +813,7 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         const memScope = await nativeMemoryScope(api, ctx);
         const page = await api.entries({ order: "descending" }, 48, undefined, ctx);
         const windowDesc: EntryRecord[] = [];
-        for (const e of page.items) {
-          if (e.kind === "kulo.topic.handover" || CompactionEntry.is(e)) break;
-          windowDesc.push(e);
-        }
+        for (const e of page.items) { if (e.kind === "kulo.topic.handover" || CompactionEntry.is(e)) break; windowDesc.push(e); }
         const windowAsc = windowDesc.reverse();
         const projBoundary = windowAsc.findLastIndex((e) => { const p = entryProjectScope(e); return p !== undefined && p !== currentScope; });
         const scopedSlice = windowAsc.slice(projBoundary + 1), priv = privateEntryIds(scopedSlice);
@@ -817,47 +824,30 @@ export function createProactiveDeliveryExtension(deps: { getHarness: () => Harne
         let assistantTurnsAfter = 0, usedChars = 0;
         for (let i = eligible.length - 1; i >= 0; i--) {
           const e = eligible[i]!;
-          if (AssistantEntry.is(e) && isNonToolCallAssistantEntry(e)) {
-            if (++assistantTurnsAfter > 12) break;
-            continue;
-          }
+          if (AssistantEntry.is(e) && isNonToolCallAssistantEntry(e)) { if (++assistantTurnsAfter > 12) break; continue; }
           if (!ContentPublicationEntry.is(e) || (e.data.source?.conversationId === cid && e.data.source.callId)) continue;
           const pubProj = asRecord(e.data)?.projectScope;
           if (pubProj !== undefined && pubProj !== currentScope) continue;
           const summary = summarizeContentPublicationData(e.data, { conversationId: cid, entryId: Number(e.id), redact: deps.redact });
           if (!summary) continue;
           if (pubSummariesRev.length >= MAX_INJECTED_PUBS || usedChars + summary.length > MAX_TOTAL_PUB_CHARS) break;
-          pubSummariesRev.push(summary);
-          usedChars += summary.length;
+          pubSummariesRev.push(summary); usedChars += summary.length;
         }
-
         const lastFinalAsstIdx = windowAsc.findLastIndex((e) => AssistantEntry.is(e) && isNonToolCallAssistantEntry(e));
-        const currentTurnEntries = windowAsc.slice(lastFinalAsstIdx + 1);
-        const isForegroundUserTurn = isNaturalForegroundUserTurnEntries(currentTurnEntries);
-        const attach = isForegroundUserTurn
-          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, {
-              assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null,
-            })
+        const attach = isNaturalForegroundUserTurnEntries(windowAsc.slice(lastFinalAsstIdx + 1))
+          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, { assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null })
           : { ids: [], tokens: [], block: "" };
-
         const sections: string[] = [];
-        if (pubSummariesRev.length) {
-          sections.push(`<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`);
-        }
+        if (pubSummariesRev.length) sections.push(`<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`);
         if (attach.block) sections.push(attach.block);
         if (!sections.length) return undefined;
-
         const insertAt = findSafeTurnUserInsertionIndex(messages);
         if (insertAt === null) return undefined;
         if (attach.tokens.length) {
           pendingAttachByTask.set(api.taskId, { cid, tokens: attach.tokens });
-          if (pendingAttachByTask.size > 128) {
-            const oldest = pendingAttachByTask.keys().next().value;
-            if (oldest !== undefined) pendingAttachByTask.delete(oldest);
-          }
+          if (pendingAttachByTask.size > 128) { const oldest = pendingAttachByTask.keys().next().value; if (oldest !== undefined) pendingAttachByTask.delete(oldest); }
         }
-        const injected = { role: "user" as const, content: sections.join("\n\n"), timestamp: api.now() };
-        return { messages: [...messages.slice(0, insertAt), injected, ...messages.slice(insertAt)] };
+        return { messages: [...messages.slice(0, insertAt), { role: "user" as const, content: sections.join("\n\n"), timestamp: api.now() }, ...messages.slice(insertAt)] };
       },
       afterRun: async (run, api, ctx) => {
         const pending = pendingAttachByTask.get(api.taskId);
