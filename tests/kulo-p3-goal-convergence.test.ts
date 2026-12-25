@@ -1148,7 +1148,7 @@ describe("P3 Goal Convergence: Multi-Wave Barrier, Dual Circuit Breaker, Counter
       expect(drained.drained.map((d) => d.commitment.id)).toContain(watchCommitmentId);
       const pubRef = await session.harness.commit(async (tx) => {
         const pub = await tx.appendEntry(ContentPublicationEntry, rootCid as ConversationId, {
-          data: { parts: [{ type: "markdown", partId: "p-901", text: "夜间流水线 #901 与巡检归档均已完成" }], fallbackText: "已完成", createdAt: morningAwakeTs + 6_000 } as ContentPublicationData & JsonObject,
+          data: { parts: [{ type: "markdown", partId: "p-901", text: "夜间流水线 #901 与巡检归档均已完成" }], fallbackText: "已完成", commitmentId: watchCommitmentId, createdAt: morningAwakeTs + 6_000 } as unknown as ContentPublicationData & JsonObject,
         });
         return `pub:${rootCid}:${Number(pub.id)}`;
       }, BG);

@@ -2542,7 +2542,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       respond: () => textTurn("OK"),
     });
     const rootCid = Number(fx.hub.rootConversation.id);
-    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const now = Date.now();
 
     const coder = await fx.hub.collaboration.saveAgent({
       name: "Coder",

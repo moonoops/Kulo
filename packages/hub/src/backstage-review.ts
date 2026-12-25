@@ -41,7 +41,7 @@ export interface BackstageEvidenceQuery { query: string; scope?: string; sourceA
 export interface BackstageAuthorizedEvidenceRequest { query: BackstageEvidenceQuery; topicId: string; conversationId: number; projectId: string | null; sourceApp: string; authEpoch: string; maxItems: number; maxChars: number }
 export interface BackstageAuthorizedEvidenceResult { authorized: boolean; reason?: string; items?: ReadonlyArray<BackstageEvidenceItem>; signalCoverage?: BackstageSignalCoverage }
 export interface BackstageReviewHost {
-  harness: Harness; ambient: AmbientModelService; identityFiles?: KuloIdentityFiles;
+  harness: Harness; ambient: AmbientModelService; identityFiles?: KuloIdentityFiles; defaultProviderId?: string;
   getIdentityDir?: () => string; getAgentName?: () => string; getUserName?: () => string | undefined;
   getLanguage?: () => P.KuloLanguage | undefined; redact?: (text: string) => string; now?: () => number; timezone?: () => string | undefined;
   isForegroundBusy?: () => boolean | Promise<boolean>; isConnectorEnabled?: (sourceApp: string) => boolean | Promise<boolean>;
@@ -391,7 +391,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     llmCalls++;
     const raw = mb && subscriptionKey
       ? await host.ambient.completeInstalled(mb, subscriptionKey, { purpose: "backstage_review", systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } })
-      : await host.ambient.completeBoundText(choice!.defaultProvider!, choice!.defaultModel, { purpose: "backstage_review", thinkingLevel: choice!.thinkingLevel, systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } });
+      : await host.ambient.completeBoundText(choice!.defaultProvider?.trim() || host.defaultProviderId || "kulo-gateway", choice!.defaultModel, { purpose: "backstage_review", thinkingLevel: choice!.thinkingLevel, systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } });
     const estIn = Math.ceil((systemPrompt.length + userPayload.length) / 4), estOut = Math.ceil(raw.length / 4);
     const headroom = !mb || mb.thinkingLevel !== "off" ? BACKSTAGE_THINKING_HEADROOM_TOKENS : 0;
     await host.harness.commit(async (tx) => {

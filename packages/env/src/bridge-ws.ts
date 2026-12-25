@@ -118,7 +118,10 @@ export function sendExternalAgentRequest(
     needCap(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, "using structured external agent dispatch");
   }
   const completion = request.operation === "model_complete";
-  if (completion) needCap(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, "running tool-free inference");
+  if (completion) {
+    needCap(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY, "running tool-free inference");
+    if (request.purpose === "backstage_review") needCap(P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY, "running isolated backstage review");
+  }
   const detection = request.operation === "probe" || request.operation === "detect" || request.operation === "prewarm";
   return channel.send(p.ws, "hub.external_agent_request", { request }, {
     envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",

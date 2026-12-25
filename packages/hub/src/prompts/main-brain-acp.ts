@@ -126,7 +126,8 @@ function formatSeedLivingSummarySection(
   redact: (v: string) => string,
   maxSectionChars = MAX_SEED_LIVING_SUMMARY_CHARS,
 ): string {
-  const trimmed = rawSummary?.trim() ? redact(rawSummary).trim() : "";
+  const rawTrimmed = rawSummary?.trim() ? redact(rawSummary).trim() : "";
+  const trimmed = rawTrimmed.replace(/^#\s*Living Summary\s*\n+/i, "").trim();
   if (!trimmed || maxSectionChars <= 0) return "";
   const heading = "# Living Summary\n";
   if (maxSectionChars <= heading.length + 1) return clipEllipsis(`${heading}${trimmed}`, maxSectionChars);

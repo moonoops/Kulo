@@ -3,6 +3,7 @@ import { defineExtension, defineTool, UserEntry, type Harness, type ToolExecutio
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
+import type { SuperagentToolInput } from "./core/hub-superagent-wiring.js";
 import { compact } from "./core/validation.js";
 import { hasExplicitProactivePreferenceIntent, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
@@ -135,6 +136,7 @@ export interface OrchestratorController {
   ): Promise<MemoryForgetOutcome>;
   setAgentExpression(face: P.AgentFace | "auto", cue: string | undefined, context: Context): Promise<P.AgentExpressionState | null>;
   handleBoardTool?(params: BoardToolParams, source: { conversationId: number }, context: Context): Promise<Record<string, unknown>>;
+  handleSuperagentTool?(input: SuperagentToolInput, context: Context): Promise<Record<string, unknown>>;
 }
 
 const statusPrio = (t: P.TicketCardView) =>
@@ -654,18 +656,24 @@ export function createOrchestratorToolsExtension(
     name: "kulo_task_board", deferred: true,
     description:
       "Search, read, or update coordinator-verified Task Boards ('search' | 'read' | 'write'), or manage authorized "
-      + "Work Continuity Goals, one-shot CheckBacks, and unified Agenda ('agenda' | 'create_goal' | "
-      + "'schedule_check_back' | 'control_check_back'). "
-      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 goal check_back agenda task board handoff",
+      + "Work Continuity Goals, one-shot CheckBacks, unified Agenda, proactive why traces, Goal convergence waves, "
+      + "restored backup goal reconfirmation, and confirmed relationship.md evolution ('agenda' | 'create_goal' | "
+      + "'schedule_check_back' | 'control_check_back' | 'explain_proactive_why' | 'create_wave_plan' | "
+      + "'advance_wave_step' | 'reconfirm_restored_goal' | 'propose_relationship_evolution' | 'confirm_relationship_evolution'). "
+      + "关键词：交接板 协作板 历史任务脉络 长期目标 单次复查 日程总览 提醒原因 多波次收敛 备份恢复确认 协作关系演进 goal check_back agenda wave why relationship",
     parameters: toolObj({
-      action: strEnum(["search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back"] as const),
+      action: strEnum([
+        "search", "read", "write", "agenda", "create_goal", "schedule_check_back", "control_check_back",
+        "explain_proactive_why", "create_wave_plan", "advance_wave_step", "reconfirm_restored_goal",
+        "propose_relationship_evolution", "confirm_relationship_evolution",
+      ] as const),
       query: optStr("Search query."), include_archived: optBool("Include archived boards."),
       board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
       board_title: optStr("Board or check-back title (<= 160 chars)."), goal: optStr("Mission goal / distillation (<= 500 chars)."),
       ticket_id: optStr("Linked Ticket ID."), kind: optEnum(BOARD_KINDS, { description: "Entry kind." }),
       note: optStr("Verified takeaway or monitoring signal (<= 320 chars)."), supersedes_seq: optNum("Superseded entry seq."),
       status: optEnum(["active", "archived"] as const, { description: "Board status." }),
-      goal_id: optStr("Goal ID for create_goal or schedule_check_back."),
+      goal_id: optStr("Goal ID."),
       check_back_id: optStr("CheckBack ID for schedule_check_back or control_check_back."),
       topic_id: optStr("Optional authorized Topic ID."), project_id: optStr("Optional Project ID."),
       owner: optStr("Goal owner ID (default current caller)."), supervisors: optStrArr("Supervisor member IDs."),
@@ -677,9 +685,52 @@ export function createOrchestratorToolsExtension(
       expected_revision: optNum("Expected CheckBack revision for reschedule/control."),
       expected_generation: optNum("Expected CheckBack generation for reschedule/control."),
       include_completed: optBool("Include completed items in agenda."),
+      candidate_key: optStr("Proactive why candidateKey."), delivery_key: optStr("Proactive deliveryKey."),
+      publication_ref: optStr("Proactive publicationRef."),
+      authorized_sources: optStrArr("Authorized sources for create_wave_plan."),
+      waves_json: optStr("JSON array of wave definitions for create_wave_plan."),
+      wave_id: optStr("Wave ID for advance_wave_step."), step_id: optStr("Step ID for advance_wave_step."),
+      fallback_source: optStr("Authorized fallback source for advance_wave_step."),
+      external_effect_key: optStr("External effect key for advance_wave_step."),
+      is_recovery_attempt: optBool("Whether advance_wave_step is a recovery attempt."),
+      step_output_json: optStr("Optional JSON StepRunnerOutput for advance_wave_step."),
+      facts_json: optStr("JSON array of confirmed facts for propose_relationship_evolution."),
+      proposed_content: optStr("Optional full markdown for propose_relationship_evolution."),
+      proposal_id: optStr("Proposal ID for confirm_relationship_evolution."),
+      expected_payload_hash: optStr("Optional expected payloadHash for confirm_relationship_evolution."),
     }),
     execute: async (a, api, ctx) => {
       const cid = Number(api.conversationId);
+      if (
+        a.action === "explain_proactive_why" || a.action === "create_wave_plan" || a.action === "advance_wave_step"
+        || a.action === "reconfirm_restored_goal" || a.action === "propose_relationship_evolution" || a.action === "confirm_relationship_evolution"
+      ) {
+        if (!ctl.handleSuperagentTool) return H.rawToolResult(H.toolErrorResult("Superagent 收敛与溯源服务未初始化。"));
+        const turnInfo = await resolveLatestTurnUserEntry(cid, ctx);
+        const parseJsonField = <T>(raw: string | undefined, label: string): T | undefined => {
+          if (!raw?.trim()) return undefined;
+          try { return JSON.parse(raw) as T; } catch { throw new Error(`${label} JSON 格式无效。`); }
+        };
+        const dueAt = parseDueTimestamp(a.due_at, a.due_at_ms, a.due_in_seconds, api.now());
+        return ctl.handleSuperagentTool(compact({
+          action: a.action, conversationId: cid, now: api.now(),
+          automaticTurn: turnInfo ? turnInfo.automatic : undefined,
+          userEntryId: turnInfo && !turnInfo.automatic ? Number(turnInfo.entry.id) : undefined,
+          candidateKey: a.candidate_key?.trim() || undefined, deliveryKey: a.delivery_key?.trim() || undefined,
+          publicationRef: a.publication_ref?.trim() || undefined, topicId: a.topic_id?.trim() || undefined,
+          projectId: a.project_id === "null" ? null : a.project_id?.trim() || undefined,
+          goalId: a.goal_id?.trim() || undefined, authorizedSources: a.authorized_sources,
+          waves: parseJsonField<SuperagentToolInput["waves"]>(a.waves_json, "waves_json"),
+          waveId: a.wave_id?.trim() || undefined, stepId: a.step_id?.trim() || undefined,
+          fallbackSource: a.fallback_source?.trim() || undefined, externalEffectKey: a.external_effect_key?.trim() || undefined,
+          isRecoveryAttempt: a.is_recovery_attempt,
+          stepOutput: parseJsonField<SuperagentToolInput["stepOutput"]>(a.step_output_json, "step_output_json"),
+          resumeCheckBackDueAt: dueAt,
+          facts: parseJsonField<SuperagentToolInput["facts"]>(a.facts_json, "facts_json"),
+          proposedContent: a.proposed_content, summary: a.note?.trim() || a.goal?.trim() || undefined,
+          proposalId: a.proposal_id?.trim() || undefined, expectedPayloadHash: a.expected_payload_hash?.trim() || undefined,
+        }), ctx);
+      }
       if (a.action === "search" || a.action === "read" || a.action === "write") {
         const main = await isMainOrchestratorApi(api, ctx);
         if (!main.allowed || main.isSettings || !ctl.handleBoardTool) {

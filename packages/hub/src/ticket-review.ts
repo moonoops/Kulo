@@ -164,6 +164,7 @@ export async function assertTicketOperationInTx(
   expected: Ticket | string,
   originConversationId?: number,
   expectedControl?: Readonly<TicketControlCasSnapshot>,
+  opts?: { ignoreRunEpoch?: boolean },
 ) {
   const scope = await ticketReviewScope(tx);
   const t = scope.state.tickets[typeof expected === "string" ? expected : expected.id];
@@ -178,7 +179,7 @@ export async function assertTicketOperationInTx(
     || originStatus(scope, t) !== "active" || ticketResultReview(scope, t) || pendingTicketResult(t)) {
     throw new ProjectError(403, "ticket_scope_denied", "访问权限已变更，请重新查看任务。");
   }
-  await assertTicketControlCasInTx(tx, t, expectedControl);
+  await assertTicketControlCasInTx(tx, t, expectedControl, opts);
 }
 
 export function canReadTicketFiles(scope: TicketReviewScope, t: Ticket, personal: boolean): boolean {
