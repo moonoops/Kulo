@@ -536,4 +536,92 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const prefsSection = rendered!.slice(prefsIdx).split("\n\n补充偏好")[0]!;
     expect(prefsSection.length).toBeLessThanOrEqual(400);
   });
+
+  it("Gate 2 R4 MF-14: strictly caps combined [staticPrompt, sessionSeed] <= 2200 ZH / <= 3800 EN when 120-char identity-agreement.md + 1150-char relationship.md + 320-char proactive-preferences.md + Alex + livingSummary are all active simultaneously", () => {
+    const idZh120 = `# 身份约定\n${"- 始终以第一人称自然直给结论，先核实真实工具凭据再做承诺，绝不越权执行未授权外部变更。".repeat(4)}`.slice(0, 120);
+    const idEn120 = `# Identity Agreement\n${"- Speak directly in first person, verify tool receipts before promising, never bluff.".repeat(2)}`.slice(0, 120);
+    const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
+    const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    expect(idZh120.length).toBe(120);
+    expect(idEn120.length).toBe(120);
+    expect(relZh1150.length).toBe(1_150);
+    expect(relEn1150.length).toBe(1_150);
+    expect(prefsZh320.length).toBe(320);
+    expect(prefsEn320.length).toBe(320);
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["antigravity", "pi", "claude-code", "codex", "hermes"] as const) {
+        for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+          ["zh", idZh120, relZh1150, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", idEn120, relEn1150, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const fullCtx = {
+            agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+            localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: relDoc },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+
+          const planNoSummary = planMainBrainTurnInstructions({ promptCtx: fullCtx, reanchor: true });
+          const combinedNoSummary = [planNoSummary.staticPrompt, planNoSummary.sessionSeed].filter(Boolean).join("\n\n");
+          const planWithSummary = planMainBrainTurnInstructions({
+            promptCtx: fullCtx, reanchor: true, livingSummary: livingSummary1600,
+          });
+          const combinedWithSummary = [planWithSummary.staticPrompt, planWithSummary.sessionSeed].filter(Boolean).join("\n\n");
+          const appendWithSummary = buildMainBrainSystemPromptAppend({ ...fullCtx, livingSummary: livingSummary1600 });
+
+          expect(combinedNoSummary.length, `3-doc + Alex (no summary) ${lang} ${posture} ${kind} (${combinedNoSummary.length} > ${combinedMax})`)
+            .toBeLessThanOrEqual(combinedMax);
+          expect(combinedWithSummary.length, `3-doc + Alex + summary ${lang} ${posture} ${kind} (${combinedWithSummary.length} > ${combinedMax})`)
+            .toBeLessThanOrEqual(combinedMax);
+          expect(appendWithSummary.length, `append 3-doc + Alex + summary ${lang} ${posture} ${kind} (${appendWithSummary.length} > ${combinedMax})`)
+            .toBeLessThanOrEqual(combinedMax);
+
+          expect(planWithSummary.staticPrompt).toContain("Alex");
+          expect(planWithSummary.staticPrompt).toContain("## identity-agreement.md");
+          expect(planWithSummary.sessionSeed).toContain("## relationship.md");
+          expect(planWithSummary.sessionSeed).toContain("## proactive-preferences.md");
+          expect(planWithSummary.sessionSeed).toContain("# Living Summary");
+
+          // Editing dynamic relationship.md / proactive-preferences.md MUST NOT alter Plane 1 staticHash
+          const planEditedDynamic = planMainBrainTurnInstructions({
+            promptCtx: {
+              ...fullCtx,
+              identityDocuments: [
+                { file: "identity-agreement.md" as const, text: idDoc },
+                { file: "relationship.md" as const, text: `${relDoc}\n- Extra preference.` },
+                { file: "proactive-preferences.md" as const, text: "# Proactive\n- 23:00-07:30 quiet." },
+              ],
+            },
+            reanchor: true,
+          });
+          expect(planEditedDynamic.staticHash).toBe(planWithSummary.staticHash);
+        }
+      }
+    }
+  });
 });

@@ -28,6 +28,7 @@ import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding, asse
 import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
+import { ProactiveDeliveryDoc } from "./proactive-delivery.js";
 import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -100,13 +101,9 @@ export interface HubTopicManagerDeps {
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
   uploads: KuloUploadStore; projects: KuloProjects; connectionManager: Pick<KuloConnections, "redact" | "redactionRevision">;
   listeners: ReadonlySet<TopicEventListener>; voiceCalls: Pick<KuloVoiceCalls, "topicUpdated" | "recheckTargets">;
-  contextCompaction: {
-    isCompacting?: (cid: number) => boolean;
-    pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown>;
-  };
+  contextCompaction: { isCompacting?: (cid: number) => boolean; pruneCommittedBaseline: (id: D.ConversationId, c: Ctx, f: boolean) => Promise<unknown> };
   onTopicIdle?: (id: string, cid: number, l: Live, v: D.ConversationView) => void;
-  isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean;
-  abortMainBrain?: (cid: number) => Promise<boolean>;
+  isMainBrainBusy?: (cid: number) => boolean; hasPendingMediaRelay?: (cid: number) => boolean; abortMainBrain?: (cid: number) => Promise<boolean>;
   decorateNotification?: (e: P.MainSessionNotificationEvent, es: readonly D.EntryRecord[], maxId: number) => P.MainSessionNotificationEvent | null;
   orchestrator: {
     resolveAgent: (assistant?: P.TopicAssistant) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
@@ -270,11 +267,8 @@ export class HubTopicManager {
     if (this.#ar) return this.#ar;
     const run = this.#archiveRun(ctx);
     this.#ar = run;
-    try {
-      return await run;
-    } finally {
-      if (this.#ar === run) this.#ar = null;
-    }
+    try { return await run; }
+    finally { if (this.#ar === run) this.#ar = null; }
   }
   async #archiveRun(ctx: Ctx): Promise<Topic[]> {
     const [cfgSnap, stSnap] = await Promise.all([this.#d.harness.snapshot(KuloSettingsDoc, ctx), this.#snap(ctx)]);
@@ -687,16 +681,25 @@ export class HubTopicManager {
     const targetId = notif.event?.kind === "reply_completed" ? c.notificationBaseline.lastVisibleAssistantId : Number(v.entries.at(-1)?.id ?? 0);
     const attr = (notif.event?.kind === "reply_completed" || notif.event?.kind === "run_failed") ? findReplyWakeAttribution(v.entries, targetId) : null;
     if (attr && !attr.hasNewerUserInput && attr.wake.data.wakeUrgency !== "critical" && dec.urgency !== "critical") {
-      void this.#emitAutoWakeReplyIfNotQuiet(c.topicId, dec, attr.wake.data.eventKind === "assistant_proactive_wake");
+      void this.#emitAutoWakeReplyIfNotQuiet(c.topicId, dec, attr.wake.data);
     } else for (const l of this.#d.listeners) l.onNotification?.(dec);
   }
-  async #emitAutoWakeReplyIfNotQuiet(topicId: string, dec: P.MainSessionNotificationEvent, isWatchRule: boolean) {
+  async #emitAutoWakeReplyIfNotQuiet(topicId: string, dec: P.MainSessionNotificationEvent, wake: S.CoordinatorEventEntryData) {
     if (this.#closed()) return;
+    const t0 = Date.now();
     const { quiet } = await this.#tx(async (tx) => {
-      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(S.KuloStateDoc)]);
+      const [asst, st, pd] = await Promise.all([tx.doc(AssistantDoc), tx.doc(S.KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
       const { text } = await resolveProactivePreferencesTextInTx(tx, { projectId: st.topics?.[topicId]?.projectId });
-      return evaluateEffectiveQuietWindow({ nowMs: dec.createdAt || Date.now(), quietHours: asst.quietHours, proactivePreferencesText: text, isWatchRule, timezone: asst.quietHours?.timezone });
-    }, BG).catch(() => ({ quiet: false }));
+      const nowMs = dec.createdAt ? dec.createdAt + Math.max(0, Date.now() - t0) : Date.now();
+      const rec = wake.wakeId ? vals(pd.records).find((r) => r.wakeId === wake.wakeId && r.target === topicId && !r.supersededAt && r.reviewOutcome !== "cancelled") : undefined;
+      const rawIds = rec ? rec.ruleIds : ((wake as { matchedRuleIds?: unknown; healthWatchRuleIds?: unknown }).matchedRuleIds ?? (wake as { healthWatchRuleIds?: unknown }).healthWatchRuleIds);
+      const rids = Array.isArray(rawIds) ? rawIds.filter((x): x is string => typeof x === "string") : [];
+      const isWatchRule = rids.some((id) => {
+        const r = asst.watchRules?.find((x) => x.id === id);
+        return Boolean(r && (r.targetTopicId ?? "root") === topicId && !r.plan?.cancelledAt && !r.plan?.pauseReason && ((r.status === "active" && (r.expiresAt == null || r.expiresAt > nowMs)) || (r.status === "triggered" && (r.mode === "once" || r.expiresAt != null))));
+      });
+      return evaluateEffectiveQuietWindow({ nowMs, quietHours: asst.quietHours, proactivePreferencesText: text, isWatchRule, timezone: asst.quietHours?.timezone });
+    }, BG).catch(() => ({ quiet: true }));
     if (!this.#closed() && !quiet) for (const l of this.#d.listeners) l.onNotification?.(dec);
   }
   recordTopicActivity(id: string, latestPreview?: Preview, expectedCid?: number) {

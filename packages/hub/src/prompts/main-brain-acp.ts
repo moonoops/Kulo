@@ -39,6 +39,7 @@ const MAX_SEED_WITH_SUMMARY_CHARS = 2_600;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
 const MAX_COMBINED_ZH_CHARS = 2_200;
 const MAX_COMBINED_EN_CHARS = 3_800;
+const MIN_STATIC_SEED_HEADROOM_CHARS = 150;
 const MAX_TOTAL_APPEND_CHARS = 32_000;
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
@@ -277,7 +278,13 @@ export function buildMainBrainStaticPrompt(ctx: MainBrainPromptContext): string 
     "目标歧义或离线时先确认。",
   ]).join("\n"));
   const staticIdentityDocs = ctx.identityDocuments?.filter((d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file));
-  const identitySection = buildMainBrainIdentityDelta({ ...ctx, identityDocuments: staticIdentityDocs });
+  const baseJoined = sections.join("\n\n");
+  const combinedCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
+  const maxIdentityChars = Math.max(0, combinedCap - MIN_STATIC_SEED_HEADROOM_CHARS - baseJoined.length - 2);
+  const identitySection = buildMainBrainIdentityDelta(
+    { ...ctx, identityDocuments: staticIdentityDocs },
+    { maxChars: maxIdentityChars },
+  );
   if (identitySection) sections.push(identitySection);
   const joined = sections.join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
@@ -287,24 +294,58 @@ export const buildMainBrainStaticSystemPrompt = buildMainBrainStaticPrompt;
 /** Builds Plane 3 identity document & user preferred name delta section (omits unedited placeholders). */
 export function buildMainBrainIdentityDelta(
   ctx: Pick<MainBrainPromptContext, "language" | "userName" | "identityDocuments" | "redact">,
-  opts?: { emitClearedWhenEmpty?: boolean },
+  opts?: { emitClearedWhenEmpty?: boolean; maxChars?: number },
 ): string {
   const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
   const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
   const cleanUserName = ctx.userName?.replace(/[\r\n\0]+/g, " ").trim() ?? "";
   const docs = (ctx.identityDocuments ?? []).filter((d) => !isUneditedIdentityPlaceholder(d.file, d.text));
   const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
-  const blocks: string[] = [];
-  if (cleanUserName) {
-    blocks.push(
-      isEn
-        ? `- User preferred name: ${clipEllipsis(redact(cleanUserName), 80)} (use naturally when appropriate; do not repeat every turn).`
-        : `- 用户约定称呼：${clipEllipsis(redact(cleanUserName), 80)}（日常自然使用即可，不必每条重复）。`,
-    );
-  }
-  for (const d of docs) blocks.push(`## ${d.file}\n${formatIdentityDocumentBody(d.file, d.text, redact)}`);
+  const userNameBlock = cleanUserName
+    ? (isEn
+      ? `- User preferred name: ${clipEllipsis(redact(cleanUserName), 80)} (use naturally when appropriate; do not repeat every turn).`
+      : `- 用户约定称呼：${clipEllipsis(redact(cleanUserName), 80)}（日常自然使用即可，不必每条重复）。`)
+    : "";
+  const docItems = docs
+    .map((d) => ({ header: `## ${d.file}\n`, body: formatIdentityDocumentBody(d.file, d.text, redact) }))
+    .filter((it) => Boolean(it.body));
+  const blocks: string[] = [
+    ...(userNameBlock ? [userNameBlock] : []),
+    ...docItems.map((it) => `${it.header}${it.body}`),
+  ];
   if (!blocks.length) return opts?.emitClearedWhenEmpty ? `${heading}\n${isEn ? "(cleared)" : "（已清空）"}` : "";
-  return `${heading}\n${blocks.join("\n\n")}`;
+  const full = `${heading}\n${blocks.join("\n\n")}`;
+  if (opts?.maxChars === undefined || full.length <= opts.maxChars) return full;
+  const cap = opts.maxChars;
+  if (cap <= 0) return "";
+  if (cap <= heading.length + 2) return clipEllipsis(full, cap);
+  const outBlocks: string[] = [];
+  let rem = cap - heading.length - 1;
+  if (userNameBlock) {
+    const docHeaderMin = docItems.length ? docItems[0]!.header.length + 4 : 0;
+    const userCap = docHeaderMin > 0 && rem > docHeaderMin + 24 ? Math.min(userNameBlock.length, rem - docHeaderMin) : rem;
+    const clippedUser = clipEllipsis(userNameBlock, userCap);
+    if (clippedUser) {
+      outBlocks.push(clippedUser);
+      rem -= clippedUser.length;
+    }
+  }
+  if (docItems.length && rem > 0) {
+    const sepCost = outBlocks.length ? 2 : 0;
+    let docRem = rem - sepCost;
+    for (let i = 0; i < docItems.length; i++) {
+      const it = docItems[i]!;
+      const itemSep = i > 0 ? 2 : 0;
+      const tailMin = (docItems.length - 1 - i) * 16;
+      const avail = docRem - itemSep - it.header.length - tailMin;
+      if (avail < 1) break;
+      const body = clipEllipsis(it.body, avail);
+      outBlocks.push(`${it.header}${body}`);
+      docRem -= itemSep + it.header.length + body.length;
+    }
+  }
+  const capped = outBlocks.length ? `${heading}\n${outBlocks.join("\n\n")}` : clipEllipsis(full, cap);
+  return capped.length <= cap ? capped : clipEllipsis(capped, cap);
 }
 
 function formatTopicBindingLines(
@@ -354,14 +395,7 @@ function computeRemainingCombinedSeedBudget(ctx: MainBrainPromptContext, staticP
   const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
   const combinedCap = isEn ? MAX_COMBINED_EN_CHARS : MAX_COMBINED_ZH_CHARS;
   const sepLen = staticPromptLength > 0 ? 2 : 0;
-  const directRem = combinedCap - staticPromptLength - sepLen;
-  if (directRem >= 180) return directRem;
-  const hasStaticDocs = Boolean(ctx.identityDocuments?.some(
-    (d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file) && !isUneditedIdentityPlaceholder(d.file, d.text),
-  ));
-  if (!hasStaticDocs) return Math.max(0, directRem);
-  const staticWithoutDocsLen = buildMainBrainStaticPrompt({ ...ctx, identityDocuments: undefined }).length;
-  return Math.max(0, directRem, combinedCap - staticWithoutDocsLen - (staticWithoutDocsLen > 0 ? 2 : 0));
+  return Math.max(0, combinedCap - staticPromptLength - sepLen);
 }
 
 function buildSessionSeedWithBudget(

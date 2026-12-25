@@ -8,28 +8,42 @@ import {
 import type { AssistantDispatch, SorterRecipient, StoredAssistantDigest, StoredAssistantEvent } from "./assistant-ledger.js";
 import { computeWatchRuleVersion, doesOutgoingMatchMatter, doesWatchRuleStructurallyMatchEvents } from "./assistant-matter.js";
 import {
-  AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, ensureAssistantState, isAssistantAppActive, recordWatchRulesTriggeredInDoc,
-  selectActiveAssistantItems, upsertAssistantCardInDoc, type AssistantDurableState, type AssistantSituationRecord,
+  AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, ensureAssistantState, isAssistantAppActive,
+  recordWatchRulesTriggeredInDoc, type AssistantDurableState, type AssistantSituationRecord,
 } from "./assistant-state.js";
+import {
+  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
+  hasAuthorizedWakeWatchRule, isSingleRecordedRuleStillAuthorized, mergeRecordedWatchRulesForAfterCheckInTx,
+  normalizeSourceEventsStatus, releaseProactiveNotificationSendLease, ruleVersion, settleEventReceipts,
+  type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn,
+} from "./assistant-send-lease.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import { assertDeliveryIntent, DeliveryReceiptDoc, type DeliveryAck, type DeliveryIntent, type DeliveryReceipt } from "./delivery-receipts.js";
+import { evaluateProactivePreferencesText } from "./identity-files.js";
 import { planProblem, reasonText, revisePlan, type PlanAuthority } from "./ongoing-plan.js";
 import {
-  computeProactiveAuthEpoch, confirmProactiveNotificationInTx, inspectWakeTurnOutcome,
-  listRecoverableProactiveDeliveries, ProactiveDeliveryDoc, resolveDeliveryObligationId,
-  settleProactiveDeliveryInTx, type ProactiveDeliveryRecord, type ProactiveDeliveryTrack,
+  admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, confirmProactiveNotificationInTx,
+  inspectWakeTurnOutcome, listRecoverableProactiveDeliveries, ProactiveDeliveryDoc,
+  resolveDeliveryObligationId, settleProactiveDeliveryInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { KuloStateDoc } from "./state.js";
-import { createQuietResumeScheduler, type QuietResumeScheduler } from "./quiet-window.js";
+import { computeQuietHoursEndAfter, createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import {
   deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx,
-  evaluateAssistantProactiveAdmission, inspectDeferredQuietWakeScheduleInTx,
-  settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx,
+  ensureWorkContinuityState, inspectDeferredQuietWakeScheduleInTx, recordWorkCommitmentInTx,
+  settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
 } from "./work-continuity.js";
+import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
+
+export {
+  claimProactiveNotificationSend, commitProactiveWakeFailureOrCompensation, confirmProactiveCompensationNotified,
+  hasAuthorizedWakeWatchRule, mergeRecordedWatchRulesForAfterCheckInTx, releaseProactiveNotificationSendLease,
+  ruleVersion, settleEventReceipts,
+  type ProactiveNotificationIdentity, type ProactiveSourceEventsVerification, type VerifyProactiveSourceEventsFn,
+};
 
 const version = (r: AssistantWatchRule, revision?: number) => computeWatchRuleVersion(r, revision);
-export const ruleVersion = (r: AssistantWatchRule) => computeWatchRuleVersion(r, r.plan?.revision ?? 1);
 export const sameDispatchRule = (r: AssistantWatchRule, decision?: AssistantDispatch) =>
   decision?.ruleVersions?.[r.id] === (decision?.candidateRules ? ruleVersion(r) : version(r, r.plan?.revision));
 
@@ -96,40 +110,60 @@ export async function admitEventReceipts(
   return admitted;
 }
 
-export async function settleEventReceipts(
-  tx: Tx,
-  keys: readonly string[] | undefined,
-  at: number,
-  ruleIds: readonly string[] = [],
-  wakeId?: string,
-) {
-  if (!keys?.length) return;
-  for (const key of keys) {
-    const receipt = await tx.doc(DeliveryReceiptDoc, key, { action: "assistant.event", fingerprint: key });
-    if (receipt.phase === "complete") continue;
-    if (wakeId && receipt.phase === "admitted" && (receipt.ack as { wakeId?: unknown })?.wakeId && (receipt.ack as { wakeId?: unknown }).wakeId !== wakeId) {
-      continue;
-    }
-    receipt.phase = "complete";
-    receipt.ack = { deliveredAt: at, ruleIds: [...ruleIds], ...(wakeId ? { wakeId } : {}) };
-  }
-}
-
 // A semantic match recovered later may share a target with a mandatory alert.
-// Consume those subscriptions once without re-emitting the alert.
+// Consume those subscriptions once and merge surviving rule identities into the active obligation.
 export async function addRecoveredMatches(
   tx: Tx, doc: AssistantDurableState, keys: readonly string[], rules: readonly AssistantWatchRule[], topicId: string,
-  situationId: string, now: number, available?: PlanAuthority,
+  situationId: string, now: number, available?: PlanAuthority, eventIds?: readonly string[],
+  eventContext?: { events?: readonly StoredAssistantEvent[]; sourceApp?: string },
 ) {
-  if (!await admitRules(tx, doc, rules, topicId, now, available)) return;
-  const added = new Set<string>();
+  if (!rules.length || !await admitRules(tx, doc, rules, topicId, now, available, false, eventContext)) return;
+  const added = new Set<string>(), ackWakes = new Set<string>(), keySet = new Set(keys);
   for (const key of keys) {
     const receipt = await tx.doc(DeliveryReceiptDoc, key, { action: "assistant.event", fingerprint: key });
-    if (receipt.phase !== "complete") continue;
+    if (receipt.phase !== "complete" && receipt.phase !== "admitted") continue;
+    const ackWake = (receipt.ack as { wakeId?: unknown })?.wakeId;
+    if (typeof ackWake === "string" && ackWake) ackWakes.add(ackWake);
     const seen = new Set(Array.isArray(receipt.ack.ruleIds) ? receipt.ack.ruleIds : []);
     for (const r of rules) if (!seen.has(r.id)) { seen.add(r.id); added.add(r.id); }
     receipt.ack.ruleIds = [...seen];
   }
+  const [deliveryDoc, continuityDoc, stateDoc] = await Promise.all([
+    tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc),
+  ]);
+  ensureWorkContinuityState(continuityDoc);
+  const cleanEvIds = eventIds?.filter((id): id is string => typeof id === "string" && id.length > 0);
+  const targetObl = cleanEvIds?.length ? resolveDeliveryObligationId({ target: topicId, wakeId: "", sourceEventIds: cleanEvIds }) : undefined;
+  const newRuleIds = rules.map((r) => r.id);
+  const newVersions = Object.fromEntries(rules.map((r) => [r.id, ruleVersion(r)]));
+  const hasFinite = rules.some((r) => r.mode === "once" || r.expiresAt !== undefined);
+  let commitDirty = false;
+  for (const rec of Object.values(deliveryDoc.records ?? {})) {
+    if (rec.target !== topicId || rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined) continue;
+    const matchObl = Boolean(targetObl && resolveDeliveryObligationId(rec) === targetObl);
+    const matchKeys = Boolean(rec.receiptKeys?.some((rk) => keySet.has(rk)));
+    const matchWake = ackWakes.has(rec.wakeId);
+    const matchSit = !cleanEvIds?.length && !rec.sourceEventIds?.length && rec.situationId === situationId;
+    if (!matchObl && !matchKeys && !matchWake && !matchSit) continue;
+    rec.ruleIds = [...new Set([...rec.ruleIds, ...newRuleIds])];
+    rec.ruleVersions = { ...(rec.ruleVersions ?? {}), ...newVersions };
+    rec.track = "requested";
+    const linkedCommits = Object.values(continuityDoc.commitments).filter((c) => c.deliveryRecordKey === rec.key);
+    for (const c of linkedCommits) {
+      const nextRefs = [...new Set([...c.evidenceRefs, ...newRuleIds.map((id) => `watch:${id}`)])];
+      if (nextRefs.length !== c.evidenceRefs.length) { c.evidenceRefs = nextRefs; commitDirty = true; }
+    }
+    if (!linkedCommits.length && hasFinite && rec.deliveryStatus !== "published") {
+      await recordWorkCommitmentInTx(tx, {
+        topicId, conversationId: rec.conversationId || stateDoc.topics?.[topicId]?.conversationId || 1,
+        projectId: stateDoc.topics?.[topicId]?.projectId, actor: "kulo", summary: rec.summary || rec.title,
+        epistemic: "confirmed", evidenceRefs: rec.ruleIds.map((id) => `watch:${id}`),
+        recordedAt: rec.createdAt, status: rec.deliveryStatus === "deferred" ? "deferred" : "owed",
+        deliveryRecordKey: rec.key, now,
+      });
+    }
+  }
+  if (commitDirty) continuityDoc.revision++;
   if (added.size) recordWatchRulesTriggeredInDoc(doc, [...added], now, situationId);
 }
 
@@ -170,341 +204,24 @@ export async function admitRules(
   return !topic.assistant || !available || await available(tx, topic);
 }
 
-function isSingleRecordedRuleStillAuthorized(
-  doc: Readonly<AssistantDurableState>,
-  rec: Readonly<ProactiveDeliveryRecord>,
-  id: string,
-  topicId: string,
-  now: number,
-): boolean {
-  const cur = doc.watchRules?.find((r) => r.id === id);
-  if (!cur || (cur.targetTopicId ?? "root") !== topicId) return false;
-  if (cur.plan?.cancelledAt || cur.plan?.pauseReason) return false;
-  if (cur.status === "triggered") {
-    if (cur.mode !== "once" && cur.expiresAt === undefined) return false;
-    if (cur.expiresAt !== undefined && cur.mode === "once" && (cur.lastTriggeredAt ?? rec.createdAt) > cur.expiresAt) return false;
-    if (cur.expiresAt !== undefined && cur.mode !== "once" && !rec.preExistingOwed && (cur.lastTriggeredAt ?? rec.createdAt) > cur.expiresAt) return false;
-  } else {
-    if (cur.status !== "active") return false;
-    if (cur.expiresAt !== undefined && cur.expiresAt <= now) return false;
-  }
-  const expectedVersion = rec.ruleVersions?.[id];
-  if (expectedVersion && ruleVersion(cur) !== expectedVersion) return false;
-  return true;
-}
-
-function filterAuthorizedRecordedRuleIds(
-  doc: Readonly<AssistantDurableState>,
-  rec: Readonly<ProactiveDeliveryRecord>,
-  topicId: string,
-  now: number,
-): string[] {
-  return rec.ruleIds.filter((id) => isSingleRecordedRuleStillAuthorized(doc, rec, id, topicId, now));
-}
-
-function areRecordedRulesStillAuthorized(
-  doc: Readonly<AssistantDurableState>,
-  rec: Readonly<ProactiveDeliveryRecord>,
-  topicId: string,
-  now: number,
-): boolean {
-  return rec.ruleIds.length === 0 || filterAuthorizedRecordedRuleIds(doc, rec, topicId, now).length > 0;
-}
-
-function pruneSurvivingRecordedRules(curRec: ProactiveDeliveryRecord, survivingIds: readonly string[]): void {
-  if (!curRec.ruleIds.length || survivingIds.length === curRec.ruleIds.length) return;
-  const keep = new Set(survivingIds);
-  curRec.ruleIds = curRec.ruleIds.filter((id) => keep.has(id));
-  if (curRec.ruleVersions) {
-    curRec.ruleVersions = Object.fromEntries(Object.entries(curRec.ruleVersions).filter(([id]) => keep.has(id)));
-  }
-}
-
-export type ProactiveSourceEventsVerification = boolean | "alive" | "deleted" | "unavailable";
-
-export type VerifyProactiveSourceEventsFn = (
-  ids: readonly string[],
-  versions?: Readonly<Record<string, string>>,
-  context?: Readonly<Pick<ProactiveDeliveryRecord, "sourceApp" | "situationKey" | "ruleIds" | "target" | "sourceEpochs">>,
-) => Promise<ProactiveSourceEventsVerification>;
-
-function normalizeSourceEventsStatus(v: ProactiveSourceEventsVerification): "alive" | "deleted" | "unavailable" {
-  if (v === true || v === "alive") return "alive";
-  if (v === false || v === "deleted") return "deleted";
-  return "unavailable";
-}
-
-export interface ProactiveNotificationIdentity {
-  obligationId: string;
-  generation: number;
-  notificationId: string;
-}
-
-export async function commitProactiveWakeFailureOrCompensation(
-  harness: Harness,
-  p: {
-    recKey: string; wakeId: string; topicId: string; track: ProactiveDeliveryTrack;
-    situationId: string; title: string; summary: string;
-    receiptKeys?: readonly string[]; ruleIds: readonly string[];
-    reviewOutcome: "failed" | "uncertain"; reason: string; wakeEntryId?: number;
-    skipAssistantCard?: boolean; allowCompensation?: () => Promise<boolean>;
-    verifySourceEvents?: VerifyProactiveSourceEventsFn;
-    ensureCardOnRecovery?: { situationKey: string; sourceApp: string; sourceLabel: string };
-    now: () => number;
-  },
-  ctx: Context = BACKGROUND_CONTEXT,
-): Promise<{
-  shouldNotify: boolean;
-  notificationId?: string;
-  identity?: ProactiveNotificationIdentity;
-  itemsChanged?: { revision: number; items: AssistantItemView[] };
-}> {
-  if (p.track !== "requested") {
-    await harness.commit(async (tx) => {
-      const ts = p.now();
-      await settleProactiveDeliveryInTx(tx, p.recKey, {
-        reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: p.reviewOutcome,
-        outcomeReason: p.reason, notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-      });
-      await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
-    }, ctx);
-    return { shouldNotify: false };
-  }
-  const preRec = (await harness.snapshot(ProactiveDeliveryDoc, ctx))?.records?.[p.recKey];
-  if (preRec?.reviewOutcome === "cancelled") {
-    await harness.commit((tx) => settleEventReceipts(tx, p.receiptKeys ?? preRec.receiptKeys, p.now(), p.ruleIds, p.wakeId), ctx);
-    return { shouldNotify: false };
-  }
-  if (p.verifySourceEvents && preRec?.sourceEventIds?.length) {
-    const preStatus = normalizeSourceEventsStatus(
-      await p.verifySourceEvents(preRec.sourceEventIds, preRec.sourceEventVersions, preRec).catch(() => "unavailable" as const),
-    );
-    if (preStatus === "unavailable") return { shouldNotify: false };
-    if (preStatus === "deleted") {
-      await harness.commit(async (tx) => {
-        const ts = p.now();
-        const cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
-        if (cur) {
-          cur.title = "[已删除]";
-          cur.summary = "";
-        }
-        await settleProactiveDeliveryInTx(tx, p.recKey, {
-          reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-          outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-        });
-        await settleEventReceipts(tx, p.receiptKeys ?? cur?.receiptKeys, ts, p.ruleIds, p.wakeId);
-      }, ctx);
-      return { shouldNotify: false };
-    }
-  }
-  if (p.allowCompensation && !(await p.allowCompensation().catch(() => false))) {
-    await harness.commit(async (tx) => {
-      const ts = p.now();
-      await settleProactiveDeliveryInTx(tx, p.recKey, {
-        reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-        outcomeReason: "compensation_revoked", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-      });
-      await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
-    }, ctx);
-    return { shouldNotify: false };
-  }
-  return harness.commit(async (tx) => {
-    const [doc, state, deliveryDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
-    ensureAssistantState(doc);
-    const ts = p.now();
-    const curRec = deliveryDoc.records?.[p.recKey];
-    if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
-      if (curRec?.reviewOutcome === "cancelled") {
-        await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
-      }
-      return { shouldNotify: false };
-    }
-    if (p.verifySourceEvents && curRec.sourceEventIds?.length) {
-      const stillStatus = normalizeSourceEventsStatus(
-        await p.verifySourceEvents(curRec.sourceEventIds, curRec.sourceEventVersions, curRec).catch(() => "unavailable" as const),
-      );
-      if (stillStatus === "unavailable") return { shouldNotify: false };
-      if (stillStatus === "deleted") {
-        curRec.title = "[已删除]";
-        curRec.summary = "";
-        await settleProactiveDeliveryInTx(tx, p.recKey, {
-          reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-          outcomeReason: "source_event_deleted", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-        });
-        await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
-        return { shouldNotify: false };
-      }
-    }
-    const topic = state.topics?.[p.topicId];
-    const mappedTopic = state.conversationToTopic?.[String(curRec.conversationId)] ?? "root";
-    const liveTopicMatchesSession = Boolean(
-      topic
-      && topic.deletedAt === undefined
-      && !topic.archivedFromRoot
-      && !topic.archived
-      && Number(topic.conversationId) === curRec.conversationId
-      && mappedTopic === p.topicId,
-    );
-    if (!isAssistantAppActive(doc, curRec.sourceApp) || !liveTopicMatchesSession) {
-      await settleProactiveDeliveryInTx(tx, p.recKey, {
-        reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-        outcomeReason: "target_or_source_inactive", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-      });
-      await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
-      return { shouldNotify: false };
-    }
-    const currentEpoch = computeProactiveAuthEpoch(doc, state, p.topicId, curRec.sourceApp);
-    const survivingRuleIds = curRec.ruleIds.length ? filterAuthorizedRecordedRuleIds(doc, curRec, p.topicId, ts) : [];
-    if ((curRec.authEpoch !== undefined && curRec.authEpoch !== currentEpoch)
-        || (curRec.ruleIds.length > 0 && survivingRuleIds.length === 0)) {
-      await settleProactiveDeliveryInTx(tx, p.recKey, {
-        reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-        outcomeReason: "compensation_revoked", notificationPending: false, wakeEntryId: p.wakeEntryId, now: ts,
-      });
-      await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
-      return { shouldNotify: false };
-    }
-    if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
-    let itemsChanged: { revision: number; items: AssistantItemView[] } | undefined;
-    const cardSeed = p.ensureCardOnRecovery ?? { situationKey: curRec.situationKey, sourceApp: curRec.sourceApp, sourceLabel: curRec.sourceLabel };
-    if (!p.skipAssistantCard && !doc.items.some((i) => i.situationId === p.situationId)) {
-      upsertAssistantCardInDoc(doc, {
-        situationId: p.situationId, situationKey: cardSeed.situationKey, kind: "alert",
-        sourceApp: cardSeed.sourceApp, sourceLabel: cardSeed.sourceLabel,
-        title: curRec.title || p.title, summary: curRec.summary || p.summary,
-        linkedTopicId: p.topicId === "root" ? undefined : p.topicId, now: ts,
-      });
-      itemsChanged = { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) };
-    }
-    const obligationId = resolveDeliveryObligationId(curRec);
-    const hasWakeCollision = curRec.wakeId.startsWith("watch-")
-      || Object.values(deliveryDoc.records ?? {}).some((o) => o.wakeId === curRec.wakeId && resolveDeliveryObligationId(o) !== obligationId);
-    const notificationId = curRec.notificationId ?? `asst-wake-comp:${hasWakeCollision ? obligationId : curRec.wakeId}:${curRec.generation}`;
-    const identity: ProactiveNotificationIdentity = { obligationId, generation: curRec.generation, notificationId };
-    // Phase 1 of two-phase idempotent notification: keep `notificationPending: true` & `deliveryStatus: "owed"`
-    // until the host actually emits the notification, preventing crash-after-commit notification loss (MF-10).
-    await settleProactiveDeliveryInTx(tx, p.recKey, {
-      reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: "owed",
-      outcomeReason: p.reason, compensatedAt: curRec.compensatedAt ?? ts,
-      notificationPending: true, notificationId, wakeEntryId: p.wakeEntryId, now: ts,
-    });
-    await settleEventReceipts(tx, p.receiptKeys, ts, curRec.ruleIds.length ? curRec.ruleIds : p.ruleIds, p.wakeId);
-    return { shouldNotify: true, notificationId, identity, itemsChanged };
-  }, ctx);
-}
-
-export async function claimProactiveNotificationSend(
-  harness: Harness,
-  p: {
-    recKey: string;
-    expected: ProactiveNotificationIdentity;
-    verifySourceEvents?: VerifyProactiveSourceEventsFn;
-    now: () => number;
-  },
-  ctx: Context = BACKGROUND_CONTEXT,
-): Promise<{
-  allowed: boolean;
-  title?: string;
-  summary?: string;
-  privateContext?: boolean;
-  identity?: ProactiveNotificationIdentity;
-  liveItemsSnap?: { revision: number; items: AssistantItemView[] };
-}> {
-  return harness.commit(async (tx) => {
-    const [deliveryDoc, doc, state] = await Promise.all([tx.doc(ProactiveDeliveryDoc), tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
-    ensureAssistantState(doc);
-    const ts = p.now();
-    const curRec = deliveryDoc.records?.[p.recKey];
-    if (!curRec || curRec.reviewOutcome === "cancelled" || curRec.supersededAt !== undefined || curRec.supersededByKey !== undefined
-        || curRec.notificationPending !== true || curRec.notifiedAt !== undefined || curRec.title === "[已删除]") {
-      return { allowed: false };
-    }
-    const obl = resolveDeliveryObligationId(curRec);
-    if (obl !== p.expected.obligationId || curRec.generation !== p.expected.generation || curRec.notificationId !== p.expected.notificationId) {
-      return { allowed: false };
-    }
-    if (p.verifySourceEvents && curRec.sourceEventIds?.length) {
-      const st = normalizeSourceEventsStatus(
-        await p.verifySourceEvents(curRec.sourceEventIds, curRec.sourceEventVersions, curRec).catch(() => "unavailable" as const),
-      );
-      if (st === "unavailable") return { allowed: false };
-      if (st === "deleted") {
-        curRec.title = "[已删除]";
-        curRec.summary = "";
-        await settleProactiveDeliveryInTx(tx, p.recKey, {
-          reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-          outcomeReason: "source_event_deleted", notificationPending: false, now: ts,
-        });
-        await settleEventReceipts(tx, curRec.receiptKeys, ts, curRec.ruleIds, curRec.wakeId);
-        return { allowed: false };
-      }
-    }
-    const topic = state.topics?.[curRec.target];
-    const mappedTopic = state.conversationToTopic?.[String(curRec.conversationId)] ?? "root";
-    const liveTopicOk = Boolean(
-      topic && topic.deletedAt === undefined && !topic.archivedFromRoot && !topic.archived
-      && Number(topic.conversationId) === curRec.conversationId && mappedTopic === curRec.target,
-    );
-    const currentEpoch = computeProactiveAuthEpoch(doc, state, curRec.target, curRec.sourceApp);
-    const survivingRuleIds = curRec.ruleIds.length ? filterAuthorizedRecordedRuleIds(doc, curRec, curRec.target, ts) : [];
-    if (!isAssistantAppActive(doc, curRec.sourceApp) || !liveTopicOk
-        || (curRec.authEpoch !== undefined && curRec.authEpoch !== currentEpoch)
-        || (curRec.ruleIds.length > 0 && survivingRuleIds.length === 0)) {
-      await settleProactiveDeliveryInTx(tx, p.recKey, {
-        reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-        outcomeReason: "compensation_revoked", notificationPending: false, now: ts,
-      });
-      await settleEventReceipts(tx, curRec.receiptKeys, ts, curRec.ruleIds, curRec.wakeId);
-      return { allowed: false };
-    }
-    if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
-    curRec.updatedAt = Math.max(curRec.updatedAt, ts);
-    const hasCard = doc.items.some((i) => i.situationId === curRec.situationId);
-    return {
-      allowed: true,
-      title: curRec.title,
-      summary: curRec.summary,
-      privateContext: curRec.privateContext,
-      identity: p.expected,
-      liveItemsSnap: hasCard ? { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) } : undefined,
-    };
-  }, ctx);
-}
-
-export async function confirmProactiveCompensationNotified(
-  harness: Harness,
-  recKey: string,
-  now: () => number,
-  ctx: Context = BACKGROUND_CONTEXT,
-  expected?: ProactiveNotificationIdentity,
-): Promise<boolean> {
-  return harness.commit(async (tx) => {
-    if (expected) {
-      const rec = (await tx.doc(ProactiveDeliveryDoc)).records?.[recKey];
-      if (!rec || rec.generation !== expected.generation || rec.notificationId !== expected.notificationId
-          || resolveDeliveryObligationId(rec) !== expected.obligationId) {
-        return false;
-      }
-    }
-    return confirmProactiveNotificationInTx(tx, recKey, now());
-  }, ctx);
-}
-
 export interface PendingCardRuleDelivery {
   recKey: string;
   identity: ProactiveNotificationIdentity;
 }
 
+export type CardAlertDeliveryResult = "delivered" | "deferred" | "rejected";
+
 export async function settleCardWatchRulesInTx(
   tx: Tx,
   doc: AssistantDurableState,
   p: {
-    quietSuppressed: boolean;
     matchedRules: readonly AssistantWatchRule[];
     effectivePreIds: readonly string[];
     hasKeys: boolean;
+    receiptKeys?: readonly string[];
     expectAlertNotification: boolean;
     isCritical: boolean;
+    track?: "requested" | "unrequested";
     now: number;
     topicId: string;
     situationId: string;
@@ -515,61 +232,171 @@ export async function settleCardWatchRulesInTx(
     summary: string;
     eventIds?: readonly string[];
     proactivePreferencesText?: string;
+    prefsReadFailed?: boolean;
     ledgerDbPath?: string;
   },
 ): Promise<{ quietDeferred: boolean; pendingDeliveries: PendingCardRuleDelivery[]; continuousRules: AssistantWatchRule[] }> {
-  if (p.quietSuppressed) {
-    if (p.matchedRules.length) {
-      await settleQuietHoursMatchedWatchRulesInTx(tx, {
-        rules: p.matchedRules, now: p.now, topicId: p.topicId, situationId: p.situationId, situationKey: p.situationKey,
-        sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary, eventIds: p.eventIds,
-        quietHours: doc.quietHours, proactivePreferencesText: p.proactivePreferencesText, ledgerDbPath: p.ledgerDbPath,
-      });
-    }
-    return { quietDeferred: true, pendingDeliveries: [], continuousRules: [] };
-  }
-  const rulesToSettle = p.matchedRules.length
+  const [stateDoc, deliveryDoc, continuityDoc] = await Promise.all([
+    tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(WorkContinuityDoc),
+  ]);
+  ensureWorkContinuityState(continuityDoc);
+  const rawCands = p.matchedRules.length
     ? p.matchedRules
     : p.hasKeys
     ? p.effectivePreIds.map((id) => doc.watchRules?.find((r) => r.id === id)).filter((r): r is AssistantWatchRule => Boolean(r))
     : [];
-  if (!rulesToSettle.length) return { quietDeferred: false, pendingDeliveries: [], continuousRules: [] };
-  let anyQuietDeferred = false;
-  const pendingByKey = new Map<string, PendingCardRuleDelivery>();
-  const continuousRules: AssistantWatchRule[] = [];
-  for (const rule of rulesToSettle) {
-    if (rule.mode === "once" || rule.expiresAt !== undefined) {
-      const settled = await settleFiniteWatchHitInTx(tx, {
-        ruleId: rule.id, now: p.now, wakeId: `watch-card:${rule.id}:${p.situationId}`,
-        topicId: p.topicId, situationId: p.situationId, situationKey: p.situationKey,
-        sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary,
-        sourceEventIds: p.eventIds, isCritical: p.isCritical, quietHours: doc.quietHours,
-        proactivePreferencesText: p.proactivePreferencesText, ledgerDbPath: p.ledgerDbPath,
-      });
-      if (!settled.settled) continue;
-      if (settled.quietDeferred) {
-        anyQuietDeferred = true;
-        continue;
-      }
-      const liveRec = (await tx.doc(ProactiveDeliveryDoc)).records?.[settled.delivery.key];
-      if (!liveRec) continue;
-      const obl = resolveDeliveryObligationId(liveRec);
-      const notificationId = liveRec.notificationId ?? `asst-card:${obl}:${liveRec.generation}`;
-      Object.assign(liveRec, {
-        reviewOutcome: "prepared" as const, compensatedAt: p.now,
-        notificationPending: true, notificationId, updatedAt: p.now,
-      });
-      if (p.expectAlertNotification) {
-        pendingByKey.set(liveRec.key, { recKey: liveRec.key, identity: { obligationId: obl, generation: liveRec.generation, notificationId } });
-      } else {
-        await confirmProactiveNotificationInTx(tx, liveRec.key, p.now);
-      }
-    } else {
-      if (p.hasKeys || p.matchedRules.length) recordWatchRulesTriggeredInDoc(doc, [rule.id], p.now, p.situationId);
-      continuousRules.push(rule);
+  const liveRules = [...new Map(rawCands.map((c) => [c.id, doc.watchRules?.find((r) => r.id === c.id)])).values()]
+    .filter((r): r is AssistantWatchRule => Boolean(
+      r && r.status === "active" && !r.plan?.cancelledAt && !r.plan?.pauseReason && (r.expiresAt === undefined || p.now <= r.expiresAt),
+    ));
+  const topic = stateDoc.topics?.[p.topicId];
+  let prefsText = "";
+  let prefsFailed = Boolean(p.prefsReadFailed);
+  if (!p.isCritical && !prefsFailed) {
+    try {
+      prefsText = (await resolveProactivePreferencesTextInTx(tx, {
+        explicitText: p.proactivePreferencesText, ledgerDbPath: p.ledgerDbPath, projectId: topic?.projectId,
+      })).text;
+    } catch {
+      prefsFailed = true;
     }
   }
-  return { quietDeferred: anyQuietDeferred, pendingDeliveries: [...pendingByKey.values()], continuousRules };
+  const effTrack = p.track ?? (liveRules.length > 0 ? "requested" : "unrequested");
+  const effQuiet = p.isCritical
+    ? { quiet: false, nextEffectiveWakeAt: null }
+    : evaluateEffectiveQuietWindow({
+        nowMs: p.now, quietHours: doc.quietHours, proactivePreferencesText: prefsText,
+        isCritical: false, isWatchRule: liveRules.length > 0, timezone: doc.quietHours?.timezone,
+      });
+  const prefEval = p.isCritical || prefsFailed
+    ? { allowed: true, action: "allow" as const }
+    : evaluateProactivePreferencesText(prefsText, {
+        track: effTrack, isCritical: false, topicId: p.topicId, topicTitle: topic?.title,
+        sourceApp: p.sourceApp, title: p.title, summary: p.summary, nowMs: p.now, timezone: doc.quietHours?.timezone,
+      });
+  const txQuiet = !p.isCritical && (prefsFailed || effQuiet.quiet || prefEval.action === "defer_quiet_hours");
+  if (!liveRules.length) return { quietDeferred: txQuiet, pendingDeliveries: [], continuousRules: [] };
+
+  const allRuleIds = liveRules.map((r) => r.id);
+  const allRuleVersions = Object.fromEntries(liveRules.map((r) => [r.id, ruleVersion(r)]));
+  const mergeAllIntoKeys = (recKeys: Iterable<string>) => {
+    let dirty = false;
+    for (const rk of recKeys) {
+      const rec = deliveryDoc.records?.[rk];
+      if (!rec) continue;
+      rec.ruleIds = [...new Set([...rec.ruleIds, ...allRuleIds])];
+      rec.ruleVersions = { ...(rec.ruleVersions ?? {}), ...allRuleVersions };
+      if (p.receiptKeys?.length) rec.receiptKeys = [...new Set([...(rec.receiptKeys ?? []), ...p.receiptKeys])];
+      for (const c of Object.values(continuityDoc.commitments)) {
+        if (c.deliveryRecordKey !== rk) continue;
+        const nextRefs = [...new Set([...c.evidenceRefs, ...allRuleIds.map((id) => `watch:${id}`)])];
+        if (nextRefs.length !== c.evidenceRefs.length) { c.evidenceRefs = nextRefs; dirty = true; }
+      }
+    }
+    if (dirty) continuityDoc.revision++;
+  };
+
+  const finiteRules = liveRules.filter((r) => r.mode === "once" || r.expiresAt !== undefined);
+  const continuousRules = liveRules.filter((r) => r.mode !== "once" && r.expiresAt === undefined);
+  const sharedWakeId = `watch-card:${liveRules[0]!.id}:${p.situationId}`;
+
+  if (txQuiet) {
+    const settledKeys = new Set<string>();
+    for (const rule of finiteRules) {
+      const res = await settleFiniteWatchHitInTx(tx, {
+        ruleId: rule.id, now: p.now, wakeId: sharedWakeId, topicId: p.topicId,
+        situationId: p.situationId, situationKey: p.situationKey, sourceApp: p.sourceApp,
+        sourceLabel: p.sourceLabel, title: p.title, summary: p.summary, sourceEventIds: p.eventIds,
+        isCritical: p.isCritical, quietHours: doc.quietHours, proactivePreferencesText: prefsText, ledgerDbPath: p.ledgerDbPath,
+      });
+      if (!res.settled) continue;
+      settledKeys.add(res.delivery.key);
+      if (!res.quietDeferred) {
+        const fallbackWakeAt = prefsFailed ? (computeQuietHoursEndAfter(doc.quietHours, p.now) ?? (p.now + 60_000)) : effQuiet.nextEffectiveWakeAt;
+        await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: res.delivery.key, now: p.now, quietEndsAt: fallbackWakeAt });
+      }
+    }
+    if (continuousRules.length) {
+      if (settledKeys.size > 0) {
+        recordWatchRulesTriggeredInDoc(doc, continuousRules.map((r) => r.id), p.now, p.situationId);
+      } else {
+        const contSettled = await settleQuietHoursMatchedWatchRulesInTx(tx, {
+          rules: [continuousRules[0]!], now: p.now, topicId: p.topicId, situationId: p.situationId, situationKey: p.situationKey,
+          sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary, eventIds: p.eventIds,
+          quietHours: doc.quietHours, proactivePreferencesText: prefsText, ledgerDbPath: p.ledgerDbPath,
+        });
+        if (continuousRules.length > 1) {
+          recordWatchRulesTriggeredInDoc(doc, continuousRules.slice(1).map((r) => r.id), p.now, p.situationId);
+        }
+        for (const s of contSettled) settledKeys.add(s.delivery.key);
+      }
+    }
+    mergeAllIntoKeys(settledKeys);
+    return { quietDeferred: true, pendingDeliveries: [], continuousRules: [] };
+  }
+
+  let anyQuietDeferred = false;
+  const settledKeys = new Set<string>();
+  const pendingByKey = new Map<string, PendingCardRuleDelivery>();
+  for (const rule of finiteRules) {
+    const settled = await settleFiniteWatchHitInTx(tx, {
+      ruleId: rule.id, now: p.now, wakeId: sharedWakeId,
+      topicId: p.topicId, situationId: p.situationId, situationKey: p.situationKey,
+      sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary,
+      sourceEventIds: p.eventIds, isCritical: p.isCritical, quietHours: doc.quietHours,
+      proactivePreferencesText: prefsText, ledgerDbPath: p.ledgerDbPath,
+    });
+    if (!settled.settled) continue;
+    settledKeys.add(settled.delivery.key);
+    if (settled.quietDeferred) {
+      anyQuietDeferred = true;
+      continue;
+    }
+    const liveRec = deliveryDoc.records?.[settled.delivery.key];
+    if (!liveRec) continue;
+    const obl = resolveDeliveryObligationId(liveRec);
+    const notificationId = liveRec.notificationId ?? `asst-card:${obl}:${liveRec.generation}`;
+    Object.assign(liveRec, {
+      reviewOutcome: "prepared" as const, compensatedAt: p.now,
+      notificationPending: true, notificationId, updatedAt: p.now,
+    });
+    if (p.expectAlertNotification) {
+      pendingByKey.set(liveRec.key, { recKey: liveRec.key, identity: { obligationId: obl, generation: liveRec.generation, notificationId } });
+    } else {
+      await confirmProactiveNotificationInTx(tx, liveRec.key, p.now);
+    }
+  }
+  if (continuousRules.length) {
+    if (p.hasKeys || p.matchedRules.length) {
+      recordWatchRulesTriggeredInDoc(doc, continuousRules.map((r) => r.id), p.now, p.situationId);
+    }
+    if (!settledKeys.size && p.expectAlertNotification) {
+      const contWakeId = `watch-card-cont:${continuousRules[0]!.id}:${p.situationId}:${p.now}`;
+      const generation = await allocateProactiveGenerationInTx(tx, contWakeId, p.topicId);
+      const convId = topic?.conversationId ?? 1;
+      const cleanEvIds = p.eventIds?.filter((id): id is string => typeof id === "string" && id.length > 0);
+      const obl = resolveDeliveryObligationId({ target: p.topicId, wakeId: contWakeId, sourceEventIds: cleanEvIds });
+      const notificationId = `asst-card:${obl}:${generation}`;
+      const liveRec = await admitProactiveDeliveryInTx(tx, {
+        wakeId: contWakeId, target: p.topicId, conversationId: convId, generation, obligationId: obl, track: "requested",
+        situationId: p.situationId, situationKey: p.situationKey, sourceApp: p.sourceApp, sourceLabel: p.sourceLabel,
+        title: p.title, summary: p.summary, isCritical: p.isCritical || undefined,
+        ruleIds: allRuleIds, ruleVersions: allRuleVersions,
+        sourceEventIds: cleanEvIds?.length ? cleanEvIds : undefined, receiptKeys: p.receiptKeys ? [...p.receiptKeys] : undefined,
+        requestId: `kulo:watch-card:${contWakeId}:${generation}`,
+        reviewOutcome: "prepared", disposition: "deliver", deliveryStatus: "owed",
+        compensatedAt: p.now, notificationPending: true, notificationId, createdAt: p.now, updatedAt: p.now,
+      });
+      settledKeys.add(liveRec.key);
+      const finalObl = resolveDeliveryObligationId(liveRec);
+      const finalNotifId = liveRec.notificationId ?? notificationId;
+      liveRec.notificationId = finalNotifId;
+      liveRec.notificationPending = true;
+      pendingByKey.set(liveRec.key, { recKey: liveRec.key, identity: { obligationId: finalObl, generation: liveRec.generation, notificationId: finalNotifId } });
+    }
+  }
+  mergeAllIntoKeys(settledKeys);
+  return { quietDeferred: anyQuietDeferred, pendingDeliveries: anyQuietDeferred ? [] : [...pendingByKey.values()], continuousRules };
 }
 
 export async function deliverOrDeferCardAlert(
@@ -577,7 +404,8 @@ export async function deliverOrDeferCardAlert(
   p: {
     sitId: string; sitKey: string; kind: AssistantItemKind; topicId?: string; targetTopicId: string;
     sourceApp: string; sourceLabel: string; title: string; summary: string; eventIds?: readonly string[];
-    isCritical: boolean; track: "requested" | "unrequested"; timezone?: string; ledgerDbPath: string;
+    isCritical: boolean; track: "requested" | "unrequested"; matchedRuleIds?: readonly string[];
+    ruleVersions?: Readonly<Record<string, string>>; timezone?: string; ledgerDbPath: string;
     getPreferencesText?: () => string | undefined | Promise<string | undefined>;
     verifySourceEvents?: VerifyProactiveSourceEventsFn;
     pendingDeliveries: readonly PendingCardRuleDelivery[];
@@ -587,66 +415,126 @@ export async function deliverOrDeferCardAlert(
     now: () => number;
   },
   ctx: Context = BACKGROUND_CONTEXT,
-): Promise<{ deferredToQuiet: boolean }> {
-  if (p.kind !== "alert") return { deferredToQuiet: false };
-  const prefsText = p.getPreferencesText ? await p.getPreferencesText() : undefined;
-  const effQuiet = p.isCritical
-    ? { quiet: false, nextEffectiveWakeAt: null }
-    : (await evaluateAssistantProactiveAdmission(harness, {
-        ledgerDbPath: p.ledgerDbPath, getPreferencesText: () => prefsText, track: p.track,
-        isCritical: p.isCritical, topicId: p.targetTopicId, sourceApp: p.sourceApp,
-        title: p.title, summary: p.summary, nowMs: p.now(), timezone: p.timezone,
-      }, ctx)).effectiveQuiet;
-  if (effQuiet.quiet) {
-    if (p.pendingDeliveries.length || p.continuousRules.length) {
-      await harness.commit(async (tx) => {
-        const ts = p.now();
-        for (const pd of p.pendingDeliveries) {
-          await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: pd.recKey, now: ts, quietEndsAt: effQuiet.nextEffectiveWakeAt });
-        }
-        if (p.continuousRules.length) {
-          await settleQuietHoursMatchedWatchRulesInTx(tx, {
-            rules: p.continuousRules, now: ts, topicId: p.targetTopicId, situationId: p.sitId, situationKey: p.sitKey,
-            sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary,
-            eventIds: p.eventIds, proactivePreferencesText: prefsText, ledgerDbPath: p.ledgerDbPath,
-          });
-        }
-      }, ctx);
-      await p.syncQuietTimer();
-    }
-    return { deferredToQuiet: true };
-  }
-  if (!p.onCardAlertNotification) return { deferredToQuiet: false };
-  if (p.pendingDeliveries.length) {
-    const allowed: PendingCardRuleDelivery[] = [];
-    let liveTitle = p.title, liveSummary = p.summary;
+): Promise<CardAlertDeliveryResult> {
+  if (p.kind === "alert" && p.pendingDeliveries.length && p.onCardAlertNotification) {
+    const allowed: Array<{ pd: PendingCardRuleDelivery; sendToken: string }> = [];
+    let liveTitle = p.title, liveSummary = p.summary, anyDeferred = false;
     for (const pd of p.pendingDeliveries) {
       const claimed = await claimProactiveNotificationSend(harness, {
-        recKey: pd.recKey, expected: pd.identity, verifySourceEvents: p.verifySourceEvents, now: p.now,
+        recKey: pd.recKey, expected: pd.identity, verifySourceEvents: p.verifySourceEvents,
+        getPreferencesText: p.getPreferencesText, ledgerDbPath: p.ledgerDbPath, now: p.now,
       }, ctx);
-      if (claimed.allowed) {
-        allowed.push(pd);
+      if (claimed.deferredToQuiet) anyDeferred = true;
+      if (claimed.allowed && claimed.sendToken) {
+        allowed.push({ pd, sendToken: claimed.sendToken });
         if (claimed.title) liveTitle = claimed.title;
         if (claimed.summary) liveSummary = claimed.summary;
       }
     }
-    if (!allowed.length) return { deferredToQuiet: false };
+    if (!allowed.length) {
+      if (anyDeferred) {
+        await p.syncQuietTimer();
+        return "deferred";
+      }
+      return "rejected";
+    }
     const ok = p.onCardAlertNotification(compact({
       situationId: p.sitId, topicId: p.topicId, title: liveTitle, summary: liveSummary,
-      isCritical: p.isCritical, notificationId: allowed[0]!.identity.notificationId,
+      isCritical: p.isCritical, notificationId: allowed[0]!.pd.identity.notificationId,
     }));
-    if (ok !== false) {
-      for (const pd of allowed) {
-        await confirmProactiveCompensationNotified(harness, pd.recKey, p.now, ctx, pd.identity);
+    for (const { pd, sendToken } of allowed) {
+      if (ok !== false) await confirmProactiveCompensationNotified(harness, pd.recKey, p.now, ctx, pd.identity, sendToken);
+      else await releaseProactiveNotificationSendLease(harness, pd.recKey, sendToken, ctx);
+    }
+    return "delivered";
+  }
+
+  if (p.verifySourceEvents && p.eventIds?.length) {
+    const st = normalizeSourceEventsStatus(await p.verifySourceEvents(p.eventIds).catch(() => "unavailable" as const));
+    if (st !== "alive") return "rejected";
+  }
+  let explicitPrefs: string | undefined;
+  let prefsReadFailed = false;
+  if (!p.isCritical && p.getPreferencesText) {
+    try {
+      explicitPrefs = await p.getPreferencesText();
+    } catch {
+      prefsReadFailed = true;
+    }
+  }
+  const finalCheck = await harness.commit(async (tx) => {
+    const [doc, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+    ensureAssistantState(doc);
+    let prefsText = "";
+    const topic = st.topics?.[p.targetTopicId];
+    if (!p.isCritical && !prefsReadFailed) {
+      try {
+        prefsText = (await resolveProactivePreferencesTextInTx(tx, {
+          explicitText: explicitPrefs, ledgerDbPath: p.ledgerDbPath, projectId: topic?.projectId,
+        })).text;
+      } catch {
+        prefsReadFailed = true;
       }
     }
-    return { deferredToQuiet: false };
+    const ts = p.now();
+    if (!isAssistantAppActive(doc, p.sourceApp)
+        || doc.situations?.[p.sitId]?.status !== "open"
+        || !doc.items.some((i) => i.situationId === p.sitId)) {
+      return "rejected" as const;
+    }
+    const expectedIds = p.matchedRuleIds ?? p.continuousRules.map((r) => r.id);
+    let survivingCount = 0;
+    if (expectedIds.length) {
+      const synthRec = { ruleIds: [...expectedIds], ruleVersions: p.ruleVersions ? { ...p.ruleVersions } : undefined, createdAt: ts } as ProactiveDeliveryRecord;
+      survivingCount = expectedIds.filter((id) => isSingleRecordedRuleStillAuthorized(doc, synthRec, id, p.targetTopicId, ts)).length;
+      if (survivingCount === 0) return "rejected" as const;
+    }
+    if (!p.isCritical) {
+      if (!prefsReadFailed) {
+        const prefEval = evaluateProactivePreferencesText(prefsText, {
+          track: p.track, isCritical: false, topicId: p.targetTopicId, topicTitle: topic?.title,
+          sourceApp: p.sourceApp, title: p.title, summary: p.summary, nowMs: ts, timezone: p.timezone ?? doc.quietHours?.timezone,
+        });
+        if (!prefEval.allowed && prefEval.action !== "defer_quiet_hours") return "rejected" as const;
+        const effQuiet = evaluateEffectiveQuietWindow({
+          nowMs: ts, quietHours: doc.quietHours, proactivePreferencesText: prefsText,
+          isCritical: false, isWatchRule: survivingCount > 0, timezone: p.timezone ?? doc.quietHours?.timezone,
+        });
+        if (effQuiet.quiet || prefEval.action === "defer_quiet_hours") {
+          if (p.continuousRules.length) {
+            await settleQuietHoursMatchedWatchRulesInTx(tx, {
+              rules: p.continuousRules, now: ts, topicId: p.targetTopicId, situationId: p.sitId, situationKey: p.sitKey,
+              sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary,
+              eventIds: p.eventIds, proactivePreferencesText: prefsText, ledgerDbPath: p.ledgerDbPath,
+            });
+            return "deferred_with_rules" as const;
+          }
+          return "deferred" as const;
+        }
+      } else {
+        if (p.continuousRules.length) {
+          await settleQuietHoursMatchedWatchRulesInTx(tx, {
+            rules: p.continuousRules, now: ts, topicId: p.targetTopicId, situationId: p.sitId, situationKey: p.sitKey,
+            sourceApp: p.sourceApp, sourceLabel: p.sourceLabel, title: p.title, summary: p.summary,
+            eventIds: p.eventIds, proactivePreferencesText: "", ledgerDbPath: p.ledgerDbPath,
+          });
+          return "deferred_with_rules" as const;
+        }
+        return "deferred" as const;
+      }
+    }
+    return "ready" as const;
+  }, ctx);
+  if (finalCheck === "rejected") return "rejected";
+  if (finalCheck === "deferred_with_rules") {
+    await p.syncQuietTimer();
+    return "deferred";
   }
-  const sitStillOpen = (await harness.snapshot(AssistantDoc, ctx))?.situations?.[p.sitId]?.status === "open";
-  if (sitStillOpen) {
+  if (finalCheck === "deferred") return "deferred";
+  if (p.kind === "alert" && p.onCardAlertNotification) {
     p.onCardAlertNotification(compact({ situationId: p.sitId, topicId: p.topicId, title: p.title, summary: p.summary, isCritical: p.isCritical }));
   }
-  return { deferredToQuiet: false };
+  return "delivered";
 }
 
 export const unclassifiedEventKey = (ev: StoredAssistantEvent) =>
@@ -775,7 +663,9 @@ export async function flushResumedQuietHoursObligations(
     }, ctx);
     if (!comp.shouldNotify || !comp.identity) continue;
     const claimed = await claimProactiveNotificationSend(harness, {
-      recKey: d.key, expected: comp.identity, verifySourceEvents: opts?.verifySourceEvents, now: nowFn,
+      recKey: d.key, expected: comp.identity, verifySourceEvents: opts?.verifySourceEvents,
+      proactivePreferencesText: opts?.proactivePreferencesText, quietHours: opts?.quietHours,
+      ledgerDbPath: opts?.ledgerDbPath, now: nowFn,
     }, ctx);
     if (!claimed.allowed) continue;
     if (comp.itemsChanged && claimed.liveItemsSnap) opts?.onItemsChanged?.(claimed.liveItemsSnap.revision, claimed.liveItemsSnap.items);
@@ -787,8 +677,10 @@ export async function flushResumedQuietHoursObligations(
       summary, privateContext: (claimed.privateContext ?? d.privateContext) ? true : undefined, urgency: "high" as const, soundOverride: true,
       dedupeKey: comp.identity.notificationId, createdAt: nowFn(),
     })) !== false) {
-      await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity);
+      await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity, claimed.sendToken);
       notified += 1;
+    } else {
+      await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx);
     }
   }
   return { ...res, compensated, notified };
