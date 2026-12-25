@@ -1199,7 +1199,9 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
       });
     }, BG);
     failNextEmit = true;
-    await expect(customWakeSvc.reconcilePendingDeliveries(BG)).rejects.toThrow("simulated_crash_before_notification_delivery");
+    expect(await customWakeSvc.reconcilePendingDeliveries(BG)).toBe(0);
+    expect(failNextEmit).toBe(false);
+    expect(notifications).toHaveLength(0);
     const midCrashSnap = (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))!;
     expect(midCrashSnap.records[proactiveDeliveryKey("wake-2phase-crash", "root", 1)]).toMatchObject({
       deliveryStatus: "owed", notificationPending: true,

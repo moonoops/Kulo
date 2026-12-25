@@ -163,9 +163,8 @@ export function isGoalWorkAuthorityLiveInDocs(
   }
   const grant = handoffDoc ? lookupGrantAlias(handoffDoc, `goal:${goal.id}`, "goal")?.grant : undefined;
   const topicGrant = handoffDoc && goal.topicId ? lookupGrantAlias(handoffDoc, goal.topicId, "topic")?.grant : undefined;
-  if (grant) {
-    if (!isWorkGrantLiveInDocs(handoffDoc!, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner || grant.authEpoch !== goal.authEpoch) return false;
-  } else if (topicGrant) {
+  if (grant && (!isWorkGrantLiveInDocs(handoffDoc!, stateDoc, asstDoc, grant) || grant.generation !== goal.generation || grant.ownerId !== goal.owner || grant.authEpoch !== goal.authEpoch)) return false;
+  if (topicGrant && (!grant || !isSelfOwnerTransferredGrant(grant, handoffDoc!))) {
     const nativeOwner = goal.topicId === "root" ? "kulo" : directMemberOfTopic(stateDoc, goal.topicId);
     const topicTransferred = Boolean(topicGrant.ownerTransferred === true || (topicGrant.ownerTransferred === undefined
       && (topicGrant.generation > 1 || (nativeOwner !== undefined && topicGrant.ownerId !== nativeOwner) || (goal.topicId === "root" && topicGrant.ownerId !== "kulo"))));

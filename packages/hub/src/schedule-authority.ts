@@ -746,6 +746,11 @@ function assertExplicitWorkTransferBindings(
     namedOwnerAliases: ownerMentions.length === 1 ? ownerMentions[0]!.aliases : undefined,
   });
   if (!hasDeictic) {
+    const ellipsisRest = stripTransferBoilerplate(noCode, allAgentAliases).replace(/[\s\p{P}\p{S}@]+/gu, "");
+    const localEllipsisHits = caller.topicId !== "root" && !/[“「『"][^”」』"]*[”」』"]/u.test(noCode) && !/[\p{Script=Han}]|[A-Za-z0-9]{2,}/u.test(ellipsisRest)
+      ? narrowWorkByNoun(workPool).filter((t) => t.topicId === caller.topicId)
+      : [];
+    if (localEllipsisHits.length === 1 && localEllipsisHits[0]!.kind === requestedKind && localEllipsisHits[0]!.id === strippedTarget) return;
     throw new KuloHttpError(409, "unmatched_transfer_target", "用户原话未指定匹配的目标 ID、明确当前任务指代词或正向匹配标题，拒绝盲目移交无关工单。");
   }
 

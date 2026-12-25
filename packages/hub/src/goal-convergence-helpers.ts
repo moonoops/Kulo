@@ -376,6 +376,7 @@ export async function inspectLiveGoalAndSourceAuthInTx(
 ): Promise<{ goalValid: boolean; sourceValid: boolean }> {
   const [stateDoc, asstDoc, handoffDoc] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoffDoc);
+  if (goal.status === "cancelled") return { goalValid: false, sourceValid: false };
   const tp = goal.topicId === "root" ? stateDoc.topics?.root : stateDoc.topics?.[goal.topicId];
   if (tp && (tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== goal.conversationId)) return { goalValid: false, sourceValid: false };
   if (goal.owner !== "kulo" && stateDoc.workspaceAgents && Object.keys(stateDoc.workspaceAgents).length > 0) {

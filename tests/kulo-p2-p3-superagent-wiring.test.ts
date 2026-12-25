@@ -519,18 +519,18 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     // (d) MF-4 Atomic mid-inference revocation: deleting source event OR adding forgottenTerm while model inference is in flight produces 0 publications, 0 notifications & `{ status: "skipped" }`!
     const emitSpy = vi.spyOn(hub.assistantProactiveWake, "emitCardAlertNotification");
     nextVerdict = { outcome: "publish_requested", disposition: "deliver", draftText: "最新周会纪要包含代号北极星的重要排期更新。", whyEvidence: "纪要更新", whyDelivery: "及时提醒" };
-    const mkLiveWake = async (tag: string, requested = true) => {
+    const mkLiveWake = async (tag: string, requested = true, bodyText = "北极星排期更新") => {
       const b = await hub.assistantLedger.ingestBatch("local", {
         batchId: `b-${tag}`, streamId: "s", sourceEpoch: "ep", driverId: "lark-cli",
-        events: [{ nativeEventId: `ne-${tag}`, eventVersion: "1", appId: "lark:default", appLabel: "飞书", title: "周会纪要", body: "北极星排期更新", occurredAt: now }],
+        events: [{ nativeEventId: `ne-${tag}`, eventVersion: "1", appId: "lark:default", appLabel: "飞书", title: "周会纪要", body: bodyText, occurredAt: now }],
       }, (s) => s, now);
       const ev = b.inserted[0]!;
       return {
         evId: ev.id,
         wake: {
-          situationId: situationIdFromKey(`sit:${tag}`), situationKey: `sit:${tag}`, title: "周会纪要", summary: "北极星排期更新",
+          situationId: situationIdFromKey(`sit:${tag}`), situationKey: `sit:${tag}`, title: "周会纪要", summary: bodyText,
           matchedRules: [], isCritical: false, requested, priorUpdatedAt: 0,
-          digest: { id: 10, createdAt: now, appId: "lark:default", appLabel: "飞书", category: "work" as const, disposition: "notify_brain" as const, urgency: "normal" as const, digest: "北极星排期更新", eventIds: [ev.id], situationKey: `sit:${tag}` },
+          digest: { id: 10, createdAt: now, appId: "lark:default", appLabel: "飞书", category: "work" as const, disposition: "notify_brain" as const, urgency: "normal" as const, digest: bodyText, eventIds: [ev.id], situationKey: `sit:${tag}` },
           events: [ev],
         },
       };
@@ -554,10 +554,11 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
 
     // (e) Requested wake during Quiet Hours defers via `deferProactiveDeliveryForQuietWindowInTx` (`deliveryStatus === "deferred"`)
     nextVerdict = { outcome: "publish_requested", disposition: "deliver", draftText: "压测指标已达标，明早可继续。", whyEvidence: "压测通过", whyDelivery: "明早提醒" };
+    const utcH = new Date().getUTCHours(), pad2 = (n: number) => String(n).padStart(2, "0");
     await hub.harness.commit(async (tx) => {
-      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: true, start: "00:00", end: "23:59", timezone: "UTC", allowWatchRules: false });
+      setQuietHoursInDoc(await tx.doc(AssistantDoc), { enabled: true, start: `${pad2((utcH + 23) % 24)}:00`, end: `${pad2((utcH + 5) % 24)}:00`, timezone: "UTC", allowWatchRules: false });
     }, BG);
-    const quietWake = await mkLiveWake("quiet-req", true);
+    const quietWake = await mkLiveWake("quiet-req", true, "压测指标已达标");
     const outQuiet = await hub._rt.superagent.executeCoordinatorWake(quietWake.wake);
     expect(outQuiet.status).toBe("skipped");
     const deferredRecs = Object.values((await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.records ?? {}).filter((r) => r.deliveryStatus === "deferred");
@@ -741,10 +742,12 @@ describe("P2 + P3 Superagent Production Assembly Closure", () => {
     // Mid-inference `proactive-preferences.md` edit enabling quiet window defers requested delivery (`deliveryStatus === "deferred"`, 0 publications)!
     const prefsRead0 = await hub.identityFiles.read("proactive-preferences.md");
     const midQuietWake = await mkWatchWake("mid-quiet-prefs", "sit:mid-quiet-prefs", [watchRule]);
+    const locH = new Date().getHours(), padLoc = (n: number) => String(n).padStart(2, "0");
+    const activeQuietRange = `${padLoc((locH + 23) % 24)}:00-${padLoc((locH + 5) % 24)}:00`;
     onInferenceHook = async () => {
       const cur = await hub.identityFiles.read("proactive-preferences.md");
       await hub.identityFiles.saveProactivePreferences({
-        expected: cur.version, content: "# 主动提醒偏好\n- 每天 00:00-23:59 免打扰静默，所有非紧急提醒延后汇总\n", summary: "开启免打扰静默",
+        expected: cur.version, content: `# 主动提醒偏好\n- 每天 ${activeQuietRange} 免打扰静默，所有非紧急提醒延后汇总\n`, summary: "开启免打扰静默",
       });
     };
     const pubsBeforeMidQuiet = (await hub.rootConversation.entries({ order: "ascending" }, 200, undefined, BG)).items.filter(ContentPublicationEntry.is).length;

@@ -9,7 +9,7 @@ import { collectIncomingMessageIds } from "../assistant-matter.js";
 import type { AssistantProactiveWakeService, ExecuteProactiveWakeInput, ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, mergeOutgoingResolutionIntoSituationInDoc, plainJson, recordSituationWokenInDoc, recordWatchRulesTriggeredInDoc, upsertAssistantCardInDoc, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
 import { filterAuthorizedRecordedRuleIds, pruneSurvivingRecordedRules } from "../assistant-send-lease.js";
-import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, grantBackstageSubscriptionInTx, isBackstageInferenceAuthorized, revokeBackstageSubscriptionInTx, runBackstageReview, settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant, type BackstageEvidenceItem, type BackstageReviewHost, type BackstageSubscriptionGrant } from "../backstage-review.js";
+import { BackstageBudgetDoc, ensureBackstageBudgetState, evaluateWakeViaBackstageReview, grantBackstageSubscriptionInTx, isBackstageInferenceAuthorized, observeAssistantConnectorEpochs, revokeBackstageSubscriptionInTx, runBackstageReview, settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant, type BackstageEvidenceItem, type BackstageReviewHost, type BackstageSubscriptionGrant } from "../backstage-review.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
 import { DeliveryReceiptDoc } from "../delivery-receipts.js";
 import { advanceHubGoalWaveStep, applyConfirmedRelationshipEvolution, BACKUP_RESTORE_PAUSE_REASON, createGoalWavePlanInTx, GoalConvergenceDoc, isLiveGoalAuthValidInTx, proposeRelationshipEvolutionInTx, reconcileGoalConvergenceOnStartup, reconfirmRestoredGoalInTx, syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub, verifyForegroundUserEntryInTx, type CreateGoalWavePlanInput, type ExternalEffectVerificationOutcome, type FreezableGoalRecord, type FreezableWorkContinuityState, type ReconcileGoalConvergenceResult, type RelationshipFactInput, type StepRunnerOutput } from "../goal-convergence.js";
@@ -25,7 +25,7 @@ import { KuloSettingsDoc, type KuloDurableSettings } from "../settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-doc.js";
 import { agentSelection, safeBackground } from "../specialist-models.js";
 import { isActiveRootConversation, KuloStateDoc } from "../state.js";
-import { aggregateSignalCoverage, assessSourceCoverage, confirmUnrequestedPublicationQuotaInTx, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates, runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
+import { aggregateSignalCoverage, assessSourceCoverage, confirmUnrequestedPublicationQuotaInTx, evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates, getObservedConnectorEpoch, runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type ExplainProactiveWhyQuery, type L1SubconsciousTendingResult, type ProactiveWhyExplanation, type SubconsciousRuntimeMode, type WorkPackEvidenceItem } from "../subconscious-tending.js";
 import { ContentPublicationEntry, type ContentPublicationData } from "../ui-cards.js";
 import type { KuloUploadStore } from "../uploads.js";
 import { assertGoalAuthorityCurrent, deferProactiveDeliveryForQuietWindowInTx, ensureWorkContinuityState, isCommitmentOwed, registerCheckBackScheduleListener, resolveGoalInContinuityDoc, WorkContinuityDoc } from "../work-continuity.js";
@@ -102,7 +102,9 @@ export async function checkBackstageReadyAndAuthorized(opts: {
   }
   const direct = inspectDirectBackstageGrant(choice, settings, asst, budget as BudgetWithDirectGrant | undefined, opts.defaultProviderId);
   if (!direct.authorized) return { ready: false, reason: direct.reason, mode };
-  if (asst?.backgroundModel.mode === "local-managed" && ambientStatus && (!ambientStatus.running || Boolean(ambientStatus.error))) {
+  const extDirect = (budget as BudgetWithDirectGrant | undefined)?.directApiGrant;
+  const hasDirectGrant = Boolean(extDirect?.consent === "granted" && extDirect.providerId === direct.providerId && extDirect.modelId === direct.modelId);
+  if (!hasDirectGrant && asst?.backgroundModel && asst.backgroundModel.mode !== "off" && ambientStatus && (ambientStatus.mode === "off" || !ambientStatus.running || Boolean(ambientStatus.error))) {
     return { ready: false, reason: "assistant_model_unavailable", mode };
   }
   try {
@@ -211,6 +213,8 @@ export interface HubSuperagentAssembly {
 export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubSuperagentAssembly {
   const { stateDir, harness, ambientModel, assistantLedger, identityFiles, uploads, proactiveWake, checkBackRuntime, redactAsst } = deps;
   let lastForegroundAt: number | undefined, quietTimer: ReturnType<typeof setTimeout> | null = null, closed = false;
+  observeAssistantConnectorEpochs(harness);
+  void harness.snapshot(AssistantDoc, BG).then((a) => { if (!closed && a) observeAssistantConnectorEpochs(harness, a); }).catch(() => {});
   let extVerifier: ((probe: ExternalEffectProbe) => Promise<ExternalEffectVerificationOutcome>) | undefined = (p) => verifyExternalEffectInHub(harness, p, BG);
   let waveRunner: Parameters<HubSuperagentAssembly["setWaveStepRunner"]>[0];
   const unsubHighwater = registerCheckBackScheduleListener(harness, (c) => syncContinuityHighwaterAfterCommit(harness, stateDir, Date.now(), c).then(() => {}));
@@ -253,7 +257,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       if (computeProactiveAuthEpoch(asst, st, req.topicId, req.sourceApp) !== req.authEpoch) return { authorized: false, reason: "auth_epoch_changed" };
       const terms = forgottenForScope(personal, req.projectId, "relationship");
       const items: BackstageEvidenceItem[] = found.filter((d) => !isHealthAppId(d.appId) && isAssistantAppActive(asst, d.appId) && (!allowedApps?.length || allowedApps.some((a) => d.appId === a || d.appId.startsWith(`${a}:`))) && !findMatchingForgottenTerm(`${d.appLabel}\n${d.category}\n${d.digest}`, terms))
-        .slice(0, req.maxItems).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, sourceLabel: d.appLabel, category: d.category, summary: d.digest, occurredAt: d.createdAt }));
+        .slice(0, req.maxItems).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, sourceLabel: d.appLabel, category: d.category, summary: d.digest, occurredAt: d.createdAt, authEpoch: computeProactiveAuthEpoch(asst, st, req.topicId, d.appId), observedEpoch: getObservedConnectorEpoch(harness, asst, d.appId) }));
       const cov = aggregateSignalCoverage([...new Set([req.sourceApp, ...items.map((i) => i.sourceApp ?? "")].filter(Boolean))].map((s) => assessSourceCoverage({ sourceApp: s }, asst)));
       return { authorized: true, items, signalCoverage: cov.coverage };
     },
@@ -364,7 +368,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
       review = await runBackstageReview(backstageHost, {
         candidateKey: entryId, wakeId: idemp, topicId: pre.topicId, conversationId: pre.convId, projectId: pre.projectId, goalId: pre.goalId,
         track, requested, kind: ev.key.startsWith("checkback:") ? "check_back" : "assistant_wake",
-        sourceApp: "kulo:backstage", sourceLabel: "Kulo", signalCoverage: "partial", skipIfUnchanged: !unsettledPriorRun,
+        sourceApp: "kulo:backstage", sourceLabel: "Kulo", signalCoverage: "partial", skipIfUnchanged: !unsettledPriorRun, deferTaskSettleToCaller: true,
         title, summary: ev.summary, events: [{ id: entryId, sourceApp: "kulo:backstage", sourceLabel: "Kulo", summary: ev.summary, occurredAt: ev.at }], now: Date.now(),
       });
     } catch {

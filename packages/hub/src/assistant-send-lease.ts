@@ -26,6 +26,7 @@ export const RECOVERY_RETRY_BACKOFF_MS = 5_000;
 
 export type BackstageReviewTasksSnapshot = Readonly<{
   reviewTasks?: Readonly<Record<string, {
+    candidateKey?: string;
     status?: string;
     deliveryRecordKey?: string;
     wakeId?: string;
@@ -158,7 +159,7 @@ export function hasActiveInFlightBackstageReview(
   for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
     if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
     if (nowMs - t.updatedAt >= leaseTtlMs) continue;
-    const matchesKey = Boolean(t.deliveryRecordKey && t.deliveryRecordKey === rec.key);
+    const matchesKey = Boolean((t.deliveryRecordKey && t.deliveryRecordKey === rec.key) || t.candidateKey === rec.key || t.candidateKey === rec.wakeId || t.candidateKey === `wake:assistant_wake:${rec.wakeId}` || t.candidateKey === `backstage-wake:${rec.wakeId}`);
     const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
     if (matchesKey || matchesWake) return true;
   }
@@ -179,7 +180,7 @@ export function inspectActiveBackstageReviewWakeSchedule(
     }
     for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
       if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
-      const matchesKey = Boolean(t.deliveryRecordKey && t.deliveryRecordKey === rec.key);
+      const matchesKey = Boolean((t.deliveryRecordKey && t.deliveryRecordKey === rec.key) || t.candidateKey === rec.key || t.candidateKey === rec.wakeId || t.candidateKey === `wake:assistant_wake:${rec.wakeId}` || t.candidateKey === `backstage-wake:${rec.wakeId}`);
       const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
       if (!matchesKey && !matchesWake) continue;
       const expiresAt = t.updatedAt + leaseTtlMs;

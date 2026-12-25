@@ -517,7 +517,15 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
             await assertTicketControlCasInTx(tx, t, pend.payload.expectedControl);
           }
           if (canDirectStopTicket(t)) {
-            if (t.waiting?.requestId !== pend.id || (pend.cardId && t.waiting?.cardId && t.waiting.cardId !== pend.cardId)) {
+            const hasNewerTicketConfirm = Object.values(acDoc.byId ?? {}).some(
+              (c) => "ticketId" in c.payload && c.payload.ticketId === ticketId && c.id !== pend.id && c.createdAt >= pend.createdAt,
+            );
+            if (
+              t.status !== "waiting"
+              || (t.waiting?.requestId !== undefined && t.waiting.requestId !== pend.id)
+              || (pend.cardId && t.waiting?.cardId && t.waiting.cardId !== pend.cardId)
+              || (t.waiting?.requestId === undefined && hasNewerTicketConfirm)
+            ) {
               throw new ProjectError(409, "ticket_authority_changed", "任务等待确认请求已变更，旧确认卡片无法停止当前任务。");
             }
             const resolvedDenied = await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);

@@ -11,6 +11,7 @@ import {
   AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState, isAssistantAppActive,
   listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
 } from "../assistant-state.js";
+import { BackstageBudgetDoc } from "../backstage-review.js";
 import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../chat-control.js";
 import { CheckBackRuntime } from "../check-back-runtime.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
@@ -29,6 +30,7 @@ import * as S from "../settings.js";
 import { agentSelection, safeBackground, storeBackground } from "../specialist-models.js";
 import type { SpecialistServices } from "../specialist-services.js";
 import { KuloStateDoc } from "../state.js";
+import { SubconsciousTendingDoc } from "../subconscious-tending.js";
 import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import { isAssistantAvailable, resolveConversationAssistant } from "../topic-assistant.js";
 import type { KuloVoiceCalls } from "../voice-calls.js";
@@ -517,7 +519,25 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     if (!prechecked.ok) return false;
     if (prechecked.useHandler && backstageWakeHandler) {
       const res = await backstageWakeHandler(ev);
-      return res !== false;
+      if (res !== false) return true;
+      const isPlainOrReceipt = !ev.key.startsWith("checkback:") || ev.summary.startsWith("单次复查提前达成");
+      if (!isPlainOrReceipt) return false;
+      const fallbackRecorded = await harness.commit(async (tx) => {
+        if (!asstShared.canMutateState()) return false;
+        const [tending, budget, asst] = await Promise.all([tx.doc(SubconsciousTendingDoc), tx.doc(BackstageBudgetDoc), tx.doc(AssistantDoc)]);
+        const optedIn = tending.mode === "active" || budget.subscriptionGrant?.consent === "granted" || budget.directApiGrant?.consent === "granted";
+        const declined = asst.backgroundModel.consent === "declined" || budget.subscriptionGrant?.consent === "declined" || budget.directApiGrant?.consent === "declined";
+        if (optedIn || declined) return false;
+        const liveOk = await validateTargetLiveOrVoidInTx(tx, {
+          idempotencyKey: idemp, ownerId: "kulo", wakeKey: ev.key, targetKey: ev.targetKey, targetKind: ev.targetKind, authEpoch: ev.authEpoch,
+        }, Date.now());
+        if (!liveOk) return false;
+        const doc = await tx.doc(WorkHandoffDoc); ensureWorkHandoffState(doc);
+        const entry = { id: entryId, key: idemp, summary: redactAsst(ev.summary).slice(0, 800), disposition: "record" as const, at: ev.at };
+        doc.maintenanceLog = [...doc.maintenanceLog.filter((e) => e.id !== entryId), entry].slice(-MAX_MAINTENANCE_LOG);
+        return true;
+      }, BG);
+      return fallbackRecorded;
     }
     return true;
   };

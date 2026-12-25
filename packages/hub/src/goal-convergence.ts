@@ -493,7 +493,7 @@ export async function freezeOnBackupRestoreInTx(
   const frozenCheckBackIds = pauseOpenCheckBacksInDoc(continuityDoc, BACKUP_RESTORE_PAUSE_REASON, now, undefined, true);
   let frozenWakeCount = 0;
   for (const [wk, w] of Object.entries(handoffDoc.pendingWakes ?? {})) {
-    if (w && w.status !== "dispatched") { doc.frozenPendingWakes ??= {}; doc.frozenPendingWakes[wk] = clone(w); delete handoffDoc.pendingWakes![wk]; frozenWakeCount++; }
+    if (w && w.status !== "dispatched") { w.status = "pending"; delete w.dispatchLeaseId; delete w.dispatchClaimedAt; doc.frozenPendingWakes ??= {}; doc.frozenPendingWakes[wk] = clone(w); frozenWakeCount++; }
   }
   if (frozenWakeCount > 0) handoffDoc.grantRevisionSeq = (handoffDoc.grantRevisionSeq ?? 0) + 1;
   const shouldMarkGlobal = input.markGlobalFrozen !== false || frozenGoalIds.length > 0 || frozenPlanIds.length > 0 || frozenCheckBackIds.length > 0 || frozenWakeCount > 0;

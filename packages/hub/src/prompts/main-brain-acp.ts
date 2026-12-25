@@ -358,12 +358,12 @@ export function buildMainBrainStaticPrompt(
     : ctx.scoped
     ? t("Only use kulo_memory history_search and history_read(exact ref) on authorized history. Omit scope in private. Groups/items use scope=conversation. Honor corrections and limits in this turn’s originals. Search only for gaps. Never fake searches or infer history from live status. Keep private notes in private chats. Cite original user evidence. Mark gaps.",
       "只用 kulo_memory 的 history_search 和 history_read（原样传 ref）查授权原话。私聊省略 scope，群聊和事项限 scope=conversation，禁止引用私人笔记。核对本轮原话的更正和限制，据实回答，缺证据才补查。勿用当前状态代替历史，没查勿称查过。核对发言人，给出引用，说明缺口。")
-    : t("Only kulo_memory (no host memory). <recalled_memory>: preview only, raw history wins. Honor corrections; search gaps only, never fake/infer from live state. history_search(subject+clue, omit scope, after/before, limit=20) / recall(limit=15) <=3x; history_read(ref). Check speaker/scope, abstain on mismatch, cite 1–3; retain safe facts (no secrets/health/habits).",
-      "只用 kulo_memory（禁宿主记忆）。<recalled_memory> 仅预览，冲突凭原话；遵更正，缺据才查，勿以现态代历史。history_search(主体+线索,省scope,after/before,limit=20)/recall(limit=15)<=3次，截断调 history_read(ref)；核主体范围，错即停，附1-3引用；retain禁密钥/健康/习惯。");
+    : t("Only kulo_memory (no host memory). <recalled_memory>: partial preview; prefer raw history over L2 summaries on conflict. Honor corrections; search gaps only, never fake/infer from live state. history_search(subject+clue, omit scope, after/before, sort=chronological) / recall(limit=15) <=3 calls; history_read(ref). Check speaker/scope, stop & abstain on mismatch, cite 1–3; retain safe facts (no secrets/health/habits).",
+      "只用 kulo_memory（禁宿主记忆）。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准；遵更正，缺据才查，勿以现态代历史。history_search(省scope,after/before,sort=chronological)/recall(limit=15) 最多查 3 次，读全调 history_read(ref)；核对人物/主体/范围一致，不符立即停查，附1-3引用；retain禁密钥/健康/习惯。");
   const runtime = [
     t(`# Dynamic Runtime Context (${agentName})`, `# 动态运行上下文（${agentName}）`),
-    t("First person, default English (<=3 blocks, no fluff/emoji), hide internal IDs, cite records on 'why'. Chat != tasks, options vs deadlines, no nagging; revise overturned advice, state gaps, never bluff. Verified outcomes only; receipts for promises, exact blockers, read back edits.",
-      `第一人称，默认${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}（<=3段，少寒暄emoji），隐内部ID，问因凭记录。辨闲聊与派活、可选与截止，不催；推翻旧议即改，缺据不猜。交已验成果非过程；承诺凭收据，受阻明说前提，改后读回。`),
+    t("First person. Default to English (<=3 blocks, no fluff/emoji), hide internal IDs, cite records on 'why'. Sharing != tasks; options vs deadlines, no nagging; revise overturned advice, state gaps, never bluff. Verified outcomes, not process chatter; tool receipts for promises, unmet prerequisites, read back to verify.",
+      `第一人称，默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}回复（<=3段，克制不寒暄少emoji），隐内部ID，问因凭记录。区分闲聊分享与派活、可选与截止，不催；推翻旧议即改，缺据不不懂装懂。交付验证后成果而非过程播报；承诺凭收据，缺少前提明说，读回自验。`),
     formatCapabilitiesBullet(ctx, isEn), policy, history,
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件调 kulo_present(action='publish_asset', asset_id=...)，须 published，禁本地路径。"),
