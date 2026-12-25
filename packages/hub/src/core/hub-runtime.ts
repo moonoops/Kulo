@@ -222,6 +222,36 @@ export class HubRuntime {
     const prior = await this.harness.snapshot(AssistantDoc, c);
     const res = await work();
     const fresh = await this.harness.snapshot(AssistantDoc, c);
+    if (fresh) {
+      const missingEpochs: string[] = [];
+      if (Boolean(prior?.enabled) !== Boolean(fresh.enabled) && (prior?.providerEpochs?.["macos-notifications"] ?? 0) === (fresh.providerEpochs?.["macos-notifications"] ?? 0)) {
+        missingEpochs.push("macos-notifications");
+      }
+      if (Boolean(prior?.spark?.enabled) !== Boolean(fresh.spark?.enabled) && (prior?.providerEpochs?.spark ?? 0) === (fresh.providerEpochs?.spark ?? 0)) {
+        missingEpochs.push("spark", "spark-mail");
+      }
+      if (Boolean(prior?.homeAssistant?.enabled) !== Boolean(fresh.homeAssistant?.enabled) && (prior?.providerEpochs?.["home-assistant"] ?? 0) === (fresh.providerEpochs?.["home-assistant"] ?? 0)) {
+        missingEpochs.push("home-assistant");
+      }
+      const priorProfiles = [...(prior?.lark?.selectedProfiles ?? [])].sort(), freshProfiles = [...(fresh.lark?.selectedProfiles ?? [])].sort();
+      if ((Boolean(prior?.lark?.enabled) !== Boolean(fresh.lark?.enabled) || JSON.stringify(priorProfiles) !== JSON.stringify(freshProfiles))
+          && (prior?.providerEpochs?.lark ?? 0) === (fresh.providerEpochs?.lark ?? 0)) {
+        missingEpochs.push("lark", ...[...new Set([...priorProfiles, ...freshProfiles])].map((p) => `lark:${p}`));
+      }
+      for (const app of new Set([...(prior?.mutedApps ?? []), ...(fresh.mutedApps ?? [])])) {
+        if (Boolean(prior?.mutedApps?.includes(app)) !== Boolean(fresh.mutedApps?.includes(app)) && (prior?.providerEpochs?.[app] ?? 0) === (fresh.providerEpochs?.[app] ?? 0)) {
+          missingEpochs.push(app);
+          if (app === "spark" || app === "spark-mail") missingEpochs.push(app === "spark" ? "spark-mail" : "spark");
+        }
+      }
+      if (missingEpochs.length) {
+        await this.harness.commit(async (tx) => {
+          const doc = await tx.doc(AssistantDoc);
+          doc.providerEpochs ??= {};
+          for (const k of new Set(missingEpochs)) doc.providerEpochs[k] = (doc.providerEpochs[k] ?? 0) + 1;
+        }, c);
+      }
+    }
     if (prior?.enabled && !fresh?.enabled) await this.ongoingTasks.revoke({ source: "macos-notifications" });
     if (prior?.spark?.enabled && !fresh?.spark?.enabled) await this.ongoingTasks.revoke({ source: "spark" });
     if (prior?.homeAssistant?.enabled && !fresh?.homeAssistant?.enabled) await this.ongoingTasks.revoke({ source: "home-assistant" });
@@ -241,7 +271,13 @@ export class HubRuntime {
       await this.harness.commit(async (tx) => {
         const doc = await tx.doc(AssistantDoc);
         ensureAssistantState(doc);
-        doc.spark = { enabled: Boolean(inp.enabled) };
+        const nextEnabled = Boolean(inp.enabled);
+        if (Boolean(doc.spark?.enabled) !== nextEnabled) {
+          doc.providerEpochs ??= {};
+          doc.providerEpochs.spark = (doc.providerEpochs.spark ?? 0) + 1;
+          doc.providerEpochs["spark-mail"] = (doc.providerEpochs["spark-mail"] ?? 0) + 1;
+        }
+        doc.spark = { enabled: nextEnabled };
         doc.revision += 1;
       }, c);
       this.sparkMail.invalidateCache();
@@ -259,10 +295,24 @@ export class HubRuntime {
       const next = await this.harness.commit(async (tx) => {
         const doc = await tx.doc(AssistantDoc);
         ensureAssistantState(doc);
-        if (typeof inp.enabled === "boolean") doc.enabled = inp.enabled;
+        const bump = (app: string) => {
+          doc.providerEpochs ??= {};
+          doc.providerEpochs[app] = (doc.providerEpochs[app] ?? 0) + 1;
+          if (app === "spark" || app === "spark-mail") {
+            const twin = app === "spark" ? "spark-mail" : "spark";
+            doc.providerEpochs[twin] = (doc.providerEpochs[twin] ?? 0) + 1;
+          }
+        };
+        if (typeof inp.enabled === "boolean" && doc.enabled !== inp.enabled) {
+          doc.enabled = inp.enabled;
+          bump("macos-notifications");
+        }
         const mute = inp.muteApp?.trim(), unmute = inp.unmuteApp?.trim();
-        if (mute && mute.length <= 255) muteAssistantAppInDoc(doc, mute, Date.now());
-        if (unmute) doc.mutedApps = doc.mutedApps.filter((a) => a !== unmute);
+        if (mute && mute.length <= 255 && muteAssistantAppInDoc(doc, mute, Date.now()).mutedAdded) bump(mute);
+        if (unmute && doc.mutedApps.includes(unmute)) {
+          doc.mutedApps = doc.mutedApps.filter((a) => a !== unmute);
+          bump(unmute);
+        }
         doc.revision += 1;
         return { enabled: doc.enabled, mutedApps: [...doc.mutedApps], rev: doc.assistantRevision, items: cloneDurable(doc.items) };
       }, c);

@@ -5,9 +5,9 @@ import { createRegistry, defineExtension, Harness, MemoryStorage, type Conversat
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AssistantItemView } from "@kulo/protocol";
 import { AssistantDoc, createWatchRuleInDoc, ensureAssistantState, setQuietHoursInDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
-import { ruleVersion } from "../packages/hub/src/assistant-send-lease.js";
+import { claimProactiveNotificationSend, ruleVersion } from "../packages/hub/src/assistant-send-lease.js";
 import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
-import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { admitProactiveDeliveryInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef, resolveDeliveryObligationId } from "../packages/hub/src/proactive-delivery.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   aggregateSignalCoverage, assessSourceCoverage, assembleBoundedWorkPackInTx,
@@ -1507,5 +1507,169 @@ describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counter
     expect(gateValidOnce.track).toBe("requested");
     expect(gateValidOnce.allowedByGates).toBe(true);
     expect(gateValidOnce.finalDisposition).toBe("deliver");
+  });
+
+  it("R8 Astra P2-03(#3) & P2-02 regressions: cross-process durable connector epochs survive Harness reopen on shared MemoryStorage (preserving unrevoked Spark notifications AND blocking offline disable+re-enable oscillation), plus serialized in-commit L1 forgottenTerms check", async () => {
+    const makeReopenableMemoryStorage = (backing = new MemoryStorage()): MemoryStorage =>
+      new Proxy(backing, {
+        get(target, prop) {
+          if (prop === "close") return async () => {};
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+    const mkHarnessOnStorage = async (storage: MemoryStorage, initDocs = false) => {
+      const registry = createRegistry();
+      registry.install(defineExtension({
+        name: "p2-r8-shared-mem-entries",
+        entries: [ContentPublicationEntry, KuloUserEntry, CoordinatorEventEntry],
+      }));
+      const h = await Harness.open(storage, { models: createModels(), registry }, BG);
+      await h.root(BG);
+      if (initDocs) {
+        await h.createConversation({ ownership: { kind: "ownerless" } }, BG);
+        await h.commit(async (tx) => {
+          const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc)]);
+          ensureAssistantState(asst);
+          asst.enabled = true;
+          asst.lark = { enabled: true, selectedProfiles: ["work"] };
+          st.topics = { root: { id: "root", conversationId: 1, title: "主对话", createdAt: 1_000, updatedAt: 1_000 } };
+          st.conversationToTopic = { "1": "root" };
+        }, BG);
+      }
+      return h;
+    };
+
+    // --- Case 1: Unrevoked Spark supplementary evidence recorded at `p0:o1` on Harness 1 MUST survive reopen on Harness 2 (`sameMemoryStorage`) ---
+    const sharedStorageA = makeReopenableMemoryStorage();
+    const h1A = await mkHarnessOnStorage(sharedStorageA, true);
+    // Attach observer BEFORE enabling Spark so `spark` advances to `p0:o1` on Harness 1!
+    observeAssistantConnectorEpochs(h1A, await h1A.snapshot(AssistantDoc, BG));
+    await h1A.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).spark = { enabled: true };
+    }, BG);
+    const asst1A = await h1A.snapshot(AssistantDoc, BG);
+    const sparkObs1A = getObservedConnectorEpoch(h1A, asst1A, "spark");
+    expect(sparkObs1A).toBe("p0:o1");
+
+    const nowA = 50_000;
+    const recA = await h1A.commit(async (tx) => {
+      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      const pub = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+        data: { parts: [{ partId: "p-a", type: "markdown", text: "飞书主源 + Spark 补证离线公开消息" }], fallbackText: "飞书主源 + Spark 补证离线公开消息", wakeId: "wake-r8-keep", createdAt: nowA } as never,
+      });
+      return admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r8-keep", target: "root", conversationId: 1, generation: 1, track: "unrequested",
+        situationId: "sit-r8-keep", situationKey: "lark:work:r8-keep", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "跨重启保留通知", summary: "未撤权 Spark 补证",
+        authEpoch: computeProactiveAuthEpoch(asst, st, "root", "lark:work"),
+        sourceEpochs: {
+          "supp_auth:spark": computeProactiveAuthEpoch(asst, st, "root", "spark"),
+          "supp_obs:spark": String(getObservedConnectorEpoch(h1A, asst, "spark")),
+        },
+        ruleIds: [], requestId: "kulo:assistant-wake:wake-r8-keep",
+        reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published",
+        publicationRef: publicationRef(1, Number(pub.id)), notificationPending: true, notificationId: "notif-r8-keep",
+        createdAt: nowA, updatedAt: nowA,
+      });
+    }, BG);
+    await h1A.close(BG);
+
+    // Reopen Harness 2 on the EXACT SAME MemoryStorage without revoking Spark -> notification claim MUST succeed!
+    const h2A = await mkHarnessOnStorage(sharedStorageA, false);
+    autoCleanup(() => h2A.close(BG));
+    expect(getObservedConnectorEpoch(h2A, await h2A.snapshot(AssistantDoc, BG), "spark")).toBe("p0:o1");
+    const claimedA = await claimProactiveNotificationSend(h2A, {
+      recKey: recA.key,
+      expected: { obligationId: resolveDeliveryObligationId(recA), generation: 1, notificationId: "notif-r8-keep" },
+      now: () => nowA + 1_000,
+    }, BG);
+    expect(claimedA.allowed).toBe(true);
+    expect(claimedA.sendToken).toBeTruthy();
+
+    // --- Case 2: Spark starts enabled (`p0:o0`), offline publish records `p0:o0`, then Spark is disabled-and-re-enabled while offline, then Harness 2 reopens on `sameMemoryStorage` -> MUST REJECT! ---
+    const sharedStorageB = makeReopenableMemoryStorage();
+    const h1B = await mkHarnessOnStorage(sharedStorageB, true);
+    await h1B.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).spark = { enabled: true };
+    }, BG);
+    // Attach observer AFTER Spark is already enabled so initial epoch is `p0:o0`!
+    observeAssistantConnectorEpochs(h1B, await h1B.snapshot(AssistantDoc, BG));
+    expect(getObservedConnectorEpoch(h1B, await h1B.snapshot(AssistantDoc, BG), "spark")).toBe("p0:o0");
+
+    const nowB = 80_000;
+    const recB = await h1B.commit(async (tx) => {
+      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      const pub = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
+        data: { parts: [{ partId: "p-b", type: "markdown", text: "离线期间曾关闭再开启 Spark 的过期补证消息" }], fallbackText: "离线期间曾关闭再开启 Spark 的过期补证消息", wakeId: "wake-r8-osc", createdAt: nowB } as never,
+      });
+      return admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r8-osc", target: "root", conversationId: 1, generation: 1, track: "unrequested",
+        situationId: "sit-r8-osc", situationKey: "lark:work:r8-osc", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "离线振荡补证通知", summary: "Spark 曾被关闭再开启",
+        authEpoch: computeProactiveAuthEpoch(asst, st, "root", "lark:work"),
+        sourceEpochs: {
+          "supp_auth:spark": computeProactiveAuthEpoch(asst, st, "root", "spark"),
+          "supp_obs:spark": String(getObservedConnectorEpoch(h1B, asst, "spark")),
+        },
+        ruleIds: [], requestId: "kulo:assistant-wake:wake-r8-osc",
+        reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published",
+        publicationRef: publicationRef(1, Number(pub.id)), notificationPending: true, notificationId: "notif-r8-osc",
+        createdAt: nowB, updatedAt: nowB,
+      });
+    }, BG);
+
+    // Offline disable -> re-enable Spark on Harness 1, then immediately close and reopen Harness 2 on `sharedStorageB`!
+    await h1B.commit(async (tx) => { (await tx.doc(AssistantDoc)).spark = { enabled: false }; }, BG);
+    await h1B.commit(async (tx) => { (await tx.doc(AssistantDoc)).spark = { enabled: true }; }, BG);
+    await h1B.close(BG);
+
+    const h2B = await mkHarnessOnStorage(sharedStorageB, false);
+    autoCleanup(() => h2B.close(BG));
+    expect(getObservedConnectorEpoch(h2B, await h2B.snapshot(AssistantDoc, BG), "spark")).toBe("p0:o2");
+    const claimedB = await claimProactiveNotificationSend(h2B, {
+      recKey: recB.key,
+      expected: { obligationId: resolveDeliveryObligationId(recB), generation: 1, notificationId: "notif-r8-osc" },
+      now: () => nowB + 1_000,
+    }, BG);
+    expect(claimedB.allowed).toBe(false);
+    const afterRecB = (await h2B.snapshot(ProactiveDeliveryDoc, BG))!.records[recB.key]!;
+    expect(afterRecB.notificationPending).toBeUndefined();
+    expect(afterRecB.outcomeReason).toBe("supplementary_evidence_revoked");
+
+    // --- Case 3: Serialized in-commit `PersonalityDoc` check in `runL1SubconsciousTendingPass` (`onWireSend` queued behind an in-flight `forgottenTerms` commit) ---
+    await h2B.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+    let l1WireSends = 0;
+    const queuedTombstoneAmbient: Parameters<typeof runL1SubconsciousTendingPass>[1]["ambientModel"] = {
+      completeZeroToolJson: async (opts) => {
+        await opts.beforeSend?.();
+        let releaseTombstoneTx!: () => void;
+        let tombstoneTxEntered!: () => void;
+        const entered = new Promise<void>((r) => { tombstoneTxEntered = r; });
+        const tombTx = h2B.commit(async (tx) => {
+          const p = await tx.doc(PersonalityDoc);
+          tombstoneTxEntered();
+          await new Promise<void>((r) => { releaseTombstoneTx = r; });
+          p.forgottenTerms = [{ term: "QueuedWireSecretR8", normalized: "queuedwiresecretr8", addedAt: nowB + 2_000 }];
+          p.revision++;
+        }, BG);
+        await entered;
+        setTimeout(() => releaseTombstoneTx(), 10);
+        await opts.onWireSend?.();
+        await tombTx;
+        l1WireSends++;
+        return JSON.stringify({ extractedFacts: [] });
+      },
+    };
+    const l1TombRes = await runL1SubconsciousTendingPass(h2B, {
+      ambientModel: queuedTombstoneAmbient,
+      topicId: "root",
+      incrementalEvidence: [{ id: "ev-q-1", sourceApp: "lark:work", summary: "包含 QueuedWireSecretR8 的在途消息", occurredAt: nowB + 1_500, watermark: "wm-r8-q1" }],
+      now: nowB + 3_000,
+    });
+    expect(l1TombRes.status).toBe("aborted_revoked");
+    expect(l1TombRes.reason).toBe("forgotten_term_revoked");
+    expect(l1TombRes.llmCalls).toBe(0);
+    expect(l1WireSends).toBe(0);
   });
 });

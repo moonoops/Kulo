@@ -69,6 +69,7 @@ function localUsage(data: unknown) {
     cacheRead, totalTokens: count(usage?.total_tokens) };
 }
 const defaultPort = (engine: P.AmbientLocalEngine | undefined) => (engine === "omlx" ? 18_741 : 11_434);
+const isLocalMode = (mode: unknown): boolean => mode === "local-managed" || mode === "local";
 const killProcessGroup = (pid: number) => { try { process.kill(process.platform !== "win32" ? -pid : pid, "SIGTERM"); } catch {} };
 
 export function normalizeMultimodalImage(image: unknown): CompleteZeroToolMultimodalJsonImage & { byteLength: number } {
@@ -160,7 +161,7 @@ export class AmbientModelService {
     this.#cleanupOrphanProcess();
     const mySeq = ++this.#opSeq;
     const cfg = await this.#h.persistedConfig();
-    if (this.#closed || mySeq !== this.#opSeq || cfg.mode !== "local-managed" || !cfg.engine || !cfg.modelId) return;
+    if (this.#closed || mySeq !== this.#opSeq || !isLocalMode(cfg.mode) || !cfg.engine || !cfg.modelId) return;
     this.#bearerToken = this.#ensureBearerToken();
     const port = cfg.port ?? defaultPort(cfg.engine);
     if (await loopbackHealthCheck(port, this.#bearerToken)) {
@@ -263,7 +264,7 @@ export class AmbientModelService {
   async status(): Promise<P.AssistantBackgroundModelStatus> {
     const cfg = await this.#h.persistedConfig();
     const job = this.#job ? { ...this.#job } : undefined;
-    if (cfg.mode !== "local-managed" && cfg.mode !== "kulo-provider") {
+    if (!isLocalMode(cfg.mode) && cfg.mode !== "kulo-provider") {
       return compact({ mode: "off" as const, running: false, revision: cfg.revision, job,
         engine: cfg.engine, modelId: cfg.engine ? cfg.modelId : undefined });
     }
@@ -281,9 +282,9 @@ export class AmbientModelService {
       error = this.#lastError ?? error;
     }
     return compact({
-      mode: cfg.mode, engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId, clientId: cfg.clientId,
+      mode: cfg.mode === "kulo-provider" ? ("kulo-provider" as const) : ("local-managed" as const), engine: cfg.engine, modelId: cfg.modelId, providerId: cfg.providerId, clientId: cfg.clientId,
       running: !error && (cfg.mode === "kulo-provider" || this.#running),
-      endpoint: cfg.mode === "local-managed" ? this.#endpoint : undefined, error,
+      endpoint: isLocalMode(cfg.mode) ? this.#endpoint : undefined, error,
       job, revision: cfg.revision,
     });
   }
@@ -298,7 +299,7 @@ export class AmbientModelService {
     ++this.#opSeq;
     this.#resetRequests();
     this.#execAbort?.abort();
-    if ((await this.#h.persistedConfig()).mode !== "local-managed") await this.#stopManagedProcess();
+    if (!isLocalMode((await this.#h.persistedConfig()).mode)) await this.#stopManagedProcess();
     this.#h.onStatusChanged?.();
   }
 
@@ -461,7 +462,7 @@ export class AmbientModelService {
     const signal = main ? input.signal : input.signal ? AbortSignal.any([lifetime, input.signal]) : lifetime;
     const cfg = await this.#h.persistedConfig();
     signal?.throwIfAborted();
-    const local = !main && cfg.mode === "local-managed";
+    const local = !main && isLocalMode(cfg.mode);
     if (input.localOnly && !local) throw codedError("assistant_model_disabled");
     if (!main && !local && cfg.mode !== "kulo-provider") {
       if (!cfg.consent && !cfg.engine && !input.localOnly) this.#h.onNeedsConsent?.();

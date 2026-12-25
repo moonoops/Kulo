@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
@@ -9,6 +10,7 @@ import type { ExternalAgentPipeOptions } from "../packages/env/src/external-agen
 import { ExternalAgentService, isExternalAgentRequest } from "../packages/env/src/external-agents.js";
 import type { CompletionRequest } from "../packages/env/src/external-model-completion.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { hasActiveInFlightBackstageReview, reconcilePendingProactiveDeliveries } from "../packages/hub/src/assistant-delivery.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
   BackstageBudgetDoc, BACKSTAGE_THINKING_HEADROOM_TOKENS, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
@@ -19,7 +21,7 @@ import {
 } from "../packages/hub/src/backstage-review.js";
 import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
-import { admitProactiveDeliveryInTx, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
+import { admitProactiveDeliveryInTx, isRecoverableProactiveDelivery, ProactiveDeliveryDoc, settleProactiveDeliveryInTx } from "../packages/hub/src/proactive-delivery.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc } from "../packages/hub/src/subconscious-tending.js";
 import { ContentPublicationEntry } from "../packages/hub/src/ui-cards.js";
@@ -2069,6 +2071,390 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       ]);
       // And previously forgotten "青松暗语99" in relationship.md is ALSO stripped cleanly on fresh systemPrompt build!
       expect(seenSysPrompts.at(-1)).not.toContain("青松暗语99");
+    });
+
+    it("R8 Astra P2-01(#2/#3), P2-02 & P2-03(#1/#4) regressions: local bg running with empty grants never calls paid direct Main Brain, 23:59:59 queued onWireSend tx releasing at 00:00:02 charges new day, relationship.md forgottenTerm committed during last async connector check makes 0 sends/0 budget charge, and deferTaskSettleToCaller holds active in_flight lease + exports usedEvidenceEventIds", async () => {
+      // --- Part A: P2-01 (#2) Local background model running + empty grants + active mode NEVER calls paid direct Main Brain ---
+      let localChatHits = 0;
+      const localSrv = http.createServer((req, res) => {
+        if (req.method === "GET" && req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "qwen3-local" }] }));
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          localChatHits++;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  outcome: "publish_requested",
+                  disposition: "deliver",
+                  draftText: "本地模型已完成审议，零云端计费。",
+                  whyEvidence: "本地后台模型核对通过",
+                  whyDelivery: "仅走本机 loopback",
+                }),
+              },
+            }],
+            usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+          }));
+        });
+      });
+      await new Promise<void>((resolve) => localSrv.listen(0, "127.0.0.1", () => resolve()));
+      registerCleanup(() => new Promise<void>((resolve) => localSrv.close(() => resolve())));
+      const localPort = (localSrv.address() as { port: number }).port;
+
+      let paidDirectCalls = 0;
+      const fxLocal = await createHubFixture({
+        provider: "openai",
+        modelId: "paid-main-brain",
+        scripted: { provider: "openai", models: [{ id: "paid-main-brain", maxTokens: 8_192 }] },
+        ambient: () => {
+          paidDirectCalls++;
+          return fauxAssistantMessage(fauxText('{"outcome":"silent_decided","disposition":"record","whyEvidence":"paid","whyDelivery":"paid"}'));
+        },
+      });
+      const boundSpy = vi.spyOn(fxLocal.hub.ambientModel, "completeBoundText");
+      const hostLocal = makeReviewHost(fxLocal);
+
+      await fxLocal.hub.harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        asst.backgroundModel = { mode: "local-managed", engine: "omlx", modelId: "qwen3-local", port: localPort, revision: 2 };
+        await setSubconsciousRuntimeModeInTx(tx, "active");
+      }, BG);
+      await fxLocal.hub.ambientModel.start();
+
+      // Verify both grants are completely empty
+      const emptyBudget = await fxLocal.hub.harness.snapshot(BackstageBudgetDoc, BG);
+      expect(emptyBudget?.subscriptionGrant).toBeUndefined();
+      expect(emptyBudget?.directApiGrant).toBeUndefined();
+
+      const localRes = await runBackstageReview(hostLocal, {
+        candidateKey: "r8-p201-local-only",
+        track: "unrequested",
+        title: "仅开启本地后台模型与 active",
+        summary: "两个付费 grant 均为空时严禁调用付费直连主脑",
+      });
+      expect(localRes.outcome).toBe("publish_requested");
+      expect(localRes.draftText).toContain("本地模型已完成审议");
+      expect(localChatHits).toBe(1);
+      expect(paidDirectCalls).toBe(0);
+      expect(boundSpy).not.toHaveBeenCalled();
+
+      // Also verify legacy/test `mode: "local"` string routes exclusively to local loopback and ungranted `kulo-provider` without `consent: "granted"` is blocked
+      await fxLocal.hub.harness.commit(async (tx) => {
+        (await tx.doc(AssistantDoc)).backgroundModel = { mode: "kulo-provider", providerId: "openai", modelId: "paid-main-brain", revision: 3 };
+      }, BG);
+      const ungrantedKuloProv = await runBackstageReview(hostLocal, {
+        candidateKey: "r8-p201-ungranted-kulo-prov",
+        track: "unrequested",
+        title: "未显式 consent 的 kulo-provider",
+        summary: "必须拦截且 0 次直连调用",
+      });
+      expect(ungrantedKuloProv).toMatchObject({ outcome: "blocked", errorCode: "backstage_model_ungranted", llmCalls: 0 });
+      expect(paidDirectCalls).toBe(0);
+
+      // Verify HubRuntime.configureAssistantSpark & configureAssistantNotifications monotonically bump durable AssistantDoc.providerEpochs
+      await fxLocal.hub.configureAssistantSpark({ enabled: true });
+      const epSpark1 = (await fxLocal.hub.harness.snapshot(AssistantDoc, BG))?.providerEpochs?.spark ?? 0;
+      expect(epSpark1).toBeGreaterThanOrEqual(1);
+      await fxLocal.hub.configureAssistantSpark({ enabled: false });
+      await fxLocal.hub.configureAssistantSpark({ enabled: true });
+      const epSpark3 = (await fxLocal.hub.harness.snapshot(AssistantDoc, BG))?.providerEpochs?.spark ?? 0;
+      expect(epSpark3).toBe(epSpark1 + 2);
+      await fxLocal.hub.configureAssistantNotifications({ enabled: true, muteApp: "Slack" });
+      await fxLocal.hub.configureAssistantNotifications({ unmuteApp: "Slack" });
+      expect((await fxLocal.hub.harness.snapshot(AssistantDoc, BG))?.providerEpochs?.Slack).toBe(2);
+
+      // --- Part B: P2-01 (#3) `23:59:59` `onWireSend` queued behind prior transaction until `00:00:02` + P2-02 & P2-03 (#1/#4) ---
+      let wireCalls = 0;
+      let passNum = 0;
+      let emitNeedsEvidence = false;
+      let nextDisposition: "deliver" | "attach_next" = "deliver";
+      const seenSys: string[] = [];
+
+      const fx = await createHubFixture({
+        ambient: (ctx) => {
+          wireCalls++;
+          passNum++;
+          seenSys.push(extractSystemText(ctx));
+          if (emitNeedsEvidence && passNum === 1) {
+            return JSON.stringify({
+              outcome: "needs_evidence",
+              whyEvidence: "补查 Spark 关联邮件",
+              whyDelivery: "确认后再生成正文",
+              evidenceQuery: { query: "合同定稿", sourceApps: ["spark"] },
+            });
+          }
+          return JSON.stringify({
+            outcome: nextDisposition === "deliver" ? "publish_requested" : "prepared",
+            disposition: nextDisposition,
+            draftText: "R8 正式审议正文：合同定稿与飞书确认均已齐备。",
+            whyEvidence: "主事件与补证一致",
+            whyDelivery: "直接影响签署动作",
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      await fx.hub.harness.commit(async (tx) => {
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", providerId: "openai", modelId: "test-model" });
+      }, BG);
+
+      let clockNow = Date.parse("2026-12-25T23:59:50Z");
+      let onEnterOnPayload: (() => Promise<void>) | undefined;
+      const underlyingModels = fx.scripted!.models;
+      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
+      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
+        if (options?.onPayload) {
+          try {
+            if (onEnterOnPayload) {
+              const fn = onEnterOnPayload;
+              onEnterOnPayload = undefined;
+              await fn();
+            }
+            await options.onPayload(context, model);
+          } catch (err) {
+            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
+      }) as typeof underlyingModels.completeSimple);
+
+      let onConnectorCheck: ((src: string, count: number) => Promise<void>) | undefined;
+      let connCheckCount = 0;
+      const host = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        isConnectorEnabled: async (src) => {
+          connCheckCount++;
+          await onConnectorCheck?.(src, connCheckCount);
+          return true;
+        },
+      });
+
+      // 3 calls on 2026-12-25
+      for (let i = 1; i <= 3; i++) {
+        passNum = 0;
+        const r = await runBackstageReview(host, {
+          candidateKey: `r8-day1-${i}`,
+          track: "unrequested",
+          title: `R8 Day1 #${i}`,
+          summary: `Day1 summary #${i}`,
+        });
+        expect(r.outcome).toBe("publish_requested");
+      }
+      expect(wireCalls).toBe(3);
+
+      // 4th call enters `onWireSend` at 23:59:59 while a prior `harness.commit` holds the commit lock until 00:00:02!
+      clockNow = Date.parse("2026-12-25T23:59:59Z");
+      let releaseBlockingTx!: () => void;
+      let blockingTxAcquired!: () => void;
+      const blockingTxReady = new Promise<void>((r) => { blockingTxAcquired = r; });
+      let blockingTxPromise: Promise<unknown> | undefined;
+      onConnectorCheck = async (_src, count) => {
+        // Trigger inside `onWireSend`'s `verifyPreWireGates` so `onWireSend` is already active at 23:59:59 when it queues on `harness.commit`!
+        if (count === 3 && !blockingTxPromise) {
+          blockingTxPromise = fx.hub.harness.commit(async (tx) => {
+            await tx.doc(AssistantDoc);
+            blockingTxAcquired();
+            await new Promise<void>((r) => { releaseBlockingTx = r; });
+          }, BG);
+          await blockingTxReady;
+          // Advance clock to 00:00:02 right before releasing the prior commit lock!
+          setTimeout(() => {
+            clockNow = Date.parse("2026-12-26T00:00:02Z");
+            releaseBlockingTx();
+          }, 10);
+        }
+      };
+      connCheckCount = 0;
+      passNum = 0;
+      const queuedStraddle = await runBackstageReview(host, {
+        candidateKey: "r8-queued-235959-000002",
+        sourceApp: "lark",
+        track: "unrequested",
+        title: "23:59:59 进入 onWireSend 排队至 00:00:02 放行",
+        summary: "必须记入新的一天 2026-12-26",
+      });
+      await blockingTxPromise;
+      onConnectorCheck = undefined;
+      expect(queuedStraddle.outcome).toBe("publish_requested");
+      expect(wireCalls).toBe(4);
+
+      // Next 4 calls on 2026-12-26: only 3 more succeed, 4th is blocked (strictly 4 total sends on 2026-12-26, NEVER 5!)
+      const r8Day2: string[] = [];
+      for (let i = 1; i <= 4; i++) {
+        clockNow = Date.parse("2026-12-26T08:00:00Z") + i * 60_000;
+        passNum = 0;
+        const r = await runBackstageReview(host, {
+          candidateKey: `r8-day2-${i}`,
+          track: "unrequested",
+          title: `R8 Day2 #${i}`,
+          summary: `Day2 summary #${i}`,
+        });
+        r8Day2.push(r.outcome);
+      }
+      expect(r8Day2).toEqual(["publish_requested", "publish_requested", "publish_requested", "blocked"]);
+      expect(wireCalls).toBe(7);
+      const afterDay2Budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(afterDay2Budget.buckets["2026-12-25"]?.unrequestedCalls).toBe(3);
+      expect(afterDay2Budget.buckets["2026-12-26"]?.unrequestedCalls).toBe(4);
+
+      // --- Part C: P2-02 `relationship.md`-only forgottenTerm committed DURING `onWireSend`'s last async `isConnectorEnabled` check ---
+      clockNow = Date.parse("2026-12-27T10:00:00Z");
+      const rel0 = await fx.hub.identityFiles.read("relationship.md", { language: "zh-CN" });
+      await fx.hub.identityFiles.saveRelationship({
+        expected: rel0.version,
+        summary: "r8 secret",
+        content: "# 协作默契\n- 先给结论\n- 仅在关系文档出现的绝密词松涛暗语R8\n",
+      });
+      const callsBeforeP202 = wireCalls;
+      connCheckCount = 0;
+      let injectedDuringOnWireConnCheck = false;
+      onEnterOnPayload = async () => {
+        // Arm the hook right when `onPayload` (`runWireHooks` -> `onWireSend`) begins!
+        onConnectorCheck = async () => {
+          if (!injectedDuringOnWireConnCheck) {
+            injectedDuringOnWireConnCheck = true;
+            await fx.hub.harness.commit(async (tx) => {
+              const p = await tx.doc(PersonalityDoc);
+              p.forgottenTerms = [{ term: "松涛暗语R8", normalized: "松涛暗语r8", addedAt: clockNow }];
+              p.revision++;
+            }, BG);
+          }
+        };
+      };
+      const p202Res = await runBackstageReview(host, {
+        candidateKey: "r8-p202-during-last-async-conn-check",
+        sourceApp: "lark",
+        track: "unrequested",
+        title: "用户消息不含任何敏感词",
+        summary: "在最后一次异步连接器检查期间提交 relationship.md 遗忘词",
+        events: [{ id: "ev-clean-1", sourceApp: "lark", summary: "普通飞书进展" }],
+      });
+      onConnectorCheck = undefined;
+      expect(injectedDuringOnWireConnCheck).toBe(true);
+      expect(p202Res).toMatchObject({
+        outcome: "cancelled",
+        outcomeReason: "forgotten_term_revoked",
+        llmCalls: 0,
+      });
+      expect(wireCalls).toBe(callsBeforeP202); // 0 wire sends!
+      expect(seenSys.join("\n")).not.toContain("松涛暗语R8");
+      const p202Budget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(p202Budget.buckets["2026-12-27"]?.unrequestedCalls ?? 0).toBe(0); // 0 budget deducted!
+
+      // --- Part D: P2-03 (#1 & #4) `deferTaskSettleToCaller: true` holds active `in_flight` lease + persists draft + exports `usedEvidenceEventIds` ---
+      emitNeedsEvidence = true;
+      nextDisposition = "deliver";
+      passNum = 0;
+      const wakeId = "wake-r8-defer-1";
+      const taskCandKey = `wake:assistant_wake:${wakeId}`;
+      const admittedRec = await fx.hub.harness.commit(async (tx) => {
+        const b = await tx.doc(BackstageBudgetDoc);
+        const rec = await admitProactiveDeliveryInTx(tx, {
+          wakeId, target: "root", conversationId: 1, generation: 1, track: "requested",
+          situationId: "sit-r8-defer", situationKey: "lark:r8-defer", sourceApp: "lark", sourceLabel: "飞书",
+          title: "原始事项摘要", summary: "绝不能被重连恢复抢先降级为原始事项摘要",
+          ruleIds: ["watch-once-1"], requestId: `kulo:assistant-wake:${wakeId}`, createdAt: clockNow, updatedAt: clockNow,
+        });
+        b.reviewTasks![taskCandKey] = {
+          candidateKey: taskCandKey, fingerprint: `admit:${wakeId}`, track: "requested", status: "in_flight",
+          wakeId, topicId: "root", conversationId: 1, deliveryRecordKey: rec.key, retryable: true, attempts: 0, updatedAt: clockNow,
+        };
+        b.revision++;
+        return rec;
+      }, BG);
+
+      const hostSupp = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        fetchAuthorizedEvidence: async () => ({
+          authorized: true,
+          items: [{ id: "digest:77", eventIds: ["ev-supp-spark-77"], sourceApp: "spark", summary: "Spark 补证确认合同附件齐备" }],
+        }),
+      });
+      const wakeRes = await evaluateWakeViaBackstageReview(hostSupp, {
+        candidateKey: taskCandKey,
+        wakeId,
+        deliveryRecordKey: admittedRec.key,
+        deferTaskSettleToCaller: true,
+        track: "requested",
+        requested: true,
+        sourceApp: "lark",
+        title: "原始事项摘要",
+        summary: "合同终稿确认",
+        events: [{ id: "ev-primary-lark-1", sourceApp: "lark", summary: "飞书触发一次性规则" }],
+      });
+      expect(wakeRes.reviewOutcome).toBe("publish_requested");
+      expect(wakeRes.draftText).toContain("R8 正式审议正文");
+      expect(wakeRes.usedEvidenceEventIds).toEqual(["ev-primary-lark-1", "digest:77", "ev-supp-spark-77"]);
+
+      // Right after review returns (before caller's `pubStage` commits!), lease MUST still be `in_flight` with recoverable draft persisted!
+      const [midBudgetSnap, midDelivSnap] = await Promise.all([
+        fx.hub.harness.snapshot(BackstageBudgetDoc, BG),
+        fx.hub.harness.snapshot(ProactiveDeliveryDoc, BG),
+      ]);
+      const midTask = midBudgetSnap?.reviewTasks?.[taskCandKey];
+      expect(midTask).toMatchObject({
+        status: "in_flight",
+        lastOutcome: "publish_requested",
+        lastDisposition: "deliver",
+        draftText: expect.stringContaining("R8 正式审议正文"),
+        usedEvidenceEventIds: ["ev-primary-lark-1", "digest:77", "ev-supp-spark-77"],
+      });
+      expect(hasActiveInFlightBackstageReview(midBudgetSnap, admittedRec, clockNow + 5_000)).toBe(true);
+      expect(midDelivSnap?.records?.[admittedRec.key]?.reviewOutcome).toBe("pending");
+
+      // Reconnect recovery running in this gap MUST skip `admittedRec` (0 `recovered_empty_output` preemptions!)
+      const failedCallbacks: string[] = [];
+      const recCount = await reconcilePendingProactiveDeliveries(fx.hub.harness, {
+        isClosed: () => false,
+        now: () => clockNow + 5_000,
+        onInFlight: () => {},
+        onFailedOrUncertain: async (_r, _k, reason) => { failedCallbacks.push(reason); },
+      }, BG);
+      expect(recCount).toBe(0);
+      expect(failedCallbacks).toEqual([]);
+
+      // Also verify `attach_next` with `deferTaskSettleToCaller: true` keeps `ProactiveDeliveryDoc` record recoverable (`reviewOutcome === "pending"`) until caller enqueues & settles
+      nextDisposition = "attach_next";
+      passNum = 0;
+      const attachWakeId = "wake-r8-attach-defer";
+      const attachCandKey = `wake:assistant_wake:${attachWakeId}`;
+      const attachRec = await fx.hub.harness.commit(async (tx) => admitProactiveDeliveryInTx(tx, {
+        wakeId: attachWakeId, target: "root", conversationId: 1, generation: 1, track: "unrequested",
+        situationId: "sit-r8-attach", situationKey: "lark:r8-attach", sourceApp: "lark", sourceLabel: "飞书",
+        title: "待附带提醒", summary: "顺带提及事项", ruleIds: [], requestId: `kulo:assistant-wake:${attachWakeId}`,
+        createdAt: clockNow, updatedAt: clockNow,
+      }), BG);
+      const attachRes = await evaluateWakeViaBackstageReview(hostSupp, {
+        candidateKey: attachCandKey,
+        wakeId: attachWakeId,
+        deliveryRecordKey: attachRec.key,
+        deferTaskSettleToCaller: true,
+        track: "unrequested",
+        sourceApp: "lark",
+        title: "待附带提醒",
+        summary: "顺带提及事项",
+        events: [{ id: "ev-attach-1", sourceApp: "lark", summary: "飞书普通更新" }],
+      });
+      expect(attachRes.disposition).toBe("attach_next");
+      const midAttachDeliv = (await fx.hub.harness.snapshot(ProactiveDeliveryDoc, BG))!.records[attachRec.key]!;
+      expect(midAttachDeliv.reviewOutcome).toBe("pending");
+      expect(isRecoverableProactiveDelivery(midAttachDeliv)).toBe(true);
+
+      // Once caller commits `settleBackstageReviewTaskInTx`, `in_flight` lease clears and persisted draft is scrubbed
+      await fx.hub.harness.commit(async (tx) => {
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: taskCandKey, publicationRef: "pub:1:99", now: clockNow + 6_000 });
+        await settleBackstageReviewTaskInTx(tx, { candidateKey: attachCandKey, now: clockNow + 6_000 });
+      }, BG);
+      const settledBudget = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))!;
+      expect(settledBudget.reviewTasks?.[taskCandKey]?.status).toBe("settled");
+      expect(settledBudget.reviewTasks?.[taskCandKey]?.draftText).toBeUndefined();
+      expect(hasActiveInFlightBackstageReview(settledBudget, admittedRec, clockNow + 6_000)).toBe(false);
     });
   });
 });
