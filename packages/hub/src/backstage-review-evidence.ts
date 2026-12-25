@@ -12,7 +12,7 @@ import {
 } from "./identity-files.js";
 import { installedGrantKey } from "./installed-model.js";
 import { stripJsonFence } from "./memory-helpers.js";
-import { findMatchingForgottenTerm, relationshipForModel } from "./personality.js";
+import { findMatchingForgottenTerm, relationshipForModel, stripAllForgottenTermsFromMarkdown } from "./personality.js";
 import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry, type PersonalityState } from "./personality-doc.js";
 import {
   computeProactiveAuthEpoch, type BackstageReviewOutcome, type HandoffDisposition, type ProactiveDeliveryTrack,
@@ -56,12 +56,15 @@ export type ParsedModelVerdict =
   | { ok: false; outcome: "failed" | "uncertain"; reason: string };
 
 export function collectScopedForgottenTerms(personal: Readonly<PersonalityState> | undefined, projectId?: string | null): ForgottenTermEntry[] {
-  const rel = forgottenForScope(personal, projectId, "relationship"), proj = forgottenForScope(personal, projectId);
-  if (rel.length === proj.length) return rel;
+  const all = [
+    ...forgottenForScope(personal, projectId, "relationship"),
+    ...forgottenForScope(personal, null, "relationship"),
+    ...forgottenForScope(personal, projectId),
+  ];
   const seen = new Set<string>(), out: ForgottenTermEntry[] = [];
-  for (const t of [...rel, ...proj]) {
+  for (const t of all) {
     const k = `${t.normalized || t.term.trim().toLowerCase()}`;
-    if (!seen.has(k)) { seen.add(k); out.push(t); }
+    if (k && !seen.has(k)) { seen.add(k); out.push(t); }
   }
   return out;
 }
@@ -347,8 +350,13 @@ export function parseBackstageVerdict(
   try { parsed = JSON.parse(stripJsonFence(trimmed)); } catch { return { ok: false, outcome: "failed", reason: "invalid_json" }; }
   if (!isRecord(parsed)) return { ok: false, outcome: "failed", reason: "invalid_json_object" };
   const rawOutcome = readNonEmptyString(parsed.outcome, 40);
-  const whyEvidence = scrubBackstageText(readNonEmptyString(parsed.whyEvidence, 600) ?? "基于幕后增量证据核验", opts.redact, 600);
-  const whyDelivery = scrubBackstageText(readNonEmptyString(parsed.whyDelivery, 600) ?? "按双轨防打扰策略裁决", opts.redact, 600);
+  const rawWhyEv = readNonEmptyString(parsed.whyEvidence, 600), rawWhyDeliv = readNonEmptyString(parsed.whyDelivery, 600);
+  const hitsForgotten = (s: string | undefined) => Boolean(s && opts.forgottenTerms.length && (findMatchingForgottenTerm(s, opts.forgottenTerms) || stripAllForgottenTermsFromMarkdown(s, opts.forgottenTerms).removedLines > 0));
+  if (rawOutcome !== "needs_evidence" && (hitsForgotten(rawWhyEv) || hitsForgotten(rawWhyDeliv))) {
+    return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
+  }
+  const whyEvidence = scrubBackstageText(rawWhyEv ?? "基于幕后增量证据核验", opts.redact, 600);
+  const whyDelivery = scrubBackstageText(rawWhyDeliv ?? "按双轨防打扰策略裁决", opts.redact, 600);
   if (rawOutcome === "needs_evidence") {
     if (!opts.allowEvidencePass) return { ok: false, outcome: "uncertain", reason: "needs_evidence_exhausted" };
     const qRec = asRecord(parsed.evidenceQuery);
@@ -373,6 +381,7 @@ export function parseBackstageVerdict(
     if (parsed.draftText.includes("[COORDINATOR_OK]") || isPrivateHealthEvidence({ summary: parsed.draftText })) {
       return { ok: false, outcome: "failed", reason: "unsafe_draft_content" };
     }
+    if (hitsForgotten(parsed.draftText)) return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
     const filtered = relationshipForModel(parsed.draftText, opts.forgottenTerms);
     if (findMatchingForgottenTerm(filtered, opts.forgottenTerms)) return { ok: false, outcome: "failed", reason: "forgotten_term_violation" };
     draftText = scrubBackstageText(filtered, opts.redact, MAX_DRAFT_CHARS);

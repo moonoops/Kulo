@@ -33,7 +33,7 @@ import { memberGrantKey } from "./workspace-binding.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS } from "./zero-tool-thinking.js";
 
 export {
-  buildBackstageSystemPrompt, formatBackstageDayKey, isPrivateHealthEvidence, loadBackstageVoiceContext, observeAssistantConnectorEpochs,
+  buildBackstageSystemPrompt, collectScopedForgottenTerms, formatBackstageDayKey, isPrivateHealthEvidence, loadBackstageVoiceContext, observeAssistantConnectorEpochs,
   sanitizeBackstageEvidenceItems, verifyBackstageSubscriptionGrant, type BackstageAuthInspection, type BackstageAuthorizedEvidenceRequest,
   type BackstageAuthorizedEvidenceResult, type BackstageDirectApiGrant, type BackstageEvidenceItem, type BackstageEvidenceQuery,
   type BackstageExecutionRoute, type BackstageSignalCoverage, type BackstageSubscriptionGrant, type BackstageUsedEvidenceSource,
@@ -210,7 +210,7 @@ export const revokeBackstageDirectApiInTx = (tx: Tx, opts?: { roleId?: "kulo" | 
 
 async function inspectBackstageInferenceAuthorizationWithStatus(
   host: BackstageReviewHost, budgetDoc?: Readonly<BackstageBudgetDurableState>, tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>,
-): Promise<{ auth: BackstageAuthInspection; ambientStatus?: P.AssistantBackgroundModelStatus }> {
+): Promise<{ auth: BackstageAuthInspection; mode: SubconsciousRuntimeMode; localOnly: boolean; ambientStatus?: P.AssistantBackgroundModelStatus }> {
   observeAssistantConnectorEpochs(host.harness);
   const [stateSnap, settingsSnap, liveBudget, liveTending, asstSnap, ambientStatus] = await Promise.all([
     host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(KuloSettingsDoc, BG),
@@ -220,15 +220,16 @@ async function inspectBackstageInferenceAuthorizationWithStatus(
     typeof host.ambient.status === "function" ? host.ambient.status().catch(() => undefined) : Promise.resolve(undefined),
   ]);
   if (asstSnap) observeAssistantConnectorEpochs(host.harness, asstSnap);
+  const mode: SubconsciousRuntimeMode = liveTending?.mode === "active" ? "active" : "shadow", localOnly = liveBudget?.localOnly === true;
   const evaluated = evaluateBackstageAuthFromDocs(host, { stateSnap, settingsSnap, liveBudget, liveTending, asstSnap }, ambientStatus);
   if (evaluated.directCheck && typeof host.ambient.requireDirect === "function") {
     try { await host.ambient.requireDirect(evaluated.directCheck.provider, evaluated.directCheck.model); }
     catch (err) {
       const code = asRecord(err)?.code;
-      return { auth: { authorized: false, errorCode: typeof code === "string" ? code : "assistant_model_unavailable", message: err instanceof Error ? err.message : "模型不可用" }, ambientStatus };
+      return { auth: { authorized: false, errorCode: typeof code === "string" ? code : "assistant_model_unavailable", message: err instanceof Error ? err.message : "模型不可用" }, mode, localOnly, ambientStatus };
     }
   }
-  return { auth: evaluated.auth, ambientStatus };
+  return { auth: evaluated.auth, mode, localOnly, ambientStatus };
 }
 export async function inspectBackstageInferenceAuthorization(
   host: BackstageReviewHost, budgetDoc?: Readonly<BackstageBudgetDurableState>, tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>,
@@ -238,6 +239,19 @@ export async function inspectBackstageInferenceAuthorization(
 export async function isBackstageInferenceAuthorized(host: BackstageReviewHost, budgetDoc?: Readonly<BackstageBudgetDurableState>, tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>): Promise<boolean> {
   return (await inspectBackstageInferenceAuthorization(host, budgetDoc, tendingDoc)).authorized;
 }
+export interface BackstageWakePolicyInspection {
+  mode: SubconsciousRuntimeMode; localOnly: boolean; authorized: boolean; restrictiveBlock: boolean;
+  route?: BackstageExecutionRoute; errorCode?: string; reason?: string; message?: string;
+}
+export async function inspectBackstageWakePolicy(
+  host: BackstageReviewHost, budgetDoc?: Readonly<BackstageBudgetDurableState>, tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>,
+): Promise<BackstageWakePolicyInspection> {
+  const { auth, mode, localOnly } = await inspectBackstageInferenceAuthorizationWithStatus(host, budgetDoc, tendingDoc);
+  const restrictiveBlock = (mode === "active" && !auth.authorized) || localOnly;
+  const reason = !auth.authorized ? auth.errorCode : (localOnly ? "backstage_local_only" : undefined);
+  return compact({ mode, localOnly, authorized: auth.authorized, restrictiveBlock, route: auth.route, errorCode: auth.errorCode, reason, message: auth.message });
+}
+export const inspectBackstageWakeRestriction = inspectBackstageWakePolicy;
 
 interface AuthoritySnapshot { ok: boolean; reason?: string; authEpoch: string; observedEpoch?: string; conversationId: number; topicId: string; connectorWasActive?: boolean; goalGeneration?: number; goalAuthEpoch?: string }
 
@@ -289,7 +303,6 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   observeAssistantConnectorEpochs(host.harness);
   const redact = host.redact ?? ((s: string) => s), evalNow = () => host.now?.() ?? Date.now();
   const occurredAt = input.occurredAt ?? input.now, topicId = input.topicId?.trim() || "root", sourceApp = input.sourceApp?.trim() || "";
-  const expectedScope = input.projectId ? `project:${input.projectId}` : `topic:${topicId}`;
   const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: input.matchedRules?.length ?? 0, isCritical: input.isCritical, requested: input.requested });
   const baseOwed: ProactiveDeliveryStatus = input.preExistingOwed || track === "requested" ? "owed" : "none";
   let llmCalls = 0, usedEvidencePass = false;
@@ -310,9 +323,11 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     host.harness.snapshot(ProactiveDeliveryDoc, BG), host.harness.snapshot(WorkHandoffDoc, BG),
   ]);
   if (asstSnap0) observeAssistantConnectorEpochs(host.harness, asstSnap0);
-  const initialTerms = collectScopedForgottenTerms(personalSnap0, input.projectId), initialTermNorms = new Set(initialTerms.map((t) => t.normalized || t.term.trim().toLowerCase()));
+  const effProjectId = input.projectId !== undefined ? input.projectId : (stateSnap0?.topics?.[topicId]?.projectId ?? null);
+  const expectedScope = effProjectId ? `project:${effProjectId}` : `topic:${topicId}`;
+  const initialTerms = collectScopedForgottenTerms(personalSnap0, effProjectId), initialTermNorms = new Set(initialTerms.map((t) => t.normalized || t.term.trim().toLowerCase()));
   const nonHealthEvents = (input.events ?? []).filter((ev) => Boolean(ev && !isPrivateHealthEvidence(ev)));
-  const rawBoundEvents = nonHealthEvents.filter((ev) => isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: asstSnap0, stateDoc: stateSnap0, topicId, projectId: input.projectId, requireActive: false })).map((ev) => {
+  const rawBoundEvents = nonHealthEvents.filter((ev) => isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: asstSnap0, stateDoc: stateSnap0, topicId, projectId: effProjectId, requireActive: false })).map((ev) => {
     const effSrc = resolveEvidenceSourceApp(ev.sourceApp, ev.accountId);
     return compact({ ...ev, sourceApp: effSrc || undefined, scope: ev.scope ?? expectedScope, authEpoch: ev.authEpoch ?? (isExternalEvidenceSource(effSrc) ? computeProactiveAuthEpoch(asstSnap0, stateSnap0, topicId, effSrc) : undefined), observedEpoch: ev.observedEpoch ?? (isExternalEvidenceSource(effSrc) ? getObservedConnectorEpoch(host.harness, asstSnap0, effSrc) : undefined) });
   });
@@ -418,7 +433,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   if (!preAdmit.allowed) return fin("blocked", "record", baseOwed, "unrequested_daily_cap_reached", `今日自发幕后判断已达上限 (${preAdmit.cap}/${preAdmit.cap})`, { outcomeReason: "unrequested_daily_cap_reached", retryable: false });
   activeLeaseToken = preAdmit.leaseToken;
 
-  let voice = await loadBackstageVoiceContext(host, input.projectId);
+  let voice = await loadBackstageVoiceContext(host, effProjectId);
   let verifiedSupplementary: BackstageEvidenceItem[] = [];
 
   const collectHostConnectorMap = async (suppItems: readonly BackstageEvidenceItem[]) => {
@@ -438,13 +453,13 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     const liveStage = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1, undefined, hostConnMap);
     if (!liveStage.ok) throw new BackstageBeforeSendAbort("cancelled", liveStage.reason ?? "authority_revoked");
     const [lAsst, lState, lPersonal, lDeliv] = await Promise.all([host.harness.snapshot(AssistantDoc, BG), host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(PersonalityDoc, BG), host.harness.snapshot(ProactiveDeliveryDoc, BG)]);
-    const liveTerms = collectScopedForgottenTerms(lPersonal, input.projectId);
+    const liveTerms = collectScopedForgottenTerms(lPersonal, effProjectId);
     for (const ev of rawBoundEvents) {
-      if (!isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: lAsst, stateDoc: lState, topicId, projectId: input.projectId, requireActive: Boolean(input.requireConnectorActive || isAssistantAppActive(asstSnap0, ev.sourceApp ?? "")), hostConnMap })) throw new BackstageBeforeSendAbort("cancelled", "event_source_revoked");
+      if (!isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: lAsst, stateDoc: lState, topicId, projectId: effProjectId, requireActive: Boolean(input.requireConnectorActive || isAssistantAppActive(asstSnap0, ev.sourceApp ?? "")), hostConnMap })) throw new BackstageBeforeSendAbort("cancelled", "event_source_revoked");
       if (hasForgottenHitInEvidence(ev, liveTerms)) throw new BackstageBeforeSendAbort("cancelled", "forgotten_term_revoked");
     }
     for (const it of suppItems) {
-      if (!isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: lAsst, stateDoc: lState, topicId, projectId: input.projectId, requireActive: true, hostConnMap })) throw new BackstageBeforeSendAbort("cancelled", "evidence_source_revoked");
+      if (!isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: lAsst, stateDoc: lState, topicId, projectId: effProjectId, requireActive: true, hostConnMap })) throw new BackstageBeforeSendAbort("cancelled", "evidence_source_revoked");
       if (hasForgottenHitInEvidence(it, liveTerms)) throw new BackstageBeforeSendAbort("cancelled", "forgotten_term_revoked");
     }
     const sitId = input.deliveryRecordKey ? lDeliv?.records?.[input.deliveryRecordKey]?.situationId : undefined, sit = sitId ? lAsst?.situations?.[sitId] : undefined;
@@ -456,7 +471,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
 
   const invokeOnce = async (allowEvidencePass: boolean, extraEvidence: readonly BackstageEvidenceItem[] = [], priorTexts: readonly (string | undefined)[] = []) => {
     if (input.signal?.aborted || (await host.isForegroundBusy?.())) throw Object.assign(new Error("Foreground preempted"), { name: "AbortError" });
-    voice = await loadBackstageVoiceContext(host, input.projectId);
+    voice = await loadBackstageVoiceContext(host, effProjectId);
     const { liveTerms } = await verifyLiveInputAuthorityAndTombstones(extraEvidence, priorTexts);
     voice = { ...voice, forgottenTerms: liveTerms };
     const liveCleanEvents = sanitizeBackstageEvidenceItems(rawBoundEvents, redact, MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_CHARS, liveTerms);
@@ -515,16 +530,16 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         const liveStage = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1, tx, wireConnMap);
         if (!liveStage.ok) return { ok: false as const, kind: "cancelled" as const, reason: liveStage.reason ?? "authority_revoked" };
         for (const ev of rawBoundEvents) {
-          if (!isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: input.projectId, requireActive: Boolean(input.requireConnectorActive || isAssistantAppActive(asstSnap0, ev.sourceApp ?? "")), hostConnMap: wireConnMap })) {
+          if (!isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: effProjectId, requireActive: Boolean(input.requireConnectorActive || isAssistantAppActive(asstSnap0, ev.sourceApp ?? "")), hostConnMap: wireConnMap })) {
             return { ok: false as const, kind: "cancelled" as const, reason: "event_source_revoked" };
           }
         }
         for (const it of extraEvidence) {
-          if (!isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: input.projectId, requireActive: true, hostConnMap: wireConnMap })) {
+          if (!isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: effProjectId, requireActive: true, hostConnMap: wireConnMap })) {
             return { ok: false as const, kind: "cancelled" as const, reason: "evidence_source_revoked" };
           }
         }
-        const txTerms = collectScopedForgottenTerms(txPersonal, input.projectId);
+        const txTerms = collectScopedForgottenTerms(txPersonal, effProjectId);
         if (txTerms.length > 0) {
           const sitId = input.deliveryRecordKey ? txDeliv.records?.[input.deliveryRecordKey]?.situationId : undefined, sit = sitId ? txAsst.situations?.[sitId] : undefined;
           const inputHit = rawBoundEvents.some((ev) => hasForgottenHitInEvidence(ev, txTerms))
@@ -615,7 +630,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     const preEvObsEpochAtStart = snapshotObservedConnectorEpochs(host.harness, preEvAsst);
     let fetched: BackstageAuthorizedEvidenceResult;
     try {
-      fetched = await host.fetchAuthorizedEvidence({ query: verdict.query, topicId, conversationId: stage1.conversationId, projectId: input.projectId ?? null, sourceApp, authEpoch: stage1.authEpoch, maxItems: MAX_EVIDENCE_ITEMS, maxChars: MAX_EVIDENCE_CHARS });
+      fetched = await host.fetchAuthorizedEvidence({ query: verdict.query, topicId, conversationId: stage1.conversationId, projectId: effProjectId ?? null, sourceApp, authEpoch: stage1.authEpoch, maxItems: MAX_EVIDENCE_ITEMS, maxChars: MAX_EVIDENCE_CHARS });
     } catch { return settleFailure("uncertain", "evidence_fetch_failed"); }
     usedEvidencePass = true;
     if (!fetched.authorized) return settleBlockedTask(verdict.whyEvidence, fetched.reason ?? "补证超出授权范围", fetched.reason ?? "evidence_query_unauthorized");
@@ -626,7 +641,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     const [postEvAsst, postEvState, postEvPersonal] = await Promise.all([host.harness.snapshot(AssistantDoc, BG), host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(PersonalityDoc, BG)]);
     if (postEvAsst) observeAssistantConnectorEpochs(host.harness, postEvAsst);
     const postEvObsEpoch = snapshotObservedConnectorEpochs(host.harness, postEvAsst);
-    const liveTerms = collectScopedForgottenTerms(postEvPersonal, input.projectId);
+    const liveTerms = collectScopedForgottenTerms(postEvPersonal, effProjectId);
     const addedMidFlightTerms = liveTerms.filter((t) => !initialTermNorms.has(t.normalized || t.term.trim().toLowerCase()));
     voice = { ...voice, forgottenTerms: liveTerms };
     const hostConnMap = new Map<string, boolean>();
@@ -637,7 +652,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
       for (const src of candidateSrcs) hostConnMap.set(src, Boolean(await host.isConnectorEnabled(src)));
     }
     const checked = verifyFetchedSupplementaryItems({
-      items: fetched.items, querySourceApps: verdict.query.sourceApps, expectedScope, topicId, projectId: input.projectId,
+      items: fetched.items, querySourceApps: verdict.query.sourceApps, expectedScope, topicId, projectId: effProjectId,
       harness: host.harness, preAsst: preEvAsst, preState: preEvState, preObsOf: preEvObsEpochAtStart,
       postAsst: postEvAsst, postState: postEvState, postObsOf: postEvObsEpoch, hostConnMap, liveTerms, addedMidFlightTerms,
     });
@@ -711,18 +726,18 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         usedEvidenceEventIds: usedEvidenceEventIds.length ? usedEvidenceEventIds : undefined,
       });
     }
-    const txTerms = collectScopedForgottenTerms(txPersonal, input.projectId);
-
-    const rawEventRevoked = rawBoundEvents.some((ev) => !isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: input.projectId, requireActive: Boolean(input.requireConnectorActive), hostConnMap: preCommitConnMap }) || hasForgottenHitInEvidence(ev, txTerms));
-    const candTextTombstoned = [input.title, input.summary, input.sourceLabel].some((f) => Boolean(f && findMatchingForgottenTerm(f, txTerms)));
-    if (rawEventRevoked || candTextTombstoned || verifiedSupplementary.some((it) => !isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: input.projectId, requireActive: true, hostConnMap: preCommitConnMap }) || hasForgottenHitInEvidence(it, txTerms))) {
+    const txTerms = collectScopedForgottenTerms(txPersonal, effProjectId);
+    const sitId = input.deliveryRecordKey ? deliveryDoc.records?.[input.deliveryRecordKey]?.situationId : undefined, sit = sitId ? txAsst.situations?.[sitId] : undefined;
+    const rawEventRevoked = rawBoundEvents.some((ev) => !isEvidenceItemSourceLive(ev, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: effProjectId, requireActive: Boolean(input.requireConnectorActive), hostConnMap: preCommitConnMap }) || hasForgottenHitInEvidence(ev, txTerms));
+    const candTextTombstoned = [input.title, input.summary, input.sourceLabel, sit?.title, sit?.sourceLabel, ...(input.matchedRules ?? []).flatMap((r) => [r.label, r.condition])].some((f) => Boolean(f && findMatchingForgottenTerm(f, txTerms)));
+    if (rawEventRevoked || candTextTombstoned || verifiedSupplementary.some((it) => !isEvidenceItemSourceLive(it, { harness: host.harness, asstDoc: txAsst, stateDoc: txState, topicId, projectId: effProjectId, requireActive: true, hostConnMap: preCommitConnMap }) || hasForgottenHitInEvidence(it, txTerms))) {
       const cancelReason = rawEventRevoked || candTextTombstoned ? "forgotten_or_source_revoked_before_commit" : "supplementary_evidence_revoked_before_commit";
       saveTask(budgetDoc, { status: "settled", conversationId: stage3.conversationId, lastOutcome: "cancelled", lastDisposition: "record", outcomeReason: cancelReason, retryable: false, updatedAt: commitNow });
       budgetDoc.revision++;
       if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: cancelReason, now: commitNow });
       return fin("cancelled", "record", "none", "cancelled_before_commit", "来源或补证在落盘前撤权或命中遗忘墓碑，已废弃草稿", { leaseToken: activeLeaseToken, outcomeReason: cancelReason, retryable: false, discardedStaleResult: true });
     }
-    if (finalDraft && findMatchingForgottenTerm(finalDraft, txTerms)) {
+    if ([finalDraft, finalWhyDelivery, finalVerdict.whyEvidence].some((f) => Boolean(f && findMatchingForgottenTerm(f, txTerms)))) {
       const st: ProactiveDeliveryStatus = baseOwed === "owed" ? "owed" : "failed";
       saveTask(budgetDoc, { status: "retry_pending", conversationId: stage3.conversationId, lastOutcome: "failed", lastDisposition: "record", outcomeReason: "forgotten_term_violation", retryable: true, updatedAt: commitNow });
       budgetDoc.revision++;
@@ -740,7 +755,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     let deliveryStatus: ProactiveDeliveryStatus = prefDeferred ? "deferred" : finalDisposition === "deliver" ? "owed" : mustPreserveOwed ? (existingRec?.deliveryStatus === "deferred" ? "deferred" : "owed") : "none";
     if (finalDisposition === "attach_next" && !input.deferTaskSettleToCaller && (finalDraft || finalVerdict.whyEvidence)) {
       await enqueuePrivateAttachNextInTx(tx, {
-        conversationId: stage3.conversationId, topicId, projectScope: input.projectId ?? null,
+        conversationId: stage3.conversationId, topicId, projectScope: effProjectId ?? null,
         summary: finalDraft ?? scrubText(input.summary, redact, 600), why: finalWhyDelivery,
         sourceEventIds: usedEvidenceEventIds.length ? usedEvidenceEventIds : undefined, createdAt: commitNow,
       });

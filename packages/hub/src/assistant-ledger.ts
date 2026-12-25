@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -293,7 +294,11 @@ export class AssistantLedger {
   readonly #rawTtlMs?: number;
   readonly #queue = new SerialQueue();
   readonly #deletions = new SerialQueue();
+  readonly #inBarrier = new AsyncLocalStorage<boolean>();
+  readonly #barrierWaiters: Array<{ kind: "read" | "write"; wake: () => void }> = [];
   readonly #snapshots: HaSnapshotArchive;
+  #activeBarriers = 0;
+  #activeWriter = false;
   #closed = false;
   #onWrite?: () => void;
   #onEventsDeleted?: DeletionHook;
@@ -340,6 +345,37 @@ export class AssistantLedger {
       return out;
     });
   }
+  #pumpBarrier() {
+    if (this.#activeWriter) return;
+    while (this.#barrierWaiters.length > 0) {
+      const head = this.#barrierWaiters[0]!;
+      if (head.kind === "write") {
+        if (this.#activeBarriers > 0) return;
+        this.#barrierWaiters.shift();
+        this.#activeWriter = true;
+        head.wake();
+        return;
+      }
+      this.#barrierWaiters.shift();
+      this.#activeBarriers++;
+      head.wake();
+    }
+  }
+  async #withWriteBarrier<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#closed) throw new Error("Assistant ledger is closed");
+    if (!this.#activeWriter && this.#activeBarriers === 0 && this.#barrierWaiters.length === 0) this.#activeWriter = true;
+    else await new Promise<void>((resolve) => { this.#barrierWaiters.push({ kind: "write", wake: resolve }); });
+    try { return await fn(); }
+    finally { this.#activeWriter = false; this.#pumpBarrier(); }
+  }
+  async withVerificationBarrier<T>(fn: () => T | Promise<T>): Promise<T> {
+    if (this.#closed) throw new Error("Assistant ledger is closed");
+    const nested = Boolean(this.#inBarrier.getStore());
+    if (nested || (!this.#activeWriter && this.#barrierWaiters.length === 0)) this.#activeBarriers++;
+    else await new Promise<void>((resolve) => { this.#barrierWaiters.push({ kind: "read", wake: resolve }); });
+    try { return await (nested ? fn() : this.#inBarrier.run(true, () => fn())); }
+    finally { if (--this.#activeBarriers === 0) this.#pumpBarrier(); }
+  }
   backupTo(destPath: string): Promise<boolean> {
     return this.#run(async () => (this.#exists() ? (await this.#sqlite.backupTo(destPath, { rate: 256 }), true) : false));
   }
@@ -369,7 +405,8 @@ export class AssistantLedger {
 
   async ingestBatch(envId: string, batch: ConnectorEventBatch, redact: (v: string) => string, now = Date.now()) {
     const withdrawn = new Set<string>(), imported = new Map<string, string>();
-    const outcome = await this.#run(() => {
+    const runIngest = <T>(fn: () => T) => (batch.events.some((e) => Boolean(e.messageMeta?.deleted)) ? this.#withWriteBarrier(() => this.#run(fn)) : this.#run(fn));
+    const outcome = await runIngest(() => {
       const { streamId, sourceEpoch, driverId, batchId } = batch, inserted: StoredAssistantEvent[] = [];
       const clip = (v: string | undefined, n: number) => (v !== undefined ? redact(v).slice(0, n) : undefined);
       let deduplicatedCount = 0;
@@ -774,7 +811,7 @@ export class AssistantLedger {
   hasAnyRecords() { return this.#run(() => this.#exists() && Boolean(this.#get("SELECT 1 FROM digests LIMIT 1"))); }
   async deleteEvents(eventIds: readonly string[]) {
     if (!eventIds.length) return 0;
-    const erased = await this.#write(() => this.#sqlite.transaction(() => {
+    const erased = await this.#withWriteBarrier(() => this.#write(() => this.#sqlite.transaction(() => {
       const rows = this.#all("SELECT id,snapshot_ref FROM events WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL", JSON.stringify(eventIds));
       const ids = rows.map((e) => String(e.id));
       if (!ids.length) return ids;
@@ -788,14 +825,14 @@ export class AssistantLedger {
         message_meta_json=NULL,sorter_pending=0,pending_rules_json=NULL,deleted_at=? WHERE id IN (SELECT value FROM json_each(?))`, Date.now(), keys);
       for (const row of rows) this.#queueDeletion(String(row.id), row.snapshot_ref);
       return ids;
-    }));
+    })));
     await this.flushDeletedEvents();
     return erased.length;
   }
   async pruneExpiredBodies(now = Date.now()) {
     const ttl = this.#rawTtlMs;
     if (ttl === undefined) return 0;
-    const expired = await this.#run(() => {
+    const expired = await this.#withWriteBarrier(() => this.#run(() => {
       if (!this.#exists()) return [];
       const ids = this.#sqlite.transaction(() => {
         const where = "body_pruned_at IS NULL AND deleted_at IS NULL AND received_at<?";
@@ -807,7 +844,7 @@ export class AssistantLedger {
       });
       if (ids.length) this.#onWrite?.();
       return ids;
-    });
+    }));
     if (expired.length) await this.flushDeletedEvents();
     return expired.length;
   }
