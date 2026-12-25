@@ -14,13 +14,15 @@ import {
 import { isActiveRootConversation, type KuloDurableState } from "./state.js";
 import {
   assertCallerAuthorizedForReferencedTicketsInDocs, cleanContinuityRefs, cloneContinuity,
-  continuityUid, isCommitmentOwed, MAX_CHECKPOINTS_PER_GOAL, normalizeContinuityTicketId,
-  pruneContinuityTerminalMap, purgePendingWakesForCheckBackInMap, reqContinuityText,
+  continuityUid, evaluateClaimedCheckBackDispatchFailureInDocs, isCommitmentOwed,
+  MAX_CHECKPOINTS_PER_GOAL, normalizeContinuityTicketId, pruneContinuityTerminalMap,
+  purgePendingWakesForCheckBackInMap, reqContinuityText, resolveEffectiveGoalOwnerTopicInState,
   resolveValidContinuityTopic, validateGoalCheckpoint, verifySettledTicketAuthorityForCheckBackInDocs,
   type CheckBackClaimant, type CheckBackPendingExecution, type CheckBackRecord,
   type ClaimCheckBackResult, type CreateGoalInput, type DecisionBasisRecord, type GoalRecord,
   type GoalStatus, type RecordDecisionBasisInput, type RecordWorkCommitmentInput,
-  type ScheduleCheckBackInput, type WorkCommitmentRecord, type WorkContinuityDurableState,
+  type ScheduleCheckBackInput, type VerifyClaimedCheckBackResult, type WorkCommitmentRecord,
+  type WorkContinuityDurableState,
 } from "./work-continuity-helpers.js";
 
 export { computeQuietHoursEndAfter, evaluateEffectiveQuietWindow, isWithinQuietHours };
@@ -219,16 +221,17 @@ export function createGoalInDoc(
   });
   const generation = Math.max(doc.goalGenerationHighWater![id] ?? 0, 0) + 1;
   doc.goalGenerationHighWater![id] = generation;
+  const supervisors = cleanContinuityRefs(input.supervisors);
   const checkpoints = (input.checkpoints ?? []).map((cp) => validateGoalCheckpoint({ ...cp, at: cp.at ?? now })).slice(-MAX_CHECKPOINTS_PER_GOAL);
   const authEpoch = input.authEpoch?.trim() || computeWorkTargetAuthEpoch(stateDoc, asstDoc, {
-    targetKey: `goal:${id}`, topicId, projectId: input.projectId, ownerId: owner, generation,
+    targetKey: `goal:${id}`, topicId, projectId: input.projectId, ownerId: owner, supervisors, generation,
   });
   const ticketRunEpoch = input.ticketRunEpoch ?? checkedTickets.primaryTicketRunEpoch;
   const record = compact({
     id, topicId, conversationId: input.conversationId, ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     ticketId: checkedTickets.primaryTicketId, ticketRunEpoch,
     userWords: reqContinuityText(input.userWords, "userWords", 4_000), assistantDistillation: reqContinuityText(input.assistantDistillation, "assistantDistillation", 2_000),
-    owner, supervisors: cleanContinuityRefs(input.supervisors),
+    owner, supervisors,
     acceptanceCriteria: (input.acceptanceCriteria ?? []).map((c) => ({
       id: reqContinuityText(c.id, "criterion.id", 128), description: reqContinuityText(c.description, "criterion.description", 500), required: Boolean(c.required),
     })),
@@ -357,42 +360,69 @@ export function scheduleCheckBackInDoc(
   }
   if (typeof input.dueAt !== "number" || !Number.isFinite(input.dueAt) || input.dueAt <= 0) throw planError("请选择有效的复查时间。");
   const goalId = reqContinuityText(input.goalId, "goalId", 128), parentGoal = doc.goals[goalId];
-  const topicId = reqContinuityText(input.topicId, "topicId", 128);
+  const rawTopicId = reqContinuityText(input.topicId, "topicId", 128);
+  const ownerTarget = parentGoal && opts?.stateDoc
+    ? resolveEffectiveGoalOwnerTopicInState(opts.stateDoc, parentGoal, opts.grants)
+    : undefined;
+  const rerouteToCurrentOwner = Boolean(
+    parentGoal && ownerTarget && ownerTarget.topicId !== rawTopicId && (
+      (ownerTarget.ownerId !== "kulo" && rawTopicId === "root")
+      || (rawTopicId === parentGoal.topicId && ownerTarget.topicId !== parentGoal.topicId)
+    ),
+  );
+  const topicId = rerouteToCurrentOwner && ownerTarget ? ownerTarget.topicId : rawTopicId;
+  const conversationId = rerouteToCurrentOwner && ownerTarget ? ownerTarget.conversationId : input.conversationId;
+  const rawDeliveryTarget = reqContinuityText(input.deliveryTarget, "deliveryTarget", 256);
+  const deliveryTarget = rerouteToCurrentOwner && rawDeliveryTarget === rawTopicId ? topicId : rawDeliveryTarget;
   const normTicketId = normalizeContinuityTicketId(input.ticketId);
+  const normGoalTid = normalizeContinuityTicketId(parentGoal?.ticketId);
+  const sameAsGoalTicket = Boolean(normGoalTid && (!normTicketId || normTicketId === normGoalTid));
+  if (sameAsGoalTicket && input.ticketRunEpoch !== undefined && parentGoal?.ticketRunEpoch !== undefined
+      && input.ticketRunEpoch !== parentGoal.ticketRunEpoch) {
+    throw new KuloHttpError(409, "stale_ticket_epoch", "子复查任务不得改绑或绕过父目标冻结的工单执行代次（ticketRunEpoch）。");
+  }
   let ticketRunEpoch = input.ticketRunEpoch;
   if (opts?.stateDoc) {
-    const ownerId = parentGoal?.owner ?? "kulo";
+    const ownerId = ownerTarget?.ownerId ?? parentGoal?.owner ?? "kulo";
     const effectiveCaller: ScheduleCaller = opts.caller ?? {
-      ...resolveScheduleCallerFromState(opts.stateDoc, { conversationId: input.conversationId, topicId, isAutomaticTurn: false }),
-      callerId: ownerId, topicId: parentGoal?.topicId ?? topicId, isWorker: false, isAutomaticTurn: false,
+      ...resolveScheduleCallerFromState(opts.stateDoc, { conversationId, topicId, isAutomaticTurn: false }),
+      callerId: ownerId, topicId, isWorker: false, isAutomaticTurn: false,
     };
+    const combinedSignal = [
+      normTicketId && normGoalTid && normTicketId !== normGoalTid ? `ticket:${normGoalTid}` : "",
+      parentGoal?.monitoringSignal ?? "",
+    ].filter(Boolean).join(" ") || undefined;
     const checked = assertCallerAuthorizedForReferencedTicketsInDocs({
       stateDoc: opts.stateDoc, asstDoc: opts.asstDoc, grants: opts.grants, caller: effectiveCaller,
       fields: {
         ticketId: normTicketId ?? parentGoal?.ticketId,
-        monitoringSignal: parentGoal?.monitoringSignal,
-        deliveryTarget: input.deliveryTarget,
+        monitoringSignal: combinedSignal,
+        deliveryTarget,
         stopCondition: input.stopCondition,
       },
       requireKnownTicket: Boolean(opts.requireKnownTicket),
     });
-    if (ticketRunEpoch === undefined && normTicketId) {
-      ticketRunEpoch = opts.stateDoc.tickets?.[normTicketId]?.runEpoch ?? (normTicketId === parentGoal?.ticketId ? parentGoal.ticketRunEpoch : undefined);
-    } else if (ticketRunEpoch === undefined && !normTicketId && checked.primaryTicketRunEpoch !== undefined) {
-      ticketRunEpoch = checked.primaryTicketRunEpoch;
+    if (ticketRunEpoch === undefined) {
+      if (sameAsGoalTicket && parentGoal?.ticketRunEpoch !== undefined) {
+        ticketRunEpoch = parentGoal.ticketRunEpoch;
+      } else if (normTicketId) {
+        ticketRunEpoch = opts.stateDoc.tickets?.[normTicketId]?.runEpoch;
+      } else if (checked.primaryTicketRunEpoch !== undefined) {
+        ticketRunEpoch = checked.primaryTicketRunEpoch;
+      }
     }
-  } else if (ticketRunEpoch === undefined && normTicketId && normTicketId === parentGoal?.ticketId) {
-    ticketRunEpoch = parentGoal.ticketRunEpoch;
+  } else if (ticketRunEpoch === undefined && sameAsGoalTicket) {
+    ticketRunEpoch = parentGoal?.ticketRunEpoch;
   }
   const generation = (doc.checkBackSeq ?? 0) + 1;
   doc.checkBackSeq = generation;
   const record: CheckBackRecord = compact({
     id, goalId, ticketId: normTicketId, ticketRunEpoch, topicId,
-    conversationId: input.conversationId, title: reqContinuityText(input.title, "title", 200),
+    conversationId, title: reqContinuityText(input.title, "title", 200),
     revision: 1, generation,
     goalGeneration: parentGoal?.generation, goalAuthEpoch: parentGoal?.authEpoch,
     dueAt: input.dueAt, stopCondition: reqContinuityText(input.stopCondition, "stopCondition", 500),
-    deliveryTarget: reqContinuityText(input.deliveryTarget, "deliveryTarget", 256), status: "pending" as const, createdAt: now, updatedAt: now,
+    deliveryTarget, status: "pending" as const, createdAt: now, updatedAt: now,
   });
   doc.checkBacks[id] = record; doc.revision++;
   pruneContinuityTerminalMap(doc.checkBacks, (cb) => cb.status === "completed" || cb.status === "cancelled");
@@ -501,6 +531,25 @@ export interface ClaimCheckBackInput {
   pendingWakes?: PendingWakesMutableMap;
 }
 
+function cancelStaleCheckBackInDoc(
+  doc: WorkContinuityDurableState,
+  cb: CheckBackRecord,
+  outcome: string | undefined,
+  now: number,
+  pendingWakes?: PendingWakesMutableMap,
+): void {
+  cb.status = "cancelled";
+  if (outcome) cb.lastOutcome = outcome;
+  delete cb.pauseReason;
+  delete cb.pausedUntil;
+  delete cb.pendingExecution;
+  advanceCheckBackGenerationInDoc(doc, cb);
+  purgePendingWakesForCheckBackInMap(pendingWakes, cb.id);
+  cb.revision++;
+  cb.updatedAt = now;
+  doc.revision++;
+}
+
 export function claimCheckBackInDoc(
   doc: WorkContinuityDurableState,
   stateDoc: Readonly<KuloDurableState>,
@@ -513,18 +562,13 @@ export function claimCheckBackInDoc(
   const topicInvalid = Boolean(topic && (topic.deletedAt !== undefined || topic.archivedFromRoot || topic.archived || Number(topic.conversationId) !== cb.conversationId));
   if (parentGoal?.status === "cancelled" || topicInvalid) {
     if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
-      cb.status = "cancelled"; delete cb.pendingExecution; advanceCheckBackGenerationInDoc(doc, cb);
-      purgePendingWakesForCheckBackInMap(input.pendingWakes, cb.id);
-      cb.revision++; cb.updatedAt = input.now; doc.revision++;
+      cancelStaleCheckBackInDoc(doc, cb, undefined, input.now, input.pendingWakes);
     }
     return { claimed: false, reason: "cancelled", record: cloneContinuity(cb) };
   }
   if (parentGoal && ((cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch))) {
     if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
-      cb.status = "cancelled"; cb.lastOutcome = "stale_goal_generation"; delete cb.pendingExecution;
-      advanceCheckBackGenerationInDoc(doc, cb);
-      purgePendingWakesForCheckBackInMap(input.pendingWakes, cb.id);
-      cb.revision++; cb.updatedAt = input.now; doc.revision++;
+      cancelStaleCheckBackInDoc(doc, cb, "stale_goal_generation", input.now, input.pendingWakes);
     }
     return { claimed: false, reason: "stale_generation", record: cloneContinuity(cb) };
   }
@@ -534,6 +578,16 @@ export function claimCheckBackInDoc(
       receiptTicketId: input.receiptTicketId, receiptRunEpoch: input.receiptRunEpoch,
     });
     if (!tkAuth.ok) return { claimed: false, reason: tkAuth.reason, record: cloneContinuity(cb) };
+  } else {
+    const tkAuth = verifySettledTicketAuthorityForCheckBackInDocs({
+      stateDoc, asstDoc: input.asstDoc, grants: input.grants, cb, parentGoal,
+    });
+    if (!tkAuth.ok) {
+      if (cb.status === "pending" || cb.status === "paused" || cb.status === "claimed") {
+        cancelStaleCheckBackInDoc(doc, cb, "stale_ticket_authority", input.now, input.pendingWakes);
+      }
+      return { claimed: false, reason: tkAuth.reason, record: cloneContinuity(cb) };
+    }
   }
   if (cb.status === "pending" && input.claimant === "timer" && cb.dueAt > input.now) {
     return { claimed: false, reason: "not_yet_due", record: cloneContinuity(cb) };
@@ -567,6 +621,42 @@ export function claimCheckBackInDoc(
   return { claimed: false, reason: "stale_generation", record: cloneContinuity(cb) };
 }
 
+export function verifyClaimedCheckBackBeforeDispatchInDocs(
+  doc: WorkContinuityDurableState,
+  stateDoc: Readonly<KuloDurableState>,
+  asstDoc: Readonly<AssistantDurableState> | undefined,
+  grants: Readonly<Record<string, WorkAuthorityGrant>> | undefined,
+  input: { id: string; expectedGeneration: number; now: number; pendingWakes?: PendingWakesMutableMap },
+): VerifyClaimedCheckBackResult {
+  ensureWorkContinuityState(doc);
+  const cb = doc.checkBacks[input.id];
+  if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) {
+    return { ok: false, reason: "not_claimed", invalidated: false };
+  }
+  if (cb.pendingExecution && cb.pendingExecution.claimedGeneration !== input.expectedGeneration) {
+    return { ok: false, reason: "not_claimed", invalidated: false };
+  }
+  const fail = evaluateClaimedCheckBackDispatchFailureInDocs({
+    cb, parentGoal: doc.goals[cb.goalId], stateDoc, asstDoc, grants,
+  });
+  if (fail) {
+    cancelStaleCheckBackInDoc(doc, cb, fail.outcome, input.now, input.pendingWakes);
+    return { ok: false, reason: fail.reason, invalidated: true };
+  }
+  return { ok: true, record: cloneContinuity(cb) };
+}
+
+export function invalidateClaimedCheckBackInDoc(
+  doc: WorkContinuityDurableState,
+  input: { id: string; expectedGeneration: number; outcome: string; now: number; pendingWakes?: PendingWakesMutableMap },
+): CheckBackRecord | null {
+  ensureWorkContinuityState(doc);
+  const cb = doc.checkBacks[input.id];
+  if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) return null;
+  cancelStaleCheckBackInDoc(doc, cb, input.outcome, input.now, input.pendingWakes);
+  return cloneContinuity(cb);
+}
+
 export function completeCheckBackInDoc(
   doc: WorkContinuityDurableState,
   input: {
@@ -574,30 +664,39 @@ export function completeCheckBackInDoc(
     stateDoc?: Readonly<KuloDurableState>;
     asstDoc?: Readonly<AssistantDurableState>;
     grants?: Readonly<Record<string, WorkAuthorityGrant>>;
+    pendingWakes?: PendingWakesMutableMap;
   },
 ): CheckBackRecord | null {
   ensureWorkContinuityState(doc);
   const cb = doc.checkBacks[input.id], parentGoal = cb ? doc.goals[cb.goalId] : undefined;
   if (!cb || cb.status !== "claimed" || cb.generation !== input.expectedGeneration) return null;
   if (cb.pendingExecution && cb.pendingExecution.claimedGeneration !== input.expectedGeneration) return null;
+  const now = input.now ?? Date.now();
   if (parentGoal && (
     parentGoal.status === "cancelled"
     || (cb.goalGeneration !== undefined && cb.goalGeneration !== parentGoal.generation)
     || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== parentGoal.authEpoch)
-  )) return null;
+  )) {
+    cancelStaleCheckBackInDoc(doc, cb, parentGoal.status === "cancelled" ? "goal_cancelled" : "stale_goal_generation", now, input.pendingWakes);
+    return null;
+  }
   if (input.stateDoc) {
-    if (!resolveValidContinuityTopic(input.stateDoc, cb.topicId, cb.conversationId)) return null;
-    if ((cb.pendingExecution?.claimant ?? cb.claimedBy) === "receipt") {
-      const tkAuth = verifySettledTicketAuthorityForCheckBackInDocs({
-        stateDoc: input.stateDoc, asstDoc: input.asstDoc, grants: input.grants, cb, parentGoal,
-        receiptTicketId: cb.pendingExecution?.receiptTicketId,
-        receiptRunEpoch: cb.pendingExecution?.receiptRunEpoch,
-      });
-      if (!tkAuth.ok) return null;
+    if (!resolveValidContinuityTopic(input.stateDoc, cb.topicId, cb.conversationId)) {
+      cancelStaleCheckBackInDoc(doc, cb, "invalid_topic", now, input.pendingWakes);
+      return null;
+    }
+    const tkAuth = verifySettledTicketAuthorityForCheckBackInDocs({
+      stateDoc: input.stateDoc, asstDoc: input.asstDoc, grants: input.grants, cb, parentGoal,
+      receiptTicketId: cb.pendingExecution?.receiptTicketId,
+      receiptRunEpoch: cb.pendingExecution?.receiptRunEpoch,
+    });
+    if (!tkAuth.ok) {
+      cancelStaleCheckBackInDoc(doc, cb, "stale_ticket_authority", now, input.pendingWakes);
+      return null;
     }
   }
   delete cb.pendingExecution;
-  Object.assign(cb, { status: "completed" as const, lastOutcome: input.outcome?.trim() || "已完成单次复查", updatedAt: input.now ?? Date.now() });
+  Object.assign(cb, { status: "completed" as const, lastOutcome: input.outcome?.trim() || "已完成单次复查", updatedAt: now });
   cb.revision++; doc.revision++;
   return cloneContinuity(cb);
 }
@@ -611,11 +710,14 @@ export function recoverCheckBacksInDoc(
   for (const cb of Object.values(doc.checkBacks)) {
     const isCrashClaimed = cb.status === "claimed" && cb.pendingExecution !== undefined && cb.pendingExecution.claimedGeneration === cb.generation;
     if (cb.status !== "pending" && !isCrashClaimed) continue;
+    if (isCrashClaimed) {
+      interruptedClaimed.push(cloneContinuity(cb));
+      continue;
+    }
     const tp = stateDoc.topics?.[cb.topicId], g = doc.goals[cb.goalId];
     if (hasTopics && (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot || Number(tp.conversationId) !== cb.conversationId)) continue;
     if (g && (g.status === "cancelled" || (cb.goalGeneration !== undefined && cb.goalGeneration !== g.generation) || (cb.goalAuthEpoch !== undefined && cb.goalAuthEpoch !== g.authEpoch))) continue;
-    if (isCrashClaimed) interruptedClaimed.push(cloneContinuity(cb));
-    else (cb.dueAt <= now ? due : upcoming).push(cloneContinuity(cb));
+    (cb.dueAt <= now ? due : upcoming).push(cloneContinuity(cb));
   }
   due.sort((a, b) => a.dueAt - b.dueAt); upcoming.sort((a, b) => a.dueAt - b.dueAt);
   interruptedClaimed.sort((a, b) => (a.pendingExecution?.claimedAt ?? a.dueAt) - (b.pendingExecution?.claimedAt ?? b.dueAt));
@@ -702,9 +804,18 @@ export function authorizeScheduleCheckBackInDocs(
   const goal = cont.goals[input.goalId];
   if (!goal) throw new KuloHttpError(404, "goal_not_found", "关联目标（Goal）不存在。");
   if (goal.status === "cancelled") throw new KuloHttpError(409, "goal_cancelled", "关联目标已取消，无法预约复查。");
+  if (!canCallerMutateGoalInDocs(st, asst, grants, caller, goal, goal.topicId)) {
+    throw scheduleAuthorityDenied("当前会话未持有该目标的控制权（owner），无法预约单次复查。");
+  }
   const mapped = st.conversationToTopic?.[String(input.conversationId)] ?? (isActiveRootConversation(input.conversationId, st) ? "root" : "");
-  const topicId = input.topicId?.trim() || goal.topicId || mapped || caller.topicId;
-  if ((input.topicId && mapped && input.topicId !== mapped && input.topicId !== goal.topicId) || !canCallerMutateGoalInDocs(st, asst, grants, caller, goal, goal.topicId)) {
+  const ownerTarget = resolveEffectiveGoalOwnerTopicInState(st, goal, grants);
+  const rawExplicitTopic = input.topicId?.trim();
+  const effectiveExplicitTopic = rawExplicitTopic && ownerTarget.ownerId !== "kulo" && rawExplicitTopic === "root" && goal.topicId === "root"
+    ? ownerTarget.topicId
+    : rawExplicitTopic;
+  const topicId = effectiveExplicitTopic || ownerTarget.topicId || mapped || caller.topicId;
+  if (effectiveExplicitTopic && mapped && effectiveExplicitTopic !== mapped
+      && effectiveExplicitTopic !== goal.topicId && effectiveExplicitTopic !== ownerTarget.topicId) {
     throw scheduleAuthorityDenied("当前会话未持有该目标的控制权（owner），无法预约单次复查。");
   }
   if (topicId !== goal.topicId && !canControlScheduleTarget(st, caller, { topicId })) {
@@ -714,8 +825,10 @@ export function authorizeScheduleCheckBackInDocs(
     }, topicGrant).control;
     if (!okTopic) throw scheduleAuthorityDenied("当前会话无权在目标话题下预约单次复查。");
   }
+  const conversationId = st.topics?.[topicId]?.conversationId
+    ?? (topicId === ownerTarget.topicId ? ownerTarget.conversationId : (topicId === goal.topicId ? goal.conversationId : input.conversationId));
   return scheduleCheckBackInDoc(cont, {
-    ...input, topicId, conversationId: st.topics?.[topicId]?.conversationId ?? (topicId === goal.topicId ? goal.conversationId : input.conversationId),
+    ...input, topicId, conversationId,
   }, { stateDoc: st, asstDoc: asst, grants, caller, requireKnownTicket: true });
 }
 

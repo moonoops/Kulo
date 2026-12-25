@@ -6,7 +6,7 @@ import { AssistantDoc, ensureAssistantState, isAssistantAppActive, recordWatchRu
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  evaluateProactivePreferencesText, getObservedProactivePreferencesRevision, hasExplicitProactivePreferenceIntent,
+  evaluateProactivePreferencesText, hasExplicitProactivePreferenceIntent,
   IdentityFilesError, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles, type ProactivePreferenceCandidate,
   type ProactivePreferenceEvaluation,
 } from "./identity-files.js";
@@ -33,14 +33,17 @@ import {
   buildProactivePreferencesIdempotencyKeys, bumpProactivePreferencesRevisionInDoc,
   canCallerControlCheckBackInDocs, claimCheckBackInDoc, cloneContinuity as clone,
   completeCheckBackInDoc, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState,
-  isCommitmentOwed, notifyCheckBackScheduleChanged, recordDecisionBasisInDoc, recordWorkCommitmentInDoc,
-  recoverCheckBacksInDoc, reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc,
-  scheduleCheckBackInDoc, updateGoalStatusInDoc, WorkContinuityDoc,
+  invalidateClaimedCheckBackInDoc, isCommitmentOwed, notifyCheckBackScheduleChanged,
+  recordDecisionBasisInDoc, recordWorkCommitmentInDoc, recoverCheckBacksInDoc,
+  reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc,
+  scheduleCheckBackInDoc, updateGoalStatusInDoc, verifyClaimedCheckBackBeforeDispatchInDocs,
+  WorkContinuityDoc,
   type AuthorizedAgendaView, type CheckBackRecord, type CheckBackScheduleListener,
   type ClaimCheckBackInput, type ClaimCheckBackResult, type CreateGoalInput, type DecisionBasisRecord,
-  type GoalRecord, type GoalStatus, type PendingWakesMutableMap, type QueryAuthorizedAgendaOptions,
-  type RecordDecisionBasisInput, type RecordWorkCommitmentInput, type ScheduleCheckBackInput,
-  type WorkCommitmentRecord, type WorkCommitmentStatus,
+  type GoalRecord, type GoalStatus, type PendingWakesMutableMap, type ProactivePreferencesSavedReceipt,
+  type QueryAuthorizedAgendaOptions, type RecordDecisionBasisInput, type RecordWorkCommitmentInput,
+  type ScheduleCheckBackInput, type VerifyClaimedCheckBackResult, type WorkCommitmentRecord,
+  type WorkCommitmentStatus,
 } from "./work-continuity-doc.js";
 import { ensureWorkHandoffState, getWorkAuthorityGrantInTx, resolveProactivePreferencesTextInTx, WorkHandoffDoc } from "./work-handoff.js";
 export * from "./work-continuity-doc.js";
@@ -301,7 +304,7 @@ export async function mutateProactivePreferencesWithRevision(
   const { opDigest, idempKey, cmdKey } = buildProactivePreferencesIdempotencyKeys({
     userEntryId: uid, action: act, content: input.content, backupId: input.backupId, commandId: input.commandId,
   });
-  const expRev = input.expectedPreferencesRevision ?? input.expected.preferencesRevision ?? getObservedProactivePreferencesRevision(input.expected);
+  const expRev = input.expectedPreferencesRevision ?? input.expected.preferencesRevision;
 
   const lockHooks = {
     expectedPreferencesRevision: expRev,
@@ -311,6 +314,16 @@ export async function mutateProactivePreferencesWithRevision(
       identityFiles.syncProactivePreferencesRevisionFloor(authRev);
       if (cmdKey && snap?.proactivePreferencesCommandDigests?.[cmdKey] && snap.proactivePreferencesCommandDigests[cmdKey] !== opDigest) {
         throw new IdentityFilesError(409, "proactive_preferences_command_conflict", "同一幂等 commandId 不能用于不同的偏好修改内容。");
+      }
+      const existingReceipt = snap?.proactivePreferencesReceipts?.[idempKey]
+        ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : undefined);
+      if (existingReceipt) {
+        return {
+          shortCircuit: clone({
+            ...existingReceipt,
+            version: { ...existingReceipt.version, preferencesRevision: existingReceipt.proactivePreferencesRevision },
+          }),
+        };
       }
       const existingRev = snap?.proactivePreferencesCommands?.[idempKey] ?? (cmdKey ? snap?.proactivePreferencesCommands?.[cmdKey] : undefined);
       if (existingRev !== undefined) {
@@ -328,20 +341,37 @@ export async function mutateProactivePreferencesWithRevision(
         throw new IdentityFilesError(409, "identityConflict", "主动提醒偏好版本已发生变更（ABA 冲突），请重新读取后再保存。");
       }
     },
-    commitInLock: ({ unchanged, nextContent, proposedRevision }: { unchanged: boolean; nextContent: string; proposedRevision: number }) =>
+    commitInLock: ({
+      operation, unchanged, nextContent, nextVersion, backupId, proposedRevision, metadata,
+    }: {
+      operation: "save" | "rollback"; unchanged: boolean; nextContent: string;
+      nextVersion: IdentityVersion; backupId: string | null; proposedRevision: number;
+      metadata: IdentitySaved["metadata"];
+    }) =>
       harness.commit(async (tx) => {
         const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
         if (!unchanged && proposedRevision > (doc.proactivePreferencesRevision ?? 0) + 1) doc.proactivePreferencesRevision = proposedRevision - 1;
         const rev = unchanged ? Math.max(doc.proactivePreferencesRevision ?? 0, proposedRevision) : bumpProactivePreferencesRevisionInDoc(doc, nextContent);
+        const receipt: ProactivePreferencesSavedReceipt = {
+          file: PROACTIVE_PREFERENCES_FILE,
+          version: { directoryRevision: nextVersion.directoryRevision, sha256: nextVersion.sha256, preferencesRevision: rev },
+          backupId,
+          unchanged,
+          metadata,
+          proactivePreferencesRevision: rev,
+        };
         doc.proactivePreferencesCommands ??= {}; doc.proactivePreferencesCommands[idempKey] = rev;
+        doc.proactivePreferencesReceipts ??= {}; doc.proactivePreferencesReceipts[idempKey] = clone(receipt);
         if (cmdKey) {
           doc.proactivePreferencesCommands[cmdKey] = rev;
+          doc.proactivePreferencesReceipts[cmdKey] = clone(receipt);
           doc.proactivePreferencesCommandDigests ??= {}; doc.proactivePreferencesCommandDigests[cmdKey] = opDigest;
         }
         const keys = Object.keys(doc.proactivePreferencesCommands);
         if (keys.length > 256) {
           for (const k of keys.slice(0, keys.length - 256)) {
             delete doc.proactivePreferencesCommands[k];
+            delete doc.proactivePreferencesReceipts?.[k];
             delete doc.proactivePreferencesCommandDigests?.[k];
           }
         }
@@ -597,6 +627,28 @@ export const claimCheckBack = (
   ctx: Context = BG,
 ) => harness.commit((tx) => claimCheckBackInTx(tx, input), ctx);
 
+export async function verifyClaimedCheckBackBeforeDispatchInTx(
+  tx: Tx, input: { id: string; expectedGeneration: number; now: number },
+): Promise<VerifyClaimedCheckBackResult> {
+  const [cont, st, asst, handoff] = await Promise.all([
+    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
+  ]);
+  ensureWorkHandoffState(handoff);
+  return verifyClaimedCheckBackBeforeDispatchInDocs(cont, st, asst, handoff.grants, {
+    ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
+  });
+}
+
+export async function invalidateClaimedCheckBackInTx(
+  tx: Tx, input: { id: string; expectedGeneration: number; outcome: string; now: number },
+): Promise<CheckBackRecord | null> {
+  const [cont, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(WorkHandoffDoc)]);
+  ensureWorkHandoffState(handoff);
+  return invalidateClaimedCheckBackInDoc(cont, {
+    ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
+  });
+}
+
 export async function completeCheckBackInTx(
   tx: Tx, input: { id: string; expectedGeneration: number; outcome?: string; now?: number },
 ): Promise<CheckBackRecord | null> {
@@ -604,7 +656,10 @@ export async function completeCheckBackInTx(
     tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
   ]);
   ensureWorkHandoffState(handoff);
-  return completeCheckBackInDoc(cont, { ...input, stateDoc: st, asstDoc: asst, grants: handoff.grants });
+  return completeCheckBackInDoc(cont, {
+    ...input, stateDoc: st, asstDoc: asst, grants: handoff.grants,
+    pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
+  });
 }
 
 export const recoverCheckBacksInTx = async (tx: Tx, now: number): Promise<{ due: CheckBackRecord[]; upcoming: CheckBackRecord[]; interruptedClaimed: CheckBackRecord[] }> =>

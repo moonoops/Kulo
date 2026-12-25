@@ -703,17 +703,13 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       assistantDocSnapshot: (ctx = BG) => harness.snapshot(AssistantDoc, ctx),
       service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
       readProactivePreferences: async (projectId) => {
-        const [data, contSnap, terms] = await Promise.all([
-          identityFiles.read("proactive-preferences.md"),
-          harness.snapshot(WorkContinuityDoc, BG),
+        const [data, terms] = await Promise.all([
+          identityFiles.read("proactive-preferences.md", {
+            readRevisionFloor: async () => (await harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0,
+          }),
           personality.getForgottenTerms(projectId, "relationship"),
         ]);
-        const authPrefsRev = Math.max(
-          contSnap?.proactivePreferencesRevision ?? 0,
-          identityFiles.proactivePreferencesRevision,
-          data.version.preferencesRevision ?? 0,
-        );
-        identityFiles.syncProactivePreferencesRevisionFloor(authPrefsRev);
+        const authPrefsRev = data.version.preferencesRevision ?? 0;
         return {
           file: data.file,
           exists: data.exists,
@@ -733,6 +729,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
           version: saved.version,
           backupId: saved.backupId,
           unchanged: saved.unchanged,
+          metadata: saved.metadata,
           proactivePreferencesRevision: saved.proactivePreferencesRevision,
         };
       },

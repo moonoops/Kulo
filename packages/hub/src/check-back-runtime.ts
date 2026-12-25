@@ -1,13 +1,23 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
+import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  claimCheckBack, completeCheckBackInTx, normalizeContinuityTicketId, recoverCheckBacksInTx,
-  registerCheckBackScheduleListener, WorkContinuityDoc,
+  claimCheckBack, completeCheckBackInTx, invalidateClaimedCheckBackInTx,
+  normalizeContinuityTicketId, recoverCheckBacksInTx, registerCheckBackScheduleListener,
+  verifyClaimedCheckBackBeforeDispatchInTx, WorkContinuityDoc,
   type CheckBackClaimant, type CheckBackRecord,
 } from "./work-continuity.js";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function isPermanentCheckBackError(err: unknown): err is KuloHttpError {
+  if (err instanceof KuloHttpError) {
+    return err.status === 400 || err.status === 403 || err.status === 404 || err.status === 409;
+  }
+  const status = (err as { status?: unknown } | null)?.status;
+  return status === 400 || status === 403 || status === 404 || status === 409;
+}
 
 export interface CheckBackExecutionContext {
   record: CheckBackRecord;
@@ -105,23 +115,9 @@ export class CheckBackRuntime {
         this.#arm(record);
         return;
       }
-      void this.#track(this.#fireTimer(record.id, expectedGen));
+      void this.#track(this.#fireTimer(record.id, expectedGen).catch(() => false));
     }, delay);
     this.#timers.set(record.id, { generation: expectedGen, dueAt: record.dueAt, handle });
-  }
-
-  async #isStillClaimedCurrent(id: string, claimedGen: number, ctx: Context): Promise<CheckBackRecord | null> {
-    const snap = await this.#harness.snapshot(WorkContinuityDoc, ctx);
-    const live = snap?.checkBacks?.[id];
-    if (!live || live.status !== "claimed" || live.generation !== claimedGen) return null;
-    if (live.pendingExecution && live.pendingExecution.claimedGeneration !== claimedGen) return null;
-    const goal = snap?.goals?.[live.goalId];
-    if (goal && (
-      goal.status === "cancelled"
-      || (live.goalGeneration !== undefined && live.goalGeneration !== goal.generation)
-      || (live.goalAuthEpoch !== undefined && live.goalAuthEpoch !== goal.authEpoch)
-    )) return null;
-    return live;
   }
 
   async #runClaimed(
@@ -135,14 +131,32 @@ export class CheckBackRuntime {
     if (this.#executing.has(execKey) || this.#blocked()) return false;
     this.#executing.add(execKey);
     try {
-      const verified = await this.#isStillClaimedCurrent(record.id, claimedGen, ctx);
-      if (!verified || this.#blocked()) return false;
+      const pre = await this.#harness.commit((tx) => verifyClaimedCheckBackBeforeDispatchInTx(tx, {
+        id: record.id, expectedGeneration: claimedGen, now: this.#now(),
+      }), ctx);
+      if (!pre.ok || this.#blocked()) return false;
+      const verified = pre.record;
       const earlySettlement = resolvePersistedEarlySettlement(verified, effectiveClaimant, opts?.earlySettlement);
-      const res = await this.#exec({
-        record: verified, claimant: effectiveClaimant,
-        ...(opts?.recoveredFromCrash ? { recoveredFromCrash: true } : {}),
-        ...(earlySettlement ? { earlySettlement } : {}),
-      });
+      let res: Awaited<ReturnType<CheckBackRuntimeOptions["executeCheckBack"]>>;
+      try {
+        res = await this.#exec({
+          record: verified, claimant: effectiveClaimant,
+          ...(opts?.recoveredFromCrash ? { recoveredFromCrash: true } : {}),
+          ...(earlySettlement ? { earlySettlement } : {}),
+        });
+      } catch (err) {
+        if (!this.#closed && isPermanentCheckBackError(err)) {
+          const code = typeof err.code === "string" ? err.code : "";
+          const outcome = code === "stale_ticket_epoch" || code === "ticket_unauthorized"
+            ? "stale_ticket_authority"
+            : "authority_revoked";
+          await this.#harness.commit((tx) => invalidateClaimedCheckBackInTx(tx, {
+            id: record.id, expectedGeneration: claimedGen, outcome, now: this.#now(),
+          }), ctx).catch(() => null);
+          return false;
+        }
+        throw err;
+      }
       if (this.#closed) return false;
       const outcome = typeof res === "string" ? res : res?.outcome ?? earlySettlement?.summary;
       const completed = await this.#harness.commit((tx) => completeCheckBackInTx(tx, {
@@ -194,19 +208,27 @@ export class CheckBackRuntime {
     if (includeInterrupted) {
       for (const cb of interruptedClaimed) {
         if (this.#blocked()) break;
-        const effectiveClaimant = cb.pendingExecution?.claimant ?? cb.claimedBy ?? "timer";
-        const earlySettlement = resolvePersistedEarlySettlement(cb, effectiveClaimant);
-        const ok = await this.#runClaimed(cb, effectiveClaimant, {
-          recoveredFromCrash: true,
-          ...(earlySettlement ? { earlySettlement } : {}),
-        }, ctx);
-        if (ok) recoveredInterrupted += 1;
+        try {
+          const effectiveClaimant = cb.pendingExecution?.claimant ?? cb.claimedBy ?? "timer";
+          const earlySettlement = resolvePersistedEarlySettlement(cb, effectiveClaimant);
+          const ok = await this.#runClaimed(cb, effectiveClaimant, {
+            recoveredFromCrash: true,
+            ...(earlySettlement ? { earlySettlement } : {}),
+          }, ctx);
+          if (ok) recoveredInterrupted += 1;
+        } catch {
+          // Recoverable failure (e.g. external relay unavailable): preserve claimed record for retry without blocking startup.
+        }
       }
     }
     let executedDue = 0;
     for (const cb of due) {
       if (this.#blocked()) break;
-      if (await this.#fireTimer(cb.id, cb.generation, ctx)) executedDue += 1;
+      try {
+        if (await this.#fireTimer(cb.id, cb.generation, ctx)) executedDue += 1;
+      } catch {
+        // Isolate per-item failures so remaining due check-backs continue executing.
+      }
     }
     return { recoveredInterrupted, executedDue, armedUpcoming: this.#timers.size };
   }
