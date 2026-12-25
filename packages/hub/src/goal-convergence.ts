@@ -10,10 +10,10 @@ import {
   assertAuthorizedSource, assertWavePrerequisitesCompleted, BACKUP_RESTORE_PAUSE_REASON, buildHubWaveEvidenceVerifier,
   bumpEpochInMemory, computePersistedRecoveryCount, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
   GoalConvergenceDoc, hasPendingGoalExternalEffectInDoc, hasReconcileRequiredGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx,
-  isLiveGoalAuthValidInTx, isPlanBackupFrozen, isTicketBoundToAnotherStepInPlan, isTicketCompatibleWithStepSource,
+  isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isTicketBoundToAnotherStepInPlan, isTicketCompatibleWithStepSource,
   locateWaveAndStep, markAttemptHistoryOutcome, MAX_STEP_AUTO_RETRIES, measureRealGoalProgress, mkStepAttachment,
-  NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, NON_EFFECT_DELIVERY_ACTIONS, normConnectorFamily, parseContinuityTicketRef,
-  syncContinuityHighwaterAfterCommit, verifyExternalEffectInHub,
+  NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, parseContinuityTicketRef,
+  syncContinuityHighwaterAfterCommit, validateFrozenEffectExpectation, verifyExternalEffectInHub,
   type CircuitBreakerTriggerKind, type ExecutedGoalWaveStep, type ExternalEffectVerificationOutcome,
   type FreezableGoalRecord, type GoalWave, type GoalWavePlan, type GoalWaveStep, type GoalWaveStepStatus,
   type InFlightWaveStep, type ReservedGoalWaveStep, type StepRunnerOutput,
@@ -31,6 +31,7 @@ import { appendGoalCheckpointInDoc, assertGoalAuthorityCurrent, canAgentFollowOr
 import { WorkHandoffDoc } from "./work-handoff.js";
 import { assertAuthorizationCapableSource, computeDeliverableRevision, detectUntrustedDelegationInjection, evaluateWorkVerification, formatBoundEvidenceRef, isReservedBuiltinCriterionId, sanitizeUntrustedDeliverableText, verifyCustomCriterionEvidence, type RequiredVerificationCriterionInput, type VerificationContentSourceKind } from "./work-verification.js";
 
+export * from "./goal-convergence-effects.js";
 export * from "./goal-convergence-helpers.js";
 export * from "./goal-convergence-reconcile.js";
 
@@ -38,27 +39,6 @@ class PreRunnerDispatchAbortError extends Error {
   readonly isPreRunnerAbort = true;
   constructor(readonly causeErr: unknown) {
     super(causeErr instanceof Error ? causeErr.message : String(causeErr));
-  }
-}
-
-function validateFrozenEffectExpectation(
-  sources: readonly string[], expectedEffectKind?: string, expectedCanonicalTarget?: string,
-): void {
-  if (expectedEffectKind && NON_EFFECT_DELIVERY_ACTIONS.has(expectedEffectKind)) {
-    throw new KuloHttpError(400, "invalid_external_effect_expectation", `非外部副作用动作 '${expectedEffectKind}' 不可作为外部副作用预期类型。`);
-  }
-  const allowedFamilies = new Set(sources.map((s) => normConnectorFamily(s.split(":")[0])).filter(Boolean));
-  if (expectedEffectKind && allowedFamilies.size > 0) {
-    const kindFam = normConnectorFamily(expectedEffectKind.split(/[.:_/]/)[0]);
-    if (kindFam && kindFam !== "host" && kindFam !== "staged" && !allowedFamilies.has(kindFam)) {
-      throw new KuloHttpError(403, "unauthorized_source_expansion", `预期外部动作 '${expectedEffectKind}' 超出步骤授权信息源范围。`);
-    }
-  }
-  if (expectedCanonicalTarget && (expectedCanonicalTarget.includes(":") || expectedCanonicalTarget.includes("/")) && allowedFamilies.size > 0) {
-    const targetFam = normConnectorFamily(expectedCanonicalTarget.split(/[:/]/)[0]);
-    if (targetFam && targetFam !== "host" && targetFam !== "ticket" && !allowedFamilies.has(targetFam)) {
-      throw new KuloHttpError(403, "unauthorized_source_expansion", `预期外部目标 '${expectedCanonicalTarget}' 超出步骤授权信息源范围。`);
-    }
   }
 }
 
@@ -180,12 +160,16 @@ export interface ReserveGoalWaveStepInput {
 }
 
 export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStepInput): Promise<ReservedGoalWaveStep> {
-  const [{ doc, continuityDoc }, stateDoc, memDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(BuiltinMemoryDoc)]);
+  const [{ doc, continuityDoc }, stateDoc, asstDoc, memDoc] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(BuiltinMemoryDoc)]);
   const goal = continuityDoc.goals[input.goalId], plan = doc.plans[input.goalId], now = input.now ?? Date.now();
   if (!goal || !plan) throw new KuloHttpError(404, "wave_plan_not_found", "目标或波次计划不存在。");
   if (isPlanBackupFrozen(doc, plan, memDoc.unverifiedReplica, goal)) throw new KuloHttpError(409, "backup_restore_frozen", BACKUP_RESTORE_PAUSE_REASON);
   const { wave, step } = locateWaveAndStep(plan, input.waveId, input.stepId), stepKey = `${wave.id}:${step.id}`;
-  const extKey = input.externalEffectKey?.trim() || step.externalEffectKey;
+  const inExtKey = input.externalEffectKey?.trim() || undefined;
+  if (step.externalEffectKey && inExtKey && inExtKey !== step.externalEffectKey) {
+    throw new KuloHttpError(409, "external_effect_key_immutable", `步骤 '${step.id}' 已冻结外部副作用键 '${step.externalEffectKey}'，严禁覆盖为 '${inExtKey}'。`);
+  }
+  const extKey = step.externalEffectKey ?? inExtKey;
   if (extKey && doc.externalEffects[extKey]?.status === "in_flight") {
     throw new KuloHttpError(409, "external_effect_in_flight", `外部副作用 '${extKey}' 处于活跃预留执行中（reservation=${doc.externalEffects[extKey]!.reservationId}），严禁并发重复执行。`);
   }
@@ -213,7 +197,7 @@ export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStep
     if (step.ticketId && step.ticketId !== boundTid) throw new KuloHttpError(409, "step_ticket_rebind_forbidden", "禁止覆盖步骤已绑定的工单 ID。");
     if (isTicketBoundToAnotherStepInPlan(plan, boundTid, step.id, wave.id)) throw scheduleAuthorityDenied(`工单 '${boundTid}' 已绑定至计划内其他步骤，严禁跨步骤动态串单复用。`);
     const liveTk = stateDoc.tickets?.[boundTid];
-    if (!liveTk || !isTicketCompatibleWithStepSource(liveTk, step.activeSource, goal, plan, step.id, wave.id)) {
+    if (!liveTk || !isTicketCompatibleWithStepSource(liveTk, step.activeSource, goal, plan, step.id, wave.id, asstDoc)) {
       throw scheduleAuthorityDenied(`工单 '${boundTid}' 不存在或与当前步骤授权信息源 '${step.activeSource}' 不匹配。`);
     }
     const pinnedEpoch = plan.pinnedTicketRunEpochs?.[boundTid] ?? (boundTid === parseContinuityTicketRef(goal.ticketId)?.ticketId ? goal.ticketRunEpoch : undefined);
@@ -239,10 +223,14 @@ export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStep
       throw new KuloHttpError(409, "external_effect_expectation_mismatch", "预留请求的预期外部动作、目标或操作摘要与计划已冻结约束冲突。");
     }
     expKind ??= inKind; expTarget ??= inTarget; expDigest ??= inDigest;
+    if (!expKind || !expTarget || !expDigest) {
+      throw new KuloHttpError(400, "missing_external_effect_expectation", "外部副作用步骤预留必须完整冻结 expectedEffectKind、expectedCanonicalTarget 与 expectedOperationDigest。");
+    }
     validateFrozenEffectExpectation([step.activeSource], expKind, expTarget);
-    if (expKind) step.expectedEffectKind = expKind;
-    if (expTarget) step.expectedCanonicalTarget = expTarget;
-    if (expDigest) step.expectedOperationDigest = expDigest;
+    step.externalEffectKey = extKey;
+    step.expectedEffectKind = expKind;
+    step.expectedCanonicalTarget = expTarget;
+    step.expectedOperationDigest = expDigest;
   }
   const persistedRecoveries = Math.max(step.recoveryCount, computePersistedRecoveryCount(step, goal.generation));
   if (step.reworkCount + persistedRecoveries > MAX_STEP_AUTO_RETRIES) throw new KuloHttpError(409, "retry_budget_exhausted", "单委派链自动返工与恢复共享预算已耗尽，禁止跨层连乘重试。");
@@ -420,7 +408,7 @@ export interface SettleGoalWaveStepInput {
   goalId: string; waveId: string; stepId: string; reservationId: string; executed: Omit<ExecutedGoalWaveStep, "reserved">; authExpired?: boolean;
   isEvidenceReadable?: (idOrRef: string) => boolean; readEvidenceText?: (assetId: string) => string | undefined;
   evidenceTextById?: ReadonlyMap<string, string>;
-  verifyLiveEvidenceInTx?: (tx: Tx) => Promise<{ isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined; evidenceTextById?: ReadonlyMap<string, string>; evidenceTexts?: readonly string[] }>;
+  verifyLiveEvidenceInTx?: (tx: Tx) => Promise<{ isEvidenceReadable: (idOrRef: string) => boolean; readEvidenceText: (assetId: string) => string | undefined; evidenceTextById?: ReadonlyMap<string, string>; evidenceTexts?: readonly string[]; verifyBatchAlive?: () => Promise<boolean> }>;
   isSourceLive?: (source: string) => boolean | Promise<boolean>; stateDir?: string; now?: number;
 }
 export interface SettleGoalWaveStepResult {
@@ -439,8 +427,8 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     throw new KuloHttpError(409, "stale_step_reservation", "步骤预留凭据不存在或已失效。");
   }
   const extKey = inFlight.externalEffectKey;
-  if (extKey && doc.externalEffects[extKey] && doc.externalEffects[extKey]!.reservationId !== input.reservationId) {
-    throw new KuloHttpError(409, "stale_step_reservation", `外部副作用 '${extKey}' 账本预留凭据已变更，拒绝过期预留结算。`);
+  if (extKey && doc.externalEffects[extKey] && !isLedgerOwnedByStep(doc.externalEffects[extKey], { goalId: goal.id, waveId: wave.id, stepId: step.id, reservationId: input.reservationId })) {
+    throw new KuloHttpError(409, "stale_step_reservation", `外部副作用 '${extKey}' 账本预留凭据或所属目标已变更，拒绝过期预留结算。`);
   }
   const clearActiveStepReservation = () => {
     delete step.inFlight;
@@ -453,12 +441,13 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
   const usedSource = isStepSrcAllowed(input.executed.usedSource) ? input.executed.usedSource : inFlight.activeSource;
   const illegalSource = !isStepSrcAllowed(input.executed.usedSource) || input.executed.triedSources.some((s) => !isStepSrcAllowed(s));
   const updateExtLedger = (st: "reconcile_required" | "applied" | "not_applied", reason?: string) => {
-    if (!extKey || !doc.externalEffects[extKey] || doc.externalEffects[extKey]!.reservationId !== input.reservationId) return;
-    Object.assign(doc.externalEffects[extKey]!, {
+    const curLed = extKey ? doc.externalEffects[extKey] : undefined;
+    if (!isLedgerOwnedByStep(curLed, { goalId: goal.id, waveId: wave.id, stepId: step.id, reservationId: input.reservationId }) || (curLed.status === "applied" && st !== "applied")) return;
+    Object.assign(curLed, {
       status: st, updatedAt: now, ...(st === "applied" ? { verifiedSummary: input.executed.checkpointSummary, verifiedAssetId: input.executed.assetId } : {}),
       ...(reason ? { lastReason: reason } : {}),
     });
-    if (st === "not_applied" || st === "applied") delete doc.externalEffects[extKey]!.dispatchPhase;
+    if (st === "not_applied" || st === "applied") delete curLed.dispatchPhase;
   };
   const settleBreaker = async (
     outcome: "circuit_broken" | "reconcile_required", kind: CircuitBreakerTriggerKind,
@@ -521,6 +510,13 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     const patched: P.VerificationCriterionResult = { id: "deliverable_evidence", result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap };
     if (idx >= 0) receipt.criteria[idx] = patched; else receipt.criteria.push(patched);
     if (receipt.verdict === "accepted") { receipt.verdict = "unverifiable"; receipt.summary = gap; }
+  }
+  if (receipt.verdict === "accepted" && liveEv?.verifyBatchAlive && !(await liveEv.verifyBatchAlive())) {
+    const gap = "结算提交前最终批量核验发现引用账本事件已被删除或版本变更，拒绝签发验收。";
+    const idx = receipt.criteria.findIndex((c) => c.id === "deliverable_evidence");
+    const patched: P.VerificationCriterionResult = { id: "deliverable_evidence", result: "unverifiable", evidenceRefs: [], trustLevel: "untrusted", gap };
+    if (idx >= 0) receipt.criteria[idx] = patched; else receipt.criteria.push(patched);
+    receipt.verdict = "blocked"; receipt.summary = gap;
   }
   step.latestReceipt = receipt;
   if (pendingEffects.length > 0) {
@@ -629,11 +625,11 @@ export async function advanceHubGoalWaveStep(opts: {
       saveAsset: async (art) => ({ assetId: uploads.saveUpload({ name: art.filename, mimeType: art.mimeType, bytes: Buffer.from(art.content, "utf8"), ownerId: `conversation:${inp.conversationId}`, idempotencyKey: `wave:${art.goalId}:${art.waveId}:${art.stepId}:${reserved.reservation.attemptNumber}` }).id }),
       runStep: async (rc) => {
         try {
+          await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
           await harness.commit((tx) => markWaveStepDispatchStartedInTx(tx, {
             goalId: reserved.goalId, waveId: reserved.waveId, stepId: reserved.stepId,
             reservationId: reserved.reservation.reservationId, activeSource: rc.source, now: inp.now,
           }), ctx);
-          await syncContinuityHighwaterAfterCommit(harness, stateDir, inp.now, ctx);
         } catch (preErr) {
           throw new PreRunnerDispatchAbortError(preErr);
         }
@@ -727,7 +723,7 @@ export async function runProductionHubWaveStep(opts: {
     if (!parsedStepTk) return { state: "failed", summary: `关联工单引用 '${step.ticketId}' 格式非法。` };
     const boundTid = parsedStepTk.ticketId, tk = st?.tickets?.[boundTid];
     if (!tk) return { state: "blocked", summary: `关联工单 '${boundTid}' 尚未就绪或不存在，等待真实工单执行结果。` };
-    if (!isTicketCompatibleWithStepSource(tk, opts.source, goal, plan, step.id, opts.waveId)) return { state: "failed", summary: `关联工单 '${boundTid}' 来源、作用域或步骤归属与当前步骤信息源 '${opts.source}' 不匹配。` };
+    if (!isTicketCompatibleWithStepSource(tk, opts.source, goal, plan, step.id, opts.waveId, asst)) return { state: "failed", summary: `关联工单 '${boundTid}' 来源、作用域或步骤归属与当前步骤信息源 '${opts.source}' 不匹配。` };
     const pinnedEpoch = plan.pinnedTicketRunEpochs?.[boundTid], goalEpoch = boundTid === parseContinuityTicketRef(goal.ticketId)?.ticketId ? goal.ticketRunEpoch : undefined;
     for (const expEpoch of [parsedStepTk.declaredRunEpoch, step.ticketRunEpoch, goalEpoch, pinnedEpoch]) {
       if (expEpoch !== undefined && tk.runEpoch !== expEpoch) return { state: "failed", summary: `关联工单 '${boundTid}' 执行代次已变更（期望 ${expEpoch}，实际 ${tk.runEpoch}）。` };

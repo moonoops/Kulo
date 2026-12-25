@@ -1,30 +1,34 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
-import type { Harness, Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, Harness, JsonObject, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantDoc, hasOpenSituationPromise, isAssistantAppActive, isHealthAppId, plainJson, type AssistantDurableState, type AssistantSituationRecord } from "../assistant-state.js";
-import { BackstageBudgetDoc, ensureBackstageBudgetState, grantBackstageSubscriptionInTx, revokeBackstageSubscriptionInTx, verifyBackstageSubscriptionGrant, type BackstageSubscriptionGrant } from "../backstage-review.js";
+import { BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BackstageBudgetDoc, ensureBackstageBudgetState, grantBackstageSubscriptionInTx, revokeBackstageSubscriptionInTx, settleBackstageReviewTaskInTx, verifyBackstageSubscriptionGrant, type BackstageEvidenceItem, type BackstageReviewHost, type BackstageReviewTaskRecord, type BackstageSubscriptionGrant } from "../backstage-review.js";
 import { verifyForegroundUserEntryInTx } from "../goal-convergence.js";
-import { computeProactiveAuthEpoch } from "../proactive-delivery.js";
+import { publicationMemoryScopeInTx } from "../native-memory-scope.js";
+import { admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch, ProactiveDeliveryDoc, publicationRef } from "../proactive-delivery.js";
 import { resolveScheduleCallerFromState, scheduleAuthorityDenied } from "../schedule-authority.js";
 import { KuloSettingsDoc, type KuloDurableSettings } from "../settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "../settings-doc.js";
 import { agentSelection, safeBackground } from "../specialist-models.js";
 import { isActiveRootConversation, KuloStateDoc } from "../state.js";
-import { filterRightRailCandidates, getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type SubconsciousRuntimeMode } from "../subconscious-tending.js";
+import { confirmUnrequestedPublicationQuotaInTx, filterRightRailCandidates, getObservedConnectorEpoch, setSubconsciousRuntimeModeInTx, SubconsciousTendingDoc, type SubconsciousRuntimeMode } from "../subconscious-tending.js";
+import { ContentPublicationEntry, type ContentPublicationData } from "../ui-cards.js";
+import { deferProactiveDeliveryForQuietWindowInTx } from "../work-continuity.js";
+import { executeWorkHandoffInTx } from "../work-handoff.js";
 import { memberGrantKey } from "../workspace-binding.js";
 import { KuloHttpError } from "./errors.js";
 import { compact } from "./validation.js";
 
 const BS_REJECT_RE = /^(?:拒绝|不同意|不确认|取消|不要|别改|算了|暂不|no\b|reject\b|cancel\b|decline\b)/iu;
-const BS_MODE_NEGATED_RE = /(?:不(?:要|用|必|同意|确认|开启|启用|打开|激活|允许)\s*(?:开启|启用|打开|激活|主动|幕后|后台|潜意识)|(?:不要|不用|不必|别)\s*(?:开|开启|启用|打开|激活)|暂不(?:开启|启用|打开)?|先不(?:开|开启|启用)?|先别|算了|取消(?:开启|启用)?|拒绝(?:开启|启用)?|\b(?:do\s+not|don't|never)\s+(?:enable|activate|turn\s+on|switch\s+on|start)\b)/iu;
-const BS_GRANT_NEGATED_RE = /(?:不(?:要|用|必|同意|确认|允许|授权)|暂不|先不|先别|算了|取消|拒绝|撤回|\b(?:do\s+not|don't|never|not|cancel|reject|decline)\b)/iu;
+const BS_MODE_NEGATED_RE = /(?:(?:并未|未曾|尚未|暂未|没有|并不|并非|未|不(?:要|用|必|同意|确认|开启|启用|打开|激活|允许))\s*(?:开启|启用|打开|激活|主动|幕后|后台|潜意识)|(?:不要|不用|不必|别)\s*(?:开|开启|启用|打开|激活)|暂不(?:开启|启用|打开)?|先不(?:开|开启|启用)?|先别|算了|取消(?:开启|启用)?|拒绝(?:开启|启用)?|\b(?:did\s+not|didn't|do\s+not|don't|never|not)\s+(?:enable|activate|turn\s+on|switch\s+on|start)\b)/iu;
+const BS_GRANT_NEGATED_RE = /(?:(?:并未|未曾|尚未|暂未|没有|并不|并非|未|不(?:要|用|必|同意|确认|允许|授权|批准))|暂不|先不|先别|算了|取消|拒绝|撤回|\b(?:did\s+not|didn't|do\s+not|don't|never|not|cancel|reject|decline)\b)/iu;
 const BS_QUESTION_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
-const BS_DOMAIN_RE = /(?:幕后|后台|潜意识|主动整理|静默整理|幕后审议|后台审议|订阅推理|后台模型|幕后模型|\b(?:backstage|subconscious|background\s+(?:model|review)|ambient\s+model)\b)/iu;
-const BS_ACTIVE_POSITIVE_RE = /(?:主动(?:\s*模式|\s*整理|\s*运行)?|开启|启用|打开|激活|\b(?:active(?:\s+mode)?|enable|activate|turn\s+on|switch\s+on)\b)/iu;
+const BS_DOMAIN_RE = /(?:幕后|后台|潜意识|主动整理|静默整理|幕后审议|后台审议|订阅推理|后台模型|幕后模型|本地(?:小)?模型|\b(?:backstage|subconscious|background\s+(?:model|review)|ambient\s+model|local\s+models?)\b)/iu;
+const BS_ACTIVE_POSITIVE_RE = /(?:主动(?:\s*模式|\s*整理|\s*运行)?|开启|启用|打开|激活|(?:只|仅)\s*(?:用|使用|跑|运行)\s*本地(?:模型|小模型|推理)?|\b(?:active(?:\s+mode)?|enable|activate|turn\s+on|switch\s+on|local(?:\s+models?)?\s+only|only\s+(?:use\s+)?local(?:\s+models?)?)\b)/iu;
 const BS_EXPLICIT_GRANT_POSITIVE_RE = /(?:同意|授权|批准|授予|允许\s*(?:调用|付费|计费|收费|扣费|直连|订阅|使用(?:主脑|远程|云端|付费))|(?:开启|启用|打开)\s*(?:付费|计费|订阅推理|主脑授权|费用授权)|\b(?:grant|agree|consent|approve|authorize|allow\s+(?:billing|paid|charge|subscription|direct|main\s+brain))\b)/iu;
 const BS_SHADOW_OR_DISABLE_RE = /(?:影子(?:\s*模式)?|静默(?:\s*模式)?|关闭|停用|禁用|暂停|下线|\b(?:shadow(?:\s+mode)?|disable|disabled|turn\s+off|switch\s+off|off)\b)/iu;
-const BS_FEE_OR_LOCAL_ONLY_FORBID_RE = /(?:不\s*(?:计费|收费|付费|扣费|花钱|消费)|(?:禁止|拒绝|不要|不用|不必|不允许|不同意|不授权|不开启|不启用|不使用|不接受|别|勿|免)\s*(?:收费|付费|扣费|计费|花钱|消费|调用|直连|授权|订阅|付费模型|远程模型|云端模型|后台模型|幕后模型)|(?:只|仅)\s*(?:用|使用|跑|运行|允许|启用|开启)\s*(?:本地(?:模型|小模型|推理)?|免费(?:模型)?)|撤销|撤回|取消授权|零费用|不花钱|免费|\b(?:forbid|prohibit|disallow|no\s+(?:fee|fees|charge|charging|paid|billing|cost|direct|remote|cloud|subscription)|free\s+only|local(?:\s+models?)?\s+only|only\s+(?:use\s+)?local(?:\s+models?)?|without\s+(?:billing|charge|charging|fee|fees|cost|paid)|revoke|decline)\b)/iu;
+export const BS_FEE_OR_LOCAL_ONLY_FORBID_RE = /(?:不\s*(?:计费|收费|付费|扣费|花钱|消费)|(?:禁止|拒绝|不要|不用|不必|不允许|不同意|不授权|不开启|不启用|不使用|不接受|别|勿|免)\s*(?:收费|付费|扣费|计费|花钱|消费|调用|直连|授权|订阅|付费模型|远程模型|云端模型|后台模型|幕后模型)|(?:只|仅)\s*(?:用|使用|跑|运行|允许|启用|开启)\s*(?:本地(?:模型|小模型|推理)?|免费(?:模型)?)|撤销|撤回|取消授权|零费用|不花钱|免费|\b(?:forbid|prohibit|disallow|no\s+(?:fee|fees|charge|charging|paid|billing|cost|direct|remote|cloud|subscription)|free\s+only|local(?:\s+models?)?\s+only|only\s+(?:use\s+)?local(?:\s+models?)?|without\s+(?:billing|charge|charging|fee|fees|cost|paid)|revoke|decline)\b)/iu;
 const BS_NEUTRAL_SET_RE = /(?:配置|设置|设为|切换|改为|改成|\b(?:configure|set|switch)\b)/iu;
 
 export function hasExplicitBackstageConfigIntent(
@@ -50,9 +54,13 @@ export function hasExplicitBackstageConfigIntent(
   return true;
 }
 
-export type BudgetWithDirectGrant = { subscriptionGrant?: BackstageSubscriptionGrant; directApiGrant?: BackstageSubscriptionGrant };
+export type BudgetWithDirectGrant = {
+  localOnly?: boolean;
+  subscriptionGrant?: BackstageSubscriptionGrant;
+  directApiGrant?: BackstageSubscriptionGrant;
+};
 
-const isLocalAmbientMode = (m: string | undefined): boolean => m === "local-managed" || m === "local";
+export const isLocalAmbientMode = (m: string | undefined): boolean => m === "local-managed" || m === "local";
 
 export function inspectDirectBackstageGrant(
   choice: NonNullable<ReturnType<typeof agentSelection>>, settings: Readonly<KuloDurableSettings> | undefined,
@@ -60,27 +68,43 @@ export function inspectDirectBackstageGrant(
 ): { authorized: boolean; localAmbientConfigured?: boolean; route?: "direct_main_brain" | "kulo_provider_bg"; reason?: string; providerId: string; modelId: string; directKey?: string } {
   const providerId = choice.defaultProvider?.trim() || defaultProviderId || "kulo-gateway", modelId = choice.defaultModel?.trim() || "";
   const safeBg = settings ? safeBackground(settings, asst?.backgroundModel) : { mode: "off" as const, revision: 1 };
-  const localAmbientConfigured = Boolean(isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim() && asst?.backgroundModel.consent !== "declined");
+  const bgDeclined = asst?.backgroundModel.consent === "declined";
+  const localAmbientConfigured = Boolean(isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim() && !bgDeclined);
+  const directKey = modelId ? memberGrantKey({ defaultProvider: providerId, defaultModel: modelId, thinkingLevel: "off" }, settings?.externalClients, settings?.model) : undefined;
+  if (budget?.localOnly === true) {
+    return {
+      authorized: false, localAmbientConfigured,
+      reason: localAmbientConfigured ? "backstage_local_only" : "backstage_local_only_unavailable",
+      providerId, modelId, directKey,
+    };
+  }
   if (!modelId && safeBg.mode !== "kulo-provider") {
     return { authorized: false, localAmbientConfigured, reason: "main_model_unconfigured", providerId, modelId };
   }
+  if (bgDeclined) {
+    return { authorized: false, localAmbientConfigured: false, reason: "backstage_model_declined", providerId, modelId, directKey };
+  }
   const sub = budget?.subscriptionGrant, dGrant = budget?.directApiGrant ?? sub;
   const subDeclinedDirect = sub?.consent === "declined" && !sub.clientId && !sub.providerId?.startsWith("acp:");
-  if (asst?.backgroundModel.consent === "declined" || budget?.directApiGrant?.consent === "declined" || subDeclinedDirect) {
-    return { authorized: false, localAmbientConfigured: false, reason: "backstage_model_declined", providerId, modelId };
+  if (budget?.directApiGrant?.consent === "declined" || subDeclinedDirect) {
+    return { authorized: false, localAmbientConfigured, reason: "backstage_model_declined", providerId, modelId, directKey };
   }
-  const directKey = modelId ? memberGrantKey({ defaultProvider: providerId, defaultModel: modelId, thinkingLevel: "off" }, settings?.externalClients, settings?.model) : undefined;
   if (dGrant?.consent === "granted") {
-    if (dGrant.clientId || dGrant.providerId?.startsWith("acp:") || !modelId || (dGrant.providerId && dGrant.providerId !== providerId)
-        || (dGrant.modelId && dGrant.modelId !== modelId) || (dGrant.bindingKey && directKey && dGrant.bindingKey !== directKey)) {
-      return { authorized: false, localAmbientConfigured, reason: "backstage_subscription_binding_drifted", providerId, modelId, directKey };
+    const isAcpSubGrant = Boolean(dGrant.clientId || dGrant.providerId?.startsWith("acp:"));
+    const grantBindingKey = dGrant.bindingKey ?? (sub?.consent === "granted" && !sub.clientId && !sub.providerId?.startsWith("acp:") ? sub.bindingKey : undefined);
+    if (isAcpSubGrant || !modelId || !directKey || (dGrant.providerId && dGrant.providerId !== providerId)
+        || (dGrant.modelId && dGrant.modelId !== modelId) || (grantBindingKey && grantBindingKey !== directKey)) {
+      return {
+        authorized: false, localAmbientConfigured,
+        reason: isAcpSubGrant ? "backstage_subscription_binding_drifted" : "backstage_direct_binding_drifted",
+        providerId, modelId, directKey,
+      };
     }
     return { authorized: true, route: "direct_main_brain", providerId, modelId, directKey };
   }
   if (safeBg.mode === "kulo-provider" && safeBg.consent === "granted" && safeBg.providerId?.trim() && safeBg.modelId?.trim() && !safeBg.providerId.startsWith("acp:")) {
     return { authorized: true, route: "kulo_provider_bg", providerId: safeBg.providerId.trim(), modelId: safeBg.modelId.trim(), directKey: safeBg.bindingKey };
   }
-  // Never treat `safeBg.mode === "local"` as a paid direct Main-Brain grant unless `dGrant?.consent === "granted"` matched above!
   return { authorized: false, localAmbientConfigured, reason: "backstage_model_ungranted", providerId, modelId, directKey };
 }
 
@@ -94,8 +118,18 @@ export async function checkBackstageReadyAndAuthorized(opts: {
     typeof opts.ambientModel.status === "function" ? opts.ambientModel.status().catch(() => undefined) : Promise.resolve(undefined),
   ]);
   const mode: SubconsciousRuntimeMode = tending?.mode === "active" ? "active" : "shadow";
+  const extBudget = budget as BudgetWithDirectGrant | undefined;
   const choice = st && settings ? agentSelection(st, settings, "kulo") : undefined;
   if (!choice) return { ready: false, reason: "main_model_unconfigured", mode };
+  if (extBudget?.localOnly === true) {
+    const safeBg = settings ? safeBackground(settings, asst?.backgroundModel) : { mode: "off" as const, revision: 1 };
+    const localReady = Boolean(
+      isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim()
+      && asst?.backgroundModel.consent !== "declined"
+      && ambientStatus && isLocalAmbientMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error,
+    );
+    return localReady ? { ready: true, mode } : { ready: false, reason: "backstage_local_only_unavailable", mode };
+  }
   if (choice.mainBrain) {
     const mb = choice.mainBrain;
     const persistedSub = budget?.subscriptionGrant ?? (asst?.backgroundModel.mode === "kulo-provider" && asst.backgroundModel.providerId === mb.provider ? asst.backgroundModel : undefined);
@@ -107,8 +141,11 @@ export async function checkBackstageReadyAndAuthorized(opts: {
       return { ready: false, reason: typeof code === "string" ? code : "backstage_subscription_consent_required", mode };
     }
   }
-  const direct = inspectDirectBackstageGrant(choice, settings, asst, budget as BudgetWithDirectGrant | undefined, opts.defaultProviderId);
+  const direct = inspectDirectBackstageGrant(choice, settings, asst, extBudget, opts.defaultProviderId);
   if (!direct.authorized) {
+    if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
+      return { ready: false, reason: direct.reason, mode };
+    }
     if (direct.localAmbientConfigured && ambientStatus && isLocalAmbientMode(ambientStatus.mode) && ambientStatus.running && !ambientStatus.error) {
       return { ready: true, mode };
     }
@@ -145,11 +182,25 @@ export async function configureBackstageInTx(
   }
   const roleId = input.roleId ?? "kulo", choice = agentSelection(st, settings, roleId), now = input.now ?? Date.now();
   const extBudget = budget as typeof budget & BudgetWithDirectGrant;
+  const isLocalOnlyIntent = BS_FEE_OR_LOCAL_ONLY_FORBID_RE.test(verified.text);
   let subscriptionGrant = budget.subscriptionGrant;
-  if (input.subscriptionConsent === "declined") {
+  if (isLocalOnlyIntent) {
+    extBudget.localOnly = true;
+    let touched = false;
+    if (input.subscriptionConsent === "declined" || budget.subscriptionGrant?.consent === "granted") {
+      subscriptionGrant = await revokeBackstageSubscriptionInTx(tx, { roleId, now });
+      touched = true;
+    }
+    if (input.subscriptionConsent === "declined" || extBudget.directApiGrant?.consent === "granted") {
+      extBudget.directApiGrant = { consent: "declined", revision: (extBudget.directApiGrant?.revision ?? 0) + 1, updatedAt: now };
+      touched = true;
+    }
+    if (!touched) budget.revision++;
+  } else if (input.subscriptionConsent === "declined") {
     subscriptionGrant = await revokeBackstageSubscriptionInTx(tx, { roleId, now });
     extBudget.directApiGrant = { consent: "declined", revision: (extBudget.directApiGrant?.revision ?? 0) + 1, updatedAt: now };
   } else if (input.subscriptionConsent === "granted") {
+    extBudget.localOnly = false;
     if (choice?.mainBrain) {
       subscriptionGrant = await grantBackstageSubscriptionInTx(tx, { consent: "granted", roleId, now });
     } else if (choice?.defaultModel?.trim()) {
@@ -164,13 +215,20 @@ export async function configureBackstageInTx(
   }
   if (input.subconsciousMode === "active") {
     if (!choice) throw new KuloHttpError(409, "backstage_model_ungranted", "未配置可用主脑模型，无法开启潜意识主动模式。");
-    if (choice.mainBrain) {
+    if (extBudget.localOnly === true) {
+      const safeBg = safeBackground(settings, asst?.backgroundModel);
+      const localOk = Boolean(isLocalAmbientMode(safeBg.mode) && safeBg.modelId?.trim() && asst?.backgroundModel.consent !== "declined");
+      if (!localOk) throw new KuloHttpError(409, "backstage_model_ungranted", "当前要求仅使用本地模型不计费，但本机后台模型未启用或不可用，无法开启主动模式。");
+    } else if (choice.mainBrain) {
       const mb = choice.mainBrain, sub = subscriptionGrant;
       if (!sub || sub.consent !== "granted" || !sub.bindingKey || sub.providerId !== mb.provider || sub.modelId !== mb.modelId || sub.clientId !== mb.clientId) {
         throw new KuloHttpError(409, "backstage_model_ungranted", "开启潜意识主动模式前必须先授予当前订阅主脑的幕后推理权限。");
       }
     } else {
-      const direct = inspectDirectBackstageGrant(choice, settings, asst, { subscriptionGrant, directApiGrant: extBudget.directApiGrant }, input.defaultProviderId);
+      const direct = inspectDirectBackstageGrant(choice, settings, asst, { localOnly: extBudget.localOnly, subscriptionGrant, directApiGrant: extBudget.directApiGrant }, input.defaultProviderId);
+      if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
+        throw new KuloHttpError(409, direct.reason, "幕后直连模型端点或授权绑定已变更，请重新完成授权。");
+      }
       if (!direct.authorized && !direct.localAmbientConfigured) {
         throw new KuloHttpError(409, "backstage_model_ungranted", "后台模型已关闭且未授予幕后推理费用权限，无法开启潜意识主动模式。");
       }
@@ -179,7 +237,7 @@ export async function configureBackstageInTx(
   const mode = input.subconsciousMode
     ? await setSubconsciousRuntimeModeInTx(tx, input.subconsciousMode)
     : ((await tx.doc(SubconsciousTendingDoc)).mode === "active" ? "active" : "shadow");
-  return compact({ mode, subscriptionGrant });
+  return plainJson(compact({ mode, subscriptionGrant }));
 }
 
 export function projectRightRailAssistantItems(items: readonly P.AssistantItemView[] | undefined, now = Date.now(), situations?: Readonly<Record<string, AssistantSituationRecord>>, opts?: { strictOnly?: boolean }): P.AssistantItemView[] {
@@ -247,3 +305,170 @@ export const findReusableBackstageDeliveryInDoc = (
   && r.supersededAt === undefined && r.supersededByKey === undefined
   && r.reviewOutcome !== "cancelled" && r.reviewOutcome !== "failed" && r.reviewOutcome !== "uncertain"
   && r.deliveryStatus !== "published" && !r.publicationRef);
+
+export class QuotaConfirmAbortError extends Error { constructor() { super("quota_confirm_rejected"); } }
+export type EvidenceItemWithEvents = BackstageEvidenceItem & { eventIds?: string[] };
+export type LeasedReviewTask = BackstageReviewTaskRecord & { leaseToken?: string };
+export type RecoverableBackstageDeliveryRec = {
+  key: string; wakeId: string; target: string; conversationId: number; situationId: string; situationKey: string;
+  sourceApp: string; sourceLabel: string; title: string; summary: string; isCritical?: boolean;
+  track: "requested" | "unrequested"; ruleIds: string[]; authEpoch?: string; receiptKeys?: string[];
+  sourceEventIds?: string[]; sourceEventVersions?: Record<string, string>; createdAt?: number;
+};
+
+export async function resolveEffectiveBackstageHostInHarness(
+  harness: Harness, baseHost: BackstageReviewHost, defaultProviderId?: string,
+): Promise<BackstageReviewHost> {
+  const [budgetSnap, stSnap, settingsSnap, asstSnap] = await Promise.all([
+    harness.snapshot(BackstageBudgetDoc, BG), harness.snapshot(KuloStateDoc, BG),
+    harness.snapshot(KuloSettingsDoc, BG), harness.snapshot(AssistantDoc, BG),
+  ]);
+  const choice = stSnap && settingsSnap ? agentSelection(stSnap, settingsSnap, "kulo") : undefined;
+  if (!choice || choice.mainBrain) return baseHost;
+  const extBudget = budgetSnap as BudgetWithDirectGrant | undefined;
+  const direct = inspectDirectBackstageGrant(choice, settingsSnap, asstSnap, extBudget, defaultProviderId);
+  if (direct.reason === "backstage_direct_binding_drifted" || direct.reason === "backstage_subscription_binding_drifted") {
+    return { ...baseHost, directApiGrant: { consent: "declined" } };
+  }
+  if (!direct.authorized && direct.localAmbientConfigured && (extBudget?.localOnly === true || direct.reason === "backstage_model_declined")) {
+    return { ...baseHost, directApiGrant: {} };
+  }
+  return baseHost;
+}
+
+export function buildSuppEpochsMap(sources: readonly CapturedEvidenceSource[], primaryApp?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const src of sources) if (src.supplementary || src.sourceApp !== primaryApp) {
+    out[`supp_auth:${src.sourceApp}`] = src.authEpoch;
+    out[`supp_obs:${src.sourceApp}`] = src.observedEpoch;
+  }
+  return out;
+}
+
+export async function publishBackstageDraftInTx(
+  tx: Tx, p: { convId: number; wakeId: string; deliveryKey?: string; text: string; projectScope: string | null; now: number },
+) {
+  const [memScope, priorLatestEid, delivDoc] = await Promise.all([
+    publicationMemoryScopeInTx(tx),
+    typeof tx.latestEntryId === "function" ? tx.latestEntryId(p.convId as ConversationId) : Promise.resolve(undefined),
+    tx.doc(ProactiveDeliveryDoc),
+  ]);
+  const preloadedSubs = new Map<string, unknown>();
+  if (typeof tx.submissionByRequest === "function") {
+    for (const r of Object.values(delivDoc.records ?? {})) {
+      if (r.conversationId !== p.convId || !r.requestId || (r.wakeId !== p.wakeId && r.key !== p.deliveryKey)) continue;
+      for (const qReq of [r.requestId, `acp:${p.convId}:${r.requestId}`]) {
+        if (!preloadedSubs.has(qReq)) preloadedSubs.set(qReq, await tx.submissionByRequest(p.convId as ConversationId, qReq));
+      }
+    }
+  }
+  const entry = await tx.appendEntry(ContentPublicationEntry, p.convId as ConversationId, {
+    data: compact({ parts: [{ partId: `superagent:${p.wakeId}`, type: "markdown", text: p.text }], fallbackText: p.text, wakeId: p.wakeId, deliveryKey: p.deliveryKey, projectScope: p.projectScope, memoryScope: memScope, createdAt: p.now }) as unknown as ContentPublicationData & JsonObject,
+  });
+  const txWithPub = new Proxy(tx, {
+    get(target, prop) {
+      if (prop === "entry") return (id: EntryId) => (Number(id) === Number(entry.id) ? Promise.resolve(entry) : target.entry(id));
+      if (prop === "latestEntryId") return (cid: ConversationId) => (Number(cid) === p.convId ? Promise.resolve(priorLatestEid) : target.latestEntryId(cid));
+      if (prop === "submissionByRequest") return (cid: ConversationId, reqId: string) => Promise.resolve(Number(cid) === p.convId ? preloadedSubs.get(reqId) : undefined);
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+  return { pubRef: publicationRef(p.convId, Number(entry.id)), txWithPub };
+}
+
+export const settleTaskWithLeaseInTx = (
+  tx: Tx, opts: { candidateKey: string; publicationRef?: string; outcomeReason?: string; expectedLeaseToken?: string; now: number },
+) => (settleBackstageReviewTaskInTx as (txArg: Tx, o: typeof opts) => Promise<boolean>)(tx, opts);
+
+export async function bindBackstageWhyRefsInTx(
+  txWithPub: Tx, p: { key: string; taskCandidateKey: string; pubRef: string; delivKey?: string; expectedLeaseToken?: string; now: number },
+) {
+  const ok = await confirmUnrequestedPublicationQuotaInTx(txWithPub, { candidateKey: p.key, publicationRef: p.pubRef, deliveryKey: p.delivKey, now: p.now, skipHistoricalScan: true });
+  if (!ok) throw new QuotaConfirmAbortError();
+  await settleTaskWithLeaseInTx(txWithPub, { candidateKey: p.taskCandidateKey, publicationRef: p.pubRef, expectedLeaseToken: p.expectedLeaseToken, now: p.now });
+}
+
+export async function deferRequestedBackstageInTx(
+  tx: Tx, p: { idemp: string; entryId: string; topicId: string; convId: number; title: string; summary: string; rawSummary: string; quietEndsAt: number | null; redact: (s: string) => string; now: number },
+) {
+  const delivDoc = await tx.doc(ProactiveDeliveryDoc);
+  const existing = findReusableBackstageDeliveryInDoc(delivDoc as never, p.idemp, p.topicId, p.convId);
+  const recKey = existing?.key ?? (await admitProactiveDeliveryInTx(tx, { wakeId: p.idemp, target: p.topicId, conversationId: p.convId, generation: await allocateProactiveGenerationInTx(tx, p.idemp, p.topicId), track: "requested", situationId: p.idemp, situationKey: `backstage:${p.idemp}`, sourceApp: "kulo:backstage", sourceLabel: "Kulo", title: p.title, summary: p.summary, preExistingOwed: true, ruleIds: [], requestId: `kulo:backstage:${p.idemp}`, createdAt: p.now, updatedAt: p.now })).key;
+  await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey, now: p.now, quietEndsAt: p.quietEndsAt });
+  await settleBackstageReviewTaskInTx(tx, { candidateKey: p.entryId, now: p.now });
+  await executeWorkHandoffInTx(tx, { id: p.entryId, key: p.idemp, disposition: "record", summary: p.rawSummary, redact: p.redact, now: p.now });
+}
+
+export async function resetBackstageReviewTaskInHarness(
+  harness: Harness, candKey: string, hadPriorFp: string | undefined, reason: string, settle = false,
+) {
+  await harness.commit(async (tx) => {
+    const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
+    if (!settle) {
+      if (hadPriorFp === undefined) delete b.lastInputFingerprints[candKey];
+      else b.lastInputFingerprints[candKey] = hadPriorFp;
+    }
+    const t = b.reviewTasks?.[candKey];
+    if (t) Object.assign(t, { status: (settle ? "settled" : "retry_pending") as BackstageReviewTaskRecord["status"], retryable: !settle, outcomeReason: reason, updatedAt: Date.now() });
+    b.revision++;
+  }, BG).catch(() => {});
+}
+
+export async function holdBackstageReviewTaskInFlight(
+  harness: Harness, candKey: string, recKey: string | undefined,
+  verdict: { reviewOutcome: BackstageReviewTaskRecord["lastOutcome"]; disposition: BackstageReviewTaskRecord["lastDisposition"]; draftText?: string; whyEvidence?: string; whyDelivery?: string; usedEvidenceSources?: BackstageReviewTaskRecord["usedEvidenceSources"]; usedEvidenceEventIds?: string[]; leaseToken?: string },
+  fallbackLeaseToken?: string,
+): Promise<string | undefined> {
+  const snap = await harness.snapshot(BackstageBudgetDoc, BG);
+  const cur = snap?.reviewTasks?.[candKey] as LeasedReviewTask | undefined;
+  if (cur?.status === "in_flight" && cur.deliveryRecordKey === recKey && cur.leaseToken
+      && cur.lastOutcome === verdict.reviewOutcome && cur.draftText === verdict.draftText
+      && Date.now() - (cur.updatedAt ?? 0) < 30_000) {
+    return cur.leaseToken;
+  }
+  return harness.commit(async (tx) => {
+    const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
+    const t = b.reviewTasks?.[candKey] as LeasedReviewTask | undefined;
+    if (!t || t.status === "settled") return t?.leaseToken;
+    const leaseToken = t.leaseToken ?? verdict.leaseToken ?? fallbackLeaseToken;
+    Object.assign(t, compact({
+      status: "in_flight" as const, deliveryRecordKey: recKey ?? t.deliveryRecordKey,
+      lastOutcome: verdict.reviewOutcome, lastDisposition: verdict.disposition, draftText: verdict.draftText ?? t.draftText,
+      whyEvidence: verdict.whyEvidence ?? t.whyEvidence, whyDelivery: verdict.whyDelivery ?? t.whyDelivery,
+      usedEvidenceSources: verdict.usedEvidenceSources ?? t.usedEvidenceSources,
+      usedEvidenceEventIds: verdict.usedEvidenceEventIds ?? t.usedEvidenceEventIds,
+      leaseToken, updatedAt: Date.now(),
+    }));
+    b.revision++;
+    return leaseToken;
+  }, BG).catch(() => verdict.leaseToken ?? fallbackLeaseToken);
+}
+
+export async function claimExpiredBackstageDraftInTx(tx: Tx, rec: RecoverableBackstageDeliveryRec, now: number) {
+  const [budgetDoc, delivDoc] = await Promise.all([tx.doc(BackstageBudgetDoc), tx.doc(ProactiveDeliveryDoc)]);
+  ensureBackstageBudgetState(budgetDoc);
+  const curRec = delivDoc.records?.[rec.key];
+  if (!curRec || curRec.deliveryStatus === "published" || Boolean(curRec.publicationRef) || curRec.reviewOutcome === "cancelled"
+      || curRec.reviewOutcome === "silent_decided" || (curRec.reviewOutcome === "prepared" && curRec.disposition === "attach_next")) {
+    return { kind: "settled" as const };
+  }
+  const found = (budgetDoc.reviewTasks?.[`wake:assistant_wake:${rec.wakeId}`] ?? Object.values(budgetDoc.reviewTasks ?? {}).find((t) =>
+    Boolean(t && (t.deliveryRecordKey === rec.key || (t.wakeId === rec.wakeId && t.topicId === rec.target))))) as LeasedReviewTask | undefined;
+  if (!found || (found.lastOutcome !== "publish_requested" && found.lastOutcome !== "prepared" && found.lastOutcome !== "silent_decided")) {
+    return { kind: "none" as const };
+  }
+  if (found.status === "settled") return { kind: "settled" as const };
+  if (found.status === "in_flight" && typeof found.updatedAt === "number" && Number.isFinite(found.updatedAt) && now - found.updatedAt < BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS) {
+    return { kind: "active" as const };
+  }
+  const recoveryLeaseToken = `recover:${rec.key}:${now}:${++budgetDoc.revision}`;
+  Object.assign(found, { leaseToken: recoveryLeaseToken, status: "in_flight" as const, updatedAt: Math.max(found.updatedAt ?? 0, now) });
+  return plainJson({
+    kind: "claimed" as const, candidateKey: found.candidateKey, recoveryLeaseToken,
+    reviewOutcome: found.lastOutcome, disposition: found.lastDisposition ?? "record",
+    draftText: found.draftText, whyEvidence: found.whyEvidence ?? "recovered_persisted_backstage_review",
+    whyDelivery: found.whyDelivery ?? "租约超时后恢复已持久化幕后审议草稿",
+    usedEvidenceSources: found.usedEvidenceSources ?? [], usedEvidenceEventIds: found.usedEvidenceEventIds ?? [],
+  });
+}

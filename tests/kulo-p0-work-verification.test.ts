@@ -25,6 +25,7 @@ import {
   isVerificationAcceptedForCurrentTicket,
   readTicketDeliveryReceipt,
   sanitizeUntrustedDeliverableText,
+  verifyCustomCriterionEvidence,
 } from "../packages/hub/src/work-verification.js";
 import {
   advanceSequentialAssignmentInTx,
@@ -1514,5 +1515,52 @@ describe("P0-B: dual pseudo-ready elimination, structured VerificationReceipt & 
       return advanceSequentialAssignmentInTx(tx, st, s1, s1.finalRelay!.key, host, now + 90);
     }, BG);
     expect(manualCloseCheck).toEqual({ kind: "already_claimed", ticketId: spawnedDownstreamId });
+  });
+
+  it("R9 P3-01 strict verification category separation: rejects ESLint/tsc/conversational approval for unit-test requirements while accepting real Vitest execution", () => {
+    const mkUnitTicket = (id: string, deliverable: string): P.TicketRecord => {
+      const tk = {
+        id, commandId: `cmd-${id}`, title: "单测门禁核验", goal: "修复并跑通单测", scope: "src/",
+        acceptance: "必须通过单元测试", role: "coder", status: "ready" as const,
+        envId: "local", workspaceDir: ".", workerConversationId: 21, runEpoch: 1, createdAt: 1, updatedAt: 2,
+        latestReport: { state: "ready" as const, summary: deliverable, deliverable, at: 2 },
+      } as P.TicketRecord;
+      freezeTicketAcceptance(tk);
+      return tk;
+    };
+
+    // 1. Same frozen acceptance `"必须通过单元测试"` -> `"ESLint clean, exit code 0"`, `"tsc --noEmit clean"`, and `"前台测试通知已通过审批"` MUST all be `unverifiable`!
+    for (const [id, text] of [
+      ["T-R9-ESLINT", "ESLint clean, exit code 0"],
+      ["T-R9-TSC", "tsc --noEmit clean, 0 errors"],
+      ["T-R9-APPROVAL", "前台测试通知已通过审批"],
+    ] as const) {
+      const rec = evaluateWorkVerification({ ticket: mkUnitTicket(id, text), authorizationCurrent: true, now: 3 });
+      expect(rec.verdict).toBe("unverifiable");
+      expect(rec.criteria.find((c) => c.id === "acceptance:test_evidence")?.result).toBe("unverifiable");
+    }
+
+    // Genuine test-runner output `"Vitest: 18 passed, 0 failed"` -> `accepted`!
+    const vitestRec = evaluateWorkVerification({
+      ticket: mkUnitTicket("T-R9-VITEST", "Vitest: 18 passed, 0 failed"),
+      authorizationCurrent: true,
+      now: 3,
+    });
+    expect(vitestRec.verdict).toBe("accepted");
+    expect(vitestRec.criteria.find((c) => c.id === "acceptance:test_evidence")?.result).toBe("passed");
+
+    // 2. Custom criteria category isolation (`crit-unit-test`, `crit-lint`, `crit-typecheck`, `crit-build`):
+    expect(verifyCustomCriterionEvidence("crit-unit-test", "必须通过单元测试", ["ESLint clean, exit code 0"]).status).toBe("unverifiable");
+    expect(verifyCustomCriterionEvidence("crit-unit-test", undefined, ["前台测试通知已通过审批"]).status).toBe("unverifiable");
+    expect(verifyCustomCriterionEvidence("crit-unit-test", undefined, ["Vitest: 18 passed, 0 failed"]).status).toBe("passed");
+
+    expect(verifyCustomCriterionEvidence("crit-lint", "静态检查 eslint 通过", ["ESLint clean, exit code 0"]).status).toBe("passed");
+    expect(verifyCustomCriterionEvidence("crit-lint", "静态检查 eslint 通过", ["Vitest: 18 passed, 0 failed"]).status).toBe("unverifiable");
+
+    expect(verifyCustomCriterionEvidence("crit-typecheck", "类型检查 tsc 通过", ["tsc --noEmit clean"]).status).toBe("passed");
+    expect(verifyCustomCriterionEvidence("crit-typecheck", "类型检查 tsc 通过", ["ESLint clean, exit code 0"]).status).toBe("unverifiable");
+
+    expect(verifyCustomCriterionEvidence("crit-build", "项目构建通过", ["pnpm build 构建成功"]).status).toBe("passed");
+    expect(verifyCustomCriterionEvidence("crit-build", "项目构建通过", ["Vitest: 18 passed, 0 failed"]).status).toBe("unverifiable");
   });
 });
