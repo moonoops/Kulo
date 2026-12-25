@@ -38,6 +38,9 @@ export type BackstageReviewTasksSnapshot = Readonly<{
     deliveryRecordKey?: string;
     wakeId?: string;
     topicId?: string;
+    lastOutcome?: string;
+    lastDisposition?: string;
+    draftText?: string;
     updatedAt?: number;
   }>>;
 }>;
@@ -110,6 +113,22 @@ const isHealthSourceId = (appId: string): boolean => {
   return n === "apple-health" || n === "com.apple.health" || n.startsWith("health:");
 };
 
+function doesBackstageReviewTaskMatchDelivery(
+  t: { candidateKey?: string; deliveryRecordKey?: string; wakeId?: string; topicId?: string } | undefined,
+  rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
+): boolean {
+  if (!t) return false;
+  const matchesKey = Boolean(
+    (t.deliveryRecordKey && t.deliveryRecordKey === rec.key)
+    || t.candidateKey === rec.key
+    || t.candidateKey === rec.wakeId
+    || t.candidateKey === `wake:assistant_wake:${rec.wakeId}`
+    || t.candidateKey === `backstage-wake:${rec.wakeId}`,
+  );
+  const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
+  return matchesKey || matchesWake;
+}
+
 export function hasActiveInFlightBackstageReview(
   budgetSnap: BackstageReviewTasksSnapshot | undefined,
   rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
@@ -119,9 +138,20 @@ export function hasActiveInFlightBackstageReview(
   for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
     if (!t || t.status !== "in_flight" || typeof t.updatedAt !== "number") continue;
     if (nowMs - t.updatedAt >= leaseTtlMs) continue;
-    const matchesKey = Boolean((t.deliveryRecordKey && t.deliveryRecordKey === rec.key) || t.candidateKey === rec.key || t.candidateKey === rec.wakeId || t.candidateKey === `wake:assistant_wake:${rec.wakeId}` || t.candidateKey === `backstage-wake:${rec.wakeId}`);
-    const matchesWake = Boolean(t.wakeId && t.wakeId === rec.wakeId && (!t.topicId || t.topicId === rec.target));
-    if (matchesKey || matchesWake) return true;
+    if (doesBackstageReviewTaskMatchDelivery(t, rec)) return true;
+  }
+  return false;
+}
+
+export function hasPersistedBackstageReviewDecision(
+  budgetSnap: BackstageReviewTasksSnapshot | undefined,
+  rec: Readonly<Pick<ProactiveDeliveryRecord, "key" | "wakeId" | "target">>,
+): boolean {
+  for (const t of Object.values(budgetSnap?.reviewTasks ?? {})) {
+    if (!t || t.status === "settled" || !doesBackstageReviewTaskMatchDelivery(t, rec)) continue;
+    if (t.lastOutcome === "publish_requested" || t.lastOutcome === "prepared" || t.lastOutcome === "silent_decided") {
+      return true;
+    }
   }
   return false;
 }
@@ -393,6 +423,10 @@ export async function claimProactiveNotificationSend(
     ensureAssistantState(doc);
 
     const ts = p.now();
+    const effNow = Math.max(ts, curRec.updatedAt ?? 0, curRec.createdAt ?? 0);
+    if (!curRec.isCritical && (curRec.outcomeReason === "quiet_hours_deferred" || curRec.deliveryStatus === "deferred") && ts < (curRec.updatedAt ?? 0)) {
+      return { allowed: false, deferredToQuiet: true };
+    }
     if (hasActiveSendLeaseOrNotified(deliveryDoc.records, p.expected, ts)) {
       return { allowed: false };
     }
@@ -403,14 +437,14 @@ export async function claimProactiveNotificationSend(
       if (isAlreadyPublished && !scrubDeleted) {
         delete curRec.notificationPending;
         curRec.outcomeReason = reason;
-        curRec.updatedAt = Math.max(curRec.updatedAt, ts);
+        curRec.updatedAt = Math.max(curRec.updatedAt ?? 0, effNow);
       } else {
         await settleProactiveDeliveryInTx(tx, p.recKey, {
           reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-          outcomeReason: reason, notificationPending: false, now: ts,
+          outcomeReason: reason, notificationPending: false, now: effNow,
         });
       }
-      await settleEventReceipts(tx, curRec.receiptKeys, ts, curRec.ruleIds, curRec.wakeId);
+      await settleEventReceipts(tx, curRec.receiptKeys, effNow, curRec.ruleIds, curRec.wakeId);
       return { allowed: false as const };
     };
     if (verifiedStatus === "deleted") {
@@ -431,7 +465,7 @@ export async function claimProactiveNotificationSend(
       && Number(topic.conversationId) === curRec.conversationId && mappedTopic === curRec.target,
     );
     const currentEpoch = computeProactiveAuthEpoch(doc, state, curRec.target, curRec.sourceApp);
-    const survivingRuleIds = curRec.ruleIds.length ? filterAuthorizedRecordedRuleIds(doc, curRec, curRec.target, ts) : [];
+    const survivingRuleIds = curRec.ruleIds.length ? filterAuthorizedRecordedRuleIds(doc, curRec, curRec.target, effNow) : [];
     if (!isAssistantAppActive(doc, curRec.sourceApp) || !liveTopicOk
         || (curRec.authEpoch !== undefined && curRec.authEpoch !== currentEpoch)
         || (curRec.ruleIds.length > 0 && survivingRuleIds.length === 0)) {
@@ -441,33 +475,33 @@ export async function claimProactiveNotificationSend(
     if (!curRec.isCritical) {
       const qh = p.quietHours ?? doc.quietHours;
       const hasAuthorizedWatchRule = survivingRuleIds.length > 0
-        && hasAuthorizedQuietExemptRecordedRule(doc, curRec, curRec.target, ts);
+        && hasAuthorizedQuietExemptRecordedRule(doc, curRec, curRec.target, effNow);
       if (!prefsReadFailed) {
         const prefEval = evaluateProactivePreferencesText(resolvedPrefsText, {
           track: curRec.track, isCritical: false, topicId: curRec.target, topicTitle: topic?.title,
-          sourceApp: curRec.sourceApp, title: curRec.title, summary: publishedText ?? curRec.summary, nowMs: ts, timezone: qh?.timezone,
+          sourceApp: curRec.sourceApp, title: curRec.title, summary: publishedText ?? curRec.summary, nowMs: effNow, timezone: qh?.timezone,
         });
         if (!prefEval.allowed && prefEval.action !== "defer_quiet_hours") {
           if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
           return blockNotificationInTx(prefEval.reason ?? "proactive_preferences_suppressed");
         }
         const effQuiet = evaluateEffectiveQuietWindow({
-          nowMs: ts, quietHours: qh, proactivePreferencesText: resolvedPrefsText,
+          nowMs: effNow, quietHours: qh, proactivePreferencesText: resolvedPrefsText,
           isCritical: false, isWatchRule: hasAuthorizedWatchRule, timezone: qh?.timezone,
         });
         if (effQuiet.quiet || prefEval.action === "defer_quiet_hours") {
           if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
           clearProactiveSendLease(curRec);
-          await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: ts, quietEndsAt: effQuiet.nextEffectiveWakeAt });
-          await settleEventReceipts(tx, curRec.receiptKeys, ts, curRec.ruleIds, curRec.wakeId);
+          await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: effNow, quietEndsAt: effQuiet.nextEffectiveWakeAt });
+          await settleEventReceipts(tx, curRec.receiptKeys, effNow, curRec.ruleIds, curRec.wakeId);
           return { allowed: false, deferredToQuiet: true };
         }
       } else {
         if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
         clearProactiveSendLease(curRec);
-        const fallbackWakeAt = computeQuietHoursEndAfter(qh, ts) ?? (ts + 60_000);
-        await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: ts, quietEndsAt: fallbackWakeAt });
-        await settleEventReceipts(tx, curRec.receiptKeys, ts, curRec.ruleIds, curRec.wakeId);
+        const fallbackWakeAt = computeQuietHoursEndAfter(qh, effNow) ?? (effNow + 60_000);
+        await deferProactiveDeliveryForQuietWindowInTx(tx, { recKey: p.recKey, now: effNow, quietEndsAt: fallbackWakeAt });
+        await settleEventReceipts(tx, curRec.receiptKeys, effNow, curRec.ruleIds, curRec.wakeId);
         return { allowed: false, deferredToQuiet: true };
       }
     }
@@ -480,7 +514,7 @@ export async function claimProactiveNotificationSend(
     const sendToken = `send-${randomUUID()}`;
     curRec.activeSendToken = sendToken;
     curRec.sendingLeaseUntil = ts + (p.leaseTtlMs ?? SEND_LEASE_TTL_MS);
-    curRec.updatedAt = Math.max(curRec.updatedAt, ts);
+    curRec.updatedAt = Math.max(curRec.updatedAt ?? 0, effNow);
     const hasCard = doc.items.some((i) => i.situationId === curRec.situationId);
     return {
       allowed: true,
@@ -490,7 +524,7 @@ export async function claimProactiveNotificationSend(
       ...(publishedText ? { publishedText } : {}),
       privateContext: curRec.privateContext,
       identity: p.expected,
-      liveItemsSnap: hasCard ? { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) } : undefined,
+      liveItemsSnap: hasCard ? { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, effNow) } : undefined,
     };
   }, ctx);
 }
@@ -518,8 +552,11 @@ export async function confirmProactiveCompensationNotified(
         || typeof rec.sendingLeaseUntil !== "number" || ts >= rec.sendingLeaseUntil) {
       return false;
     }
+    const effNow = Math.max(ts, rec.updatedAt ?? 0, rec.createdAt ?? 0);
     clearProactiveSendLease(rec);
-    return confirmProactiveNotificationInTx(tx, recKey, ts);
+    const ok = await confirmProactiveNotificationInTx(tx, recKey, effNow);
+    if (ok) rec.updatedAt = Math.max(rec.updatedAt ?? 0, effNow);
+    return ok;
   }, ctx);
 }
 
@@ -528,16 +565,19 @@ export async function releaseProactiveNotificationSendLease(
   recKey: string,
   sendToken: string | undefined,
   ctx: Context = BACKGROUND_CONTEXT,
+  now?: () => number,
 ): Promise<void> {
   if (!sendToken) return;
   await harness.commit(async (tx) => {
     const rec = (await tx.doc(ProactiveDeliveryDoc)).records?.[recKey] as LeasedProactiveDeliveryRecord | undefined;
     if (rec && rec.activeSendToken === sendToken && rec.notifiedAt === undefined) {
+      const effNow = Math.max(now ? now() : 0, rec.updatedAt ?? 0, rec.createdAt ?? 0);
       clearProactiveSendLease(rec);
       if ((rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) && rec.outcomeReason === "quiet_hours_deferred") {
         if (rec.publicationRef) rec.deliveryStatus = "published";
         rec.outcomeReason = "offline_deferred";
       }
+      rec.updatedAt = effNow;
     }
   }, ctx);
 }
@@ -703,7 +743,8 @@ export async function commitProactiveWakeFailureOrCompensation(
   return harness.commit(async (tx) => {
     const [doc, state, deliveryDoc] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(ProactiveDeliveryDoc)]);
     ensureAssistantState(doc);
-    const ts = p.now(), curRec = deliveryDoc.records?.[p.recKey];
+    const rawTs = p.now(), curRec = deliveryDoc.records?.[p.recKey];
+    const ts = curRec ? Math.max(rawTs, curRec.updatedAt ?? 0, curRec.createdAt ?? 0) : rawTs;
     if (!curRec || curRec.reviewOutcome === "cancelled" || (curRec.deliveryStatus === "published" && !curRec.notificationPending)) {
       if (curRec?.reviewOutcome === "cancelled") await settleEventReceipts(tx, p.receiptKeys ?? curRec.receiptKeys, ts, p.ruleIds, p.wakeId);
       return { shouldNotify: false };

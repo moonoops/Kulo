@@ -18,7 +18,7 @@ import { compact, isRecord } from "./core/validation.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt, buildMainBrainSurgicalIdentityDelta,
-  captureMainBrainIdentitySnapshot, estimateMainBrainSkillIndexChars,
+  captureMainBrainIdentitySnapshot, collectRenderedIdentityExcerpts, estimateMainBrainSkillIndexChars,
   formatMainBrainMessageHeader, INLINE_CONTEXT_DELTA_WRAPPER_CHARS, usesOutOfBandStaticSoulChannel,
   verifyMainBrainTurnIdentityDelivery,
   type IdentityPromptSnapshot, type MainBrainPromptContext,
@@ -831,9 +831,15 @@ export function planMainBrainTurnInstructions(opts: {
     rawDelta = maxDeltaChars <= 1 ? (maxDeltaChars === 1 ? "…" : "") : `${rawDelta.slice(0, maxDeltaChars - 1).trimEnd()}…`;
     if (!reanchor && identityChanged) surgicalComplete = false;
   }
+  const renderedExcerpts = identityChanged
+    ? collectRenderedIdentityExcerpts(
+        reanchor ? [staticPrompt, sessionSeed] : [rawDelta || undefined],
+        [...curSnap.docs.keys(), ...(priorSnap ? priorSnap.docs.keys() : [])],
+      )
+    : undefined;
   const identityDelivered = !identityChanged || verifyMainBrainTurnIdentityDelivery({
     reanchor, kind: promptCtx.kind, posture: promptCtx.posture, combinedCap, skillCost, outOfBand: effectiveSeparateStatic,
-    staticPrompt, sessionSeed, contextDelta: rawDelta || undefined, surgicalComplete, priorSnap, curSnap,
+    staticPrompt, sessionSeed, contextDelta: rawDelta || undefined, surgicalComplete, priorSnap, curSnap, renderedExcerpts,
   });
   const identityHash = identityChanged && !identityDelivered ? prev!.identityHash! : targetIdentityHash;
   return { staticPrompt, staticHash, bindingHash, identityHash, targetIdentityHash, identityDelivered, sessionSeed, contextDelta: rawDelta || undefined };
