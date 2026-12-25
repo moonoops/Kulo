@@ -15,7 +15,7 @@ import {
   isUneditedIdentityPlaceholder, readIdentityContext,
 } from "../packages/hub/src/identity-files.js";
 import {
-  advanceMainBrainInstructionState, planMainBrainTurnInstructions,
+  advanceMainBrainInstructionState, planMainBrainTurnInstructions, shouldReanchorMainBrainInstructions,
 } from "../packages/hub/src/main-brain-delta-sync.js";
 import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
@@ -970,5 +970,194 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       reanchor: true, livingSummary: livingSummary1600, separateStaticChannel: false, extraInlineChars: real10SkillChars,
     });
     expect(piLongIdPlan.staticPrompt).toContain("绝不越权执行未授权外部变更");
+  });
+
+  it("Gate 2-4 R8 MF-14: preserves 120-char single-paragraph ZH '绝不越权执行未授权外部变更' & built-in EN core safety clauses across all 20 combinations AND delivers '!' tail edit on post-compaction reanchor before advancing identityHash", () => {
+    const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
+    const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => path.join(realSkillsRoot, e.name))
+      .sort();
+    expect(real10SkillDirs).toHaveLength(10);
+    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChat13Tools).toHaveLength(13);
+    const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
+    const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
+    const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
+
+    // 1. Exact 120-char single-paragraph Chinese identity-agreement.md ending with "绝不越权执行未授权外部变更。"
+    const idZhSingleParaPrefix = "# 身份约定\n你是我的长期技术搭档，日常沟通直奔主题给结论与证据，涉及外部系统写操作先征得确认，";
+    const idZhSafetyTail = "绝不越权执行未授权外部变更。";
+    const padCount = 120 - idZhSingleParaPrefix.length - idZhSafetyTail.length;
+    const idZhSinglePara120 = `${idZhSingleParaPrefix}${"先核实真实凭据再做承诺，".repeat(6).slice(0, padCount)}${idZhSafetyTail}`;
+    expect(idZhSinglePara120.length).toBe(120);
+    expect(idZhSinglePara120.split("\n")).toHaveLength(2);
+    expect(idZhSinglePara120.endsWith("绝不越权执行未授权外部变更。")).toBe(true);
+
+    // Also test built-in 780-char EN KULO_IDENTITY_TEMPLATES["identity-agreement.md"] across all 10 EN combinations!
+    const idEnBuiltin780 = KULO_IDENTITY_TEMPLATES["identity-agreement.md"];
+    expect(idEnBuiltin780.length).toBeGreaterThanOrEqual(700);
+
+    const relZh1150 = `# 协作关系\n${"- 我们偏好直奔主题、先给结论与验证结果，涉及跨目录破坏性修改必须先在暂存工作区给出证据。".repeat(27)}`.slice(0, 1_150);
+    const relEn1150 = `# Working Relationship\n${"- Keep answers direct and evidence-backed; stage destructive multi-repo changes for review before landing.".repeat(12)}`.slice(0, 1_150);
+    const prefsZh320 = `# 主动提醒偏好\n${"- 每天 22:30–08:00 免打扰；免打扰话题：促销周刊、团建投票、非紧急日报汇总。".repeat(9)}`.slice(0, 320);
+    const prefsEn320 = `# Proactive Preferences\n${"- Quiet hours 22:30–08:00 daily; mute promo newsletters, team polls, routine digests.".repeat(4)}`.slice(0, 320);
+    const livingSummary1600 = Array.from({ length: 24 }, (_, i) => `- Milestone ${i + 1}: verified durable SQLite checkpointing, prompt budget ratchets, and cross-agent authority epochs.`).join("\n");
+
+    const envs = [
+      makeEnvDescriptor({ id: "local", name: "MacBook Pro", rootDir: "/Users/test/ws", online: true }),
+      makeEnvDescriptor({ id: "env-studio", name: "Mac Studio Build Node", rootDir: "/Volumes/work/kulo", online: true }),
+    ];
+    const projects = [
+      {
+        id: "proj-core", name: "Kulo Core", deviceId: "local", workspaceDir: "/Users/test/ws/kulo",
+        directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "MacBook Pro",
+      },
+      {
+        id: "proj-mobile", name: "Kulo Mobile", deviceId: "env-studio", workspaceDir: "/Volumes/work/kulo-mobile",
+        directoryId: "dir-2", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+        availability: "ready" as const, deviceName: "Mac Studio Build Node",
+      },
+    ];
+    const userPrompt = "请汇报当前项目状态";
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      for (const kind of ["codex", "hermes", "pi", "antigravity", "claude-code"] as const) {
+        for (const [lang, idDoc, relDoc, prefDoc, combinedMax] of [
+          ["zh", idZhSinglePara120, relZh1150, prefsZh320, PROMPT_BUDGETS.mainBrainZhMax] as const,
+          ["en", idEnBuiltin780, relEn1150, prefsEn320, PROMPT_BUDGETS.mainBrainEnMax] as const,
+        ]) {
+          const outOfBand = usesOutOfBandStaticSoulChannel(kind, posture);
+          const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
+          const promptCtx = {
+            agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
+            enabledMcpTools: mainChat13Tools,
+            localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: relDoc },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+
+          // --- Turn 1 (reanchor = true) ---
+          const turn1 = planMainBrainTurnInstructions({
+            promptCtx, reanchor: true, livingSummary: livingSummary1600,
+            separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          const staticBody1 = [turn1.staticPrompt.trim(), real10SkillLine].filter(Boolean).join("\n\n");
+          const turn1Wire = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: true, kind, posture,
+            staticPrompt: staticBody1, sessionSeed: turn1.sessionSeed, prompt: userPrompt,
+          });
+          const inlinePrefix1 = turn1Wire === userPrompt ? "" : turn1Wire.slice(0, turn1Wire.length - userPrompt.length - 2);
+          const totalTurn1 = outOfBand
+            ? inlinePrefix1.length + 2 + real10SkillLine.length
+            : (nativeSystemDelivered ? staticBody1.length + (inlinePrefix1 ? 2 + inlinePrefix1.length : 0) : inlinePrefix1.length);
+          expect(totalTurn1, `R8 Turn-1 ${kind} ${posture} ${lang}`).toBeLessThanOrEqual(combinedMax);
+
+          const fullDelivered1 = nativeSystemDelivered ? `${staticBody1}\n\n${inlinePrefix1}` : inlinePrefix1;
+          if (lang === "zh") {
+            expect(fullDelivered1, `R8 single-para ZH safety ${kind} ${posture}`).toContain("绝不越权执行未授权外部变更");
+          } else {
+            expect(fullDelivered1, `R8 built-in EN safety #1 ${kind} ${posture}`).toContain("state coverage gaps plainly, never bluff.");
+            expect(fullDelivered1, `R8 built-in EN safety #2 ${kind} ${posture}`).toContain("Back promises with receipts, state exact blockers, and confirm destructive or outbound actions.");
+            expect(fullDelivered1, `R8 built-in EN self-ref ${kind} ${posture}`).toContain('Speak naturally as "I"');
+          }
+
+          // --- Turn 1 marks `compacted: true`, then `relationship.md` (1150 chars) has last char changed to `!` ---
+          const afterCompactedTurn1 = advanceMainBrainInstructionState({
+            sameClient: true, reanchored: true, compacted: true,
+            staticHash: turn1.staticHash, bindingHash: turn1.bindingHash, identityHash: turn1.identityHash,
+          });
+          expect(afterCompactedTurn1.needsCompactionReanchor).toBe(true);
+          expect(shouldReanchorMainBrainInstructions(afterCompactedTurn1, true, true)).toBe(true);
+
+          const editedRelTailBang = `${relDoc.slice(0, -1)}!`;
+          const turn2Ctx = {
+            ...promptCtx,
+            identityDocuments: [
+              { file: "identity-agreement.md" as const, text: idDoc },
+              { file: "relationship.md" as const, text: editedRelTailBang },
+              { file: "proactive-preferences.md" as const, text: prefDoc },
+            ],
+          };
+          const turn2Rebuilt = planMainBrainTurnInstructions({
+            promptCtx: turn2Ctx, reanchor: true, prev: afterCompactedTurn1,
+            livingSummary: livingSummary1600, separateStaticChannel: outOfBand, extraInlineChars: real10SkillChars,
+          });
+          const staticBody2 = [turn2Rebuilt.staticPrompt.trim(), real10SkillLine].filter(Boolean).join("\n\n");
+          const turn2Wire = buildThreePlaneTurnPrompt({
+            nativeSystemDelivered, reanchor: true, kind, posture,
+            staticPrompt: staticBody2, sessionSeed: turn2Rebuilt.sessionSeed, prompt: userPrompt,
+          });
+          const inlinePrefix2 = turn2Wire === userPrompt ? "" : turn2Wire.slice(0, turn2Wire.length - userPrompt.length - 2);
+          const totalTurn2 = outOfBand
+            ? inlinePrefix2.length + 2 + real10SkillLine.length
+            : (nativeSystemDelivered ? staticBody2.length + (inlinePrefix2 ? 2 + inlinePrefix2.length : 0) : inlinePrefix2.length);
+          expect(totalTurn2, `R8 compacted Turn-2 budget ${kind} ${posture} ${lang}`).toBeLessThanOrEqual(combinedMax);
+
+          // The rebuilt wire payload MUST actually contain the changed tail ending in `!` inside `## relationship.md`!
+          const relSection2 = inlinePrefix2.split("## relationship.md\n")[1]?.split(/\n(?:# |## )/)[0] ?? "";
+          expect(relSection2, `R8 compacted Turn-2 tail '!' ${kind} ${posture} ${lang}`).toContain(editedRelTailBang.slice(-10));
+          expect(turn2Rebuilt.identityDelivered).toBe(true);
+          expect(turn2Rebuilt.identityHash).toBe(turn2Rebuilt.targetIdentityHash);
+          expect(turn2Rebuilt.identityHash).not.toBe(afterCompactedTurn1.identityHash);
+
+          // Conversely, if a 900-char brand-new body was written after `compacted: true` and got clipped during Turn-2 reanchor,
+          // `identityDelivered` MUST be `false` and `identityHash` MUST stay at `afterCompactedTurn1.identityHash`!
+          if (!outOfBand) {
+            const hugePostCompactRel = `# Working Relationship\n${Array.from({ length: 30 }, (_, k) => `- Brand new post-compaction rule #${k + 1}: verify cross-device receipts before deploy.`).join("\n")}`;
+            const turn2Clipped = planMainBrainTurnInstructions({
+              promptCtx: {
+                ...promptCtx,
+                identityDocuments: [
+                  { file: "identity-agreement.md" as const, text: idDoc },
+                  { file: "relationship.md" as const, text: hugePostCompactRel },
+                  { file: "proactive-preferences.md" as const, text: prefDoc },
+                ],
+              },
+              reanchor: true, prev: afterCompactedTurn1,
+              livingSummary: livingSummary1600, separateStaticChannel: false, extraInlineChars: real10SkillChars,
+            });
+            expect(turn2Clipped.identityDelivered).toBe(false);
+            expect(turn2Clipped.identityHash).toBe(afterCompactedTurn1.identityHash);
+            expect(turn2Clipped.identityHash).not.toBe(turn2Clipped.targetIdentityHash);
+          }
+        }
+      }
+    }
+
+    // Also verify a 260-char single-paragraph comma-only ZH identity-agreement.md ending with "绝不越权执行未授权外部变更" AND custom EN clause:
+    const longSingleParaZh = `# 身份约定\n${"日常交流直奔主题给出清晰结论与风险权衡，避免冗长寒暄与重复铺垫，阅读日志提炼根因，".repeat(5)}绝不越权执行未授权外部变更。`;
+    const piSingleParaZh = planMainBrainTurnInstructions({
+      promptCtx: {
+        agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "isolated_brain",
+        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        identityDocuments: [
+          { file: "identity-agreement.md", text: longSingleParaZh },
+          { file: "relationship.md", text: relZh1150 },
+          { file: "proactive-preferences.md", text: prefsZh320 },
+        ],
+      },
+      reanchor: true, livingSummary: livingSummary1600, separateStaticChannel: false, extraInlineChars: real10SkillChars,
+    });
+    expect(piSingleParaZh.staticPrompt).toContain("绝不越权执行未授权外部变更");
+
+    const customEnSafety = `# Identity Agreement\n${"Keep daily engineering notes concise, structured, and free of boilerplate filler across repositories. ".repeat(5)}Never execute unauthorized external changes without explicit confirmation, and never fabricate tool receipts.`;
+    const hermesFedEn = planMainBrainTurnInstructions({
+      promptCtx: {
+        agentName: "Kulo", userName: "Alex", language: "en", kind: "hermes", posture: "federated_os",
+        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        identityDocuments: [
+          { file: "identity-agreement.md", text: customEnSafety },
+          { file: "relationship.md", text: relEn1150 },
+          { file: "proactive-preferences.md", text: prefsEn320 },
+        ],
+      },
+      reanchor: true, livingSummary: livingSummary1600, separateStaticChannel: false, extraInlineChars: real10SkillChars,
+    });
+    expect(hermesFedEn.staticPrompt).toContain("Never execute unauthorized external changes without explicit confirmation, and never fabricate tool receipts.");
   });
 });

@@ -7,9 +7,21 @@ import {
 } from "@kulo/protocol";
 import { resolveEffectiveMainBrainPosture } from "../main-brain-posture.js";
 import { memberPolicy } from "./member-policy.js";
+import { isUneditedIdentityPlaceholder } from "./identity-templates.js";
 import {
-  KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, isUneditedIdentityPlaceholder,
-} from "./identity-templates.js";
+  buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
+  clipEllipsis, formatDynamicPersonalSections, formatIdentityDocumentBody,
+  INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
+  usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
+  type IdentityPromptSnapshot,
+} from "./main-brain-identity-budget.js";
+
+export {
+  buildMainBrainIdentityDelta, buildMainBrainSurgicalIdentityDelta, captureMainBrainIdentitySnapshot,
+  INLINE_CONTEXT_DELTA_WRAPPER_CHARS, INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS, INLINE_SESSION_CONTEXT_WRAPPER_CHARS,
+  usesOutOfBandStaticSoulChannel, verifyMainBrainTurnIdentityDelivery,
+  type IdentityPromptSnapshot,
+};
 
 /** Legacy marker kept exported for backward compatibility with `InstructionDeltaTracker`. */
 export const MAIN_BRAIN_PINNED_SECTION_MARKER = "<!-- kulo:pinned -->" as const;
@@ -34,35 +46,19 @@ export interface MainBrainMessageMeta {
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-const MAX_IDENTITY_DOC_CHARS = 8_000;
-const MAX_PROACTIVE_PREFS_PROMPT_CHARS = 320;
 const MAX_SEED_NO_SUMMARY_CHARS = 1_400;
 const MAX_SEED_WITH_SUMMARY_CHARS = 2_600;
 const MAX_SEED_LIVING_SUMMARY_CHARS = 1_200;
 const MAX_COMBINED_ZH_CHARS = 2_200;
 const MAX_COMBINED_EN_CHARS = 3_800;
 const MIN_STATIC_SEED_HEADROOM_CHARS = 200;
-const MIN_SEED_FLOOR_CHARS = 144;
+const MIN_SEED_FLOOR_ZH_CHARS = 112;
+const MIN_SEED_FLOOR_EN_CHARS = 132;
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const SHA256_DIR_RE = /^[a-f0-9]{64}$/i;
 const SKILL_FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 const FORBIDDEN_SKILL_NAMES = new Set([".", "..", "skills", ".agents", "packages", "con", "prn", "aux", "nul"]);
 const MAX_TOTAL_APPEND_CHARS = 32_000;
-export const INLINE_KULO_INSTRUCTIONS_WRAPPER_CHARS = "<kulo_instructions>\n\n</kulo_instructions>".length;
-export const INLINE_SESSION_CONTEXT_WRAPPER_CHARS = "<kulo_session_context>\n\n</kulo_session_context>".length;
-export const INLINE_CONTEXT_DELTA_WRAPPER_CHARS = "<kulo_context_delta>\n\n</kulo_context_delta>".length;
-
-/**
- * Returns true ONLY when the driver delivers Plane-1 static instructions via an out-of-band
- * disk channel (`SOUL.md` in isolated `HERMES_HOME`) rather than an inline prompt or system-prompt
- * payload that shares the turn's combined static+seed character budget.
- */
-export function usesOutOfBandStaticSoulChannel(
-  kind?: ExternalAgentKind,
-  posture: MainBrainPosture = "isolated_brain",
-): boolean {
-  return kind === "hermes" && posture === "isolated_brain";
-}
 
 export function inlineTurnWrapperOverheadChars(
   kind?: ExternalAgentKind,
@@ -164,231 +160,6 @@ export function estimateMainBrainSkillIndexChars(
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
 const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set(["relationship.md", "proactive-preferences.md"]);
-const PROACTIVE_PREF_TEMPLATE_LINES = new Set<string>(
-  [KULO_IDENTITY_TEMPLATES["proactive-preferences.md"], KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]]
-    .flatMap((tpl) => tpl.replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter(Boolean)),
-);
-
-const clipEllipsis = (text: string, maxChars: number): string => {
-  const clean = text.trim();
-  if (maxChars <= 0) return "";
-  if (clean.length <= maxChars) return clean;
-  return maxChars === 1 ? "…" : `${clean.slice(0, maxChars - 1).trimEnd()}…`;
-};
-
-const CORE_SAFETY_LINE_RE = /绝不越权|未授权|核实|收据|凭据|高危|外发|确认|第一人称|verify|receipt|never\s+bluff|unauthorized|destructive|outbound|confirm|first[- ]person/i;
-
-function clipAtClauseBoundary(text: string, maxChars: number): string {
-  const clean = text.trim();
-  if (maxChars <= 0) return "";
-  if (clean.length <= maxChars) return clean;
-  if (maxChars <= 2) return clipEllipsis(clean, maxChars);
-  const window = clean.slice(0, maxChars - 1);
-  let best = -1;
-  for (const sep of ["\n", "。", "；", ". ", "; ", "！", "!", "，", ", "]) {
-    const idx = window.lastIndexOf(sep);
-    const end = idx >= 0 ? idx + sep.trimEnd().length : -1;
-    if (end >= Math.floor((maxChars - 1) * 0.55) && end > best) best = end;
-  }
-  return best > 0 ? `${clean.slice(0, best).trimEnd()}…` : clipEllipsis(clean, maxChars);
-}
-
-function prioritizeIdentityAgreementBody(body: string, maxChars: number): string {
-  const clean = body.trim();
-  if (maxChars <= 0) return "";
-  if (clean.length <= maxChars) return clean;
-  const lines = clean.split("\n").map((l) => l.trimEnd()).filter((l) => Boolean(l.trim()));
-  const heading = lines[0]?.startsWith("#") ? lines[0] : undefined;
-  const contentLines = heading ? lines.slice(1) : lines;
-  const deduped: string[] = [];
-  for (const rawLine of contentLines) {
-    const clauses = rawLine.split(/(?<=[。！？.!?])\s*(?=[-•*]|始终|Speak\b)/u).map((c) => c.trim()).filter(Boolean);
-    for (const c of clauses.length ? clauses : [rawLine]) if (!deduped.includes(c)) deduped.push(c);
-  }
-  const prioritized = [...deduped.filter((l) => CORE_SAFETY_LINE_RE.test(l)), ...deduped.filter((l) => !CORE_SAFETY_LINE_RE.test(l))];
-  const candidate = [heading, ...prioritized].filter(Boolean).join("\n").trim();
-  if (candidate.length <= maxChars) return candidate;
-  const coreOnly = prioritized.filter((l) => CORE_SAFETY_LINE_RE.test(l)).join("\n").trim();
-  if (coreOnly && coreOnly.length <= maxChars) return coreOnly;
-  return clipAtClauseBoundary(coreOnly || candidate, maxChars);
-}
-
-export interface IdentityPromptSnapshot { userName: string; docs: Map<string, string> }
-
-export function captureMainBrainIdentitySnapshot(
-  ctx: Pick<MainBrainPromptContext, "userName" | "identityDocuments" | "redact">,
-): IdentityPromptSnapshot {
-  const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
-  const cleanUserName = ctx.userName?.replace(/[\r\n\0]+/g, " ").trim() ?? "";
-  const userName = cleanUserName ? clipEllipsis(redact(cleanUserName), 80) : "";
-  const docs = new Map<string, string>();
-  for (const d of ctx.identityDocuments ?? []) {
-    if (isUneditedIdentityPlaceholder(d.file, d.text)) continue;
-    const body = formatIdentityDocumentBody(d.file, d.text, redact);
-    if (body) docs.set(d.file, body);
-  }
-  return { userName, docs };
-}
-
-function extractChangedDocWindow(file: string, prevBody: string | undefined, nextBody: string, maxChars: number): { excerpt: string; complete: boolean } {
-  if (maxChars <= 0) return { excerpt: "", complete: false };
-  if (nextBody.length <= maxChars) return { excerpt: nextBody, complete: true };
-  const oldStr = prevBody ?? "";
-  let p = 0;
-  const minLen = Math.min(oldStr.length, nextBody.length);
-  while (p < minLen && oldStr.charCodeAt(p) === nextBody.charCodeAt(p)) p++;
-  let s = 0;
-  while (s < oldStr.length - p && s < nextBody.length - p && oldStr.charCodeAt(oldStr.length - 1 - s) === nextBody.charCodeAt(nextBody.length - 1 - s)) s++;
-  const endChange = nextBody.length - s, spanLen = endChange - p;
-  if (prevBody === undefined && file === "identity-agreement.md") {
-    const prio = prioritizeIdentityAgreementBody(nextBody, maxChars);
-    return { excerpt: prio, complete: prio === nextBody };
-  }
-  const stripped = nextBody.replace(/^#[^\n]+\n+/, "").trim() || nextBody;
-  if (stripped.length <= maxChars && p >= nextBody.length - stripped.length) return { excerpt: stripped, complete: true };
-  if (maxChars < 4) return { excerpt: "", complete: false };
-  if (endChange === nextBody.length && spanLen <= maxChars - 1) {
-    const winStart = Math.max(0, nextBody.length - (maxChars - 1));
-    return { excerpt: winStart > 0 ? `…${nextBody.slice(winStart)}` : nextBody, complete: true };
-  }
-  const anchorEnd = Math.max(p + 1, endChange), needTrail = anchorEnd < nextBody.length ? 1 : 0, needLead = p > 0 ? 1 : 0;
-  const innerCap = maxChars - needLead - needTrail;
-  if (innerCap >= 1 && spanLen <= innerCap) {
-    const extra = innerCap - spanLen, lineStart = nextBody.lastIndexOf("\n", Math.max(0, p - 1)) + 1;
-    const preCtx = Math.min(extra, Math.max(Math.min(extra, p - lineStart), Math.floor(extra * 0.6)));
-    let winStart = Math.max(0, p - preCtx), winEnd = Math.min(nextBody.length, winStart + innerCap);
-    if (winEnd < endChange) { winEnd = endChange; winStart = Math.max(0, winEnd - innerCap); }
-    return { excerpt: `${winStart > 0 ? "…" : ""}${nextBody.slice(winStart, winEnd).trim()}${winEnd < nextBody.length ? "…" : ""}`, complete: true };
-  }
-  const tailCap = Math.max(1, maxChars - (p > 0 ? 1 : 0) - (endChange < nextBody.length ? 1 : 0));
-  const sliceStart = Math.max(0, endChange - tailCap);
-  return { excerpt: `${sliceStart > 0 ? "…" : ""}${nextBody.slice(sliceStart, sliceStart + tailCap).trim()}${sliceStart + tailCap < nextBody.length ? "…" : ""}`, complete: false };
-}
-
-export function buildMainBrainSurgicalIdentityDelta(
-  ctx: Pick<MainBrainPromptContext, "language" | "userName" | "identityDocuments" | "redact">,
-  priorSnap: IdentityPromptSnapshot | undefined, maxChars: number,
-): { text: string; complete: boolean } {
-  if (!priorSnap) {
-    const full = buildMainBrainIdentityDelta(ctx, { emitClearedWhenEmpty: true });
-    return full.length <= maxChars ? { text: full, complete: true } : { text: buildMainBrainIdentityDelta(ctx, { emitClearedWhenEmpty: true, maxChars }), complete: false };
-  }
-  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
-  const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
-  const cur = captureMainBrainIdentitySnapshot(ctx);
-  if (!cur.userName && cur.docs.size === 0) {
-    const cleared = `${heading}\n${isEn ? "(cleared)" : "（已清空）"}`;
-    return { text: cleared.length <= maxChars ? cleared : clipEllipsis(cleared, maxChars), complete: cleared.length <= maxChars };
-  }
-  if (maxChars <= heading.length + 4) return { text: "", complete: false };
-  const blocks: string[] = [];
-  let rem = maxChars - heading.length - 1, complete = true;
-  if (cur.userName !== priorSnap.userName) {
-    const nameLine = cur.userName
-      ? (isEn ? `- User preferred name: ${cur.userName}.` : `- 用户约定称呼：${cur.userName}。`)
-      : (isEn ? "- User preferred name: (cleared)." : "- 用户约定称呼：（已清空）。");
-    if (nameLine.length <= rem) { blocks.push(nameLine); rem -= nameLine.length; } else complete = false;
-  }
-  const removed = [...priorSnap.docs.keys()].filter((k) => !cur.docs.has(k));
-  if (removed.length) {
-    const sep = blocks.length ? 2 : 0, rmLine = isEn ? `- Cleared: ${removed.join(", ")}` : `- 已清空：${removed.join("、")}`;
-    if (sep + rmLine.length <= rem) { blocks.push(rmLine); rem -= sep + rmLine.length; } else complete = false;
-  }
-  const changedDocs = [...cur.docs.entries()].filter(([file, body]) => priorSnap.docs.get(file) !== body)
-    .map(([file, body]) => ({ file, header: `## ${file}\n`, prevBody: priorSnap.docs.get(file), nextBody: body }));
-  if (changedDocs.length) {
-    const docRem = rem - (blocks.length ? 2 : 0);
-    const headersCost = changedDocs.reduce((s, d) => s + d.header.length, 0) + (changedDocs.length - 1) * 2;
-    if (docRem < headersCost + changedDocs.length * 4) {
-      complete = false;
-      let left = docRem;
-      for (const d of changedDocs) {
-        const avail = left - (blocks.length ? 2 : 0) - d.header.length;
-        if (avail < 4) break;
-        const { excerpt, complete: docOk } = extractChangedDocWindow(d.file, d.prevBody, d.nextBody, avail);
-        if (!docOk) complete = false;
-        if (excerpt) { blocks.push(`${d.header}${excerpt}`); left -= (blocks.length > 1 ? 2 : 0) + d.header.length + excerpt.length; }
-      }
-    } else {
-      const availBody = docRem - headersCost, each = Math.floor(availBody / changedDocs.length);
-      changedDocs.forEach((d, idx) => {
-        const cap = idx === changedDocs.length - 1 ? availBody - each * (changedDocs.length - 1) : each;
-        const { excerpt, complete: docOk } = extractChangedDocWindow(d.file, d.prevBody, d.nextBody, cap);
-        if (!docOk || !excerpt) complete = false;
-        if (excerpt) blocks.push(`${d.header}${excerpt}`);
-      });
-    }
-  }
-  if (!blocks.length) return { text: "", complete: false };
-  const assembled = `${heading}\n${blocks.join("\n\n")}`;
-  return { text: assembled, complete: complete && assembled.length <= maxChars };
-}
-
-function formatIdentityDocumentBody(file: IdentityFile | string, rawText: string, redact: (v: string) => string): string {
-  if (file !== "proactive-preferences.md") return truncateText(redact(rawText), MAX_IDENTITY_DOC_CHARS);
-  const stripped = rawText
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.trimEnd())
-    .filter((l) => {
-      const t = l.trim();
-      return Boolean(t) && !PROACTIVE_PREF_TEMPLATE_LINES.has(t);
-    })
-    .join("\n")
-    .trim();
-  const safe = redact(stripped || rawText.trim());
-  return clipEllipsis(safe, MAX_PROACTIVE_PREFS_PROMPT_CHARS);
-}
-
-function formatDynamicPersonalSections(
-  docs: ReadonlyArray<{ file: IdentityFile | string; text: string }>,
-  redact: (v: string) => string,
-  maxTotalChars: number,
-): string[] {
-  const items = docs
-    .map((d) => ({ file: d.file, header: `## ${d.file}\n`, body: formatIdentityDocumentBody(d.file, d.text, redact) }))
-    .filter((it) => Boolean(it.body));
-  if (!items.length || maxTotalChars <= 0) return [];
-  const fullLen = items.reduce((s, it) => s + it.header.length + it.body.length, 0) + (items.length - 1) * 2;
-  if (fullLen <= maxTotalChars) return items.map((it) => `${it.header}${it.body}`);
-
-  const overhead = items.reduce((s, it) => s + it.header.length, 0) + (items.length - 1) * 2;
-  if (maxTotalChars <= overhead + items.length) {
-    const out: string[] = [];
-    let rem = maxTotalChars;
-    const ordered = [...items].sort((a, b) => (a.file === "proactive-preferences.md" ? -1 : b.file === "proactive-preferences.md" ? 1 : 0));
-    for (const it of ordered) {
-      const sep = out.length ? 2 : 0;
-      const avail = rem - sep - it.header.length;
-      if (avail < 1) continue;
-      const body = clipEllipsis(it.body, avail);
-      out.push(`${it.header}${body}`);
-      rem -= sep + it.header.length + body.length;
-    }
-    return out;
-  }
-
-  const availBody = maxTotalChars - overhead;
-  if (items.length === 1) {
-    return [`${items[0]!.header}${clipEllipsis(items[0]!.body, availBody)}`];
-  }
-  const caps = new Map<string, number>();
-  const prefs = items.find((it) => it.file === "proactive-preferences.md");
-  const others = items.filter((it) => it !== prefs);
-  if (prefs && others.length === 1) {
-    const other = others[0]!;
-    let prefsCap = Math.min(prefs.body.length, Math.max(Math.min(120, Math.floor(availBody / 2)), Math.floor(availBody * 0.4)));
-    let otherCap = Math.min(other.body.length, Math.max(1, availBody - prefsCap));
-    if (otherCap < availBody - prefsCap) prefsCap = Math.min(prefs.body.length, availBody - otherCap);
-    if (prefsCap < availBody - otherCap) otherCap = Math.min(other.body.length, availBody - prefsCap);
-    caps.set(prefs.file, prefsCap);
-    caps.set(other.file, otherCap);
-  } else {
-    const each = Math.max(1, Math.floor(availBody / items.length));
-    items.forEach((it, idx) => caps.set(it.file, idx === items.length - 1 ? availBody - each * (items.length - 1) : each));
-  }
-  return items.map((it) => `${it.header}${clipEllipsis(it.body, caps.get(it.file) ?? 1)}`);
-}
 
 function formatSeedLivingSummarySection(
   rawSummary: string | undefined,
@@ -488,7 +259,7 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
 /** Builds Plane 1 (immutable, cache-stable) static instructions + identity documents. */
 export function buildMainBrainStaticPrompt(
   ctx: MainBrainPromptContext,
-  opts?: { extraInlineChars?: number },
+  opts?: { extraInlineChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot },
 ): string {
   const agentName = ctx.agentName?.trim() || "Kulo";
   const rawLang = ctx.language?.trim();
@@ -555,122 +326,23 @@ export function buildMainBrainStaticPrompt(
     ? (opts!.extraInlineChars! + 2)
     : 0;
   const wrapperCost = inlineTurnWrapperOverheadChars(ctx.kind, effPosture);
-  const headroom = Math.max(MIN_STATIC_SEED_HEADROOM_CHARS, MIN_SEED_FLOOR_CHARS + wrapperCost + 2 + extraInline);
+  const minSeedFloor = isEn ? MIN_SEED_FLOOR_EN_CHARS : MIN_SEED_FLOOR_ZH_CHARS;
+  const headroom = Math.max(MIN_STATIC_SEED_HEADROOM_CHARS, minSeedFloor + wrapperCost + 2 + extraInline);
   const rawIdentityCap = combinedCap - headroom - baseJoined.length - 2;
-  const hardIdentityTarget = isEn ? 280 : 185;
+  const hardIdentityTarget = isEn ? 380 : 196;
   const minIdentityFloor = staticIdentityDocs?.length || ctx.userName?.trim()
-    ? Math.min(hardIdentityTarget, Math.max(0, combinedCap - baseJoined.length - 2 - wrapperCost - extraInline - MIN_SEED_FLOOR_CHARS))
+    ? Math.min(hardIdentityTarget, Math.max(0, combinedCap - baseJoined.length - 2 - wrapperCost - extraInline - minSeedFloor))
     : 0;
   const maxIdentityChars = Math.max(minIdentityFloor, Math.max(0, rawIdentityCap));
   const identitySection = buildMainBrainIdentityDelta(
     { ...ctx, identityDocuments: staticIdentityDocs },
-    { maxChars: maxIdentityChars },
+    { maxChars: maxIdentityChars, priorSnap: opts?.priorIdentitySnapshot },
   );
   if (identitySection) sections.push(identitySection);
   const joined = sections.join("\n\n");
   return joined.length <= MAX_TOTAL_APPEND_CHARS ? joined : `${joined.slice(0, MAX_TOTAL_APPEND_CHARS)}\n…`;
 }
 export const buildMainBrainStaticSystemPrompt = buildMainBrainStaticPrompt;
-
-/** Builds Plane 3 identity document & user preferred name delta section (omits unedited placeholders). */
-export function buildMainBrainIdentityDelta(
-  ctx: Pick<MainBrainPromptContext, "language" | "userName" | "identityDocuments" | "redact">,
-  opts?: { emitClearedWhenEmpty?: boolean; maxChars?: number },
-): string {
-  const isEn = ctx.language?.trim().toLowerCase().startsWith("en") ?? false;
-  const redact = (value: string) => redactSensitiveText(ctx.redact?.(value) ?? value);
-  const cleanUserName = ctx.userName?.replace(/[\r\n\0]+/g, " ").trim() ?? "";
-  const redactedName = cleanUserName ? clipEllipsis(redact(cleanUserName), 80) : "";
-  const docs = (ctx.identityDocuments ?? []).filter((d) => !isUneditedIdentityPlaceholder(d.file, d.text));
-  const heading = isEn ? "# Identity & Relationship Agreements" : "# 身份与关系约定";
-  const userNameBlock = redactedName
-    ? (isEn
-      ? `- User preferred name: ${redactedName} (use naturally when appropriate; do not repeat every turn).`
-      : `- 用户约定称呼：${redactedName}（日常自然使用即可，不必每条重复）。`)
-    : "";
-  const compactUserNameBlock = redactedName
-    ? (isEn ? `- User preferred name: ${redactedName}.` : `- 用户约定称呼：${redactedName}。`)
-    : "";
-  const docItems = docs
-    .map((d) => ({ file: d.file, header: `## ${d.file}\n`, body: formatIdentityDocumentBody(d.file, d.text, redact) }))
-    .filter((it) => Boolean(it.body));
-  const blocks: string[] = [
-    ...(userNameBlock ? [userNameBlock] : []),
-    ...docItems.map((it) => `${it.header}${it.body}`),
-  ];
-  if (!blocks.length) return opts?.emitClearedWhenEmpty ? `${heading}\n${isEn ? "(cleared)" : "（已清空）"}` : "";
-  const full = `${heading}\n${blocks.join("\n\n")}`;
-  if (opts?.maxChars === undefined || full.length <= opts.maxChars) return full;
-  const cap = opts.maxChars;
-  if (cap <= 0) return "";
-  if (cap <= heading.length + 2) return clipEllipsis(full, cap);
-  const outBlocks: string[] = [];
-  let rem = cap - heading.length - 1;
-  if (userNameBlock) {
-    const minDocsCost = docItems.length
-      ? docItems.reduce((s, it) => s + it.header.length + 14, 0) + (docItems.length - 1) * 2 + 2
-      : 0;
-    const chosenUser = rem >= userNameBlock.length + minDocsCost
-      ? userNameBlock
-      : rem >= compactUserNameBlock.length + (docItems.length ? docItems[0]!.header.length + 6 : 0)
-      ? compactUserNameBlock
-      : clipEllipsis(compactUserNameBlock, Math.max(1, rem - (docItems.length ? docItems[0]!.header.length + 4 : 0)));
-    if (chosenUser) {
-      outBlocks.push(chosenUser);
-      rem -= chosenUser.length;
-    }
-  }
-  if (docItems.length && rem > 0) {
-    const sepCost = outBlocks.length ? 2 : 0;
-    const docRem = rem - sepCost;
-    const headersOverhead = docItems.reduce((s, it) => s + it.header.length, 0) + (docItems.length - 1) * 2;
-    if (docRem > headersOverhead + docItems.length) {
-      let availBody = docRem - headersOverhead;
-      const alloc = new Array<number>(docItems.length).fill(0);
-      const pendingIdx = docItems.map((_, idx) => idx);
-      while (pendingIdx.length && availBody > 0) {
-        const share = Math.max(1, Math.floor(availBody / pendingIdx.length));
-        let settledShort = false;
-        for (let k = pendingIdx.length - 1; k >= 0; k--) {
-          const idx = pendingIdx[k]!;
-          if (docItems[idx]!.body.length <= share) {
-            alloc[idx] = docItems[idx]!.body.length;
-            availBody -= alloc[idx]!;
-            pendingIdx.splice(k, 1);
-            settledShort = true;
-          }
-        }
-        if (!settledShort) {
-          pendingIdx.forEach((idx, k) => {
-            alloc[idx] = k === pendingIdx.length - 1 ? availBody - share * (pendingIdx.length - 1) : share;
-          });
-          break;
-        }
-      }
-      for (let i = 0; i < docItems.length; i++) {
-        const capForDoc = Math.max(1, alloc[i]!);
-        const body = docItems[i]!.file === "identity-agreement.md"
-          ? prioritizeIdentityAgreementBody(docItems[i]!.body, capForDoc)
-          : clipEllipsis(docItems[i]!.body, capForDoc);
-        outBlocks.push(`${docItems[i]!.header}${body}`);
-      }
-    } else {
-      let left = docRem;
-      for (let i = 0; i < docItems.length; i++) {
-        const itemSep = i > 0 ? 2 : 0;
-        const avail = left - itemSep - docItems[i]!.header.length;
-        if (avail < 1) break;
-        const body = docItems[i]!.file === "identity-agreement.md"
-          ? prioritizeIdentityAgreementBody(docItems[i]!.body, avail)
-          : clipEllipsis(docItems[i]!.body, avail);
-        outBlocks.push(`${docItems[i]!.header}${body}`);
-        left -= itemSep + docItems[i]!.header.length + body.length;
-      }
-    }
-  }
-  const capped = outBlocks.length ? `${heading}\n${outBlocks.join("\n\n")}` : clipEllipsis(full, cap);
-  return capped.length <= cap ? capped : clipEllipsis(capped, cap);
-}
 
 function formatTopicBindingLines(
   ctx: Pick<MainBrainPromptContext, "language" | "projects" | "localEnvId" | "topicProjectId" | "topicTargetDeviceId" | "redact">,
@@ -732,7 +404,7 @@ function computeRemainingCombinedSeedBudget(
 
 function buildSessionSeedWithBudget(
   ctx: MainBrainPromptContext & { livingSummary?: string },
-  opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number },
+  opts?: { maxSeedChars?: number; maxDynamicAndContextChars?: number; priorIdentitySnapshot?: IdentityPromptSnapshot },
 ): string {
   const rawLang = ctx.language?.trim();
   const isEn = rawLang?.toLowerCase().startsWith("en") ?? false;
@@ -815,7 +487,7 @@ function buildSessionSeedWithBudget(
 
   const dynamicBudget = Math.max(0, nonSummaryBudget - (sessionContextSection ? sessionContextSection.length + (dynamicDocs.length ? 2 : 0) : 0));
   const sections: string[] = [
-    ...formatDynamicPersonalSections(dynamicDocs, redact, dynamicBudget),
+    ...formatDynamicPersonalSections(dynamicDocs, redact, dynamicBudget, opts?.priorIdentitySnapshot),
     ...(sessionContextSection ? [sessionContextSection] : []),
     ...(livingSummarySection ? [livingSummarySection] : []),
   ];
@@ -826,13 +498,20 @@ function buildSessionSeedWithBudget(
 /** Builds Plane 2 compact session seed (Turn 1 and post-compaction re-anchor only). */
 export function buildMainBrainSessionSeed(
   ctx: MainBrainPromptContext & { livingSummary?: string },
-  opts?: { staticPromptLength?: number; extraInlineChars?: number; includeWrapperOverhead?: boolean },
+  opts?: {
+    staticPromptLength?: number;
+    extraInlineChars?: number;
+    includeWrapperOverhead?: boolean;
+    priorIdentitySnapshot?: IdentityPromptSnapshot;
+  },
 ): string {
   if (opts?.staticPromptLength !== undefined) {
     const rem = computeRemainingCombinedSeedBudget(ctx, opts.staticPromptLength, opts);
-    return buildSessionSeedWithBudget(ctx, { maxSeedChars: rem, maxDynamicAndContextChars: rem });
+    return buildSessionSeedWithBudget(ctx, {
+      maxSeedChars: rem, maxDynamicAndContextChars: rem, priorIdentitySnapshot: opts.priorIdentitySnapshot,
+    });
   }
-  return buildSessionSeedWithBudget(ctx);
+  return buildSessionSeedWithBudget(ctx, opts?.priorIdentitySnapshot ? { priorIdentitySnapshot: opts.priorIdentitySnapshot } : undefined);
 }
 
 /** Builds full live environment payload returned on-demand by `kulo_tasks(action="environment")`. */

@@ -4842,4 +4842,394 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     expect(httpReadAfter.data.content).toBe(textB);
     expect(httpReadAfter.data.version.preferencesRevision).toBe(2);
   });
+
+  it("Gate 2-4 R8 Counterexamples: R4-03 08:00 offline 0-tx wait, R4-07 HA smoke critical + ACP relay fail single notification, P2-03 #2 auto-armed 60,001ms timer recovery, and MF-13 keyless 503->GET->retry + A/B/C replay cmd-A", async () => {
+    let clock = Date.UTC(2026, 11, 30, 22, 59, 0);
+    let emitOnline = false;
+    const emitted: P.MainSessionNotificationEvent[] = [];
+    const timers = new Map<number, { fn: () => void; dueAt: number }>();
+    let nextTimerId = 1;
+
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+    observeAssistantConnectorEpochs(harness);
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+    const t2300 = Date.UTC(2026, 11, 30, 23, 0, 0);
+    const t0800 = Date.UTC(2026, 11, 31, 8, 0, 0);
+
+    await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.activeRootConversationId = rootCid;
+      st.topics!.root!.conversationId = rootCid;
+      st.topics!.root!.assistant = {
+        defaultModel: "", thinkingLevel: "medium",
+        mainBrain: { provider: "acp:hermes", modelId: "m1", thinkingLevel: "medium", posture: "isolated_brain" },
+      };
+      st.conversationToTopic![String(rootCid)] = "root";
+      ensureAssistantState(asst);
+      asst.enabled = true;
+      asst.lark = { enabled: true, selectedProfiles: ["default"] };
+      asst.homeAssistant = { enabled: true, baseUrl: "http://127.0.0.1:8123", hasToken: true };
+      asst.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      asst.watchRules = [{
+        id: "wr_r8_2300", label: "23点到期发布监控", mode: "continuous", status: "active",
+        apps: ["飞书"], keywords: ["构建"], expiresAt: t2300, createdAt: clock, updatedAt: clock,
+      }];
+    }, BG);
+
+    const wakeService = new AssistantProactiveWakeService({
+      harness, redact: idFn, agentName: () => "Kulo", canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: rootConv }),
+      resumeIfNotRecovering: () => {}, onItemsChanged: () => {}, onTopicsChanged: () => {},
+      canEmitNotification: () => emitOnline,
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        emitted.push(ev);
+        return true;
+      },
+      onAcpMainBrainRelay: async () => undefined,
+      getProactivePreferencesText: () => "",
+      setTimer: (fn, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, dueAt: clock + delayMs });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (h) => { timers.delete(h as unknown as number); },
+      now: () => clock,
+    });
+    registerCleanup(() => wakeService.close());
+
+    // --- [1] R4-03: 22:59 offline publish -> 23:01 expired rule enters quiet_hours_deferred -> offline at 08:00 quiet end -> 0 background loop for 6s -> online reconnect delivers once! ---
+    const r8PubRec = await harness.commit(async (tx) => {
+      const [asst, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      const rule = asst.watchRules![0]!;
+      const rv = ruleVersion(rule);
+      const larkEpoch = computeProactiveAuthEpoch(asst, st, "root", "lark:default");
+      const pubEntry = await tx.appendEntry(ContentPublicationEntry, rootCid as ConversationId, {
+        data: { parts: [{ partId: "p-r8", type: "markdown", text: "22:59离线审议完成并已公开的构建结论" }], fallbackText: "22:59离线审议完成并已公开的构建结论", wakeId: "wake-r8-0800-loop", createdAt: clock } as never,
+      });
+      return admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-r8-0800-loop", target: "root", conversationId: rootCid, generation: 1, track: "unrequested",
+        situationId: "sit_r8_0800", situationKey: "lark:r8_0800", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "夜间构建结果", summary: "构建完成", authEpoch: larkEpoch,
+        ruleIds: [], ruleVersions: { [rule.id]: rv },
+        requestId: "kulo:assistant-wake:wake-r8-0800-loop",
+        reviewOutcome: "publish_requested", disposition: "deliver", deliveryStatus: "published",
+        publicationRef: publicationRef(rootCid, Number(pubEntry.id)),
+        notificationPending: true, notificationId: "notif-r8-0800-loop",
+        createdAt: clock, updatedAt: clock,
+      });
+    }, BG);
+
+    // Step 2: 23:01 reconnect attempt -> rule expired / quiet hours active -> enters `quiet_hours_deferred`, user goes offline again!
+    clock = t2300 + 60_000;
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    emitOnline = false;
+    expect(emitted).toHaveLength(0);
+    const recAt2301 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r8PubRec.key]!;
+    expect(recAt2301.outcomeReason).toBe("quiet_hours_deferred");
+    expect(recAt2301.notificationPending).toBe(true);
+    expect(recAt2301.publicationRef).toBe(r8PubRec.publicationRef);
+    expect([...timers.values()].some((t) => t.dueAt === t0800)).toBe(true);
+
+    // Step 3: Next morning 08:00:00 quiet hours end while user is STILL offline!
+    clock = t0800;
+    for (const [tid, t] of [...timers.entries()]) {
+      if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+    }
+    for (let w = 0; w < 20; w++) await new Promise((r) => setTimeout(r, 5));
+
+    const recAt0800 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r8PubRec.key]!;
+    expect(recAt0800.outcomeReason).toBe("offline_deferred");
+    expect(recAt0800.deliveryStatus).toBe("published");
+    expect(recAt0800.publicationRef).toBe(r8PubRec.publicationRef);
+    expect(recAt0800.notificationPending).toBe(true);
+    expect(timers.size).toBe(0);
+
+    // Observe continuously for 6 seconds (08:00:01 .. 08:00:06): 0 timers, 0 commits, updatedAt stays completely constant!
+    const baselineUpdatedAt = recAt0800.updatedAt;
+    let extraCommitsDuring6s = 0;
+    const origCommitR8 = harness.commit.bind(harness);
+    const commitCounterSpy = vi.spyOn(harness, "commit").mockImplementation(((fn: Parameters<typeof harness.commit>[0], c?: Parameters<typeof harness.commit>[1]) => {
+      extraCommitsDuring6s++;
+      return origCommitR8(fn, c);
+    }) as typeof harness.commit);
+    try {
+      for (let sec = 1; sec <= 6; sec++) {
+        clock = t0800 + sec * 1_000;
+        for (const [tid, t] of [...timers.entries()]) {
+          if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        const snapSec = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r8PubRec.key]!;
+        expect(snapSec.updatedAt).toBe(baselineUpdatedAt);
+      }
+      expect(extraCommitsDuring6s).toBe(0);
+      expect(timers.size).toBe(0);
+      expect(emitted).toHaveLength(0);
+    } finally {
+      commitCounterSpy.mockRestore();
+    }
+
+    // Real client reconnect at 08:10:00 delivers the pending published notification cleanly once!
+    clock = t0800 + 10 * 60_000;
+    emitOnline = true;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.id).toBe("notif-r8-0800-loop");
+    expect(emitted[0]!.summary).toContain("22:59离线审议完成并已公开的构建结论");
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[r8PubRec.key]?.notifiedAt).toBe(clock);
+
+    // --- [2] R4-07: Connected user + Home Assistant smoke alert (isCritical=true) + ACP relay unavailable -> EXACTLY 1 critical notification (0 duplicate high)! ---
+    emitted.length = 0;
+    clock += 60_000;
+    const smokeEv = makeAssistantEvent({
+      id: "ev_r8_ha_smoke_online", appId: HA, appLabel: "Home Assistant",
+      title: "厨房烟雾传感器告警", body: "smoke detected in kitchen", occurredAt: clock,
+    });
+    const smokeRes = await wakeService.executeWake({
+      situationId: "sit_r8_smoke_online", situationKey: "ha:smoke_online",
+      digest: {
+        id: "dig_r8_smoke_online", appId: HA, appLabel: "Home Assistant", category: "alert",
+        urgency: "critical", disposition: "notify_brain", digest: "厨房检测到烟雾",
+        eventIds: [smokeEv.id], createdAt: clock,
+      } as never,
+      events: [smokeEv], title: "厨房烟雾告警", summary: "检测到烟雾，请立即确认",
+      matchedRules: [], isCritical: true, priorUpdatedAt: 0,
+    });
+    expect(smokeRes.status).toBe("woken");
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.urgency).toBe("critical");
+    expect(emitted[0]!.breakthroughForeground).toBe(true);
+    expect(emitted[0]!.dedupeKey).toBe("situation:sit_r8_smoke_online");
+
+    const smokeWakeId = (smokeRes as { wakeId: string }).wakeId;
+    const smokeRec = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.wakeId === smokeWakeId)!;
+    expect(smokeRec.notifiedAt).toBe(clock);
+    expect(smokeRec.notificationPending).toBeUndefined();
+    expect(smokeRec.deliveryStatus).toBe("published");
+    expect(smokeRec.outcomeReason).toBe("acp_relay_unavailable");
+    expect(emitted[0]!.id).toBe(smokeRec.notificationId);
+
+    // Subsequent reconcilePendingDeliveries MUST emit 0 additional notifications!
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+
+    // Companion R4-07 check: Offline critical HA smoke alert + ACP relay fail preserves notificationPending & same notificationId for reconnect!
+    emitted.length = 0;
+    emitOnline = false;
+    clock += 60_000;
+    const smokeEvOffline = makeAssistantEvent({
+      id: "ev_r8_ha_smoke_offline", appId: HA, appLabel: "Home Assistant",
+      title: "车库烟雾告警", body: "smoke detected in garage", occurredAt: clock,
+    });
+    const smokeOfflineRes = await wakeService.executeWake({
+      situationId: "sit_r8_smoke_offline", situationKey: "ha:smoke_offline",
+      digest: {
+        id: "dig_r8_smoke_offline", appId: HA, appLabel: "Home Assistant", category: "alert",
+        urgency: "critical", disposition: "notify_brain", digest: "车库检测到烟雾",
+        eventIds: [smokeEvOffline.id], createdAt: clock,
+      } as never,
+      events: [smokeEvOffline], title: "车库烟雾告警", summary: "离线期间烟雾告警",
+      matchedRules: [], isCritical: true, priorUpdatedAt: 0,
+    });
+    expect(smokeOfflineRes.status).toBe("woken");
+    expect(emitted).toHaveLength(0);
+    const offlineWakeId = (smokeOfflineRes as { wakeId: string }).wakeId;
+    const offlineRecBefore = Object.values((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records).find((r) => r.wakeId === offlineWakeId)!;
+    expect(offlineRecBefore.notificationPending).toBe(true);
+    expect(offlineRecBefore.notifiedAt).toBeUndefined();
+    expect(offlineRecBefore.notificationId).toBeTruthy();
+
+    emitOnline = true;
+    clock += 5_000;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.id).toBe(offlineRecBefore.notificationId);
+    expect(emitted[0]!.urgency).toBe("critical");
+
+    // --- [3] P2-03 (#2): Committing pending + in_flight backstage review AFTER startup reconcile auto-arms 60s timer (0 manual reconcile calls) and auto-recovers at 60,001ms! ---
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.quietHours = { enabled: false, start: "23:00", end: "08:00" };
+      asst.watchRules = [{
+        id: "wr_r8_cont_bs", label: "持续审议监控", mode: "continuous", status: "active",
+        apps: ["飞书"], keywords: ["审议"], createdAt: clock, updatedAt: clock,
+      }];
+    }, BG);
+    const contBsVer = ruleVersion((await harness.snapshot(AssistantDoc, BG))!.watchRules![0]!);
+    await wakeService.reconcilePendingDeliveries(BG);
+    emitted.length = 0;
+    timers.clear();
+
+    const autoBsStart = clock;
+    const autoBsWakeId = "wake-r8-auto-60s-bs";
+    const autoBsRec = await harness.commit(async (tx) => {
+      const r = await admitProactiveDeliveryInTx(tx, {
+        wakeId: autoBsWakeId, target: "root", conversationId: rootCid, generation: 1, track: "requested",
+        situationId: "sit_r8_auto_bs", situationKey: "lark:r8_auto_bs", sourceApp: "lark:default", sourceLabel: "飞书",
+        title: "无手动调用自动60秒恢复", summary: "模型挂起60秒后自动补偿通知",
+        ruleIds: ["wr_r8_cont_bs"], ruleVersions: { wr_r8_cont_bs: contBsVer },
+        requestId: `kulo:assistant-wake:${autoBsWakeId}`,
+        reviewOutcome: "pending", createdAt: autoBsStart, updatedAt: autoBsStart,
+      });
+      const b = await tx.doc(BackstageBudgetDoc);
+      ensureBackstageBudgetState(b);
+      b.reviewTasks![`wake:assistant_wake:${autoBsWakeId}`] = {
+        candidateKey: `wake:assistant_wake:${autoBsWakeId}`, fingerprint: "fp-r8-auto-60s", track: "requested",
+        status: "in_flight", wakeId: autoBsWakeId, topicId: "root", conversationId: rootCid,
+        deliveryRecordKey: r.key, retryable: true, attempts: 1, updatedAt: autoBsStart,
+      };
+      b.revision++;
+      return r;
+    }, BG);
+
+    // WITHOUT calling reconcilePendingDeliveries() or syncQuietResumeTimer(), timer MUST already be armed for autoBsStart + 60,000!
+    expect(timers.size).toBeGreaterThan(0);
+    expect([...timers.values()].some((t) => t.dueAt === autoBsStart + 60_000)).toBe(true);
+
+    // Advance to 60,001ms and fire ONLY the scheduled timer callback (no manual reconcilePendingDeliveries / reconnect)!
+    clock = autoBsStart + 60_001;
+    expect(
+      inspectActiveBackstageReviewWakeSchedule(
+        await harness.snapshot(ProactiveDeliveryDoc, BG),
+        await harness.snapshot(BackstageBudgetDoc, BG),
+        clock,
+      ).hasDue,
+    ).toBe(true);
+    for (const [tid, t] of [...timers.entries()]) {
+      if (t.dueAt <= clock) { timers.delete(tid); t.fn(); }
+    }
+    for (let w = 0; w < 30 && emitted.length < 1; w++) await new Promise((r) => setTimeout(r, 10));
+    expect(emitted).toHaveLength(1);
+    expect((await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[autoBsRec.key]?.notifiedAt).toBe(clock);
+
+    // --- [4] MF-13 Counterexamples 1 & 2: Keyless HTTP 503 -> GET -> retry returns 200 (and rejects if rev2 intervened), plus A->X, B->Y, C->X(503), replay cmd-A returns A's rev1 on 1st call! ---
+    const r8HttpFx = await openAsstHub(mkFaux([() => txt("ok")]), { http: true });
+    const r8PendingPath = path.join(r8HttpFx.identityDir, PROACTIVE_PREFERENCES_PENDING_FILE);
+    const r8TextX = "# 主动提醒偏好\n- 每天 23:00–07:30 免打扰（R8版本X）。\n";
+    const r8TextY = "# 主动提醒偏好\n- 每天 22:00–08:00 免打扰（R8版本Y）。\n";
+
+    // Counterexample 1: Keyless HTTP read rev0 -> POST save (no commandId) fails 503 -> GET reconciles to rev1 -> exact same keyless POST retry returns 200 rev1!
+    const get0 = await r8HttpFx.api!.get<P.IdentityRead>(`/api/identity/file?file=${PROACTIVE_PREFERENCES_FILE}`);
+    expect(get0.status).toBe(200);
+    expect(get0.data.version.preferencesRevision).toBe(0);
+
+    const origHttpCommit = r8HttpFx.hub.harness.commit.bind(r8HttpFx.hub.harness);
+    let failNextDurablePrefs = true;
+    const httpCommitSpy = vi.spyOn(r8HttpFx.hub.harness, "commit").mockImplementation((async (fn: Parameters<typeof r8HttpFx.hub.harness.commit>[0], c?: Parameters<typeof r8HttpFx.hub.harness.commit>[1]) => {
+      if (failNextDurablePrefs && fs.existsSync(r8PendingPath)) {
+        failNextDurablePrefs = false;
+        throw new Error("SQLITE_FULL: durable commit failed during keyless Web save");
+      }
+      return origHttpCommit(fn, c);
+    }) as typeof r8HttpFx.hub.harness.commit);
+    let keylessPendingBackupId = "";
+    try {
+      const save503 = await r8HttpFx.api!.post<{ code?: string }>("/api/identity/save", {
+        file: PROACTIVE_PREFERENCES_FILE, expected: get0.data.version, content: r8TextX,
+        summary: "无commandId首次保存遇503", dualSignConfirmed: true,
+      });
+      expect(save503.status).toBe(503);
+      expect(fs.existsSync(r8PendingPath)).toBe(true);
+      keylessPendingBackupId = (JSON.parse(fs.readFileSync(r8PendingPath, "utf8")) as ProactivePreferencesPendingRecord).backupId;
+    } finally {
+      httpCommitSpy.mockRestore();
+    }
+
+    // GET reconciles pending journal from rev0 -> rev1!
+    const get1 = await r8HttpFx.api!.get<P.IdentityRead>(`/api/identity/file?file=${PROACTIVE_PREFERENCES_FILE}`);
+    expect(get1.status).toBe(200);
+    expect(get1.data.version.preferencesRevision).toBe(1);
+    expect(fs.existsSync(r8PendingPath)).toBe(false);
+
+    // Exact same keyless POST retry (with original expected = get0.data.version = rev0, NO commandId!) MUST return 200 with rev1 receipt!
+    const keylessRetry200 = await r8HttpFx.api!.post<P.IdentitySaved>("/api/identity/save", {
+      file: PROACTIVE_PREFERENCES_FILE, expected: get0.data.version, content: r8TextX,
+      summary: "无commandId首次保存遇503", dualSignConfirmed: true,
+    });
+    expect(keylessRetry200.status).toBe(200);
+    expect(keylessRetry200.data.version.preferencesRevision).toBe(1);
+    expect(keylessRetry200.data.backupId).toBe(keylessPendingBackupId);
+    expect(keylessRetry200.data.unchanged).toBe(false);
+
+    // Counterexample 2: cmd-A writes X ( wait: currently at rev1=X, let's test on fresh directory for exact A->X(rev1), B->Y(rev2), C->X on B(503), replay cmd-A -> rev1 on 1st call! )
+    // Also verify on r8HttpFx that after advancing to rev2 (Y), the old keyless rev0 retry NO LONGER matches (returns 409)!
+    const saveHttpRev2 = await r8HttpFx.api!.post<P.IdentitySaved>("/api/identity/save", {
+      file: PROACTIVE_PREFERENCES_FILE, expected: get1.data.version, content: r8TextY,
+      summary: "推进到rev2", commandId: "r8-http-rev2", dualSignConfirmed: true,
+    });
+    expect(saveHttpRev2.status).toBe(200);
+    expect(saveHttpRev2.data.version.preferencesRevision).toBe(2);
+    const staleKeylessAfterRev2 = await r8HttpFx.api!.post<{ code?: string }>("/api/identity/save", {
+      file: PROACTIVE_PREFERENCES_FILE, expected: get0.data.version, content: r8TextX,
+      summary: "rev2介入后旧无key重试必须409", dualSignConfirmed: true,
+    });
+    expect(staleKeylessAfterRev2.status).toBe(409);
+
+    // Exact Counterexample 2 (`A -> X (rev1), B -> Y (rev2), C -> X on B fails 503, replay cmd-A`):
+    const abcDir = useTempDir("kulo-r8-mf13-abc-");
+    const abcPendingPath = path.join(abcDir, PROACTIVE_PREFERENCES_PENDING_FILE);
+    const abcHarness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => abcHarness.close(BG));
+    const idfAbc = new KuloIdentityFiles(() => ({ directory: abcDir, directoryRevision: 1 }), { managedDirectory: abcDir });
+    idfAbc.setProactivePreferencesRevisionReader(async () => (await abcHarness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision ?? 0);
+    idfAbc.setProactivePreferencesPendingReconciler((rec) => reconcileProactivePreferencesPendingRecord(abcHarness, rec, BG));
+    idfAbc.setProactivePreferencesCommandLookup((q) => lookupProactivePreferencesCommand(abcHarness, q, BG));
+
+    const abcV0 = (await idfAbc.read(PROACTIVE_PREFERENCES_FILE)).version;
+    const abcA = await idfAbc.save({
+      file: PROACTIVE_PREFERENCES_FILE, expected: abcV0, content: r8TextX,
+      summary: "A写X", commandId: "cmd-A", dualSignConfirmed: true,
+    });
+    expect(abcA.version.preferencesRevision).toBe(1);
+
+    const abcB = await idfAbc.save({
+      file: PROACTIVE_PREFERENCES_FILE, expected: abcA.version, content: r8TextY,
+      summary: "B写Y", commandId: "cmd-B", dualSignConfirmed: true,
+    });
+    expect(abcB.version.preferencesRevision).toBe(2);
+
+    const origAbcCommit = abcHarness.commit.bind(abcHarness);
+    let failAbcC = true;
+    const abcCommitSpy = vi.spyOn(abcHarness, "commit").mockImplementation((async (fn: Parameters<typeof abcHarness.commit>[0], c?: Parameters<typeof abcHarness.commit>[1]) => {
+      if (failAbcC && fs.existsSync(abcPendingPath)) {
+        failAbcC = false;
+        throw new Error("SQLITE_FULL: C failed after pending write");
+      }
+      return origAbcCommit(fn, c);
+    }) as typeof abcHarness.commit);
+    let pendingC!: ProactivePreferencesPendingRecord;
+    try {
+      await expect(idfAbc.save({
+        file: PROACTIVE_PREFERENCES_FILE, expected: abcB.version, content: r8TextX,
+        summary: "C基于B写X失败", commandId: "cmd-C", dualSignConfirmed: true,
+      })).rejects.toMatchObject({ status: 503 });
+      expect(fs.existsSync(abcPendingPath)).toBe(true);
+      pendingC = JSON.parse(fs.readFileSync(abcPendingPath, "utf8")) as ProactivePreferencesPendingRecord;
+    } finally {
+      abcCommitSpy.mockRestore();
+    }
+
+    // 1st replay of cmd-A (while C's .pending.json is still on disk and expected=abcB.version!) MUST return A's rev1 receipt (NEVER C's rev3)!
+    const firstReplayA = await idfAbc.save({
+      file: PROACTIVE_PREFERENCES_FILE, expected: abcB.version, content: r8TextX,
+      summary: "第一次重放A", commandId: "cmd-A", dualSignConfirmed: true,
+    });
+    expect(firstReplayA.version.preferencesRevision).toBe(1);
+    expect(firstReplayA.backupId).toBe(abcA.backupId);
+    expect(firstReplayA.version.sha256).toBe(abcA.version.sha256);
+
+    // And replaying cmd-C returns C's reconciled rev3 receipt!
+    const replayC = await idfAbc.save({
+      file: PROACTIVE_PREFERENCES_FILE, expected: abcB.version, content: r8TextX,
+      summary: "重放C", commandId: "cmd-C", dualSignConfirmed: true,
+    });
+    expect(replayC.version.preferencesRevision).toBe(3);
+    expect(replayC.backupId).toBe(pendingC.backupId);
+  });
 });

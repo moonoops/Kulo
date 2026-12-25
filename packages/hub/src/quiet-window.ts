@@ -93,6 +93,7 @@ export function evaluateEffectiveQuietWindow(input: {
 
 export interface QuietResumeScheduler {
   sync(forceFlushIfDue?: boolean): Promise<number | null>;
+  hintWakeAt?(wakeAt: number): void;
   close(): void;
 }
 
@@ -174,6 +175,10 @@ export function createQuietResumeScheduler(opts: {
     return p;
   };
   const sync = (forceFlushIfDue = true): Promise<number | null> => syncImpl(forceFlushIfDue, false);
+  const hintWakeAt = (wakeAt: number) => {
+    if (closed || !Number.isFinite(wakeAt)) return;
+    if (handle === undefined || armedAt === null || wakeAt < armedAt) arm(wakeAt);
+  };
   const unsub = onGlobalProactivePreferencesChanged(() => { void sync(true); });
-  return { sync, close: () => { closed = true; unsub(); clear(); } };
+  return { sync, hintWakeAt, close: () => { closed = true; unsub(); clear(); } };
 }

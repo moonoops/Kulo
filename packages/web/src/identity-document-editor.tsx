@@ -1,7 +1,7 @@
 /** Identity & relationship document editor: CAS guard, Diff review, Dual-Sign Modal & Rollback. */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button, Checkbox, Input, Label, Spinner, TextArea, TextField } from "@heroui/react";
-import type { IdentityFile, IdentityProposal, IdentityRead, IdentityVersion } from "@kulo/protocol";
+import type { IdentityFile, IdentityProposal, IdentityRead, IdentityRollbackRequest, IdentityVersion, IdentityWriteRequest } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { AppModal, StatusAlert } from "./components/ui-primitives";
 import { useRegisterShortcutSave } from "./features/shortcuts/shortcuts";
@@ -16,6 +16,25 @@ const cloneIdentityVersion = (v: IdentityVersion): IdentityVersion =>
   v.preferencesRevision !== undefined
     ? { directoryRevision: v.directoryRevision, sha256: v.sha256, preferencesRevision: v.preferencesRevision }
     : { directoryRevision: v.directoryRevision, sha256: v.sha256 };
+
+const makeIdentityCommandId = (): string =>
+  typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID()
+    : `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+export function resolveStableIdentityCommandId(
+  cache: { current: { key: string; commandId: string } | null },
+  intent: { kind: "save" | "rollback"; file: IdentityFile; expected: IdentityVersion; target: string },
+): string {
+  const key = JSON.stringify([
+    intent.kind, intent.file, intent.expected.directoryRevision,
+    intent.expected.sha256 ?? null, intent.expected.preferencesRevision ?? null, intent.target,
+  ]);
+  if (cache.current?.key === key) return cache.current.commandId;
+  const commandId = makeIdentityCommandId();
+  cache.current = { key, commandId };
+  return commandId;
+}
 
 interface IdentityReviewState {
   open: boolean; file: IdentityFile; before: string; after: string;
@@ -140,6 +159,7 @@ export function IdentityDocumentEditor({
   const tooLarge = byteSize > 64 * 1024;
   const sizeMsgId = useId();
   const meta = useRef({ seq: 0, dirty, readExists: st.read ? st.read.exists : null, loc: { file, directoryRevision, refreshKey }, lang: language });
+  const saveCmdRef = useRef<{ key: string; commandId: string } | null>(null);
   meta.current.dirty = dirty;
   meta.current.readExists = st.read ? st.read.exists : null;
   useReportFlag(dirty, onDirtyChange);
@@ -191,6 +211,7 @@ export function IdentityDocumentEditor({
     } finally { patch({ busy: false }); }
   };
   const finishSave = async (notice: string, closeReview = false) => {
+    saveCmdRef.current = null;
     setSt((c) => ({ ...c, error: undefined, notice, ...(closeReview ? { review: c.review ? { ...c.review, open: false } : null } : {}) }));
     await load(false);
     onSaved?.();
@@ -214,8 +235,14 @@ export function IdentityDocumentEditor({
       const expected = cloneIdentityVersion(review.expected ?? read.version);
       if (review.backupId) {
         if (directSave && file === "relationship.md") await kuloRest.rollbackRelationship({ expected, backupId: review.backupId, summary });
-        else await kuloRest.rollbackIdentityFile({ file, expected, backupId: review.backupId, summary, dualSignConfirmed: true });
-      } else await kuloRest.saveIdentityFile({ file, expected, content: review.after, summary, dualSignConfirmed: true });
+        else {
+          const commandId = resolveStableIdentityCommandId(saveCmdRef, { kind: "rollback", file, expected, target: review.backupId });
+          await kuloRest.rollbackIdentityFile({ file, expected, backupId: review.backupId, summary, dualSignConfirmed: true, commandId } as IdentityRollbackRequest);
+        }
+      } else {
+        const commandId = resolveStableIdentityCommandId(saveCmdRef, { kind: "save", file, expected, target: review.after });
+        await kuloRest.saveIdentityFile({ file, expected, content: review.after, summary, dualSignConfirmed: true, commandId } as IdentityWriteRequest);
+      }
       await finishSave(review.backupId ? tr("已恢复备份", "Backup restored") : tr("已保存", "Saved"), true);
     }, tr("保存失败", "Save failed"), () => tr("文件已被更新，请重新读取。", "File updated. Read it again."));
   };
@@ -227,11 +254,13 @@ export function IdentityDocumentEditor({
       if (file === "relationship.md") {
         await kuloRest.saveRelationship({ expected, content, summary: tr("修订协作关系", "Update collaboration") });
       } else {
+        const commandId = resolveStableIdentityCommandId(saveCmdRef, { kind: "save", file, expected, target: content });
         await kuloRest.saveIdentityFile({
           file, expected, content,
           summary: tr(`更新 ${fileLabel(file)}`, `Update ${fileLabel(file)}`),
           dualSignConfirmed: true,
-        });
+          commandId,
+        } as IdentityWriteRequest);
       }
       await finishSave(tr("已保存", "Saved"));
     }, tr("保存失败", "Save failed"), (err) => (err instanceof Error ? err.message : tr("保存失败", "Save failed")));
@@ -276,7 +305,10 @@ export function IdentityDocumentEditor({
               rows={18} value={st.content} spellCheck={false} readOnly={blocked} variant="secondary" fullWidth
               className="scrollbar kulo-identity-textarea resize-y border-0 bg-transparent px-4 py-3 font-mono text-sm shadow-none"
               style={{ minHeight: "clamp(360px, calc(100dvh - 400px), 640px)" }}
-              onChange={(e) => patch({ content: e.target.value, notice: undefined })}
+              onChange={(e) => {
+                saveCmdRef.current = null;
+                patch({ content: e.target.value, notice: undefined });
+              }}
             />
           </div>
         )}

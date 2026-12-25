@@ -6,7 +6,7 @@ import { AssistantDoc, ensureAssistantState, isAssistantAppActive, recordWatchRu
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import {
-  evaluateProactivePreferencesText, hasExplicitProactivePreferenceIntent,
+  buildPendingRecoveryReceiptKey, evaluateProactivePreferencesText, hasExplicitProactivePreferenceIntent,
   IdentityFilesError, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles, type ProactivePreferenceCandidate,
   type ProactivePreferenceEvaluation, type ProactivePreferencesCommandLookupInput,
   type ProactivePreferencesCommandLookupResult, type ProactivePreferencesPendingRecord,
@@ -294,7 +294,7 @@ async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explic
 }
 
 export interface CommitProactivePreferencesOperationInput {
-  operationId: string; operation: "save" | "rollback"; commandId?: string; idempotencyKey: string; opDigest?: string;
+  operationId: string; operation: "save" | "rollback"; commandId?: string; idempotencyKey: string; extraReceiptKey?: string; opDigest?: string;
   opSummary: string; expectedSha256?: string | null; targetSha256: string | null; backupId: string | null;
   directoryRevision: number; preferencesRevision: number; savedAt: string; restoredMissing: boolean; unchanged?: boolean; content: string;
 }
@@ -308,7 +308,8 @@ export async function commitProactivePreferencesOperationInTx(
   tx: Tx, p: CommitProactivePreferencesOperationInput,
 ): Promise<{ rev: number; receipt: ProactivePreferencesSavedReceipt; deduplicated: boolean }> {
   const doc = await tx.doc(WorkContinuityDoc); ensureWorkContinuityState(doc);
-  const lookupKeys = expandContinuityPrefCommandKeys({ operationId: p.operationId, idempotencyKey: p.idempotencyKey, commandId: p.commandId });
+  const baseKeys = expandContinuityPrefCommandKeys({ operationId: p.operationId, idempotencyKey: p.idempotencyKey, commandId: p.commandId });
+  const lookupKeys = p.extraReceiptKey ? [...new Set([...baseKeys, p.extraReceiptKey])] : baseKeys;
   if (p.opDigest) {
     for (const k of lookupKeys) {
       if (doc.proactivePreferencesCommandDigests?.[k] && doc.proactivePreferencesCommandDigests[k] !== p.opDigest) {
@@ -359,7 +360,12 @@ export const reconcileProactivePreferencesPendingRecord = async (harness: Harnes
   const opDigest = pending.opDigest ?? computeProactivePreferencesOpDigest(pending.operation === "rollback" ? "rollback" : "write", {
     content: pending.content, backupId: pending.backupId,
   });
-  return (await harness.commit((tx) => commitProactivePreferencesOperationInTx(tx, { ...pending, opDigest, unchanged: false }), ctx)).rev;
+  const extraReceiptKey = !pending.commandId ? buildPendingRecoveryReceiptKey({
+    operation: pending.operation, directoryRevision: pending.directoryRevision,
+    expectedPreferencesRevision: Math.max(0, pending.preferencesRevision - 1),
+    expectedSha256: pending.expectedSha256, targetSha256: pending.targetSha256, opDigest,
+  }) : undefined;
+  return (await harness.commit((tx) => commitProactivePreferencesOperationInTx(tx, { ...pending, opDigest, extraReceiptKey, unchanged: false }), ctx)).rev;
 };
 
 export async function mutateProactivePreferencesWithRevision(
@@ -493,6 +499,7 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
   const rec = deliveryDoc.records[input.recKey];
   if (!rec || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || ((rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) && !rec.notificationPending)) return false;
   if (rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) {
+    if (rec.publicationRef) rec.deliveryStatus = "published";
     rec.outcomeReason = "quiet_hours_deferred";
     rec.updatedAt = input.now;
     return true;
@@ -632,7 +639,12 @@ export async function drainDeferredQuietHoursObligationsInTx(
       cancelledIds.push(c.id); dirty = true; continue;
     }
     Object.assign(c, { status: "owed" as const, updatedAt: input.now });
-    if (linked && linked.deliveryStatus !== "published") {
+    if (linked && (linked.deliveryStatus === "published" || Boolean(linked.publicationRef))) {
+      if (linked.publicationRef) linked.deliveryStatus = "published";
+      if (linked.outcomeReason === "quiet_hours_deferred") linked.outcomeReason = "offline_deferred";
+      if (linked.notifiedAt === undefined) linked.notificationPending = true;
+      linked.updatedAt = Math.max(linked.updatedAt, input.now);
+    } else if (linked) {
       if (linked.ruleIds.length > 1) {
         const activeRuleIds = linked.ruleIds.filter((rid) => !isRuleRevoked(rid));
         if (activeRuleIds.length > 0 && activeRuleIds.length < linked.ruleIds.length) linked.ruleIds = activeRuleIds;
@@ -644,13 +656,22 @@ export async function drainDeferredQuietHoursObligationsInTx(
     dirty = true;
   }
   for (const rec of Object.values(deliveryDoc.records)) {
-    if (rec.deliveryStatus !== "deferred" || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key) || (input.topicId && rec.target !== input.topicId)) continue;
+    const isPubQuietDeferred = (rec.deliveryStatus === "published" || Boolean(rec.publicationRef))
+      && rec.notificationPending === true && rec.notifiedAt === undefined && rec.outcomeReason === "quiet_hours_deferred";
+    if ((rec.deliveryStatus !== "deferred" && !isPubQuietDeferred) || rec.disposition === "wake_owner" || rec.reviewOutcome === "cancelled" || seenDeliv.has(rec.key) || (input.topicId && rec.target !== input.topicId)) continue;
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
     const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
     if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone }).quiet) {
       deferredByQuiet = true; continue;
+    }
+    if (isPubQuietDeferred) {
+      if (rec.publicationRef) rec.deliveryStatus = "published";
+      rec.outcomeReason = "offline_deferred";
+      rec.notificationPending = true;
+      rec.updatedAt = Math.max(rec.updatedAt, input.now);
+      continue;
     }
     delete rec.compensatedAt;
     Object.assign(rec, { deliveryStatus: "owed" as const, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: input.now });
@@ -698,72 +719,38 @@ export async function rescheduleCheckBackInTx(
 }
 
 export async function controlCheckBackInTx(
-  tx: Tx,
-  input: {
-    id: string;
-    action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">;
-    at?: number; pauseReason?: string; now?: number;
-    expectedRevision?: number; expectedGeneration?: number;
-  },
+  tx: Tx, input: { id: string; action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">; at?: number; pauseReason?: string; now?: number; expectedRevision?: number; expectedGeneration?: number },
 ): Promise<CheckBackRecord> {
   const [cont, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
   return controlCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
 }
 
-export async function claimCheckBackInTx(
-  tx: Tx,
-  input: Omit<ClaimCheckBackInput, "asstDoc" | "grants" | "pendingWakes">,
-): Promise<ClaimCheckBackResult> {
-  const [cont, st, asst, handoff] = await Promise.all([
-    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
-  ]);
+export async function claimCheckBackInTx(tx: Tx, input: Omit<ClaimCheckBackInput, "asstDoc" | "grants" | "pendingWakes">): Promise<ClaimCheckBackResult> {
+  const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
-  return claimCheckBackInDoc(cont, st, {
-    ...input, asstDoc: asst, grants: handoff.grants,
-    pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
-  });
+  return claimCheckBackInDoc(cont, st, { ...input, asstDoc: asst, grants: handoff.grants, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
 }
 
-export const claimCheckBack = (
-  harness: Harness,
-  input: Omit<ClaimCheckBackInput, "asstDoc" | "grants" | "pendingWakes">,
-  ctx: Context = BG,
-) => harness.commit((tx) => claimCheckBackInTx(tx, input), ctx);
+export const claimCheckBack = (harness: Harness, input: Omit<ClaimCheckBackInput, "asstDoc" | "grants" | "pendingWakes">, ctx: Context = BG) =>
+  harness.commit((tx) => claimCheckBackInTx(tx, input), ctx);
 
-export async function verifyClaimedCheckBackBeforeDispatchInTx(
-  tx: Tx, input: { id: string; expectedGeneration: number; now: number },
-): Promise<VerifyClaimedCheckBackResult> {
-  const [cont, st, asst, handoff] = await Promise.all([
-    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
-  ]);
+export async function verifyClaimedCheckBackBeforeDispatchInTx(tx: Tx, input: { id: string; expectedGeneration: number; now: number }): Promise<VerifyClaimedCheckBackResult> {
+  const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
-  return verifyClaimedCheckBackBeforeDispatchInDocs(cont, st, asst, handoff.grants, {
-    ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
-  });
+  return verifyClaimedCheckBackBeforeDispatchInDocs(cont, st, asst, handoff.grants, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
 }
 
-export async function invalidateClaimedCheckBackInTx(
-  tx: Tx, input: { id: string; expectedGeneration: number; outcome: string; now: number },
-): Promise<CheckBackRecord | null> {
+export async function invalidateClaimedCheckBackInTx(tx: Tx, input: { id: string; expectedGeneration: number; outcome: string; now: number }): Promise<CheckBackRecord | null> {
   const [cont, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
-  return invalidateClaimedCheckBackInDoc(cont, {
-    ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
-  });
+  return invalidateClaimedCheckBackInDoc(cont, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
 }
 
-export async function completeCheckBackInTx(
-  tx: Tx, input: { id: string; expectedGeneration: number; outcome?: string; now?: number },
-): Promise<CheckBackRecord | null> {
-  const [cont, st, asst, handoff] = await Promise.all([
-    tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
-  ]);
+export async function completeCheckBackInTx(tx: Tx, input: { id: string; expectedGeneration: number; outcome?: string; now?: number }): Promise<CheckBackRecord | null> {
+  const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
   ensureWorkHandoffState(handoff);
-  return completeCheckBackInDoc(cont, {
-    ...input, stateDoc: st, asstDoc: asst, grants: handoff.grants,
-    pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
-  });
+  return completeCheckBackInDoc(cont, { ...input, stateDoc: st, asstDoc: asst, grants: handoff.grants, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
 }
 
 export const recoverCheckBacksInTx = async (tx: Tx, now: number): Promise<{ due: CheckBackRecord[]; upcoming: CheckBackRecord[]; interruptedClaimed: CheckBackRecord[] }> =>

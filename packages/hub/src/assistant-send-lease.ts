@@ -136,7 +136,8 @@ export function inspectActiveBackstageReviewWakeSchedule(
   let nextWakeAt: number | null = null;
   for (const rec of Object.values(delivSnap?.records ?? {})) {
     if (rec.reviewOutcome === "cancelled" || rec.supersededAt !== undefined || rec.supersededByKey !== undefined
-        || rec.notificationPending === true || (rec.reviewOutcome !== "pending" && rec.reviewOutcome !== "needs_evidence")) {
+        || (rec.notificationPending === true && rec.compensatedAt !== undefined)
+        || (rec.reviewOutcome !== "pending" && rec.reviewOutcome !== "needs_evidence")) {
       continue;
     }
     let hasActiveLease = false, hasExpiredLease = false;
@@ -472,6 +473,10 @@ export async function claimProactiveNotificationSend(
     }
 
     if (survivingRuleIds.length > 0) pruneSurvivingRecordedRules(curRec, survivingRuleIds);
+    if (isAlreadyPublished && curRec.outcomeReason === "quiet_hours_deferred") {
+      if (curRec.publicationRef) curRec.deliveryStatus = "published";
+      curRec.outcomeReason = "offline_deferred";
+    }
     const sendToken = `send-${randomUUID()}`;
     curRec.activeSendToken = sendToken;
     curRec.sendingLeaseUntil = ts + (p.leaseTtlMs ?? SEND_LEASE_TTL_MS);
@@ -529,6 +534,10 @@ export async function releaseProactiveNotificationSendLease(
     const rec = (await tx.doc(ProactiveDeliveryDoc)).records?.[recKey] as LeasedProactiveDeliveryRecord | undefined;
     if (rec && rec.activeSendToken === sendToken && rec.notifiedAt === undefined) {
       clearProactiveSendLease(rec);
+      if ((rec.deliveryStatus === "published" || Boolean(rec.publicationRef)) && rec.outcomeReason === "quiet_hours_deferred") {
+        if (rec.publicationRef) rec.deliveryStatus = "published";
+        rec.outcomeReason = "offline_deferred";
+      }
     }
   }, ctx);
 }
@@ -755,6 +764,15 @@ export async function commitProactiveWakeFailureOrCompensation(
       || Object.values(deliveryDoc.records ?? {}).some((o) => o.wakeId === curRec.wakeId && resolveDeliveryObligationId(o) !== obligationId);
     const notificationId = curRec.notificationId ?? `asst-wake-comp:${hasWakeCollision ? obligationId : curRec.wakeId}:${curRec.generation}`;
     const identity: ProactiveNotificationIdentity = { obligationId, generation: curRec.generation, notificationId };
+    if (curRec.notifiedAt !== undefined) {
+      await settleProactiveDeliveryInTx(tx, p.recKey, {
+        reviewOutcome: p.reviewOutcome, disposition: "deliver", deliveryStatus: "published",
+        outcomeReason: p.reason, compensatedAt: curRec.compensatedAt ?? ts,
+        notificationPending: false, notificationId, notifiedAt: curRec.notifiedAt, wakeEntryId: p.wakeEntryId, now: ts,
+      });
+      await settleEventReceipts(tx, p.receiptKeys, ts, curRec.ruleIds.length ? curRec.ruleIds : p.ruleIds, p.wakeId);
+      return { shouldNotify: false, notificationId, identity, itemsChanged };
+    }
     if (curRec.deliveryStatus === "published" && curRec.notificationPending === true) {
       curRec.notificationId = notificationId;
       curRec.updatedAt = Math.max(curRec.updatedAt, ts);

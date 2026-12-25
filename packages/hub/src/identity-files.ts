@@ -15,7 +15,8 @@ import {
 import { KuloHttpError } from "./core/errors.js";
 import { isRecord } from "./core/validation.js";
 import {
-  IDENTITY_AGREEMENT_FILE, MANAGED_IDENTITY_DIRECTORY_KEY, PROACTIVE_PREFERENCES_FILE, PROACTIVE_PREFERENCES_PENDING_FILE,
+  buildPendingRecoveryReceiptKey, IDENTITY_AGREEMENT_FILE, MANAGED_IDENTITY_DIRECTORY_KEY,
+  PROACTIVE_PREFERENCES_FILE, PROACTIVE_PREFERENCES_PENDING_FILE,
 } from "./identity-proactive-prefs.js";
 import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, getIdentityTemplate, isUneditedIdentityPlaceholder,
@@ -521,7 +522,15 @@ export class KuloIdentityFiles {
       this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision, rev);
       ver.preferencesRevision = rev; observedPrefsRevisionByVersion.set(ver, rev);
       const reconciledReceipt = { file: PROACTIVE_PREFERENCES_FILE, version: ver, backupId: p.backupId, unchanged: false, metadata, proactivePreferencesRevision: rev };
-      recordCompletedPrefsReceiptInDir(root.path, { commandId: p.commandId, idempotencyKey: p.idempotencyKey, operationId: p.operationId }, p.opDigest, reconciledReceipt);
+      const effDig = p.opDigest ?? digest(Buffer.from(p.operation === "rollback" ? `rollback:${p.backupId}` : `write:${text}`, "utf8"));
+      recordCompletedPrefsReceiptInDir(root.path, { commandId: p.commandId, idempotencyKey: p.idempotencyKey, operationId: p.operationId }, effDig, reconciledReceipt);
+      if (!p.commandId) {
+        const recKey = buildPendingRecoveryReceiptKey({
+          operation: p.operation, directoryRevision: p.directoryRevision, expectedPreferencesRevision: Math.max(0, rev - 1),
+          expectedSha256: bRec ? (bRec.previouslyMissing ? null : bRec.sha256) : p.expectedSha256, targetSha256: p.targetSha256, opDigest: effDig,
+        });
+        recordCompletedPrefsReceiptInDir(root.path, { idempotencyKey: recKey }, effDig, reconciledReceipt);
+      }
       await this.#recordActivePrefs(root.path, p.operation, this.#proactivePrefsRevision, text, !commitFn && !reconciler);
       await this.#unlinkPending(root);
       const prevSha256 = bRec ? (bRec.previouslyMissing ? null : bRec.sha256) : p.expectedSha256;
@@ -643,18 +652,11 @@ export class KuloIdentityFiles {
       let committed = false;
       try {
         return await serial(root.path, async () => {
-          let reconciled: (IdentitySaved & { proactivePreferencesRevision: number; prevSha256?: string | null }) | undefined;
+          let candSha: string | null | undefined;
           if (input.file === PROACTIVE_PREFERENCES_FILE) {
             const candTarget = await target(root).catch(() => undefined);
-            const candSha = candTarget ? (candTarget.exists ? digest(candTarget.bytes) : null) : undefined;
-            reconciled = await this.#reconcilePendingPrefsInLock(root, candSha, lockHooks, input.expected.sha256);
-            const expRev = lockHooks?.expectedPreferencesRevision ?? input.expected.preferencesRevision;
-            if (reconciled && !lockHooks?.beforeCommitInLock && candSha === reconciled.version.sha256
-                && reconciled.prevSha256 !== undefined && input.expected.sha256 === reconciled.prevSha256
-                && (expRev === undefined || expRev === reconciled.proactivePreferencesRevision - 1)) {
-              const { prevSha256: _prev, ...savedRec } = reconciled;
-              return savedRec;
-            }
+            candSha = candTarget ? (candTarget.exists ? digest(candTarget.bytes) : null) : undefined;
+            await this.#reconcilePendingPrefsInLock(root, candSha, lockHooks, input.expected.sha256);
           }
           const floorRev = input.file === PROACTIVE_PREFERENCES_FILE ? ((await this.#readPrefsRevisionFloor?.()) ?? 0) : 0;
           this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision, lastActivePrefsByDir.get(root.path)?.revision ?? 0, floorRev);
@@ -686,6 +688,25 @@ export class KuloIdentityFiles {
               }
             }
             const expRev = lockHooks?.expectedPreferencesRevision ?? input.expected.preferencesRevision;
+            if (!lockHooks?.commandId && !lockHooks?.idempotencyKey && !lockHooks?.operationId && !lockHooks?.beforeCommitInLock
+                && candSha !== undefined && this.#proactivePrefsRevision > 0
+                && (expRev === this.#proactivePrefsRevision - 1 || (expRev === undefined && this.#proactivePrefsRevision === 1))) {
+              const recKey = buildPendingRecoveryReceiptKey({
+                operation, directoryRevision: state.directoryRevision, expectedPreferencesRevision: this.#proactivePrefsRevision - 1,
+                expectedSha256: input.expected.sha256, targetSha256: candSha, opDigest: opDig,
+              });
+              const q: ProactivePreferencesCommandLookupInput = { idempotencyKey: recKey, opDigest: opDig };
+              const extHit = await this.#lookupPrefsCommand?.(q);
+              const hit = extHit && extHit.status !== "none" ? extHit : lookupCompletedPrefsReceiptInDir(root.path, q);
+              if (hit.status === "completed" && hit.receipt.proactivePreferencesRevision === this.#proactivePrefsRevision) {
+                const curSnap = await this.#snapshot(root, input.file);
+                if (curSnap.sha256 === hit.receipt.version.sha256) {
+                  const scVer: IdentityVersion = { ...hit.receipt.version, preferencesRevision: hit.receipt.proactivePreferencesRevision };
+                  observedPrefsRevisionByVersion.set(scVer, hit.receipt.proactivePreferencesRevision);
+                  return { ...hit.receipt, version: scVer };
+                }
+              }
+            }
             if (this.#proactivePrefsRevision > 0 ? expRev !== this.#proactivePrefsRevision : (expRev !== undefined && expRev !== 0)) throw conflict();
           }
           const old = await this.#checked(root, input.file, input.expected), next = await target(root);

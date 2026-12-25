@@ -643,7 +643,10 @@ export function createCoordinatorQuietTimer(
   },
   now: () => number, isBlocked: () => boolean,
 ): QuietResumeScheduler {
-  return createQuietResumeScheduler({
+  let cachedDeliv: { records?: Record<string, ProactiveDeliveryRecord> } | undefined;
+  let cachedBudget: BackstageReviewTasksSnapshot | undefined;
+  let inWakeDue = 0;
+  const sched = createQuietResumeScheduler({
     now, isBlocked, setTimer: host.setTimer, clearTimer: host.clearTimer,
     computeNextWakeAt: async (nowMs) => {
       const [contSnap, delivSnap, budgetSnap] = await Promise.all([
@@ -651,6 +654,7 @@ export function createCoordinatorQuietTimer(
         host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
         host.harness.snapshot(BackstageBudgetDoc, BACKGROUND_CONTEXT).catch(() => undefined),
       ]);
+      cachedDeliv = delivSnap; cachedBudget = budgetSnap;
       const leaseSched = mergeWakeSchedules(
         inspectProactiveSendLeaseWakeSchedule(delivSnap, nowMs),
         inspectActiveBackstageReviewWakeSchedule(delivSnap, budgetSnap, nowMs),
@@ -668,17 +672,44 @@ export function createCoordinatorQuietTimer(
       }, BACKGROUND_CONTEXT);
     },
     onWakeDue: async () => {
-      if (host.reconcileProactiveDeliveries) { await host.reconcileProactiveDeliveries(BACKGROUND_CONTEXT); return; }
-      if (!host.onCardAlertNotification) return;
-      const proactivePreferencesText = await host.getProactivePreferencesText?.();
-      await flushResumedQuietHoursObligations(host.harness, {
-        now, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath,
-        onItemsChanged: (rev, items) => host.onItemsChanged(rev, items),
-        verifySourceEvents: (ids, versions) => host.ledger.verifySourceEvents(ids, versions),
-        emitNotification: (ev) => host.onCardAlertNotification!({ situationId: ev.dedupeKey?.replace(/^situation:/, "") ?? ev.id, topicId: ev.topicId, title: "Kulo", summary: ev.summary ?? "提醒事项已恢复", notificationId: ev.id }),
-      }, BACKGROUND_CONTEXT);
+      inWakeDue++;
+      try {
+        if (host.reconcileProactiveDeliveries) { await host.reconcileProactiveDeliveries(BACKGROUND_CONTEXT); return; }
+        if (!host.onCardAlertNotification) return;
+        const proactivePreferencesText = await host.getProactivePreferencesText?.();
+        await flushResumedQuietHoursObligations(host.harness, {
+          now, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath,
+          onItemsChanged: (rev, items) => host.onItemsChanged(rev, items),
+          verifySourceEvents: (ids, versions) => host.ledger.verifySourceEvents(ids, versions),
+          emitNotification: (ev) => host.onCardAlertNotification!({ situationId: ev.dedupeKey?.replace(/^situation:/, "") ?? ev.id, topicId: ev.topicId, title: "Kulo", summary: ev.summary ?? "提醒事项已恢复", notificationId: ev.id }),
+        }, BACKGROUND_CONTEXT);
+      } finally { inWakeDue--; }
     },
   });
+  const obs = host.harness.observeCommits?.({
+    advance: (pub) => {
+      let touched = false;
+      for (const ch of pub.changes) {
+        if (ch.type !== "document" || ch.conversationId !== undefined) continue;
+        if (ch.record.kind === ProactiveDeliveryDoc.definition.kind) {
+          cachedDeliv = ch.kind === "change" ? (ch.value as unknown as typeof cachedDeliv) : undefined;
+          touched = true;
+        } else if (ch.record.kind === BackstageBudgetDoc.definition.kind) {
+          cachedBudget = ch.kind === "change" ? (ch.value as unknown as BackstageReviewTasksSnapshot) : undefined;
+          touched = true;
+        }
+      }
+      if (!touched || inWakeDue > 0) return;
+      const merged = mergeWakeSchedules(
+        inspectProactiveSendLeaseWakeSchedule(cachedDeliv, now()),
+        inspectActiveBackstageReviewWakeSchedule(cachedDeliv, cachedBudget, now()),
+      );
+      if (merged.nextWakeAt !== null) sched.hintWakeAt?.(merged.nextWakeAt);
+      if (merged.hasDue || merged.nextWakeAt !== null) void sched.sync(false);
+    },
+    end: () => {},
+  });
+  return { sync: sched.sync, hintWakeAt: sched.hintWakeAt, close: () => { obs?.detach(); sched.close(); } };
 }
 
 export async function flushResumedQuietHoursObligations(
@@ -749,11 +780,13 @@ export async function commitProactiveWakeDirectOutcome(
   ctx: Context = BACKGROUND_CONTEXT,
 ): Promise<void> {
   await harness.commit(async (tx) => {
-    const ts = p.now();
+    const ts = p.now(), cur = (await tx.doc(ProactiveDeliveryDoc)).records?.[p.recKey];
+    const keepPending = Boolean(p.kind === "published" && cur?.notificationPending === true && cur.notifiedAt === undefined);
     await settleProactiveDeliveryInTx(tx, p.recKey, {
       reviewOutcome: p.kind === "silent_decided" ? "silent_decided" : "publish_requested",
       disposition: p.kind === "silent_decided" ? "record" : "deliver",
       deliveryStatus: p.kind === "published" ? "published" : undefined,
+      ...(keepPending ? { notificationPending: true } : {}),
       outcomeReason: p.reason, publicationRef: p.publicationRef, wakeEntryId: p.wakeEntryId, now: ts,
     });
     await settleEventReceipts(tx, p.receiptKeys, ts, p.ruleIds, p.wakeId);
