@@ -65,10 +65,10 @@ const SCOPE_LOC_SRC =
 const SCOPE_DENOM_GUARD_SRC = `(?![ \\t]*${SCOPE_LOC_SRC})`;
 const PARTITIVE_ADV_SRC = "(?:(?:已|已经|尚|仍|还|共|目前|当前|暂时|现|仅|只)[ \\t]*)*";
 const PARTITIVE_TICKET_SUBSET_RE = new RegExp(
-  `(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|(?:单|任务|工单|子任务|委派|事项)[ \\t]*${SCOPE_LOC_SRC})[ \\t]*${PARTITIVE_ADV_SRC}(?:(?:有|存在|剩(?:下|余)?|含|仅(?:有)?|只(?:有)?)[ \\t]*)?(?:(?<subCount>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \\t])(?:(?:已|已经|尚|仍|还|目前|当前|暂时|现)[ \\t]*)*(?:有|存在|剩(?:下|余)?)[ \\t]*(?<subCount2>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|\\b(?:only[ \\t]+(?:one|two|1|2)|(?:one|two|1|2)[ \\t]+of)[ \\t]+(?:(?:of[ \\t]+)?(?:(?:the|these|those|both|all)[ \\t]+)?)(?:(?:2|3|two|three)[ \\t]+)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|results?|outputs?)\\b)`,
+  `(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有|(?:(?<zhDenom>[23二两双三])[ \\t]*)?(?:单|任务|工单|子任务|委派|事项)[ \\t]*${SCOPE_LOC_SRC})[ \\t]*${PARTITIVE_ADV_SRC}(?:(?:有|存在|剩(?:下|余)?|含|仅(?:有)?|只(?:有)?)[ \\t]*)?(?:(?<subCount>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?:^|(?<![没无未不非共总])[ \\t])(?:(?:已|已经|尚|仍|还|目前|当前|暂时|现)[ \\t]*)*(?:有|存在|剩(?:下|余)?)[ \\t]*(?<subCount2>[1-3一二两双三])[ \\t]*(?:单|(?:个|项|份)[ \\t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))${SCOPE_DENOM_GUARD_SRC}|\\b(?:(?<engOnly>only[ \\t]+)?(?<engNum>one|two|three|1|2|3)[ \\t]+of|(?<engOnly2>only[ \\t]+)(?<engNum2>one|two|1|2))[ \\t]+(?:(?:of[ \\t]+)?(?:(?:the|these|those|(?<engBoth>both)|all)[ \\t]+)?)(?:(?<engDenom>2|3|two|three)[ \\t]+)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|results?|outputs?)\\b)`,
   "iu",
 );
-const STRICT_ONLY_PREFIX_RE = /(?:仅(?:有)?|只(?:有)?|\bonly[ \t]+)/iu;
+const STRICT_ONLY_LOCAL_RE = /(?:(?<!不)仅(?:有)?|(?<!不)只(?:有)?|(?<!\bnot[ \t]+)\bonly[ \t]+)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
   /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
@@ -93,11 +93,12 @@ const EXPLICIT_SINGLE_DELIVERABLE_RE =
   /(?<![0-9一二两三四五六七八九十])(?:1|一)[ \t]*(?:项|个|份|篇|套|张)[ \t]*(?:[^，,。；;]{0,16}?的[ \t]*)?(?:成果|结果|产出|交付物|报告|文档|方案|代码|补丁)|\b(?:1|one|a[ \t]+single)[ \t]+(?:result|deliverable|output|report|document)\b/iu;
 const APPOSITIVE_ID_CLAUSE_RE =
   /^(?:具体)?(?:分别)?(?:是|为|即|包括|含|指|系)(?![ \t]*(?:已|未|不|没|通过|完成|交付|失败|驳回))/u;
-const PAIRED_TITLE_RE =
-  /《[^《》\r\n]{1,48}》|〈[^〈〉\r\n]{1,48}〉|「[^「」\r\n]{1,48}」|『[^『』\r\n]{1,48}』|"[^"\r\n]{1,48}"|'[^'\r\n]{1,48}'|`[^`\r\n]{1,48}`/gu;
+const BOOK_TITLE_RE = /《[^《》\r\n]{1,48}》|〈[^〈〉\r\n]{1,48}〉|`[^`\r\n]{1,48}`/gu;
+const QUOTED_SPAN_RE =
+  /「([^「」\r\n]{1,48})」|『([^『』\r\n]{1,48})』|“([^”\r\n]{1,48})”|‘([^’\r\n]{1,48})’|"([^"\r\n]{1,48})"|'([^'\r\n]{1,48})'/gu;
 const ARTIFACT_NOUN_MOD_SRC = "(?:验收|测试|核验|复核|检查|评估|分析|交付|发布|上线)";
-const ARTIFACT_NOUN_HEAD_SRC = "(?:报告|日志|文档|数据|结果|产物|记录|文件|清单|摘要|说明)";
-const ARTIFACT_NOUN_VO_HEAD_SRC = "(?:报告|日志|文档|数据|产物|记录|文件|清单|摘要|说明)";
+const ARTIFACT_NOUN_HEAD_SRC = "(?:报告|日志|文档|数据|结果|产物|记录|文件|清单|摘要|说明|草稿|初稿|样稿|底稿|草案|提纲|大纲|纪要|快照|附件)";
+const ARTIFACT_NOUN_VO_HEAD_SRC = "(?:报告|日志|文档|数据|产物|记录|文件|清单|摘要|说明|草稿|初稿|样稿|底稿|草案|提纲|大纲|纪要|快照|附件)";
 const ARTIFACT_GEN_SV_VERB_SRC =
   "(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|就绪|完备|完毕|完成|出炉|备好|归档|整理(?:好|完毕|完成|就绪)?|准备(?:好|完毕|就绪)?)(?!(?:版|本|件|稿|包|表|库|目录|文件|路径|的))";
 const ARTIFACT_GEN_CHAIN_SRC =
@@ -105,11 +106,11 @@ const ARTIFACT_GEN_CHAIN_SRC =
 const ARTIFACT_SV_SUBJ_GUARD_SRC =
   "(?<!(?:已|已经|均已|都已|现已|业已|刚|刚刚)[ \\t]*(?:正式[ \\t]*)?)(?<!(?<!的[ \\t]*)正式[ \\t]*)";
 const ARTIFACT_SV_ADV_GAP_SRC =
-  "(?:(?:归档|终稿|正式|最终|汇总|完整|导出|整理|测试|验收|修订|最新)?(?:版|本|稿|件|包|附件|副本))?(?:[ \\t]*(?:均|都|全|全部|悉数|也|亦|现|目前|当前|暂时|刚|刚刚|业|已|已经))*[ \\t]*";
+  "(?:(?![ \\t]*(?:并|并且|且|同时|随后|然后|接着|继而|而后)(?![A-Za-z0-9])|(?:正式)?(?:交付|发布|上线|合入)|验收通过|通过验收|核验通过)[^，,。；;\\r\\n]){0,10}?";
 const ARTIFACT_GEN_VO_GAP_SRC =
   `(?:(?!(?:正式)?(?:交付|发布|上线|合入)(?![ \\t]*${ARTIFACT_NOUN_HEAD_SRC})|验收通过|通过验收|核验通过)[^，,。；;]){0,8}?`;
 const ARTIFACT_GEN_PHRASE_RE = new RegExp(
-  `(?:${ARTIFACT_SV_SUBJ_GUARD_SRC}${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_HEAD_SRC}${ARTIFACT_SV_ADV_GAP_SRC}${ARTIFACT_GEN_SV_VERB_SRC}${ARTIFACT_GEN_CHAIN_SRC}|(?:均|都)?(?:已|已经)(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|整理(?:好|完毕|完成)?|准备(?:好|完毕)?)(?:了)?${ARTIFACT_GEN_VO_GAP_SRC}${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_VO_HEAD_SRC}${ARTIFACT_GEN_CHAIN_SRC})`,
+  `(?:${ARTIFACT_SV_SUBJ_GUARD_SRC}${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_HEAD_SRC}${ARTIFACT_SV_ADV_GAP_SRC}(?:均|都)?(?:已|已经)?${ARTIFACT_GEN_SV_VERB_SRC}${ARTIFACT_GEN_CHAIN_SRC}|(?:均|都)?(?:已|已经)(?:生成|输出|产出|导出|写入|保存|提交|上传|备齐|整理(?:好|完毕|完成)?|准备(?:好|完毕)?)(?:了)?${ARTIFACT_GEN_VO_GAP_SRC}${ARTIFACT_NOUN_MOD_SRC}?${ARTIFACT_NOUN_VO_HEAD_SRC}${ARTIFACT_GEN_CHAIN_SRC})`,
   "gu",
 );
 const UNBOUNDED_ALL_AFFIRM_RE =
@@ -126,7 +127,12 @@ function hasExclusiveSingleDeliverable(text: string): boolean {
 }
 
 function hasSingleTicketCompoundDeliverables(text: string): boolean {
-  const masked = text.replace(PAIRED_TITLE_RE, "单件标题");
+  const masked = text
+    .replace(BOOK_TITLE_RE, "单件标题")
+    .replace(QUOTED_SPAN_RE, (_full, g1, g2, g3, g4, g5, g6) => {
+      const inner = (g1 ?? g2 ?? g3 ?? g4 ?? g5 ?? g6 ?? "") as string;
+      return SINGLE_TICKET_COMPOUND_CONTAINS_RE.test(inner) ? inner : "单件标题";
+    });
   return SINGLE_TICKET_COMPOUND_CONTAINS_RE.test(masked)
     && !TOPIC_PARALLEL_MODIFIER_RE.test(masked)
     && !hasExclusiveSingleDeliverable(masked);
@@ -134,9 +140,10 @@ function hasSingleTicketCompoundDeliverables(text: string): boolean {
 
 function parseSmallCount(tok?: string): number {
   if (!tok) return 0;
-  if (tok === "1" || tok === "一") return 1;
-  if (tok === "2" || tok === "二" || tok === "两" || tok === "双") return 2;
-  if (tok === "3" || tok === "三") return 3;
+  const low = tok.toLowerCase();
+  if (low === "1" || low === "一" || low === "one") return 1;
+  if (low === "2" || low === "二" || low === "两" || low === "双" || low === "two" || low === "both") return 2;
+  if (low === "3" || low === "三" || low === "three") return 3;
   return 0;
 }
 
@@ -148,15 +155,19 @@ export function stripArtifactGenPhrases(text: string): string {
 /**
  * Returns true when a clause refers to an unspecified proper subset of tickets (e.g. `其中两单已正式交付`,
  * `本批两单中有一单已正式交付`, `部分工单已完成`), distinct from case-level phrases like `两单均因部分用例失败而未通过验收`
- * and whole-group counts matching `groupLen` (e.g. `本批两单均已正式交付` in a 2-ticket group).
+ * and whole-group counts matching `groupLen` or denominator (e.g. `Both tasks have been delivered (2 of 2 tasks).`).
  */
 export function isPartitiveTicketSubsetClause(clause: string, groupLen?: number): boolean {
   if (UNCOUNTED_PARTITIVE_SUBSET_RE.test(clause)) return true;
   const m = PARTITIVE_TICKET_SUBSET_RE.exec(clause);
   if (!m) return false;
-  if (groupLen !== undefined && !STRICT_ONLY_PREFIX_RE.test(clause)) {
-    const subK = parseSmallCount(m.groups?.subCount ?? m.groups?.subCount2);
-    if (subK > 0 && subK === groupLen) return false;
+  const prefixCtx = clause.slice(Math.max(0, m.index - 8), m.index + m[0].length);
+  const hasStrictOnly = Boolean(m.groups?.engOnly || m.groups?.engOnly2 || STRICT_ONLY_LOCAL_RE.test(prefixCtx));
+  const subK = parseSmallCount(m.groups?.subCount ?? m.groups?.subCount2 ?? m.groups?.engNum ?? m.groups?.engNum2);
+  const denomK = parseSmallCount(m.groups?.engDenom ?? m.groups?.engBoth ?? m.groups?.zhDenom);
+  if (!hasStrictOnly && subK > 0) {
+    if (denomK > 0 && subK >= denomK) return false;
+    if (groupLen !== undefined && subK === groupLen) return false;
   }
   return true;
 }

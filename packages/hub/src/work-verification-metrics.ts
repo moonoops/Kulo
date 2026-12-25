@@ -51,10 +51,20 @@ const RATE_VALUE_TOKEN_RE =
   /(?<![0-9.A-Za-z_])(?<pct>\d+(?:\.\d+)?)[ \t]*%|(?<zeroWord>归零|降为零|为零(?![ \t]*%)|为[ \t]*0(?![0-9.A-Za-z_]|[ \t]*%))/giu;
 const CLAUSE_SPLIT_BEFORE_RE =
   /(?:[，,\r\n|]|\/|->|→|=>|但(?:是)?|不过|然而|却|(?:^|[ \t]+)(?:且|并且|同时|以及|\band\b|\bwhile\b)[ \t]*|\b(?:but|however|yet)\b)/giu;
-const POST_ACTUAL_PAREN_RE =
-  /^[ \t]*[（(\[【][ \t]*(?:(?:本次|当前|目前|最新|最终|最后|末次|本轮|此次)[ \t]*)?(?:实际|实测)(?:[ \t]*(?:值|结果|数据|状态|指标|情况))?[ \t]*[)）\]】]|^[ \t]*[（(\[【][ \t]*(?:(?:current|latest|final)[ \t]+)?(?:actual|measured)(?:[ \t]+(?:value|result|code|rate))?[ \t]*[)）\]】]/iu;
-const POST_TARGET_PAREN_RE =
-  /^[ \t]*[（(\[【][ \t]*(?:(?:原定|预设|既定|本次|当前)[ \t]*)?(?:目标|预期|期望|计划|要求|标准|阈值)(?:[ \t]*(?:值|指标|标准|要求|上限|下限))?[ \t]*[)）\]】]|^[ \t]*[（(\[【][ \t]*(?:(?:original|preset|current)[ \t]+)?(?:target|goal|expected|planned|required|threshold|sla)(?:[ \t]+(?:value|rate|code|level|limit))?[ \t]*[)）\]】]/iu;
+const POST_PAREN_NOTE_RE = /^[ \t]*[（(\[【]([^()（）\[\]【】]{1,32})[)）\]】]/u;
+const HAS_VALUE_IN_NOTE_RE = /[\d%]|归零|降为零|为零|\bzero\b/iu;
+const ACTUAL_ROLE_HEAD_RE =
+  /^(?:(?:本次|当前|目前|最新|最终|最后|末次|本轮|此次)[ \t]*)?(?:实际|实测)(?:[ \t]*(?:值|结果|数据|状态|指标|情况))?$|^(?:(?:current|this|latest|final)[ \t]+)?(?:actual|measured)(?:[ \t]+(?:value|result|code|rate|status))?$/iu;
+const TARGET_ROLE_HEAD_RE =
+  /^(?:(?:原定|预设|既定|本次|当前|仅(?:为|属)?|属于|系)[ \t]*)?(?:目标|预期|期望|计划|要求|标准|阈值)(?:[ \t]*(?:值|指标|标准|要求|上限|下限))?$|^(?:(?:original|preset|current|only)[ \t]+)?(?:target|goal|expected|planned|required|threshold|sla)(?:[ \t]+(?:value|rate|code|level|limit))?$/iu;
+const roleNoteHead = (inner: string): string | undefined =>
+  HAS_VALUE_IN_NOTE_RE.test(inner) ? undefined : (inner.split(/[，,;/|—\-]/)[0]?.trim() || undefined);
+const isActualRoleNote = (inner: string): boolean => { const h = roleNoteHead(inner); return Boolean(h && ACTUAL_ROLE_HEAD_RE.test(h)); };
+const isTargetRoleNote = (inner: string): boolean => { const h = roleNoteHead(inner); return Boolean(h && TARGET_ROLE_HEAD_RE.test(h)); };
+const RETEST_STAGE_MARKER_RE =
+  /(?:(?<!(?:未|尚未|暂未|待|还没|还未)[ \t]*)(?:复测|重测|重跑)|(?<!\b(?:not[ \t]+yet|not|pending)[ \t]+)\b(?:retest(?:ed)?|rerun)\b)/iu;
+const RATE_CONTINUATION_MARKER_RE =
+  /(?:(?<!(?:未|尚未|暂未|待|还没|还未)[ \t]*)(?:复测|重测|重跑)|回归|首轮|次轮|二轮|三轮|新一轮|本轮|第[ \t]*[1-9一二三四五][ \t]*(?:轮|次|批)|初测|本地|线上|生产|灰度|\bCI\b|(?<!\b(?:not[ \t]+yet|not|pending)[ \t]+)\b(?:retest(?:ed)?|rerun)\b|\b(?:round[ \t]*\d+|retry|prod(?:uction)?|staging)\b|(?:^|[ \t：:=，,])(?:但|不过|然而|却|而)?[ \t]*(?:仅(?:有|为|达)?|只(?:有|为)?|不足|不到|低至|降至|跌至|\b(?:only|just|barely|down[ \t]+to)\b))/iu;
 const PCT_OUTCOME_FAIL_SUFFIX_RE =
   /^[ \t]*(?:的[ \t]*)?(?:(?:测试|单测|用例|断言|检查|构建)[ \t]*)?(?:失败|未通过|不通过|报错|异常)|^[ \t]*(?:of[ \t]+(?:the[ \t]+)?)?(?:(?:tests?|cases?|assertions?|checks?)[ \t]+)?(?:failed|failing|errored)\b/iu;
 const PCT_OUTCOME_PASS_SUFFIX_RE =
@@ -66,60 +76,33 @@ const OTHER_RANGE_BREAK_SEP_RE =
 const OTHER_RANGE_BREAK_STAGE_RE =
   /(?:复测|重测|重跑|回归|单测|单元测试|集成测试|接口测试|系统测试|验收|实测|实际|最终|最后|末次|目标|预期|期望|修复前|修复后|改前|改后|本地|CI|\b(?:retest|rerun|actual|measured|target|expected|final|local)\b)/iu;
 const isSameOtherMetricRangeGap = (gap: string): boolean =>
-  gap.length > 0 && gap.length <= 32
-  && !OTHER_RANGE_BREAK_SEP_RE.test(gap)
-  && !RATE_LABEL_RE.test(gap) && !PASS_RATE_LABEL_RE.test(gap) && !OTHER_METRIC_RATE_NOUN_RE.test(gap)
-  && !OTHER_RANGE_BREAK_STAGE_RE.test(gap);
+  gap.length > 0 && gap.length <= 32 && !OTHER_RANGE_BREAK_SEP_RE.test(gap)
+  && !RATE_LABEL_RE.test(gap) && !PASS_RATE_LABEL_RE.test(gap) && !OTHER_METRIC_RATE_NOUN_RE.test(gap) && !OTHER_RANGE_BREAK_STAGE_RE.test(gap);
 const LEFT_INT_BEFORE_SLASH_RE = /(?<![0-9./])(\d+)[ \t]*$/;
 const RIGHT_INT_AFTER_SLASH_RE = /^[ \t]*(\d+)(?![0-9.])/;
 const PREV_SLASH_BEFORE_LEFT_INT_RE = /\/[ \t]*\d+[ \t]*$/;
 const COUNT_FIELD_BEFORE_SLASH_RE = /(?:数|数量|总数|条数|项数|用例数)[ \t]*[:：=][ \t]*\d+[ \t]*$/u;
-const EXPLICIT_UNIT_COUNT_AFTER_NUM_RE =
-  /^[ \t]*(?:个|条|项|处|次)[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言)/u;
-
+const EXPLICIT_UNIT_COUNT_AFTER_NUM_RE = /^[ \t]*(?:个|条|项|处|次)[ \t]*(?:通过|失败|跳过|测试|单测|用例|断言)/u;
 const TRAILING_BARE_PCT_PAREN_RE =
   /^[^，,。；;！？!?\r\n/]{0,16}[（(\[【][ \t]*(?:(?:仅(?:有|为|达)?|只(?:有|为)?|约(?:为)?|为|是|达|不足|不到|\b(?:only|just|about|around)\b)[ \t]*)?\d+(?:\.\d+)?[ \t]*%[)）\]】]/iu;
 
-function isFieldSeparatorSlash(
-  seg: string,
-  slashIdx: number,
-  clauseStart: number,
-  hasInheritedRatePol = false,
-): boolean {
-  const before = seg.slice(clauseStart, slashIdx);
-  const after = seg.slice(slashIdx + 1);
+function isFieldSeparatorSlash(seg: string, slashIdx: number, clauseStart: number, hasInheritedRatePol = false): boolean {
+  const before = seg.slice(clauseStart, slashIdx), after = seg.slice(slashIdx + 1);
   if (PREV_SLASH_BEFORE_LEFT_INT_RE.test(before)) return true;
-  const leftM = LEFT_INT_BEFORE_SLASH_RE.exec(before);
-  const rightM = RIGHT_INT_AFTER_SLASH_RE.exec(after);
-  if (!leftM || !rightM) return true;
-  if (COUNT_FIELD_BEFORE_SLASH_RE.test(before)) return true;
-  const isProperFraction =
-    compareExactDecimals(rightM[1]!, "0") > 0 && compareExactDecimals(leftM[1]!, rightM[1]!) <= 0;
-  if (!isProperFraction) return true;
+  const leftM = LEFT_INT_BEFORE_SLASH_RE.exec(before), rightM = RIGHT_INT_AFTER_SLASH_RE.exec(after);
+  if (!leftM || !rightM || COUNT_FIELD_BEFORE_SLASH_RE.test(before)) return true;
+  if (compareExactDecimals(rightM[1]!, "0") <= 0 || compareExactDecimals(leftM[1]!, rightM[1]!) > 0) return true;
   const afterNum = after.slice(rightM[0].length);
   if (
-    RATE_LABEL_RE.test(before)
-    || PASS_RATE_LABEL_RE.test(before)
-    || (hasInheritedRatePol && (
-      ACTUAL_RATE_MARKER_RE.test(before)
-      || POST_MARKER_RE.test(before)
-      || FINAL_OUTCOME_MARKER_RE.test(before)
-    ))
-    || TRAILING_BARE_PCT_PAREN_RE.test(afterNum)
-  ) {
-    return false;
-  }
-  if (EXPLICIT_UNIT_COUNT_AFTER_NUM_RE.test(afterNum)) return true;
-  return false;
+    RATE_LABEL_RE.test(before) || PASS_RATE_LABEL_RE.test(before) || TRAILING_BARE_PCT_PAREN_RE.test(afterNum)
+    || (hasInheritedRatePol && (ACTUAL_RATE_MARKER_RE.test(before) || POST_MARKER_RE.test(before) || FINAL_OUTCOME_MARKER_RE.test(before)))
+  ) return false;
+  return EXPLICIT_UNIT_COUNT_AFTER_NUM_RE.test(afterNum);
 }
 
 function findLastClauseSplitEnd(
-  seg: string,
-  from: number,
-  to: number,
-  currentClauseStart: number,
-  closedParenSpans?: ReadonlyArray<[number, number]>,
-  hasInheritedRatePol = false,
+  seg: string, from: number, to: number, currentClauseStart: number,
+  closedParenSpans?: ReadonlyArray<[number, number]>, hasInheritedRatePol = false,
 ): number {
   let clauseStart = currentClauseStart;
   const slice = seg.slice(from, to);
@@ -139,7 +122,7 @@ const PURE_PAREN_QUALIFIER_RE =
 
 function stripIndependentClosedParens(text: string): string {
   return text.replace(CLOSED_PAREN_RE, (full, inner: string) =>
-    PURE_PAREN_QUALIFIER_RE.test(inner) ? full : " ",
+    PURE_PAREN_QUALIFIER_RE.test(inner) || isActualRoleNote(inner) || isTargetRoleNote(inner) ? full : " ",
   );
 }
 
@@ -239,7 +222,7 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
         const inHasRole =
           ACTUAL_RATE_MARKER_RE.test(insidePrefix) || TARGET_RATE_QUALIFIER_RE.test(insideWithHead)
           || PRE_MARKER_RE.test(insidePrefix) || POST_MARKER_RE.test(insidePrefix)
-          || FINAL_OUTCOME_MARKER_RE.test(insidePrefix);
+          || FINAL_OUTCOME_MARKER_RE.test(insidePrefix) || RETEST_STAGE_MARKER_RE.test(insidePrefix);
         if (inHasRole) parenSawInnerRole = true;
         roleText = inHasRole || parenSawInnerRole ? insideWithHead : outerBefore;
         scopeText = `${outerBefore} ${insidePrefix}`;
@@ -258,8 +241,9 @@ function evaluateExitCodes(text: string): { scrubbed: string; hasNonzeroExit: bo
       ) {
         targetPos = -1;
       }
-      const postActual = POST_ACTUAL_PAREN_RE.test(seg.slice(end));
-      const postTarget = !postActual && actualPos < 0 && POST_TARGET_PAREN_RE.test(seg.slice(end));
+      const postInner = POST_PAREN_NOTE_RE.exec(seg.slice(end))?.[1];
+      const postActual = Boolean(postInner && isActualRoleNote(postInner));
+      const postTarget = !postActual && actualPos < 0 && Boolean(postInner && isTargetRoleNote(postInner));
       const isTarget = postActual ? false : (postTarget || (targetPos >= 0 && actualPos <= targetPos));
       const isHistorical = !postActual && !isTarget && actualPos < 0 && PRE_MARKER_RE.test(roleText) && !POST_MARKER_RE.test(roleText);
       const scope = extractRateScope(scopeText);
@@ -398,9 +382,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         || PRE_MARKER_RE.test(outerBefore) || POST_MARKER_RE.test(outerBefore);
       const outerPol = detectLabel(outerBefore, allowGenSuccess);
       const insidePol = enclosing ? detectLabel(localPrefix, allowGenSuccess) : undefined;
-      const ownSuffixPol = !isZeroWord
-        ? (detectLabel(localSuffix, false) ?? detectPctOutcomeSuffix(localSuffix))
-        : undefined;
+      const ownSuffixLabelPol = !isZeroWord ? detectLabel(localSuffix, false) : undefined;
+      const ownSuffixPol = ownSuffixLabelPol ?? (!isZeroWord ? detectPctOutcomeSuffix(localSuffix) : undefined);
       let explicitPolarity: "fail" | "pass" | undefined;
       let suffixPol: "fail" | "pass" | undefined;
       let fallbackRawPol: "fail" | "pass" | undefined;
@@ -418,7 +401,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
           continue;
         }
         innerOtherEnd = -1;
-        if (ownInnerPol !== undefined) parenHasOwnMetricLabel = true;
+        if (insidePol !== undefined || ownSuffixLabelPol !== undefined || (ownInnerPol !== undefined && ownInnerPol !== outerPol)) {
+          parenHasOwnMetricLabel = true;
+        }
         explicitPolarity = ownInnerPol ?? (!parenHasOwnMetricLabel ? outerPol : undefined);
         suffixPol = insidePol === undefined ? ownSuffixPol : undefined;
       } else {
@@ -451,7 +436,8 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         }
         const canInherit = !isZeroWord
           ? (POST_MARKER_RE.test(prefixForOther) || ACTUAL_RATE_MARKER_RE.test(prefixForOther)
-            || TARGET_RATE_QUALIFIER_RE.test(prefixForOther) || FINAL_OUTCOME_MARKER_RE.test(prefixForOther))
+            || TARGET_RATE_QUALIFIER_RE.test(prefixForOther) || FINAL_OUTCOME_MARKER_RE.test(prefixForOther)
+            || RATE_CONTINUATION_MARKER_RE.test(prefixForOther))
           : (POST_MARKER_RE.test(prefixForOther) && !NON_RATE_ZERO_FIELD_RE.test(prefixForOther));
         if (canInherit) polarity = enclosing ? (innerLastPolarity ?? outerPol ?? lastPolarity) : lastPolarity;
       }
@@ -466,14 +452,17 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
         const inHasRole =
           ACTUAL_RATE_MARKER_RE.test(localPrefix) || TARGET_RATE_QUALIFIER_RE.test(localPrefix)
           || PRE_MARKER_RE.test(localPrefix) || POST_MARKER_RE.test(localPrefix)
-          || FINAL_OUTCOME_MARKER_RE.test(localPrefix);
+          || FINAL_OUTCOME_MARKER_RE.test(localPrefix) || RETEST_STAGE_MARKER_RE.test(localPrefix);
         if (inHasRole) parenSawInnerRole = true;
         roleText = inHasRole || parenSawInnerRole ? localPrefix : outerBefore;
       } else {
         roleText = outerPol === undefined && fallbackRawPol !== undefined ? rawOuterToVal : outerBefore;
       }
       const cmpOp = /(>=|≥|>|不低于|至少)[ \t]*$/u.exec(localPrefix)?.[1];
-      const actualPos = lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText);
+      const actualPos = Math.max(
+        lastRegexEnd(ACTUAL_RATE_MARKER_RE, roleText),
+        lastRegexEnd(RETEST_STAGE_MARKER_RE, roleText),
+      );
       let targetPos = lastRegexEnd(TARGET_RATE_QUALIFIER_RE, roleText);
       if (
         targetPos >= 0
@@ -482,8 +471,9 @@ function evaluateFailureRates(text: string): { scrubbed: string; hasPositiveFail
       ) {
         targetPos = -1;
       }
-      const postActual = POST_ACTUAL_PAREN_RE.test(seg.slice(valEnd));
-      const postTarget = !postActual && actualPos < 0 && POST_TARGET_PAREN_RE.test(seg.slice(valEnd));
+      const postInner = POST_PAREN_NOTE_RE.exec(seg.slice(valEnd))?.[1];
+      const postActual = Boolean(postInner && isActualRoleNote(postInner));
+      const postTarget = !postActual && actualPos < 0 && Boolean(postInner && isTargetRoleNote(postInner));
       let role: "historical" | "target" | "actual";
       if (postActual || (actualPos >= 0 && actualPos > targetPos && !cmpOp)) {
         role = "actual";
