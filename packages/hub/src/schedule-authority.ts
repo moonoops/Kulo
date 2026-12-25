@@ -4,8 +4,7 @@ import type { AssistantDurableState } from "./assistant-state.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { KuloHttpError } from "./core/errors.js";
-import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
-import type { ContentPublicationData } from "./ui-cards.js";
+import { asRecord, compact } from "./core/validation.js";
 import {
   CoordinatorEventEntry, isActiveRootConversation, isLegacyInternalUserEntry,
   MediaRelayEntry, WorkerRecoveryEntry, WorkerRelayEntry, WorkerWatchdogEntry,
@@ -18,7 +17,7 @@ export type WorkTransferMode = "supervisor" | "owner";
 
 export interface WorkAuthorityGrant {
   targetKey: string; kind: "ticket" | "goal" | "topic"; topicId: string; projectId?: string | null;
-  ownerId: string; supervisors: string[]; generation: number; authEpoch: string;
+  ownerId: string; supervisors: string[]; generation: number; revision?: number; authEpoch: string;
   ownerTransferred?: boolean; grantedByEntryId?: number; updatedAt: number;
 }
 
@@ -222,6 +221,7 @@ export interface CrossAgentWorkCaller extends ScheduleCaller {
 export interface CrossAgentWorkTarget {
   targetKey?: string; kind?: "ticket" | "goal" | "topic"; topicId?: string; projectId?: string | null;
   ownerId?: string; delegatedById?: string; directMemberId?: string;
+  generation?: number; supervisors?: readonly string[];
   allowRawHistory?: boolean; allowDelegatedControl?: boolean; isPrivateDialogue?: boolean; expectedAuthEpoch?: string;
 }
 
@@ -300,7 +300,7 @@ export function evaluateCrossAgentWorkAuthority(
   const targetKey = target.targetKey ?? grant?.targetKey ?? topicId;
   const authEpoch = computeWorkTargetAuthEpoch(state, assistantDoc, {
     targetKey, topicId, projectId, ownerId: grant?.ownerId ?? target.ownerId ?? "kulo",
-    supervisors: grant?.supervisors, generation: grant?.generation ?? 0,
+    supervisors: grant?.supervisors ?? target.supervisors, generation: grant?.generation ?? target.generation ?? 0,
   });
   const deny = (grantValid = false): CrossAgentWorkAuthority => ({
     exists: false, summary: false, raw_history: false, follow: false, control: false, powers: [], role: "none", grantValid, authEpoch,
@@ -319,7 +319,11 @@ export function evaluateCrossAgentWorkAuthority(
     && (!target.expectedAuthEpoch || grant.authEpoch === target.expectedAuthEpoch)
     && grant.authEpoch === computeWorkTargetAuthEpoch(state, assistantDoc, grant),
   );
-  if (target.expectedAuthEpoch && !grantValid) return deny(false);
+  if (grant) {
+    if (target.expectedAuthEpoch && !grantValid) return deny(false);
+  } else if (target.expectedAuthEpoch && target.expectedAuthEpoch !== authEpoch) {
+    return deny(false);
+  }
 
   const directMember = target.directMemberId
     ?? (tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined);
@@ -360,6 +364,14 @@ export function evaluateCrossAgentWorkAuthority(
   if (!transferredAway && !otherDirect && directMember === caller.callerId && caller.topicId === topicId) {
     return build({ exists: true, summary: true, raw_history: true, follow: true, control: true }, "owner", grantValid);
   }
+  if (!grant && !transferredAway && target.kind === "goal" && target.ownerId === caller.callerId
+      && (caller.topicId === topicId || Boolean(tp?.collaboration && tp.collaboration.members.includes(caller.callerId)))) {
+    return build({ exists: true, summary: true, raw_history: !otherDirect && !target.isPrivateDialogue, follow: true, control: true }, "owner", false);
+  }
+  if (!grant && !transferredAway && target.kind === "goal" && target.supervisors?.includes(caller.callerId)
+      && (!caller.isAutomaticTurn || !target.isPrivateDialogue)) {
+    return build({ exists: true, summary: true, raw_history: Boolean(target.allowRawHistory && !caller.isAutomaticTurn), follow: true, control: false }, "supervisor", false);
+  }
 
   if (caller.isAutomaticTurn || target.isPrivateDialogue || target.kind === "topic") return deny(grantValid);
   if (projectId && collectCallerSharedProjects(state, caller).has(projectId)) {
@@ -396,13 +408,105 @@ export function hasExplicitProactivePreferenceWriteIntent(rawText: string): bool
 
 const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+export interface KnownWorkTransferTarget {
+  kind: "ticket" | "goal" | "topic";
+  id: string;
+  topicId: string;
+  ownerId?: string;
+  title?: string;
+  secondaryText?: string;
+}
+
+const GENERIC_TITLE_STOPWORDS = new Set([
+  "任务", "工单", "目标", "项目", "话题", "会话", "对话", "私聊", "群聊",
+  "测试", "进行", "工作", "处理", "负责", "接手", "接管", "跟进", "监督", "这个", "那个",
+]);
+
+function extractTargetPhraseHits(cleanText: string, targets: readonly KnownWorkTransferTarget[]): KnownWorkTransferTarget[] {
+  const norm = cleanText.toLowerCase();
+  const scored: Array<{ target: KnownWorkTransferTarget; maxLen: number }> = [];
+  for (const t of targets) {
+    let best = 0;
+    for (const rawField of [t.title, t.secondaryText]) {
+      const f = rawField?.trim();
+      if (!f || f.length < 2) continue;
+      if (!GENERIC_TITLE_STOPWORDS.has(f) && norm.includes(f.toLowerCase())) {
+        best = Math.max(best, f.length);
+      }
+      const cjkRuns = f.match(/[\p{Script=Han}]{2,}/gu) ?? [];
+      for (const run of cjkRuns) {
+        for (let len = run.length; len >= 2; len--) {
+          if (len <= best) break;
+          for (let i = 0; i + len <= run.length; i++) {
+            const sub = run.slice(i, i + len);
+            if (!GENERIC_TITLE_STOPWORDS.has(sub) && cleanText.includes(sub)) {
+              best = Math.max(best, len);
+              break;
+            }
+          }
+        }
+      }
+      const asciiTokens = f.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) ?? [];
+      for (const tok of asciiTokens) {
+        if (!GENERIC_TITLE_STOPWORDS.has(tok.toLowerCase()) && norm.includes(tok.toLowerCase())) {
+          best = Math.max(best, tok.length);
+        }
+      }
+    }
+    if (best >= 2) scored.push({ target: t, maxLen: best });
+  }
+  if (!scored.length) return [];
+  const topLen = Math.max(...scored.map((s) => s.maxLen));
+  return scored.filter((s) => s.maxLen >= Math.max(2, topLen >= 4 ? 4 : topLen)).map((s) => s.target);
+}
+
+function buildKnownTransferCatalog(
+  state: Readonly<KuloDurableState> | undefined,
+  options?: ValidateWorkTransferOptions,
+): KnownWorkTransferTarget[] {
+  const map = new Map<string, KnownWorkTransferTarget>();
+  for (const kt of options?.knownTargets ?? []) {
+    if (kt.id.trim()) map.set(`${kt.kind}:${kt.id.trim()}`, { ...kt, id: kt.id.trim() });
+  }
+  for (const tk of Object.values(state?.tickets ?? {})) {
+    if (!tk || tk.status === "closed") continue;
+    const k = `ticket:${tk.id}`;
+    if (map.has(k)) continue;
+    const origTid = tk.originTopicId
+      ?? (tk.originConversationId !== undefined ? state?.conversationToTopic?.[String(tk.originConversationId)] : undefined)
+      ?? "root";
+    const tp = origTid !== "root" ? state?.topics?.[origTid] : undefined;
+    const directMember = tp?.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined;
+    map.set(k, {
+      kind: "ticket", id: tk.id, topicId: origTid,
+      ownerId: tk.memberExecution?.memberId ?? directMember,
+      title: tk.title, secondaryText: tk.goal,
+    });
+  }
+  for (const gid of options?.knownTargetIds ?? []) {
+    const cleanId = gid.trim();
+    if (cleanId && !map.has(`goal:${cleanId}`)) {
+      map.set(`goal:${cleanId}`, { kind: "goal", id: cleanId, topicId: options?.topicId ?? "root" });
+    }
+  }
+  for (const tp of Object.values(state?.topics ?? {})) {
+    if (!tp || tp.id === "root" || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot) continue;
+    const k = `topic:${tp.id}`;
+    if (map.has(k)) continue;
+    const directMember = tp.collaboration?.kind === "direct" && tp.collaboration.members.length === 1 ? tp.collaboration.members[0] : undefined;
+    map.set(k, { kind: "topic", id: tp.id, topicId: tp.id, ownerId: directMember, title: tp.title });
+  }
+  return [...map.values()];
+}
+
 function assertExplicitWorkTransferBindings(
   state: Readonly<KuloDurableState> | undefined,
   caller: Readonly<CrossAgentWorkCaller>,
   rawText: string,
   cleanTarget: string,
+  requestedKind: "ticket" | "goal" | "topic",
   targetKey: string,
-  knownTargetIds?: readonly string[],
+  options?: ValidateWorkTransferOptions,
 ): void {
   const noCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ");
   const clean = noCode.replace(/`[^`]*`/g, " ").replace(/[“「『"][^”」』"]*[”」』"]/g, " ").trim();
@@ -415,7 +519,7 @@ function assertExplicitWorkTransferBindings(
   const explicitRecipients = candidates.filter(({ aliases }) => aliases.some((alias) => {
     const p = escRe(alias);
     return new RegExp(
-      `(?:@\\s*${p}(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*@?\\s*${p}(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])${p}(?![A-Za-z0-9_-])\\s*(?:来|全权|帮忙|接下来)?\\s*(?:接手|接管|全权负责|负责|帮我盯|盯着|盯一下|跟进|监督)|\\b(?:hand\\s+over\\s+to|transfer(?:\\s+ownership)?\\s+to|assign\\s+to)\\s+@?${p}(?![A-Za-z0-9_-]))`,
+      `(?:@\\s*${p}(?![A-Za-z0-9_-])|(?:转交给?|移交给?|交由|改由|交给|让|请)\\s*@?\\s*(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-])\\s*(?:来|全权|帮忙|接下来)?\\s*(?:接手|接管|全权负责|负责|帮我盯|盯着|盯一下|跟进|监督)|\\b(?:hand\\s+over\\s+to|transfer(?:\\s+ownership)?\\s+to|assign\\s+to)\\s+@?(?<![A-Za-z0-9_:-])${p}(?![A-Za-z0-9_-]))`,
       "iu",
     ).test(clean);
   })).map((c) => c.id);
@@ -442,29 +546,130 @@ function assertExplicitWorkTransferBindings(
 
   const strippedTarget = targetKey.trim().replace(/^(?:ticket|goal|topic):/, "");
   const agentAliasLower = new Set(candidates.flatMap((c) => c.aliases.map((a) => a.toLowerCase())));
-  const allKnownIds = [...new Set([...Object.keys(state?.tickets ?? {}), ...(knownTargetIds ?? [])].map((s) => s.trim()).filter((s) => s.length >= 2))];
-  const matchedKnown = allKnownIds.filter((id) => new RegExp(`(?<![A-Za-z0-9_-])${escRe(id)}(?![A-Za-z0-9_-])`, "u").test(noCode));
-  const dedupKnown = matchedKnown.filter((id) => !matchedKnown.some((other) => other !== id && other.length > id.length && other.includes(id)));
-  const labeledIds: string[] = [];
-  const labelRe = /(?:任务|工单|目标|\btask\b|\bticket\b|\bgoal\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_:-]*\d[A-Za-z0-9_:-]*|[TGtg]-[A-Za-z0-9_:-]+)`?(?![A-Za-z0-9_-])/gu;
-  for (const m of noCode.matchAll(labelRe)) {
-    const tok = m[1]?.trim().replace(/^(?:ticket|goal|topic):/, "");
-    if (tok && !agentAliasLower.has(tok.toLowerCase())) labeledIds.push(tok);
+  const catalog = buildKnownTransferCatalog(state, options);
+
+  const reqCatalogItem = catalog.find((t) => t.kind === requestedKind && t.id === strippedTarget);
+  const matchesReqTitle = Boolean(reqCatalogItem?.title && reqCatalogItem.title.trim().length >= 2 && clean.includes(reqCatalogItem.title.trim()));
+  const hasTopicNoun = !matchesReqTitle && (
+    /\btopic:[A-Za-z0-9_.-]+/iu.test(noCode)
+    || /(?:(?:接手|接管|全权负责|负责|盯(?:一下|着|紧|好)?|跟进|监督)\s*(?:这个|该|整个|此)?\s*(?:话题|会话)|(?:这个|该|整个)\s*(?:话题|会话).{0,12}(?:接手|接管|负责|盯|跟进|监督)|\b(?:take\s+over|supervise|own)\s+(?:this\s+)?(?:topic|conversation)\b)/iu.test(clean)
+  );
+  const hasGoalNoun = !matchesReqTitle && (/(?:目标|\bgoal\b)/iu.test(clean) || /\bgoal:[A-Za-z0-9_.-]+/iu.test(noCode));
+  const hasStrictTicketNoun = !matchesReqTitle && (/(?:工单|\bticket\b)/iu.test(clean) || /\bticket:[A-Za-z0-9_.-]+/iu.test(noCode));
+  const hasTaskNoun = hasStrictTicketNoun || (!matchesReqTitle && /(?:任务|\btask\b)/iu.test(clean));
+  if (hasTopicNoun && !hasTaskNoun && !hasGoalNoun && requestedKind !== "topic") {
+    throw scheduleAuthorityDenied("用户原话指向话题（topic）移交，与请求的非话题目标类型不一致。");
   }
-  const mentionedTargets = [...new Set([...dedupKnown, ...labeledIds])];
-  if (mentionedTargets.length > 1) {
-    throw scheduleAuthorityDenied("用户原话同时包含多个不同任务标识，存在目标歧义，已拒绝移交。");
+  if (hasGoalNoun && !hasTaskNoun && !hasTopicNoun && requestedKind !== "goal") {
+    throw scheduleAuthorityDenied("用户原话指向目标（goal）移交，与请求的目标类型不一致。");
   }
-  if (mentionedTargets.length === 1 && mentionedTargets[0] !== strippedTarget && mentionedTargets[0] !== targetKey.trim()) {
-    throw scheduleAuthorityDenied("用户原话点明的任务标识与请求移交的目标不一致，禁止同条消息串授他单。");
+  if (hasStrictTicketNoun && !hasGoalNoun && !hasTopicNoun && requestedKind !== "ticket") {
+    throw scheduleAuthorityDenied("用户原话指向工单（ticket）移交，与请求的目标类型不一致。");
   }
+  if (hasTaskNoun && !hasTopicNoun && requestedKind === "topic") {
+    throw scheduleAuthorityDenied("用户原话指向具体任务或工单，与请求的话题（topic）目标类型不一致。");
+  }
+
+  const refMap = new Map<string, { kind?: "ticket" | "goal" | "topic"; id: string }>();
+  const addRef = (id: string, kind?: "ticket" | "goal" | "topic") => {
+    const cleanId = id.trim();
+    if (!cleanId) return;
+    if (kind) {
+      refMap.delete(`*:${cleanId}`);
+      refMap.set(`${kind}:${cleanId}`, { kind, id: cleanId });
+    } else if (![...refMap.values()].some((r) => r.id === cleanId)) {
+      refMap.set(`*:${cleanId}`, { id: cleanId });
+    }
+  };
+
+  for (const m of noCode.matchAll(/\b(ticket|goal|topic):([A-Za-z0-9_.-]+)(?![A-Za-z0-9_.-])/giu)) {
+    addRef(m[2]!, m[1]!.toLowerCase() as "ticket" | "goal" | "topic");
+  }
+  const matchedCatalog = catalog.filter((item) =>
+    item.id.length >= 2 && !agentAliasLower.has(item.id.toLowerCase())
+    && new RegExp(`(?<![A-Za-z0-9_:-])${escRe(item.id)}(?![A-Za-z0-9_-])`, "u").test(noCode));
+  const dedupCatalog = matchedCatalog.filter((item) =>
+    !matchedCatalog.some((other) => other !== item && other.id.length > item.id.length && other.id.includes(item.id)));
+  for (const hit of dedupCatalog) addRef(hit.id, hit.kind);
+
+  const reservedKindWords = new Set(["topic", "ticket", "goal", "task"]);
+  for (const m of noCode.matchAll(/(?:话题|会话|\btopic\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_.-]{1,120})`?(?![A-Za-z0-9_.:-])/gu)) {
+    const tok = m[1]!.trim();
+    if (!reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase())) addRef(tok, "topic");
+  }
+  for (const m of noCode.matchAll(/(?:目标|\bgoal\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*|[Gg]-[A-Za-z0-9_.-]+)`?(?![A-Za-z0-9_.:-])/gu)) {
+    const tok = m[1]!.trim();
+    if (!reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase())) addRef(tok, "goal");
+  }
+  for (const m of noCode.matchAll(/(?:任务|工单|\btask\b|\bticket\b)\s*[#：:]?\s*`?([A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*|[Tt]-[A-Za-z0-9_.-]+)`?(?![A-Za-z0-9_.:-])/gu)) {
+    const tok = m[1]!.trim();
+    if (!reservedKindWords.has(tok.toLowerCase()) && !agentAliasLower.has(tok.toLowerCase()) && !state?.topics?.[tok]) addRef(tok, "ticket");
+  }
+
+  const explicitRefs = [...refMap.values()];
+  if (explicitRefs.length > 1) {
+    throw scheduleAuthorityDenied("用户原话同时包含多个不同任务或话题标识，存在目标歧义，已拒绝移交。");
+  }
+  if (explicitRefs.length === 1) {
+    const only = explicitRefs[0]!;
+    if (only.id !== strippedTarget || (only.kind !== undefined && only.kind !== requestedKind)) {
+      throw scheduleAuthorityDenied("用户原话点明的目标类型或标识与请求移交的目标不一致，禁止跨目标串授。");
+    }
+    return;
+  }
+
+  // Fail-Closed positive contextual binding when no literal ID was written in userText (MF-04):
+  if (!catalog.length) return;
+  const kindPool = catalog.filter((t) => t.kind === requestedKind);
+  if (requestedKind === "topic" && strippedTarget === "root" && caller.topicId === "root") return;
+  if (!kindPool.some((t) => t.id === strippedTarget)) {
+    throw scheduleAuthorityDenied("移交目标不存在或当前不可移交。");
+  }
+  const ownerMentions = candidates.filter((c) =>
+    c.id !== "kulo" && c.id !== cleanTarget
+    && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${escRe(a)}(?![A-Za-z0-9_-])`, "iu").test(clean)));
+  if (ownerMentions.length > 1) {
+    throw scheduleAuthorityDenied("用户原话提及了多个归属成员，无法唯一确定移交目标。");
+  }
+
+  let narrowed = kindPool;
+  if (ownerMentions.length === 1) {
+    const namedId = ownerMentions[0]!.id;
+    const namedTid = state?.workspaceAgents?.[namedId]?.topicId;
+    narrowed = narrowed.filter((t) => t.ownerId === namedId || (namedTid !== undefined && t.topicId === namedTid));
+  }
+  const phraseHits = extractTargetPhraseHits(clean, narrowed);
+  if (phraseHits.length === 1) {
+    if (phraseHits[0]!.id !== strippedTarget) {
+      throw scheduleAuthorityDenied("用户原话描述的工作内容与请求移交的目标不一致，已拒绝串授。");
+    }
+    return;
+  }
+  if (phraseHits.length > 1) {
+    throw scheduleAuthorityDenied("用户原话匹配到多个候选目标，请指明唯一单号或目标 ID。");
+  }
+  if (ownerMentions.length === 1) {
+    if (narrowed.length === 1 && narrowed[0]!.id === strippedTarget) return;
+    throw scheduleAuthorityDenied("用户原话提及成员名下无法唯一确定单个目标，请显式指定目标 ID。");
+  }
+  if (caller.topicId !== "root") {
+    if (requestedKind === "topic" && strippedTarget === caller.topicId) return;
+    const localHits = narrowed.filter((t) => t.topicId === caller.topicId);
+    if (localHits.length === 1 && localHits[0]!.id === strippedTarget) return;
+    throw scheduleAuthorityDenied("当前会话存在多个或无匹配的移交目标，请显式指明目标 ID。");
+  }
+  if (requestedKind !== "topic" && narrowed.length === 1 && narrowed[0]!.id === strippedTarget) {
+    return;
+  }
+  throw scheduleAuthorityDenied("跨会话移交存在多个候选目标且原话未指明唯一标识，已按 Fail-Closed 拒绝。");
 }
 
 export interface ValidateWorkTransferOptions {
   userText?: string; targetKey?: string; kind?: "ticket" | "goal" | "topic"; topicId?: string;
-  projectId?: string | null; ownerId?: string; grantedByEntryId?: number; now?: number;
+  projectId?: string | null; ownerId?: string; grantedByEntryId?: number; revision?: number; now?: number;
   assistantDoc?: Readonly<Pick<AssistantDurableState, "providerEpochs">>;
   knownTargetIds?: readonly string[];
+  knownTargets?: readonly KnownWorkTransferTarget[];
 }
 
 export function validateExplicitWorkTransfer(
@@ -509,137 +714,47 @@ export function validateExplicitWorkTransfer(
     throw scheduleAuthorityDenied("禁止跨私聊或无归属会话越权移交其他成员的工作权限。");
   }
   const targetKey = currentGrant?.targetKey || options?.targetKey || topicId;
-  assertExplicitWorkTransferBindings(state, caller, userText, cleanTarget, targetKey, options?.knownTargetIds);
   const kind = currentGrant?.kind ?? options?.kind ?? "topic";
+  assertExplicitWorkTransferBindings(state, caller, userText, cleanTarget, kind, targetKey, options);
   const projectId = currentGrant?.projectId !== undefined ? currentGrant.projectId : options?.projectId;
+  if (mode === "supervisor" && currentGrant?.authEpoch) {
+    const expectedCurEpoch = computeWorkTargetAuthEpoch(state, options?.assistantDoc, {
+      targetKey: currentGrant.targetKey || targetKey,
+      topicId: currentGrant.topicId || topicId,
+      projectId: currentGrant.projectId !== undefined ? currentGrant.projectId : projectId,
+      ownerId: currentGrant.ownerId || baseOwner,
+      supervisors: currentGrant.supervisors,
+      generation: currentGrant.generation ?? 1,
+    });
+    if (!currentGrant.authEpoch.startsWith("wa1:") || currentGrant.authEpoch !== expectedCurEpoch) {
+      throw new KuloHttpError(
+        409,
+        "stale_owner_grant",
+        "当前负责人或既有工作授权因底座或会话变更已失效，禁止借新增 supervisor 重签或复活失效授权，请先重新确认负责人。",
+      );
+    }
+  }
   const prevSupervisors = (currentGrant?.supervisors ?? []).filter((id) => id && id !== cleanTarget);
   const ownerId = mode === "owner" ? cleanTarget : baseOwner;
-  const ownerTransferred = mode === "owner" ? true : Boolean(currentGrant?.ownerTransferred);
+  const ownerTransferred = mode === "owner"
+    ? true
+    : Boolean(currentGrant?.ownerTransferred || (directOwner !== undefined && ownerId !== directOwner) || (topicId === "root" && ownerId !== "kulo"));
   const supervisors = mode === "supervisor" && ownerId !== cleanTarget ? [...prevSupervisors, cleanTarget] : prevSupervisors;
   const generation = mode === "owner" ? (currentGrant?.generation ?? 0) + 1 : Math.max(1, currentGrant?.generation ?? 1);
+  const revision = options?.revision ?? (currentGrant?.revision !== undefined ? currentGrant.revision + 1 : 1);
   const authEpoch = computeWorkTargetAuthEpoch(state, options?.assistantDoc, { targetKey, topicId, projectId, ownerId, supervisors, generation });
   return compact({
     targetKey, kind, topicId, ...(projectId !== undefined ? { projectId } : {}),
-    ownerId, supervisors, generation, authEpoch, ownerTransferred,
+    ownerId, supervisors, generation, revision, authEpoch, ownerTransferred,
     grantedByEntryId: options?.grantedByEntryId ?? currentGrant?.grantedByEntryId,
     updatedAt: options?.now ?? Date.now(),
   }) as WorkAuthorityGrant;
 }
 
-// --- Pure Proactive Delivery & Obligation Binding Helpers (MF-01/09, MF-07/11, MF-08) ---
+// --- Pure Proactive Delivery & Obligation Binding Re-exports (MF-01/09, MF-07/11, MF-08) ---
 
-export function resolveDeliveryObligationId(input: {
-  obligationId?: string; target: string; wakeId: string; sourceEventIds?: readonly string[];
-}): string {
-  const explicit = input.obligationId?.trim();
-  if (explicit) return explicit;
-  const evs = input.sourceEventIds?.filter((id): id is string => typeof id === "string" && id.length > 0);
-  if (evs?.length) return `obl:ev:${input.target}:${[...new Set(evs)].sort().join(",")}`;
-  return `obl:wake:${input.target}:${input.wakeId}`;
-}
-
-export function assertAttachNextSessionMapping(
-  stateDoc: Readonly<KuloDurableState> | undefined, topicId: string, conversationId: number,
-): void {
-  if (!stateDoc?.topics || !Object.keys(stateDoc.topics).length) return;
-  const tp = stateDoc.topics[topicId];
-  const mappedTid = stateDoc.conversationToTopic?.[String(conversationId)];
-  if (!tp || tp.deletedAt !== undefined || tp.archived || tp.archivedFromRoot
-      || Number(tp.conversationId) !== Number(conversationId)
-      || (mappedTid !== undefined && mappedTid !== topicId)) {
-    throw scheduleAuthorityDenied("attach_next 目标 topicId 与 conversationId 会话映射不匹配或会话不可用。");
-  }
-}
-
-export function resolveValidAttachNextTopic(
-  state: Readonly<KuloDurableState> | undefined, conversationId: number,
-): { hasTopics: boolean; expectedTid?: string; valid: boolean } {
-  const hasTopics = Boolean(state?.topics && Object.keys(state.topics).length > 0);
-  if (!hasTopics) return { hasTopics: false, valid: true };
-  const expectedTid = state!.conversationToTopic?.[String(conversationId)]
-    ?? (isActiveRootConversation(conversationId, state) ? "root" : undefined);
-  const tp = expectedTid ? state!.topics?.[expectedTid] : undefined;
-  const valid = Boolean(expectedTid && tp && tp.deletedAt === undefined && !tp.archived && !tp.archivedFromRoot && Number(tp.conversationId) === Number(conversationId));
-  return { hasTopics: true, expectedTid, valid };
-}
-
-export function verifyAttributedPublicationPayload(opts: {
-  data: Readonly<ContentPublicationData>; conversationId: number; entryId: number; wakeEntryId?: number; baselineEntryId?: number;
-  expKey?: string; expObl?: string; expWake?: string; expReq?: string; commitmentId?: string; floorAt: number;
-}): boolean {
-  const meta = asRecord(opts.data);
-  if (opts.data.source?.conversationId !== undefined && Number(opts.data.source.conversationId) !== opts.conversationId) return false;
-  if ((typeof meta?.deliveryKey === "string" && opts.expKey && meta.deliveryKey !== opts.expKey)
-      || (typeof meta?.obligationId === "string" && opts.expObl && meta.obligationId !== opts.expObl)
-      || (typeof meta?.wakeId === "string" && opts.expWake && meta.wakeId !== opts.expWake)
-      || (typeof meta?.wakeRequestId === "string" && opts.expReq && meta.wakeRequestId !== opts.expReq)
-      || (typeof meta?.requestId === "string" && opts.expReq && meta.requestId !== opts.expReq)
-      || (typeof meta?.commitmentId === "string" && opts.commitmentId && meta.commitmentId !== opts.commitmentId)) {
-    return false;
-  }
-  const explicitMatch = Boolean(
-    (opts.expKey && meta?.deliveryKey === opts.expKey) || (opts.expObl && meta?.obligationId === opts.expObl)
-    || (opts.expWake && meta?.wakeId === opts.expWake) || (opts.expReq && (meta?.wakeRequestId === opts.expReq || meta?.requestId === opts.expReq))
-    || (opts.commitmentId && meta?.commitmentId === opts.commitmentId),
-  );
-  if (!explicitMatch) {
-    if (opts.wakeEntryId !== undefined && opts.entryId <= opts.wakeEntryId) return false;
-    if (opts.baselineEntryId !== undefined && opts.entryId <= opts.baselineEntryId) return false;
-    const pubAt = typeof opts.data.createdAt === "number" && Number.isFinite(opts.data.createdAt) ? opts.data.createdAt : undefined;
-    if (opts.floorAt > 0 && (pubAt !== undefined ? pubAt < opts.floorAt : opts.baselineEntryId === undefined)) return false;
-  }
-  return true;
-}
-
-export function formatShortUtcHm(ts?: number): string {
-  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "已记录";
-  const d = new Date(ts);
-  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
-}
-
-export function summarizeContentPublicationData(
-  data: Readonly<ContentPublicationData> | undefined,
-  opts: { conversationId?: number; entryId?: number; redact?: (t: string) => string; maxChars?: number } = {},
-): string | undefined {
-  if (!data || !isRecord(data)) return undefined;
-  const redact = opts.redact ?? ((t: string) => t), parts = Array.isArray(data.parts) ? data.parts : [];
-  const md = parts.filter((p): p is Extract<P.MessagePart, { type: "markdown" }> => isRecord(p) && p.type === "markdown" && typeof p.text === "string")
-    .map((p) => p.text.trim()).filter(Boolean).join("\n");
-  const fallback = typeof data.fallbackText === "string" ? data.fallbackText.trim() : "";
-  const mediaNotes: string[] = [];
-  for (const p of parts) {
-    if (!isRecord(p)) continue;
-    if (p.type === "file" || p.type === "image" || p.type === "video" || p.type === "audio") {
-      const asset = isRecord(p.asset) ? p.asset : undefined, name = readNonEmptyString(asset?.name, 120) ?? p.type;
-      const aid = readNonEmptyString(p.assetId, 120), caption = readNonEmptyString(p.caption, 160);
-      if (p.type === "audio" && !md && !fallback && !caption && typeof p.partId === "string" && p.partId.startsWith("speech:")) continue;
-      mediaNotes.push(`附件 ${name}${aid ? ` (id=${aid})` : ""}${caption ? `：${caption}` : ""}`);
-    } else if (p.type === "ui") {
-      const cid = readNonEmptyString(p.cardId, 120), fb = readNonEmptyString(p.fallbackText, 240);
-      if (!md && !fallback && fb) mediaNotes.push(`交互卡片${cid ? ` (${cid})` : ""}：${fb}`);
-    }
-  }
-  const coreText = md || fallback;
-  if (!coreText && !mediaNotes.length) return undefined;
-  const maxChars = opts.maxChars ?? 1_600;
-  const safeCore = coreText ? P.redactSensitiveText(redact(coreText)).trim() : "";
-  const clippedCore = safeCore.length <= maxChars ? safeCore : `${safeCore.slice(0, maxChars)}…`;
-  const safeMedia = mediaNotes.length ? P.redactSensitiveText(redact(mediaNotes.join("；"))).trim() : "";
-  const body = [clippedCore, safeMedia ? `[${safeMedia}]` : ""].filter(Boolean).join(" ");
-  if (!body) return undefined;
-  const ref = opts.conversationId !== undefined && opts.entryId !== undefined
-    ? ` | ref=pub:${opts.conversationId}:${opts.entryId}`
-    : opts.entryId !== undefined ? ` | ref=entry:${opts.entryId}` : "";
-  return `[已交付 ${formatShortUtcHm(data.createdAt)}${ref}] ${body}`;
-}
-
-export function findSafeTurnUserInsertionIndex(messages: readonly { role: string; content?: unknown }[]): number | null {
-  const lastUserIdx = messages.findLastIndex((m) => m.role === "user");
-  if (lastUserIdx < 0) return null;
-  let insertAt = lastUserIdx;
-  while (insertAt > 0 && messages[insertAt - 1]?.role === "user") insertAt--;
-  if (messages[insertAt]?.role === "toolResult") return null;
-  const prev = insertAt > 0 ? messages[insertAt - 1] : undefined;
-  if (prev?.role === "assistant" && Array.isArray(prev.content) && prev.content.some((b) => isRecord(b) && b.type === "toolCall")) return null;
-  return insertAt;
-}
+export {
+  assertAttachNextSessionMapping, computeAttachNextReceiverAuthEpoch, findSafeTurnUserInsertionIndex,
+  formatShortUtcHm, resolveDeliveryObligationId, resolveValidAttachNextTopic,
+  summarizeContentPublicationData, verifyAttributedPublicationPayload,
+} from "./proactive-delivery-verify.js";

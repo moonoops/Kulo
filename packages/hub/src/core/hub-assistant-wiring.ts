@@ -358,7 +358,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
         const liveEpoch = computeWorkTargetAuthEpoch(state, asst, {
           targetKey: g?.targetKey ?? `goal:${goal.id}`, topicId: g?.topicId ?? goal.topicId,
           projectId: g?.projectId ?? goal.projectId, ownerId: g?.ownerId ?? goal.owner,
-          supervisors: g?.supervisors, generation: g?.generation ?? goal.generation,
+          supervisors: g?.supervisors ?? goal.supervisors, generation: g?.generation ?? goal.generation,
         });
         if (goal.status === "cancelled"
             || (goal.owner !== guard.ownerId && !goal.supervisors.includes(guard.ownerId))
@@ -417,13 +417,43 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
           });
         }
         const existingSub = await tx.submissionByRequest(resolvedConv.id, requestId);
-        if (existingSub) return { ok: true as const, alreadySubmitted: true as const };
+        if (existingSub) {
+          if (existingSub.type === "write") {
+            const ck = String(resolvedConv.id);
+            if (state.pausedChats?.[ck]) return { ok: false as const };
+            const answered = await tx.submissionByRequest(resolvedConv.id, `acp:${Number(resolvedConv.id)}:${requestId}`);
+            if (answered) return { ok: true as const, contextOnly: true as const, alreadyAnswered: true as const };
+            return {
+              ok: true as const,
+              contextOnly: true as const,
+              submissionId: existingSub.id,
+              acpRelay: {
+                topicId: state.conversationToTopic?.[ck] ?? topicId,
+                conversationId: Number(resolvedConv.id),
+                submissionId: Number(existingSub.id),
+                promptText: content,
+                requestId,
+                receivedAt: Date.now(),
+              },
+            };
+          }
+          return { ok: true as const, contextOnly: false as const, alreadySubmitted: true as const, submissionId: existingSub.id };
+        }
         const sub = await submitWakeOrContextOnly(tx, resolvedConv, state, { requestId, content, now: Date.now(), entryData });
         if (sub.submissionId === undefined) return { ok: false as const };
         return { ok: true as const, ...sub };
       }, ctx);
       if (!submitted.ok) return false;
-      if ("acpRelay" in submitted && submitted.acpRelay) await acpRelay(submitted.acpRelay, ctx);
+      if (submitted.contextOnly) {
+        if ("alreadyAnswered" in submitted && submitted.alreadyAnswered) return true;
+        if (!("acpRelay" in submitted) || !submitted.acpRelay) return false;
+        try {
+          const handle = await acpRelay(submitted.acpRelay, ctx);
+          return handle !== undefined && handle !== null;
+        } catch {
+          return false;
+        }
+      }
       if ("submissionId" in submitted && submitted.submissionId !== undefined) runtimeGates.resumeIfNotRecovering();
       return true;
     });
@@ -520,34 +550,29 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       const caller = ownerId === "kulo"
         ? undefined
         : resolveScheduleCallerFromState(stateSnap, { conversationId: ownerConvId, topicId: ownerTopicId, isAutomaticTurn: false });
-      try {
-        const res = await executeWorkHandoff(harness, {
-          disposition: "wake_owner",
-          key: `checkback:${record.id}:${claimedGen}`,
-          ownerId,
-          targetKey: goal ? `goal:${goal.id}` : undefined,
-          targetKind: goal ? "goal" : undefined,
-          expectedGeneration: record.goalGeneration ?? goal?.generation,
-          expectedAuthEpoch: record.goalAuthEpoch ?? goal?.authEpoch,
-          topicId: record.topicId,
-          caller,
-          priority: true,
-          summary,
-          redact: redactAsst,
-          onKuloBackstageWake,
-          onMemberImmediateWake,
-        }, BG);
-        if (!res.woke && !res.alreadyDispatched) {
-          throw new Error(`Check-back wake '${res.idempotencyKey ?? record.id}' remained undispatched.`);
-        }
-        return {
-          outcome: res.dispatchedSummary
-            ?? (earlySettlement?.summary ? `提前回执完成：${earlySettlement.summary}` : `已完成复查：${record.title}`),
-        };
-      } catch (err) {
-        if ((err as { status?: number })?.status === 403) return { outcome: "目标控制权已变更或取消，跳过旧复查" };
-        throw err;
+      const res = await executeWorkHandoff(harness, {
+        disposition: "wake_owner",
+        key: `checkback:${record.id}:${claimedGen}`,
+        ownerId,
+        targetKey: goal ? `goal:${goal.id}` : undefined,
+        targetKind: goal ? "goal" : undefined,
+        expectedGeneration: record.goalGeneration ?? goal?.generation,
+        expectedAuthEpoch: record.goalAuthEpoch ?? goal?.authEpoch,
+        topicId: record.topicId,
+        caller,
+        priority: true,
+        summary,
+        redact: redactAsst,
+        onKuloBackstageWake,
+        onMemberImmediateWake,
+      }, BG);
+      if (!res.woke && !res.alreadyDispatched) {
+        throw new Error(`Check-back wake '${res.idempotencyKey ?? record.id}' remained undispatched.`);
       }
+      return {
+        outcome: res.dispatchedSummary
+          ?? (earlySettlement?.summary ? `提前回执完成：${earlySettlement.summary}` : `已完成复查：${record.title}`),
+      };
     },
   });
 
