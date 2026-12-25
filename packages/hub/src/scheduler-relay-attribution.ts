@@ -59,17 +59,23 @@ export function isCoordinatedOrdinalWithId(text: string, ordRe: RegExp): boolean
 }
 
 const PARTITIVE_TICKET_SUBSET_RE =
-  /(?:(?:其中|部分|仅(?:有)?|只(?:有)?|当中|里面|另有|还有)[ \t]*(?:[1-3一二两双三][ \t]*(?:单|(?:个|项)[ \t]*(?:任务|工单|子任务|委派|事项))|(?:任务|工单|子任务|委派|事项))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项)|\b(?:some|part|only[ \t]+(?:one|two|1|2))[ \t]+(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+  /(?:(?:其中|仅(?:有)?|只(?:有)?|当中|里面|另有|还有)[ \t]*(?:[1-3一二两双三][ \t]*(?:单|(?:个|项|份)[ \t]*(?:任务|工单|子任务|委派|事项|成果|结果|产出|交付物))|(?:任务|工单|子任务|委派|事项|成果|产出|交付物))|(?<!(?:全部|所有|两|双|三)[ \t]*)部分[ \t]*(?:任务|工单|子任务|委派|事项|成果|产出|交付物)|\b(?:some|part|only[ \t]+(?:one|two|1|2))[ \t]+(?:of[ \t]+(?:the[ \t]+|these[ \t]+)?)?(?:tasks?|tickets?|subtasks?|assignments?|deliverables?|outputs?)\b)/iu;
 const WHOLE_GROUP_ANY_LEN_RE =
   /(?:(?:全部|所有|以上(?:全部|所有)|上述(?:全部|所有))\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_TWO_RE =
   /(?:(?<!第)(?:两|双)\s*单|(?<!第)(?:两|双)\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
 const WHOLE_GROUP_THREE_RE =
   /(?:(?<!第)三\s*单|(?<!第)三\s*(?:个|项)\s*(?:任务|工单|子任务|委派|事项)|\ball\s+(?:3|three)\s+(?:tasks?|tickets?|subtasks?|assignments?)\b)/iu;
+const DELIVERABLE_ANAPHORA_TWO_RE =
+  /(?<!第)(?:两|双)\s*(?:项|个|份)\s*(?:成果|结果|产出|交付物)|\bboth\s+(?:of\s+(?:the\s+|these\s+)?)?(?:results?|deliverables?|outputs?)\b/iu;
+const DELIVERABLE_ANAPHORA_THREE_RE =
+  /(?<!第)三\s*(?:项|个|份)\s*(?:成果|结果|产出|交付物)|\ball\s+(?:3|three)\s+(?:results?|deliverables?|outputs?)\b/iu;
+const DELIVERABLE_ANAPHORA_ALL_RE =
+  /(?:全部|所有|以上(?:全部|所有)?|上述(?:全部|所有)?)\s*(?:成果|结果|产出|交付物)|\ball\s+(?:of\s+(?:the\s+|these\s+)?)?(?:results?|deliverables?|outputs?)\b/iu;
 const BARE_PLURAL_TWO_RE = /(?:两者|二者|双方|\bboth\b)/iu;
 const BARE_PLURAL_THREE_RE = /三者/u;
 const NON_TICKET_PLURAL_NP_RE =
-  /(?:两|二|双|三)\s*(?:个|项|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数)|(?:两|二|双|三)\s*(?:个|项|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))/u;
+  /(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)?\s*(?:阶段|步骤|环节|接口|模块|服务|文件|用例|断言|环境|节点|分支|目录|页面|按钮|字段|参数|成果|结果|产出|交付物)|(?:两|二|双|三)\s*(?:个|项|份|条|种|处|路|套|组|端|方)(?!\s*(?:任务|工单|子任务|委派|事项))|\b(?:two|2|three|3)\s+(?:results?|deliverables?|outputs?|stages?|steps?|phases?|modules?|files?|cases?)\b/iu;
 const UNBOUNDED_ALL_AFFIRM_RE =
   /(?:均已|都已|均通过|都通过)(?:\s*(?:正式)?(?:交付|发布|完成|通过|合入|上线|结清|核验))?|\bboth\s+(?:are|have\s+been|were)\s+(?:delivered|completed?|done|ready|approved|passed|shipped)\b/iu;
 
@@ -82,9 +88,9 @@ export function isPartitiveTicketSubsetClause(clause: string): boolean {
 }
 
 /**
- * Resolves clause-level explicit ticket-group quantifiers & plural anaphora (`两单` / `三单` / `两者`)
- * against `groupIds` and ordered `mentionedHistory`, enforcing exact cardinality and excluding business
- * objects like `所有阶段` or `两个接口`.
+ * Resolves clause-level explicit ticket-group quantifiers, cross-ticket deliverable anaphora
+ * (`两项成果` / `所有成果` when >=2 tickets were previously named without a single-ticket plural NP),
+ * and plural anaphora (`两单` / `三单` / `两者`), excluding single-ticket objects like `所有阶段`.
  */
 export function resolveCombinedGroupQuantifierTargets(
   clause: string,
@@ -99,6 +105,16 @@ export function resolveCombinedGroupQuantifierTargets(
     if (groupIds.length === ticketK) return new Set(groupIds);
     if (groupIds.length > ticketK && mentionedHistory.length >= ticketK) return new Set(mentionedHistory.slice(-ticketK));
     return undefined;
+  }
+  const delivK = DELIVERABLE_ANAPHORA_TWO_RE.test(clause)
+    ? 2
+    : DELIVERABLE_ANAPHORA_THREE_RE.test(clause)
+      ? 3
+      : DELIVERABLE_ANAPHORA_ALL_RE.test(clause)
+        ? (mentionedHistory.length >= 2 ? mentionedHistory.length : 0)
+        : 0;
+  if (delivK >= 2 && mentionedHistory.length >= delivK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
+    return new Set(mentionedHistory.slice(-delivK));
   }
   const bareK = BARE_PLURAL_TWO_RE.test(clause) ? 2 : BARE_PLURAL_THREE_RE.test(clause) ? 3 : 0;
   if (bareK > 0 && mentionedHistory.length >= bareK && !NON_TICKET_PLURAL_NP_RE.test(prevClauseText)) {
