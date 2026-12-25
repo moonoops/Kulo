@@ -1,7 +1,9 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
+import { compact } from "./core/validation.js";
 import {
-  claimCheckBack, completeCheckBackInTx, recoverCheckBacksInTx, registerCheckBackScheduleListener, WorkContinuityDoc,
+  claimCheckBack, completeCheckBackInTx, normalizeContinuityTicketId, recoverCheckBacksInTx,
+  registerCheckBackScheduleListener, WorkContinuityDoc,
   type CheckBackClaimant, type CheckBackRecord,
 } from "./work-continuity.js";
 
@@ -11,7 +13,7 @@ export interface CheckBackExecutionContext {
   record: CheckBackRecord;
   claimant: CheckBackClaimant;
   recoveredFromCrash?: boolean;
-  earlySettlement?: { goalId?: string; ticketId?: string; summary?: string };
+  earlySettlement?: { goalId?: string; ticketId?: string; runEpoch?: number; summary?: string };
 }
 
 export interface CheckBackRuntimeOptions {
@@ -27,6 +29,22 @@ interface ArmedCheckBackTimer {
   generation: number;
   dueAt: number;
   handle: ReturnType<typeof setTimeout>;
+}
+
+function resolvePersistedEarlySettlement(
+  record: Readonly<CheckBackRecord>,
+  claimant: CheckBackClaimant,
+  explicit?: CheckBackExecutionContext["earlySettlement"],
+): CheckBackExecutionContext["earlySettlement"] | undefined {
+  if (explicit) return explicit;
+  const pe = record.pendingExecution;
+  if ((pe?.claimant ?? claimant) !== "receipt") return undefined;
+  return compact({
+    goalId: pe?.receiptGoalId ?? record.goalId,
+    ticketId: pe?.receiptTicketId ?? record.ticketId,
+    runEpoch: pe?.receiptRunEpoch ?? record.ticketRunEpoch,
+    summary: pe?.receiptSummary ?? (record.title ? `${record.title} 已收到提前结算回执` : "已收到提前结算回执"),
+  });
 }
 
 export class CheckBackRuntime {
@@ -92,23 +110,41 @@ export class CheckBackRuntime {
     this.#timers.set(record.id, { generation: expectedGen, dueAt: record.dueAt, handle });
   }
 
+  async #isStillClaimedCurrent(id: string, claimedGen: number, ctx: Context): Promise<CheckBackRecord | null> {
+    const snap = await this.#harness.snapshot(WorkContinuityDoc, ctx);
+    const live = snap?.checkBacks?.[id];
+    if (!live || live.status !== "claimed" || live.generation !== claimedGen) return null;
+    if (live.pendingExecution && live.pendingExecution.claimedGeneration !== claimedGen) return null;
+    const goal = snap?.goals?.[live.goalId];
+    if (goal && (
+      goal.status === "cancelled"
+      || (live.goalGeneration !== undefined && live.goalGeneration !== goal.generation)
+      || (live.goalAuthEpoch !== undefined && live.goalAuthEpoch !== goal.authEpoch)
+    )) return null;
+    return live;
+  }
+
   async #runClaimed(
     record: CheckBackRecord, claimant: CheckBackClaimant,
     opts?: { recoveredFromCrash?: boolean; earlySettlement?: CheckBackExecutionContext["earlySettlement"] },
     ctx: Context = BG,
   ): Promise<boolean> {
     const claimedGen = record.pendingExecution?.claimedGeneration ?? record.generation;
+    const effectiveClaimant = record.pendingExecution?.claimant ?? claimant;
     const execKey = `${record.id}:${claimedGen}`;
     if (this.#executing.has(execKey) || this.#blocked()) return false;
     this.#executing.add(execKey);
     try {
+      const verified = await this.#isStillClaimedCurrent(record.id, claimedGen, ctx);
+      if (!verified || this.#blocked()) return false;
+      const earlySettlement = resolvePersistedEarlySettlement(verified, effectiveClaimant, opts?.earlySettlement);
       const res = await this.#exec({
-        record, claimant,
+        record: verified, claimant: effectiveClaimant,
         ...(opts?.recoveredFromCrash ? { recoveredFromCrash: true } : {}),
-        ...(opts?.earlySettlement ? { earlySettlement: opts.earlySettlement } : {}),
+        ...(earlySettlement ? { earlySettlement } : {}),
       });
       if (this.#closed) return false;
-      const outcome = typeof res === "string" ? res : res?.outcome ?? opts?.earlySettlement?.summary;
+      const outcome = typeof res === "string" ? res : res?.outcome ?? earlySettlement?.summary;
       const completed = await this.#harness.commit((tx) => completeCheckBackInTx(tx, {
         id: record.id, expectedGeneration: claimedGen, outcome, now: this.#now(),
       }), ctx);
@@ -158,7 +194,12 @@ export class CheckBackRuntime {
     if (includeInterrupted) {
       for (const cb of interruptedClaimed) {
         if (this.#blocked()) break;
-        const ok = await this.#runClaimed(cb, cb.pendingExecution?.claimant ?? cb.claimedBy ?? "timer", { recoveredFromCrash: true }, ctx);
+        const effectiveClaimant = cb.pendingExecution?.claimant ?? cb.claimedBy ?? "timer";
+        const earlySettlement = resolvePersistedEarlySettlement(cb, effectiveClaimant);
+        const ok = await this.#runClaimed(cb, effectiveClaimant, {
+          recoveredFromCrash: true,
+          ...(earlySettlement ? { earlySettlement } : {}),
+        }, ctx);
         if (ok) recoveredInterrupted += 1;
       }
     }
@@ -171,32 +212,46 @@ export class CheckBackRuntime {
   }
 
   async onGoalWorkerSettled(
-    input: { goalId?: string; ticketId?: string; checkBackId?: string; summary?: string; now?: number },
+    input: { goalId?: string; ticketId?: string; runEpoch?: number; checkBackId?: string; summary?: string; now?: number },
     ctx: Context = BG,
   ): Promise<{ settledIds: string[]; skipped: Array<{ id: string; reason: string }> }> {
     if (this.#blocked()) return { settledIds: [], skipped: [] };
     return this.#track((async () => {
       const snap = await this.#harness.snapshot(WorkContinuityDoc, ctx);
+      const normTid = normalizeContinuityTicketId(input.ticketId);
       const candidates = Object.values(snap?.checkBacks ?? {}).filter((cb) =>
         cb.status === "pending" && (
           (input.checkBackId !== undefined && cb.id === input.checkBackId)
           || (input.goalId !== undefined && cb.goalId === input.goalId)
-          || (input.ticketId !== undefined && cb.ticketId === input.ticketId)
+          || (normTid !== undefined && (
+            normalizeContinuityTicketId(cb.ticketId) === normTid
+            || (!cb.ticketId && normalizeContinuityTicketId(snap?.goals?.[cb.goalId]?.ticketId) === normTid)
+          ))
         ),
       );
       const settledIds: string[] = [], skipped: Array<{ id: string; reason: string }> = [];
       for (const cand of candidates) {
+        const effGoalId = input.goalId ?? cand.goalId;
+        const effTicketId = normTid ?? cand.ticketId ?? snap?.goals?.[cand.goalId]?.ticketId;
         const claimed = await claimCheckBack(this.#harness, {
-          id: cand.id, expectedGeneration: cand.generation, claimant: "receipt", now: input.now ?? this.#now(),
+          id: cand.id,
+          expectedGeneration: cand.generation,
+          claimant: "receipt",
+          now: input.now ?? this.#now(),
+          receiptGoalId: effGoalId,
+          receiptTicketId: effTicketId,
+          receiptRunEpoch: input.runEpoch,
+          receiptSummary: input.summary,
         }, ctx);
         if (!claimed.claimed) {
           skipped.push({ id: cand.id, reason: claimed.reason });
           continue;
         }
         this.#disarm(cand.id);
-        const ok = await this.#runClaimed(claimed.record, "receipt", {
-          earlySettlement: { goalId: input.goalId ?? cand.goalId, ticketId: input.ticketId ?? cand.ticketId, summary: input.summary },
-        }, ctx);
+        const earlySettlement = resolvePersistedEarlySettlement(claimed.record, "receipt", compact({
+          goalId: effGoalId, ticketId: effTicketId, runEpoch: input.runEpoch, summary: input.summary,
+        }));
+        const ok = await this.#runClaimed(claimed.record, "receipt", { earlySettlement }, ctx);
         if (ok) settledIds.push(cand.id);
       }
       return { settledIds, skipped };

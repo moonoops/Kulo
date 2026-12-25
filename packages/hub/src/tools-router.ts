@@ -498,16 +498,31 @@ export function createOrchestratorToolsExtension(
       ]);
       const cid = Number(api.conversationId), topicId = state?.conversationToTopic?.[String(cid)];
       const projectId = topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined;
-      const prefsRev = contSnap?.proactivePreferencesRevision ?? ctl.identityFiles?.proactivePreferencesRevision ?? 0;
+      const prefsRev = Math.max(
+        contSnap?.proactivePreferencesRevision ?? 0,
+        ctl.identityFiles?.proactivePreferencesRevision ?? 0,
+        !("files" in data) && data.file === PROACTIVE_PREFERENCES_FILE ? (data.version.preferencesRevision ?? 0) : 0,
+      );
+      ctl.identityFiles?.syncProactivePreferencesRevisionFloor(prefsRev);
       const turnInfo = ("files" in data || data.file === PROACTIVE_PREFERENCES_FILE) ? await resolveLatestTurnUserEntry(cid, ctx) : undefined;
       if (turnInfo && !turnInfo.automatic) recordTurnPrefsRev(`${cid}:${Number(turnInfo.entry.id)}`, prefsRev);
       // Backup summaries can contain text since forgotten, even when listing documents.
       const isPersonalDoc = !("files" in data) && (data.file === "relationship.md" || data.file === "proactive-preferences.md");
       const current = "files" in data
-        ? { ...data, files: data.files.map((file) => ({ ...file, lastBackup: null, ...(file.file === PROACTIVE_PREFERENCES_FILE ? { proactivePreferencesRevision: prefsRev } : {}) })) }
+        ? {
+            ...data,
+            files: data.files.map((file) => ({
+              ...file, lastBackup: null,
+              ...(file.file === PROACTIVE_PREFERENCES_FILE
+                ? { version: { ...file.version, preferencesRevision: prefsRev }, proactivePreferencesRevision: prefsRev }
+                : {}),
+            })),
+          }
         : {
             ...data, lastBackup: null,
-            ...(data.file === PROACTIVE_PREFERENCES_FILE ? { proactivePreferencesRevision: prefsRev } : {}),
+            ...(data.file === PROACTIVE_PREFERENCES_FILE
+              ? { version: { ...data.version, preferencesRevision: prefsRev }, proactivePreferencesRevision: prefsRev }
+              : {}),
             content: !isPersonalDoc ? data.content
               : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "",
           };
@@ -572,11 +587,12 @@ export function createOrchestratorToolsExtension(
         userEntryId = Number(turnInfo.entry.id);
         turnKey = `${cid}:${userEntryId}`;
       }
+      const expectedPreferencesRevision = a.expected_preferences_revision ?? (turnKey ? lastReadPrefsRevByTurn.get(turnKey) : undefined);
       const expected: P.IdentityVersion = {
         directoryRevision: a.expected_directory_revision as number,
         sha256: a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256,
+        ...(expectedPreferencesRevision !== undefined ? { preferencesRevision: expectedPreferencesRevision } : {}),
       };
-      const expectedPreferencesRevision = a.expected_preferences_revision ?? (turnKey ? lastReadPrefsRevByTurn.get(turnKey) : undefined);
       const req = compact({
         action: act, expected, expectedPreferencesRevision, content: a.content, backupId: a.backup_id?.trim(),
         summary: a.summary, commandId: a.command_id?.trim() || undefined, conversationId: cid, userEntryId,
@@ -658,6 +674,8 @@ export function createOrchestratorToolsExtension(
       due_at: optStr("CheckBack due ISO-8601 timestamp or Unix ms."), due_at_ms: optNum("CheckBack due Unix ms."),
       due_in_seconds: optNum("CheckBack relative delay in seconds."),
       check_back_action: optEnum(["pause", "resume", "cancel", "archive", "restore", "reschedule"] as const),
+      expected_revision: optNum("Expected CheckBack revision for reschedule/control."),
+      expected_generation: optNum("Expected CheckBack generation for reschedule/control."),
       include_completed: optBool("Include completed items in agenda."),
     }),
     execute: async (a, api, ctx) => {
@@ -691,7 +709,8 @@ export function createOrchestratorToolsExtension(
         }
         return {
           goal: await createAuthorizedGoal(harness, {
-            id: a.goal_id?.trim() || undefined, conversationId: cid, topicId: a.topic_id?.trim() || undefined,
+            id: a.goal_id?.trim() || undefined, ticketId: a.ticket_id?.trim() || undefined,
+            conversationId: cid, topicId: a.topic_id?.trim() || undefined,
             projectId: a.project_id?.trim() || undefined, userWords: a.user_words,
             assistantDistillation: distillation, owner: a.owner?.trim() || undefined, supervisors: a.supervisors,
             stopCondition: a.stop_condition.trim(), deliveryTarget: (a.delivery_target ?? "chat").trim(),
@@ -720,7 +739,10 @@ export function createOrchestratorToolsExtension(
       return {
         checkBack: await controlAuthorizedCheckBack(harness, {
           conversationId: cid, id: a.check_back_id.trim(), action: a.check_back_action,
-          at: dueAt, now: api.now(), onCheckBackScheduleChanged: onScheduleChanged,
+          at: dueAt, now: api.now(),
+          expectedRevision: a.expected_revision !== undefined ? Math.trunc(a.expected_revision) : undefined,
+          expectedGeneration: a.expected_generation !== undefined ? Math.trunc(a.expected_generation) : undefined,
+          onCheckBackScheduleChanged: onScheduleChanged,
         }, ctx),
       };
     },

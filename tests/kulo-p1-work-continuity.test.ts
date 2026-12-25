@@ -38,12 +38,16 @@ import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   appendGoalCheckpointInTx, claimCheckBack, claimCheckBackInTx, collectDueCheckBacksInTx,
-  completeCheckBackInTx, createGoalInTx, drainDeferredQuietHoursObligationsInTx,
-  evaluateEffectiveQuietWindow, isCommitmentOwed, mutateProactivePreferencesWithRevision,
+  completeCheckBackInTx, controlAuthorizedCheckBack, controlCheckBackInTx, createAuthorizedGoal,
+  createGoalInTx, drainDeferredQuietHoursObligationsInTx, evaluateEffectiveQuietWindow,
+  inspectDeferredQuietWakeScheduleInTx, isCommitmentOwed, mutateProactivePreferencesWithRevision,
   queryAuthorizedAgendaInTx, recordDecisionBasisInTx, recordWorkCommitmentInTx, recoverCheckBacksInTx,
-  rescheduleCheckBackInTx, reviewDecisionBasisInTx, scheduleCheckBackInTx, settleFiniteWatchHitInTx,
-  settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx, WorkContinuityDoc,
+  rescheduleCheckBackInTx, reviewDecisionBasisInTx, scheduleAuthorizedCheckBack, scheduleCheckBackInTx,
+  settleFiniteWatchHitInTx, settleWorkCommitmentInTx, syncGoalAuthorityFromGrantInTx, updateGoalStatusInTx,
+  WorkContinuityDoc,
 } from "../packages/hub/src/work-continuity.js";
+import { createGuardedMainBrainScheduleDeps } from "../packages/hub/src/main-brain-tools.js";
+import { createIdentitySaveReview } from "../packages/web/src/identity-document-editor.tsx";
 import {
   executeWorkHandoff, executeWorkHandoffInTx, getWorkAuthorityGrantInTx,
   transferWorkAuthority, transferWorkAuthorityInTx, WorkHandoffDoc,
@@ -192,7 +196,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     // Append a real ContentPublicationEntry on target conversation -> fulfills obligation cleanly
     const realPubRef = await harness.commit(async (tx) => {
       const entry = await tx.appendEntry(ContentPublicationEntry, prCid as ConversationId, {
-        data: { parts: [{ partId: "p1", type: "markdown", text: "PR #402 已通过" }], fallbackText: "PR #402 已通过", createdAt: awakeTs + 900 },
+        data: {
+          parts: [{ partId: "p1", type: "markdown", text: "PR #402 已通过" }],
+          fallbackText: "PR #402 已通过", commitmentId: settled.commitment.id, createdAt: awakeTs + 900,
+        } as never,
       });
       return `pub:${prCid}:${Number(entry.id)}`;
     }, BG);
@@ -975,10 +982,10 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     // 3. ONLY real publication completion transitions `owed` -> `fulfilled` across both paths!
     const { realPubRef1, realPubRef2 } = await harness.commit(async (tx) => {
       const pub1 = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
-        data: { parts: [{ partId: "p1", type: "markdown", text: "真实发布已落库" }], fallbackText: "真实发布已落库" },
+        data: { parts: [{ partId: "p1", type: "markdown", text: "真实发布已落库" }], fallbackText: "真实发布已落库", commitmentId: "commit-by-id" } as never,
       });
       const pub2 = await tx.appendEntry(ContentPublicationEntry, 1 as ConversationId, {
-        data: { parts: [{ partId: "p2", type: "markdown", text: "监控命中飞书汇总" }], fallbackText: "监控命中飞书汇总" },
+        data: { parts: [{ partId: "p2", type: "markdown", text: "监控命中飞书汇总" }], fallbackText: "监控命中飞书汇总", deliveryKey: sharedDeliveryKey } as never,
       });
       return { realPubRef1: `pub:1:${Number(pub1.id)}`, realPubRef2: `pub:1:${Number(pub2.id)}` };
     }, BG);
@@ -1544,7 +1551,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     let seenWriteResults = 0;
     let lastWriteResult = "";
     let savedV1BackupTarget = "";
-    let latestVersion: { directoryRevision: number; sha256: string | null } = { directoryRevision: 1, sha256: null };
+    let latestVersion: { directoryRevision: number; sha256: string | null; preferencesRevision?: number } = { directoryRevision: 1, sha256: null, preferencesRevision: 0 };
 
     const prefV1 = "# 主动提醒偏好\n- 关于「营销周刊」以后别再主动提醒我了\n";
     const prefV2 = "# 主动提醒偏好\n- 关于「营销周刊」以后别再主动提醒我了\n- 暂停早报\n";
@@ -1572,6 +1579,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
             summary: "记录营销周刊免打扰偏好",
             expected_directory_revision: latestVersion.directoryRevision,
             expected_sha256: latestVersion.sha256 ?? "missing",
+            ...(latestVersion.preferencesRevision !== undefined ? { expected_preferences_revision: latestVersion.preferencesRevision } : {}),
           });
         }
         if (mode === "write_v2") {
@@ -1580,6 +1588,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
             content: prefV2, summary: "追加暂停早报",
             expected_directory_revision: latestVersion.directoryRevision,
             expected_sha256: latestVersion.sha256 ?? "missing",
+            expected_preferences_revision: latestVersion.preferencesRevision,
           });
         }
         return toolTurn("kulo_identity_write", {
@@ -1587,6 +1596,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
           backup_id: savedV1BackupTarget, summary: "回滚到第一版偏好",
           expected_directory_revision: latestVersion.directoryRevision,
           expected_sha256: latestVersion.sha256 ?? "missing",
+          expected_preferences_revision: latestVersion.preferencesRevision,
         });
       },
     });
@@ -2433,5 +2443,439 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
     expect(toolOutputs.abaStaleTool).toContain("identityConflict");
     expect((await fx.hub.identityFiles.read("proactive-preferences.md")).content).toBe(contentA);
     expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision).toBe(3);
+  });
+
+  it("Gate 2 R3 MF-01: excludes wake_owner-linked commitments from both quiet-hours commitment loops and only revokes multi-rule obligations when ALL rules are invalid", async () => {
+    const { harness } = await openHarness();
+    const quietTs = Date.UTC(2026, 11, 25, 1, 30, 0);
+    const awakeTs = Date.UTC(2026, 11, 25, 8, 5, 0);
+
+    const { wakeOwnerCommitId, partialCommitId, allDeadCommitId } = await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      st.activeRootConversationId = 1;
+      st.topics = { root: { id: "root", conversationId: 1, title: "Kulo", createdAt: quietTs, updatedAt: quietTs } };
+      st.conversationToTopic = { "1": "root" };
+      asst.lark = { enabled: true, selectedProfiles: [] };
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+
+      const ruleA = createWatchRuleInDoc(asst, { label: "规则A", mode: "continuous", apps: ["lark"], keywords: ["build"] }, quietTs - 60_000);
+      const ruleB = createWatchRuleInDoc(asst, { label: "规则B", mode: "continuous", apps: ["lark"], keywords: ["build"] }, quietTs - 60_000);
+      const ruleC = createWatchRuleInDoc(asst, { label: "规则C", mode: "continuous", apps: ["lark"], keywords: ["deploy"] }, quietTs - 60_000);
+      const ruleD = createWatchRuleInDoc(asst, { label: "规则D", mode: "continuous", apps: ["lark"], keywords: ["deploy"] }, quietTs - 60_000);
+
+      // 1) Internal `wake_owner` delivery linked to a deferred commitment -> MUST NEVER schedule user wake, drain, notify, or fulfill!
+      const wakeOwnerDeliv = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-internal-owner", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-wo", situationKey: "sit:wo",
+        sourceApp: "assistant", sourceLabel: "Kulo", title: "幕后复盘", summary: "仅幕后唤醒负责人，非用户通知",
+        ruleIds: [], requestId: "kulo:wo:1", reviewOutcome: "prepared", disposition: "wake_owner",
+        deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred", createdAt: quietTs, updatedAt: quietTs,
+      });
+      const cWakeOwner = await recordWorkCommitmentInTx(tx, {
+        id: "commit-linked-wake-owner", topicId: "root", conversationId: 1, actor: "kulo",
+        summary: "关联 wake_owner 的延迟义务", epistemic: "confirmed", evidenceRefs: ["wake:wo"],
+        recordedAt: quietTs, dueAt: awakeTs - 300_000, status: "deferred", deliveryRecordKey: wakeOwnerDeliv.key, now: quietTs,
+      });
+
+      // 2) Merged obligation hitting [ruleA, ruleB], then user deletes ONLY ruleA (ruleB stays active!)
+      const mergedPartialDeliv = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-merged-ab", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-ab", situationKey: "sit:ab",
+        sourceApp: "lark:default", sourceLabel: "飞书", title: "多规则命中构建", summary: "同事件命中 A 与 B",
+        preExistingOwed: true, matterObligationPreserved: true,
+        ruleIds: [ruleA.id, ruleB.id], requestId: "kulo:ab:1", reviewOutcome: "prepared", disposition: "deliver",
+        deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred", createdAt: quietTs, updatedAt: quietTs,
+      });
+      const cPartial = await recordWorkCommitmentInTx(tx, {
+        id: "commit-merged-ab", topicId: "root", conversationId: 1, actor: "kulo",
+        summary: "同事件命中 A 与 B，删 A 留 B", epistemic: "confirmed", evidenceRefs: [`watch:${ruleA.id}`, `watch:${ruleB.id}`],
+        recordedAt: quietTs, dueAt: awakeTs - 300_000, status: "deferred", deliveryRecordKey: mergedPartialDeliv.key, now: quietTs,
+      });
+      deleteWatchRuleInDoc(asst, ruleA.id);
+
+      // 3) Merged obligation hitting [ruleC, ruleD], then user deletes BOTH ruleC and ruleD
+      const mergedAllDeadDeliv = await admitProactiveDeliveryInTx(tx, {
+        wakeId: "wake-merged-cd", target: "root", conversationId: 1, generation: 1,
+        track: "requested", situationId: "sit-cd", situationKey: "sit:cd",
+        sourceApp: "lark:default", sourceLabel: "飞书", title: "多规则全删", summary: "C 与 D 均已删除",
+        preExistingOwed: true, matterObligationPreserved: true,
+        ruleIds: [ruleC.id, ruleD.id], requestId: "kulo:cd:1", reviewOutcome: "prepared", disposition: "deliver",
+        deliveryStatus: "deferred", outcomeReason: "quiet_hours_deferred", createdAt: quietTs, updatedAt: quietTs,
+      });
+      const cAllDead = await recordWorkCommitmentInTx(tx, {
+        id: "commit-merged-cd", topicId: "root", conversationId: 1, actor: "kulo",
+        summary: "C 与 D 全部失效才撤单", epistemic: "confirmed", evidenceRefs: [`watch:${ruleC.id}`, `watch:${ruleD.id}`],
+        recordedAt: quietTs, dueAt: awakeTs - 300_000, status: "deferred", deliveryRecordKey: mergedAllDeadDeliv.key, now: quietTs,
+      });
+      deleteWatchRuleInDoc(asst, ruleC.id);
+      deleteWatchRuleInDoc(asst, ruleD.id);
+
+      return { wakeOwnerCommitId: cWakeOwner.id, partialCommitId: cPartial.id, allDeadCommitId: cAllDead.id };
+    }, BG);
+
+    // First verify `inspectDeferredQuietWakeScheduleInTx` ignores `wake_owner` when it is the ONLY remaining deferred commitment:
+    const notifications: string[] = [];
+    const flushed = await flushResumedQuietHoursObligations(harness, {
+      now: () => awakeTs,
+      emitNotification: (ev) => { notifications.push(ev.summary); return true; },
+    }, BG);
+
+    // `commit-merged-ab` (rule B still active) drains and notifies; `commit-merged-cd` (both C & D deleted) cancels;
+    // `commit-linked-wake-owner` is EXCLUDED from drain, emits ZERO user notification, and is NEVER marked `fulfilled`!
+    expect(flushed.drained.map((d) => d.commitment.id)).toEqual([partialCommitId]);
+    expect(flushed.cancelledIds).toEqual([allDeadCommitId]);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]).toContain("同事件命中 A 与 B");
+
+    const contAfter = (await harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(contAfter.commitments[partialCommitId]!.status).toBe("fulfilled");
+    expect(contAfter.commitments[allDeadCommitId]!.status).toBe("cancelled");
+    expect(contAfter.commitments[wakeOwnerCommitId]!.status).toBe("deferred");
+
+    const schedAfter = await harness.commit((tx) => inspectDeferredQuietWakeScheduleInTx(tx, { now: awakeTs }), BG);
+    expect(schedAfter).toEqual({ hasDue: false, nextWakeAt: null });
+  });
+
+  it("Gate 2 R3 MF-02/07 & MF-02/10: enforces bidirectional ticket follow/control & runEpoch auth, blocks check_back_id overwrite, preserves early-receipt payload across pre-pendingWake crash, and purges pendingWakes atomically on cancel/pause", async () => {
+    const fx = await createHubFixture({
+      prefix: "kulo-r3-mf02-07-10-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("OK"),
+    });
+    const rootCid = Number(fx.hub.rootConversation.id);
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    const coder = await fx.hub.collaboration.saveAgent({
+      name: "Coder",
+      assistant: { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" },
+      instructions: "", memory: "",
+    });
+    const coderCid = (await fx.hub.harness.snapshot(KuloStateDoc, BG))!.topics![coder.topicId]!.conversationId;
+
+    await fx.hub.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets["T-CODER-DM-SECRET"] = {
+        id: "T-CODER-DM-SECRET", commandId: "cmd-dm-sec", title: "Coder 私聊机密算法", goal: "私密",
+        scope: "read", role: "coder", status: "ready", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 881, runEpoch: 2, originTopicId: coder.topicId, originConversationId: coderCid,
+        createdAt: now, updatedAt: now + 10,
+        latestReport: { state: "ready", summary: "绝密私聊工单回执-严禁外泄到Root", at: now + 10 },
+      };
+      st.tickets["T-ROOT-OWNED"] = {
+        id: "T-ROOT-OWNED", commandId: "cmd-root-ok", title: "Root 自有压测工单", goal: "压测",
+        scope: "read", role: "coder", status: "running", envId: "local", workspaceDir: "/tmp",
+        workerConversationId: 882, runEpoch: 3, originTopicId: "root", originConversationId: rootCid,
+        createdAt: now, updatedAt: now,
+      };
+    }, BG);
+
+    // Append an active foreground user turn entry so live-turn continuity gates see an in-progress user turn:
+    await fx.hub.harness.commit(async (tx) => {
+      await tx.appendEntry(KuloUserEntry, rootCid as ConversationId, {
+        data: { text: "创建一个长期跟踪目标并预约复查" },
+      });
+    }, BG);
+
+    // --- 1. MF-02/07 Creation Gate: Root CANNOT bind Coder's private DM ticket to its Goal or CheckBack! ---
+    await expect(createAuthorizedGoal(fx.hub.harness, {
+      id: "goal-hijack-1", ticketId: "T-CODER-DM-SECRET", conversationId: rootCid,
+      assistantDistillation: "企图挂靠 Coder 私聊工单", stopCondition: "完成", deliveryTarget: "chat", now,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    await expect(createAuthorizedGoal(fx.hub.harness, {
+      id: "goal-hijack-signal", monitoringSignal: "ticket:T-CODER-DM-SECRET", conversationId: rootCid,
+      assistantDistillation: "企图在监控信号引用私聊工单", stopCondition: "完成", deliveryTarget: "chat", now,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    const rootGoal = await createAuthorizedGoal(fx.hub.harness, {
+      id: "goal-root-legit", ticketId: "T-ROOT-OWNED", conversationId: rootCid,
+      assistantDistillation: "跟踪 Root 自有压测工单", stopCondition: "压测全绿", deliveryTarget: "chat", now,
+    }, BG);
+    expect(rootGoal.ticketId).toBe("T-ROOT-OWNED");
+    expect(rootGoal.ticketRunEpoch).toBe(3);
+
+    await expect(scheduleAuthorizedCheckBack(fx.hub.harness, {
+      id: "cb-hijack-ticket", goalId: rootGoal.id, ticketId: "T-CODER-DM-SECRET", conversationId: rootCid,
+      title: "企图在复查上绑定 Coder 私聊工单", dueAt: now + 600_000, stopCondition: "完成", deliveryTarget: "chat", now,
+    }, BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+
+    // --- 2. MF-02/07 Settlement Gate & No-Overwrite Gate ---
+    // Seed a valid Coder check_back in Coder's private chat AND tamper a synthetic root check_back in raw storage
+    // to prove reverse settlement verification blocks unauthorized receipts & mismatched runEpochs!
+    await fx.hub.harness.commit(async (tx) => {
+      const coderCaller = resolveScheduleCallerFromState(await tx.doc(KuloStateDoc), {
+        conversationId: coderCid, topicId: coder.topicId, isAutomaticTurn: false,
+      });
+      await createGoalInTx(tx, {
+        id: "goal-coder-own", topicId: coder.topicId, conversationId: coderCid, owner: coder.id,
+        ticketId: "T-CODER-DM-SECRET", userWords: "我自己的私聊目标", assistantDistillation: "Coder 自有目标",
+        stopCondition: "done", deliveryTarget: coder.topicId, now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-coder-shared-id", goalId: "goal-coder-own", topicId: coder.topicId, conversationId: coderCid,
+        title: "Coder 专属复查", dueAt: now + 900_000, stopCondition: "done", deliveryTarget: coder.topicId, now,
+      });
+      void coderCaller;
+      // Directly tamper storage to simulate a pre-existing unauthorized binding from root -> T-CODER-DM-SECRET:
+      const cont = await tx.doc(WorkContinuityDoc);
+      cont.checkBacks["cb-tampered-leak"] = {
+        id: "cb-tampered-leak", goalId: rootGoal.id, ticketId: "T-CODER-DM-SECRET", ticketRunEpoch: 2,
+        topicId: "root", conversationId: rootCid, title: "篡改落盘的越权复查",
+        revision: 1, generation: ++cont.checkBackSeq!, goalGeneration: rootGoal.generation, goalAuthEpoch: rootGoal.authEpoch,
+        dueAt: now + 1_200_000, stopCondition: "done", deliveryTarget: "root", status: "pending", createdAt: now, updatedAt: now,
+      };
+    }, BG);
+
+    // Root attempting to reuse `cb-coder-shared-id` MUST fail with 409 `check_back_already_exists` and NEVER overwrite Coder's record!
+    await expect(scheduleAuthorizedCheckBack(fx.hub.harness, {
+      id: "cb-coder-shared-id", goalId: rootGoal.id, conversationId: rootCid,
+      title: "企图覆盖其他会话的 check_back_id", dueAt: now + 300_000, stopCondition: "done", deliveryTarget: "chat", now,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "check_back_already_exists" });
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks["cb-coder-shared-id"]?.topicId).toBe(coder.topicId);
+
+    // Root attempting to reschedule Coder's `cb-coder-shared-id` MUST fail with 403;
+    // even on Root's own check_back, `rescheduleCheckBackInTx` requires version verification and rejects wrong revision with 409!
+    const rootLegitCb = await scheduleAuthorizedCheckBack(fx.hub.harness, {
+      id: "cb-root-legit", goalId: rootGoal.id, ticketId: "T-ROOT-OWNED", conversationId: rootCid,
+      title: "Root 合法单次复查", dueAt: now + 600_000, stopCondition: "压测全绿", deliveryTarget: "chat", now,
+    }, BG);
+    await expect(fx.hub.harness.commit((tx) => rescheduleCheckBackInTx(tx, {
+      id: "cb-coder-shared-id", dueAt: now + 1_800_000, conversationId: rootCid, expectedRevision: 1, now,
+    }), BG)).rejects.toMatchObject({ status: 403, code: "workspace_scope_denied" });
+    await expect(fx.hub.harness.commit((tx) => rescheduleCheckBackInTx(tx, {
+      id: rootLegitCb.id, dueAt: now + 1_800_000, conversationId: rootCid, now,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "check_back_version_required" });
+    await expect(fx.hub.harness.commit((tx) => rescheduleCheckBackInTx(tx, {
+      id: rootLegitCb.id, dueAt: now + 1_800_000, conversationId: rootCid, expectedRevision: 99, now,
+    }), BG)).rejects.toMatchObject({ status: 409, code: "check_back_version_conflict" });
+    const rescheduledLegit = await fx.hub.harness.commit((tx) => rescheduleCheckBackInTx(tx, {
+      id: rootLegitCb.id, dueAt: now + 10_020_000, conversationId: rootCid, expectedRevision: rootLegitCb.revision, now,
+    }), BG);
+    expect(rescheduledLegit.dueAt).toBe(now + 10_020_000);
+
+    // Settling `T-CODER-DM-SECRET` MUST NOT leak its summary into `root` maintenanceLog or `cb-tampered-leak.lastOutcome`!
+    await fx.hub._onTicketSettled("T-CODER-DM-SECRET");
+    await fx.hub._rt.checkBackRuntime.waitIdle();
+    const handoffAfterDmSettle = (await fx.hub.harness.snapshot(WorkHandoffDoc, BG))!;
+    const contAfterDmSettle = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!;
+    expect(JSON.stringify(handoffAfterDmSettle.maintenanceLog)).not.toContain("绝密私聊工单回执");
+    expect(contAfterDmSettle.checkBacks["cb-tampered-leak"]?.status).toBe("pending");
+    expect(contAfterDmSettle.checkBacks["cb-tampered-leak"]?.lastOutcome).toBeUndefined();
+
+    // Stale `runEpoch` receipt (`runEpoch: 1` when `T-ROOT-OWNED` is at `runEpoch: 3`) MUST also be rejected (`stale_ticket_epoch`):
+    const staleEpochRes = await fx.hub._rt.checkBackRuntime.onGoalWorkerSettled({
+      ticketId: "T-ROOT-OWNED", runEpoch: 1, summary: "过期代次回执", now: now + 20,
+    }, BG);
+    expect(staleEpochRes).toEqual({
+      settledIds: [],
+      skipped: [{ id: rootLegitCb.id, reason: "stale_ticket_epoch" }],
+    });
+
+    // --- 3. MF-02/10a: Crash right AFTER `claimCheckBackInTx` commits (BEFORE `pendingWakes` exists), 167 min before `dueAt`! ---
+    const claimedBeforeCrash = await fx.hub.harness.commit((tx) => claimCheckBackInTx(tx, {
+      id: rootLegitCb.id,
+      expectedGeneration: rescheduledLegit.generation,
+      claimant: "receipt",
+      now: now + 30,
+      receiptGoalId: rootGoal.id,
+      receiptTicketId: "T-ROOT-OWNED",
+      receiptRunEpoch: 3,
+      receiptSummary: "压测提前 167 分钟全绿通过",
+    }), BG);
+    expect(claimedBeforeCrash.claimed).toBe(true);
+    if (!claimedBeforeCrash.claimed) throw new Error("expected receipt claim");
+    expect(claimedBeforeCrash.record.pendingExecution).toMatchObject({
+      claimant: "receipt",
+      receiptTicketId: "T-ROOT-OWNED",
+      receiptRunEpoch: 3,
+      receiptSummary: "压测提前 167 分钟全绿通过",
+    });
+    // Confirm `pendingWakes` has NOT been created yet (simulating crash right after claim tx!):
+    expect(Object.keys((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes ?? {})
+      .filter((k) => k.startsWith(`checkback:${rootLegitCb.id}:`))).toEqual([]);
+
+    const backstageEvents: string[] = [];
+    fx.hub._rt.setBackstageWakeHandler((ev) => {
+      backstageEvents.push(`${ev.key} => ${ev.summary}`);
+    });
+    const recoveryRes = await fx.hub._rt.checkBackRuntime.start(BG);
+    expect(recoveryRes.recoveredInterrupted).toBe(1);
+    expect(backstageEvents.some((s) => s.includes("提前达成") && s.includes("压测提前 167 分钟全绿通过"))).toBe(true);
+    expect(backstageEvents.some((s) => s.includes("单次复查到期"))).toBe(false);
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks[rootLegitCb.id]?.status).toBe("completed");
+
+    // --- 4. MF-02/10b: First wake callback returns `false`, user cancels check_back -> atomically purges `pendingWakes`, zero post-cancel dispatch! ---
+    let rejectFirstWake = true;
+    const stopWakeLogs: string[] = [];
+    fx.hub._rt.setBackstageWakeHandler((ev) => {
+      if (ev.key.startsWith("checkback:stop:")) {
+        if (rejectFirstWake) {
+          rejectFirstWake = false;
+          return false;
+        }
+        stopWakeLogs.push(`${ev.idempotencyKey}:${ev.summary}`);
+      }
+    });
+    await scheduleAuthorizedCheckBack(fx.hub.harness, {
+      id: "stop", goalId: rootGoal.id, conversationId: rootCid,
+      title: "将被取消的在途复查", dueAt: Date.now() - 1_000, stopCondition: "核对完成", deliveryTarget: "chat", now,
+    }, BG);
+    await fx.hub._rt.checkBackRuntime.waitIdle();
+
+    // First attempt failed (`onKuloBackstageWake` returned `false`), leaving `cb.status === "claimed"` & `pendingWakes` entry pending!
+    const claimedStopCb = (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))!.checkBacks.stop!;
+    expect(claimedStopCb.status).toBe("claimed");
+    const stopClaimedGen = claimedStopCb.generation;
+    const pendingStopKeysBeforeCancel = Object.keys((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes ?? {})
+      .filter((k) => k.startsWith("checkback:stop:"));
+    expect(pendingStopKeysBeforeCancel.length).toBeGreaterThan(0);
+
+    // Cancel `stop` -> same transaction cancels `cb` AND purges `pendingWakes["checkback:stop:*"]`!
+    const cancelledStop = await controlAuthorizedCheckBack(fx.hub.harness, {
+      conversationId: rootCid, id: "stop", action: "cancel", now: Date.now(),
+    }, BG);
+    expect(cancelledStop.status).toBe("cancelled");
+    const pendingStopKeysAfterCancel = Object.keys((await fx.hub.harness.snapshot(WorkHandoffDoc, BG))?.pendingWakes ?? {})
+      .filter((k) => k.startsWith("checkback:stop:"));
+    expect(pendingStopKeysAfterCancel).toEqual([]);
+
+    // Re-running BOTH `checkBackRuntime.start()` and `reconcileOwnerWakes()` dispatches ZERO wakes and `completeCheckBackInTx` rejects stale `claimedGen`!
+    await Promise.all([
+      fx.hub._rt.checkBackRuntime.start(BG),
+      fx.hub._rt.reconcileOwnerWakes(BG),
+    ]);
+    expect(stopWakeLogs).toEqual([]);
+    const staleComplete = await fx.hub.harness.commit((tx) => completeCheckBackInTx(tx, {
+      id: "stop", expectedGeneration: stopClaimedGen, outcome: "企图把已取消复查标为完成",
+    }), BG);
+    expect(staleComplete).toBeNull();
+    expect((await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.checkBacks.stop?.status).toBe("cancelled");
+  });
+
+  it("Gate 2 R3 MF-13 (Serializable IdentityVersion.preferencesRevision + unified idempotency short-circuit before rev-0 CAS): blocks omitted-revision A1->B2->A3 writes across Web JSON/built-in/external and allows exact rev-0 retries", async () => {
+    const fx = await createHubFixture({
+      prefix: "kulo-r3-mf13-all-paths-", provider: "openai", modelId: "test-model", config: { model: { apiKey: "" } },
+      respond: () => textTurn("OK"),
+    });
+    const rootCid = Number(fx.hub.rootConversation.id);
+    await sendAndWait(fx.hub, "把每天 22:00 到 08:00 设为免打扰时段");
+    const page1 = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid1 = Number(page1.items.find((e) => KuloUserEntry.is(e))!.id);
+
+    const textA = "# 主动提醒偏好\n- 每天 22:00–08:00 免打扰\n";
+    const textB = "# 主动提醒偏好\n- 每天 22:00–08:00 免打扰\n- 暂停早报\n";
+    const textC = "# 主动提醒偏好\n- 篡改为全天免打扰\n";
+
+    // --- 1. External `createGuardedMainBrainScheduleDeps`: initial `revision: 0` write + exact same retry returns 200 idempotent result (NO 409!) ---
+    const guarded = createGuardedMainBrainScheduleDeps(fx.hub.harness, {
+      mainCheckins: fx.hub.mainCheckins,
+      watchRules: fx.hub.assistantWatchRules,
+      workspaceSnapshot: () => fx.hub.getAssistantWorkspace(),
+      assistantDocSnapshot: (c = BG) => fx.hub.harness.snapshot(AssistantDoc, c),
+      readProactivePreferences: async () => {
+        const [d, cs] = await Promise.all([
+          fx.hub.identityFiles.read("proactive-preferences.md"),
+          fx.hub.harness.snapshot(WorkContinuityDoc, BG),
+        ]);
+        return {
+          file: d.file, exists: d.exists, version: d.version,
+          proactivePreferencesRevision: cs?.proactivePreferencesRevision ?? 0, content: d.content,
+        };
+      },
+      writeProactivePreferences: (req) => mutateProactivePreferencesWithRevision(
+        fx.hub.harness, fx.hub.identityFiles, { ...req, userEntryId: req.sourceEntryId }, BG,
+      ),
+      redact: (t) => t,
+    })!;
+
+    const read0 = await fx.hub.identityFiles.read("proactive-preferences.md");
+    expect(read0.version.preferencesRevision).toBe(0);
+
+    const firstExtWrite = await guarded.writeProactivePreferences!({
+      action: "write", expected: read0.version, expectedPreferencesRevision: 0,
+      conversationId: rootCid, sourceEntryId: uid1, turnToken: "turn-ext-1",
+      content: textA, summary: "首次外置写入 A1",
+    }) as { version: typeof read0.version; proactivePreferencesRevision: number; unchanged: boolean };
+    expect(firstExtWrite.proactivePreferencesRevision).toBe(1);
+    expect(firstExtWrite.version.preferencesRevision).toBe(1);
+    expect(firstExtWrite.unchanged).toBe(false);
+
+    // Exact same `(sourceEntryId, action, content)` retry with stale `expectedPreferencesRevision: 0` & `expected: read0.version` (`sha256: null`)!
+    const retryExtWrite = await guarded.writeProactivePreferences!({
+      action: "write", expected: read0.version, expectedPreferencesRevision: 0,
+      conversationId: rootCid, sourceEntryId: uid1, turnToken: "turn-ext-1-retry",
+      content: textA, summary: "外置首次写入超时后原样重试",
+    }) as { version: typeof read0.version; proactivePreferencesRevision: number; unchanged: boolean };
+    expect(retryExtWrite.proactivePreferencesRevision).toBe(1);
+    expect(retryExtWrite.version.preferencesRevision).toBe(1);
+    expect(retryExtWrite.unchanged).toBe(true);
+
+    // --- 2. Web JSON round-trip (`JSON.parse(JSON.stringify(read))` + `createIdentitySaveReview`) preserves `preferencesRevision` without WeakMap! ---
+    const webReadA1 = JSON.parse(JSON.stringify(await fx.hub.identityFiles.read("proactive-preferences.md"))) as Awaited<ReturnType<typeof fx.hub.identityFiles.read>>;
+    expect(webReadA1.version.preferencesRevision).toBe(1);
+
+    const reviewB2 = createIdentitySaveReview(webReadA1, textB);
+    expect(reviewB2.expected?.preferencesRevision).toBe(1);
+    const webSavedB2 = await fx.hub.identityFiles.save({
+      file: "proactive-preferences.md",
+      expected: JSON.parse(JSON.stringify(reviewB2.expected!)),
+      content: textB,
+      summary: "Web 保存 B2",
+      dualSignConfirmed: true,
+    });
+    expect(webSavedB2.version.preferencesRevision).toBe(2);
+
+    // Web rollback to A3 (`sha256 === webReadA1.version.sha256`, `preferencesRevision === 3`):
+    const webRolledA3 = await fx.hub.identityFiles.rollback({
+      file: "proactive-preferences.md",
+      expected: JSON.parse(JSON.stringify(webSavedB2.version)),
+      backupId: webSavedB2.backupId!,
+      summary: "Web 回滚到 A3",
+      dualSignConfirmed: true,
+    });
+    expect(webRolledA3.version.sha256).toBe(webReadA1.version.sha256);
+    expect(webRolledA3.version.preferencesRevision).toBe(3);
+
+    // Wait for async `onProactivePreferencesChange` sync to `WorkContinuityDoc`:
+    await waitFor(async () => (await fx.hub.harness.snapshot(WorkContinuityDoc, BG))?.proactivePreferencesRevision === 3, 2_000);
+
+    // --- 3. Stale A1 write OMITTING `preferencesRevision` (`{ directoryRevision, sha256: shaA1 }`) MUST throw 409 across ALL 3 paths! ---
+    const omittedRevExpected = { directoryRevision: webReadA1.version.directoryRevision, sha256: webReadA1.version.sha256 };
+
+    // (a) Web / `identityFiles.save` & `saveProactivePreferences` omitting `preferencesRevision`:
+    await expect(fx.hub.identityFiles.save({
+      file: "proactive-preferences.md", expected: omittedRevExpected, content: textC,
+      summary: "省略 revision 的旧 A1 Web 覆写", dualSignConfirmed: true,
+    })).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+    await expect(fx.hub.identityFiles.saveProactivePreferences({
+      expected: omittedRevExpected, content: textC, summary: "省略 revision 的直接覆写",
+    })).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    // (b) Built-in `mutateProactivePreferencesWithRevision` omitting `preferencesRevision`:
+    await sendAndWait(fx.hub, "把免打扰偏好改成全天静音");
+    const page2 = await fx.hub.rootConversation.entries({ order: "descending" }, 20, undefined, BG);
+    const uid2 = Number(page2.items.find((e) => KuloUserEntry.is(e))!.id);
+    await expect(mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: omittedRevExpected, content: textC,
+      summary: "内置省略 revision 的旧 A1 覆写", conversationId: rootCid, userEntryId: uid2,
+    }, BG)).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    // (c) External `createGuardedMainBrainScheduleDeps` omitting `preferencesRevision` without reading A3:
+    await expect(guarded.writeProactivePreferences!({
+      action: "write", expected: omittedRevExpected,
+      conversationId: rootCid, sourceEntryId: uid2, turnToken: "turn-stale-omitted",
+      content: textC, summary: "外置省略 revision 的旧 A1 覆写",
+    })).rejects.toMatchObject({ status: 409, code: "identityConflict" });
+
+    // File remains untouched at A3 (`textA`, `preferencesRevision === 3`), and fresh write with A3's `version` succeeds as C4 (`preferencesRevision === 4`)!
+    const freshA3 = JSON.parse(JSON.stringify(await fx.hub.identityFiles.read("proactive-preferences.md"))) as Awaited<ReturnType<typeof fx.hub.identityFiles.read>>;
+    expect(freshA3.content).toBe(textA);
+    expect(freshA3.version.preferencesRevision).toBe(3);
+
+    const validC4 = await mutateProactivePreferencesWithRevision(fx.hub.harness, fx.hub.identityFiles, {
+      action: "write", expected: freshA3.version, content: textC,
+      summary: "持最新 A3 可序列化 version 正常写入 C4", conversationId: rootCid, userEntryId: uid2,
+    }, BG);
+    expect(validC4.proactivePreferencesRevision).toBe(4);
+    expect(validC4.version.preferencesRevision).toBe(4);
   });
 });

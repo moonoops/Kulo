@@ -150,7 +150,7 @@ export interface AgentExpressionState { face: AgentFace; cue?: string; updatedAt
 // --- Identity & Relationship Documents ---
 export const IDENTITY_FILES = ["identity-agreement.md", "relationship.md", "proactive-preferences.md"] as const;
 export type IdentityFile = (typeof IDENTITY_FILES)[number];
-export interface IdentityVersion { directoryRevision: number; sha256: string | null }
+export interface IdentityVersion { directoryRevision: number; sha256: string | null; preferencesRevision?: number }
 export interface IdentityDirectoryState { directory: string; directoryRevision: number }
 export interface IdentityBackup { backupId: string; file: IdentityFile; createdAt: string; sha256: string; previouslyMissing: boolean; summary: string }
 export interface IdentityRead { file: IdentityFile; content: string; exists: boolean; configured: boolean; version: IdentityVersion; lastBackup: IdentityBackup | null }

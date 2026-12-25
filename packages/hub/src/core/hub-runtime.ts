@@ -39,6 +39,7 @@ import type { KuloUploadStore } from "../uploads.js";
 import * as VC from "../voice-call-summary.js";
 import type { KuloVoiceCallsOptions, VoiceCallSummaryInput } from "../voice-calls.js";
 import { VoiceError, type VoiceAsrEngine } from "../voice-service.js";
+import { WorkContinuityDoc } from "../work-continuity.js";
 import { closeHubRuntime, probeHubModel, providerModelSourcesOf, syncHubProviderVoiceModels } from "./hub-bootstrap.js";
 import { submitUiAction, transcribeHubVoiceAsset } from "./hub-confirmations.js";
 import { normalizeModelConfig, resolveAgentModelAndThinking, type HubEventListener, type HubExtensionsBundle } from "./hub-extensions.js";
@@ -75,6 +76,9 @@ export class HubRuntime {
   protected constructor(p: HubRuntimeInit) {
     this.dataProtection = p.dataProtection;
     Object.assign(this, wireHubServices(this, p));
+    this.identityFiles.setProactivePreferencesRevisionReader(async () =>
+      (await this.harness.snapshot(WorkContinuityDoc, BG).catch(() => undefined))?.proactivePreferencesRevision ?? 0,
+    );
   }
 
   get rootConversation() { return this._rt.activeRootConversation; }
@@ -322,7 +326,9 @@ export class HubRuntime {
     if (!r.closed && r.checkBackRuntime) {
       const tk = (await this.harness.snapshot(S.KuloStateDoc, BG))?.tickets?.[tid];
       if (tk && (tk.status === "ready" || tk.latestReport?.state === "ready")) {
-        await r.checkBackRuntime.onGoalWorkerSettled({ ticketId: tid, summary: tk.latestReport?.summary }, BG).catch(() => {});
+        await r.checkBackRuntime.onGoalWorkerSettled({
+          ticketId: tid, runEpoch: tk.runEpoch, summary: tk.latestReport?.summary,
+        }, BG).catch(() => {});
       }
     }
   }
