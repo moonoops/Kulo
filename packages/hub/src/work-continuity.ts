@@ -492,6 +492,16 @@ export async function evaluateAssistantProactiveAdmission(
   return { evaluation: evaluateProactivePreferencesText(text, input), revision, effectiveQuiet };
 }
 
+export function hasPersistedDeferredBackstageDraft(rec: Readonly<ProactiveDeliveryRecord> | undefined): boolean {
+  if (!rec) return false;
+  const d = rec as { deferredDraftText?: unknown; deferredDisposition?: unknown; deferredReviewOutcome?: unknown };
+  return Boolean(
+    (typeof d.deferredDraftText === "string" && d.deferredDraftText.trim().length > 0)
+    || (typeof d.deferredDisposition === "string" && d.deferredDisposition.trim().length > 0)
+    || (typeof d.deferredReviewOutcome === "string" && d.deferredReviewOutcome.trim().length > 0),
+  );
+}
+
 export async function deferProactiveDeliveryForQuietWindowInTx(
   tx: Tx, input: { recKey: string; now: number; quietEndsAt?: number | null },
 ): Promise<boolean> {
@@ -518,7 +528,8 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
       linkedFound = true;
     }
   }
-  if (!linkedFound && rec.track === "requested") {
+  const defDisp = (rec as { deferredDisposition?: unknown }).deferredDisposition;
+  if (!linkedFound && rec.track === "requested" && (defDisp !== "attach_next" || rec.preExistingOwed)) {
     recordWorkCommitmentInDoc(doc, {
       topicId: rec.target, conversationId: rec.conversationId, projectId: stateDoc.topics?.[rec.target]?.projectId, actor: "kulo",
       summary: rec.summary || rec.title, epistemic: "confirmed",
@@ -557,13 +568,14 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
-    if ((qh?.enabled || prefsText) && input.now < Math.max(c.updatedAt, linked?.updatedAt ?? 0)) {
-      noteWake(c.dueAt ?? Math.max(c.updatedAt, linked?.updatedAt ?? 0)); continue;
-    }
-    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
+    const floorAt = Math.max(c.updatedAt, linked?.updatedAt ?? 0, linked?.createdAt ?? 0);
+    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, Math.max(input.now, floorAt)) : false;
     const eff = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
+    if (!linked?.isCritical && input.now < floorAt) {
+      noteWake(Math.max(c.dueAt ?? 0, floorAt, eff.nextEffectiveWakeAt ?? 0)); continue;
+    }
     if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
   }
   for (const rec of Object.values(deliveryDoc.records)) {
@@ -573,11 +585,12 @@ export async function inspectDeferredQuietWakeScheduleInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
-    if ((qh?.enabled || prefsText) && input.now < rec.updatedAt) { noteWake(rec.updatedAt); continue; }
-    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
+    const floorAt = Math.max(rec.updatedAt ?? 0, rec.createdAt ?? 0);
+    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, Math.max(input.now, floorAt));
     const eff = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
+    if (!rec.isCritical && input.now < floorAt) { noteWake(Math.max(floorAt, eff.nextEffectiveWakeAt ?? 0)); continue; }
     if (!eff.quiet) hasDue = true; else noteWake(eff.nextEffectiveWakeAt);
   }
   return { hasDue, nextWakeAt: earliest };
@@ -602,23 +615,28 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: c.projectId ?? topic?.projectId,
     });
-    if ((qh?.enabled || prefsText) && input.now < Math.max(c.updatedAt, linked?.updatedAt ?? 0)) {
-      deferredByQuiet = true; continue;
-    }
+    const floorAt = Math.max(c.updatedAt, linked?.updatedAt ?? 0, linked?.createdAt ?? 0);
+    if (!linked?.isCritical && input.now < floorAt) { deferredByQuiet = true; continue; }
+    const effNow = Math.max(input.now, floorAt);
     const hasWatchRef = Boolean(linked?.ruleIds.length || c.evidenceRefs.some((r) => r.startsWith("watch:")));
     const track = linked?.track ?? (hasWatchRef ? "requested" : "unrequested");
-    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, input.now) : false;
-    const effQuiet = evaluateEffectiveQuietWindow({
+    const isWatchExempt = linked ? hasAuthorizedQuietExemptRecordedRule(asstDoc, linked, c.topicId, effNow) : false;
+    const nowQuiet = evaluateEffectiveQuietWindow({
       nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText,
       isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
     });
-    if (effQuiet.quiet) {
-      if (effQuiet.nextEffectiveWakeAt && c.dueAt !== effQuiet.nextEffectiveWakeAt) { c.dueAt = effQuiet.nextEffectiveWakeAt; dirty = true; }
+    const effQuiet = effNow === input.now ? nowQuiet : evaluateEffectiveQuietWindow({
+      nowMs: effNow, quietHours: qh, proactivePreferencesText: prefsText,
+      isCritical: linked?.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone,
+    });
+    if (nowQuiet.quiet || effQuiet.quiet) {
+      const nextDue = Math.max(nowQuiet.nextEffectiveWakeAt ?? 0, effQuiet.nextEffectiveWakeAt ?? 0) || undefined;
+      if (nextDue && c.dueAt !== nextDue) { c.dueAt = nextDue; dirty = true; }
       deferredByQuiet = true; continue;
     }
     const prefEval = evaluateProactivePreferencesText(prefsText, {
       track, isCritical: linked?.isCritical, topicId: c.topicId, topicTitle: topic?.title,
-      sourceApp: linked?.sourceApp, title: linked?.title, summary: c.summary, nowMs: input.now, timezone: qh?.timezone,
+      sourceApp: linked?.sourceApp, title: linked?.title, summary: c.summary, nowMs: effNow, timezone: qh?.timezone,
     });
     const srcOff = Boolean(linked && !isAssistantAppActive(asstDoc, linked.sourceApp));
     const goalCancelled = Boolean(c.goalId && doc.goals[c.goalId]?.status === "cancelled");
@@ -628,7 +646,7 @@ export async function drainDeferredQuietHoursObligationsInTx(
       if (!r || (r.targetTopicId ?? "root") !== c.topicId || r.plan?.cancelledAt || r.plan?.pauseReason) return true;
       if (linked?.ruleVersions?.[rid] && computeWatchRuleVersion(r) !== linked.ruleVersions[rid]) return true;
       if (r.status === "triggered" && (r.lastTriggeredAt ?? linked?.createdAt ?? 0) <= (r.expiresAt ?? Infinity)) return false;
-      return r.status !== "active" || (r.expiresAt !== undefined && r.expiresAt <= input.now);
+      return r.status !== "active" || (r.expiresAt !== undefined && r.expiresAt <= effNow);
     };
     const allRulesRevoked = Boolean(linked?.ruleIds.length && linked.ruleIds.every(isRuleRevoked));
     const revoked = Boolean(
@@ -638,28 +656,31 @@ export async function drainDeferredQuietHoursObligationsInTx(
       || (linked?.authEpoch && linked.authEpoch !== computeProactiveAuthEpoch(asstDoc, stateDoc, c.topicId, linked.sourceApp)),
     );
     if (revoked) {
-      Object.assign(c, { status: "cancelled" as const, updatedAt: input.now });
+      Object.assign(c, { status: "cancelled" as const, updatedAt: effNow });
       if (linked && linked.reviewOutcome !== "cancelled") {
         await settleProactiveDeliveryInTx(tx, linked.key, {
           reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none",
-          outcomeReason: prefSuppressed ? (prefEval.reason ?? "proactive_preferences_suppressed") : "deferred_obligation_revoked", now: input.now,
+          outcomeReason: prefSuppressed ? (prefEval.reason ?? "proactive_preferences_suppressed") : "deferred_obligation_revoked", now: effNow,
         });
       }
       cancelledIds.push(c.id); dirty = true; continue;
     }
-    Object.assign(c, { status: "owed" as const, updatedAt: input.now });
+    const isDeferredAttachDraft = Boolean(linked && hasPersistedDeferredBackstageDraft(linked)
+      && (linked as { deferredDisposition?: unknown }).deferredDisposition === "attach_next" && !linked.preExistingOwed);
+    Object.assign(c, { status: isDeferredAttachDraft ? ("fulfilled" as const) : ("owed" as const), updatedAt: effNow });
     if (linked && (linked.deliveryStatus === "published" || Boolean(linked.publicationRef))) {
       if (linked.publicationRef) linked.deliveryStatus = "published";
       if (linked.outcomeReason === "quiet_hours_deferred") linked.outcomeReason = "offline_deferred";
       if (linked.notifiedAt === undefined) linked.notificationPending = true;
-      linked.updatedAt = Math.max(linked.updatedAt, input.now);
+      linked.updatedAt = effNow;
     } else if (linked) {
       if (linked.ruleIds.length > 1) {
         const activeRuleIds = linked.ruleIds.filter((rid) => !isRuleRevoked(rid));
         if (activeRuleIds.length > 0 && activeRuleIds.length < linked.ruleIds.length) linked.ruleIds = activeRuleIds;
       }
       delete linked.compensatedAt;
-      Object.assign(linked, { deliveryStatus: "owed" as const, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: input.now });
+      const nextStatus = linked.track === "requested" || linked.preExistingOwed ? ("owed" as const) : ("none" as const);
+      Object.assign(linked, { deliveryStatus: nextStatus, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: effNow });
     }
     drained.push(compact({ commitment: clone(c), delivery: linked ? clone(linked) : undefined }));
     dirty = true;
@@ -671,20 +692,23 @@ export async function drainDeferredQuietHoursObligationsInTx(
     const { text: prefsText } = await resolveProactivePreferencesTextInTx(tx, {
       explicitText: input.proactivePreferencesText, ledgerDbPath: input.ledgerDbPath, projectId: stateDoc.topics?.[rec.target]?.projectId,
     });
-    if ((qh?.enabled || prefsText) && input.now < rec.updatedAt) { deferredByQuiet = true; continue; }
-    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, input.now);
-    if (evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone }).quiet) {
-      deferredByQuiet = true; continue;
-    }
+    const floorAt = Math.max(rec.updatedAt ?? 0, rec.createdAt ?? 0);
+    if (!rec.isCritical && input.now < floorAt) { deferredByQuiet = true; continue; }
+    const effNow = Math.max(input.now, floorAt);
+    const isWatchExempt = hasAuthorizedQuietExemptRecordedRule(asstDoc, rec, rec.target, effNow);
+    const nowQuiet = evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone });
+    const effQuiet = effNow === input.now ? nowQuiet : evaluateEffectiveQuietWindow({ nowMs: effNow, quietHours: qh, proactivePreferencesText: prefsText, isCritical: rec.isCritical, isWatchRule: isWatchExempt, timezone: qh?.timezone });
+    if (nowQuiet.quiet || effQuiet.quiet) { deferredByQuiet = true; continue; }
     if (isPubQuietDeferred) {
       if (rec.publicationRef) rec.deliveryStatus = "published";
       rec.outcomeReason = "offline_deferred";
       rec.notificationPending = true;
-      rec.updatedAt = Math.max(rec.updatedAt, input.now);
+      rec.updatedAt = effNow;
       continue;
     }
     delete rec.compensatedAt;
-    Object.assign(rec, { deliveryStatus: "owed" as const, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: input.now });
+    const nextStatus = rec.track === "requested" || rec.preExistingOwed ? ("owed" as const) : ("none" as const);
+    Object.assign(rec, { deliveryStatus: nextStatus, reviewOutcome: "pending" as const, outcomeReason: "quiet_hours_resumed", updatedAt: effNow });
   }
   if (dirty) doc.revision++;
   const defaultQuietNow = qh?.allowWatchRules !== true && evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
@@ -796,29 +820,22 @@ async function resolveLiveContinuityCaller(harness: Harness, cid: number, explic
 
 export async function createAuthorizedGoal(
   harness: Harness,
-  input: Omit<CreateGoalInput, "topicId" | "conversationId" | "userWords"> & {
-    conversationId: number; topicId?: string; userWords?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
-  },
+  input: Omit<CreateGoalInput, "topicId" | "conversationId" | "userWords"> & { conversationId: number; topicId?: string; userWords?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener },
   ctx: Context = BG,
 ): Promise<GoalRecord> {
   const { caller, userText } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
   if (caller.isAutomaticTurn || caller.isWorker || !caller.topicId) throw scheduleAuthorityDenied("仅允许在真实前台用户回合创建长期目标（Goal）。");
   const goal = await harness.commit(async (tx) => {
-    const [cont, st, asst, handoff] = await Promise.all([
-      tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc),
-    ]);
+    const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
     ensureWorkHandoffState(handoff);
     return authorizeCreateGoalInDocs(cont, st, asst, caller, input, userText, handoff.grants);
   }, ctx);
   await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
   return goal;
 }
-
 export async function scheduleAuthorizedCheckBack(
   harness: Harness,
-  input: Omit<ScheduleCheckBackInput, "topicId" | "conversationId"> & {
-    conversationId: number; topicId?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
-  },
+  input: Omit<ScheduleCheckBackInput, "topicId" | "conversationId"> & { conversationId: number; topicId?: string; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener },
   ctx: Context = BG,
 ): Promise<CheckBackRecord> {
   const { caller } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
@@ -831,15 +848,9 @@ export async function scheduleAuthorizedCheckBack(
   await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
   return record;
 }
-
 export async function controlAuthorizedCheckBack(
   harness: Harness,
-  input: {
-    conversationId: number; id: string;
-    action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">;
-    at?: number; now?: number; expectedRevision?: number; expectedGeneration?: number;
-    caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener;
-  },
+  input: { conversationId: number; id: string; action: Extract<OngoingTaskAction, "pause" | "resume" | "cancel" | "archive" | "restore" | "reschedule">; at?: number; now?: number; expectedRevision?: number; expectedGeneration?: number; caller?: ScheduleCaller; onCheckBackScheduleChanged?: CheckBackScheduleListener },
   ctx: Context = BG,
 ): Promise<CheckBackRecord> {
   const { caller } = await resolveLiveContinuityCaller(harness, input.conversationId, input.caller, ctx);
@@ -847,9 +858,7 @@ export async function controlAuthorizedCheckBack(
   const record = await harness.commit(async (tx) => {
     const [cont, st, asst, handoff] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(WorkHandoffDoc)]);
     ensureWorkHandoffState(handoff);
-    return authorizeControlCheckBackInDocs(cont, st, asst, handoff.grants, caller, {
-      ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined,
-    });
+    return authorizeControlCheckBackInDocs(cont, st, asst, handoff.grants, caller, { ...input, pendingWakes: handoff.pendingWakes as PendingWakesMutableMap | undefined });
   }, ctx);
   await notifyCheckBackScheduleChanged(harness, input.onCheckBackScheduleChanged, ctx);
   return record;
