@@ -28,9 +28,11 @@ import {
 import { KuloProjectsDoc } from "./projects.js";
 import {
   classifyExplicitWorkTransferText, computeWorkTargetAuthEpoch, evaluateCrossAgentWorkAuthority,
-  extractUserEntryPlainText, isAutomaticScheduleTurnEntry, isNaturalForegroundUserTurnEntries,
+  extractTargetPhraseHits, extractUserEntryPlainText, hasUnconflictedDeicticTransferRef,
+  isAutomaticScheduleTurnEntry, isNaturalForegroundUserTurnEntries,
   resolveScheduleCallerFromState, scheduleAuthorityDenied,
-  type CrossAgentWorkCaller, type CrossAgentWorkTarget, type WorkAuthorityGrant, type WorkTransferMode,
+  type CrossAgentWorkCaller, type CrossAgentWorkTarget, type KnownWorkTransferTarget,
+  type WorkAuthorityGrant, type WorkTransferMode,
 } from "./schedule-authority.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
@@ -41,8 +43,9 @@ import {
 } from "./work-continuity-doc.js";
 import {
   confirmOwnerWakeDispatchedInTx, consumeDeferredMailbox, directMemberOfTopic, dispatchPendingOwnerWakeWithLease,
-  ensureWorkHandoffState, isMaintenanceRecordDigested, lookupGrantAlias, MAX_DEFERRED_MAILBOX_PER_CONV,
-  MAX_MAINTENANCE_LOG, MAX_WAKE_RECEIPTS, registerOrReusePendingWakeInDoc, resolveMemberRecipientTopic,
+  ensureWorkHandoffState, findTicketWorkGrant, isMaintenanceRecordDigested, isWorkGrantLiveInDocs,
+  lookupGrantAlias, MAX_DEFERRED_MAILBOX_PER_CONV, MAX_MAINTENANCE_LOG, MAX_WAKE_RECEIPTS,
+  registerOrReusePendingWakeInDoc, resolveMemberRecipientTopic,
   selectPendingDeferredMailbox, transferWorkAuthorityInTx, WorkHandoffDoc,
   type DeferredMailboxConsumeToken, type DeferredMailboxItem, type KuloBackstageWakeEvent,
   type MemberImmediateWakeInstruction, type OwnerWakeCallbackResult, type WorkMaintenanceLogEntry, type WorkOwnerWakeReceipt,
@@ -104,11 +107,53 @@ export async function tryApplyExplicitWorkTransferFromTurnInTx(
   else if (mGoal) targetSpec = { targetKey: `goal:${mGoal.id}`, kind: "goal", topicId: mGoal.topicId };
   else if (mTopic && /(?:话题|会话|群聊|私聊|\btopic\b)/iu.test(text)) {
     targetSpec = { targetKey: `topic:${mTopic.id}`, kind: "topic", topicId: mTopic.id };
-  } else if (caller.topicId !== "root") {
-    const topicTickets = openTickets.filter((t) => t.status !== "stopped" && topicOfTicket(t) === caller.topicId);
-    const topicGoals = openGoals.filter((g) => g.status !== "completed" && g.topicId === caller.topicId);
-    if (topicTickets.length === 1) targetSpec = { targetKey: `ticket:${topicTickets[0]!.id}`, kind: "ticket", topicId: caller.topicId };
-    else if (topicGoals.length === 1) targetSpec = { targetKey: `goal:${topicGoals[0]!.id}`, kind: "goal", topicId: caller.topicId };
+  } else {
+    const noCode = text.replace(/```[\s\S]*?```/g, " ").replace(/(?:^|\n)\s*>[^\n]*/g, " ").replace(/`[^`]*`/g, " ").trim();
+    const allAgents = [
+      { id: "kulo", aliases: [...new Set(["kulo", stateDoc.workspaceAgents?.kulo?.name ?? "Kulo"].filter(Boolean))] },
+      ...Object.values(stateDoc.workspaceAgents ?? {})
+        .filter((a): a is NonNullable<typeof a> => Boolean(a && a.id !== "kulo" && a.enabled !== false))
+        .map((a) => ({ id: a.id, aliases: [...new Set([a.id, a.name].filter(Boolean))] })),
+    ];
+    const ownerMentions = allAgents.filter((c) =>
+      c.id !== "kulo" && c.id !== targetAgentId
+      && c.aliases.some((a) => new RegExp(`(?<![A-Za-z0-9_:-])${esc(a)}(?![A-Za-z0-9_-])`, "iu").test(noCode)));
+    const allWork: KnownWorkTransferTarget[] = [
+      ...openTickets.filter((t) => t.status !== "stopped").map((t) => {
+        const tid = topicOfTicket(t);
+        return { kind: "ticket" as const, id: t.id, topicId: tid, ownerId: t.memberExecution?.memberId ?? directMemberOfTopic(stateDoc, tid), title: t.title, secondaryText: t.goal };
+      }),
+      ...openGoals.filter((g) => g.status !== "completed").map((g) => ({
+        kind: "goal" as const, id: g.id, topicId: g.topicId, ownerId: g.owner, title: g.assistantDistillation, secondaryText: g.userWords,
+      })),
+    ];
+    const scopedPool = ownerMentions.length === 1
+      ? allWork.filter((w) => w.ownerId === ownerMentions[0]!.id || (stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId && w.topicId === stateDoc.workspaceAgents?.[ownerMentions[0]!.id]?.topicId))
+      : (caller.topicId !== "root" ? allWork.filter((w) => w.topicId === caller.topicId) : allWork);
+    const hasGoalWord = /(?:目标|\bgoal\b)/iu.test(noCode) && !/(?:工单|任务|\bticket\b|\btask\b)/iu.test(noCode);
+    const hasTicketWord = /(?:工单|\bticket\b)/iu.test(noCode) && !/(?:目标|\bgoal\b)/iu.test(noCode);
+    const narrow = (items: readonly KnownWorkTransferTarget[]) =>
+      hasGoalWord ? items.filter((w) => w.kind === "goal") : hasTicketWord ? items.filter((w) => w.kind === "ticket") : [...items];
+    const rawHits = extractTargetPhraseHits(noCode, scopedPool);
+    const phraseHits = rawHits.length > 1 ? narrow(rawHits) : rawHits;
+    if (phraseHits.length === 1) {
+      const hit = phraseHits[0]!;
+      targetSpec = { targetKey: `${hit.kind}:${hit.id}`, kind: hit.kind, topicId: hit.topicId };
+    } else if (!phraseHits.length && caller.topicId !== "root"
+        && /(?:(?:接手|接管|全权负责|负责|盯(?:一下|着|紧|好)?|跟进|监督)\s*(?:这个|该|整个|此|当前)\s*(?:话题|会话)|\b(?:take\s+over|supervise|own)\s+(?:this|current)\s+(?:topic|conversation)\b)/iu.test(noCode)) {
+      targetSpec = { targetKey: `topic:${caller.topicId}`, kind: "topic", topicId: caller.topicId };
+    } else if (!phraseHits.length && hasUnconflictedDeicticTransferRef(text, {
+      agentAliases: allAgents.flatMap((c) => c.aliases),
+      namedOwnerAliases: ownerMentions.length === 1 ? ownerMentions[0]!.aliases : undefined,
+    })) {
+      const cands = narrow(scopedPool);
+      if (cands.length === 1) {
+        targetSpec = { targetKey: `${cands[0]!.kind}:${cands[0]!.id}`, kind: cands[0]!.kind, topicId: cands[0]!.topicId };
+      }
+    }
+    if (!targetSpec && (mode === "owner" || targetAgentId !== caller.callerId || namedMembers.length > 0 || /@\s*kulo(?![A-Za-z0-9_-])/iu.test(text))) {
+      throw new KuloHttpError(409, "unmatched_transfer_target", "用户原话未指定匹配的目标 ID、明确当前任务指代词或正向匹配标题，拒绝盲目移交无关工单。");
+    }
   }
   if (!targetSpec) return undefined;
   return transferWorkAuthorityInTx(tx, { caller, ...targetSpec, mode, targetAgentId, grantedByEntryId: Number(userEntry.id), now });
@@ -267,9 +312,13 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       });
     }
 
-    const grant = lookupGrantAlias(handoffDoc, input.targetKey, input.targetKind)?.grant;
-    const grantValid = Boolean(grant && grant.authEpoch.startsWith("wa1:") && grant.authEpoch === computeWorkTargetAuthEpoch(stateDoc, asstDoc, grant));
     const isGoalTarget = input.targetKind === "goal" || Boolean(input.targetKey?.startsWith("goal:"));
+    const strippedTicketId = input.targetKey?.replace(/^ticket:/, "");
+    const targetTicket = (!isGoalTarget && input.targetKind !== "topic" && strippedTicketId) ? stateDoc.tickets?.[strippedTicketId] : undefined;
+    const grant = (targetTicket && input.targetKind !== "goal" && input.targetKind !== "topic")
+      ? findTicketWorkGrant(handoffDoc, targetTicket)
+      : lookupGrantAlias(handoffDoc, input.targetKey, input.targetKind)?.grant;
+    const grantValid = isWorkGrantLiveInDocs(handoffDoc, stateDoc, asstDoc, grant);
     const targetGoal = isGoalTarget ? resolveGoalInContinuityDoc(continuityDoc, input.targetKey) : (input.targetKey ? continuityDoc.goals[input.targetKey] : undefined);
     if (isGoalTarget && (!targetGoal || targetGoal.status === "cancelled")) throw scheduleAuthorityDenied("目标 Goal 不存在或已取消，拒绝唤醒。");
     if (targetGoal) {
@@ -292,8 +341,6 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
       throw scheduleAuthorityDenied("工作控制权代次已过期，拒绝旧代次唤醒。");
     }
 
-    const strippedTicketId = input.targetKey?.replace(/^ticket:/, "");
-    const targetTicket = (!isGoalTarget && input.targetKind !== "topic" && strippedTicketId) ? stateDoc.tickets?.[strippedTicketId] : undefined;
     const effectiveOwnerId = input.ownerId ?? (grantValid ? grant?.ownerId : undefined) ?? targetGoal?.owner ?? "kulo";
     const fromAgentId = input.caller?.callerId ?? "kulo";
     const wakeGen = input.generation ?? (grantValid ? grant?.generation : undefined) ?? targetGoal?.generation ?? 1;
@@ -519,22 +566,37 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
   }
   const rawKey = input.key.trim();
   const keyRecDirect = deliveryDoc.records[rawKey];
-  const keyWakeRecs = Object.values(deliveryDoc.records).filter((r) => r.target === targetTopicId && r.wakeId === rawKey && r.reviewOutcome !== "cancelled");
-  const keyWakeRec = keyWakeRecs.sort((a, b) => b.generation - a.generation)[0];
-  const keyCommits = activeCommitments.filter((c) =>
-    c.deliveryRecordKey === rawKey || c.id === rawKey
-    || Boolean(c.deliveryRecordKey && (keyWakeRecs.some((r) => r.key === c.deliveryRecordKey) || c.deliveryRecordKey.startsWith(`${rawKey}:${targetTopicId}:`))));
-  if (keyRecDirect || keyWakeRec || keyCommits.length > 0) {
-    const effKRec = keyRecDirect ?? keyWakeRec ?? (keyCommits[0]?.deliveryRecordKey ? deliveryDoc.records[keyCommits[0]!.deliveryRecordKey!] : undefined);
-    const kObl = effKRec ? resolveDeliveryObligationId(effKRec)
-      : (keyCommits[0]?.deliveryRecordKey ? `dkey:${keyCommits[0]!.deliveryRecordKey!}` : undefined);
-    const kWake = effKRec?.wakeId ?? (keyWakeRec || deliveryDoc.generations?.[`${rawKey}:${targetTopicId}`] ? rawKey : undefined);
-    const cIds = [...new Set([...keyCommits, ...(kObl ? commitsByObligation(kObl) : [])].map((c) => c.id))];
-    selectorBindings.push({
-      source: "key", obligationId: kObl, wakeId: kWake,
-      deliveryKey: keyRecDirect?.key ?? keyWakeRec?.key ?? keyCommits[0]?.deliveryRecordKey,
-      commitmentIds: cIds, topicId: effKRec?.target ?? keyCommits[0]?.topicId,
-    });
+  const keyDirectDkCommits = activeCommitments.filter((c) => c.deliveryRecordKey === rawKey);
+  if (keyRecDirect || keyDirectDkCommits.length > 0) {
+    const dObl = keyRecDirect ? resolveDeliveryObligationId(keyRecDirect) : `dkey:${rawKey}`;
+    const dWake = keyRecDirect?.wakeId ?? (rawKey.includes(":") ? rawKey.split(":")[0] : undefined);
+    const dCIds = [...new Set([...keyDirectDkCommits, ...commitsByObligation(dObl)].map((c) => c.id))];
+    selectorBindings.push({ source: "key", obligationId: dObl, wakeId: dWake, deliveryKey: rawKey, commitmentIds: dCIds, topicId: keyRecDirect?.target ?? keyDirectDkCommits[0]?.topicId });
+  }
+  const wakeSearchTopics = (input.target === undefined && input.topicId === undefined)
+    ? [...new Set([targetTopicId, ...Object.values(deliveryDoc.records).filter((r) => r.wakeId === rawKey && r.reviewOutcome !== "cancelled").map((r) => r.target)])]
+    : [targetTopicId];
+  for (const wTid of wakeSearchTopics) {
+    const keyWakeRecs = Object.values(deliveryDoc.records).filter((r) => r.target === wTid && r.wakeId === rawKey && r.reviewOutcome !== "cancelled");
+    const keyWakeGenExists = Boolean(deliveryDoc.generations?.[`${rawKey}:${wTid}`]);
+    const keyWakePrefixCommits = activeCommitments.filter((c) =>
+      Boolean(c.deliveryRecordKey && (keyWakeRecs.some((r) => r.key === c.deliveryRecordKey) || c.deliveryRecordKey.startsWith(`${rawKey}:${wTid}:`))));
+    if (keyWakeRecs.length > 0 || keyWakeGenExists || keyWakePrefixCommits.length > 0) {
+      const keyWakeRec = keyWakeRecs.sort((a, b) => b.generation - a.generation)[0];
+      const wakeObls = keyWakeRecs.length ? [...new Set(keyWakeRecs.map((r) => resolveDeliveryObligationId(r)))] : [`obl:wake:${wTid}:${rawKey}`];
+      for (const wObl of wakeObls) {
+        const wCIds = [...new Set([...keyWakePrefixCommits, ...commitsByObligation(wObl)].map((c) => c.id))];
+        selectorBindings.push({ source: "key", obligationId: wObl, wakeId: rawKey, deliveryKey: keyWakeRec?.key ?? keyWakePrefixCommits[0]?.deliveryRecordKey, commitmentIds: wCIds, topicId: keyWakeRec?.target ?? wTid });
+      }
+    }
+  }
+  const keyIdCommit = continuityDoc.commitments[rawKey];
+  if (keyIdCommit && keyIdCommit.status !== "cancelled") {
+    const idRec = keyIdCommit.deliveryRecordKey ? deliveryDoc.records[keyIdCommit.deliveryRecordKey] : undefined;
+    const cObl = keyIdCommit.deliveryRecordKey
+      ? (idRec ? resolveDeliveryObligationId(idRec) : `dkey:${keyIdCommit.deliveryRecordKey}`)
+      : `obl:commit:${keyIdCommit.topicId}:${keyIdCommit.id}`;
+    selectorBindings.push({ source: "key", obligationId: cObl, wakeId: idRec?.wakeId, deliveryKey: keyIdCommit.deliveryRecordKey, commitmentIds: [keyIdCommit.id], topicId: keyIdCommit.topicId });
   }
 
   const distinctObls = new Set(selectorBindings.map((b) => b.obligationId).filter((v): v is string => Boolean(v)));
@@ -594,6 +656,13 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
         ? proactiveDeliveryKey(logicalWakeId, targetTopicId, input.generation) : undefined);
 
   const existingDelivery = reusableKey ? deliveryDoc.records[reusableKey] : undefined;
+  const scopedOblSet = new Set(scopedCommitments.map((c) => {
+    const r = c.deliveryRecordKey ? deliveryDoc.records[c.deliveryRecordKey] : undefined;
+    return c.deliveryRecordKey ? (r ? resolveDeliveryObligationId(r) : `dkey:${c.deliveryRecordKey}`) : `obl:commit:${c.topicId}:${c.id}`;
+  }));
+  if (scopedOblSet.size > 1 || (!explicitCommitment && existingDelivery && scopedCommitments.some((c) => !c.deliveryRecordKey))) {
+    throw new KuloHttpError(409, "conflicting_obligation_selector", "待同步承诺集合包含多笔独立义务或与既有交付记录冲突，禁止跨义务合并核销。");
+  }
   const hasPriorGeneration = Boolean(
     latestRec || (input.generation !== undefined && input.generation > 1)
     || scopedCommitments.some((c) => Boolean(c.deliveryRecordKey && (!existingDelivery || c.deliveryRecordKey !== existingDelivery.key))),
@@ -732,7 +801,19 @@ export function createWorkHandoffExtension(deps: { getHarness: () => Harness | u
         if (!isNaturalForegroundUserTurnEntries(currentTurnEntries)) return undefined;
 
         if (currentTurnEntries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
-          await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, currentTurnEntries, api.now()), ctx).catch(() => {});
+          try {
+            await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, currentTurnEntries, api.now()), ctx);
+          } catch (err) {
+            void harness.abortTask(api.taskId, BG).catch(() => {});
+            if (ctx.abortSignal && !ctx.abortSignal.aborted) {
+              await new Promise<void>((res) => {
+                const t = setTimeout(res, 250);
+                t.unref?.();
+                ctx.abortSignal!.addEventListener("abort", () => { clearTimeout(t); res(); }, { once: true });
+              });
+            }
+            throw err;
+          }
         }
         const [liveState, handoffDoc, asstDoc, continuityDoc, projDoc] = await Promise.all([
           api.snapshot(KuloStateDoc, ctx), api.snapshot(WorkHandoffDoc, ctx),

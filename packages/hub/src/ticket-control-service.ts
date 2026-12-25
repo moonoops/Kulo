@@ -75,6 +75,9 @@ const hasLiveChild = (st: Readonly<S.KuloDurableState>, t: Readonly<P.TicketReco
 type SteerTicketInput = SteerTicketParams & {
   originTurn?: TD.ModelOriginTurn;
   expectedControl?: TicketControlCasSnapshot;
+  expectedRunEpoch?: number;
+  expectedWaitingRequestId?: string;
+  atomicUiCommit?: (tx: Tx) => Promise<{ proceed: boolean }>;
   onWorkspaceResponse?(tx: Tx): Promise<void>;
 };
 type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
@@ -221,6 +224,12 @@ export class TicketControlService {
       const isDedupRestartContinue = p.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID
         && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true);
       if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl, isDedupRestartContinue ? { ignoreRunEpoch: true } : undefined);
+      if (p.expectedRunEpoch !== undefined && live.runEpoch !== p.expectedRunEpoch) {
+        fail(409, "ticket_authority_changed", "任务运行代次已变更，旧确认卡片已失效。");
+      }
+      if (p.expectedWaitingRequestId !== undefined && (live.status !== "waiting" || live.waiting?.requestId !== p.expectedWaitingRequestId)) {
+        fail(409, "ticket_authority_changed", "任务等待确认请求已变更，旧确认卡片已失效。");
+      }
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
       const member = live.memberExecution;
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
@@ -315,17 +324,26 @@ export class TicketControlService {
           const manualText = this.#redact((await d.connectionManager.processText(
             p.text.trim(), { requestId: cleanCmdId ? `task-manual:${pend.id}:${cleanCmdId}` : undefined },
           )).text.trim());
-          if (pend.cardId) {
-            await d.uiCards.settle(pend.cardId, { status: "submitted", resultSummary: "已在任务详情补充说明" });
-            await conf.resolveFromUiSubmit(pend.cardId, Object.entries(pend.actionMap).find(([, v]) => v === "manual")?.[0] ?? "", { instruction: manualText }, ctx);
-          }
           const originConv = await d.harness.conversation(TD.originConvIdOf(t), ctx);
           let acpRelay: AcpMainBrainRelayDispatch | undefined;
+          let settledManualCard: P.UiCardSnapshot | undefined;
           const card = await d.harness.commit(async (tx) => {
             const st = await tx.doc(S.KuloStateDoc);
             const live = st.tickets[p.ticketId];
             if (!live) throw new Error(`Ticket '${p.ticketId}' not found`);
             await authorize(tx);
+            if (live.status !== "waiting" || live.waiting?.requestId !== pend.id) {
+              fail(409, "ticket_authority_changed", "任务等待状态或关联确认请求已变更，手动说明已失效。");
+            }
+            if (pay.runEpoch !== undefined && live.runEpoch !== pay.runEpoch) {
+              fail(409, "ticket_authority_changed", "任务运行代次已变更，手动说明已失效。");
+            }
+            if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+            const resolvedManual = await conf.resolveManualByIdInTx(tx, pend.id, manualText);
+            if (!resolvedManual) fail(409, "ticket_authority_changed", "该确认请求已被其他操作处理。");
+            if (pend.cardId) {
+              settledManualCard = await d.uiCards.settleInTx(tx, pend.cardId, { status: "submitted", resultSummary: "已在任务详情补充说明" });
+            }
             S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
             await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
             const now = Date.now();
@@ -342,16 +360,17 @@ export class TicketControlService {
             }
             return this.#card(live);
           }, ctx);
+          if (settledManualCard) await d.uiCards.notifyCardChanged(settledManualCard);
           if (acpRelay && d.ports.onAcpMainBrainRelay) {
             await Promise.resolve(d.ports.onAcpMainBrainRelay(acpRelay, ctx)).catch(() => {});
           }
           d.runtimeGates.resumeIfNotRecovering();
-          await d.runtimeGates.broadcastTickets(ctx);
+          await Promise.resolve(d.runtimeGates.broadcastTickets(ctx)).catch(() => {});
           return card;
         }
       }
     }
-    if (t.waiting?.requestId || t.waiting?.cardId) {
+    if (!p.atomicUiCommit && (t.waiting?.requestId || t.waiting?.cardId)) {
       const pend = await conf.getById(t.waiting.requestId ?? t.waiting.cardId!, ctx);
       const summary = originConvId !== undefined ? "已通过对话处理" : "已在任务详情确认";
       if (pend?.payload.kind === "ticket_decision" && isPendingConf(pend.status)) {
@@ -415,7 +434,7 @@ export class TicketControlService {
     }
     const prepared = d.uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, p.attachments);
     const attIds = resolvedAtts.map((i) => i.record.id);
-    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string; settledConfCardId?: string };
+    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string }; remoteSteerRunId?: string; settledUiCard?: P.UiCardSnapshot };
     const res = await d.harness.commit<SteerOut>(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const live = st.tickets[eff.ticketId];
@@ -450,17 +469,32 @@ export class TicketControlService {
         fail(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
       }
       await p.onWorkspaceResponse?.(tx);
-      let settledConfCardId: string | undefined;
-      if (deferredConfResolution) {
+      let settledUiCard: P.UiCardSnapshot | undefined;
+      if (p.atomicUiCommit) {
+        const uiStep = await p.atomicUiCommit(tx);
+        if (!uiStep.proceed) return { card: this.#card(live), created: false, injected: false };
+      } else if (deferredConfResolution) {
+        if (t.waiting?.requestId && live.waiting?.requestId !== deferredConfResolution.id) {
+          fail(409, "ticket_authority_changed", "任务等待确认请求已变更。");
+        }
         const resolvedInTx = await conf.resolveProgrammaticallyInTx(tx, deferredConfResolution.id, {
           status: deferredConfResolution.status, selectedChoiceId: deferredConfResolution.choiceId, markExecuted: true,
         });
-        settledConfCardId = resolvedInTx?.openCardId;
+        if (resolvedInTx?.openCardId) {
+          settledUiCard = await d.uiCards.settleInTx(tx, resolvedInTx.openCardId, {
+            status: deferredConfResolution.status === "approved" ? "submitted" : "cancelled",
+            resultSummary: deferredConfResolution.summary,
+          });
+        }
+      } else if (deferredStandaloneCardSettle && live.waiting?.cardId === deferredStandaloneCardSettle.cardId) {
+        settledUiCard = await d.uiCards.settleInTx(tx, deferredStandaloneCardSettle.cardId, {
+          status: "submitted", resultSummary: deferredStandaloneCardSettle.summary,
+        });
       }
       S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
       await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
       const noop = (interruptTarget?: { envId: string; runId: string }, remoteSteerRunId?: string) =>
-        compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId, settledConfCardId });
+        compact({ card: this.#card(live), created: false, injected: false, interruptTarget, remoteSteerRunId, settledUiCard });
       if (eff.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true)) {
         return noop();
       }
@@ -486,15 +520,11 @@ export class TicketControlService {
         devicesOnline: this.#online(live), cleanupPending: Boolean(live.cleanupPending),
         summary: "已收到补充要求，等待执行。", now: Date.now(), execMode: resolveTicketExecMode(d.envManager, live),
       });
-      return compact({ card: this.#card(live), created, injected: false, settledConfCardId });
+      return compact({ card: this.#card(live), created, injected: false, settledUiCard });
     }, ctx);
 
     if (deferredConfResolution?.clearHandoff) d.ports.computer.clearHandoff(p.ticketId);
-    if (deferredConfResolution && res.settledConfCardId) {
-      await conf.settleCardAfterTx(res.settledConfCardId, deferredConfResolution.status, deferredConfResolution.summary);
-    } else if (deferredStandaloneCardSettle) {
-      await d.uiCards.settle(deferredStandaloneCardSettle.cardId, { status: "submitted", resultSummary: deferredStandaloneCardSettle.summary });
-    }
+    if (res.settledUiCard) await d.uiCards.notifyCardChanged(res.settledUiCard);
 
     d.uploads.bindAttachments(p.attachments, `conversation:${Number(workerConv.id)}`, p.principalId);
     if (res.remoteSteerRunId && d.ports.remoteAgents) {
@@ -511,7 +541,7 @@ export class TicketControlService {
     if (!res.created && !res.injected && res.card.status === "waiting" && (res.card.envId === P.HUB_REMOTE_ENV_ID || d.envManager.getEnvDescriptor(res.card.envId)?.online)) {
       void d.ports.reconciler.queueEnvReconcile();
     }
-    await d.runtimeGates.broadcastTickets(ctx);
+    await Promise.resolve(d.runtimeGates.broadcastTickets(ctx)).catch(() => {});
     return res.card;
   }
 
