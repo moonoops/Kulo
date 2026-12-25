@@ -1,0 +1,618 @@
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness, MemoryStorage, type ConversationId } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { evaluateWatchRulesForEvents } from "../packages/hub/src/assistant-proactive.js";
+import {
+  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, setQuietHoursInDoc, upsertAssistantCardInDoc,
+} from "../packages/hub/src/assistant-state.js";
+import {
+  evaluateProactivePreferencesText, IDENTITY_FILES, isUneditedIdentityPlaceholder,
+  KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH, KuloIdentityFiles,
+  PROACTIVE_PREFERENCES_FILE, readIdentityContext, shouldPersistProactivePreferenceForCardAction,
+} from "../packages/hub/src/identity-files.js";
+import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "../packages/hub/src/main-checkin-scheduler.js";
+import { OngoingTasks } from "../packages/hub/src/ongoing-tasks.js";
+import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { buildMainBrainIdentityDelta, buildMainBrainSystemPromptAppend } from "../packages/hub/src/prompts/main-brain-acp.js";
+import { resolveScheduleCallerFromState } from "../packages/hub/src/schedule-authority.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import {
+  appendGoalCheckpointInTx, claimCheckBack, claimCheckBackInTx, collectDueCheckBacksInTx,
+  completeCheckBackInTx, createGoalInTx, drainDeferredQuietHoursObligationsInTx,
+  isCommitmentOwed, queryAuthorizedAgendaInTx, recordDecisionBasisInTx,
+  recordWorkCommitmentInTx, recoverCheckBacksInTx, rescheduleCheckBackInTx,
+  reviewDecisionBasisInTx, scheduleCheckBackInTx, settleFiniteWatchHitInTx,
+  settleWorkCommitmentInTx, WorkContinuityDoc,
+} from "../packages/hub/src/work-continuity.js";
+import { makeAssistantEvent } from "./helpers/domain-fixtures.js";
+import { autoCleanup, registerCleanup, useTempDir, writeTree } from "./helpers/temp-env.js";
+
+async function openHarness(dbPath?: string) {
+  const storage = dbPath ? await openNodeSqliteStorage(dbPath) : new MemoryStorage();
+  const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BG);
+  const close = autoCleanup(() => harness.close(BG));
+  return { harness, close };
+}
+
+function createOngoingHarness(harness: Harness, clock: { now: number }) {
+  const scheduler = createMainCheckinScheduler({
+    harness, now: () => clock.now, canRun: () => true,
+    resolveConversation: async () => 1 as ConversationId,
+    wakeCheckin: async () => ({ outcome: "silent_ok" }),
+  });
+  registerCleanup(() => scheduler.stop());
+  const ongoing = new OngoingTasks({
+    harness, scheduler, canMutate: () => true, changed: async () => {},
+    redact: (t) => t, isRelayPending: () => false,
+    workerTask: undefined as never,
+    stopDeps: () => { throw new Error("unexpected ticket stop"); },
+    suppressWake: () => {}, abortRelay: async () => false,
+  });
+  return { ongoing, scheduler };
+}
+
+describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proactive Preferences", () => {
+  it("Counterexample #11: stops finite watch polling immediately on Quiet Hours hit, preserves owed+deferred obligation, and drains when awake", async () => {
+    const { harness } = await openHarness();
+    // 2026-12-25 01:30 UTC (inside Quiet Hours 23:00 - 08:00 UTC)
+    const quietHitTs = Date.UTC(2026, 11, 25, 1, 30, 0);
+    const stillQuietTs = Date.UTC(2026, 11, 25, 3, 0, 0);
+    const awakeTs = Date.UTC(2026, 11, 25, 8, 5, 0);
+
+    const { ruleId, expiryRuleId } = await harness.commit(async (tx) => {
+      const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc)]);
+      st.topics = {
+        root: { id: "root", conversationId: 1, title: "主对话", createdAt: quietHitTs, updatedAt: quietHitTs },
+        "topic-pr": { id: "topic-pr", conversationId: 12, title: "PR 构建跟进", createdAt: quietHitTs, updatedAt: quietHitTs },
+      };
+      st.conversationToTopic = { "1": "root", "12": "topic-pr" };
+      asst.lark = { enabled: true };
+      setQuietHoursInDoc(asst, { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: false });
+      const onceRule = createWatchRuleInDoc(asst, {
+        label: "盯 PR #402 CI 通过", mode: "once", apps: ["lark"], keywords: ["PR #402", "passed"],
+        targetTopicId: "topic-pr", expiresAt: Date.UTC(2026, 11, 25, 4, 0, 0),
+      }, quietHitTs - 60_000);
+      const expiringContinuousRule = createWatchRuleInDoc(asst, {
+        label: "构建窗口到期汇总", mode: "continuous", apps: ["lark"], keywords: ["nightly"],
+        targetTopicId: "topic-pr", expiresAt: quietHitTs,
+      }, quietHitTs - 120_000);
+      return { ruleId: onceRule.id, expiryRuleId: expiringContinuousRule.id };
+    }, BG);
+
+    const matchingEvent = makeAssistantEvent({
+      appId: "lark:default", appLabel: "飞书", title: "CI Bot",
+      body: "PR #402 checks passed", occurredAt: quietHitTs,
+    });
+
+    // Before hit: active rule matches incoming event
+    const beforeSnap = await harness.snapshot(AssistantDoc, BG);
+    expect(evaluateWatchRulesForEvents(beforeSnap?.watchRules, [matchingEvent], quietHitTs).deterministicMatches.map((r) => r.id))
+      .toContain(ruleId);
+
+    // Hit during Quiet Hours -> immediately flips both finite watch variants (`mode === "once"` and reached `expiresAt`) to `triggered`
+    const settled = await harness.commit((tx) => settleFiniteWatchHitInTx(tx, {
+      ruleId, now: quietHitTs, topicId: "topic-pr", conversationId: 12,
+      sourceApp: "lark", sourceLabel: "飞书", title: "PR #402 构建已通过",
+      summary: "PR #402 全部流水线已在 01:30 通过，待清醒时段汇报。",
+      evidenceRefs: ["lark:msg:pr-402-pass"], sourceEventIds: [matchingEvent.id],
+    }), BG);
+    expect(settled.settled).toBe(true);
+    if (!settled.settled) throw new Error("expected settled");
+    expect(settled.quietDeferred).toBe(true);
+    expect(settled.rule.status).toBe("triggered");
+    expect(settled.commitment.status).toBe("deferred");
+    expect(isCommitmentOwed(settled.commitment)).toBe(true);
+    expect(settled.delivery.deliveryStatus).toBe("deferred");
+    expect(settled.delivery.preExistingOwed).toBe(true);
+    expect(settled.delivery.matterObligationPreserved).toBe(true);
+    expect(settled.commitment.deliveryRecordKey).toBe(settled.delivery.key);
+
+    // Finite continuous rule that reached `expiresAt` also stops polling immediately upon hit
+    const expirySettled = await harness.commit((tx) => settleFiniteWatchHitInTx(tx, {
+      ruleId: expiryRuleId, now: quietHitTs, topicId: "topic-pr", conversationId: 12,
+      sourceApp: "lark", title: "Nightly 构建到期命中", summary: "Nightly 窗口结束前命中目标。",
+    }), BG);
+    expect(expirySettled.settled && expirySettled.rule.status).toBe("triggered");
+
+    // Duplicate hit on already-triggered rule is a no-op (`already_triggered`) and creates zero extra commitments
+    const dup = await harness.commit((tx) => settleFiniteWatchHitInTx(tx, {
+      ruleId, now: quietHitTs + 5_000, title: "dup", summary: "dup",
+    }), BG);
+    expect(dup).toEqual({ settled: false, reason: "already_triggered" });
+
+    // Polling check 1 minute later during Quiet Hours: watch rule is `triggered`, so 0 rules match further events!
+    const afterHitSnap = await harness.snapshot(AssistantDoc, BG);
+    expect(afterHitSnap?.watchRules?.find((r) => r.id === ruleId)?.status).toBe("triggered");
+    expect(evaluateWatchRulesForEvents(afterHitSnap?.watchRules, [matchingEvent], quietHitTs + 60_000).deterministicMatches)
+      .toHaveLength(0);
+
+    // Attempt drain while still in Quiet Hours (03:00 UTC) -> nothing drained, obligation remains deferred
+    const midNightDrain = await harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, { now: stillQuietTs }), BG);
+    expect(midNightDrain).toEqual({ stillQuiet: true, drained: [], cancelledIds: [] });
+
+    // Awake at 08:05 UTC (even though `onceRule.expiresAt` was 04:00 UTC, the 01:30 hit was valid!) -> drained & promoted to `owed`
+    const awakeDrain = await harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, { now: awakeTs }), BG);
+    expect(awakeDrain.stillQuiet).toBe(false);
+    expect(awakeDrain.cancelledIds).toEqual([]);
+    expect(awakeDrain.drained).toHaveLength(2);
+    const prDrained = awakeDrain.drained.find((d) => d.commitment.id === settled.commitment.id)!;
+    expect(prDrained.commitment.status).toBe("owed");
+    expect(prDrained.delivery?.deliveryStatus).toBe("owed");
+    expect(prDrained.delivery?.reviewOutcome).toBe("pending");
+
+    // Fulfill obligation -> synchronizes both WorkContinuityDoc and ProactiveDeliveryDoc in one ledger link
+    const fulfilled = await harness.commit((tx) => settleWorkCommitmentInTx(tx, {
+      id: settled.commitment.id, status: "fulfilled", publicationRef: "pub:12:88", now: awakeTs + 1_000,
+    }), BG);
+    expect(fulfilled.status).toBe("fulfilled");
+    const finalDelivery = (await harness.snapshot(ProactiveDeliveryDoc, BG))?.records[settled.delivery.key];
+    expect(finalDelivery?.deliveryStatus).toBe("published");
+    expect(finalDelivery?.publicationRef).toBe("pub:12:88");
+
+    // If a finite watch hits in Quiet Hours and the user subsequently deletes/cancels the watch rule before morning,
+    // `drainDeferredQuietHoursObligationsInTx` cancels the revoked obligation instead of delivering stale output
+    const revokedDrain = await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      const tempRule = createWatchRuleInDoc(asst, {
+        label: "夜间临时关注", mode: "once", apps: ["lark"], keywords: ["deploy"], targetTopicId: "topic-pr",
+      }, quietHitTs);
+      const hit = await settleFiniteWatchHitInTx(tx, {
+        ruleId: tempRule.id, now: quietHitTs + 10_000, topicId: "topic-pr", conversationId: 12,
+        sourceApp: "lark", title: "临时部署完成", summary: "已被用户删规则撤权",
+      });
+      if (!hit.settled) throw new Error("expected temp hit settled");
+      deleteWatchRuleInDoc(asst, tempRule.id);
+      return { hit, res: await drainDeferredQuietHoursObligationsInTx(tx, { now: awakeTs + 10_000 }) };
+    }, BG);
+    expect(revokedDrain.res.cancelledIds).toContain(revokedDrain.hit.commitment.id);
+    expect(revokedDrain.res.drained.some((d) => d.commitment.id === revokedDrain.hit.commitment.id)).toBe(false);
+  });
+
+  it("Counterexample #12: enforces single-winner generation CAS under concurrent timer vs early Worker receipt, survives SQLite restart, and supports OngoingTasks one-click controls", async () => {
+    const dir = useTempDir("kulo-p1-cb-sqlite-");
+    const dbPath = path.join(dir, "continuity.sqlite");
+    const baseNow = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const clock = { now: baseNow };
+
+    const first = await openHarness(dbPath);
+    const { ongoing } = createOngoingHarness(first.harness, clock);
+
+    const { raceCb, dueOnRestartCb, futureOnRestartCb, uiCancelCb } = await first.harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics = {
+        root: { id: "root", conversationId: 1, title: "主对话", createdAt: baseNow, updatedAt: baseNow },
+        "topic-ops": { id: "topic-ops", conversationId: 22, title: "灰度发布跟进", createdAt: baseNow, updatedAt: baseNow },
+      };
+      st.conversationToTopic = { "1": "root", "22": "topic-ops" };
+      const goal = await createGoalInTx(tx, {
+        id: "goal-rollout", topicId: "topic-ops", conversationId: 22,
+        userWords: "帮我盯灰度发布半小时后的错误率", assistantDistillation: "30 分钟后复查灰度错误率并汇报",
+        stopCondition: "错误率平稳或触发回滚告警", deliveryTarget: "topic-ops", now: baseNow,
+      });
+      const race = await scheduleCheckBackInTx(tx, {
+        id: "cb-race", goalId: goal.id, topicId: "topic-ops", conversationId: 22,
+        title: "复查灰度 5xx 指标", dueAt: baseNow + 30_000,
+        stopCondition: "灰度完成", deliveryTarget: "topic-ops", now: baseNow,
+      });
+      const dueRestart = await scheduleCheckBackInTx(tx, {
+        id: "cb-overdue", goalId: goal.id, topicId: "topic-ops", conversationId: 22,
+        title: "重启前已到期的单次复查", dueAt: baseNow + 60_000,
+        stopCondition: "检查完成", deliveryTarget: "topic-ops", now: baseNow,
+      });
+      const futureRestart = await scheduleCheckBackInTx(tx, {
+        id: "cb-upcoming", goalId: goal.id, topicId: "topic-ops", conversationId: 22,
+        title: "重启后尚未到期的单次复查", dueAt: baseNow + 600_000,
+        stopCondition: "检查完成", deliveryTarget: "topic-ops", now: baseNow,
+      });
+      const uiCancel = await scheduleCheckBackInTx(tx, {
+        id: "cb-ui", goalId: goal.id, topicId: "root", conversationId: 1,
+        title: "用户面板可一键取消的复查", dueAt: baseNow + 900_000,
+        stopCondition: "用户取消或到期", deliveryTarget: "root", now: baseNow,
+      });
+      return { raceCb: race, dueOnRestartCb: dueRestart, futureOnRestartCb: futureRestart, uiCancelCb: uiCancel };
+    }, BG);
+
+    // Concurrent race (`Promise.all`) between early Worker receipt (t - 1000ms) and due timer (t) on the exact same generation
+    const dueTs = raceCb.dueAt;
+    const [receiptAttempt, timerAttempt] = await Promise.all([
+      claimCheckBack(first.harness, {
+        id: raceCb.id, expectedGeneration: raceCb.generation, claimant: "receipt", now: dueTs - 1_000,
+      }),
+      claimCheckBack(first.harness, {
+        id: raceCb.id, expectedGeneration: raceCb.generation, claimant: "timer", now: dueTs,
+      }),
+    ]);
+
+    const winners = [receiptAttempt, timerAttempt].filter((r) => r.claimed);
+    const losers = [receiptAttempt, timerAttempt].filter((r) => !r.claimed);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(winners[0]!.claimed && winners[0]!.record.status).toBe("claimed");
+    expect(winners[0]!.claimed && winners[0]!.record.generation).toBe(raceCb.generation + 1);
+    expect(!losers[0]!.claimed && losers[0]!.reason).toBe("already_claimed");
+
+    // Finalize the single winner so it becomes `completed`
+    const winnerGen = winners[0]!.record!.generation;
+    const completed = await first.harness.commit((tx) => completeCheckBackInTx(tx, {
+      id: raceCb.id, expectedGeneration: winnerGen, outcome: "错误率 0.01%，灰度正常", now: dueTs + 100,
+    }), BG);
+    expect(completed?.status).toBe("completed");
+
+    // OngoingTasks projection & one-click pause / resume / reschedule / archive / restore / cancel
+    const list0 = (await ongoing.list()).tasks;
+    const uiRow0 = list0.find((t) => t.id === `checkback:${uiCancelCb.id}`)!;
+    expect(uiRow0).toMatchObject({
+      id: `checkback:${uiCancelCb.id}`, source: "checkin", sourceId: uiCancelCb.id,
+      trigger: "单次复查", status: "active", enabled: true, nextRunAt: uiCancelCb.dueAt,
+    });
+    expect(uiRow0.actions).toEqual(expect.arrayContaining(["reschedule", "pause", "cancel", "archive"]));
+
+    // Pause -> Resume -> Reschedule -> Archive -> Restore -> One-click Cancel
+    const afterPause = (await ongoing.act({ id: uiRow0.id, version: uiRow0.version, action: "pause" }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterPause.status).toBe("paused");
+    expect(afterPause.actions).toContain("resume");
+
+    const afterResume = (await ongoing.act({ id: afterPause.id, version: afterPause.version, action: "resume" }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterResume.status).toBe("active");
+
+    const newDueAt = baseNow + 1_200_000;
+    const afterReschedule = (await ongoing.act({ id: afterResume.id, version: afterResume.version, action: "reschedule", at: newDueAt }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterReschedule.nextRunAt).toBe(newDueAt);
+
+    const afterArchive = (await ongoing.act({ id: afterReschedule.id, version: afterReschedule.version, action: "archive" }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterArchive.archived).toBe(true);
+    expect(afterArchive.actions).toContain("restore");
+
+    const afterRestore = (await ongoing.act({ id: afterArchive.id, version: afterArchive.version, action: "restore" }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterRestore.archived).toBe(false);
+
+    const afterCancel = (await ongoing.act({ id: afterRestore.id, version: afterRestore.version, action: "cancel" }))
+      .tasks.find((t) => t.id === uiRow0.id)!;
+    expect(afterCancel.status).toBe("cancelled");
+    expect(afterCancel.enabled).toBe(false);
+
+    // Old timer attempting to claim the cancelled check_back gets `{ claimed: false, reason: "cancelled" }`
+    const cancelledClaim = await claimCheckBack(first.harness, {
+      id: uiCancelCb.id, expectedGeneration: 1, claimant: "timer", now: newDueAt,
+    });
+    expect(cancelledClaim.claimed).toBe(false);
+    if (!cancelledClaim.claimed) expect(cancelledClaim.reason).toBe("cancelled");
+
+    // Simulate process restart across real SQLite storage at `baseNow + 120_000`
+    // (`dueOnRestartCb` @ +60s is now overdue; `futureOnRestartCb` @ +600s is still upcoming; `raceCb` & `uiCancelCb` are terminal)
+    await first.close();
+    const restartNow = baseNow + 120_000;
+    const second = await openHarness(dbPath);
+    const recovered = await second.harness.commit(async (tx) => {
+      const due = await collectDueCheckBacksInTx(tx, restartNow);
+      const full = await recoverCheckBacksInTx(tx, restartNow);
+      return { due, full };
+    }, BG);
+
+    expect(recovered.due.map((c) => c.id)).toEqual([dueOnRestartCb.id]);
+    expect(recovered.full.due.map((c) => c.id)).toEqual([dueOnRestartCb.id]);
+    expect(recovered.full.upcoming.map((c) => c.id)).toEqual([futureOnRestartCb.id]);
+    expect(recovered.full.upcoming[0]!.status).toBe("pending");
+
+    // Also verify `OngoingTasks.revoke` pauses check_backs on affected topic and invalidates stale generation
+    const secondOngoing = createOngoingHarness(second.harness, { now: restartNow }).ongoing;
+    const preRevokeGen = recovered.full.upcoming[0]!.generation;
+    const revokedCount = await secondOngoing.revoke({ changedOwner: "topic-ops" });
+    expect(revokedCount).toBeGreaterThanOrEqual(2);
+    const postRevokeClaim = await second.harness.commit((tx) => claimCheckBackInTx(tx, {
+      id: futureOnRestartCb.id, expectedGeneration: preRevokeGen, claimant: "timer", now: futureOnRestartCb.dueAt,
+    }), BG);
+    expect(postRevokeClaim.claimed).toBe(false);
+    if (!postRevokeClaim.claimed) expect(postRevokeClaim.reason).toBe("paused");
+    await second.close();
+  });
+
+  it("validates GoalRecord assetId/path redlines, DecisionBasis revision, inferred WorkCommitment evidence, and queryAuthorizedAgendaInTx direct-chat isolation", async () => {
+    const { harness } = await openHarness();
+    const now = Date.UTC(2026, 11, 25, 14, 0, 0);
+
+    await harness.commit(async (tx) => {
+      const [st, asst, checks] = await Promise.all([
+        tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc),
+      ]);
+      st.topics = {
+        root: { id: "root", conversationId: 1, title: "Kulo 主对话", createdAt: now, updatedAt: now },
+        "topic-shared": {
+          id: "topic-shared", conversationId: 10, title: "联合架构评审",
+          collaboration: { kind: "group", members: ["kulo", "coder"], revision: 1 },
+          createdAt: now, updatedAt: now,
+        },
+        "topic-coder-dm": {
+          id: "topic-coder-dm", conversationId: 99, title: "与 Coder 的私聊",
+          collaboration: { kind: "direct", members: ["coder"], revision: 1 },
+          createdAt: now, updatedAt: now,
+        },
+      };
+      st.conversationToTopic = { "1": "root", "10": "topic-shared", "99": "topic-coder-dm" };
+      st.tickets = {
+        "T-ROOT": {
+          id: "T-ROOT", commandId: "c1", title: "Kulo 发起的基准测试", goal: "bench", scope: "packages/hub",
+          role: "coder", status: "running", envId: "local", workspaceDir: "/ws",
+          originTopicId: "root", originConversationId: 1, createdAt: now, updatedAt: now,
+        },
+        "T-CODER-SECRET": {
+          id: "T-CODER-SECRET", commandId: "c2", title: "Coder 私聊机密薪酬脚本", goal: "secret", scope: "hr",
+          role: "coder", status: "running", envId: "local", workspaceDir: "/ws-hr",
+          originTopicId: "topic-coder-dm", originConversationId: 99, createdAt: now, updatedAt: now,
+        },
+      };
+      createWatchRuleInDoc(asst, { label: "Root 公开告警", mode: "continuous", apps: ["lark"], targetTopicId: "root" }, now);
+      createWatchRuleInDoc(asst, { label: "Coder 私聊专属监控", mode: "continuous", apps: ["lark"], targetTopicId: "topic-coder-dm" }, now);
+      checks.checkins["chk-root"] = {
+        id: "chk-root", title: "每日构建巡检", topicId: "root", boundConversationId: 1,
+        enabled: true, delivery: "changes_only", schedule: { kind: "daily", hour: 9, minute: 0, timezone: "UTC" },
+        nextRunAt: now + 3_600_000, version: 1, createdAt: now, updatedAt: now,
+      };
+      checks.checkins["chk-coder-dm"] = {
+        id: "chk-coder-dm", title: "Coder 私聊定时检查", topicId: "topic-coder-dm", boundConversationId: 99,
+        enabled: true, delivery: "always", schedule: { kind: "daily", hour: 10, minute: 0, timezone: "UTC" },
+        nextRunAt: now + 3_600_000, version: 1, createdAt: now, updatedAt: now,
+      };
+    }, BG);
+
+    // 1. GoalRecord + short checkpoints + assetId reference (strictly rejecting bare filesystem paths)
+    const goal = await harness.commit(async (tx) => {
+      const created = await createGoalInTx(tx, {
+        id: "goal-migration", topicId: "root", conversationId: 1, projectId: "proj-1",
+        userWords: "把网关鉴权切到新 token 并附上压测报告", assistantDistillation: "完成网关新 token 切换与压测核验",
+        owner: "kulo", supervisors: ["architect"],
+        acceptanceCriteria: [{ id: "ac-1", description: "压测 P99 < 50ms", required: true }],
+        stopCondition: "压测达标并交付附件", deliveryTarget: "root",
+        checkpoints: [{ summary: "已完成灰度配置核对", assetId: "att_bench_v1" }],
+        now,
+      });
+      return appendGoalCheckpointInTx(tx, {
+        goalId: created.id, summary: "第二轮压测 P99=38ms，长报告见托管资产", assetId: "att_bench_v2",
+        madeProgress: true, researchOutputFingerprint: "fp-v2", now: now + 1_000,
+      });
+    }, BG);
+    expect(goal.checkpoints).toHaveLength(2);
+    expect(goal.checkpoints[1]!.assetId).toBe("att_bench_v2");
+    expect(goal.consecutiveNoProgress).toBe(0);
+
+    await expect(harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: goal.id, summary: "错误传入裸路径资产", assetId: "/Users/alice/.kulo/report.html", now,
+    }), BG)).rejects.toMatchObject({ code: "bare_path_forbidden" });
+
+    await expect(harness.commit((tx) => appendGoalCheckpointInTx(tx, {
+      goalId: goal.id, summary: "产物落在 /Users/alice/secret/output.md 请直接读", now,
+    }), BG)).rejects.toMatchObject({ code: "bare_path_forbidden" });
+
+    // 2. DecisionBasisRecord active -> challenged -> revised with replacement claim
+    const basisLifecycle = await harness.commit(async (tx) => {
+      const b1 = await recordDecisionBasisInTx(tx, {
+        id: "basis-1", goalId: goal.id, topicId: "root", conversationId: 1,
+        claim: "建议周四晚直切流量，预计停机 0 秒",
+        assumptions: ["上游 Redis 双写已就绪"], evidenceRefs: ["msg:101"],
+        sourceWatermarks: { lark: "wm-1" }, now,
+      });
+      await reviewDecisionBasisInTx(tx, { id: b1.id, status: "challenged", now: now + 500 });
+      return reviewDecisionBasisInTx(tx, {
+        id: b1.id, status: "revised",
+        replacement: {
+          id: "basis-2", claim: "撤回周四直切建议：Redis 从库同步延迟 12s，改为先切 5% 读流量",
+          assumptions: ["从库复制延迟修复前不全量切"], evidenceRefs: ["msg:101", "metric:redis-lag-12s"],
+        },
+        now: now + 1_000,
+      });
+    }, BG);
+    expect(basisLifecycle.previous.status).toBe("revised");
+    expect(basisLifecycle.previous.revisedBy).toBe("basis-2");
+    expect(basisLifecycle.replacement?.status).toBe("active");
+
+    // 3. WorkCommitmentRecord: `inferred` MUST reject missing evidenceRefs or missing/zero recordedAt
+    await expect(harness.commit((tx) => recordWorkCommitmentInTx(tx, {
+      topicId: "root", conversationId: 1, actor: "user",
+      summary: "明天补发合同附件", epistemic: "inferred", evidenceRefs: [], recordedAt: now,
+    }), BG)).rejects.toMatchObject({ code: "invalid_inferred_commitment" });
+
+    await expect(harness.commit((tx) => recordWorkCommitmentInTx(tx, {
+      topicId: "root", conversationId: 1, actor: "user",
+      summary: "明天补发合同附件", epistemic: "inferred", evidenceRefs: ["lark:msg:205"],
+    }), BG)).rejects.toMatchObject({ code: "invalid_inferred_commitment" });
+
+    // Seed authorized root/shared records vs private Coder DM records
+    await harness.commit(async (tx) => {
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-spoofed-topic", topicId: "root", conversationId: 99,
+        actor: "kulo", summary: "伪造 root topicId 但会话属于 Coder 私聊", epistemic: "confirmed",
+        evidenceRefs: ["chat:99:2"], recordedAt: now, now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-root", goalId: goal.id, topicId: "root", conversationId: 1,
+        actor: "user", summary: "明天中午前补发报价附件", epistemic: "inferred",
+        evidenceRefs: ["lark:msg:205"], recordedAt: now, dueAt: now + 43_200_000, now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-shared", topicId: "topic-shared", conversationId: 10,
+        actor: "kulo", summary: "联合评审会后发纪要", epistemic: "confirmed",
+        evidenceRefs: ["chat:10:3"], recordedAt: now, now,
+      });
+      await createGoalInTx(tx, {
+        id: "goal-coder-private", topicId: "topic-coder-dm", conversationId: 99,
+        userWords: "私下帮我算下期权方案", assistantDistillation: "Coder 私聊未公开期权测算",
+        owner: "coder", stopCondition: "仅私聊展示", deliveryTarget: "topic-coder-dm", now,
+      });
+      await recordWorkCommitmentInTx(tx, {
+        id: "commit-coder-private", topicId: "topic-coder-dm", conversationId: 99,
+        actor: "kulo", summary: "Coder 私聊承诺不外泄", epistemic: "confirmed",
+        evidenceRefs: ["chat:99:1"], recordedAt: now, now,
+      });
+      await scheduleCheckBackInTx(tx, {
+        id: "cb-coder-private", goalId: "goal-coder-private", topicId: "topic-coder-dm", conversationId: 99,
+        title: "Coder 私聊复查", dueAt: now + 60_000, stopCondition: "done", deliveryTarget: "topic-coder-dm", now,
+      });
+    }, BG);
+
+    // 4. queryAuthorizedAgendaInTx: Root Kulo live user turn sees `root` & `topic-shared` (where `kulo` is member),
+    //    NEVER sees `topic-coder-dm` private direct chat records!
+    const { rootAgenda, autoTurnAgenda, coderDmAgenda, workerAgenda } = await harness.commit(async (tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      const rootCaller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: false });
+      const autoCaller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isAutomaticTurn: true });
+      const coderCaller = resolveScheduleCallerFromState(st, { conversationId: 99, topicId: "topic-coder-dm", isAutomaticTurn: false });
+      const workerCaller = resolveScheduleCallerFromState(st, { conversationId: 1, topicId: "root", isWorker: true, isAutomaticTurn: false });
+      return {
+        rootAgenda: await queryAuthorizedAgendaInTx(tx, { caller: rootCaller, now }),
+        autoTurnAgenda: await queryAuthorizedAgendaInTx(tx, autoCaller, { now }),
+        coderDmAgenda: await queryAuthorizedAgendaInTx(tx, { caller: coderCaller, now }),
+        workerAgenda: await queryAuthorizedAgendaInTx(tx, { caller: workerCaller, now }),
+      };
+    }, BG);
+
+    const serializedRoot = JSON.stringify(rootAgenda);
+    expect(rootAgenda.goals.map((g) => g.id)).toEqual(["goal-migration"]);
+    expect(rootAgenda.commitments.map((c) => c.id).sort()).toEqual(["commit-root", "commit-shared"]);
+    expect(rootAgenda.tickets.map((t) => t.id)).toEqual(["T-ROOT"]);
+    expect(rootAgenda.checkins.map((c) => c.id)).toEqual(["chk-root"]);
+    expect(serializedRoot).not.toContain("topic-coder-dm");
+    expect(serializedRoot).not.toContain("期权");
+    expect(serializedRoot).not.toContain("薪酬");
+    expect(serializedRoot).not.toContain("Coder 私聊");
+
+    // Automatic wake turn on root cannot cross-read even `topic-shared`
+    expect(autoTurnAgenda.commitments.map((c) => c.id)).toEqual(["commit-root"]);
+
+    // Coder inside Coder's own direct chat sees only `topic-coder-dm`, not `root`
+    expect(coderDmAgenda.goals.map((g) => g.id)).toEqual(["goal-coder-private"]);
+    expect(coderDmAgenda.tickets.map((t) => t.id)).toEqual(["T-CODER-SECRET"]);
+
+    // Background worker gets zero agenda visibility
+    expect(workerAgenda.items).toHaveLength(0);
+  });
+
+  it("suppresses unedited proactive-preferences.md (0 chars), applies edited plain-language rules, and never treats single-card dismiss as permanent unsubscribe", async () => {
+    expect(IDENTITY_FILES).toEqual(["identity-agreement.md", "relationship.md", "proactive-preferences.md"]);
+    expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, "")).toBe(true);
+    expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, KULO_IDENTITY_TEMPLATES[PROACTIVE_PREFERENCES_FILE])).toBe(true);
+    expect(isUneditedIdentityPlaceholder(PROACTIVE_PREFERENCES_FILE, KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE])).toBe(true);
+    expect(isUneditedIdentityPlaceholder(
+      PROACTIVE_PREFERENCES_FILE,
+      `\r\n${KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE].replace(/\n/g, "  \r\n")}\r\n`,
+    )).toBe(true);
+
+    // 1. Prompt injection: unedited `proactive-preferences.md` injects strictly 0 characters!
+    const dir = useTempDir("kulo-proactive-prefs-");
+    writeTree(dir, {
+      "identity-agreement.md": KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"],
+      "relationship.md": KULO_IDENTITY_TEMPLATES_ZH["relationship.md"],
+      "proactive-preferences.md": KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"],
+    });
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+
+    const basePrompt = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "zh", kind: "hermes", posture: "isolated_brain",
+    });
+    const withUneditedPrefs = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "zh", kind: "hermes", posture: "isolated_brain",
+      identityDocuments: [{ file: PROACTIVE_PREFERENCES_FILE, text: KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE] }],
+    });
+    expect(withUneditedPrefs).toBe(basePrompt);
+    expect(withUneditedPrefs.length - basePrompt.length).toBe(0);
+
+    // 2. Direct CAS save & rollback without `dualSignConfirmed` (same tier as `saveRelationship`)
+    const idFiles = new KuloIdentityFiles(() => ({ directory: dir, directoryRevision: 1 }), { getLanguage: () => "zh-CN" });
+    const initialRead = await idFiles.read(PROACTIVE_PREFERENCES_FILE);
+    expect(initialRead.exists).toBe(true);
+
+    const editedText = [
+      "# 主动提醒偏好",
+      "- 晚上 22:30 到次日 08:00 免打扰，非紧急事项留到早上说",
+      "- 关于「促销活动」以后别再提醒我了",
+      "- 免打扰话题：周报催交、团建投票",
+      "- 暂停早报",
+    ].join("\n");
+    const saved = await idFiles.saveProactivePreferences({
+      expected: initialRead.version,
+      content: editedText,
+      summary: "记录静默时段与促销话题免打扰",
+    });
+    expect(saved.unchanged).toBe(false);
+    expect(saved.backupId).toMatch(/^proactive-preferences\.md\./);
+
+    // Edited `proactive-preferences.md` now injects into identity context & Plane 3 delta
+    const activeDocs = readIdentityContext(dir);
+    expect(activeDocs.map((d) => d.file)).toEqual(["identity-agreement.md", "proactive-preferences.md"]);
+    const delta = buildMainBrainIdentityDelta({ language: "zh", identityDocuments: activeDocs });
+    expect(delta).toContain("## proactive-preferences.md");
+    expect(delta).toContain("促销活动");
+
+    // Evaluate plain-language rules
+    const nightEval = evaluateProactivePreferencesText(editedText, {
+      track: "unrequested", kind: "reminder", title: "普通事项跟进",
+      nowMs: Date.UTC(2026, 11, 25, 23, 15, 0), timezone: "UTC",
+    });
+    expect(nightEval).toMatchObject({ allowed: false, action: "defer_quiet_hours", quietWindow: { start: "22:30", end: "08:00" } });
+
+    const daytimeTs = Date.UTC(2026, 11, 25, 11, 0, 0);
+    const mutedEval = evaluateProactivePreferencesText(editedText, {
+      track: "unrequested", kind: "reminder", title: "双十二促销活动通知",
+      summary: "商城满减券即将过期", nowMs: daytimeTs, timezone: "UTC",
+    });
+    expect(mutedEval).toMatchObject({ allowed: false, action: "suppress_muted_topic" });
+
+    const briefEval = evaluateProactivePreferencesText(editedText, {
+      track: "unrequested", kind: "morning_brief", title: "今日晨报",
+      nowMs: daytimeTs, timezone: "UTC",
+    });
+    expect(briefEval).toMatchObject({ allowed: false, action: "suppress_morning_brief", morningBriefDisabled: true });
+
+    const normalEval = evaluateProactivePreferencesText(editedText, {
+      track: "unrequested", kind: "decision_revision", title: "数据库迁移风险复核",
+      summary: "发现新延迟证据", nowMs: daytimeTs, timezone: "UTC",
+    });
+    expect(normalEval).toMatchObject({ allowed: true, action: "allow" });
+
+    // Appending a directive underneath the default template intro paragraph yields zero false-positive muted topics
+    const appendedUnderTemplate = `${KULO_IDENTITY_TEMPLATES_ZH[PROACTIVE_PREFERENCES_FILE]}\n- 关于「理财推销」以后别提醒\n`;
+    const appendedEval = evaluateProactivePreferencesText(appendedUnderTemplate, {
+      track: "unrequested", kind: "reminder", title: "话题进展跟进", nowMs: daytimeTs, timezone: "UTC",
+    });
+    expect(appendedEval).toMatchObject({ allowed: true, action: "allow", mutedTopics: ["理财推销"] });
+
+    // 3. Single-card `dismiss` NEVER writes `proactive-preferences.md` and NEVER counts as permanent unsubscribe
+    expect(shouldPersistProactivePreferenceForCardAction("dismiss")).toBe(false);
+    expect(shouldPersistProactivePreferenceForCardAction("snooze")).toBe(false);
+    expect(shouldPersistProactivePreferenceForCardAction("resolve")).toBe(false);
+    expect(shouldPersistProactivePreferenceForCardAction("explicit_unsubscribe")).toBe(true);
+
+    const { harness } = await openHarness();
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      const card = upsertAssistantCardInDoc(asst, {
+        situationId: "sit-once", situationKey: "lark:deploy-notice", kind: "fyi",
+        sourceApp: "lark", sourceLabel: "飞书", title: "构建提示", summary: "单次划掉此卡片", now: daytimeTs,
+      });
+      card.status = "dismissed";
+    }, BG);
+
+    // File on disk is untouched by card dismissal, and a future candidate on the same topic with `dismissedOnce: true` remains allowed!
+    const afterCardDismissRead = await idFiles.read(PROACTIVE_PREFERENCES_FILE);
+    expect(afterCardDismissRead.version).toEqual(saved.version);
+    expect(afterCardDismissRead.content).not.toContain("构建提示");
+    expect(evaluateProactivePreferencesText(afterCardDismissRead.content, {
+      track: "unrequested", kind: "reminder", title: "构建提示：新版本待验证",
+      dismissedOnce: true, dismissCount: 1, nowMs: daytimeTs, timezone: "UTC",
+    })).toMatchObject({ allowed: true, action: "allow" });
+
+    // Rollback `proactive-preferences.md` restores the unedited template (which suppresses back to 0 chars!)
+    const rolled = await idFiles.rollbackProactivePreferences({
+      expected: saved.version, backupId: saved.backupId!, summary: "回滚至默认模板",
+    });
+    expect(rolled.unchanged).toBe(false);
+    expect(readIdentityContext(dir).map((d) => d.file)).toEqual(["identity-agreement.md"]);
+  });
+});

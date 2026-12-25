@@ -9,6 +9,7 @@ import { planProblem, planSources, planVersion, reasonText, watchSources, type P
 import { KuloRecurringRunsDoc, selectedSteps } from "./recurring-plan.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 import { computeNextRepeatRunAt } from "./ticket-dispatch.js";
+import { WorkContinuityDoc, type CheckBackRecord } from "./work-continuity.js";
 
 const sourceNames: Record<string, string> = {
   lark: "飞书", spark: "Spark 邮件", "home-assistant": "智能家居", "macos-notifications": "设备通知", "apple-health": "健康",
@@ -30,7 +31,7 @@ export interface TaskListHost {
   available?: PlanAuthority; redact(text: string): string; isRelayPending(cid: number, requestId: string): boolean;
 }
 export interface TaskRow {
-  view: OngoingTask; run?: RunRef; checkin?: StoredCheckin; watch?: AssistantWatchRule; ticket?: TicketRecord;
+  view: OngoingTask; run?: RunRef; checkin?: StoredCheckin; watch?: AssistantWatchRule; ticket?: TicketRecord; checkBack?: CheckBackRecord;
 }
 
 async function latest(tx: Tx, cid: ConversationId, requestId: string | undefined, host: TaskListHost, canRead: boolean) {
@@ -198,11 +199,38 @@ async function ticketRow(tx: Tx, host: TaskListHost, t: TicketRecord, topic: Top
   return { view, ticket: t };
 }
 
+async function checkBackRow(tx: Tx, host: TaskListHost, cb: CheckBackRecord, topic: TopicSummary | undefined, doc: AssistantDurableState, now: number): Promise<TaskRow> {
+  const invalid = !eligible(topic) || topic!.conversationId !== cb.conversationId ? "topic_deleted"
+    : topic!.archived ? "topic_archived" : await planProblem(tx, topic, undefined, [], doc, host.available);
+  const running = cb.status === "claimed", cancelled = cb.status === "cancelled", completed = cb.status === "completed";
+  const enabled = !invalid && !cancelled && !completed && (cb.status === "pending" || running);
+  const status: OngoingTask["status"] = cancelled ? "cancelled" : completed ? "completed" : running ? "running" : enabledStatus(enabled);
+  const resumeAt = status === "paused" && !invalid && cb.dueAt > now ? cb.dueAt : undefined;
+  const common = { enabled, status, source: "checkin", archived: Boolean(cb.archived), resumeAt } as const;
+  const opts = actions(running ? { ...common, enabled: false } : common, Boolean(resumeAt), false);
+  if (!running && !invalid && (status === "active" || status === "paused")) opts.unshift("reschedule");
+  const view: OngoingTask = compact({
+    ...common, id: `checkback:${cb.id}`, sourceId: cb.id, title: invalid === "topic_deleted" ? "原话题已删除" : host.redact(cb.title),
+    version: planVersion([cb.revision, cb.generation, cb.dueAt, cb.status, cb.archived, cb.pauseReason, cb.pausedUntil, status, invalid, topic?.assistantRevision]),
+    topicId: cb.topicId, independent: false, owner: owner(topic), actions: opts,
+    nextRunAt: status === "active" ? cb.dueAt : undefined, trigger: "单次复查",
+    authorization: [], delivery: "到期复查",
+    lastRunAt: cb.claimedAt, lastOutcome: cb.lastOutcome ? host.redact(cb.lastOutcome) : (completed ? "已完成" : undefined),
+    pauseReason: invalid ? reasonText[invalid] : cb.pauseReason,
+  });
+  return { view, checkBack: cb };
+}
+
 export async function taskRows(tx: Tx, host: TaskListHost, now: number, id?: string): Promise<TaskRow[]> {
-  const [st, doc, checks] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc)]);
+  const [st, doc, checks, continuity] = await Promise.all([
+    tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(KuloMainCheckinsDoc), tx.doc(WorkContinuityDoc),
+  ]);
   const rows: TaskRow[] = [];
   for (const r of Object.values(checks.checkins)) if (!id || id === `checkin:${r.id}`) {
     rows.push(await checkinRow(tx, host, r, st.topics?.[r.topicId], doc, now));
+  }
+  for (const cb of Object.values(continuity.checkBacks ?? {})) if (!id || id === `checkback:${cb.id}`) {
+    rows.push(await checkBackRow(tx, host, cb, st.topics?.[cb.topicId], doc, now));
   }
   for (const r of doc.watchRules ?? []) if (!id || id === `watch:${r.id}`) {
     rows.push(await watchRow(tx, host, r, st.topics?.[r.targetTopicId ?? "root"], doc, now));
@@ -211,7 +239,7 @@ export async function taskRows(tx: Tx, host: TaskListHost, now: number, id?: str
     rows.push(await ticketRow(tx, host, t, st.topics?.[t.originTopicId ?? "root"], now));
   }
   for (const row of rows) {
-    const until = (row.checkin?.plan ?? row.watch?.plan ?? row.ticket?.schedule?.plan)?.pausedUntil;
+    const until = (row.checkin?.plan ?? row.watch?.plan ?? row.ticket?.schedule?.plan ?? row.checkBack)?.pausedUntil;
     if (!until || row.view.status !== "paused") continue;
     row.view.pausedUntil = until;
     if (row.view.pauseReason === reasonText.owner_paused) row.view.pauseReason = "暂停至 " + new Date(until).toLocaleString("zh-CN");

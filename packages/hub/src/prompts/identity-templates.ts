@@ -16,6 +16,10 @@ export const KULO_IDENTITY_TEMPLATES_ZH: Readonly<Record<IdentityFile, string>> 
 
 记录在与用户协作中沉淀下来的长期上下文——例如偏好的称呼、沟通深度与格式习惯、哪些事务可直接推进以及哪些需要先确认，以及相关背景信息。
 `,
+  "proactive-preferences.md": `# 主动提醒偏好
+
+用日常白话记录你希望我遵守的打扰边界——例如静默时段、免打扰或不再提醒的话题、晨报与主动提醒偏好。
+`,
 };
 
 export const KULO_IDENTITY_TEMPLATES: Readonly<Record<IdentityFile, string>> = {
@@ -32,6 +36,10 @@ You are the user's persistent personal assistant, accountable for verified outco
 
 Records durable context learned from working with the user—such as preferred name, communication depth and format preferences, what to handle autonomously versus confirm first, and relevant background.
 `,
+  "proactive-preferences.md": `# Proactive Preferences
+
+Record in plain language how and when you want proactive check-ins—such as quiet hours, muted or unsubscribed topics, morning briefing preferences, and what is worth interrupting you for.
+`,
 };
 
 export function getIdentityTemplate(file: IdentityFile, language: KuloLanguage = "en"): string {
@@ -41,18 +49,24 @@ export function getIdentityTemplate(file: IdentityFile, language: KuloLanguage =
 const normalizeIdentityText = (text: string): string =>
   text.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
 
-const UNEDITED_RELATIONSHIP_PLACEHOLDERS = new Set<string>([
-  normalizeIdentityText(KULO_IDENTITY_TEMPLATES["relationship.md"]),
-  normalizeIdentityText(KULO_IDENTITY_TEMPLATES_ZH["relationship.md"]),
-]);
+const UNEDITED_PLACEHOLDERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "relationship.md": new Set<string>([
+    normalizeIdentityText(KULO_IDENTITY_TEMPLATES["relationship.md"]),
+    normalizeIdentityText(KULO_IDENTITY_TEMPLATES_ZH["relationship.md"]),
+  ]),
+  "proactive-preferences.md": new Set<string>([
+    normalizeIdentityText(KULO_IDENTITY_TEMPLATES["proactive-preferences.md"]),
+    normalizeIdentityText(KULO_IDENTITY_TEMPLATES_ZH["proactive-preferences.md"]),
+  ]),
+};
 
 /**
- * Returns true when an identity/relationship document carries no user-authored substance
- * (empty/whitespace-only text, or an unmodified default `relationship.md` template in ZH or EN)
+ * Returns true when an identity/relationship/preference document carries no user-authored substance
+ * (empty/whitespace-only text, or an unmodified default `relationship.md` / `proactive-preferences.md` template)
  * and should therefore be suppressed from prompt injection while remaining readable/editable in UI.
  */
 export function isUneditedIdentityPlaceholder(file: IdentityFile | string, text: string): boolean {
   const normalized = normalizeIdentityText(text);
   if (!normalized) return true;
-  return file === "relationship.md" && UNEDITED_RELATIONSHIP_PLACEHOLDERS.has(normalized);
+  return UNEDITED_PLACEHOLDERS[file]?.has(normalized) ?? false;
 }
