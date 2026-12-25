@@ -33,7 +33,8 @@ import {
   buildProactivePreferencesIdempotencyKeys, bumpProactivePreferencesRevisionInDoc,
   canCallerControlCheckBackInDocs, claimCheckBackInDoc, cloneContinuity as clone,
   completeCheckBackInDoc, controlCheckBackInDoc, createGoalInDoc, ensureWorkContinuityState,
-  invalidateClaimedCheckBackInDoc, isCommitmentOwed, notifyCheckBackScheduleChanged,
+  invalidateClaimedCheckBackInDoc, isCommitmentOwed, isCompleteProactivePreferencesReceipt,
+  notifyCheckBackScheduleChanged,
   recordDecisionBasisInDoc, recordWorkCommitmentInDoc, recoverCheckBacksInDoc,
   reqContinuityText as reqText, rescheduleCheckBackInDoc, reviewDecisionBasisInDoc,
   scheduleCheckBackInDoc, updateGoalStatusInDoc, verifyClaimedCheckBackBeforeDispatchInDocs,
@@ -317,7 +318,13 @@ export async function mutateProactivePreferencesWithRevision(
       }
       const existingReceipt = snap?.proactivePreferencesReceipts?.[idempKey]
         ?? (cmdKey ? snap?.proactivePreferencesReceipts?.[cmdKey] : undefined);
-      if (existingReceipt) {
+      if (existingReceipt !== undefined) {
+        if (!isCompleteProactivePreferencesReceipt(existingReceipt)) {
+          throw new IdentityFilesError(
+            409, "identityConflict",
+            "历史幂等记录缺少原始完整保存回执，禁止拼接当前磁盘版本，请重新读取主动提醒偏好后再提交。",
+          );
+        }
         return {
           shortCircuit: clone({
             ...existingReceipt,
@@ -327,15 +334,10 @@ export async function mutateProactivePreferencesWithRevision(
       }
       const existingRev = snap?.proactivePreferencesCommands?.[idempKey] ?? (cmdKey ? snap?.proactivePreferencesCommands?.[cmdKey] : undefined);
       if (existingRev !== undefined) {
-        return {
-          shortCircuit: {
-            file: PROACTIVE_PREFERENCES_FILE,
-            version: { ...info.currentVersion, preferencesRevision: existingRev },
-            backupId: info.lastBackupId,
-            unchanged: true, proactivePreferencesRevision: existingRev,
-            metadata: { operation: act === "rollback" ? "rollback" as const : "save" as const, summary: input.summary, savedAt: new Date().toISOString(), restoredMissing: !info.exists },
-          },
-        };
+        throw new IdentityFilesError(
+          409, "identityConflict",
+          "历史幂等记录仅存修订号而缺失原始完整回执（sha256/backupId），禁止使用当前磁盘状态伪造历史回执，请重新读取后再保存。",
+        );
       }
       if (authRev > 0 ? expRev !== authRev : (expRev !== undefined && expRev !== 0)) {
         throw new IdentityFilesError(409, "identityConflict", "主动提醒偏好版本已发生变更（ABA 冲突），请重新读取后再保存。");

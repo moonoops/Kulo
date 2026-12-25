@@ -25,6 +25,7 @@ export interface GoalRecord {
   checkpoints: ReadonlyArray<GoalCheckpoint>; status: GoalStatus;
   revision: number; generation: number; authEpoch: string; consecutiveNoProgress: number;
   lastGrantRevision?: number; lastGrantUpdatedAt?: number;
+  backupFrozen?: boolean; backupFreezeReason?: string;
   createdAt: number; updatedAt: number;
 }
 
@@ -64,13 +65,15 @@ export interface CheckBackRecord {
   dueAt: number; stopCondition: string; deliveryTarget: string;
   status: CheckBackStatus; claimedBy?: CheckBackClaimant; claimedAt?: number;
   pendingExecution?: CheckBackPendingExecution; lastOutcome?: string;
+  backupFrozen?: boolean; backupFreezeReason?: string;
   archived?: boolean; pauseReason?: string; pausedUntil?: number; createdAt: number; updatedAt: number;
 }
 
 export type ProactivePreferencesSavedReceipt = P.IdentitySaved & { proactivePreferencesRevision: number };
 
 export interface WorkContinuityDurableState {
-  revision: number; checkBackSeq?: number; proactivePreferencesRevision?: number;
+  revision: number; mutationEpoch?: number; checkBackSeq?: number; proactivePreferencesRevision?: number;
+  backupRestoreFrozen?: boolean; backupFreezeReason?: string;
   proactivePreferencesSnapshot?: string; proactivePreferencesCommands?: Record<string, number>;
   proactivePreferencesCommandDigests?: Record<string, string>;
   proactivePreferencesReceipts?: Record<string, ProactivePreferencesSavedReceipt>;
@@ -119,6 +122,7 @@ export interface AuthorizedAgendaView {
 export interface QueryAuthorizedAgendaOptions { now?: number; includeCompleted?: boolean; projectId?: string | null }
 
 export const MAX_CHECKPOINTS_PER_GOAL = 32, MAX_CHECKPOINT_SUMMARY_CHARS = 1_000, MAX_TERMINAL_RECORDS = 160;
+export const CONTINUITY_BACKUP_RESTORE_PAUSE_REASON = "检测到旧备份恢复，已冻结历史自动任务，请重新确认授权" as const;
 const BARE_HOST_PATH_RE = /(?:^|[\s"'`(])(?:file:\/\/|\/(?:Users|home|private|var|tmp|etc|opt|srv)\/[^\s"'`)]+|[A-Za-z]:\\[^\s"'`)]+)/i;
 const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -181,6 +185,52 @@ export function buildProactivePreferencesIdempotencyKeys(input: {
   const cleanCmd = input.commandId?.trim();
   const cmdKey = cleanCmd ? `cmd:${input.userEntryId}:${cleanCmd}` : undefined;
   return { opDigest, idempKey, cmdKey };
+}
+
+export function isCompleteProactivePreferencesReceipt(raw: unknown): raw is ProactivePreferencesSavedReceipt {
+  if (!raw || typeof raw !== "object") return false;
+  const r = raw as Partial<ProactivePreferencesSavedReceipt>;
+  const ver = r.version as Partial<P.IdentityVersion> | undefined;
+  const meta = r.metadata as Partial<P.IdentitySaved["metadata"]> | undefined;
+  return r.file === "proactive-preferences.md"
+    && Boolean(ver && typeof ver.directoryRevision === "number" && Number.isFinite(ver.directoryRevision)
+      && (ver.sha256 === null || (typeof ver.sha256 === "string" && ver.sha256.length > 0)))
+    && (r.backupId === null || typeof r.backupId === "string")
+    && typeof r.unchanged === "boolean"
+    && typeof r.proactivePreferencesRevision === "number" && Number.isFinite(r.proactivePreferencesRevision)
+    && Boolean(meta && (meta.operation === "save" || meta.operation === "rollback")
+      && typeof meta.savedAt === "string" && meta.savedAt.length > 0);
+}
+
+function hasAnyPerRecordBackupFreeze(doc: Readonly<WorkContinuityDurableState>): boolean {
+  return Object.values(doc.goals).some((x) => Boolean(x?.backupFrozen))
+    || Object.values(doc.checkBacks).some((x) => Boolean(x?.backupFrozen || x?.pauseReason === CONTINUITY_BACKUP_RESTORE_PAUSE_REASON));
+}
+
+export function isGoalBackupFrozen(
+  doc: Readonly<WorkContinuityDurableState>,
+  goal?: Readonly<GoalRecord>,
+): boolean {
+  if (goal?.backupFrozen) return true;
+  if (!doc.backupRestoreFrozen) return false;
+  if (!hasAnyPerRecordBackupFreeze(doc)) return true;
+  return !goal || goal.status === "paused";
+}
+
+export function isCheckBackBackupFrozen(
+  doc: Readonly<WorkContinuityDurableState>,
+  cb: Readonly<CheckBackRecord>,
+  parentGoal?: Readonly<GoalRecord>,
+): boolean {
+  const g = parentGoal ?? doc.goals[cb.goalId];
+  if (cb.backupFrozen || g?.backupFrozen || cb.pauseReason === CONTINUITY_BACKUP_RESTORE_PAUSE_REASON) return true;
+  if (!doc.backupRestoreFrozen) return false;
+  if (!hasAnyPerRecordBackupFreeze(doc)) return true;
+  return !g || g.status === "paused";
+}
+
+export function assertNotBackupRestoreFrozen(frozen: boolean): void {
+  if (frozen) throw new KuloHttpError(409, "backup_restore_frozen", CONTINUITY_BACKUP_RESTORE_PAUSE_REASON);
 }
 
 export function purgePendingWakesForCheckBackInMap(

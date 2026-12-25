@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { AssistantDoc, isAssistantAppActive, isHealthAppId } from "./assistant-state.js";
+import { AssistantDoc, isAssistantAppActive, isHealthAppId, type AssistantDurableState } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { evaluateProactivePreferencesText, IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, readIdentityContext, type KuloIdentityFiles } from "./identity-files.js";
@@ -14,7 +14,8 @@ import { forgottenForScope, PersonalityDoc, type ForgottenTermEntry } from "./pe
 import { classifyProactiveTrack, computeProactiveAuthEpoch, enqueuePrivateAttachNextInTx, ProactiveDeliveryDoc, settleProactiveDeliveryInTx, type BackstageReviewOutcome, type HandoffDisposition, type ProactiveDeliveryStatus, type ProactiveDeliveryTrack } from "./proactive-delivery.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { agentSelection } from "./specialist-models.js";
-import { KuloStateDoc } from "./state.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { SubconsciousTendingDoc, type SubconsciousRuntimeMode } from "./subconscious-tending.js";
 import { ensureWorkContinuityState, isCommitmentOwed, preserveCommitmentsOwedInDoc, resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS } from "./zero-tool-thinking.js";
 
@@ -25,18 +26,32 @@ const HEALTH_CATEGORY_SET = new Set<string>(P.APPLE_HEALTH_CATEGORIES);
 
 export type BackstageSignalCoverage = "complete" | "partial" | "unavailable";
 export type TerminalBackstageOutcome = Exclude<BackstageReviewOutcome, "pending" | "needs_evidence">;
+export type BackstageReviewTaskStatus = "in_flight" | "retry_pending" | "settled";
+export interface BackstageReviewTaskRecord {
+  candidateKey: string; fingerprint: string; track: ProactiveDeliveryTrack; status: BackstageReviewTaskStatus;
+  wakeId?: string; topicId: string; conversationId: number; goalId?: string; deliveryRecordKey?: string;
+  lastOutcome?: TerminalBackstageOutcome; lastDisposition?: HandoffDisposition; outcomeReason?: string;
+  retryable: boolean; attempts: number; updatedAt: number;
+}
 export interface BackstageSubscriptionGrant { consent?: "granted" | "declined"; bindingKey?: string; providerId?: string; modelId?: string; clientId?: string; revision: number; updatedAt: number }
 export interface BackstageDailyUsageBucket {
   dayKey: string; unrequestedCalls: number; requestedCalls: number; llmCalls: number; meteredInputTokens: number; meteredOutputTokens: number;
   meteredThinkingHeadroomTokens: number; meteredTotalTokens: number; subscriptionCalls: number; unknownUsageCalls: number; zeroDeltaSkips: number; updatedAt: number;
 }
-export interface BackstageBudgetDurableState { revision: number; dailyCapUnrequested: number; subscriptionGrant?: BackstageSubscriptionGrant; buckets: Record<string, BackstageDailyUsageBucket>; lastInputFingerprints: Record<string, string> }
+export interface BackstageBudgetDurableState {
+  revision: number; dailyCapUnrequested: number; subscriptionGrant?: BackstageSubscriptionGrant;
+  buckets: Record<string, BackstageDailyUsageBucket>; lastInputFingerprints: Record<string, string>;
+  reviewTasks?: Record<string, BackstageReviewTaskRecord>;
+}
 export const BackstageBudgetDoc = defineDoc<BackstageBudgetDurableState & JsonObject>({
   kind: "kulo.backstage_budget", version: 1, scope: "session", checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 16,
-  initial: () => ({ revision: 0, dailyCapUnrequested: DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, buckets: {}, lastInputFingerprints: {} }) as unknown as BackstageBudgetDurableState & JsonObject,
+  initial: () => ({ revision: 0, dailyCapUnrequested: DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, buckets: {}, lastInputFingerprints: {}, reviewTasks: {} }) as unknown as BackstageBudgetDurableState & JsonObject,
 });
 
-export interface BackstageEvidenceItem { id?: string; sourceApp?: string; sourceLabel?: string; category?: string; sender?: string; summary: string; occurredAt?: number; isPrivateHealth?: boolean }
+export interface BackstageEvidenceItem {
+  id?: string; title?: string; sourceApp?: string; accountId?: string; scope?: string; authEpoch?: string;
+  sourceLabel?: string; category?: string; sender?: string; summary: string; occurredAt?: number; isPrivateHealth?: boolean;
+}
 export interface BackstageEvidenceQuery { query: string; scope?: string; sourceApps?: string[]; limit?: number }
 export interface BackstageAuthorizedEvidenceRequest { query: BackstageEvidenceQuery; topicId: string; conversationId: number; projectId: string | null; sourceApp: string; authEpoch: string; maxItems: number; maxChars: number }
 export interface BackstageAuthorizedEvidenceResult { authorized: boolean; reason?: string; items?: ReadonlyArray<BackstageEvidenceItem>; signalCoverage?: BackstageSignalCoverage }
@@ -53,11 +68,13 @@ export interface BackstageReviewInput {
   track?: ProactiveDeliveryTrack; requested?: boolean; isCritical?: boolean; kind?: string; sourceApp?: string; sourceLabel?: string;
   title: string; summary: string; events?: ReadonlyArray<BackstageEvidenceItem>; matchedRules?: ReadonlyArray<P.AssistantWatchRule>;
   signalCoverage?: BackstageSignalCoverage; hasEffectiveDelta?: boolean; inputFingerprint?: string; skipIfUnchanged?: boolean;
-  preExistingOwed?: boolean; deliveryRecordKey?: string; requireConnectorActive?: boolean; dailyCapUnrequested?: number; maxTokens?: number; now?: number; signal?: AbortSignal;
+  preExistingOwed?: boolean; deliveryRecordKey?: string; requireConnectorActive?: boolean; dailyCapUnrequested?: number; maxTokens?: number;
+  occurredAt?: number; now?: number; signal?: AbortSignal;
 }
 export interface BackstageReviewResult {
   outcome: TerminalBackstageOutcome; reviewOutcome: TerminalBackstageOutcome; disposition: HandoffDisposition; deliveryStatus: ProactiveDeliveryStatus;
-  draftText?: string; whyEvidence: string; whyDelivery: string; outcomeReason?: string; errorCode?: string; llmCalls: number; usedEvidencePass: boolean; discardedStaleResult?: boolean;
+  draftText?: string; whyEvidence: string; whyDelivery: string; outcomeReason?: string; errorCode?: string; retryable?: boolean;
+  llmCalls: number; usedEvidencePass: boolean; discardedStaleResult?: boolean;
 }
 export interface BackstageVoiceContext { agentName: string; userName?: string; language: P.KuloLanguage; identityAgreement: string; relationship: string; proactivePreferences: string; forgottenTerms: ForgottenTermEntry[] }
 export interface BackstageWakeBridgeInput extends Omit<BackstageReviewInput, "candidateKey"> { wakeKind?: "assistant_wake" | "main_checkin" | "check_back" | "decision_revision"; candidateKey?: string }
@@ -69,6 +86,35 @@ export function ensureBackstageBudgetState(doc: BackstageBudgetDurableState): vo
   doc.dailyCapUnrequested = Math.max(0, Math.min(DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, Math.trunc(raw)));
   if (!isRecord(doc.buckets)) doc.buckets = {};
   if (!isRecord(doc.lastInputFingerprints)) doc.lastInputFingerprints = {};
+  if (!isRecord(doc.reviewTasks)) doc.reviewTasks = {};
+}
+function recordDigestedFingerprintInDoc(doc: BackstageBudgetDurableState, candKey: string, fingerprint: string): void {
+  ensureBackstageBudgetState(doc);
+  doc.lastInputFingerprints[candKey] = fingerprint;
+  const fpKeys = Object.keys(doc.lastInputFingerprints);
+  if (fpKeys.length > MAX_FINGERPRINTS) delete doc.lastInputFingerprints[fpKeys[0]!];
+}
+function upsertReviewTaskInDoc(doc: BackstageBudgetDurableState, rec: BackstageReviewTaskRecord): void {
+  ensureBackstageBudgetState(doc);
+  doc.reviewTasks![rec.candidateKey] = rec;
+  const all = Object.values(doc.reviewTasks!);
+  if (all.length > MAX_FINGERPRINTS) {
+    all.filter((t) => t.status === "settled").sort((a, b) => a.updatedAt - b.updatedAt)
+      .slice(0, Math.max(0, all.length - MAX_FINGERPRINTS)).forEach((t) => delete doc.reviewTasks![t.candidateKey]);
+  }
+}
+export async function settleBackstageReviewTaskInTx(
+  tx: Tx, opts: { candidateKey: string; fingerprint?: string; publicationRef?: string; now?: number },
+): Promise<boolean> {
+  const doc = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(doc);
+  const cur = doc.reviewTasks?.[opts.candidateKey];
+  const fp = opts.fingerprint?.trim() || cur?.fingerprint;
+  if (!cur && !fp) return false;
+  const now = opts.now ?? Date.now();
+  if (cur) Object.assign(cur, { status: "settled" as const, retryable: false, outcomeReason: opts.publicationRef ? "published" : cur.outcomeReason, updatedAt: now });
+  if (fp) recordDigestedFingerprintInDoc(doc, opts.candidateKey, fp);
+  doc.revision++;
+  return true;
 }
 export function formatBackstageDayKey(nowMs: number, timezone?: string): string {
   try {
@@ -102,6 +148,10 @@ export async function grantBackstageSubscriptionInTx(tx: Tx, opts: { consent: "g
   budget.subscriptionGrant = granted; budget.revision++; return granted;
 }
 
+export const revokeBackstageSubscriptionInTx = (
+  tx: Tx, opts?: { roleId?: "kulo" | "orchestrator"; now?: number },
+): Promise<BackstageSubscriptionGrant> => grantBackstageSubscriptionInTx(tx, { consent: "declined", roleId: opts?.roleId, now: opts?.now });
+
 export function verifyBackstageSubscriptionGrant(opts: {
   mainBrain: P.MainBrainConfig; externalClients: Readonly<Record<string, P.ExternalClientConnection>> | undefined;
   grant: Pick<BackstageSubscriptionGrant, "consent" | "bindingKey" | "providerId" | "modelId" | "clientId"> | undefined;
@@ -120,31 +170,166 @@ export function verifyBackstageSubscriptionGrant(opts: {
   return liveKey;
 }
 
-export function isPrivateHealthEvidence(item: { sourceApp?: string; sourceLabel?: string; category?: string; summary?: string; isPrivateHealth?: boolean }): boolean {
+interface BackstageAuthInspection {
+  authorized: boolean;
+  errorCode?: string;
+  message?: string;
+  mainBrain?: P.MainBrainConfig;
+  subscriptionKey?: string;
+  defaultProvider?: string;
+  defaultModel?: string;
+  thinkingLevel?: P.ThinkingEffort;
+}
+
+async function inspectBackstageInferenceAuthorization(
+  host: BackstageReviewHost,
+  budgetDoc?: Readonly<BackstageBudgetDurableState>,
+  tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>,
+): Promise<BackstageAuthInspection> {
+  const [stateSnap, settingsSnap, liveBudget, liveTending, asstSnap, ambientStatus] = await Promise.all([
+    host.harness.snapshot(KuloStateDoc, BG),
+    host.harness.snapshot(KuloSettingsDoc, BG),
+    budgetDoc !== undefined ? Promise.resolve(budgetDoc) : host.harness.snapshot(BackstageBudgetDoc, BG),
+    tendingDoc !== undefined ? Promise.resolve(tendingDoc) : host.harness.snapshot(SubconsciousTendingDoc, BG),
+    host.harness.snapshot(AssistantDoc, BG),
+    typeof host.ambient.status === "function" ? host.ambient.status().catch(() => undefined) : Promise.resolve(undefined),
+  ]);
+  const choice = stateSnap && settingsSnap ? agentSelection(stateSnap, settingsSnap, "kulo") : undefined;
+  const mb = choice?.mainBrain;
+  if (mb) {
+    const persistedSub = host.subscriptionGrant ?? liveBudget?.subscriptionGrant ?? (
+      asstSnap?.backgroundModel.mode === "kulo-provider" && asstSnap.backgroundModel.providerId === mb.provider ? asstSnap.backgroundModel : undefined
+    );
+    try {
+      const subscriptionKey = verifyBackstageSubscriptionGrant({
+        mainBrain: mb, externalClients: settingsSnap?.externalClients, grant: persistedSub, ambient: host.ambient,
+      });
+      return { authorized: true, mainBrain: mb, subscriptionKey };
+    } catch (err) {
+      const code = asRecord(err)?.code;
+      return {
+        authorized: false,
+        errorCode: typeof code === "string" ? code : "backstage_model_ungranted",
+        message: err instanceof Error ? err.message : "幕后订阅推理未获显式授权",
+      };
+    }
+  }
+  if (!choice?.defaultModel) {
+    return { authorized: false, errorCode: "assistant_model_unavailable", message: "未配置可用的模型" };
+  }
+  const providerId = choice.defaultProvider?.trim() || host.defaultProviderId || "kulo-gateway";
+  if (typeof host.ambient.requireDirect === "function") {
+    try { await host.ambient.requireDirect(providerId, choice.defaultModel); }
+    catch (err) {
+      const code = asRecord(err)?.code;
+      return { authorized: false, errorCode: typeof code === "string" ? code : "assistant_model_unavailable", message: err instanceof Error ? err.message : "模型不可用" };
+    }
+  }
+  const ambientReady = Boolean(ambientStatus && ambientStatus.mode !== "off" && ambientStatus.running && !ambientStatus.error);
+  const explicitGrant = (host.subscriptionGrant ?? liveBudget?.subscriptionGrant)?.consent === "granted";
+  const activeRuntime = liveTending?.mode === "active";
+  if (!ambientReady && !explicitGrant && !activeRuntime) {
+    return { authorized: false, errorCode: "backstage_model_ungranted", message: "后台模型已关闭且未授予幕后推理权限" };
+  }
+  return {
+    authorized: true,
+    defaultProvider: providerId,
+    defaultModel: choice.defaultModel,
+    thinkingLevel: choice.thinkingLevel,
+  };
+}
+
+export async function isBackstageInferenceAuthorized(
+  host: BackstageReviewHost,
+  budgetDoc?: Readonly<BackstageBudgetDurableState>,
+  tendingDoc?: Readonly<{ mode?: SubconsciousRuntimeMode }>,
+): Promise<boolean> {
+  return (await inspectBackstageInferenceAuthorization(host, budgetDoc, tendingDoc)).authorized;
+}
+
+export function isPrivateHealthEvidence(item: { title?: string; sourceApp?: string; sourceLabel?: string; category?: string; sender?: string; summary?: string; isPrivateHealth?: boolean }): boolean {
   if (item.isPrivateHealth === true || (item.sourceApp && isHealthAppId(item.sourceApp)) || (item.sourceLabel && isHealthAppId(item.sourceLabel))) return true;
   if (item.category && HEALTH_CATEGORY_SET.has(item.category)) return true;
-  return Boolean(item.summary && /\bapple[\s_-]?health\b|privateHealth|心率变异性|静息心率明细/i.test(item.summary));
+  const combined = `${item.title ?? ""}\n${item.summary ?? ""}`;
+  return Boolean(combined.trim() && /\bapple[\s_-]?health\b|privateHealth|心率变异性|静息心率明细/i.test(combined));
 }
 
 const scrubText = (raw: string, redact: (s: string) => string, max: number): string =>
   P.redactSecrets(P.redactSensitiveText(redact(raw))).replace(/\0+/g, "").trim().slice(0, max);
 
+const isExternalEvidenceSource = (src: string | undefined): boolean => {
+  const low = src?.trim().toLowerCase() ?? "";
+  return Boolean(low && low !== "assistant" && !low.startsWith("kulo:"));
+};
+
+function resolveEvidenceSourceApp(sourceApp?: string, accountId?: string): string {
+  const s = sourceApp?.trim() ?? "";
+  if (!s) return "";
+  if (accountId?.trim() && !s.includes(":") && s.toLowerCase() === "lark") return `lark:${accountId.trim()}`;
+  return s;
+}
+
+function hasForgottenHitInEvidence(
+  item: Pick<BackstageEvidenceItem, "title" | "summary" | "sender" | "sourceLabel">,
+  terms: readonly ForgottenTermEntry[] | undefined,
+): boolean {
+  if (!terms?.length) return false;
+  return [item.title, item.summary, item.sender, item.sourceLabel].some((f) => Boolean(f && findMatchingForgottenTerm(f, terms)));
+}
+
+function isEvidenceScopeAllowed(itemScope: string | undefined, topicId: string, projectId?: string | null): boolean {
+  const clean = itemScope?.trim();
+  if (!clean) return true;
+  const expected = projectId ? `project:${projectId}` : `topic:${topicId}`;
+  return clean === expected || clean === topicId || (projectId !== null && projectId !== undefined && clean === projectId);
+}
+
+function isEvidenceItemSourceLive(
+  item: Pick<BackstageEvidenceItem, "sourceApp" | "accountId" | "scope" | "authEpoch">,
+  opts: { asstDoc?: Readonly<AssistantDurableState>; stateDoc?: Readonly<KuloDurableState>; topicId: string; projectId?: string | null; requireActive?: boolean; hostConnMap?: ReadonlyMap<string, boolean> },
+): boolean {
+  if (!isEvidenceScopeAllowed(item.scope, opts.topicId, opts.projectId)) return false;
+  const effSrc = resolveEvidenceSourceApp(item.sourceApp, item.accountId);
+  if (!isExternalEvidenceSource(effSrc)) return true;
+  if (opts.hostConnMap?.get(effSrc) === false) return false;
+  const base = effSrc.includes(":") ? effSrc.split(":")[0]! : effSrc;
+  if (opts.asstDoc?.mutedApps?.includes(effSrc) || opts.asstDoc?.mutedApps?.includes(base)
+      || (item.sourceApp?.trim() && opts.asstDoc?.mutedApps?.includes(item.sourceApp.trim()))) {
+    return false;
+  }
+  if (opts.requireActive && !isAssistantAppActive(opts.asstDoc, effSrc)) return false;
+  if (item.authEpoch && computeProactiveAuthEpoch(opts.asstDoc, opts.stateDoc, opts.topicId, effSrc) !== item.authEpoch) {
+    return false;
+  }
+  return true;
+}
+
 export function sanitizeBackstageEvidenceItems(
-  items: ReadonlyArray<BackstageEvidenceItem> | undefined, redact: (s: string) => string, maxItems = MAX_EVIDENCE_ITEMS, maxChars = MAX_EVIDENCE_CHARS,
+  items: ReadonlyArray<BackstageEvidenceItem> | undefined, redact: (s: string) => string,
+  maxItems = MAX_EVIDENCE_ITEMS, maxChars = MAX_EVIDENCE_CHARS,
+  forgottenTerms?: readonly ForgottenTermEntry[],
 ): BackstageEvidenceItem[] {
   if (!items?.length) return [];
   const out: BackstageEvidenceItem[] = [];
   let used = 0;
   for (const item of items) {
     if (out.length >= maxItems || used >= maxChars) break;
-    if (!item || isPrivateHealthEvidence(item)) continue;
+    if (!item || isPrivateHealthEvidence(item) || hasForgottenHitInEvidence(item, forgottenTerms)) continue;
     const summary = scrubText(item.summary ?? "", redact, Math.min(800, maxChars - used));
     if (!summary) continue;
     used += summary.length;
+    const effSrc = resolveEvidenceSourceApp(item.sourceApp, item.accountId);
     out.push(compact({
-      id: item.id ? scrubText(item.id, redact, 80) : undefined, sourceApp: item.sourceApp ? scrubText(item.sourceApp, redact, 80) : undefined,
-      sourceLabel: item.sourceLabel ? scrubText(item.sourceLabel, redact, 80) : undefined, category: item.category ? scrubText(item.category, redact, 64) : undefined,
-      sender: item.sender ? scrubText(item.sender, redact, 80) : undefined, summary, occurredAt: item.occurredAt,
+      id: item.id ? scrubText(item.id, redact, 80) : undefined,
+      title: item.title ? scrubText(item.title, redact, 160) : undefined,
+      sourceApp: effSrc ? scrubText(effSrc, redact, 80) : undefined,
+      accountId: item.accountId ? scrubText(item.accountId, redact, 64) : undefined,
+      scope: item.scope ? scrubText(item.scope, redact, 120) : undefined,
+      authEpoch: item.authEpoch ? item.authEpoch.trim().slice(0, 128) : undefined,
+      sourceLabel: item.sourceLabel ? scrubText(item.sourceLabel, redact, 80) : undefined,
+      category: item.category ? scrubText(item.category, redact, 64) : undefined,
+      sender: item.sender ? scrubText(item.sender, redact, 80) : undefined,
+      summary, occurredAt: item.occurredAt,
     }));
   }
   return out;
@@ -280,7 +465,7 @@ function parseBackstageVerdict(rawText: string, opts: { allowEvidencePass: boole
 }
 
 function classifyInferenceError(err: unknown, foregroundBusy: boolean): { outcome: "failed" | "uncertain"; reason: string; errorCode?: string } {
-  if (foregroundBusy) return { outcome: "uncertain", reason: "foreground_preempted" };
+  if (foregroundBusy) return { outcome: "uncertain", reason: "foreground_busy_preempted" };
   const rec = asRecord(err), code = typeof rec?.code === "string" ? rec.code : undefined, status = typeof rec?.status === "number" ? rec.status : undefined;
   const msg = err instanceof Error ? err.message : String(err ?? "");
   if (status === 429 || /429|quota|rate[_\s-]?limit|exhausted|insufficient_quota/i.test(msg)) return compact({ outcome: "failed" as const, reason: "quota_exhausted", errorCode: code });
@@ -293,8 +478,10 @@ function classifyInferenceError(err: unknown, foregroundBusy: boolean): { outcom
 }
 
 export async function runBackstageReview(host: BackstageReviewHost, input: BackstageReviewInput): Promise<BackstageReviewResult> {
-  const redact = host.redact ?? ((s: string) => s), now = () => input.now ?? host.now?.() ?? Date.now();
+  const redact = host.redact ?? ((s: string) => s), evalNow = () => host.now?.() ?? Date.now();
+  const occurredAt = input.occurredAt ?? input.now;
   const topicId = input.topicId?.trim() || "root", sourceApp = input.sourceApp?.trim() || "";
+  const expectedScope = input.projectId ? `project:${input.projectId}` : `topic:${topicId}`;
   const track = input.track ?? classifyProactiveTrack({ matchedRuleCount: input.matchedRules?.length ?? 0, isCritical: input.isCritical, requested: input.requested });
   const baseOwed: ProactiveDeliveryStatus = input.preExistingOwed || track === "requested" ? "owed" : "none";
   let llmCalls = 0, usedEvidencePass = false;
@@ -302,79 +489,137 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     whyEvidence: string, whyDelivery: string, extra?: Partial<BackstageReviewResult>): BackstageReviewResult =>
     compact({ outcome, reviewOutcome: outcome, disposition, deliveryStatus, whyEvidence, whyDelivery, llmCalls, usedEvidencePass, ...extra });
 
-  if (isPrivateHealthEvidence({ sourceApp, sourceLabel: input.sourceLabel, summary: `${input.title}\n${input.summary}` })) {
-    return fin("blocked", "record", baseOwed, "private_health_excluded", "Apple Health 明细禁止进入幕后短推理与草稿", { outcomeReason: "private_health_excluded" });
+  if (isPrivateHealthEvidence({ sourceApp, sourceLabel: input.sourceLabel, title: input.title, summary: input.summary })) {
+    return fin("blocked", "record", baseOwed, "private_health_excluded", "Apple Health 明细禁止进入幕后短推理与草稿", { outcomeReason: "private_health_excluded", retryable: false });
   }
   const authSpec = { topicId, conversationId: input.conversationId, sourceApp, goalId: input.goalId, requireConnectorActive: input.requireConnectorActive };
   const stage1 = await captureAuthoritySnapshot(host, authSpec);
-  if (!stage1.ok) return fin("cancelled", "record", "none", "authority_revoked", `发起前撤权或目标取消 (${stage1.reason})`, { outcomeReason: stage1.reason });
+  if (!stage1.ok) return fin("cancelled", "record", "none", "authority_revoked", `发起前撤权或目标取消 (${stage1.reason})`, { outcomeReason: stage1.reason, retryable: false });
 
-  const cleanEvents = sanitizeBackstageEvidenceItems(input.events, redact);
+  const [budgetSnap0, tendingSnap0, personalSnap0, asstSnap0, stateSnap0, deliverySnap0] = await Promise.all([
+    host.harness.snapshot(BackstageBudgetDoc, BG), host.harness.snapshot(SubconsciousTendingDoc, BG),
+    host.harness.snapshot(PersonalityDoc, BG), host.harness.snapshot(AssistantDoc, BG),
+    host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(ProactiveDeliveryDoc, BG),
+  ]);
+  const initialTerms = forgottenForScope(personalSnap0, input.projectId, "relationship");
+  const rawBoundEvents = (input.events ?? []).filter((ev) => isEvidenceItemSourceLive(ev, { asstDoc: asstSnap0, stateDoc: stateSnap0, topicId, projectId: input.projectId, requireActive: false }))
+    .map((ev) => {
+      const effSrc = resolveEvidenceSourceApp(ev.sourceApp, ev.accountId);
+      return compact({
+        ...ev, sourceApp: effSrc || undefined, scope: ev.scope ?? expectedScope,
+        authEpoch: ev.authEpoch ?? (isExternalEvidenceSource(effSrc) ? computeProactiveAuthEpoch(asstSnap0, stateSnap0, topicId, effSrc) : undefined),
+      });
+    });
+  const cleanEvents = sanitizeBackstageEvidenceItems(rawBoundEvents, redact, MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_CHARS, initialTerms);
   const fingerprint = input.inputFingerprint?.trim() || createHash("sha256").update(
     JSON.stringify([input.title, input.summary, input.signalCoverage ?? "complete", cleanEvents.map((e) => [e.id, e.sourceApp, e.summary, e.occurredAt])]),
   ).digest("hex").slice(0, 32);
   const candKey = input.candidateKey?.trim() || `${topicId}:${sourceApp || "general"}:${input.goalId ?? input.wakeId ?? input.title.slice(0, 40)}`;
-  const dayKey = formatBackstageDayKey(now(), host.timezone?.());
+  const dayKey = formatBackstageDayKey(evalNow(), host.timezone?.());
   const markZeroSkip = () => host.harness.commit(async (tx) => {
-    const b = await tx.doc(BackstageBudgetDoc); getOrCreateDailyBucket(b, dayKey, now()).zeroDeltaSkips++; b.revision++;
+    const b = await tx.doc(BackstageBudgetDoc); getOrCreateDailyBucket(b, dayKey, evalNow()).zeroDeltaSkips++; b.revision++;
   }, BG);
 
   if (input.hasEffectiveDelta === false) {
     await markZeroSkip();
-    return fin("silent_decided", "record", baseOwed, "no_effective_delta", "无有效增量，零模型调用静默跳过", { outcomeReason: "no_effective_delta" });
-  }
-  if (input.signal?.aborted || (await host.isForegroundBusy?.())) {
-    const reason = input.signal?.aborted ? "aborted" : "foreground_preempted";
-    return fin("uncertain", "record", baseOwed === "owed" ? "owed" : "uncertain", "foreground_preempted", "前台繁忙或信号抢占", { outcomeReason: reason });
+    return fin("silent_decided", "record", baseOwed, "no_effective_delta", "无有效增量，零模型调用静默跳过", { outcomeReason: "no_effective_delta", retryable: false });
   }
 
-  const [stateSnap, settingsSnap, budgetSnap, asstSnap] = await Promise.all([
-    host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(KuloSettingsDoc, BG),
-    host.harness.snapshot(BackstageBudgetDoc, BG), host.harness.snapshot(AssistantDoc, BG),
-  ]);
-  if (input.skipIfUnchanged !== false && budgetSnap?.lastInputFingerprints?.[candKey] === fingerprint) {
-    await markZeroSkip();
-    return fin("silent_decided", "record", baseOwed, "unchanged_fingerprint", "输入指纹未变化，零模型调用跳过", { outcomeReason: "unchanged_fingerprint" });
-  }
-
-  const choice = stateSnap && settingsSnap ? agentSelection(stateSnap, settingsSnap, "kulo") : undefined, mb = choice?.mainBrain;
-  let subscriptionKey: string | undefined;
-  if (mb) {
-    const persistedSub = host.subscriptionGrant ?? budgetSnap?.subscriptionGrant ?? (
-      asstSnap?.backgroundModel.mode === "kulo-provider" && asstSnap.backgroundModel.providerId === mb.provider ? asstSnap.backgroundModel : undefined
+  let priorTask = budgetSnap0?.reviewTasks?.[candKey];
+  if (priorTask && priorTask.status !== "settled" && priorTask.lastOutcome === "publish_requested") {
+    const pubDone = Object.values(deliverySnap0?.records ?? {}).some((r) =>
+      r.deliveryStatus === "published" && Boolean(r.publicationRef) && (
+        (input.deliveryRecordKey && r.key === input.deliveryRecordKey)
+        || (priorTask?.deliveryRecordKey && r.key === priorTask.deliveryRecordKey)
+        || (input.wakeId && r.wakeId === input.wakeId)
+        || (priorTask?.wakeId && r.wakeId === priorTask.wakeId)
+      ),
     );
-    try {
-      subscriptionKey = verifyBackstageSubscriptionGrant({ mainBrain: mb, externalClients: settingsSnap?.externalClients, grant: persistedSub, ambient: host.ambient });
-    } catch (err) {
-      const code = asRecord(err)?.code;
-      if (code === "backstage_review_env_unsupported") throw err;
-      const reason = typeof code === "string" ? code : "subscription_consent_required";
-      return fin("blocked", "record", baseOwed, "subscription_gate_blocked", err instanceof Error ? err.message : "订阅底座未获显式授权", { outcomeReason: reason, errorCode: reason });
+    if (pubDone) {
+      await host.harness.commit((tx) => settleBackstageReviewTaskInTx(tx, { candidateKey: candKey, fingerprint: priorTask!.fingerprint, now: evalNow() }), BG);
+      priorTask = { ...priorTask, status: "settled", retryable: false };
     }
-  } else if (!choice?.defaultModel) {
-    return fin("blocked", "record", baseOwed, "main_model_unconfigured", "未配置可用的主脑模型", { outcomeReason: "assistant_model_unavailable", errorCode: "assistant_model_unavailable" });
   }
+
+  const canSkipDigested = input.skipIfUnchanged !== false
+    && (budgetSnap0?.lastInputFingerprints?.[candKey] === fingerprint || (priorTask?.status === "settled" && priorTask.fingerprint === fingerprint))
+    && priorTask?.status !== "retry_pending" && priorTask?.status !== "in_flight";
+  if (canSkipDigested) {
+    await markZeroSkip();
+    return fin("silent_decided", "record", baseOwed, "unchanged_fingerprint", "输入指纹未变化，零模型调用跳过", { outcomeReason: "unchanged_fingerprint", retryable: false });
+  }
+
+  const saveTask = (doc: BackstageBudgetDurableState, patch: {
+    status: BackstageReviewTaskStatus; retryable: boolean; conversationId?: number;
+    lastOutcome?: TerminalBackstageOutcome; lastDisposition?: HandoffDisposition; outcomeReason?: string;
+    attempts?: number; updatedAt: number;
+  }) => upsertReviewTaskInDoc(doc, compact({
+    candidateKey: candKey, fingerprint, track, status: patch.status,
+    wakeId: input.wakeId, topicId, conversationId: patch.conversationId ?? stage1.conversationId,
+    goalId: input.goalId, deliveryRecordKey: input.deliveryRecordKey,
+    lastOutcome: patch.lastOutcome, lastDisposition: patch.lastDisposition, outcomeReason: patch.outcomeReason,
+    retryable: patch.retryable, attempts: patch.attempts ?? doc.reviewTasks?.[candKey]?.attempts ?? 1, updatedAt: patch.updatedAt,
+  }) as BackstageReviewTaskRecord);
+
+  const persistRetryPending = async (outcome: "failed" | "uncertain", reason: string, refundUnrequestedSlot = false) => {
+    const st: ProactiveDeliveryStatus = baseOwed === "owed" ? "owed" : outcome, ts = evalNow();
+    await host.harness.commit(async (tx) => {
+      const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
+      if (refundUnrequestedSlot && track === "unrequested") {
+        const bk = getOrCreateDailyBucket(b, dayKey, ts);
+        bk.unrequestedCalls = Math.max(0, bk.unrequestedCalls - 1); bk.updatedAt = ts;
+      }
+      if (b.lastInputFingerprints[candKey] === fingerprint) delete b.lastInputFingerprints[candKey];
+      saveTask(b, { status: "retry_pending", lastOutcome: outcome, lastDisposition: "record", outcomeReason: reason, retryable: true, attempts: b.reviewTasks?.[candKey]?.attempts ?? 0, updatedAt: ts });
+      b.revision++;
+      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: outcome, disposition: "record", deliveryStatus: st, outcomeReason: reason, now: ts });
+    }, BG);
+    return st;
+  };
+
+  if (input.signal?.aborted || (await host.isForegroundBusy?.())) {
+    const reason = input.signal?.aborted ? "aborted" : "foreground_busy_preempted";
+    const st = await persistRetryPending("uncertain", reason, false);
+    return fin("uncertain", "record", st, "foreground_busy_preempted", "前台繁忙或信号抢占，保留待重试状态", { outcomeReason: reason, retryable: true });
+  }
+
+  const authCheck = await inspectBackstageInferenceAuthorization(host, budgetSnap0, tendingSnap0);
+  if (!authCheck.authorized) {
+    return fin("blocked", "record", baseOwed, "backstage_model_ungranted", authCheck.message ?? "后台模型未就绪或未获幕后推理授权", {
+      outcomeReason: "backstage_model_ungranted", errorCode: authCheck.errorCode ?? "backstage_model_ungranted", retryable: false,
+    });
+  }
+  const mb = authCheck.mainBrain, subscriptionKey = authCheck.subscriptionKey;
 
   const budgetAdmit = await host.harness.commit(async (tx) => {
     const doc = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(doc);
+    const ts = evalNow();
     const cap = input.dailyCapUnrequested !== undefined ? Math.max(0, Math.min(DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP, Math.trunc(input.dailyCapUnrequested))) : doc.dailyCapUnrequested;
-    const bucket = getOrCreateDailyBucket(doc, dayKey, now());
+    const bucket = getOrCreateDailyBucket(doc, dayKey, ts);
     if (track === "unrequested" && bucket.unrequestedCalls >= cap) return { allowed: false as const, cap };
     if (track === "unrequested") bucket.unrequestedCalls++; else bucket.requestedCalls++;
-    bucket.updatedAt = now(); doc.revision++;
+    saveTask(doc, { status: "in_flight", retryable: true, attempts: (doc.reviewTasks?.[candKey]?.attempts ?? 0) + 1, updatedAt: ts });
+    bucket.updatedAt = ts; doc.revision++;
     return { allowed: true as const, cap };
   }, BG);
-  if (!budgetAdmit.allowed) return fin("blocked", "record", baseOwed, "unrequested_daily_cap_reached", `今日自发幕后判断已达上限 (${budgetAdmit.cap}/${budgetAdmit.cap})`, { outcomeReason: "unrequested_daily_cap_reached" });
+  if (!budgetAdmit.allowed) {
+    return fin("blocked", "record", baseOwed, "unrequested_daily_cap_reached", `今日自发幕后判断已达上限 (${budgetAdmit.cap}/${budgetAdmit.cap})`, {
+      outcomeReason: "unrequested_daily_cap_reached", retryable: false,
+    });
+  }
 
-  const voice = await loadBackstageVoiceContext(host, input.projectId);
+  let voice = await loadBackstageVoiceContext(host, input.projectId);
   let signalCoverage: BackstageSignalCoverage = input.signalCoverage ?? "complete";
+  let verifiedSupplementary: BackstageEvidenceItem[] = [];
 
   const invokeOnce = async (allowEvidencePass: boolean, extraEvidence?: readonly BackstageEvidenceItem[]) => {
     if (input.signal?.aborted || (await host.isForegroundBusy?.())) throw Object.assign(new Error("Foreground preempted"), { name: "AbortError" });
+    const cleanTitle = scrubText(relationshipForModel(input.title, voice.forgottenTerms), redact, 240);
+    const cleanSummary = scrubText(relationshipForModel(input.summary, voice.forgottenTerms), redact, 1_600);
     const systemPrompt = buildBackstageSystemPrompt({ voice, signalCoverage, allowEvidencePass, track });
     const userPayload = JSON.stringify(compact({
-      wakeId: input.wakeId, topicId, goalId: input.goalId, track, signalCoverage,
-      title: scrubText(input.title, redact, 240), summary: scrubText(input.summary, redact, 1_600),
+      wakeId: input.wakeId, topicId, goalId: input.goalId, track, signalCoverage, occurredAt,
+      title: cleanTitle, summary: cleanSummary,
       matchedRules: input.matchedRules?.map((r) => ({ id: r.id, label: scrubText(r.label, redact, 80), condition: r.condition ? scrubText(r.condition, redact, 160) : undefined })),
       events: cleanEvents, supplementaryEvidence: extraEvidence?.length ? extraEvidence : undefined,
     }));
@@ -387,33 +632,38 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
         const liveGrant = host.subscriptionGrant ?? lb?.subscriptionGrant ?? (la?.backgroundModel.mode === "kulo-provider" && la.backgroundModel.providerId === mb.provider ? la.backgroundModel : undefined);
         verifyBackstageSubscriptionGrant({ mainBrain: mb, externalClients: ls?.externalClients, grant: liveGrant, ambient: host.ambient });
       }
+      llmCalls++;
     };
-    llmCalls++;
     const raw = mb && subscriptionKey
       ? await host.ambient.completeInstalled(mb, subscriptionKey, { purpose: "backstage_review", systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } })
-      : await host.ambient.completeBoundText(choice!.defaultProvider?.trim() || host.defaultProviderId || "kulo-gateway", choice!.defaultModel, { purpose: "backstage_review", thinkingLevel: choice!.thinkingLevel, systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } });
+      : await host.ambient.completeBoundText(authCheck.defaultProvider || host.defaultProviderId || "kulo-gateway", authCheck.defaultModel!, { purpose: "backstage_review", thinkingLevel: authCheck.thinkingLevel, systemPrompt, userContent: userPayload, maxTokens, signal: input.signal, beforeSend, onUsage: (t) => { callTokens = t; } });
     const estIn = Math.ceil((systemPrompt.length + userPayload.length) / 4), estOut = Math.ceil(raw.length / 4);
     const headroom = !mb || mb.thinkingLevel !== "off" ? BACKSTAGE_THINKING_HEADROOM_TOKENS : 0;
     await host.harness.commit(async (tx) => {
-      const b = await tx.doc(BackstageBudgetDoc), bucket = getOrCreateDailyBucket(b, dayKey, now());
+      const ts = evalNow(), b = await tx.doc(BackstageBudgetDoc), bucket = getOrCreateDailyBucket(b, dayKey, ts);
       bucket.llmCalls++; if (mb) bucket.subscriptionCalls++;
       if (typeof callTokens === "number" && callTokens > 0) {
         bucket.meteredInputTokens += estIn; bucket.meteredOutputTokens += estOut;
         bucket.meteredThinkingHeadroomTokens += headroom; bucket.meteredTotalTokens += callTokens + headroom;
       } else { bucket.unknownUsageCalls++; bucket.meteredThinkingHeadroomTokens += headroom; }
-      bucket.updatedAt = now(); b.revision++;
+      bucket.updatedAt = ts; b.revision++;
     }, BG);
     return raw;
   };
 
   const settleFailure = async (outcome: "failed" | "uncertain", reason: string, errorCode?: string) => {
-    const st: ProactiveDeliveryStatus = baseOwed === "owed" ? "owed" : outcome;
-    if (input.deliveryRecordKey) await host.harness.commit((tx) => settleProactiveDeliveryInTx(tx, input.deliveryRecordKey!, { reviewOutcome: outcome, disposition: "record", deliveryStatus: st, outcomeReason: reason, now: now() }), BG);
-    return fin(outcome, "record", st, reason, "幕后短推理异常，严禁冒充静默并保留既有交付义务", { outcomeReason: reason, errorCode });
+    const st = await persistRetryPending(outcome, reason, llmCalls === 0);
+    return fin(outcome, "record", st, reason, "幕后短推理异常，严禁冒充静默并保留既有交付义务", { outcomeReason: reason, errorCode, retryable: true });
   };
   const settleCancelled = async (reason: string, discarded: boolean) => {
-    if (input.deliveryRecordKey) await host.harness.commit((tx) => settleProactiveDeliveryInTx(tx, input.deliveryRecordKey!, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: reason, now: now() }), BG);
-    return fin("cancelled", "record", "none", "cancelled_mid_flight", `中途撤权或目标取消 (${reason})，已废弃在途结果`, { outcomeReason: reason, discardedStaleResult: discarded || undefined });
+    const ts = evalNow();
+    await host.harness.commit(async (tx) => {
+      const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
+      saveTask(b, { status: "settled", lastOutcome: "cancelled", lastDisposition: "record", outcomeReason: reason, retryable: false, updatedAt: ts });
+      b.revision++;
+      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: reason, now: ts });
+    }, BG);
+    return fin("cancelled", "record", "none", "cancelled_mid_flight", `中途撤权或目标取消 (${reason})，已废弃在途结果`, { outcomeReason: reason, retryable: false, discardedStaleResult: discarded || undefined });
   };
 
   let verdict: ParsedModelVerdict;
@@ -428,15 +678,62 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
     const stage2 = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1);
     if (!stage2.ok) return settleCancelled(stage2.reason ?? "revoked_before_evidence", true);
     if (!host.fetchAuthorizedEvidence) return settleFailure("uncertain", "evidence_callback_unavailable");
+    const [preEvAsst, preEvState] = await Promise.all([host.harness.snapshot(AssistantDoc, BG), host.harness.snapshot(KuloStateDoc, BG)]);
     let fetched: BackstageAuthorizedEvidenceResult;
     try {
       fetched = await host.fetchAuthorizedEvidence({ query: verdict.query, topicId, conversationId: stage1.conversationId, projectId: input.projectId ?? null, sourceApp, authEpoch: stage1.authEpoch, maxItems: MAX_EVIDENCE_ITEMS, maxChars: MAX_EVIDENCE_CHARS });
     } catch { return settleFailure("uncertain", "evidence_fetch_failed"); }
     usedEvidencePass = true;
-    if (!fetched.authorized) return fin("blocked", "record", baseOwed, verdict.whyEvidence, fetched.reason ?? "补证超出授权范围", { outcomeReason: fetched.reason ?? "evidence_query_unauthorized" });
+    if (!fetched.authorized) return fin("blocked", "record", baseOwed, verdict.whyEvidence, fetched.reason ?? "补证超出授权范围", { outcomeReason: fetched.reason ?? "evidence_query_unauthorized", retryable: false });
     if (fetched.signalCoverage) signalCoverage = fetched.signalCoverage;
+
+    const stage2Post = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1);
+    if (!stage2Post.ok) return settleCancelled(stage2Post.reason ?? "revoked_during_evidence", true);
+    const [postEvAsst, postEvState, postEvPersonal] = await Promise.all([
+      host.harness.snapshot(AssistantDoc, BG), host.harness.snapshot(KuloStateDoc, BG), host.harness.snapshot(PersonalityDoc, BG),
+    ]);
+    const liveTerms = forgottenForScope(postEvPersonal, input.projectId, "relationship");
+    voice = { ...voice, forgottenTerms: liveTerms };
+    const rawItems = (fetched.items ?? []).map((it) => {
+      const effSrc = resolveEvidenceSourceApp(it.sourceApp, it.accountId);
+      return compact({
+        ...it,
+        sourceApp: effSrc || undefined,
+        scope: it.scope ?? expectedScope,
+        authEpoch: it.authEpoch ?? (isExternalEvidenceSource(effSrc) ? computeProactiveAuthEpoch(preEvAsst, preEvState, topicId, effSrc) : undefined),
+      });
+    });
+    const hostConnMap = new Map<string, boolean>();
+    if (host.isConnectorEnabled) {
+      for (const src of new Set(rawItems.map((i) => i.sourceApp).filter((s): s is string => isExternalEvidenceSource(s)))) {
+        hostConnMap.set(src, Boolean(await host.isConnectorEnabled(src)));
+      }
+    }
+    let revokedByAuth = 0, droppedByTombstone = 0;
+    const authFilteredItems: BackstageEvidenceItem[] = [];
+    for (const it of rawItems) {
+      if (!isEvidenceItemSourceLive(it, { asstDoc: postEvAsst, stateDoc: postEvState, topicId, projectId: input.projectId, requireActive: true, hostConnMap })) {
+        revokedByAuth++; continue;
+      }
+      if (hasForgottenHitInEvidence(it, liveTerms)) {
+        droppedByTombstone++; continue;
+      }
+      authFilteredItems.push(it);
+    }
+    if (verdict.query.sourceApps?.length) {
+      for (const qSrc of verdict.query.sourceApps) {
+        const effQ = resolveEvidenceSourceApp(qSrc);
+        if (isExternalEvidenceSource(effQ) && (!isAssistantAppActive(postEvAsst, effQ) || postEvAsst?.mutedApps?.includes(effQ))) revokedByAuth++;
+      }
+    }
+    verifiedSupplementary = sanitizeBackstageEvidenceItems(authFilteredItems, redact, MAX_EVIDENCE_ITEMS, MAX_EVIDENCE_CHARS, liveTerms);
+    if (revokedByAuth > 0) signalCoverage = verifiedSupplementary.length > 0 ? "partial" : "unavailable";
+    if (!verifiedSupplementary.length && (revokedByAuth > 0 || droppedByTombstone > 0)) {
+      const blockReason = revokedByAuth > 0 ? "evidence_source_revoked" : "evidence_forgotten_tombstone";
+      return fin("blocked", "record", baseOwed, verdict.whyEvidence, "补证来源在查询期间已撤权或命中遗忘墓碑，拒绝继续推理", { outcomeReason: blockReason, retryable: false });
+    }
     try {
-      verdict = parseBackstageVerdict(await invokeOnce(false, sanitizeBackstageEvidenceItems(fetched.items, redact)), { allowEvidencePass: false, redact, forgottenTerms: voice.forgottenTerms });
+      verdict = parseBackstageVerdict(await invokeOnce(false, verifiedSupplementary), { allowEvidencePass: false, redact, forgottenTerms: liveTerms });
     } catch (err) {
       const c = classifyInferenceError(err, Boolean(await host.isForegroundBusy?.()));
       return settleFailure(c.outcome, c.reason, c.errorCode);
@@ -450,7 +747,7 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   let finalOutcome: TerminalBackstageOutcome = finalVerdict.outcome, finalDisposition: HandoffDisposition = finalVerdict.disposition;
   let finalDraft = finalVerdict.draftText, finalWhyDelivery = finalVerdict.whyDelivery, prefDeferred = false;
   if (finalDisposition === "deliver" && voice.proactivePreferences) {
-    const prefEval = evaluateProactivePreferencesText(voice.proactivePreferences, { track, isCritical: input.isCritical, kind: input.kind, topicId, sourceApp, title: input.title, summary: input.summary, nowMs: now(), timezone: host.timezone?.() });
+    const prefEval = evaluateProactivePreferencesText(voice.proactivePreferences, { track, isCritical: input.isCritical, kind: input.kind, topicId, sourceApp, title: input.title, summary: input.summary, nowMs: evalNow(), timezone: host.timezone?.() });
     if (!prefEval.allowed) {
       if (prefEval.action === "defer_quiet_hours") {
         prefDeferred = true; finalOutcome = "prepared"; finalDisposition = track === "requested" ? "record" : "attach_next";
@@ -463,39 +760,78 @@ export async function runBackstageReview(host: BackstageReviewHost, input: Backs
   }
 
   if (host.isConnectorEnabled && sourceApp && !(await host.isConnectorEnabled(sourceApp))) return settleCancelled("connector_disabled", true);
+  const preCommitConnMap = new Map<string, boolean>();
+  if (host.isConnectorEnabled && verifiedSupplementary.length) {
+    for (const src of new Set(verifiedSupplementary.map((i) => i.sourceApp).filter((s): s is string => isExternalEvidenceSource(s)))) {
+      preCommitConnMap.set(src, Boolean(await host.isConnectorEnabled(src)));
+    }
+  }
+
   return host.harness.commit(async (tx) => {
+    const commitNow = evalNow();
     const stage3 = await captureAuthoritySnapshot(host, { ...authSpec, conversationId: stage1.conversationId }, stage1, tx);
     if (!stage3.ok) {
-      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: stage3.reason ?? "revoked_before_commit", now: now() });
-      return fin("cancelled", "record", "none", "cancelled_before_commit", `落盘前撤权或目标取消 (${stage3.reason})`, { outcomeReason: stage3.reason, discardedStaleResult: true });
+      const b = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(b);
+      saveTask(b, { status: "settled", lastOutcome: "cancelled", lastDisposition: "record", outcomeReason: stage3.reason ?? "revoked_before_commit", retryable: false, updatedAt: commitNow });
+      b.revision++;
+      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: stage3.reason ?? "revoked_before_commit", now: commitNow });
+      return fin("cancelled", "record", "none", "cancelled_before_commit", `落盘前撤权或目标取消 (${stage3.reason})`, { outcomeReason: stage3.reason, retryable: false, discardedStaleResult: true });
     }
-    const budgetDoc = await tx.doc(BackstageBudgetDoc); ensureBackstageBudgetState(budgetDoc);
-    budgetDoc.lastInputFingerprints[candKey] = fingerprint;
-    const fpKeys = Object.keys(budgetDoc.lastInputFingerprints);
-    if (fpKeys.length > MAX_FINGERPRINTS) delete budgetDoc.lastInputFingerprints[fpKeys[0]!];
-    budgetDoc.revision++;
+    const [txAsst, txState, txPersonal, budgetDoc, continuityDoc, deliveryDoc] = await Promise.all([
+      tx.doc(AssistantDoc), tx.doc(KuloStateDoc), tx.doc(PersonalityDoc),
+      tx.doc(BackstageBudgetDoc), tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc),
+    ]);
+    ensureBackstageBudgetState(budgetDoc); ensureWorkContinuityState(continuityDoc);
+    const txTerms = forgottenForScope(txPersonal, input.projectId, "relationship");
 
-    const [continuityDoc, deliveryDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc)]);
-    ensureWorkContinuityState(continuityDoc);
+    if (verifiedSupplementary.some((it) =>
+      !isEvidenceItemSourceLive(it, { asstDoc: txAsst, stateDoc: txState, topicId, projectId: input.projectId, requireActive: true, hostConnMap: preCommitConnMap })
+      || hasForgottenHitInEvidence(it, txTerms))) {
+      saveTask(budgetDoc, { status: "settled", conversationId: stage3.conversationId, lastOutcome: "cancelled", lastDisposition: "record", outcomeReason: "supplementary_evidence_revoked_before_commit", retryable: false, updatedAt: commitNow });
+      budgetDoc.revision++;
+      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "cancelled", disposition: "record", deliveryStatus: "none", outcomeReason: "supplementary_evidence_revoked_before_commit", now: commitNow });
+      return fin("cancelled", "record", "none", "cancelled_before_commit", "补证来源在落盘前撤权或命中遗忘墓碑，已废弃草稿", { outcomeReason: "supplementary_evidence_revoked_before_commit", retryable: false, discardedStaleResult: true });
+    }
+    if (finalDraft && findMatchingForgottenTerm(finalDraft, txTerms)) {
+      const st: ProactiveDeliveryStatus = baseOwed === "owed" ? "owed" : "failed";
+      saveTask(budgetDoc, { status: "retry_pending", conversationId: stage3.conversationId, lastOutcome: "failed", lastDisposition: "record", outcomeReason: "forgotten_term_violation", retryable: true, updatedAt: commitNow });
+      budgetDoc.revision++;
+      if (input.deliveryRecordKey) await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: "failed", disposition: "record", deliveryStatus: st, outcomeReason: "forgotten_term_violation", now: commitNow });
+      return fin("failed", "record", st, "forgotten_term_violation", "草稿命中最新遗忘墓碑，已拦截发布", { outcomeReason: "forgotten_term_violation", retryable: true });
+    }
+
     const existingRec = input.deliveryRecordKey ? deliveryDoc.records?.[input.deliveryRecordKey] : undefined;
     const linkedOwed = Object.values(continuityDoc.commitments).filter((c) =>
       isCommitmentOwed(c) && ((input.goalId && c.goalId === input.goalId) || (input.deliveryRecordKey && c.deliveryRecordKey === input.deliveryRecordKey)));
     const mustPreserveOwed = baseOwed === "owed" || existingRec?.deliveryStatus === "owed" || existingRec?.deliveryStatus === "deferred" || linkedOwed.length > 0;
-    if (linkedOwed.length > 0) preserveCommitmentsOwedInDoc(continuityDoc, linkedOwed, now());
+    if (linkedOwed.length > 0) preserveCommitmentsOwedInDoc(continuityDoc, linkedOwed, commitNow);
 
     let deliveryStatus: ProactiveDeliveryStatus = prefDeferred
       ? "deferred" : finalDisposition === "deliver" ? "owed"
       : mustPreserveOwed ? (existingRec?.deliveryStatus === "deferred" ? "deferred" : "owed") : "none";
     if (finalDisposition === "attach_next" && (finalDraft || finalVerdict.whyEvidence)) {
-      await enqueuePrivateAttachNextInTx(tx, { conversationId: stage3.conversationId, topicId, projectScope: input.projectId ?? null, summary: finalDraft ?? scrubText(input.summary, redact, 600), why: finalWhyDelivery, createdAt: now() });
+      await enqueuePrivateAttachNextInTx(tx, { conversationId: stage3.conversationId, topicId, projectScope: input.projectId ?? null, summary: finalDraft ?? scrubText(input.summary, redact, 600), why: finalWhyDelivery, createdAt: commitNow });
     }
     if (input.deliveryRecordKey) {
-      const settled = await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: finalOutcome, disposition: finalDisposition, deliveryStatus, outcomeReason: prefDeferred ? "proactive_preferences_quiet_hours" : "backstage_reviewed", now: now() });
+      const settled = await settleProactiveDeliveryInTx(tx, input.deliveryRecordKey, { reviewOutcome: finalOutcome, disposition: finalDisposition, deliveryStatus, outcomeReason: prefDeferred ? "proactive_preferences_quiet_hours" : "backstage_reviewed", now: commitNow });
       if (settled) deliveryStatus = settled.deliveryStatus;
     }
+
+    const isTerminallySettled = finalOutcome === "silent_decided" || finalOutcome === "prepared"
+      || deliveryStatus === "deferred" || (finalOutcome === "publish_requested" && deliveryStatus === "published");
+    if (isTerminallySettled) {
+      recordDigestedFingerprintInDoc(budgetDoc, candKey, fingerprint);
+      saveTask(budgetDoc, { status: "settled", conversationId: stage3.conversationId, lastOutcome: finalOutcome, lastDisposition: finalDisposition, outcomeReason: prefDeferred ? "proactive_preferences_quiet_hours" : "backstage_reviewed", retryable: false, updatedAt: commitNow });
+    } else {
+      if (budgetDoc.lastInputFingerprints[candKey] === fingerprint) delete budgetDoc.lastInputFingerprints[candKey];
+      saveTask(budgetDoc, { status: "retry_pending", conversationId: stage3.conversationId, lastOutcome: finalOutcome, lastDisposition: finalDisposition, outcomeReason: "awaiting_atomic_publication", retryable: true, updatedAt: commitNow });
+    }
+    budgetDoc.revision++;
+
     return fin(finalOutcome, finalDisposition, deliveryStatus, finalVerdict.whyEvidence, finalWhyDelivery, {
       draftText: finalDisposition === "deliver" ? finalDraft : undefined,
       outcomeReason: prefDeferred ? "proactive_preferences_quiet_hours" : "backstage_reviewed",
+      retryable: !isTerminallySettled,
     });
   }, BG);
 }
