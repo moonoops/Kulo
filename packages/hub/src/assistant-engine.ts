@@ -53,6 +53,7 @@ interface CoordinatorHost {
   reconcileProactiveDeliveries?(ctx: Context): Promise<void>;
   onCardAlertNotification?(i: { situationId: string; topicId?: string; title: string; summary: string; isCritical?: boolean; notificationId?: string }): boolean | void;
   onAlertSurfaced?(e: { situationId: string; kind: P.AssistantItemKind; sourceApp: string; sourceLabel: string; title: string; summary: string; urgency: "low" | "normal" | "high" }): void;
+  onBackgroundActivitySettled?(topicId: string): void;
 }
 const CONFLICT_MSG = "提醒卡片已更新，请刷新重试。";
 const hasLiveTopic = (st: Readonly<KuloDurableState> | undefined, id?: string): id is string =>
@@ -182,6 +183,7 @@ export class AssistantCoordinator {
       : results.some((r) => r.outcome === "delivered" || r.outcome === "deduplicated") ? "delivered"
       : results.some((r) => r.outcome === "invalid") ? "invalid" : "suppressed";
     if (input.dispatchIds?.length && !this.#closed) await this.host.ledger.settleDispatch(input.dispatchIds, outcome, results);
+    if (!this.#closed) this.host.onBackgroundActivitySettled?.(targets[0]?.topicId ?? "root");
   }
 
   async #evaluate(sitKey: string, input: EscalationPayload, recipient?: SorterRecipient, results?: SorterRecipient[]) {

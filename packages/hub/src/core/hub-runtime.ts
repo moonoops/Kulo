@@ -8,7 +8,7 @@ import * as P from "@kulo/protocol";
 import { workspaceToolConfig } from "../workspace-context.js";
 import { workspaceSpeakerEnabled } from "../workspace-system-agents.js";
 import { evaluateTicketAgentBlock } from "../agent-routing.js";
-import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "../assistant-state.js";
+import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
@@ -44,6 +44,7 @@ import { closeHubRuntime, probeHubModel, providerModelSourcesOf, syncHubProvider
 import { submitUiAction, transcribeHubVoiceAsset } from "./hub-confirmations.js";
 import { normalizeModelConfig, resolveAgentModelAndThinking, type HubEventListener, type HubExtensionsBundle } from "./hub-extensions.js";
 import { createHubServices, type ClusterDirtyKind, type HubServiceRegistry, type HubServices } from "./hub-kernel.js";
+import { projectRightRailAssistantItems } from "./hub-superagent-wiring.js";
 import { wireHubServices, type HubInternals } from "./hub-wiring.js";
 import { compact } from "./validation.js";
 
@@ -633,7 +634,7 @@ export class HubRuntime {
   }
   async probeModel(draft?: P.ModelProbeRequest, signal?: AbortSignal): Promise<P.ModelProbeResult> { return probeHubModel(this, draft, signal); }
   _emitAssistantItems(rev: number, items: P.AssistantItemView[]) {
-    const active = selectActiveAssistantItems(items, Date.now());
+    const active = projectRightRailAssistantItems(items, Date.now());
     this.#emit((l) => l.onAssistantItems?.(rev, active));
   }
   _emitSettings(settings: P.KuloSettingsView) { this.#emit((l) => l.onSettings?.(settings)); }

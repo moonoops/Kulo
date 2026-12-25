@@ -474,6 +474,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       },
     }),
     handleBoardTool: (p, src, ctx) => C.handleBoardTool(h(), p, src, ctx),
+    handleSuperagentTool: (inp, ctx) => hr().superagent.handleTool(inp, ctx),
     onCheckBackScheduleChanged: (ctx) => hr().checkBackRuntime.onScheduleChanged(ctx),
   }, orchMethods);
 

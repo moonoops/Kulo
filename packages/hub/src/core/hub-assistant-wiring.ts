@@ -43,6 +43,7 @@ import { executeAssistantPendingAction } from "./hub-confirmations.js";
 import { isLoopbackEndpointUrl, type HubEventListener } from "./hub-extensions.js";
 import type { ClusterDirtyKind } from "./hub-kernel.js";
 import type { HubRuntime, HubRuntimeInit } from "./hub-runtime.js";
+import { createHubSuperagentAssembly, type HubSuperagentAssembly } from "./hub-superagent-wiring.js";
 import { recordBackgroundUsage } from "./hub-usage.js";
 import { compact } from "./validation.js";
 
@@ -92,6 +93,7 @@ export interface HubAssistantAssembly {
   assistantSorter: AssistantSorter;
   assistantWatchRules: AssistantWatchRuleHost;
   checkBackRuntime: CheckBackRuntime;
+  superagent: HubSuperagentAssembly;
   reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
   setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => OwnerWakeCallbackResult) | undefined) => void;
   closeHealthBridge: () => Promise<void>;
@@ -282,7 +284,8 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       uploads.bindAttachments([asset], `conversation:${convId}`, "assistant:home-assistant");
       return asset;
     },
-    executeProactiveWake: (input) => assistantProactiveWake.executeWake(input),
+    executeProactiveWake: (input) => superagent.executeCoordinatorWake(input),
+    onBackgroundActivitySettled: (tid) => superagent.maybeScheduleQuietTending(tid),
     reconcileProactiveDeliveries: (ctx) => assistantProactiveWake.reconcilePendingDeliveries(ctx).then(() => {}),
     onCardAlertNotification: (input) => assistantProactiveWake.emitCardAlertNotification(input),
     onAlertSurfaced: (ev) => {
@@ -584,9 +587,26 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const closeHealthBridge = healthBridgeBinding.close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
+  const superagent = createHubSuperagentAssembly({
+    stateDir: config.stateDir, defaultProviderId: providerId, harness, ambientModel, assistantLedger, identityFiles: p.identityFiles, uploads,
+    proactiveWake: assistantProactiveWake, checkBackRuntime, redactAsst,
+    canMutateState: asstShared.canMutateState,
+    isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
+    isVoiceCallActive: asstShared.isVoiceCallActive,
+    getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
+    getAgentName: asstShared.agentName,
+    getUserName: () => live().presentation.userName,
+    getLanguage: () => live().presentation.language,
+    getRootConversationId: () => Number(_rt.activeRootConversation.id),
+    refreshTopic: (tid) => lazy.topics().refreshTopic(tid),
+    onItemsChanged: asstShared.onItemsChanged,
+    validateWakeTargetLiveInTx: (tx, guard) => validateTargetLiveOrVoidInTx(tx, guard, Date.now()),
+  });
+  setBackstageWakeHandler((ev) => superagent.handleKuloBackstageWake(ev));
+
   return {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   };
 }

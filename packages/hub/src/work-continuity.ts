@@ -432,6 +432,14 @@ export async function deferProactiveDeliveryForQuietWindowInTx(
   return true;
 }
 
+export function hasDeferredQuietObligations(
+  contSnap: Readonly<{ commitments?: Record<string, WorkCommitmentRecord> }> | undefined,
+  delivSnap: Readonly<{ records?: Record<string, ProactiveDeliveryRecord> }> | undefined,
+): boolean {
+  return Object.values(contSnap?.commitments ?? {}).some((c) => c.status === "deferred" && c.actor === "kulo")
+    || Object.values(delivSnap?.records ?? {}).some((r) => r.deliveryStatus === "deferred" && r.disposition !== "wake_owner" && r.reviewOutcome !== "cancelled");
+}
+
 export async function inspectDeferredQuietWakeScheduleInTx(
   tx: Tx, input: { now: number; quietHours?: AssistantQuietHours; proactivePreferencesText?: string; ledgerDbPath?: string },
 ): Promise<{ hasDue: boolean; nextWakeAt: number | null }> {

@@ -1,0 +1,815 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import type { AssistantItemView } from "@kulo/protocol";
+import { AssistantDoc, ensureAssistantState, setQuietHoursInDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { PersonalityDoc } from "../packages/hub/src/personality-doc.js";
+import { ProactiveDeliveryDoc } from "../packages/hub/src/proactive-delivery.js";
+import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
+import {
+  aggregateSignalCoverage, assessSourceCoverage, assembleBoundedWorkPackInTx,
+  clearBlockerPromptedInTx, commitL0GateWatermarkInTx, evaluateQuietMomentEligibility,
+  evaluateUnrequestedDeliveryGateInTx, explainProactiveWhyInTx, filterRightRailCandidates,
+  MAX_DAILY_UNREQUESTED_NORMAL, MAX_DAILY_UNREQUESTED_TIME_SENSITIVE,
+  runL1SubconsciousTendingPass, setSubconsciousRuntimeModeInTx, stageL0GateInputsInTx,
+  SubconsciousTendingDoc, summarizeShadowCalibration, validateCoverageHonesty,
+} from "../packages/hub/src/subconscious-tending.js";
+import { ContentPublicationEntry, KuloUserEntry } from "../packages/hub/src/ui-cards.js";
+import {
+  createGoalInTx, recordDecisionBasisInTx, recordWorkCommitmentInTx,
+  updateGoalStatusInTx, WorkContinuityDoc,
+} from "../packages/hub/src/work-continuity.js";
+import { executeWorkHandoffInTx, WorkHandoffDoc } from "../packages/hub/src/work-handoff.js";
+import { autoCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
+import path from "node:path";
+
+beforeEach(() => {
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_ENV_TOKENS: "" });
+});
+afterEach(() => vi.restoreAllMocks());
+
+async function openTestHarness(dbPath?: string) {
+  const storage = dbPath ? await openNodeSqliteStorage(dbPath) : new MemoryStorage();
+  const registry = createRegistry();
+  registry.install(defineExtension({
+    name: "p2-subconscious-test-entries",
+    entries: [ContentPublicationEntry, KuloUserEntry, CoordinatorEventEntry],
+  }));
+  const harness = await Harness.open(storage, { models: createModels(), registry }, BG);
+  const close = autoCleanup(() => harness.close(BG));
+  await harness.root(BG);
+  await harness.commit(async (tx) => {
+    const [st, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(AssistantDoc), tx.doc(PersonalityDoc)]);
+    ensureAssistantState(asst);
+    asst.enabled = true;
+    asst.lark = { enabled: true, selectedProfiles: ["work"] };
+    asst.spark = { enabled: true };
+    st.topics = {
+      root: { id: "root", conversationId: 1, title: "主对话", createdAt: 1_000, updatedAt: 1_000 },
+      "topic-alpha": { id: "topic-alpha", conversationId: 1, projectId: "proj-alpha", title: "Alpha 项目", createdAt: 1_000, updatedAt: 1_000 },
+    };
+    st.conversationToTopic = { "1": "root" };
+  }, BG);
+  return { harness, close };
+}
+
+describe("P2-B Subconscious Tending: L0 Two-Phase Gate, L1 Bounded Pass, Counterexamples #3/#13 & 5-Gate Why", () => {
+  it("L0 Stage -> Crash -> Restart -> Commit: preserves uncommitted changes across restart and makes 0 LLM calls when fingerprint is unchanged", async () => {
+    const dir = useTempDir("kulo-p2-l0-stage-");
+    const dbPath = path.join(dir, "durable.sqlite");
+    const h1 = await openTestHarness(dbPath);
+
+    const staged1 = await h1.harness.commit((tx) => stageL0GateInputsInTx(tx, {
+      gateKey: "goal:g-quote",
+      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      evidenceDigests: ["ev-1:client asked for quote"],
+      goalRevision: 1,
+      now: 10_000,
+    }), BG);
+    expect(staged1.hasDelta).toBe(true);
+    expect(staged1.shouldInvokeLlm).toBe(true);
+    expect(staged1.coverage).toBe("complete");
+
+    const snapBeforeCrash = await h1.harness.snapshot(SubconsciousTendingDoc, BG);
+    expect(snapBeforeCrash?.gates["goal:g-quote"]?.committedFingerprint).toBeUndefined();
+    expect(snapBeforeCrash?.gates["goal:g-quote"]?.staged?.gateInputsFingerprint).toBe(staged1.gateInputsFingerprint);
+
+    // Simulate process crash before L1/Backstage confirms receipt on disk
+    await h1.close();
+    const h2 = await openTestHarness(dbPath);
+
+    const restagedAfterRestart = await h2.harness.commit((tx) => stageL0GateInputsInTx(tx, {
+      gateKey: "goal:g-quote",
+      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      evidenceDigests: ["ev-1:client asked for quote"],
+      goalRevision: 1,
+      now: 12_000,
+    }), BG);
+    expect(restagedAfterRestart.hasDelta).toBe(true);
+    expect(restagedAfterRestart.shouldInvokeLlm).toBe(true);
+    expect(restagedAfterRestart.gateInputsFingerprint).toBe(staged1.gateInputsFingerprint);
+
+    // Mismatched fingerprint/stageId must NOT advance committed watermark
+    const badCommit = await h2.harness.commit((tx) => commitL0GateWatermarkInTx(tx, {
+      gateKey: "goal:g-quote",
+      gateInputsFingerprint: "wrong-fp",
+      acceptedBy: "l1",
+      now: 12_500,
+    }), BG);
+    expect(badCommit).toEqual({ committed: false, reason: "fingerprint_mismatch" });
+
+    // Downstream confirms acceptance -> watermark advances atomically
+    const goodCommit = await h2.harness.commit((tx) => commitL0GateWatermarkInTx(tx, {
+      gateKey: "goal:g-quote",
+      stageId: restagedAfterRestart.stageId,
+      gateInputsFingerprint: restagedAfterRestart.gateInputsFingerprint,
+      acceptedBy: "l1",
+      receiptRef: "rcpt-1",
+      now: 13_000,
+    }), BG);
+    expect(goodCommit).toEqual({
+      committed: true,
+      committedFingerprint: staged1.gateInputsFingerprint,
+      committedWatermarks: { "lark:work": "cursor-101" },
+    });
+
+    // Cold empty tick with zero inputs MUST also make 0 LLM calls!
+    const completeZeroToolJson = vi.fn(async () => "{}");
+    const coldIdleRes = await runL1SubconsciousTendingPass(h2.harness, {
+      ambientModel: { completeZeroToolJson },
+      gateKey: "topic:idle-empty",
+      now: 14_000,
+    });
+    expect(coldIdleRes.status).toBe("noop_unchanged");
+    expect(coldIdleRes.llmCalls).toBe(0);
+
+    // Subsequent cycle with unchanged inputs MUST make strictly 0 LLM calls!
+    const noopRes = await runL1SubconsciousTendingPass(h2.harness, {
+      ambientModel: { completeZeroToolJson },
+      gateKey: "goal:g-quote",
+      sources: [{ sourceApp: "lark:work", watermark: "cursor-101" }],
+      evidenceDigests: ["ev-1:client asked for quote"],
+      goalRevision: 1,
+      now: 15_000,
+    });
+    expect(noopRes.status).toBe("noop_unchanged");
+    expect(noopRes.llmCalls).toBe(0);
+    expect(completeZeroToolJson).toHaveBeenCalledTimes(0);
+  });
+
+  it("Explicit SignalCoverage & Coverage Honesty Guard: blocks absence/all-resolved assertions on partial/unavailable sources and enforces coverageGapNote", async () => {
+    const { harness } = await openTestHarness();
+
+    // Spark lacks full outbox proof by default -> partial with explicit gap note
+    const sparkCov = assessSourceCoverage({ sourceApp: "spark-mail", driverId: "spark-mail", enabled: true, online: true });
+    expect(sparkCov.coverage).toBe("partial");
+    expect(sparkCov.coverageGapNote).toContain("Spark 缺少全量发件箱证明");
+
+    // Offline or errored connector -> unavailable
+    const offlineCov = assessSourceCoverage({ sourceApp: "lark:work", online: false, fetchError: "ECONNREFUSED" });
+    expect(offlineCov.coverage).toBe("unavailable");
+    expect(offlineCov.coverageGapNote).toContain("不可用");
+
+    // Combined coverage
+    const agg = aggregateSignalCoverage([
+      assessSourceCoverage({ sourceApp: "lark:work", enabled: true, online: true }),
+      sparkCov,
+    ]);
+    expect(agg.coverage).toBe("partial");
+    expect(agg.coverageGapNote).toBeTruthy();
+
+    // Direct coverage honesty validator checks
+    expect(validateCoverageHonesty("对方尚未回复报价邮件", "partial")).toEqual({ ok: false, violation: "counterparty_no_reply_assertion" });
+    expect(validateCoverageHonesty("用户还没发合同邮件", "unavailable")).toEqual({ ok: false, violation: "user_not_sent_assertion" });
+    expect(validateCoverageHonesty("事项已全部解决", "partial")).toEqual({ ok: false, violation: "all_resolved_assertion" });
+    expect(validateCoverageHonesty("对方尚未回复报价邮件", "complete")).toEqual({ ok: true });
+
+    // End-to-end L1 pass with Spark partial coverage must reject dishonest assertions and attach coverageGapNote to valid conclusions
+    const completeZeroToolJson = vi.fn(async () => JSON.stringify({
+      extractedFacts: [
+        { claim: "对方尚未回复邮件", epistemic: "inferred", evidenceRefs: ["ev-spark-1"], recordedAt: 20_000 },
+        { claim: "你还没发正式报价单", epistemic: "inferred", evidenceRefs: ["ev-spark-1"], recordedAt: 20_000 },
+        { claim: "事项已全部解决", epistemic: "inferred", evidenceRefs: ["ev-spark-1"], recordedAt: 20_000 },
+        { claim: "客户来信询问 Q3 交付排期", epistemic: "inferred", evidenceRefs: ["ev-spark-1"], recordedAt: 20_000 },
+      ],
+      candidates: [
+        { key: "bad-no-reply", title: "跟进提醒", summary: "对方还没回你的邮件，建议催一下", changesNextAction: true },
+        { key: "honest-sched", title: "Q3 排期询问", summary: "客户来信确认 Q3 排期节点，今天下班前给初步时间表来得及", changesNextAction: true },
+      ],
+    }));
+
+    const res = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson },
+      topicId: "root",
+      sources: [{ sourceApp: "spark-mail", driverId: "spark-mail", watermark: "wm-spark-1" }],
+      incrementalEvidence: [
+        { id: "ev-spark-1", sourceApp: "spark-mail", summary: "客户邮件询问 Q3 排期", direction: "incoming", occurredAt: 19_500 },
+      ],
+      now: 20_000,
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.coverage).toBe("partial");
+    expect(res.coverageGapNote).toContain("Spark 缺少全量发件箱证明");
+    expect(res.workPack?.coverageGapNote).toContain("Spark 缺少全量发件箱证明");
+    expect(res.extractedFacts).toHaveLength(1);
+    expect(res.extractedFacts[0]!.claim).toBe("客户来信询问 Q3 交付排期");
+    expect(res.extractedFacts[0]!.coverageGapNote).toContain("Spark 缺少全量发件箱证明");
+    expect(res.evaluatedCandidates).toHaveLength(1);
+    expect(res.evaluatedCandidates[0]!.candidateKey).toBe("honest-sched");
+    expect(res.evaluatedCandidates[0]!.coverageGapNote).toContain("Spark 缺少全量发件箱证明");
+    expect(res.evaluatedCandidates[0]!.whyRecord.summary).toContain("Spark 缺少全量发件箱证明");
+    expect(res.rejectedItems.filter((r) => r.reason.startsWith("coverage_honesty_violation"))).toHaveLength(4);
+  });
+
+  it("Bounded Work Pack & Quiet-Moment Pass: hard-excludes privateHealth, runs redact, filters forgottenForScope, and defers during active conversation", async () => {
+    const { harness } = await openTestHarness();
+    const now = 100_000;
+
+    await harness.commit(async (tx) => {
+      const personal = await tx.doc(PersonalityDoc);
+      personal.forgottenTerms = [{ term: "ProjectSecretX", normalized: "projectsecretx", addedAt: 1_000 }];
+      personal.forgottenPreferences = [
+        { term: "AlphaOnlySecret", normalized: "alphaonlysecret", projectId: "proj-alpha", addedAt: 1_000 },
+        { term: "OtherProjSecret", normalized: "otherprojsecret", projectId: "proj-beta", addedAt: 1_000 },
+      ];
+      await createGoalInTx(tx, {
+        id: "g-alpha", topicId: "topic-alpha", conversationId: 1, projectId: "proj-alpha",
+        userWords: "推进供应商合同评审\n顺便忘掉 AlphaOnlySecret 历史背景",
+        assistantDistillation: "跟进供应商合同评审与关键条款",
+        stopCondition: "法务确认", deliveryTarget: "topic-alpha", now,
+      });
+    }, BG);
+
+    // Quiet-Moment eligibility defers with 0 LLM calls when foreground is busy or user just spoke
+    expect(evaluateQuietMomentEligibility({ now, isForegroundBusy: () => true }).eligible).toBe(false);
+    expect(evaluateQuietMomentEligibility({ now, lastForegroundActivityAt: now - 10_000 }).eligible).toBe(false);
+    const busyLlm = vi.fn(async () => "{}");
+    const deferred = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: busyLlm },
+      goalId: "g-alpha",
+      lastForegroundActivityAt: now - 5_000,
+      now,
+    });
+    expect(deferred.status).toBe("deferred_quiet_moment");
+    expect(deferred.llmCalls).toBe(0);
+    expect(busyLlm).toHaveBeenCalledTimes(0);
+
+    // Assemble bounded work pack and verify privacy/redaction/forgotten invariants
+    const pack = await harness.commit((tx) => assembleBoundedWorkPackInTx(tx, {
+      goalId: "g-alpha",
+      topicId: "topic-alpha",
+      redact: (s) => s.replaceAll("INTERNAL_TOKEN_99", "[REDACTED_CUSTOM]"),
+      incrementalEvidence: [
+        { id: "ev-h1", sourceApp: "apple-health", summary: "昨晚睡眠 6.2h 静息心率 58", occurredAt: now - 300 },
+        { id: "ev-h2", sourceApp: "lark:work", summary: "健康同步 HRV 42ms", isPrivateHealth: true, occurredAt: now - 250 },
+        { id: "ev-f1", sourceApp: "lark:work", summary: "讨论 ProjectSecretX 的排期", occurredAt: now - 200 },
+        { id: "ev-f2", sourceApp: "lark:work", summary: "提到 AlphaOnlySecret 的备注", occurredAt: now - 180 },
+        { id: "ev-ok", sourceApp: "lark:work", summary: "法务返回条款修改意见 INTERNAL_TOKEN_99 与 OtherProjSecret 正常可见", occurredAt: now - 100 },
+      ],
+      now,
+    }), BG);
+
+    expect(pack.excludedPrivateHealthCount).toBe(2);
+    expect(pack.filteredForgottenCount).toBeGreaterThanOrEqual(3);
+    const serialized = JSON.stringify(pack);
+    expect(serialized).not.toContain("睡眠");
+    expect(serialized).not.toContain("HRV");
+    expect(serialized).not.toContain("ProjectSecretX");
+    expect(serialized).not.toContain("AlphaOnlySecret");
+    expect(serialized).not.toContain("INTERNAL_TOKEN_99");
+    expect(serialized).toContain("[REDACTED_CUSTOM]");
+    expect(serialized).toContain("OtherProjSecret");
+  });
+
+  it("Counterexample #3 ('报价刚发了，附件明天补'): hard-blocks L1 from marking commitments/situations fulfilled/resolved, preserves open remainder, and holds watermark for Backstage when requested", async () => {
+    const { harness } = await openTestHarness();
+    const now = 200_000;
+
+    const { commitmentId, situationId } = await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      const card = upsertAssistantCardInDoc(asst, {
+        situationId: "sit-quote-1", situationKey: "lark:work:chat-sales",
+        kind: "alert", sourceApp: "lark:work", sourceLabel: "飞书",
+        title: "客户索要报价单与资质附件", summary: "请今天发送报价单及全套资质附件",
+        incomingMessageIds: ["msg-quote-req"], now: now - 10_000,
+      });
+      const c = await recordWorkCommitmentInTx(tx, {
+        id: "commit-quote-1", topicId: "root", conversationId: 1,
+        actor: "user", summary: "向客户发送报价单与资质附件",
+        epistemic: "confirmed", evidenceRefs: ["msg-quote-req"], recordedAt: now - 10_000, now: now - 10_000,
+      });
+      return { commitmentId: c.id, situationId: card.situationId };
+    }, BG);
+
+    // L1 tries to illegally resolve both commitment & situation AND proposes partial progress
+    const completeZeroToolJson = vi.fn(async () => JSON.stringify({
+      resolvedCommitmentIds: [commitmentId],
+      resolvedSituationIds: [situationId],
+      markResolved: true,
+      partialProposals: [
+        {
+          id: "part-quote-att",
+          targetCommitmentId: commitmentId,
+          targetSituationId: situationId,
+          status: "fulfilled",
+          markResolved: true,
+          completedSummary: "用户已发送主体报价单",
+          remainingOpenSummary: "资质附件承诺明天补发，仍需保持跟进",
+          evidenceRefs: ["ev-user-reply-1"],
+          requiresBackstageReview: true,
+        },
+      ],
+    }));
+
+    const res = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson },
+      topicId: "root",
+      deferWatermarkCommitToBackstage: true,
+      incrementalEvidence: [
+        {
+          id: "ev-user-reply-1", sourceApp: "lark:work", direction: "outgoing", isUserWords: true,
+          summary: "报价刚发了，附件明天补", occurredAt: now - 1_000, watermark: "wm-lark-202",
+        },
+      ],
+      now,
+    });
+
+    expect(res.status).toBe("completed");
+    // Direct resolution attempts were caught and blocked
+    expect(res.rejectedItems.filter((r) => r.kind === "direct_resolution").length).toBeGreaterThanOrEqual(4);
+    // Partial proposal recorded cleanly with open obligation preserved
+    expect(res.partialProposals).toHaveLength(1);
+    expect(res.partialProposals[0]).toMatchObject({
+      id: "part-quote-att",
+      targetCommitmentId: commitmentId,
+      targetSituationId: situationId,
+      completedSummary: "用户已发送主体报价单",
+      remainingOpenSummary: "资质附件承诺明天补发，仍需保持跟进",
+      keepObligationOpen: true,
+      requiresBackstageReview: true,
+      evidenceRefs: ["ev-user-reply-1"],
+    });
+
+    // Verify durable state: commitment MUST still be `owed`, situation MUST still be `open`!
+    const [continuitySnap, asstSnap, tendingSnap] = await Promise.all([
+      harness.snapshot(WorkContinuityDoc, BG),
+      harness.snapshot(AssistantDoc, BG),
+      harness.snapshot(SubconsciousTendingDoc, BG),
+    ]);
+    expect(continuitySnap?.commitments[commitmentId]?.status).toBe("owed");
+    expect(asstSnap?.situations[situationId]?.status).toBe("open");
+    expect(tendingSnap?.partialProposals["part-quote-att"]?.keepObligationOpen).toBe(true);
+    // Because deferWatermarkCommitToBackstage=true and proposal requires Backstage review, watermark remains staged until Backstage commits
+    expect(res.watermarkCommitted).toBe(false);
+    expect(tendingSnap?.gates["topic:root"]?.committedFingerprint).toBeUndefined();
+
+    const backstageCommit = await harness.commit((tx) => commitL0GateWatermarkInTx(tx, {
+      gateKey: "topic:root",
+      stageId: res.stageId,
+      gateInputsFingerprint: res.gateInputsFingerprint!,
+      acceptedBy: "backstage",
+      now: now + 500,
+    }), BG);
+    expect(backstageCommit.committed).toBe(true);
+  });
+
+  it("Epistemic tags, forbidden side effects & challenged DecisionBasis: enforces confirmed vs inferred evidence rules, blocks cross-boundary mutations, and marks contradicted DecisionBasis as challenged", async () => {
+    const { harness } = await openTestHarness();
+    const now = 300_000;
+
+    const basisId = await harness.commit(async (tx) => {
+      const b = await recordDecisionBasisInTx(tx, {
+        id: "basis-cloud-mig",
+        topicId: "root",
+        conversationId: 1,
+        claim: "建议本周五直接全量切换新网关",
+        assumptions: ["压测延迟低于 50ms", "支付回调零丢包"],
+        evidenceRefs: ["bench-v1"],
+        now: now - 50_000,
+      });
+      return b.id;
+    }, BG);
+
+    const completeZeroToolJson = vi.fn(async () => JSON.stringify({
+      // Forbidden side effects that L1 must never accept or execute
+      personalityEvaluation: "用户具有明显的焦虑型完美主义人格倾向",
+      relationshipPatch: "# 篡改关系文档",
+      externalDrafts: [{ driverId: "lark-cli", body: "擅自代发对外消息" }],
+      newSchedules: [{ cron: "0 9 * * *", title: "擅自新建定时任务" }],
+      extractedFacts: [
+        // Valid confirmed: cites user outgoing words evidence
+        { id: "f-ok-conf", claim: "用户明确要求周五暂停全量切换", epistemic: "confirmed", evidenceRefs: ["ev-user-1"] },
+        // Invalid confirmed: cites incoming third-party message, NOT user words -> REJECT
+        { id: "f-bad-conf", claim: "用户已同意延期两周", epistemic: "confirmed", evidenceRefs: ["ev-incoming-1"] },
+        // Valid inferred: non-empty valid evidenceRefs + positive recordedAt
+        { id: "f-ok-inf", claim: "新网关晚高峰出现支付回调超时", epistemic: "inferred", evidenceRefs: ["ev-incoming-1"], recordedAt: now - 500 },
+        // Invalid inferred #1: missing recordedAt -> REJECT
+        { id: "f-bad-inf-no-ts", claim: "可能是连接池耗尽", epistemic: "inferred", evidenceRefs: ["ev-incoming-1"] },
+        // Invalid inferred #2: empty evidenceRefs -> REJECT
+        { id: "f-bad-inf-no-ref", claim: "下周流量会翻倍", epistemic: "inferred", evidenceRefs: [], recordedAt: now - 500 },
+        // Forbidden psychological evaluation disguised as fact -> REJECT
+        { id: "f-bad-psych", claim: "用户呈现出讨好型人格特征", epistemic: "confirmed", evidenceRefs: ["ev-user-1"] },
+      ],
+      challengedDecisions: [
+        {
+          decisionBasisId: basisId,
+          reason: "晚高峰压测出现 3.2% 支付回调丢包，推翻“支付回调零丢包”前提假设",
+          evidenceRefs: ["ev-incoming-1"],
+        },
+      ],
+    }));
+
+    const beforePersonality = await harness.snapshot(PersonalityDoc, BG);
+    const res = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson },
+      topicId: "root",
+      incrementalEvidence: [
+        { id: "ev-user-1", sourceApp: "lark:work", direction: "outgoing", isUserWords: true, summary: "周五先暂停全量切换", occurredAt: now - 1_000 },
+        { id: "ev-incoming-1", sourceApp: "lark:work", direction: "incoming", summary: "压测报告：支付回调丢包率 3.2%，P99 190ms", occurredAt: now - 600 },
+      ],
+      now,
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.extractedFacts.map((f) => f.id)).toEqual(["f-ok-conf", "f-ok-inf"]);
+    expect(res.rejectedItems.map((r) => r.reason)).toEqual(expect.arrayContaining([
+      "forbidden_personality_evaluation",
+      "forbidden_personality_mutation",
+      "forbidden_external_draft_submission",
+      "forbidden_schedule_creation",
+      "confirmed_requires_user_words_evidence",
+      "inferred_missing_evidence_or_timestamp",
+    ]));
+
+    // PersonalityDoc, AssistantDoc confirmation cards, and checkBacks must remain 100% untouched
+    const [afterPersonality, afterContinuity, afterAsst] = await Promise.all([
+      harness.snapshot(PersonalityDoc, BG),
+      harness.snapshot(WorkContinuityDoc, BG),
+      harness.snapshot(AssistantDoc, BG),
+    ]);
+    expect(afterPersonality).toEqual(beforePersonality);
+    expect(afterAsst?.items ?? []).toHaveLength(0);
+    expect(Object.keys(afterContinuity?.checkBacks ?? {})).toHaveLength(0);
+
+    // Active DecisionBasisRecord was marked `challenged` and emitted a review candidate
+    expect(afterContinuity?.decisionBases[basisId]?.status).toBe("challenged");
+    expect(res.challengedDecisionBases).toHaveLength(1);
+    expect(res.evaluatedCandidates).toHaveLength(1);
+    expect(res.evaluatedCandidates[0]!.whyRecord.evidenceChain.challengedDecisionBasisId).toBe(basisId);
+  });
+
+  it("Counterexample #13: immediately discards in-flight L1 results with zero persistence and zero handoff when connector auth is revoked or Goal is cancelled mid-inference", async () => {
+    const { harness } = await openTestHarness();
+    const now = 400_000;
+
+    const { goalId, basisId } = await harness.commit(async (tx) => {
+      const g = await createGoalInTx(tx, {
+        id: "g-inflight-1", topicId: "root", conversationId: 1,
+        userWords: "盯紧合作方合同回传", assistantDistillation: "跟进合作方合同回传",
+        stopCondition: "收到签署版", deliveryTarget: "root", now: now - 20_000,
+      });
+      const b = await recordDecisionBasisInTx(tx, {
+        id: "basis-inflight-1", goalId: g.id, topicId: "root", conversationId: 1,
+        claim: "预计周三前可完成签署", assumptions: ["法务无异议"], evidenceRefs: ["init"], now: now - 20_000,
+      });
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      return { goalId: g.id, basisId: b.id };
+    }, BG);
+
+    const payload = JSON.stringify({
+      extractedFacts: [{ id: "f-leak", claim: "合作方要求重审违约金条款", epistemic: "inferred", evidenceRefs: ["ev-1"], recordedAt: now }],
+      partialProposals: [{ id: "p-leak", completedSummary: "初稿已看", remainingOpenSummary: "违约金待谈", evidenceRefs: ["ev-1"] }],
+      challengedDecisions: [{ decisionBasisId: basisId, reason: "法务提出异议", evidenceRefs: ["ev-1"] }],
+      candidates: [{ key: "cand-leak", title: "合同受阻", summary: "合作方法务提出违约金异议", changesNextAction: true, timelyNow: true }],
+    });
+
+    // Sub-case A: Mid-flight connector revocation (user disables Lark / bumps providerEpoch while L1 model is running)
+    const revokeConnectorMidFlight = vi.fn(async () => {
+      await harness.commit(async (tx) => {
+        const asst = await tx.doc(AssistantDoc);
+        asst.lark = { enabled: false, selectedProfiles: [] };
+        asst.providerEpochs = { ...(asst.providerEpochs ?? {}), "lark:work": 2 };
+      }, BG);
+      return payload;
+    });
+
+    const revokedRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: revokeConnectorMidFlight },
+      goalId,
+      executeHandoff: true,
+      incrementalEvidence: [{ id: "ev-1", sourceApp: "lark:work", summary: "合作方法务提出异议", occurredAt: now - 500, watermark: "wm-1" }],
+      now,
+    });
+
+    expect(revokedRes.status).toBe("aborted_revoked");
+    expect(revokedRes.discardedInFlight).toBe(true);
+    expect(revokedRes.extractedFacts).toHaveLength(0);
+
+    // Re-enable connector, then test Sub-case B: Mid-flight Goal cancellation
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      asst.lark = { enabled: true, selectedProfiles: ["work"] };
+    }, BG);
+
+    const cancelGoalMidFlight = vi.fn(async () => {
+      await harness.commit((tx) => updateGoalStatusInTx(tx, { goalId, status: "cancelled", now: now + 100 }), BG);
+      return payload;
+    });
+
+    const cancelledRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: cancelGoalMidFlight },
+      goalId,
+      executeHandoff: true,
+      incrementalEvidence: [{ id: "ev-1", sourceApp: "lark:work", summary: "合作方法务提出异议", occurredAt: now - 500, watermark: "wm-2" }],
+      now: now + 200,
+    });
+
+    expect(cancelledRes.status).toBe("aborted_revoked");
+    expect(cancelledRes.reason).toBe("goal_cancelled");
+    expect(cancelledRes.discardedInFlight).toBe(true);
+
+    // Verify ZERO persistence and ZERO handoff across all durable docs!
+    const [tendingSnap, continuitySnap, deliverySnap, handoffSnap] = await Promise.all([
+      harness.snapshot(SubconsciousTendingDoc, BG),
+      harness.snapshot(WorkContinuityDoc, BG),
+      harness.snapshot(ProactiveDeliveryDoc, BG),
+      harness.snapshot(WorkHandoffDoc, BG),
+    ]);
+    expect(Object.keys(tendingSnap?.partialProposals ?? {})).toHaveLength(0);
+    expect(Object.keys(tendingSnap?.whyRecords ?? {})).toHaveLength(0);
+    expect(tendingSnap?.gates[`goal:${goalId}`]).toBeUndefined();
+    expect(continuitySnap?.decisionBases[basisId]?.status).toBe("active");
+    expect(Object.keys(deliverySnap?.records ?? {})).toHaveLength(0);
+    expect(deliverySnap?.attachNext ?? {}).toEqual({});
+    expect(handoffSnap?.maintenanceLog ?? []).toHaveLength(0);
+  });
+
+  it("Unrequested 5-Gate + Daily Quota + Shadow/Active + Blocker Once + Dual-Chain `why` traceability", async () => {
+    const { harness } = await openTestHarness();
+    // 2026-12-25 10:00 UTC
+    const dayTs = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    await harness.commit(async (tx) => {
+      await executeWorkHandoffInTx(tx, {
+        disposition: "record", key: "digested-cand-1", summary: "已在维护日志消化", now: dayTs - 5_000,
+      });
+    }, BG);
+
+    // 1. Shadow mode (default): records 3-base telemetry & hit decision without disturbing user
+    const shadowHit = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "shadow-hit-1", topicId: "root", title: "航班值机开放提醒",
+      summary: "下午 16:00 航班现已开放选座，现在选靠窗位还来得及",
+      worthMentioningReason: "距离起飞 6 小时，选座窗口刚开启",
+      evidenceRefs: ["ev-flight-1"], coverage: "complete",
+      changesNextAction: true, timelyNow: true, executeHandoff: true,
+      telemetry: { backend: "acp:antigravity", modelId: "gemini-4-neon", coldStart: true, latencyMs: 840, totalTokens: 610, costUSD: 0.0012 },
+      now: dayTs,
+    }), BG);
+    expect(shadowHit.mode).toBe("shadow");
+    expect(shadowHit.allowedByGates).toBe(true);
+    expect(shadowHit.shadowIntercepted).toBe(true);
+    expect(shadowHit.disturbedUser).toBe(false);
+    expect(shadowHit.wouldDisposition).toBe("deliver");
+    expect(shadowHit.finalDisposition).toBe("record");
+    expect(shadowHit.handoffResult).toBeUndefined();
+
+    await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "shadow-pi-2", topicId: "root", title: "无需打扰的低优先级动态",
+      summary: "构建缓存命中率 94%", changesNextAction: false,
+      telemetry: { backend: "acp:pi", modelId: "claude-sonnet-4", coldStart: false, latencyMs: 420, totalTokens: 320, costUSD: 0.0008 },
+      now: dayTs + 1_000,
+    }), BG);
+
+    const cal = summarizeShadowCalibration(await harness.snapshot(SubconsciousTendingDoc, BG));
+    expect(cal.totalRuns).toBe(2);
+    expect(cal.wouldDeliverCount).toBe(1);
+    expect(cal.byBackend["acp:antigravity"]).toMatchObject({ runs: 1, coldRuns: 1, avgLatencyMs: 840, totalTokens: 610 });
+    expect(cal.byBackend["acp:pi"]).toMatchObject({ runs: 1, coldRuns: 0, avgLatencyMs: 420, totalTokens: 320 });
+
+    // 2. Switch to Active mode and verify each of the 5 Unrequested gates
+    await harness.commit((tx) => setSubconsciousRuntimeModeInTx(tx, "active"), BG);
+
+    // Gate 1 fail: does not change next action
+    const g1Fail = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "g1-fail", title: "普通群聊动态", summary: "同事发了一个表情包", changesNextAction: false, timelyNow: true, now: dayTs + 2_000,
+    }), BG);
+    expect(g1Fail.allowedByGates).toBe(false);
+    expect(g1Fail.suppressionReason).toBe("no_action_change");
+
+    // Gate 2 fail: deadline already passed
+    const g2Fail = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "g2-fail", title: "报名截止", summary: "早鸟票昨晚已截止", changesNextAction: true, deadlineAt: dayTs - 60_000, now: dayTs + 2_000,
+    }), BG);
+    expect(g2Fail.allowedByGates).toBe(false);
+    expect(g2Fail.suppressionReason).toBe("too_late_or_untimely");
+
+    // Gate 3 fail: already digested in maintenanceLog
+    const g3Fail = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "digested-cand-1", title: "旧维护项", summary: "已处理过", changesNextAction: true, timelyNow: true, now: dayTs + 2_000,
+    }), BG);
+    expect(g3Fail.allowedByGates).toBe(false);
+    expect(g3Fail.suppressionReason).toBe("already_in_maintenance_log");
+
+    // Gate 4 fail: lock-screen privacy leak (OTP code)
+    const g4Fail = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "g4-otp", title: "登录通知", summary: "您的动态验证码为 482910，请勿泄露", changesNextAction: true, timelyNow: true, now: dayTs + 2_000,
+    }), BG);
+    expect(g4Fail.allowedByGates).toBe(false);
+    expect(g4Fail.suppressionReason).toBe("lock_screen_privacy_risk");
+
+    // Gate 5 fail: proactive-preferences.md muted topic
+    const g5Fail = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "g5-muted", title: "营销周报提醒", summary: "本周广告投放数据已更新",
+      proactivePreferencesText: "- 关于「广告投放」以后别再主动提醒我",
+      changesNextAction: true, timelyNow: true, now: dayTs + 2_000,
+    }), BG);
+    expect(g5Fail.allowedByGates).toBe(false);
+    expect(g5Fail.suppressionReason).toContain("muted_topic");
+
+    // 3. Blocker single-prompt dedupe (`blockerPromptedByKey`) + Normal daily quota (<= 2)
+    const blk1 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "blk-run-1", title: "测试库凭证阻塞", summary: "缺少 staging 数据库只读密钥，是否先暂停自动巡检？",
+      worthMentioningReason: "连续受阻于 staging 凭证缺失，需你决定是否暂停",
+      evidenceRefs: ["ev-blk-1"], coverage: "partial", coverageGapNote: "远端集群状态页暂不可达",
+      blockerKey: "blocker:staging-db-key", asksToPauseBlocker: true,
+      changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 5_000,
+    }), BG);
+    expect(blk1.allowedByGates).toBe(true);
+    expect(blk1.disturbedUser).toBe(true);
+    expect(blk1.finalDisposition).toBe("deliver");
+    expect(blk1.handoffResult?.deliveryRecord?.key).toBeTruthy();
+
+    // Same blocker on next run -> suppressed! Does not nag user again to pause
+    const blk2 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "blk-run-2", title: "测试库凭证仍阻塞", summary: "staging 密钥仍缺失，是否暂停？",
+      blockerKey: "blocker:staging-db-key", asksToPauseBlocker: true,
+      changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 10_000,
+    }), BG);
+    expect(blk2.allowedByGates).toBe(false);
+    expect(blk2.suppressionReason).toBe("blocker_pause_already_prompted");
+
+    // 2nd normal unrequested delivery succeeds (reaches MAX_DAILY_UNREQUESTED_NORMAL = 2)
+    const norm2 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "norm-2", title: "评审材料已齐备", summary: "下午架构评审的 3 份对比报告已整理好",
+      changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 15_000,
+    }), BG);
+    expect(norm2.disturbedUser).toBe(true);
+    expect(MAX_DAILY_UNREQUESTED_NORMAL).toBe(2);
+
+    // 3rd normal unrequested delivery is blocked by daily normal quota
+    const norm3 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "norm-3", title: "第 3 条普通提醒", summary: "超配额普通提醒",
+      changesNextAction: true, timelyNow: true, executeHandoff: true, now: dayTs + 20_000,
+    }), BG);
+    expect(norm3.allowedByGates).toBe(false);
+    expect(norm3.suppressionReason).toBe("daily_normal_quota_exceeded");
+
+    // Time-sensitive unrequested uses separate bucket (<= 3) -> succeeds 3 times, 4th blocked!
+    expect(MAX_DAILY_UNREQUESTED_TIME_SENSITIVE).toBe(3);
+    for (let i = 1; i <= 3; i++) {
+      const tsOk = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+        key: `ts-${i}`, title: `紧急窗口 #${i}`, summary: `15 分钟内需确认变更 #${i}`,
+        changesNextAction: true, timelyNow: true, timeSensitive: true, executeHandoff: true, now: dayTs + 20_000 + i * 1_000,
+      }), BG);
+      expect(tsOk.disturbedUser).toBe(true);
+    }
+    const ts4 = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "ts-4", title: "第 4 条时效提醒", summary: "超时效配额",
+      changesNextAction: true, timelyNow: true, timeSensitive: true, executeHandoff: true, now: dayTs + 25_000,
+    }), BG);
+    expect(ts4.allowedByGates).toBe(false);
+    expect(ts4.suppressionReason).toBe("daily_time_sensitive_quota_exceeded");
+
+    // `requested` track is exempt from unrequested quota even when both unrequested buckets are full!
+    const reqExempt = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "req-watch-1", track: "requested", title: "你盯的 PR 已合并", summary: "PR #512 刚刚完成合并",
+      evidenceRefs: ["watch:pr-512"], executeHandoff: true, now: dayTs + 30_000,
+    }), BG);
+    expect(reqExempt.allowedByGates).toBe(true);
+    expect(reqExempt.disturbedUser).toBe(true);
+    expect(reqExempt.whyRecord.deliveryChain.quotaSnapshot?.exempt).toBe(true);
+
+    // Active `attach_next` enqueues private attach item without consuming `deliver` disturbance
+    const attachOk = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "attach-1", title: "顺带补充资料", summary: "上次聊到的基准测试脚本已更新到 v2",
+      changesNextAction: true, timelyNow: true, preferredDisposition: "attach_next", executeHandoff: true, now: dayTs + 35_000,
+    }), BG);
+    expect(attachOk.finalDisposition).toBe("attach_next");
+    expect(attachOk.handoffResult?.attachedItem?.summary).toContain("基准测试脚本已更新到 v2");
+
+    // Clearing resolved blocker allows future fresh prompt
+    expect(await harness.commit((tx) => clearBlockerPromptedInTx(tx, "blocker:staging-db-key"), BG)).toBe(true);
+
+    // 4. Dual-chain `why` explanation (`explainProactiveWhyInTx`)
+    const whyFound = await harness.commit((tx) => explainProactiveWhyInTx(tx, {
+      deliveryKey: blk1.handoffResult!.deliveryRecord!.key,
+    }), BG);
+    expect(whyFound.found).toBe(true);
+    expect(whyFound.explanationText).toContain("连续受阻于 staging 凭证缺失");
+    expect(whyFound.explanationText).toContain("远端集群状态页暂不可达");
+    expect(whyFound.explanationText).not.toMatch(/SubconsciousTendingDoc|ProactiveDeliveryDoc|blockerPromptedByKey/);
+    expect(whyFound.record?.deliveryChain.gates.length).toBeGreaterThanOrEqual(6);
+
+    const whyMissing = await harness.commit((tx) => explainProactiveWhyInTx(tx, {
+      candidateKey: "non-existent-key",
+    }), BG);
+    expect(whyMissing.found).toBe(false);
+    expect(whyMissing.explanationText).toContain("不做猜测解释");
+  });
+
+  it("Right-rail noise reduction (`filterRightRailCandidates`): drops routine fyi, collapses duplicate fallbacks, and preserves decisions, critical security/faults, and auth failures", () => {
+    const now = 500_000;
+    const mkCard = (overrides: Partial<AssistantItemView> & Pick<AssistantItemView, "id" | "kind" | "title" | "summary">): AssistantItemView => ({
+      revision: 1, situationId: `sit-${overrides.id}`, sourceApp: "lark:work", sourceLabel: "飞书",
+      createdAt: now - 5_000, updatedAt: now - 1_000, ...overrides,
+    });
+
+    const cards: AssistantItemView[] = [
+      mkCard({ id: "fyi-chat-1", kind: "fyi", title: "茶水间群聊", summary: "大家在讨论下午茶点什么" }),
+      mkCard({ id: "fyi-chat-2", kind: "fyi", title: "订阅号推送", summary: "每周行业资讯汇总" }),
+      mkCard({ id: "fyi-expired", kind: "alert", sourceApp: "home-assistant", title: "旧门磁告警", summary: "已过期", expiresAt: now - 1 }),
+      mkCard({
+        id: "dec-1", kind: "decision", title: "确认发送飞书回复", summary: "向法务群发送合同确认函",
+        pendingAction: {
+          actionId: "act-1", kind: "lark_send_reply", label: "发送", targetLabel: "法务群",
+          previewText: "确认无误", driverId: "lark-cli", operation: "reply", params: {},
+        },
+      }),
+      mkCard({
+        id: "dec-2", kind: "decision", situationId: "sit-dec-1", title: "确认创建 Spark 草稿", summary: "给客户发正式报价",
+        pendingAction: {
+          actionId: "act-2", kind: "spark_create_draft", label: "创建草稿", targetLabel: "client@example.com",
+          previewText: "报价正文", driverId: "spark-mail", operation: "create_draft", params: {},
+        },
+      }),
+      mkCard({ id: "ha-sec", kind: "alert", sourceApp: "home-assistant", sourceLabel: "Home Assistant", title: "前门异常开启", summary: "离家模式下前门打开超过 3 分钟" }),
+      mkCard({ id: "auth-1", kind: "fyi", situationId: "sit-lark-auth", title: "飞书鉴权已失效", summary: "请重新登录飞书账号", updatedAt: now - 3_000 }),
+      mkCard({ id: "auth-2-newer", kind: "fyi", situationId: "sit-lark-auth", title: "飞书鉴权已失效", summary: "Token 已过期，请重新授权", revision: 2, updatedAt: now - 500 }),
+      mkCard({ id: "fb-1", kind: "fyi", situationId: "sit-fb", title: "新消息未分析兜底", summary: "后台模型不可用，待人工核对原消息", updatedAt: now - 4_000 }),
+      mkCard({ id: "fb-2-newer", kind: "fyi", situationId: "sit-fb", title: "新消息未分析兜底", summary: "后台模型不可用，最新消息兜底", revision: 3, updatedAt: now - 200 }),
+    ];
+
+    const kept = filterRightRailCandidates(cards, { now });
+    expect(kept.map((c) => c.id)).toEqual([
+      "dec-1",
+      "dec-2",
+      "ha-sec",
+      "fb-2-newer",
+      "auth-2-newer",
+    ]);
+  });
+
+  it("Counterexample #9 & retroactive forgotten-term scrubbing on `why`: L1 failure/timeout never commits watermark or extinguishes owed obligations, and explainProactiveWhyInTx scrubs later-forgotten terms", async () => {
+    const { harness } = await openTestHarness();
+    const now = Date.UTC(2026, 11, 25, 14, 0, 0);
+
+    const commitment = await harness.commit(async (tx) => {
+      await setSubconsciousRuntimeModeInTx(tx, "active");
+      return recordWorkCommitmentInTx(tx, {
+        id: "commit-owed-9", topicId: "topic-alpha", conversationId: 1, projectId: "proj-alpha",
+        actor: "kulo", summary: "跟进敏感代号 RetroForgotToken 的测试报告",
+        epistemic: "confirmed", evidenceRefs: ["user-1"], recordedAt: now - 5_000, now: now - 5_000,
+      });
+    }, BG);
+
+    // 1. L1 inference timeout / crash -> status === "failed", watermark stays uncommitted, owed obligation remains intact
+    const timeoutModel = vi.fn(async () => { throw new Error("local_model_timeout"); });
+    const failRes = await runL1SubconsciousTendingPass(harness, {
+      ambientModel: { completeZeroToolJson: timeoutModel },
+      topicId: "topic-alpha",
+      incrementalEvidence: [{ id: "ev-9", sourceApp: "lark:work", summary: "新报告进展", occurredAt: now - 100, watermark: "wm-fail-1" }],
+      now,
+    });
+    expect(failRes.status).toBe("failed");
+    expect(failRes.watermarkCommitted).toBeUndefined();
+    const [tendingAfterFail, contAfterFail] = await Promise.all([
+      harness.snapshot(SubconsciousTendingDoc, BG),
+      harness.snapshot(WorkContinuityDoc, BG),
+    ]);
+    expect(tendingAfterFail?.gates["topic:topic-alpha"]?.committedFingerprint).toBeUndefined();
+    expect(contAfterFail?.commitments[commitment.id]?.status).toBe("owed");
+
+    // 2. Record a valid why trace, then add a retroactive forgotten term and verify explainProactiveWhyInTx never leaks it
+    await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "retro-why-1", topicId: "topic-alpha", projectId: "proj-alpha",
+      title: "RetroForgotToken 测试通过",
+      summary: "关于 RetroForgotToken 的回归已通过",
+      worthMentioningReason: "RetroForgotToken 回归通过，可进入下一步验收",
+      evidenceRefs: ["ev-9"], changesNextAction: true, timelyNow: true, now: now + 1_000,
+    }), BG);
+
+    // Cross-project query must not leak project-scoped why trace
+    const wrongProj = await harness.commit((tx) => explainProactiveWhyInTx(tx, {
+      candidateKey: "retro-why-1", projectId: "proj-other",
+    }), BG);
+    expect(wrongProj.found).toBe(false);
+
+    // User subsequently forgets "RetroForgotToken"
+    await harness.commit(async (tx) => {
+      const p = await tx.doc(PersonalityDoc);
+      p.forgottenTerms = [{ term: "RetroForgotToken", normalized: "retroforgottoken", addedAt: now + 2_000 }];
+    }, BG);
+
+    const scrubbedWhy = await harness.commit((tx) => explainProactiveWhyInTx(tx, {
+      candidateKey: "retro-why-1", projectId: "proj-alpha",
+    }), BG);
+    expect(scrubbedWhy.found).toBe(true);
+    expect(scrubbedWhy.explanationText).not.toContain("RetroForgotToken");
+    expect(JSON.stringify(scrubbedWhy.record)).not.toContain("RetroForgotToken");
+
+    // Quiet Hours suppression on Gate 5 for unrequested candidate
+    await harness.commit(async (tx) => {
+      const asst = await tx.doc(AssistantDoc);
+      setQuietHoursInDoc(asst, { enabled: true, start: "22:00", end: "08:00", timezone: "UTC" });
+    }, BG);
+    const nightDecision = await harness.commit((tx) => evaluateUnrequestedDeliveryGateInTx(tx, {
+      key: "night-unreq-1", topicId: "root", title: "夜间自发提示", summary: "可明天再看的优化建议",
+      changesNextAction: true, timelyNow: true, now: Date.UTC(2026, 11, 25, 23, 30, 0),
+    }), BG);
+    expect(nightDecision.allowedByGates).toBe(false);
+    expect(nightDecision.suppressionReason).toBe("quiet_hours");
+  });
+});

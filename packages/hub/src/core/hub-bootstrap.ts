@@ -282,7 +282,7 @@ function resolveProtectedRuntimePaths(): string[] {
 }
 
 interface StartupOpts {
-  rootConversation: Conversation; bootGate: RG.BootGateStartResult; bootWasFailover: boolean;
+  rootConversation: Conversation; bootGate: RG.BootGateStartResult; bootWasFailover: boolean; unverifiedRestore?: boolean;
   activeRootConvId: number; hasCustomStorage: boolean;
   computeMemScrubDigest: () => Promise<string | undefined>; isKnownSecret: (t: string) => boolean;
 }
@@ -363,6 +363,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     retireLegacyCompactionTasks(hub.harness, ctx), rt.chat.recoverChatAttachments(ctx), hub.assistantCoordinator.start(ctx),
   ]);
   rt.recovering = false;
+  await rt.superagent.reconcileStartup({ unverifiedReplica: o.unverifiedRestore }, ctx);
   // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
     hub.appleHealth.start(asst?.appleHealth, asst?.appleHealthExt), hub.mainCheckins.reconcile(ctx),
@@ -415,7 +416,7 @@ export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<vo
   if (rt.uploadCleanupTimer) clearInterval(rt.uploadCleanupTimer);
   rt.uploadCleanupTimer = null;
   const closeables: Array<{ close: () => unknown } | undefined> = [
-    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, rt.checkBackRuntime, hub.appleHealth,
+    rt.ticketBoard, hub.sideQuestions, rt.mainBrain, hub.memoryRuntime, rt.specialists, hub.mainCheckins, rt.superagent, rt.checkBackRuntime, hub.appleHealth,
     rt.customizationInstance, hub.voice, hub.mcpApps, hub.larkConnector, hub.homeAssistant, hub.assistantSorter,
     hub.assistantCoordinator, hub.assistantProactiveWake, hub.ambientModel, hub.assistantLedger,
     rt.androidNotifications, hub.personality, hub.mediaJobs, rt.mediaDelivery, hub.remoteAgents,
@@ -703,7 +704,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     }
     await runtime._rt.topics.collaboration.refreshFollowingAgents(ctx);
     await completeStartup(runtime, ctx, {
-      rootConversation, bootGate, bootWasFailover: failover || unverifiedRestore, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
+      rootConversation, bootGate, bootWasFailover: failover || unverifiedRestore, unverifiedRestore, activeRootConvId, hasCustomStorage: Boolean(init.storage), isKnownSecret,
       computeMemScrubDigest: async () => !init.storage ? computeScrubSecretsDigest(cm.knownSecrets, vault) : undefined,
     });
     if (runtime._rt.mainBrain?.runner.isActiveForSettings()) {

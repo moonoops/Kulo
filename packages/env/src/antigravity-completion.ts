@@ -10,6 +10,12 @@ const reviewAgent = [
   "---", "name: " + agentName, "description: Kulo statistical reviewer", "mainAgent: true",
   "subagent: false", "tools: []", "---", "", "Review only the aggregate figures provided. Do not use tools.", "",
 ].join("\n");
+const backstageAgentName = "kulo-backstage-review";
+const backstageReviewAgent = [
+  "---", "name: " + backstageAgentName, "description: Kulo isolated backstage reviewer", "mainAgent: true",
+  "subagent: false", "tools: []", "---", "",
+  "Perform isolated zero-tool backstage judgment over the supplied context only. Return strict JSON only. Do not use tools.", "",
+].join("\n");
 
 function matchesSelection(req: CompletionRequest, session: RpcValue) {
   if (session.sessionUpdate === "token_usage") return session.model === req.modelId;
@@ -25,7 +31,13 @@ export async function completeAntigravity(req: CompletionRequest, host: Completi
   const { signal } = host;
   signal.throwIfAborted();
   if (req.binding.kind !== "antigravity" || req.images?.length) throw new Error("Invalid Antigravity review request");
-  const root = fs.mkdtempSync(path.join(host.stateDir, "agy-review-"));
+  if (req.purpose !== undefined && req.purpose !== "kulo_review" && req.purpose !== "backstage_review") {
+    throw new Error("Invalid Antigravity completion purpose");
+  }
+  const isBackstage = req.purpose === "backstage_review";
+  const activeAgentName = isBackstage ? backstageAgentName : agentName;
+  const activeAgentDoc = isBackstage ? backstageReviewAgent : reviewAgent;
+  const root = fs.mkdtempSync(path.join(host.stateDir, isBackstage ? "agy-backstage-" : "agy-review-"));
   let pipe: ExternalAgentPipe | undefined, driver: ExternalDriver | undefined;
   let text = "", tokens = 0, output = 0, settled = false, failed = false;
   let finish!: () => void;
@@ -41,8 +53,8 @@ export async function completeAntigravity(req: CompletionRequest, host: Completi
   };
   signal.addEventListener("abort", stop, { once: true });
   try {
-    const prep = prepareMainBrainAcpLaunchConfig({ stateDir: root, kind: "antigravity", agentName, posture: "isolated_brain" });
-    fs.writeFileSync(prep.dirs.agentMdPath, reviewAgent, { mode: 0o600 });
+    const prep = prepareMainBrainAcpLaunchConfig({ stateDir: root, kind: "antigravity", agentName: activeAgentName, posture: "isolated_brain" });
+    fs.writeFileSync(prep.dirs.agentMdPath, activeAgentDoc, { mode: 0o600 });
     ({ driver } = await connectAcp({
       binding: req.binding, executable: host.executable, cwd: prep.cwd, extraArgs: prep.extraArgs,
       noLocalClient: true, readOnly: true, servers: [], modelId: req.modelId, thinkingLevel: req.thinkingLevel,

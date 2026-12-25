@@ -3,7 +3,7 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { canonicalExecutionPath } from "@kulo/env";
 import type * as P from "@kulo/protocol";
-import { AssistantDoc, selectActiveAssistantItems } from "./assistant-state.js";
+import { AssistantDoc } from "./assistant-state.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import { migrateLegacyLocalReferences } from "./cluster-migration.js";
 import { openHubRuntime } from "./core/hub-bootstrap.js";
@@ -11,6 +11,7 @@ import { computeHubUsageStats } from "./core/hub-confirmations.js";
 import type { HubEventListener, KuloHubInitOptions } from "./core/hub-extensions.js";
 import type { ClusterDirtyKind } from "./core/hub-kernel.js";
 import { buildImageTestOperationId, DEFAULT_IMAGE_TEST_PROMPT, HubRuntime, type HubRuntimeInit } from "./core/hub-runtime.js";
+import { projectRightRailAssistantItems } from "./core/hub-superagent-wiring.js";
 import { compact } from "./core/validation.js";
 import * as DR from "./delivery-receipts.js";
 import { extractDisplayMessages, extractLiveState } from "./hub-display-projection.js";
@@ -262,13 +263,13 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     return {
       activeTopicId: view.topicId, activeConversationId: view.conversationId, topics, messages: view.messages,
       topicActivities: acts, historyBefore: view.historyBefore, live: view.live, ...board,
-      assistantItems: selectActiveAssistantItems(asst?.items, Date.now()), assistantRevision: asst?.assistantRevision ?? 1,
+      assistantItems: projectRightRailAssistantItems(asst?.items, Date.now(), asst?.situations), assistantRevision: asst?.assistantRevision ?? 1,
       projects, expression: this.getActiveExpression(), settings: this.getSettingsView(),
     };
   }
   async getAssistantItemsSnapshot(c = BG): Promise<{ assistantRevision: number; items: P.AssistantItemView[] }> {
     const snap = await this.harness.snapshot(AssistantDoc, c);
-    return { assistantRevision: snap?.assistantRevision ?? 1, items: selectActiveAssistantItems(snap?.items, Date.now()) };
+    return { assistantRevision: snap?.assistantRevision ?? 1, items: projectRightRailAssistantItems(snap?.items, Date.now(), snap?.situations) };
   }
 
   setLanHttpEndpoint(p: (() => { lanReachable: boolean; port: number } | undefined) | undefined) { this._rt.lanHttpEndpointProvider = p; }

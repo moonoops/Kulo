@@ -412,6 +412,9 @@ export function deriveConnectedExternalClients(
 
 export const EXTERNAL_AGENT_QUOTA_CAPABILITY = "external-agent-quota" as const;
 export const EXTERNAL_AGENT_COMPLETION_CAPABILITY = "external-model-completion-v1" as const;
+export const BACKSTAGE_REVIEW_COMPLETION_CAPABILITY = "backstage-review-v1" as const;
+export const EXTERNAL_MODEL_COMPLETION_PURPOSES = ["kulo_review", "backstage_review"] as const;
+export type ExternalModelCompletionPurpose = typeof EXTERNAL_MODEL_COMPLETION_PURPOSES[number];
 export const EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY = "external-agent-structured-dispatch" as const;
 export const EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY = "external-memory-mode-v1" as const;
 export const EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY = "external-exact-model-v1" as const;
@@ -528,6 +531,7 @@ export type ExternalAgentRequest =
   | {
       operation: "model_complete"; binding: ExternalAgentBinding; modelId: string; thinkingLevel: string;
       systemPrompt: string; userContent: string; maxTokens: number; images?: Array<{ data: string; mimeType: string }>;
+      purpose?: ExternalModelCompletionPurpose;
     }
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }

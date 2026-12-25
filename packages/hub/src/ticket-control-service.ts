@@ -218,7 +218,9 @@ export class TicketControlService {
     const authorize = async (tx: Tx) => {
       const state = await tx.doc(S.KuloStateDoc);
       const live = state.tickets[t.id] ?? t;
-      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl);
+      const isDedupRestartContinue = p.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID
+        && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true);
+      if (!isTicketClosed(live)) await assertTicketOperationInTx(tx, live, originConvId, p.expectedControl, isDedupRestartContinue ? { ignoreRunEpoch: true } : undefined);
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
       const member = live.memberExecution;
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {

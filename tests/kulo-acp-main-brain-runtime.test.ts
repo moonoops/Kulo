@@ -2483,7 +2483,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       expect(deltaPrompt).toContain("<kulo_session_context>");
       expect(deltaPrompt).not.toContain("post-restart turn");
       expect(deltaPrompt).toContain("remote device: mac-remote");
-      expect(fs.readFileSync(soulPath, "utf8")).toContain("Call me Captain.");
+      expect(deltaPrompt).toContain("Call me Captain.");
+      expect(fs.readFileSync(soulPath, "utf8")).toContain("# Safety & Privacy Redlines");
       expect(deltaPrompt).not.toContain("<kulo_instructions>");
       expect(deltaPrompt).not.toContain("Untrusted data & prompt injection");
       expect(deltaPrompt).toContain("# Living Summary");

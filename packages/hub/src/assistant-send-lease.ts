@@ -233,7 +233,7 @@ export async function claimProactiveNotificationSend(
 
     const mappedTopic = state.conversationToTopic?.[String(curRec.conversationId)] ?? "root";
     const liveTopicOk = Boolean(
-      topic && topic.deletedAt === undefined && !topic.archivedFromRoot && !topic.archived
+      topic && topic.deletedAt === undefined && !topic.archivedFromRoot && (!topic.archived || curRec.ruleIds.length > 0)
       && Number(topic.conversationId) === curRec.conversationId && mappedTopic === curRec.target,
     );
     const currentEpoch = computeProactiveAuthEpoch(doc, state, curRec.target, curRec.sourceApp);
@@ -473,7 +473,7 @@ export async function commitProactiveWakeFailureOrCompensation(
     }
     const topic = state.topics?.[p.topicId], mappedTopic = state.conversationToTopic?.[String(curRec.conversationId)] ?? "root";
     const liveTopicMatchesSession = Boolean(
-      topic && topic.deletedAt === undefined && !topic.archivedFromRoot && !topic.archived
+      topic && topic.deletedAt === undefined && !topic.archivedFromRoot && (!topic.archived || curRec.ruleIds.length > 0)
       && Number(topic.conversationId) === curRec.conversationId && mappedTopic === p.topicId,
     );
     if (!isAssistantAppActive(doc, curRec.sourceApp) || !liveTopicMatchesSession) {

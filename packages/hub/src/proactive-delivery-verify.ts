@@ -309,7 +309,7 @@ export async function verifyWakeTurnToolCallAttributionInTx(
   };
   if (typeof tx.scanEntries === "function") {
     let cursor: Cursor | undefined;
-    while (true) {
+    for (let pageIdx = 0; pageIdx < 64; pageIdx++) {
       const page = await tx.scanEntries(
         { conversationId: opts.conversationId as ConversationId, minEntryId: minId as EntryId, maxEntryId: maxId as EntryId, order: "ascending" },
         256,
@@ -318,7 +318,7 @@ export async function verifyWakeTurnToolCallAttributionInTx(
       for (const e of page.items) {
         if (inspectEntry(e)) return true;
       }
-      if (!page.next || !page.items.length) break;
+      if (!page.next || !page.items.length || page.next === cursor) break;
       cursor = page.next;
     }
     return false;
@@ -423,7 +423,7 @@ export async function inspectWakeTurnOutcome(
     if (effMin === undefined) return { exhausted: false };
     const toolCallIds = new Set<string>();
     let pCur: Cursor | undefined;
-    while (true) {
+    for (let pageIdx = 0; pageIdx < 64; pageIdx++) {
       let span: Awaited<ReturnType<typeof conv.entries>>;
       try {
         span = await conv.entries({ minEntryId: effMin as EntryId, maxEntryId: maxId as EntryId, order: "ascending" }, 256, pCur, ctx);
@@ -441,8 +441,10 @@ export async function inspectWakeTurnOutcome(
         }
       }
       if (!span.next) return { exhausted: true };
+      if (span.next === pCur) return { exhausted: false };
       pCur = span.next;
     }
+    return { exhausted: false };
   };
 
   if (conv && acpAnswerEntryId !== undefined) {
@@ -527,7 +529,7 @@ export async function inspectWakeTurnOutcome(
         const turnToolCallIds = new Set<string>();
         let turnCursor: Cursor | undefined;
         let hitBoundary = false;
-        while (!hitBoundary) {
+        for (let pageIdx = 0; pageIdx < 64 && !hitBoundary; pageIdx++) {
           const page = await conv.entries({ minEntryId: startId, order: "ascending" }, 128, turnCursor, ctx);
           for (const entry of page.items) {
             if (rec.baselineEntryId !== undefined && Number(entry.id) <= rec.baselineEntryId) continue;
@@ -554,7 +556,7 @@ export async function inspectWakeTurnOutcome(
               return classifyWakeAssistantEntry(entry, rec.conversationId, wakeEntryId);
             }
           }
-          if (!page.next || !page.items.length) break;
+          if (!page.next || !page.items.length || page.next === turnCursor) break;
           turnCursor = page.next;
         }
       } catch {

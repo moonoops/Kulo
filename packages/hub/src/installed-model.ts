@@ -10,7 +10,8 @@ export type InstalledModelHost = {
   clients: () => Clients;
 };
 type Completion = Extract<P.ExternalAgentRequest, { operation: "model_complete" }>;
-type Input = Pick<Completion, "systemPrompt" | "userContent" | "maxTokens" | "images">;
+export type InstalledCompletionInput = Pick<Completion, "systemPrompt" | "userContent" | "maxTokens" | "images" | "purpose">;
+type Input = InstalledCompletionInput;
 
 const unavailable = () => new KuloHttpError(409, "assistant_model_unavailable", "所选客户端或型号不可用，请检查设备和连接。");
 
@@ -25,7 +26,11 @@ export function installedGrantKey(clients: Clients, mb: Pick<P.MainBrainConfig, 
   }, clients);
 }
 
-export function resolveInstalled(host: InstalledModelHost | undefined, mb: P.MainBrainConfig) {
+export function resolveInstalled(
+  host: InstalledModelHost | undefined,
+  mb: P.MainBrainConfig,
+  purpose?: P.ExternalModelCompletionPurpose,
+) {
   const clients = host?.clients();
   const client = mb.clientId && clients?.[mb.clientId];
   const key = installedGrantKey(clients, mb);
@@ -35,6 +40,17 @@ export function resolveInstalled(host: InstalledModelHost | undefined, mb: P.Mai
   if (!env?.online) throw unavailable();
   if (envId !== host.env.localEnvId && !env.capabilities?.includes(P.EXTERNAL_AGENT_COMPLETION_CAPABILITY)) {
     throw new KuloHttpError(409, "assistant_model_unavailable", "请更新所选设备的 Kulo 后再用于后台推理。");
+  }
+  if (
+    purpose === "backstage_review"
+    && envId !== host.env.localEnvId
+    && !env.capabilities?.includes(P.BACKSTAGE_REVIEW_COMPLETION_CAPABILITY)
+  ) {
+    throw new KuloHttpError(
+      409,
+      "backstage_review_env_unsupported",
+      "所选设备的 Kulo Env 版本过旧，不支持隔离幕后短推理（backstage_review），请先更新设备端。",
+    );
   }
   const model = client.models.find(m => m.id === mb.modelId);
   const policy = P.resolveExternalModelEffortPolicy(model, kind, client.models);
@@ -47,13 +63,13 @@ export function resolveInstalled(host: InstalledModelHost | undefined, mb: P.Mai
 export async function completeInstalledModel(host: InstalledModelHost | undefined, mb: P.MainBrainConfig, expectedKey: string,
   input: Input, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const { binding, key } = resolveInstalled(host, mb);
+  const { binding, key } = resolveInstalled(host, mb, input.purpose);
   if (!host || !expectedKey || expectedKey !== key) throw unavailable();
   const response = await host.env.requestExternalAgent(binding.envId, compact({
     operation: "model_complete" as const, binding, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel, ...input,
   }), signal);
   signal?.throwIfAborted();
-  if (resolveInstalled(host, mb).key !== key) throw unavailable();
+  if (resolveInstalled(host, mb, input.purpose).key !== key) throw unavailable();
   if (response.type !== "model_completion" || response.modelId !== mb.modelId || !response.text?.trim()) {
     throw new KuloHttpError(409, "assistant_model_invalid_response", "客户端未返回所选模型的有效结果。");
   }

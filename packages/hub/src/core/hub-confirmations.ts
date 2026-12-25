@@ -368,7 +368,8 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       beforeConversationSubmit: async (tx, ctx) => {
         await AC.resolveCardConfirmationDeniedInTx(tx, ctx.card.cardId, ctx.action.id);
         const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-        if (t && request && "runEpoch" in request.payload && typeof request.payload.runEpoch === "number" && t.runEpoch !== request.payload.runEpoch) {
+        const liveHandoffWait = request?.payload.kind === "computer_handoff" && t?.waiting?.requestId === request.id;
+        if (t && request && !liveHandoffWait && "runEpoch" in request.payload && typeof request.payload.runEpoch === "number" && t.runEpoch !== request.payload.runEpoch) {
           return { resultSummary: "任务控制代次已变更", systemEffect: { kind: "ticket_already_settled", ticketId, status: t.status } as JsonObject };
         }
         if (t && request?.payload.kind === "ticket_decision" && request.payload.expectedControl) {

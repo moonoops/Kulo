@@ -600,6 +600,7 @@ export class MainBrainAcpRunner {
       };
       const { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta } = DS.planMainBrainTurnInstructions({
         promptCtx, reanchor, prev: prev?.instructionState, preferences, preferencesHash, livingSummary: cleanLivingSummary,
+        separateStaticChannel: client.kind !== "antigravity" && client.kind !== "pi",
       });
       await a.assertScope();
       a.runEpoch = this.#nextEpoch(cid);
@@ -771,7 +772,7 @@ export class MainBrainAcpRunner {
       await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens);
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
       await syncOutOfOrderInputs(sessionId);
-      if (!profile.scoped && this.#d.updateLivingSummary && turnNatural && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
+      if (!profile.scoped && this.#d.updateLivingSummary && (turnNatural || (!hasAutoTurnMeta && !a.inputEntryIds.length)) && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
         const userSummaryText = [...items.map((s) => s.promptText), ...steerTexts].map(DS.stripVoiceDelegationScaffolding).filter(Boolean).join("\n");
         void this.#d.updateLivingSummary({
           conversationId: cid, inputEntryIds: [...a.inputEntryIds],

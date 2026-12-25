@@ -31,8 +31,8 @@ import { KuloStateDoc } from "./state.js";
 import { computeQuietHoursEndAfter, createQuietResumeScheduler, evaluateEffectiveQuietWindow, type QuietResumeScheduler } from "./quiet-window.js";
 import {
   deferProactiveDeliveryForQuietWindowInTx, drainDeferredQuietHoursObligationsInTx,
-  ensureWorkContinuityState, inspectDeferredQuietWakeScheduleInTx, recordWorkCommitmentInTx,
-  settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
+  ensureWorkContinuityState, hasDeferredQuietObligations, inspectDeferredQuietWakeScheduleInTx,
+  recordWorkCommitmentInTx, settleFiniteWatchHitInTx, settleQuietHoursMatchedWatchRulesInTx, WorkContinuityDoc,
 } from "./work-continuity.js";
 import { resolveProactivePreferencesTextInTx } from "./work-handoff.js";
 
@@ -438,13 +438,23 @@ export async function deliverOrDeferCardAlert(
       }
       return "rejected";
     }
-    const ok = p.onCardAlertNotification(compact({
-      situationId: p.sitId, topicId: p.topicId, title: liveTitle, summary: liveSummary,
-      isCritical: p.isCritical, notificationId: allowed[0]!.pd.identity.notificationId,
-    }));
-    for (const { pd, sendToken } of allowed) {
-      if (ok !== false) await confirmProactiveCompensationNotified(harness, pd.recKey, p.now, ctx, pd.identity, sendToken);
-      else await releaseProactiveNotificationSendLease(harness, pd.recKey, sendToken, ctx);
+    let sent = false;
+    try {
+      sent = p.onCardAlertNotification(compact({
+        situationId: p.sitId, topicId: p.topicId, title: liveTitle, summary: liveSummary,
+        isCritical: p.isCritical, notificationId: allowed[0]!.pd.identity.notificationId,
+      })) !== false;
+    } finally {
+      if (!sent) {
+        for (const { pd, sendToken } of allowed) {
+          await releaseProactiveNotificationSendLease(harness, pd.recKey, sendToken, ctx).catch(() => {});
+        }
+      }
+    }
+    if (sent) {
+      for (const { pd, sendToken } of allowed) {
+        await confirmProactiveCompensationNotified(harness, pd.recKey, p.now, ctx, pd.identity, sendToken);
+      }
     }
     return "delivered";
   }
@@ -619,6 +629,11 @@ export function createCoordinatorQuietTimer(
   return createQuietResumeScheduler({
     now, isBlocked, setTimer: host.setTimer, clearTimer: host.clearTimer,
     computeNextWakeAt: async (nowMs) => {
+      const [contSnap, delivSnap] = await Promise.all([
+        host.harness.snapshot(WorkContinuityDoc, BACKGROUND_CONTEXT),
+        host.harness.snapshot(ProactiveDeliveryDoc, BACKGROUND_CONTEXT),
+      ]);
+      if (!hasDeferredQuietObligations(contSnap, delivSnap)) return { hasDue: false, nextWakeAt: null };
       const proactivePreferencesText = await host.getProactivePreferencesText?.();
       return host.harness.commit((tx) => inspectDeferredQuietWakeScheduleInTx(tx, { now: nowMs, proactivePreferencesText, ledgerDbPath: host.ledger.dbPath }), BACKGROUND_CONTEXT);
     },
@@ -672,15 +687,19 @@ export async function flushResumedQuietHoursObligations(
     compensated += 1;
     const liveTitle = claimed.title ?? d.title, liveSummary = claimed.summary ?? d.summary;
     const summary = (claimed.privateContext ?? d.privateContext) ? NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH : `${liveTitle}：${liveSummary}`.slice(0, 120);
-    if (opts?.emitNotification && opts.emitNotification(compact({
-      id: comp.identity.notificationId, kind: "assistant_alert" as const, topicId: d.target !== "root" ? d.target : "root",
-      summary, privateContext: (claimed.privateContext ?? d.privateContext) ? true : undefined, urgency: "high" as const, soundOverride: true,
-      dedupeKey: comp.identity.notificationId, createdAt: nowFn(),
-    })) !== false) {
+    let emitted = false;
+    try {
+      emitted = Boolean(opts?.emitNotification && opts.emitNotification(compact({
+        id: comp.identity.notificationId, kind: "assistant_alert" as const, topicId: d.target !== "root" ? d.target : "root",
+        summary, privateContext: (claimed.privateContext ?? d.privateContext) ? true : undefined, urgency: "high" as const, soundOverride: true,
+        dedupeKey: comp.identity.notificationId, createdAt: nowFn(),
+      })) !== false);
+    } finally {
+      if (!emitted) await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx).catch(() => {});
+    }
+    if (emitted) {
       await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx, comp.identity, claimed.sendToken);
       notified += 1;
-    } else {
-      await releaseProactiveNotificationSendLease(harness, d.key, claimed.sendToken, ctx);
     }
   }
   return { ...res, compensated, notified };

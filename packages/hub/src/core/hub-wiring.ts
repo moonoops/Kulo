@@ -76,6 +76,7 @@ import { persistVoiceFact } from "../voice-facts.js";
 import { conversationAcceptsVoiceImage, delegateVoiceRequest } from "../voice-delegation.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
 import { createHubAssistantAssembly } from "./hub-assistant-wiring.js";
+import type { HubSuperagentAssembly } from "./hub-superagent-wiring.js";
 import { mutateProactivePreferencesWithRevision, WorkContinuityDoc } from "../work-continuity.js";
 import type { KuloBackstageWakeEvent, ReconcilePendingOwnerWakesResult } from "../work-handoff.js";
 import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
@@ -110,8 +111,9 @@ export interface HubInternals {
   handoverBarrierActive: boolean; handoverBarrierTimer: ReturnType<typeof setTimeout> | null;
   runtimeGates: HubRuntimeGates; closeHealthBridge: () => Promise<void>;
   checkBackRuntime: CheckBackRuntime;
+  superagent: HubSuperagentAssembly;
   reconcileOwnerWakes: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
-  setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => void | Promise<void>) | undefined) => void;
+  setBackstageWakeHandler: (handler: ((ev: KuloBackstageWakeEvent) => boolean | void | Promise<boolean | void>) | undefined) => void;
   androidNotifications: KuloAndroidNotifications;
   capAssembly?: HubCapabilityAssembly;
   watchdog: HubWatchdog; failureRecovery: HubFailureRecovery; projection: HubMessageProjection;
@@ -224,7 +226,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const {
     assistantLedger, ambientModel, sparkMail, larkConnector, appleHealth, haLanAudio, homeAssistant,
     available, asstShared, assistantProactiveWake, assistantCoordinator, assistantSorter,
-    assistantWatchRules, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
+    assistantWatchRules, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, closeHealthBridge,
   } = createHubAssistantAssembly({
     rt, init: p, state: _rt, delivery, runtimeGates, assistantEchoSuppressor, acpRelay, emit, hasNotificationListeners,
     lazy: {
@@ -467,6 +469,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       pruneCommittedBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
     },
     onTopicIdle: (tid, cid, lv, val) => {
+      superagent.noteForegroundActivity();
+      superagent.maybeScheduleQuietTending(tid);
       bm.history.schedule(Number(cid));
       if (lv.author && !lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
       void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
@@ -757,7 +761,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
   });
   Object.assign(_rt, {
-    runtimeGates, closeHealthBridge, checkBackRuntime, reconcileOwnerWakes, setBackstageWakeHandler, androidNotifications, capAssembly, watchdog, failureRecovery,
+    runtimeGates, closeHealthBridge, checkBackRuntime, superagent, reconcileOwnerWakes, setBackstageWakeHandler, androidNotifications, capAssembly, watchdog, failureRecovery,
     projection, contextGuard, topics, chat, connectionsBridge, hostActions, stagedApply, ticketDispatch,
     mediaDelivery, mainArchive, ticketReconciler, ticketControl, ticketQuotaResume, externalClientAdmin,
     externalRuntime, mainBrain, ticketInspection, specialists: new SpecialistServices(rt, harness, ambientModel, assistantLedger, redactAsst),
