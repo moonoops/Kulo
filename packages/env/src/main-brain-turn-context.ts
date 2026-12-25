@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ExternalAgentKind, MainBrainPosture } from "@kulo/protocol";
 import { prependKuloInstructions } from "./external-agent-validation.js";
 
 /**
@@ -92,6 +93,40 @@ export function isAcpCompactionNotification(kind: string, update: Record<string,
   return false;
 }
 
+const MAX_INLINE_COMBINED_ZH_CHARS = 2_200;
+const MAX_INLINE_COMBINED_EN_CHARS = 3_800;
+const KULO_INSTRUCTIONS_WRAPPER_LEN = "<kulo_instructions>\n\n</kulo_instructions>".length;
+const KULO_SESSION_CONTEXT_WRAPPER_LEN = "<kulo_session_context>\n\n</kulo_session_context>".length;
+
+/**
+ * Shared out-of-band static `SOUL.md` channel check (mirrors Hub `prompts/main-brain-acp.ts`).
+ * Only `hermes` in `isolated_brain` writes `SOUL.md` out-of-band on disk; all other drivers
+ * (`codex`, `antigravity`, `pi`, `claude-code`, and `hermes` in `federated_os`) deliver
+ * `staticPrompt + sessionSeed` inline within the turn's combined character budget.
+ */
+export function usesOutOfBandStaticSoulChannel(
+  kind?: ExternalAgentKind,
+  posture: MainBrainPosture = "isolated_brain",
+): boolean {
+  return kind === "hermes" && posture === "isolated_brain";
+}
+
+function inferInlineCombinedBudget(staticText?: string, explicitCap?: number): number | undefined {
+  if (typeof explicitCap === "number" && explicitCap > 0) return explicitCap;
+  const s = staticText?.trim();
+  if (!s) return undefined;
+  if (s.startsWith("# Dynamic Runtime Context")) return MAX_INLINE_COMBINED_EN_CHARS;
+  if (s.startsWith("# 动态运行上下文")) return MAX_INLINE_COMBINED_ZH_CHARS;
+  return undefined;
+}
+
+const clipInline = (text: string, maxChars: number): string => {
+  const clean = text.trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  return maxChars === 1 ? "…" : `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+};
+
 export interface ThreePlaneTurnPromptOptions {
   nativeSystemDelivered: boolean;
   reanchor: boolean;
@@ -99,16 +134,33 @@ export interface ThreePlaneTurnPromptOptions {
   sessionSeed?: string;
   contextDelta?: string;
   prompt: string;
+  kind?: ExternalAgentKind;
+  posture?: MainBrainPosture;
+  maxCombinedChars?: number;
 }
 
 /** Builds the minimal per-turn user prompt payload across Three-Plane delivery channels. */
 export function buildThreePlaneTurnPrompt(opts: ThreePlaneTurnPromptOptions): string {
-  const seed = opts.sessionSeed?.trim();
+  const staticBody = opts.staticPrompt?.trim();
+  let seed = opts.sessionSeed?.trim();
   if (opts.reanchor) {
+    const outOfBand = usesOutOfBandStaticSoulChannel(opts.kind, opts.posture);
+    const cap = !outOfBand ? inferInlineCombinedBudget(staticBody, opts.maxCombinedChars) : undefined;
     if (opts.nativeSystemDelivered) {
+      if (seed && cap !== undefined && staticBody) {
+        const maxSeed = Math.max(0, cap - staticBody.length - KULO_SESSION_CONTEXT_WRAPPER_LEN - 2);
+        seed = clipInline(seed, maxSeed);
+      }
       return seed ? `<kulo_session_context>\n${seed}\n</kulo_session_context>\n\n${opts.prompt}` : opts.prompt;
     }
-    const combined = [opts.staticPrompt?.trim(), seed].filter(Boolean).join("\n\n");
+    if (seed && cap !== undefined && staticBody) {
+      const maxSeed = Math.max(0, cap - staticBody.length - KULO_INSTRUCTIONS_WRAPPER_LEN - 2);
+      seed = clipInline(seed, maxSeed);
+    }
+    let combined = [staticBody, seed].filter(Boolean).join("\n\n");
+    if (combined && cap !== undefined && combined.length + KULO_INSTRUCTIONS_WRAPPER_LEN > cap) {
+      combined = clipInline(combined, Math.max(1, cap - KULO_INSTRUCTIONS_WRAPPER_LEN));
+    }
     return combined ? prependKuloInstructions(combined, opts.prompt) : opts.prompt;
   }
   const delta = opts.contextDelta?.trim();

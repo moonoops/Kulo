@@ -50,15 +50,26 @@ import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { reviewRelationship } from "../packages/hub/src/core/hub-confirmations.js";
 import { ProactiveDeliveryDoc, admitProactiveDeliveryInTx, resolveDeliveryObligationId } from "../packages/hub/src/proactive-delivery.js";
-import { claimProactiveNotificationSend, confirmProactiveCompensationNotified, ruleVersion } from "../packages/hub/src/assistant-delivery.js";
+import {
+  claimProactiveNotificationSend, confirmProactiveCompensationNotified, deliverOrDeferCardAlert,
+  hasAuthorizedWakeWatchRule, inspectProactiveSendLeaseWakeSchedule, ruleVersion,
+} from "../packages/hub/src/assistant-delivery.js";
+import { KuloHttpError } from "../packages/hub/src/core/errors.js";
 import { HubTopicManager } from "../packages/hub/src/hub-topic-manager.js";
+import {
+  KuloIdentityFiles, PROACTIVE_PREFERENCES_FILE, PROACTIVE_PREFERENCES_PENDING_FILE,
+  type ProactivePreferencesPendingRecord,
+} from "../packages/hub/src/identity-files.js";
+import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createQuietResumeScheduler } from "../packages/hub/src/quiet-window.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc,
   WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { createAssistantToolsExtension} from "../packages/hub/src/tools-assistant.js";
-import { WorkContinuityDoc } from "../packages/hub/src/work-continuity.js";
+import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
+import { ensureWorkContinuityState, WorkContinuityDoc } from "../packages/hub/src/work-continuity.js";
+import { tryApplyExplicitWorkTransferFromTurnInTx } from "../packages/hub/src/work-handoff.js";
 import { createTestVault, makeAssistantEvent, makeConnectorBatch,
-  makeConnectorEvent } from "./helpers/domain-fixtures.js";
+  makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import { configureFauxBackground, createHubFixture, textTurn as txt,
   toolTurn as call } from "./helpers/hub-harness.js";
@@ -3086,5 +3097,546 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     prefsHook = undefined;
     expect(emitted).toHaveLength(0);
     expect(surfaced).toHaveLength(0);
+  });
+
+  it("Gate 2 R5 (R4-03, R4-06, R4-07, R4-13, MF-13): enforces fail-closed live watch-rule DND verification, 30s send-lease timer wakeup & try/finally release, confirm-gated HA speech, non-swallowed natural-turn transfer errors, and pending preferences crash reconciliation", async () => {
+    const ledger = mkLed("kulo-r5-all-");
+    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
+    registerCleanup(() => harness.close(BG));
+    const rootConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    const rootCid = Number(rootConv.id);
+
+    const t2259 = Date.UTC(2026, 11, 27, 22, 59, 30);
+    const t2301 = Date.UTC(2026, 11, 27, 23, 1, 0);
+    let clock = t2259;
+
+    // --- [1] R4-03: hasAuthorizedWakeWatchRule Fail-Closed on missing cache + live AssistantDoc verification at 23:01 after 22:59 hit & pause ---
+    const sampleRule = makeRule({ id: "wr_unit_03", label: "核心盯盘", mode: "continuous", apps: ["飞书"], keywords: ["核心发布"] });
+    const sampleVer = ruleVersion(sampleRule);
+    expect(hasAuthorizedWakeWatchRule(undefined, { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], privateContext: true }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], healthWatchRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], triggerSourceApp: "apple-health" }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([{ ...sampleRule, apps: ["Apple Health"] }], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], matchedRuleVersions: { wr_unit_03: "v-stale" } }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], matchedRuleVersions: { wr_unit_03: sampleVer } }, t2301, { topicId: "topic-other" })).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([{ ...sampleRule, status: "paused" }], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([{ ...sampleRule, plan: { revision: 1, pauseReason: "user_paused" } }], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([{ ...sampleRule, plan: { revision: 1, cancelledAt: t2259 } }], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([{ ...sampleRule, expiresAt: t2301 }], { matchedRuleIds: ["wr_unit_03"] }, t2301)).toBe(false);
+    expect(hasAuthorizedWakeWatchRule([sampleRule], { matchedRuleIds: ["wr_unit_03"], matchedRuleVersions: { wr_unit_03: sampleVer } }, t2301)).toBe(true);
+
+    await harness.commit(async (tx) => {
+      const [doc, st] = await Promise.all([tx.doc(AssistantDoc), tx.doc(KuloStateDoc)]);
+      ensureAssistantState(doc);
+      ensureDefaultRootTopic(st, "Kulo");
+      st.topics!.root!.conversationId = rootCid;
+      st.conversationToTopic![String(rootCid)] = "root";
+      doc.enabled = true;
+      doc.lark = { enabled: true, selectedProfiles: ["default"] };
+      doc.quietHours = { enabled: true, start: "23:00", end: "08:00", timezone: "UTC", allowWatchRules: true };
+      doc.watchRules = [
+        makeRule({ id: "wr_r5_pause", label: "晚间发布盯盘", mode: "continuous", apps: ["飞书"], keywords: ["晚间发布"] }),
+        makeRule({ id: "wr_r5_active", label: "持续有效盯盘", mode: "continuous", apps: ["飞书"], keywords: ["持续有效"] }),
+      ];
+    }, BG);
+
+    const timers = new Map<number, { fn: () => void; dueAt: number }>();
+    let nextTimerId = 1;
+    const emitted: P.MainSessionNotificationEvent[] = [];
+    const surfaced: string[] = [];
+    let emitOnline = true;
+    let throwOnItemsChanged = false;
+
+    const wakeService = reg(new AssistantProactiveWakeService({
+      harness, redact: idFn, agentName: () => "Kulo",
+      canMutateState: () => true, isVoiceCallActive: () => false,
+      queueChat: (_tid, fn) => fn(),
+      resolveWatchedTopic: async () => ({ topicId: "root", conversation: rootConv }),
+      resumeIfNotRecovering: () => {},
+      onItemsChanged: () => {
+        if (throwOnItemsChanged) throw new Error("UI broadcast failed after claim");
+      },
+      onTopicsChanged: () => {},
+      emitNotification: (ev) => {
+        if (!emitOnline) return false;
+        emitted.push(ev);
+        return true;
+      },
+      verifySourceEvents: (ids, versions) => ledger.verifySourceEvents(ids, versions),
+      ledgerDbPath: ledger.dbPath,
+      getProactivePreferencesText: () => "",
+      setTimer: (fn, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, dueAt: clock + delayMs });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (handle) => { timers.delete(handle as unknown as number); },
+      now: () => clock,
+    }));
+
+    const { inserted: ins03 } = await ingEvents(ledger, "local", "r5-b03", [
+      makeConnectorEvent({ nativeEventId: "r5-ev-03", appId: "lark:default", appLabel: "飞书", sender: "SRE", title: "SRE", body: "晚间发布流水线已启动", occurredAt: t2259 }),
+    ], { driverId: "lark-cli", now: t2259 });
+    const rulePauseSnap = (await snapAsst(harness))!.watchRules!.find((r) => r.id === "wr_r5_pause")!;
+    const wakeOut03 = await wakeService.executeWake({
+      situationId: "sit_r5_03", situationKey: "lark:r5_03",
+      digest: {
+        id: "dig-r5-03", situationKey: "lark:r5_03", appId: ins03[0]!.appId, appLabel: ins03[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins03[0]!.body, eventIds: [ins03[0]!.id],
+        firstAt: t2259, lastAt: t2259, createdAt: t2259,
+      } as never,
+      events: [ins03[0]!], title: "晚间发布", summary: "晚间发布流水线已启动",
+      matchedRules: [rulePauseSnap], isCritical: false, priorUpdatedAt: 0,
+    });
+    expect(wakeOut03.status).toBe("woken");
+
+    // At 23:00:10 user pauses `wr_r5_pause` directly in AssistantDoc (without any manual cache sync call!)
+    clock = Date.UTC(2026, 11, 27, 23, 0, 10);
+    await commitAsst(harness, (doc) => {
+      const target = doc.watchRules?.find((r) => r.id === "wr_r5_pause");
+      if (target) target.status = "paused";
+    });
+
+    // At 23:01 reply completes -> decorateTopicNotification MUST refuse DND breakthrough for the paused rule!
+    clock = t2301;
+    let replyEid03 = 0;
+    await harness.commit(async (tx) => {
+      const e = await tx.appendEntry(AssistantEntry, rootConv.id, { model: [fauxAssistantMessage("晚间发布核查完毕")] });
+      replyEid03 = Number(e.id);
+    }, BG);
+    const entries03 = (await rootConv.entries({ order: "ascending" }, 50, undefined, BG)).items;
+    expect(wakeService.decorateTopicNotification(
+      { id: "n-r5-03-paused", kind: "reply_completed", topicId: "root", summary: "晚间发布核查完毕", createdAt: t2301 },
+      entries03,
+      replyEid03,
+    )).toBeNull();
+
+    // Active rule `wr_r5_active` still breaks through DND at 23:01 cleanly
+    const activeRuleVer = ruleVersion((await snapAsst(harness))!.watchRules!.find((r) => r.id === "wr_r5_active")!);
+    const activeWake = fakeEntry(901, CoordinatorEventEntry.kind, {
+      eventKind: "assistant_proactive_wake", wakeId: "wake-r5-active",
+      matchedRuleIds: ["wr_r5_active"], matchedRuleVersions: { wr_r5_active: activeRuleVer },
+      triggerSourceApp: "lark:default", situationId: "sit_r5_active", wakeUrgency: "high", createdAt: t2259,
+    });
+    const activeReply = fakeEntry(902, AssistantEntry.kind, undefined, [{ role: "assistant", content: [{ type: "text", text: "有效规则回复" }] }]);
+    expect(wakeService.decorateTopicNotification(
+      { id: "n-r5-03-active", kind: "reply_completed", topicId: "root", summary: "有效规则回复", createdAt: t2301 },
+      [activeWake, activeReply],
+      902,
+    )).not.toBeNull();
+
+    // --- [2] R4-06: 30s send lease expiry included in #quietTimer nextWakeAt + gapless try/finally lease release ---
+    const tDay = Date.UTC(2026, 11, 28, 10, 0, 0);
+    clock = tDay;
+    emitted.length = 0;
+    timers.clear();
+    const rec06 = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-r5-06", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+      situationId: "sit_r5_06", situationKey: "lark:r5_06", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "租约自愈标题", summary: "租约崩溃到期自动补发", ruleIds: ["wr_r5_active"],
+      requestId: "kulo:assistant-wake:wake-r5-06",
+      reviewOutcome: "failed", disposition: "deliver", deliveryStatus: "owed",
+      notificationPending: true, notificationId: "notif-r5-06", compensatedAt: tDay, createdAt: tDay, updatedAt: tDay,
+    }), BG);
+    const id06 = { obligationId: resolveDeliveryObligationId(rec06), generation: 1, notificationId: "notif-r5-06" };
+    const crashedClaim = await claimProactiveNotificationSend(harness, { recKey: rec06.key, expected: id06, now: () => clock }, BG);
+    expect(crashedClaim.allowed).toBe(true);
+
+    // 5s later (inside 30s lease), process restarts/reconnects and runs reconcilePendingDeliveries:
+    // 0 duplicate send now, AND #quietTimer MUST schedule wake at tDay + 30_000!
+    clock = tDay + 5_000;
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(0);
+    const leaseScheduleSnap = inspectProactiveSendLeaseWakeSchedule(await harness.snapshot(ProactiveDeliveryDoc, BG), clock);
+    expect(leaseScheduleSnap).toEqual({ hasDue: false, nextWakeAt: tDay + 30_000 });
+    const armedDueAts = [...timers.values()].map((t) => t.dueAt);
+    expect(armedDueAts).toContain(tDay + 30_000);
+
+    // Advance clock to lease expiry (tDay + 30_000) and fire the scheduled timer -> automatically recovers & delivers!
+    clock = tDay + 30_000;
+    const dueTimers = [...timers.entries()].filter(([, t]) => t.dueAt <= clock);
+    expect(dueTimers.length).toBeGreaterThan(0);
+    for (const [tid, t] of dueTimers) {
+      timers.delete(tid);
+      t.fn();
+    }
+    for (let i = 0; i < 20 && emitted.length === 0; i++) await sleep(10);
+    expect(emitted).toHaveLength(1);
+    const recovered06 = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec06.key] as unknown as {
+      deliveryStatus: string; notifiedAt?: number; activeSendToken?: string; sendingLeaseUntil?: number;
+    };
+    expect(recovered06.deliveryStatus).toBe("published");
+    expect(recovered06.notifiedAt).toBe(tDay + 30_000);
+    expect(recovered06.activeSendToken).toBeUndefined();
+    expect(recovered06.sendingLeaseUntil).toBeUndefined();
+
+    // Gapless try/finally: if onItemsChanged throws right after claimProactiveNotificationSend succeeds, finally MUST release lease!
+    clock = tDay + 40_000;
+    emitted.length = 0;
+    const rec06Finally = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-r5-06-fin", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+      situationId: "sit_r5_06_fin", situationKey: "lark:r5_06_fin", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "异常释放标题", summary: "UI回调抛错释放租约", ruleIds: ["wr_r5_active"],
+      requestId: "kulo:assistant-wake:wake-r5-06-fin",
+      reviewOutcome: "failed", disposition: "deliver", deliveryStatus: "owed",
+      notificationPending: true, notificationId: "notif-r5-06-fin", compensatedAt: clock, createdAt: clock, updatedAt: clock,
+    }), BG);
+    throwOnItemsChanged = true;
+    await wakeService.reconcilePendingDeliveries(BG).catch(() => {});
+    throwOnItemsChanged = false;
+    const afterThrowSnap = (await harness.snapshot(ProactiveDeliveryDoc, BG))!.records[rec06Finally.key] as unknown as {
+      notifiedAt?: number; activeSendToken?: string; sendingLeaseUntil?: number;
+    };
+    expect(afterThrowSnap.notifiedAt).toBeUndefined();
+    expect(afterThrowSnap.activeSendToken).toBeUndefined();
+    expect(afterThrowSnap.sendingLeaseUntil).toBeUndefined();
+    // Because lease was released immediately in finally, immediate retry succeeds without waiting 30s!
+    await wakeService.reconcilePendingDeliveries(BG);
+    expect(emitted).toHaveLength(1);
+
+    // --- [3] R4-07: deliverOrDeferCardAlert & AssistantCoordinator return "rejected" and block HA voice unless claim + emit + confirm ALL succeed ---
+    clock = tDay + 60_000;
+    emitted.length = 0;
+    surfaced.length = 0;
+    const rec07a = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-r5-07a", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+      situationId: "sit_r5_07a", situationKey: "lark:r5_07a", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "外发失败阻断语音", summary: "外发返回false", ruleIds: ["wr_r5_active"],
+      requestId: "kulo:assistant-wake:wake-r5-07a",
+      reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "owed",
+      notificationPending: true, notificationId: "notif-r5-07a", compensatedAt: clock, createdAt: clock, updatedAt: clock,
+    }), BG);
+    const id07a = { obligationId: resolveDeliveryObligationId(rec07a), generation: 1, notificationId: "notif-r5-07a" };
+    const res07EmitFalse = await deliverOrDeferCardAlert(harness, {
+      sitId: "sit_r5_07a", sitKey: "lark:r5_07a", kind: "alert", topicId: "root", targetTopicId: "root",
+      sourceApp: "lark:default", sourceLabel: "飞书", title: "外发失败阻断语音", summary: "外发返回false",
+      isCritical: false, track: "requested",
+      pendingDeliveries: [{ recKey: rec07a.key, identity: id07a }], continuousRules: [],
+      syncQuietTimer: async () => {},
+      onCardAlertNotification: () => false,
+      now: () => clock,
+    }, BG);
+    expect(res07EmitFalse).toBe("rejected");
+
+    // Concurrent forget/cancellation AFTER claimProactiveNotificationSend and BEFORE confirmProactiveCompensationNotified -> MUST return "rejected"!
+    const rec07b = await harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+      wakeId: "wake-r5-07b", target: "root", conversationId: rootCid, generation: 1, track: "requested",
+      situationId: "sit_r5_07b", situationKey: "lark:r5_07b", sourceApp: "lark:default", sourceLabel: "飞书",
+      title: "确认前并发忘却", summary: "确认返回false阻断语音", ruleIds: ["wr_r5_active"],
+      requestId: "kulo:assistant-wake:wake-r5-07b",
+      reviewOutcome: "blocked", disposition: "deliver", deliveryStatus: "owed",
+      notificationPending: true, notificationId: "notif-r5-07b", compensatedAt: clock, createdAt: clock, updatedAt: clock,
+    }), BG);
+    const id07b = { obligationId: resolveDeliveryObligationId(rec07b), generation: 1, notificationId: "notif-r5-07b" };
+    let coord07EmitOk = true;
+    const coord07 = reg(new AssistantCoordinator({
+      harness, ledger, now: () => clock,
+      getProactivePreferencesText: () => "",
+      ambientModel: {
+        completeZeroToolJson: async () => JSON.stringify({
+          action: "upsert_card", kind: "alert", title: "告警", summary: "详情",
+          matchedRuleIds: ["wr_r5_07_coord", "wr_r5_07_emit_false"],
+        }),
+      } as never,
+      agentName: () => "Kulo", redact: idFn, envDisplayName: () => "Mac",
+      isForegroundBusy: () => false,
+      createDetachedOrchestratorConversation: async () => ({ id: rootConv.id }),
+      onItemsChanged: () => {}, onTopicsChanged: () => {},
+      executeProactiveWake: (inp) => wakeService.executeWake(inp),
+      reconcileProactiveDeliveries: (c) => wakeService.reconcilePendingDeliveries(c).then(() => {}),
+      onCardAlertNotification: (inp) => {
+        if (!coord07EmitOk) return false;
+        // Queue durable cancellation (simulating concurrent forgetEvents) right before confirmProactiveCompensationNotified's commit!
+        void harness.commit(async (tx) => {
+          const pd = await tx.doc(ProactiveDeliveryDoc);
+          for (const r of Object.values(pd.records ?? {})) {
+            if (r.notificationId === inp.notificationId) {
+              r.reviewOutcome = "cancelled";
+              r.notificationPending = false;
+            }
+          }
+        }, BG);
+        return true;
+      },
+      onAlertSurfaced: (ev) => { surfaced.push(ev.situationId); },
+    }));
+    const res07ConfirmFalse = await deliverOrDeferCardAlert(harness, {
+      sitId: "sit_r5_07b", sitKey: "lark:r5_07b", kind: "alert", topicId: "root", targetTopicId: "root",
+      sourceApp: "lark:default", sourceLabel: "飞书", title: "确认前并发忘却", summary: "确认返回false阻断语音",
+      isCritical: false, track: "requested",
+      pendingDeliveries: [{ recKey: rec07b.key, identity: id07b }], continuousRules: [],
+      syncQuietTimer: async () => {},
+      onCardAlertNotification: (inp) => {
+        void harness.commit(async (tx) => {
+          const r = (await tx.doc(ProactiveDeliveryDoc)).records?.[rec07b.key];
+          if (r) { r.reviewOutcome = "cancelled"; r.notificationPending = false; }
+        }, BG);
+        void inp;
+        return true;
+      },
+      now: () => clock,
+    }, BG);
+    expect(res07ConfirmFalse).toBe("rejected");
+
+    await commitAsst(harness, (doc) => {
+      doc.watchRules = [
+        ...(doc.watchRules ?? []),
+        makeRule({ id: "wr_r5_07_coord", label: "语音门控一次性规则", mode: "once", apps: ["飞书"], condition: "语音门控测试" }),
+        makeRule({ id: "wr_r5_07_emit_false", label: "外发失败语音阻断规则", mode: "once", apps: ["飞书"], condition: "外发失败测试" }),
+      ];
+    });
+    const { inserted: ins07c } = await ingEvents(ledger, "local", "r5-b07c", [
+      makeConnectorEvent({ nativeEventId: "r5-ev-07c", appId: "lark:default", appLabel: "飞书", sender: "Sec", title: "Sec", body: "语音门控测试消息", occurredAt: clock }),
+    ], { driverId: "lark-cli", now: clock });
+    coord07.enqueueEscalation({
+      digest: {
+        id: "dig-r5-07c", situationKey: "lark:r5_07c", appId: ins07c[0]!.appId, appLabel: ins07c[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins07c[0]!.body, eventIds: [ins07c[0]!.id],
+        firstAt: clock, lastAt: clock, createdAt: clock,
+      } as never,
+      events: [ins07c[0]!], matchedRuleIds: ["wr_r5_07_coord"],
+    });
+    await coord07.waitIdle();
+    expect(surfaced).toHaveLength(0);
+
+    coord07EmitOk = false;
+    const { inserted: ins07d } = await ingEvents(ledger, "local", "r5-b07d", [
+      makeConnectorEvent({ nativeEventId: "r5-ev-07d", appId: "lark:default", appLabel: "飞书", sender: "Sec", title: "Sec", body: "外发失败测试消息", occurredAt: clock + 1_000 }),
+    ], { driverId: "lark-cli", now: clock + 1_000 });
+    coord07.enqueueEscalation({
+      digest: {
+        id: "dig-r5-07d", situationKey: "lark:r5_07d", appId: ins07d[0]!.appId, appLabel: ins07d[0]!.appLabel,
+        category: "work", urgency: "high", digest: ins07d[0]!.body, eventIds: [ins07d[0]!.id],
+        firstAt: clock + 1_000, lastAt: clock + 1_000, createdAt: clock + 1_000,
+      } as never,
+      events: [ins07d[0]!], matchedRuleIds: ["wr_r5_07_emit_false"],
+    });
+    await coord07.waitIdle();
+    expect(surfaced).toHaveLength(0);
+
+    // --- [4] R4-13: MainBrainAcpRunner natural turn MUST NOT swallow KuloHttpError from tryApplyExplicitWorkTransferFromTurnInTx ---
+    const designerConv = await harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
+    await harness.commit(async (tx) => {
+      const [st, cont] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(WorkContinuityDoc)]);
+      ensureWorkContinuityState(cont);
+      st.topics!["topic-designer"] = {
+        id: "topic-designer", conversationId: Number(designerConv.id), title: "Designer", createdAt: clock, updatedAt: clock,
+        collaboration: { kind: "direct", members: ["designer"], revision: 1 },
+      };
+      st.conversationToTopic![String(designerConv.id)] = "topic-designer";
+      st.workspaceAgents = {
+        ...(st.workspaceAgents ?? {}),
+        designer: {
+          id: "designer", name: "Designer", topicId: "topic-designer", enabled: true,
+          instructions: "", memory: "", revision: 1,
+          assistant: { defaultProvider: "openai", defaultModel: "faux-1", thinkingLevel: "off" },
+        } as never,
+      };
+      cont.goals["G-r5-13"] = {
+        id: "G-r5-13", title: "核心交接目标", assistantDistillation: "核心交接目标", userWords: "核心交接目标",
+        status: "active", owner: "kulo", supervisors: [],
+        topicId: "root", conversationId: rootCid, generation: 1, authEpoch: "stale-epoch-r5-13",
+        createdAt: clock, updatedAt: clock,
+      } as never;
+    }, BG);
+
+    const appendUserMsg = async (conv: typeof rootConv, text: string, reqId: string) => {
+      const sub = await conv.submit({
+        type: "write", requestId: reqId,
+        entry: {
+          kind: KuloUserEntry.kind,
+          data: { kuloContentVersion: 1, text, attachments: [], requestId: reqId, createdAt: clock },
+          model: [{ role: "user", content: text, timestamp: clock }],
+        } as never,
+      }, BG);
+      return Number(((await sub.wait(BG)) as { entry?: EntryId }).entry);
+    };
+
+    const conflictSupText = "让 Designer 帮我盯着目标 G-r5-13";
+    const transferText = "请 Designer 接手目标 G-r5-13";
+    const transferUserEid = await appendUserMsg(rootConv, conflictSupText, "r5-13-transfer-409");
+    const unauthUserEid = await appendUserMsg(designerConv, transferText, "r5-13-transfer-403");
+
+    let externalAgentRunCalls = 0;
+    const hermesClient: P.ExternalClientConnection = {
+      id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes Local",
+      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1,
+    };
+    const runner13 = reg(new MainBrainAcpRunner({
+      harness,
+      pollIntervalMs: 10,
+      envManager: {
+        localEnvId: "local",
+        getEnvDescriptor: (id) => (id === "local" ? makeEnvDescriptor({ id: "local", name: "Mac", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp" }) : undefined),
+        listEnvs: () => [makeEnvDescriptor({ id: "local", name: "Mac", kind: "local", platform: "darwin", arch: "arm64", rootDir: "/tmp" })],
+        requestExternalAgent: async (_envId, req) => {
+          if (req.operation === "run") externalAgentRunCalls += 1;
+          throw new Error("requestExternalAgent MUST NOT be called when explicit transfer fails");
+        },
+      },
+      getSettings: () => ({
+        model: { mainBrain: { provider: "acp:hermes", modelId: "custom:qwen4", thinkingLevel: "medium", posture: "isolated_brain" } },
+        externalClients: { [hermesClient.id]: hermesClient },
+      }),
+      onLiveChange: () => {},
+    }));
+
+    // Sanity-verify the exact 409 & 403 KuloHttpError thrown by tryApplyExplicitWorkTransferFromTurnInTx:
+    const entries409 = (await rootConv.entries({ minEntryId: transferUserEid as EntryId, maxEntryId: transferUserEid as EntryId }, 1, undefined, BG)).items;
+    await expect(harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, rootCid, entries409, clock + 1), BG))
+      .rejects.toMatchObject({ status: 409, code: "stale_owner_grant" });
+    const designerCid = Number(designerConv.id);
+    const entries403 = (await designerConv.entries({ minEntryId: unauthUserEid as EntryId, maxEntryId: unauthUserEid as EntryId }, 1, undefined, BG)).items;
+    await expect(harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, designerCid, entries403, clock + 2), BG))
+      .rejects.toMatchObject({ status: 403 });
+
+    const turn13 = runner13.enqueueTurn({
+      topicId: "root", conversationId: rootCid, promptText: conflictSupText, inputEntryId: transferUserEid,
+    });
+    await turn13.done;
+    expect(externalAgentRunCalls).toBe(0);
+    expect(runner13.getLiveOverlay(rootCid)?.runFailure).toBeDefined();
+    expect((await harness.snapshot(WorkContinuityDoc, BG))?.goals["G-r5-13"]?.owner).toBe("kulo");
+
+    const turn13Unauth = runner13.enqueueTurn({
+      topicId: "topic-designer", conversationId: designerCid, promptText: transferText, inputEntryId: unauthUserEid,
+    });
+    await turn13Unauth.done;
+    expect(externalAgentRunCalls).toBe(0);
+    expect(runner13.getLiveOverlay(designerCid)?.runFailure).toBeDefined();
+
+    // --- [5] MF-13 Breakpoint 2: .proactive-preferences.pending.json crash split self-healing & 4xx business-rejection rollback ---
+    const idDir = useTempDir("kulo-r5-mf13-id-");
+    const pendingFilePath = path.join(idDir, PROACTIVE_PREFERENCES_PENDING_FILE);
+    const prefsFilePath = path.join(idDir, PROACTIVE_PREFERENCES_FILE);
+    let durablePrefsRev = 0;
+    let durablePrefsText = "";
+    const mkIdFiles = () => {
+      const f = new KuloIdentityFiles(() => ({ directory: idDir, directoryRevision: 1 }), { managedDirectory: idDir });
+      f.setProactivePreferencesRevisionReader(() => durablePrefsRev);
+      return f;
+    };
+
+    const idFiles1 = mkIdFiles();
+    const v1Content = "# 主动提醒偏好\n- 每天 23:00–08:00 免打扰。\n";
+    const r0 = await idFiles1.read(PROACTIVE_PREFERENCES_FILE);
+    const savedV1 = await idFiles1.saveProactivePreferences(
+      { expected: r0.version, content: v1Content, summary: "初始化免打扰" },
+      {
+        commitInLock: ({ nextContent, proposedRevision }) => {
+          durablePrefsRev = proposedRevision;
+          durablePrefsText = nextContent;
+          return durablePrefsRev;
+        },
+      },
+    );
+    expect(savedV1.proactivePreferencesRevision).toBe(1);
+    expect(fs.existsSync(pendingFilePath)).toBe(false);
+
+    // (5a) Crash / transient failure in commitInLock AFTER proactive-preferences.md is replaced on disk:
+    const v2Content = "# 主动提醒偏好\n- 每天 22:00–08:00 免打扰；关闭早报。\n";
+    await expect(
+      idFiles1.saveProactivePreferences(
+        { expected: savedV1.version, content: v2Content, summary: "延长免打扰并关早报" },
+        {
+          commitInLock: () => {
+            throw new Error("SQLITE_IOERR: simulated process crash after file rename");
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ status: 503, code: "identityDurabilityFailed" });
+
+    expect(fs.readFileSync(prefsFilePath, "utf8")).toBe(v2Content);
+    expect(fs.existsSync(pendingFilePath)).toBe(true);
+    const pendingJson = JSON.parse(fs.readFileSync(pendingFilePath, "utf8")) as ProactivePreferencesPendingRecord;
+    expect(pendingJson).toMatchObject({
+      operation: "save", opSummary: "延长免打扰并关早报",
+      directoryRevision: 1, preferencesRevision: 2,
+    });
+    expect(typeof pendingJson.targetSha256).toBe("string");
+    expect(typeof pendingJson.backupId).toBe("string");
+    expect(durablePrefsRev).toBe(1);
+
+    // Simulate process restart with a fresh KuloIdentityFiles instance -> next read() reconciles durable state & deletes pending file!
+    const idFilesRestarted = mkIdFiles();
+    const replayedRecords: ProactivePreferencesPendingRecord[] = [];
+    idFilesRestarted.setProactivePreferencesPendingReconciler((p) => {
+      replayedRecords.push(p);
+      durablePrefsRev = p.preferencesRevision;
+      durablePrefsText = p.content;
+      return durablePrefsRev;
+    });
+    const readAfterCrash = await idFilesRestarted.read(PROACTIVE_PREFERENCES_FILE);
+    expect(replayedRecords).toHaveLength(1);
+    expect(fs.existsSync(pendingFilePath)).toBe(false);
+    expect(durablePrefsRev).toBe(2);
+    expect(durablePrefsText).toBe(v2Content);
+    expect(readAfterCrash.content).toBe(v2Content);
+    expect(readAfterCrash.version.preferencesRevision).toBe(2);
+
+    // (5b) Explicit 4xx KuloHttpError business rejection in commitInLock rolls back disk file via backupId & deletes pending file!
+    const v3Rejected = "# 主动提醒偏好\n- 暂停所有主动提醒。\n";
+    await expect(
+      idFilesRestarted.saveProactivePreferences(
+        { expected: readAfterCrash.version, content: v3Rejected, summary: "尝试写入被拒绝版本" },
+        {
+          commitInLock: () => {
+            throw new KuloHttpError(409, "preferences_epoch_rejected", "业务状态冲突拒绝提交");
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "preferences_epoch_rejected" });
+    expect(fs.existsSync(pendingFilePath)).toBe(false);
+    expect(fs.readFileSync(prefsFilePath, "utf8")).toBe(v2Content);
+    expect(durablePrefsRev).toBe(2);
+
+    // (5c) Crash first, then explicit 4xx business rejection during restart replay -> rolls back disk file from backupId & clears pending!
+    const readBefore5c = await idFilesRestarted.read(PROACTIVE_PREFERENCES_FILE);
+    await expect(
+      idFilesRestarted.saveProactivePreferences(
+        { expected: readBefore5c.version, content: v3Rejected, summary: "崩溃后重放被业务拒绝" },
+        { commitInLock: () => { throw new Error("Simulated crash before durable commit"); } },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(fs.existsSync(pendingFilePath)).toBe(true);
+    expect(fs.readFileSync(prefsFilePath, "utf8")).toBe(v3Rejected);
+
+    const idFilesRestartedReject = mkIdFiles();
+    idFilesRestartedReject.setProactivePreferencesPendingReconciler(() => {
+      throw new KuloHttpError(400, "invalid_replayed_preferences", "重放校验拒绝");
+    });
+    const readAfterRollback = await idFilesRestartedReject.read(PROACTIVE_PREFERENCES_FILE);
+    expect(fs.existsSync(pendingFilePath)).toBe(false);
+    expect(fs.readFileSync(prefsFilePath, "utf8")).toBe(v2Content);
+    expect(readAfterRollback.content).toBe(v2Content);
+    expect(readAfterRollback.version.preferencesRevision).toBe(2);
+
+    // (5d) Crash first, then direct retry of saveProactivePreferences (with original v2 expected version) idempotently replays commitInLock & returns receipt!
+    const v4Retry = "# 主动提醒偏好\n- 每天 21:30–08:30 免打扰。\n";
+    await expect(
+      idFilesRestartedReject.saveProactivePreferences(
+        { expected: readAfterRollback.version, content: v4Retry, summary: "崩溃后重试保存" },
+        { commitInLock: () => { throw new Error("Simulated crash before durable commit on v4"); } },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(fs.existsSync(pendingFilePath)).toBe(true);
+    const idFilesRetryInstance = mkIdFiles();
+    const retriedSaved = await idFilesRetryInstance.saveProactivePreferences(
+      { expected: readAfterRollback.version, content: v4Retry, summary: "崩溃后重试保存" },
+      {
+        commitInLock: ({ nextContent, proposedRevision }) => {
+          durablePrefsRev = proposedRevision;
+          durablePrefsText = nextContent;
+          return durablePrefsRev;
+        },
+      },
+    );
+    expect(fs.existsSync(pendingFilePath)).toBe(false);
+    expect(retriedSaved.unchanged).toBe(false);
+    expect(retriedSaved.proactivePreferencesRevision).toBe(3);
+    expect(durablePrefsRev).toBe(3);
+    expect(durablePrefsText).toBe(v4Retry);
   });
 });
