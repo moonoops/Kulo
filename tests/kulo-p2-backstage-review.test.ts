@@ -13,11 +13,12 @@ import { ProjectDirectoryRegistry } from "../packages/env/src/project-directorie
 import { hasActiveInFlightBackstageReview, reconcilePendingProactiveDeliveries } from "../packages/hub/src/assistant-delivery.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import {
-  BackstageBudgetDoc, BACKSTAGE_THINKING_HEADROOM_TOKENS, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
+  BackstageBudgetDoc, BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS, BACKSTAGE_THINKING_HEADROOM_TOKENS,
+  claimExpiredBackstageDraftForRecoveryInTx, DEFAULT_UNREQUESTED_BACKSTAGE_DAILY_CAP,
   evaluateWakeViaBackstageReview, formatBackstageDayKey, grantBackstageDirectApiInTx,
-  grantBackstageSubscriptionInTx, hasInFlightBackstageReview, isBackstageInferenceAuthorized,
-  revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx, runBackstageReview,
-  settleBackstageReviewTaskInTx, type BackstageReviewHost,
+  grantBackstageSubscriptionInTx, hasInFlightBackstageReview, inspectBackstageInferenceAuthorization,
+  isBackstageInferenceAuthorized, revokeBackstageDirectApiInTx, revokeBackstageSubscriptionInTx,
+  runBackstageReview, setBackstageLocalOnlyInTx, settleBackstageReviewTaskInTx, type BackstageReviewHost,
 } from "../packages/hub/src/backstage-review.js";
 import { installedGrantKey } from "../packages/hub/src/installed-model.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
@@ -2455,6 +2456,440 @@ describe("P2-A Backstage Review Protocol Chain & Isolated Short Inference Engine
       expect(settledBudget.reviewTasks?.[taskCandKey]?.status).toBe("settled");
       expect(settledBudget.reviewTasks?.[taskCandKey]?.draftText).toBeUndefined();
       expect(hasActiveInFlightBackstageReview(settledBudget, admittedRec, clockNow + 6_000)).toBe(false);
+    });
+
+    it("R9 Astra P2-01 regressions: persisted localOnly strictly overrides historical directApiGrant/subscriptionGrant, same-name model baseUrl drift fails closed with backstage_direct_binding_drifted (never masked by local model), and onWireSend locks route & bindingKey inside tx", async () => {
+      let localHits = 0;
+      let localHealthy = true;
+      const localSrv = http.createServer((req, res) => {
+        if (!localHealthy) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "local_down" }));
+          return;
+        }
+        if (req.method === "GET" && req.url === "/v1/models") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: [{ id: "qwen3-omlx" }] }));
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          localHits++;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  outcome: "publish_requested",
+                  disposition: "deliver",
+                  draftText: "R9 本地 oMLX 零计费审议完成。",
+                  whyEvidence: "仅本地模型推理",
+                  whyDelivery: "符合用户不计费约束",
+                }),
+              },
+            }],
+            usage: { prompt_tokens: 32, completion_tokens: 18, total_tokens: 50 },
+          }));
+        });
+      });
+      await new Promise<void>((resolve) => localSrv.listen(0, "127.0.0.1", () => resolve()));
+      registerCleanup(() => new Promise<void>((resolve) => localSrv.close(() => resolve())));
+      const localPort = (localSrv.address() as { port: number }).port;
+
+      let paidDirectCalls = 0;
+      const fx = await createHubFixture({
+        provider: "kulo-gateway",
+        modelId: "paid-main-brain",
+        scripted: { provider: "kulo-gateway", models: [{ id: "paid-main-brain", maxTokens: 8_192 }] },
+        ambient: () => {
+          paidDirectCalls++;
+          return fauxAssistantMessage(fauxText('{"outcome":"silent_decided","disposition":"record","whyEvidence":"paid","whyDelivery":"paid"}'));
+        },
+      });
+      const boundSpy = vi.spyOn(fx.hub.ambientModel, "completeBoundText");
+      let clockNow = Date.parse("2026-12-28T09:00:00Z");
+      let onWireConnHook: (() => Promise<void>) | undefined;
+      let connChecks = 0;
+      const host = makeReviewHost(fx, {
+        defaultProviderId: "kulo-gateway",
+        now: () => clockNow,
+        timezone: () => "UTC",
+        isConnectorEnabled: async () => {
+          connChecks++;
+          await onWireConnHook?.();
+          return true;
+        },
+      });
+
+      // 1) Seed paid direct Main Brain on vendor-a (`kulo-gateway`), grant `directApiGrant` (with `bindingKey`), then switch to `shadow` keeping historical grant!
+      const grantedV1 = await fx.hub.harness.commit(async (tx) => {
+        const s = await tx.doc(KuloSettingsDoc);
+        s.model.defaultProvider = "kulo-gateway";
+        s.model.defaultModel = "paid-main-brain";
+        s.model.baseUrl = "https://api.vendor-a.example/v1";
+        s.model.gatewayModels = [{ id: "paid-main-brain", name: "Paid Main Brain" }];
+        const asst = await tx.doc(AssistantDoc);
+        asst.enabled = true;
+        asst.lark = { enabled: true, selectedProfiles: ["ops"] };
+        await setSubconsciousRuntimeModeInTx(tx, "active");
+        return grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway", now: clockNow });
+      }, BG);
+      expect(grantedV1.bindingKey).toBeTruthy();
+
+      const paidOk = await runBackstageReview(host, {
+        candidateKey: "r9-p201-initial-paid",
+        track: "unrequested",
+        title: "初始合法付费授权",
+        summary: "验证基线直连可运行",
+      });
+      expect(paidOk.outcome).toBe("silent_decided");
+      expect(paidDirectCalls).toBe(1);
+
+      // Switch to shadow while keeping historical `directApiGrant.consent === "granted"`, start local oMLX, set `localOnly = true` + `active`!
+      await fx.hub.harness.commit(async (tx) => {
+        await setSubconsciousRuntimeModeInTx(tx, "shadow");
+        (await tx.doc(AssistantDoc)).backgroundModel = { mode: "local-managed", engine: "omlx", modelId: "qwen3-omlx", port: localPort, revision: 2 };
+      }, BG);
+      await fx.hub.ambientModel.start();
+
+      await fx.hub.harness.commit(async (tx) => {
+        await setBackstageLocalOnlyInTx(tx, true, clockNow + 1_000);
+        await setSubconsciousRuntimeModeInTx(tx, "active");
+      }, BG);
+      // Verify historical `directApiGrant.consent` is STILL `"granted"`, yet `localOnly === true` strictly overrides it!
+      expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.directApiGrant?.consent).toBe("granted");
+      expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.localOnly).toBe(true);
+
+      boundSpy.mockClear();
+      const authLocalOnly = await inspectBackstageInferenceAuthorization(host);
+      expect(authLocalOnly).toMatchObject({ authorized: true, route: "local_ambient", localModelId: "qwen3-omlx" });
+
+      const localOnlyRun = await runBackstageReview(host, {
+        candidateKey: "r9-p201-historical-grant-local-only",
+        track: "unrequested",
+        title: "保留历史直连 grant 后开启仅本地无计费",
+        summary: "严禁调用付费直连主脑",
+      });
+      expect(localOnlyRun.outcome).toBe("publish_requested");
+      expect(localOnlyRun.draftText).toContain("R9 本地 oMLX 零计费审议完成");
+      expect(localHits).toBe(1);
+      expect(paidDirectCalls).toBe(1); // 0 additional paid calls!
+      expect(boundSpy).not.toHaveBeenCalled();
+
+      // Also verify `localOnly = true` + explicit `directApiGrant: declined` & `subscriptionGrant: declined` STILL routes to `local_ambient` (never 409/declined)!
+      await fx.hub.harness.commit(async (tx) => {
+        await revokeBackstageDirectApiInTx(tx, { now: clockNow + 2_000 });
+        await revokeBackstageSubscriptionInTx(tx, { now: clockNow + 2_000 });
+      }, BG);
+      const localWithDeclinedPaid = await runBackstageReview(host, {
+        candidateKey: "r9-p201-declined-paid-local-only",
+        track: "unrequested",
+        title: "明确拒绝付费授权同时保持仅本地",
+        summary: "必须继续走本地模型",
+      });
+      expect(localWithDeclinedPaid.outcome).toBe("publish_requested");
+      expect(localHits).toBe(2);
+      expect(paidDirectCalls).toBe(1);
+
+      // When `localOnly === true` and local background model becomes unavailable (even if historical `directApiGrant` had `consent: "granted"`!), fail closed with `backstage_local_only_unavailable`!
+      await fx.hub.harness.commit(async (tx) => {
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway", now: clockNow + 3_000 });
+        (await tx.doc(AssistantDoc)).backgroundModel = { mode: "off", revision: 3 };
+      }, BG);
+      const localUnavailable = await runBackstageReview(host, {
+        candidateKey: "r9-p201-local-only-unavailable",
+        track: "requested",
+        requested: true,
+        title: "仅本地模式下本地模型关闭",
+        summary: "即使存在历史付费授权也必须阻断",
+      });
+      expect(localUnavailable).toMatchObject({
+        outcome: "blocked",
+        errorCode: "backstage_local_only_unavailable",
+        outcomeReason: "backstage_local_only_unavailable",
+        llmCalls: 0,
+      });
+      expect(paidDirectCalls).toBe(1);
+
+      // 2) Bug 2: Same-name direct model changing `baseUrl` WHILE local oMLX model IS running & healthy MUST fail closed with `backstage_direct_binding_drifted`!
+      localHealthy = true;
+      await fx.hub.harness.commit(async (tx) => {
+        await setBackstageLocalOnlyInTx(tx, false, clockNow + 4_000);
+        (await tx.doc(AssistantDoc)).backgroundModel = { mode: "local-managed", engine: "omlx", modelId: "qwen3-omlx", port: localPort, revision: 4 };
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway", now: clockNow + 4_000 });
+      }, BG);
+      await fx.hub.ambientModel.start();
+      expect((await inspectBackstageInferenceAuthorization(host)).route).toBe("direct_main_brain");
+
+      // Mutate `baseUrl` on the same-named `kulo-gateway` / `paid-main-brain` to vendor-b!
+      await fx.hub.harness.commit(async (tx) => {
+        (await tx.doc(KuloSettingsDoc)).model.baseUrl = "https://api.vendor-b.example/v1";
+      }, BG);
+      const driftedInspection = await inspectBackstageInferenceAuthorization(host);
+      expect(driftedInspection).toMatchObject({ authorized: false, errorCode: "backstage_direct_binding_drifted" });
+      expect(await isBackstageInferenceAuthorized(host)).toBe(false);
+
+      const driftedRun = await runBackstageReview(host, {
+        candidateKey: "r9-p201-same-name-baseurl-drift",
+        track: "requested",
+        requested: true,
+        title: "同名直连模型更换 baseUrl",
+        summary: "本地模型就绪也不得掩盖漂移或静默跨路由回退",
+      });
+      expect(driftedRun).toMatchObject({
+        outcome: "blocked",
+        errorCode: "backstage_direct_binding_drifted",
+        outcomeReason: "backstage_direct_binding_drifted",
+        llmCalls: 0,
+      });
+      expect(paidDirectCalls).toBe(1);
+      expect(localHits).toBe(2); // Local model was NEVER silently substituted either!
+
+      // 3) Bug 3: Unified precheck & `onWireSend` route/bindingKey lock inside `onWireSend`'s serialized `harness.commit` transaction!
+      // Re-grant for vendor-b so initial precheck locks `route: "direct_main_brain"` + `lockedBindingKey`, then flip `localOnly = true` (and in 2nd run flip `baseUrl`) right before `onWireSend`'s `tx`!
+      await fx.hub.harness.commit(async (tx) => {
+        await grantBackstageDirectApiInTx(tx, { consent: "granted", defaultProviderId: "kulo-gateway", now: clockNow + 5_000 });
+      }, BG);
+      const underlyingModels = fx.scripted!.models;
+      const protoCompleteSimple = Object.getPrototypeOf(underlyingModels).completeSimple as typeof underlyingModels.completeSimple;
+      let onPayloadBeforeTxHook: (() => Promise<void>) | undefined;
+      vi.spyOn(underlyingModels, "completeSimple").mockImplementation((async (model: never, context: never, options?: { onPayload?: (p: unknown, m: unknown) => unknown }) => {
+        if (options?.onPayload) {
+          try {
+            await options.onPayload(context, model);
+          } catch (err) {
+            return fauxAssistantMessage("", { stopReason: "error", errorMessage: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return protoCompleteSimple.call(underlyingModels, model, context, options as never);
+      }) as typeof underlyingModels.completeSimple);
+
+      // Flip `localOnly = true` during `onWireSend`'s last connector check (while `onWireSend` is already entered, right before its `harness.commit`!):
+      // Note that `txAuth.authorized` is `true` (via `local_ambient`), yet `txAuth.route` ("local_ambient") !== `lockedRoute` ("direct_main_brain") -> MUST block!
+      connChecks = 0;
+      onWireConnHook = async () => {
+        if (connChecks === 3 && onPayloadBeforeTxHook) {
+          const fn = onPayloadBeforeTxHook;
+          onPayloadBeforeTxHook = undefined;
+          await fn();
+        }
+      };
+      onPayloadBeforeTxHook = async () => {
+        await fx.hub.harness.commit((tx) => setBackstageLocalOnlyInTx(tx, true, clockNow + 6_000), BG);
+      };
+      const routeSwitchedAtWire = await runBackstageReview(host, {
+        candidateKey: "r9-p201-wire-route-lock",
+        sourceApp: "lark:ops",
+        track: "unrequested",
+        title: "发送事务前路由从直连变为本地",
+        summary: "onWireSend 必须因 lockedRoute 不一致而阻断",
+      });
+      expect(routeSwitchedAtWire).toMatchObject({ outcome: "blocked", llmCalls: 0 });
+      expect(paidDirectCalls).toBe(1);
+
+      // Restore `localOnly = false`, then flip `baseUrl` right before `onWireSend`'s `harness.commit` -> `txAuth` fails `backstage_direct_binding_drifted` inside `tx` with 0 sends & 0 budget charge!
+      await fx.hub.harness.commit((tx) => setBackstageLocalOnlyInTx(tx, false, clockNow + 7_000), BG);
+      connChecks = 0;
+      onPayloadBeforeTxHook = async () => {
+        await fx.hub.harness.commit(async (tx) => {
+          (await tx.doc(KuloSettingsDoc)).model.baseUrl = "https://api.vendor-c.example/v1";
+        }, BG);
+      };
+      const bindingSwitchedAtWire = await runBackstageReview(host, {
+        candidateKey: "r9-p201-wire-binding-lock",
+        sourceApp: "lark:ops",
+        track: "unrequested",
+        title: "发送事务前瞬间更换同名模型 baseUrl",
+        summary: "onWireSend 事务内必须拦截且 0 计费",
+      });
+      onWireConnHook = undefined;
+      expect(bindingSwitchedAtWire).toMatchObject({
+        outcome: "blocked",
+        errorCode: "backstage_direct_binding_drifted",
+        llmCalls: 0,
+      });
+      expect(paidDirectCalls).toBe(1);
+      const dayKey = formatBackstageDayKey(clockNow, "UTC");
+      // Only the 3 completed unrequested runs (1 baseline paid + 2 local oMLX) were charged; both aborted onWireSend runs charged 0!
+      expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.buckets[dayKey]?.unrequestedCalls).toBe(3);
+    });
+
+    it("R9 Astra P2-03 regressions: mints leaseToken on in_flight reviewTasks, recovers persisted deliver/attach_next/silent_decided drafts via claimExpiredBackstageDraftForRecoveryInTx after 60,001ms & restart, and fences out stalled callers via expectedLeaseToken CAS", async () => {
+      let currentMode: "deliver" | "attach_next" | "silent" = "deliver";
+      let pass = 0;
+      const fx = await createHubFixture({
+        ambient: () => {
+          pass++;
+          if (pass === 1 && currentMode !== "silent") {
+            return JSON.stringify({
+              outcome: "needs_evidence",
+              whyEvidence: "补查 Spark 合同定稿确认邮件",
+              whyDelivery: "确认后再定交付方式",
+              evidenceQuery: { query: "R9_LEASE_RECOVERY", sourceApps: ["spark"] },
+            });
+          }
+          if (currentMode === "deliver") {
+            return JSON.stringify({
+              outcome: "publish_requested",
+              disposition: "deliver",
+              draftText: "R9 租约恢复正式草稿：法务与财务均已签批，可直接归档。",
+              whyEvidence: "飞书与 Spark 补证均已确认签批",
+              whyDelivery: "一次性关注规则命中",
+            });
+          }
+          if (currentMode === "attach_next") {
+            return JSON.stringify({
+              outcome: "prepared",
+              disposition: "attach_next",
+              draftText: "R9 租约恢复顺带提草稿：补充回执已齐备，下次对话顺带告知。",
+              whyEvidence: "补证邮件已确认",
+              whyDelivery: "非紧急事项走下次顺带提",
+            });
+          }
+          return JSON.stringify({
+            outcome: "silent_decided",
+            disposition: "record",
+            whyEvidence: "常规心跳无新动作",
+            whyDelivery: "静默记录",
+          });
+        },
+      });
+      await authorizeApiReviewFixture(fx);
+      let clockNow = Date.parse("2026-12-29T10:00:00Z");
+      const host = makeReviewHost(fx, {
+        now: () => clockNow,
+        timezone: () => "UTC",
+        fetchAuthorizedEvidence: async () => ({
+          authorized: true,
+          items: [{ id: "digest:901", eventIds: ["ev-spark-901"], sourceApp: "spark", summary: "Spark 补证确认法务已签批" }],
+        }),
+      });
+
+      for (const mode of ["deliver", "attach_next", "silent"] as const) {
+        currentMode = mode;
+        pass = 0;
+        clockNow += 100_000;
+        const wakeId = `wake-r9-p203-${mode}`;
+        const candKey = `wake:assistant_wake:${wakeId}`;
+        const track = mode === "deliver" ? ("requested" as const) : ("unrequested" as const);
+        const rec = await fx.hub.harness.commit((tx) => admitProactiveDeliveryInTx(tx, {
+          wakeId, target: "root", conversationId: 1, generation: 1, track,
+          situationId: `sit-${mode}`, situationKey: `lark:${mode}`, sourceApp: "lark", sourceLabel: "飞书",
+          title: `原始摘要-${mode}`, summary: `绝不能退化为原始摘要-${mode}`,
+          ruleIds: mode === "deliver" ? ["rule-once-r9"] : [],
+          requestId: `kulo:assistant-wake:${wakeId}`, createdAt: clockNow, updatedAt: clockNow,
+        }), BG);
+
+        const reviewRes = await evaluateWakeViaBackstageReview(host, {
+          candidateKey: candKey,
+          wakeId,
+          deliveryRecordKey: rec.key,
+          deferTaskSettleToCaller: true,
+          track,
+          requested: track === "requested",
+          sourceApp: "lark",
+          title: `原始摘要-${mode}`,
+          summary: `触发审议-${mode}`,
+          events: [{ id: `ev-lark-${mode}`, sourceApp: "lark", summary: "飞书主事件" }],
+        });
+        expect(reviewRes.leaseToken).toMatch(/^lease-/);
+        const originalLeaseToken = reviewRes.leaseToken!;
+
+        // Before 60,000ms (at +59,999ms), `claimExpiredBackstageDraftForRecoveryInTx` MUST return `undefined` and leave `leaseToken` untouched!
+        const earlyClaim = await fx.hub.harness.commit((tx) => claimExpiredBackstageDraftForRecoveryInTx(tx, {
+          deliveryRecordKey: rec.key,
+          wakeId,
+          topicId: "root",
+          now: clockNow + BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS - 1,
+        }), BG);
+        expect(earlyClaim).toBeUndefined();
+
+        // Advance simulated clock by 60,001ms: `claimExpiredBackstageDraftForRecoveryInTx` atomically claims & rotates `leaseToken`!
+        const expiredAt = clockNow + BACKSTAGE_REVIEW_IN_FLIGHT_LEASE_MS + 1;
+        const claimed = await fx.hub.harness.commit((tx) => claimExpiredBackstageDraftForRecoveryInTx(tx, {
+          deliveryRecordKey: rec.key,
+          wakeId,
+          topicId: "root",
+          now: expiredAt,
+        }), BG);
+        expect(claimed).toBeDefined();
+        // Returned object MUST be plain JSON (serializable outside `harness.commit` without `Cannot use a settled overlay`!)
+        expect(() => JSON.stringify(claimed)).not.toThrow();
+        expect(claimed!.recoveryLeaseToken).toMatch(/^recover-/);
+        expect(claimed!.recoveryLeaseToken).not.toBe(originalLeaseToken);
+        if (mode === "deliver") {
+          expect(claimed).toMatchObject({
+            reviewOutcome: "publish_requested",
+            disposition: "deliver",
+            draftText: expect.stringContaining("R9 租约恢复正式草稿"),
+            usedEvidenceEventIds: [`ev-lark-${mode}`, "digest:901", "ev-spark-901"],
+          });
+          expect(claimed!.usedEvidenceSources).toEqual(expect.arrayContaining([
+            expect.objectContaining({ sourceApp: "lark" }),
+            expect.objectContaining({ sourceApp: "spark" }),
+          ]));
+        } else if (mode === "attach_next") {
+          expect(claimed).toMatchObject({
+            reviewOutcome: "prepared",
+            disposition: "attach_next",
+            draftText: expect.stringContaining("R9 租约恢复顺带提草稿"),
+            usedEvidenceEventIds: [`ev-lark-${mode}`, "digest:901", "ev-spark-901"],
+          });
+        } else {
+          expect(claimed).toMatchObject({
+            reviewOutcome: "silent_decided",
+            disposition: "record",
+          });
+        }
+
+        // Immediately after claim (+1ms), a second concurrent recovery check sees the refreshed 60s recovery lease and returns `undefined`!
+        const concurrentClaim = await fx.hub.harness.commit((tx) => claimExpiredBackstageDraftForRecoveryInTx(tx, {
+          deliveryRecordKey: rec.key,
+          wakeId,
+          topicId: "root",
+          now: expiredAt + 1,
+        }), BG);
+        expect(concurrentClaim).toBeUndefined();
+
+        // Stalled original caller waking up with `originalLeaseToken` MUST be fenced out (`false`) while recovery holds the lease!
+        const staleSettleWhileInFlight = await fx.hub.harness.commit((tx) => settleBackstageReviewTaskInTx(tx, {
+          candidateKey: candKey,
+          expectedLeaseToken: originalLeaseToken,
+          publicationRef: "pub:1:9999",
+          outcomeReason: "stale_caller_should_fail",
+          now: expiredAt + 5,
+        }), BG);
+        expect(staleSettleWhileInFlight).toBe(false);
+        expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.reviewTasks?.[candKey]?.status).toBe("in_flight");
+
+        // Recovery caller settles with `claimed.recoveryLeaseToken` -> succeeds (`true`) and scrubs `draftText`!
+        const recoverySettled = await fx.hub.harness.commit((tx) => settleBackstageReviewTaskInTx(tx, {
+          candidateKey: candKey,
+          expectedLeaseToken: claimed!.recoveryLeaseToken,
+          publicationRef: mode === "deliver" ? "pub:1:501" : undefined,
+          outcomeReason: "recovered_persisted_draft",
+          now: expiredAt + 10,
+        }), BG);
+        expect(recoverySettled).toBe(true);
+        const afterSettleTask = (await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.reviewTasks?.[candKey];
+        expect(afterSettleTask).toMatchObject({
+          status: "settled",
+          leaseToken: claimed!.recoveryLeaseToken,
+          outcomeReason: "recovered_persisted_draft",
+        });
+        expect(afterSettleTask?.draftText).toBeUndefined();
+
+        // Late stalled original caller arriving AFTER recovery settled MUST ALSO be fenced out (`false`) and never overwrite settled outcomeReason!
+        const staleSettleAfterDone = await fx.hub.harness.commit((tx) => settleBackstageReviewTaskInTx(tx, {
+          candidateKey: candKey,
+          expectedLeaseToken: originalLeaseToken,
+          publicationRef: "pub:1:8888",
+          outcomeReason: "late_stale_overwrite",
+          now: expiredAt + 20,
+        }), BG);
+        expect(staleSettleAfterDone).toBe(false);
+        expect((await fx.hub.harness.snapshot(BackstageBudgetDoc, BG))?.reviewTasks?.[candKey]?.outcomeReason).toBe("recovered_persisted_draft");
+      }
     });
   });
 });

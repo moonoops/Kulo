@@ -564,6 +564,7 @@ export class AmbientModelService {
   /** A bounded text-only step. Never creates an Agent session or opens tools. */
   async completeBoundText(provider: string, modelId: string, input: BackgroundTextInput) {
     const model = await this.requireDirect(provider, modelId);
+    if (input.localOnly && !isLoopbackBaseUrl(model.baseUrl)) throw codedError("ambient_cloud_fallback_disallowed");
     await input.beforeSend?.();
     input.onModelResolved?.(`${model.provider}/${model.id}`);
     return this.#completeModel(model, input, this.#h.redact(input.userContent), input.maxTokens ?? 1200);
