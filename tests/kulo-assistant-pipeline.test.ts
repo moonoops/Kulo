@@ -30,7 +30,7 @@ import { AssistantLedger,
 import { findActiveProactiveWakeInDescending, findReplyWakeAttribution
     } from "../packages/hub/src/assistant-proactive-guard.js";
 import {AssistantProactiveWakeService, evaluateWatchRulesForEvents, findMutedAppsConflict,
-  formatWatchRulesForPrompt, isWithinQuietHours,
+  flushResumedQuietHoursObligations, formatWatchRulesForPrompt, isWithinQuietHours,
   matchesRuleToken, sanitizeQuietHoursInput, sanitizeWatchRuleInput,
 } from "../packages/hub/src/assistant-proactive.js";
 import {AssistantDoc, type AssistantBackgroundModelPersisted, dismissAssistantItemsInDoc, ensureAssistantState,
@@ -1065,10 +1065,13 @@ describe("Assistant end-to-end Hub pipeline, noise control, coordinator, and pro
       { timeout: 8_000, interval: 30 });
     expect(n3).toHaveLength(0);
     const rQh = (await snapAsst(h3))?.watchRules?.[0];
-    eq([rQh?.status, rQh?.triggerCount ?? 0], ["active", 0]);
+    eq([rQh?.status, rQh?.triggerCount ?? 0], ["triggered", 1]);
 
     await h3.assistantWatchRules.setQuietHours({ enabled: false,
       start: "23:00", end: "08:00", timezone: "UTC" });
+    await flushResumedQuietHoursObligations(h3.harness, {
+      emitNotification: (e) => { n3.push(e); return true; },
+    });
     await push("lv-2", "q2", "终稿", now + 60_000);
     await vi.waitFor(() => expect(n3).toHaveLength(1),
       { timeout: 12_000, interval: 30 });

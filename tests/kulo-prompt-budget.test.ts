@@ -8,6 +8,9 @@ import {
   isUneditedIdentityPlaceholder, readIdentityContext,
 } from "../packages/hub/src/identity-files.js";
 import {
+  advanceMainBrainInstructionState, planMainBrainTurnInstructions,
+} from "../packages/hub/src/main-brain-delta-sync.js";
+import {
   buildMainBrainBindingDelta, buildMainBrainEnvironmentView, buildMainBrainIdentityDelta,
   buildMainBrainSessionSeed, buildMainBrainStaticPrompt,
   buildMainBrainSystemPromptAppend, MAIN_BRAIN_PINNED_SECTION_MARKER, nativeWebSearchToolName,
@@ -319,5 +322,93 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(zhIsoStatic).toContain("isolated_brain（无本机文件/终端）");
     expect(zhIsoStatic).toContain(`原生联网搜索（${nativeWebSearchToolName("claude-code")}）`);
     expect(enFedStatic).toContain(`native web search (${nativeWebSearchToolName("hermes")})`);
+  });
+
+  it("Gate 2 MF-14: keeps Plane 1 staticPrompt within hard ceilings and cache-stable when proactive-preferences.md is edited (>=120 chars), moving bounded redacted preferences to Plane 2/3", () => {
+    const editedPrefsZh120 = [
+      "# 主动提醒偏好",
+      "- 每天晚上 22:30 到次日 08:00 免打扰，非紧急后台进展统一留到早上再汇总告知。",
+      "- 免打扰话题：双十二促销活动、商城满减券、群内团建投票、非阻塞周报催交提醒。",
+      "- 暂停每日早报推送，仅保留我明确派发的监控规则与紧急生产告警。",
+    ].join("\n");
+    const editedPrefsEn120 = [
+      "# Proactive Preferences",
+      "- Quiet hours from 22:30 to 08:00 daily; hold non-urgent updates until morning.",
+      "- Muted topics: promotional campaigns, team poll reminders, routine newsletter digests.",
+      "- Disable morning briefings; interrupt only for explicit watch rules or critical alerts.",
+    ].join("\n");
+    expect(editedPrefsZh120.length).toBeGreaterThanOrEqual(120);
+    expect(editedPrefsEn120.length).toBeGreaterThanOrEqual(120);
+
+    for (const posture of ["isolated_brain", "federated_os"] as const) {
+      const zhPrefDoc = { file: "proactive-preferences.md" as const, text: editedPrefsZh120 };
+      const enPrefDoc = { file: "proactive-preferences.md" as const, text: editedPrefsEn120 };
+
+      const baseStaticZh = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "zh", kind: "hermes", posture });
+      const baseStaticEn = buildMainBrainStaticPrompt({ agentName: "Kulo", language: "en", kind: "hermes", posture });
+
+      const planZh = planMainBrainTurnInstructions({
+        promptCtx: { agentName: "Kulo", language: "zh", kind: "hermes", posture, identityDocuments: [zhPrefDoc] },
+        reanchor: true,
+      });
+      const planEn = planMainBrainTurnInstructions({
+        promptCtx: { agentName: "Kulo", language: "en", kind: "hermes", posture, identityDocuments: [enPrefDoc] },
+        reanchor: true,
+      });
+
+      // Plane 1 staticPrompt excludes proactive-preferences.md & relationship.md (100% cache-stable and <= 1950 ZH / <= 3500 EN)
+      expect(planZh.staticPrompt).toBe(baseStaticZh);
+      expect(planEn.staticPrompt).toBe(baseStaticEn);
+      expect(planZh.staticPrompt).not.toContain("proactive-preferences.md");
+      expect(planEn.staticPrompt).not.toContain("proactive-preferences.md");
+      expect(planZh.staticPrompt.length).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainStaticZhMax);
+      expect(planEn.staticPrompt.length).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainStaticEnMax);
+
+      // Plane 2 sessionSeed carries the edited proactive-preferences.md, and combined length stays <= 2200 ZH / <= 3800 EN
+      expect(planZh.sessionSeed).toContain("## proactive-preferences.md");
+      expect(planZh.sessionSeed).toContain("双十二促销活动");
+      expect(planEn.sessionSeed).toContain("## proactive-preferences.md");
+      expect(planEn.sessionSeed).toContain("promotional campaigns");
+
+      const combinedZh = buildMainBrainSystemPromptAppend({
+        agentName: "Kulo", language: "zh", kind: "hermes", posture, identityDocuments: [zhPrefDoc],
+      });
+      const combinedEn = buildMainBrainSystemPromptAppend({
+        agentName: "Kulo", language: "en", kind: "hermes", posture, identityDocuments: [enPrefDoc],
+      });
+      expect(combinedZh.length, `Combined ZH ${posture} (${combinedZh.length} > ${PROMPT_BUDGETS.mainBrainZhMax})`)
+        .toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainZhMax);
+      expect(combinedEn.length, `Combined EN ${posture} (${combinedEn.length} > ${PROMPT_BUDGETS.mainBrainEnMax})`)
+        .toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainEnMax);
+
+      // Even when custom identity-agreement.md is ALSO present, editing proactive-preferences.md (>320 chars + secret)
+      // NEVER changes Plane 1 staticHash and emits a bounded (<=320 chars) redacted Plane 3 contextDelta!
+      const withIdDocs = [
+        { file: "identity-agreement.md" as const, text: KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"] },
+        zhPrefDoc,
+      ];
+      const turn1WithId = planMainBrainTurnInstructions({
+        promptCtx: { agentName: "Kulo", language: "zh", kind: "hermes", posture, identityDocuments: withIdDocs },
+        reanchor: true,
+      });
+      const stateAfterTurn1 = advanceMainBrainInstructionState({
+        sameClient: true, reanchored: true,
+        staticHash: turn1WithId.staticHash, bindingHash: turn1WithId.bindingHash, identityHash: turn1WithId.identityHash,
+      });
+      const oversizedSecretPrefs = `# 主动提醒偏好\n- 密钥 sk-prefsecret1234567890abcdef 绝不外露\n${"- 免打扰冗长条目说明与扩展备注内容测试。".repeat(30)}`;
+      const turn2Plan = planMainBrainTurnInstructions({
+        promptCtx: {
+          agentName: "Kulo", language: "zh", kind: "hermes", posture,
+          identityDocuments: [withIdDocs[0]!, { file: "proactive-preferences.md", text: oversizedSecretPrefs }],
+        },
+        reanchor: false,
+        prev: stateAfterTurn1,
+      });
+      expect(turn2Plan.staticHash).toBe(turn1WithId.staticHash);
+      expect(turn2Plan.contextDelta).toContain("## proactive-preferences.md");
+      expect(turn2Plan.contextDelta).not.toContain("sk-prefsecret1234567890abcdef");
+      const prefsBody = turn2Plan.contextDelta!.split("## proactive-preferences.md\n")[1]!;
+      expect(prefsBody.length).toBeLessThanOrEqual(320);
+    }
   });
 });

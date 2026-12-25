@@ -103,6 +103,21 @@ function parseBackupRecord(r: unknown): BackupRecord {
 
 const locks = new Map<string, Promise<void>>();
 let lastBackupTime = 0;
+let globalProactivePrefsRevision = 0;
+const lastActivePrefsByDir = new Map<string, { revision: number; content: string }>();
+
+export function getLatestProactivePreferencesDirectorySnapshot(directory?: string): { revision: number; content: string } | undefined {
+  if (directory) {
+    try {
+      const resolved = realpathSync(resolve(directory));
+      if (lastActivePrefsByDir.has(resolved)) return lastActivePrefsByDir.get(resolved);
+    } catch { /* ignore */ }
+    return lastActivePrefsByDir.get(resolve(directory));
+  }
+  let best: { revision: number; content: string } | undefined;
+  for (const v of lastActivePrefsByDir.values()) if (!best || v.revision > best.revision) best = v;
+  return best;
+}
 async function serial<T>(key: string, action: () => Promise<T>): Promise<T> {
   const prev = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -116,6 +131,8 @@ export class KuloIdentityFiles {
   readonly #getDir: () => IdentityDirectoryState;
   readonly #o: KuloIdentityFilesOptions;
   #onWrite?: () => void;
+  #proactivePrefsRevision = 0;
+  #onProactivePreferencesChange?: (info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>;
 
   constructor(getDirectoryState: () => IdentityDirectoryState, options: KuloIdentityFilesOptions = {}) {
     this.#getDir = getDirectoryState; this.#o = options;
@@ -126,6 +143,12 @@ export class KuloIdentityFiles {
     }
   }
   setOnWrite(hook: (() => void) | undefined): void { this.#onWrite = hook; }
+  get proactivePreferencesRevision(): number { return this.#proactivePrefsRevision; }
+  setOnProactivePreferencesChange(
+    hook: ((info: { operation: "save" | "rollback"; revision: number; content: string }) => void | Promise<void>) | undefined,
+  ): void {
+    this.#onProactivePreferencesChange = hook;
+  }
 
   #isManagedRoot(root: Root): boolean {
     const managed = this.#o.managedDirectory;
@@ -445,10 +468,25 @@ export class KuloIdentityFiles {
             else await fs.unlink(join(root.path, input.file));
             committed = true;
             await this.#syncDir(root.path);
+            let proactivePreferencesRevision: number | undefined;
+            if (input.file === PROACTIVE_PREFERENCES_FILE) {
+              globalProactivePrefsRevision += 1;
+              this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision + 1, globalProactivePrefsRevision);
+              proactivePreferencesRevision = this.#proactivePrefsRevision;
+              const nextText = next.exists ? decodeUtf8(next.bytes) : "";
+              lastActivePrefsByDir.set(root.path, { revision: proactivePreferencesRevision, content: nextText });
+              await Promise.resolve(this.#onProactivePreferencesChange?.({
+                operation, revision: proactivePreferencesRevision, content: nextText,
+              })).catch(() => {});
+            }
             this.#onWrite?.();
             try { await this.#pruneBackups(root, [backupId, ...(operation === "rollback" ? [(input as IdentityRollbackRequest).backupId] : [])]); }
             catch { throw mkErr(503, "identityHistoryCleanupFailed", "文档已保存，但历史备份清理未完成，请稍后重试。", true); }
-            return { file: input.file, backupId, unchanged: false, metadata, version: { directoryRevision: state.directoryRevision, sha256: next.exists ? digest(next.bytes) : null } };
+            return {
+              file: input.file, backupId, unchanged: false, metadata,
+              ...(proactivePreferencesRevision !== undefined ? { proactivePreferencesRevision } : {}),
+              version: { directoryRevision: state.directoryRevision, sha256: next.exists ? digest(next.bytes) : null },
+            };
           } catch (err) {
             await this.#cleanup(created);
             if (err instanceof IdentityFilesError && err.committed) throw err;
@@ -627,25 +665,28 @@ export function evaluateProactivePreferencesText(
       morningLine ??= line;
       continue;
     }
-    if (/(?:暂停|关闭|停止|不要|禁止)(?:所有|全部|一切)?(?:自发|主动)(?:提醒|打扰|消息|通知)|(?:disable|pause|stop|no)\s+(?:all\s+)?(?:unrequested|proactive)\s+(?:reminders?|notifications?|check-?ins?)/i.test(line)) {
+    if (
+      !/(?:关于|有关|针对|[「『"“'])/.test(line)
+      && /(?:暂停|关闭|停止|不要|禁止|别)(?:再)?(?:所有|全部|一切)?(?:自发|主动)(?:提醒|打扰|消息|通知)|(?:disable|pause|stop|no)\s+(?:all\s+)?(?:unrequested|proactive)\s+(?:reminders?|notifications?|check-?ins?)/i.test(line)
+    ) {
       globalMuted = true;
       globalLine ??= line;
       continue;
     }
-    const listHdr = /^(?:免打扰(?:话题|主题|关键词|来源)?|退订(?:话题|主题)?|不再提醒|muted?\s+topics?|unsubscribed?(?:\s+topics?)?)\s*[:：]\s*(.+)$/i.exec(line);
+    const listHdr = /^(?:免打扰(?:话题|主题|关键词|来源)?|退订(?:话题|主题)?|不再(?:自发|主动)?提醒|muted?\s+topics?|unsubscribed?(?:\s+topics?)?)\s*[:：]\s*(.+)$/i.exec(line);
     if (listHdr) { addMuted(listHdr[1]!, line); continue; }
-    if (/(?:别(?:再)?提醒|不要(?:再)?提醒|不再提醒|免打扰|退订|别推|勿扰|mute|unsubscribe|don't\s+remind|do\s+not\s+remind|stop\s+reminding|no\s+reminders?)/i.test(line)) {
+    if (/(?:别(?:再)?(?:自发|主动)?提醒|不要(?:再)?(?:自发|主动)?提醒|不再(?:自发|主动)?提醒|免打扰|退订|别推|勿扰|mute|unsubscribe|don't\s+remind|do\s+not\s+remind|stop\s+reminding|no\s+reminders?)/i.test(line)) {
       let matchedQuoted = false;
       for (const qm of line.matchAll(/[「『"“']([^」』"”'\n]{2,48})[」』"”']/g)) {
         addMuted(qm[1]!, line);
         matchedQuoted = true;
       }
       if (matchedQuoted) continue;
-      const zhAbout = /(?:关于|有关|针对)\s*([^，,。；;\n]{2,36}?)\s*(?:的(?:消息|事情|事项|话题|通知|提醒|邮件))?\s*(?:以后|之后)?(?:就)?(?:别(?:再)?提醒|不要(?:再)?提醒|不再提醒|免打扰|退订|别推|勿扰)/.exec(line);
+      const zhAbout = /(?:关于|有关|针对)\s*([^，,。；;\n]{2,36}?)\s*(?:的(?:消息|事情|事项|话题|通知|提醒|邮件))?\s*(?:以后|之后)?(?:就)?(?:别(?:再)?(?:自发|主动)?提醒|不要(?:再)?(?:自发|主动)?提醒|不再(?:自发|主动)?提醒|免打扰|退订|别推|勿扰)/.exec(line);
       if (zhAbout) { addMuted(zhAbout[1]!, line); continue; }
-      const zhVerbFirst = /(?:别(?:再)?提醒|不要(?:再)?提醒|不再提醒|退订|免打扰)\s*(?:我)?(?:关于|有关)?\s*([^，,。；;\n]{2,36})/.exec(line);
+      const zhVerbFirst = /(?:别(?:再)?(?:自发|主动)?提醒|不要(?:再)?(?:自发|主动)?提醒|不再(?:自发|主动)?提醒|退订|免打扰)\s*(?:我)?(?:关于|有关)?\s*([^，,。；;\n]{2,36})/.exec(line);
       if (zhVerbFirst) { addMuted(zhVerbFirst[1]!, line); continue; }
-      const zhSuffix = /^([^，,。；;:\n]{2,28}?)\s*(?:以后|之后)?(?:就)?(?:别(?:再)?提醒(?:我)?(?:了)?|不要(?:再)?提醒(?:我)?(?:了)?|不再提醒|免打扰|退订)/.exec(line);
+      const zhSuffix = /^([^，,。；;:\n]{2,28}?)\s*(?:以后|之后)?(?:就)?(?:别(?:再)?(?:自发|主动)?提醒(?:我)?(?:了)?|不要(?:再)?(?:自发|主动)?提醒(?:我)?(?:了)?|不再(?:自发|主动)?提醒|免打扰|退订)/.exec(line);
       if (zhSuffix && !qw) { addMuted(zhSuffix[1]!, line); continue; }
       const enMatch = /(?:mute|unsubscribe(?:\s+from)?|stop\s+reminding(?:\s+me)?\s+about|do\s+not\s+remind(?:\s+me)?\s+about|don't\s+remind(?:\s+me)?\s+about|no\s+reminders?\s+(?:for|about))\s+(?:topic\s+)?([^.,;\n]{2,48})/i.exec(line);
       if (enMatch) addMuted(enMatch[1]!, line);

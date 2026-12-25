@@ -16,6 +16,7 @@ import { assertDeliveryIntent, DeliveryReceiptDoc, writeDeliveryReceipt, type De
 import { publicationMemoryScopeInTx } from "./native-memory-scope.js";
 import { applyTopicPreview, ensureDefaultRootTopic, KuloStateDoc, listSortedTopics, summarizeTopicPreview, type KuloDurableState } from "./state.js";
 import { ContentPublicationEntry, type ContentPublicationData } from "./ui-cards.js";
+import { evaluateAssistantProactiveAdmission, settleQuietHoursMatchedWatchRulesInTx } from "./work-continuity.js";
 
 export { AssistantSorter } from "./assistant-sorter.js";
 export { AssistantEchoSuppressor, ECHO_DEFAULT_TTL_MS } from "./assistant-echo.js";
@@ -33,7 +34,8 @@ const snapItems = (doc: S.AssistantDurableState, now: number) =>
 type ItemAck = DeliveryAck & { itemId?: string };
 type ItemsSnap = { revision: number; items: P.AssistantItemView[] };
 interface CoordinatorHost {
-  available?: import("./ongoing-plan.js").PlanAuthority;
+  available?: import("./ongoing-plan.js").PlanAuthority; now?: () => number;
+  getProactivePreferencesText?: () => string | undefined | Promise<string | undefined>;
   harness: Harness; ledger: AssistantLedger; ambientModel: AmbientModelService;
   agentName(): string; redact(t: string): string; envDisplayName(id: string): string | undefined;
   isForegroundBusy(): boolean; canMutateState?(): boolean;
@@ -107,6 +109,7 @@ export class AssistantCoordinator {
   #pruneInFlight: Promise<number> | null = null;
   #closed = false;
   constructor(private readonly host: CoordinatorHost) {}
+  #now = () => this.host.now?.() ?? Date.now();
   #rd = (s: string, n: number) => this.host.redact(s).slice(0, n);
   #gated = () => this.host.canMutateState?.() === false;
   #blocked = (ignoreGate = false) => this.#closed || (!ignoreGate && this.#gated());
@@ -115,7 +118,7 @@ export class AssistantCoordinator {
     this.host.onAlertSurfaced?.({ situationId: sitId, kind, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, urgency: d.urgency });
   async #commitItems<T>(fn: (doc: S.AssistantDurableState, now: number, tx: Tx) => T | null | Promise<T | null>, ctx: Context = BG): Promise<T | null> {
     const res = await this.host.harness.commit(async (tx) => {
-      const doc = await tx.doc(S.AssistantDoc), now = Date.now(), val = await fn(doc, now, tx);
+      const doc = await tx.doc(S.AssistantDoc), now = this.#now(), val = await fn(doc, now, tx);
       return val === null ? null : { val, changed: snapItems(doc, now) };
     }, ctx);
     if (!res) return null;
@@ -235,7 +238,7 @@ export class AssistantCoordinator {
   async #evaluate(sitKey: string, input: EscalationPayload, recipient?: SorterRecipient, results?: SorterRecipient[]) {
     if (this.#closed) return;
     if (this.#gated()) return "deferred";
-    const h = this.host, d = input.digest, now = Date.now(), cleanKey = this.#rd(sitKey, 160);
+    const h = this.host, d = input.digest, now = this.#now(), cleanKey = this.#rd(sitKey, 160);
     const scoped = !!recipient?.ruleIds.length;
     const snap = await h.harness.snapshot(S.AssistantDoc, BG);
     const baseId = S.situationIdFromKey(cleanKey);
@@ -467,7 +470,17 @@ export class AssistantCoordinator {
       ));
       return;
     }
-    const quietSuppressed = Pr.isWithinQuietHours(snap!.quietHours, now) && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
+    const { evaluation: prefEval } = await evaluateAssistantProactiveAdmission(h.harness, {
+      ledgerDbPath: h.ledger.dbPath, getPreferencesText: h.getProactivePreferencesText,
+      track: isRequested || matchedRules.length > 0 || hasOpenPromise ? "requested" : "unrequested",
+      isCritical, topicId: target, sourceApp: d.appId, sender: input.events.at(-1)?.sender, title, summary, nowMs: now, timezone: snap?.quietHours?.timezone,
+    });
+    if (!prefEval.allowed && prefEval.action !== "defer_quiet_hours") {
+      if (recipient) { recipient.outcome = "suppressed"; recipient.reason = prefEval.reason ?? "proactive_preferences_suppressed"; }
+      return;
+    }
+    const effQuietHours = snap?.quietHours?.enabled ? snap.quietHours : (prefEval.quietWindow ? { enabled: true, start: prefEval.quietWindow.start, end: prefEval.quietWindow.end, timezone: snap?.quietHours?.timezone } : snap?.quietHours);
+    const quietSuppressed = (Pr.isWithinQuietHours(snap!.quietHours, now) || prefEval.action === "defer_quiet_hours") && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
         situationId: sitId, situationKey: cleanKey, digest: d, events: activeBatchEvents, title, summary, envName,
@@ -558,7 +571,8 @@ export class AssistantCoordinator {
         sourceLabel: d.appLabel, envName, title, summary, snapshotRef: snapRef, eventIds: d.eventIds, now: ts, rulesOnly: input.rulesOnly,
       }));
       S.mergeOutgoingResolutionIntoSituationInDoc(doc, tSitId, [latestOut], finalPromiseEv);
-      if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
+      if (quietSuppressed && matchedRules.length) await settleQuietHoursMatchedWatchRulesInTx(tx, { rules: matchedRules, now: ts, topicId: target, situationId: tSitId, situationKey: tKey, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, eventIds: d.eventIds, quietHours: effQuietHours });
+      else if (keys && !quietSuppressed && effectivePreIds.length) S.recordWatchRulesTriggeredInDoc(doc, effectivePreIds, ts, tSitId);
       return { sitId: tSitId, kind: card.kind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
     if (recipient && committed) recipient.reason = quietSuppressed ? "quiet_card" : "card";

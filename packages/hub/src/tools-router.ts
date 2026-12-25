@@ -1,18 +1,21 @@
 import type { Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type Harness, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, compile, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
+import { PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import type { MemoryCallerContext } from "./memory-helpers.js";
 import { relationshipForModel, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
 import {
   KULO_DISPATCH_DESCRIPTION, KULO_DISPATCH_EXECUTE_AT_DESCRIPTION, KULO_DISPATCH_GOAL_DESCRIPTION,
   KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION, KULO_STOP_DESCRIPTION,
 } from "./prompts/tool-descriptions.js";
+import { detectAutomaticTurnFromDescendingEntries } from "./schedule-authority.js";
 import type { KuloSearch } from "./search.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
-import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
+import { mutateProactivePreferencesWithRevision } from "./work-continuity.js";
 import { workspaceAssignmentRules } from "./workspace-assignment.js";
 import { workspaceActor, workspaceCandidates } from "./workspace-executor.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";
@@ -112,6 +115,12 @@ export interface OrchestratorController {
   getBoardSnapshot(context: Context, originConversationId?: number): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
   readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead>;
   proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
+  readonly harness?: Harness;
+  readonly identityFiles?: KuloIdentityFiles;
+  writeProactivePreferences?(
+    req: { action?: "write" | "rollback"; expected: P.IdentityVersion; content?: string; backupId?: string; summary: string; commandId?: string },
+    source: { conversationId: number }, context: Context,
+  ): Promise<P.IdentitySaved & { proactivePreferencesRevision: number }>;
   getForgottenTerms?(projectId?: string, source?: "relationship"): Promise<ForgottenTermEntry[]>;
   forgetMemory?(
     term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal,
@@ -463,7 +472,7 @@ export function createOrchestratorToolsExtension(
         ? { ...data, files: data.files.map(file => ({ ...file, lastBackup: null })) }
         : { ...data, lastBackup: null, content: !isPersonalDoc ? data.content
           : ctl.getForgottenTerms ? relationshipForModel(data.content, await ctl.getForgottenTerms(projectId, "relationship")) : "" };
-      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose"]);
+      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_identity_write"]);
       return pretty(current, addTools.length ? { control: { addTools } } : undefined);
     },
     "safe",
@@ -477,6 +486,63 @@ export function createOrchestratorToolsExtension(
     true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
     async (a) => H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true }),
   );
+
+  const identityWriteTool = H.defineJsonTool({
+    name: "kulo_identity_write", deferred: true,
+    description:
+      "Update or roll back 'proactive-preferences.md' ONLY during a live root user turn when the user explicitly sets "
+      + "or unsubscribes durable proactive reminder preferences (quiet hours, muted topics, morning brief). "
+      + "Never call on single-card dismiss or automatic wake/worker turns. 关键词：写入主动提醒偏好 免打扰偏好 退订话题 静默时段",
+    parameters: toolObj({
+      file: strEnum([PROACTIVE_PREFERENCES_FILE] as const, "Only 'proactive-preferences.md' is writable via this tool."),
+      action: optEnum(["write", "rollback"] as const, { description: "'write' (default) or 'rollback'." }),
+      content: optStr("Full updated markdown for action='write'."),
+      backup_id: optStr("Backup ID for action='rollback'."),
+      summary: reqStr("Short change summary (<= 500 chars)."),
+      expected_directory_revision: num({ description: "Last read version.directoryRevision." }),
+      expected_sha256: reqStr("Last read version.sha256, or 'missing' when file did not exist."),
+      command_id: optStr("Optional idempotency key."),
+    }),
+    execute: async (a, api, ctx) => {
+      if (a.file !== PROACTIVE_PREFERENCES_FILE) {
+        return H.rawToolResult(H.toolErrorResult("kulo_identity_write 仅允许写入 proactive-preferences.md；身份约定请使用 kulo_identity_propose，协作关系请在设置中编辑。"));
+      }
+      const cid = Number(api.conversationId), cidKey = String(cid);
+      const main = await isMainOrchestratorApi(api, ctx);
+      if (
+        !main.allowed || main.isSettings || !isActiveRootConversation(cid, main.state)
+        || Boolean(main.state?.conversationToTicket?.[cidKey] || main.state?.conversationToSubagent?.[cidKey])
+      ) {
+        return H.rawToolResult(H.toolErrorResult("仅允许在 Kulo 主会话的真实用户发言回合更新主动提醒偏好。"));
+      }
+      const harness = ctl.harness;
+      if (harness) {
+        const conv = await harness.conversation(api.conversationId, ctx).catch(() => undefined);
+        const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
+        if (!page || detectAutomaticTurnFromDescendingEntries(page.items)) {
+          return H.rawToolResult(H.toolErrorResult("自动唤醒、卡片动作或后台回执回合严禁写入主动提醒偏好。"));
+        }
+      }
+      const act = a.action ?? "write";
+      if (act === "write" && typeof a.content !== "string") return H.rawToolResult(H.toolErrorResult("action='write' 时必须提供 content。"));
+      if (act === "rollback" && !a.backup_id?.trim()) return H.rawToolResult(H.toolErrorResult("action='rollback' 时必须提供 backup_id。"));
+      const expected: P.IdentityVersion = {
+        directoryRevision: a.expected_directory_revision as number,
+        sha256: a.expected_sha256 === "missing" || a.expected_sha256 === "null" ? null : a.expected_sha256,
+      };
+      const req = compact({
+        action: act, expected, content: a.content, backupId: a.backup_id?.trim(),
+        summary: a.summary, commandId: a.command_id?.trim() || undefined,
+      });
+      if (ctl.writeProactivePreferences) {
+        return ctl.writeProactivePreferences(req, { conversationId: cid }, ctx);
+      }
+      if (!harness || !ctl.identityFiles) {
+        return H.rawToolResult(H.toolErrorResult("主动提醒偏好存储未初始化。"));
+      }
+      return mutateProactivePreferencesWithRevision(harness, ctl.identityFiles, req, ctx);
+    },
+  });
 
   const relationshipUpdateTool = defMain(
     "kulo_relationship_update",
@@ -549,7 +615,7 @@ export function createOrchestratorToolsExtension(
       ...(ctl.askUserForTicket ? [ticketAskUserTool] : []),
       ...(ctl.inspectStagedDiff ? [inspectStagedDiffTool] : []),
       ...(ctl.applyStagedChanges ? [applyStagedChangesTool] : []),
-      identityReadTool, identityProposalTool, relationshipUpdateTool, expressionTool,
+      identityReadTool, identityProposalTool, identityWriteTool, relationshipUpdateTool, expressionTool,
       createWebFetchTool({ getSearch, ...ctl.webFetchContext }),
       createWebSearchTool(getSearch), ...memoryForgetTools, ...builtinMemoryTools,
       ...(ctl.connections ? createConnectionTools(ctl.connections, "orchestrator") : []),

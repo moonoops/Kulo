@@ -48,8 +48,9 @@ import {
   CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc, type KuloDurableState,
 } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
+import { computeQuietHoursEndAfter, drainDeferredQuietHoursObligationsInTx, isWithinQuietHours } from "./work-continuity.js";
 
-export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, doesWatchRuleStructurallyMatchEvents, matchesRuleToken, matchesWatchRuleApp };
+export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, computeQuietHoursEndAfter, doesWatchRuleStructurallyMatchEvents, isWithinQuietHours, matchesRuleToken, matchesWatchRuleApp };
 
 // --- Shared ACP Wake-Gate Submit ---
 
@@ -147,44 +148,6 @@ export function formatWatchRulesForPrompt(rules: readonly AssistantWatchRule[]):
     senders: r.senders?.length ? r.senders : undefined, keywords: r.keywords?.length ? r.keywords : undefined, condition: r.condition || undefined,
   }));
   return `<user_watch_rules>\n${safeJsonForXmlTag(items)}\n</user_watch_rules>`;
-}
-
-const parseHhMm = (s: string) => {
-  const m = HHMM_RE.exec(s.trim());
-  return m ? +m[1]! * 60 + +m[2]! : null;
-};
-function quietHoursPred(qh?: AssistantQuietHours): ((at: number) => boolean) | undefined {
-  if (!qh?.enabled) return undefined;
-  const s = parseHhMm(qh.start), e = parseHhMm(qh.end);
-  if (s === null || e === null || s === e) return undefined;
-  const base: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-  let fmt: Intl.DateTimeFormat;
-  try { fmt = new Intl.DateTimeFormat("en-GB", { ...base, timeZone: qh.timezone?.trim() || undefined }); }
-  catch (err) {
-    if (!(err instanceof RangeError)) throw err;
-    fmt = new Intl.DateTimeFormat("en-GB", base);
-  }
-  return (at) => {
-    const p = fmt.formatToParts(at), cur = +p.find((x) => x.type === "hour")!.value * 60 + +p.find((x) => x.type === "minute")!.value;
-    return s < e ? cur >= s && cur < e : cur >= s || cur < e;
-  };
-}
-export const isWithinQuietHours = (qh: AssistantQuietHours | undefined, now = Date.now()) => quietHoursPred(qh)?.(now) ?? false;
-
-export function computeQuietHoursEndAfter(qh: AssistantQuietHours | undefined, nowMs: number): number | null {
-  const quiet = quietHoursPred(qh);
-  if (!quiet?.(nowMs)) return null;
-  let lo = nowMs, hi = (Math.floor(nowMs / 60_000) + 1) * 60_000;
-  while (quiet(hi)) {
-    lo = hi;
-    hi += 60_000;
-  }
-  if (quiet(hi - 1)) return hi;
-  while (hi - lo > 1) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (quiet(mid)) lo = mid; else hi = mid;
-  }
-  return hi;
 }
 
 function cleanTokens(raw: readonly string[] | undefined, redact: (t: string) => string, minAscii = false) {
@@ -751,20 +714,23 @@ export class AssistantProactiveWakeService {
   reconcilePendingDeliveries(ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
     const toNotif = (rec: { situationId: string; title: string; summary: string; isCritical?: boolean; privateContext?: boolean; notificationId?: string }): CardNotif =>
       ({ situationId: rec.situationId, title: rec.title, summary: rec.summary, isCritical: rec.isCritical, privateContext: rec.privateContext, notificationId: rec.notificationId });
-    return this.#exactQueue.enqueue("__reconcile_pending__", () => reconcilePendingProactiveDeliveries(this.#host.harness, {
-      isClosed: () => this.#closed, now: () => this.#now(),
-      isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),
-      onInFlight: (rec) => this.#watchWakeSettlement({
-        recKey: rec.key, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId,
-        wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
-        receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, skipAssistantCard: rec.skipAssistantCard,
-      }),
-      onFailedOrUncertain: (rec, reviewOutcome, reason, wakeEntryId, c) => this.#finalizeFailedOrCompensated({
-        recKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
-        receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, reviewOutcome, reason, wakeEntryId,
-        skipAssistantCard: rec.skipAssistantCard, ensureCardOnRecovery: rec,
-      }, c),
-    }, ctx));
+    return this.#exactQueue.enqueue("__reconcile_pending__", async () => {
+      if (!this.#closed) await this.#host.harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, { now: this.#now() }), ctx);
+      return reconcilePendingProactiveDeliveries(this.#host.harness, {
+        isClosed: () => this.#closed, now: () => this.#now(),
+        isContextOnlyInFlight: (rec) => Boolean(rec.contextOnly && this.#host.isRelayInFlight?.(rec.conversationId, rec.requestId)),
+        onInFlight: (rec) => this.#watchWakeSettlement({
+          recKey: rec.key, convId: rec.conversationId, submissionId: rec.submissionId as SubmissionId,
+          wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
+          receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, skipAssistantCard: rec.skipAssistantCard,
+        }),
+        onFailedOrUncertain: (rec, reviewOutcome, reason, wakeEntryId, c) => this.#finalizeFailedOrCompensated({
+          recKey: rec.key, wakeId: rec.wakeId, topicId: rec.target, track: rec.track, notif: toNotif(rec),
+          receiptKeys: rec.receiptKeys, ruleIds: rec.ruleIds, reviewOutcome, reason, wakeEntryId,
+          skipAssistantCard: rec.skipAssistantCard, ensureCardOnRecovery: rec,
+        }, c),
+      }, ctx);
+    });
   }
 
   async #finalizeFailedOrCompensated(
@@ -854,4 +820,50 @@ export class AssistantProactiveWakeService {
     this.#waiters.add(task);
     void task.finally(() => this.#waiters.delete(task));
   }
+}
+
+export async function flushResumedQuietHoursObligations(
+  harness: Harness,
+  opts?: {
+    now?: number | (() => number); quietHours?: AssistantQuietHours; topicId?: string; proactivePreferencesText?: string;
+    ledgerDbPath?: string; wakeService?: Pick<AssistantProactiveWakeService, "reconcilePendingDeliveries">;
+    emitNotification?: (ev: MainSessionNotificationEvent) => boolean | void;
+    onItemsChanged?: (rev: number, items: AssistantItemView[]) => void; verifySourceEvents?: VerifyProactiveSourceEventsFn;
+  },
+  ctx: Context = BACKGROUND_CONTEXT,
+) {
+  const nowFn = () => (typeof opts?.now === "function" ? opts.now() : (opts?.now ?? Date.now()));
+  const res = await harness.commit((tx) => drainDeferredQuietHoursObligationsInTx(tx, {
+    now: nowFn(), quietHours: opts?.quietHours, topicId: opts?.topicId,
+    proactivePreferencesText: opts?.proactivePreferencesText, ledgerDbPath: opts?.ledgerDbPath,
+  }), ctx);
+  if (res.stillQuiet || !res.drained.length) return { ...res, compensated: 0, notified: 0 };
+  if (opts?.wakeService) {
+    const compensated = await opts.wakeService.reconcilePendingDeliveries(ctx);
+    return { ...res, compensated, notified: compensated };
+  }
+  let compensated = 0, notified = 0;
+  for (const { delivery: d } of res.drained) {
+    if (!d) continue;
+    const comp = await commitProactiveWakeFailureOrCompensation(harness, {
+      recKey: d.key, wakeId: d.wakeId, topicId: d.target, track: d.track, situationId: d.situationId,
+      title: d.title, summary: d.summary, receiptKeys: d.receiptKeys, ruleIds: d.ruleIds,
+      reviewOutcome: "uncertain", reason: "quiet_hours_resumed", skipAssistantCard: d.skipAssistantCard,
+      ensureCardOnRecovery: d, verifySourceEvents: opts?.verifySourceEvents, now: nowFn,
+    }, ctx);
+    if (comp.itemsChanged) opts?.onItemsChanged?.(comp.itemsChanged.revision, comp.itemsChanged.items);
+    if (!comp.shouldNotify) continue;
+    compensated += 1;
+    if (opts?.emitNotification && opts.emitNotification(compact({
+      id: comp.notificationId ?? `asst-alert-${randomUUID()}`, kind: "assistant_alert" as const,
+      topicId: d.target !== "root" ? d.target : "root",
+      summary: d.privateContext ? NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH : `${d.title}：${d.summary}`.slice(0, 120),
+      privateContext: d.privateContext ? true : undefined, urgency: "high" as const, soundOverride: true,
+      dedupeKey: comp.notificationId ?? `situation:${d.situationId}`, createdAt: nowFn(),
+    })) !== false) {
+      await confirmProactiveCompensationNotified(harness, d.key, nowFn, ctx);
+      notified += 1;
+    }
+  }
+  return { ...res, compensated, notified };
 }
