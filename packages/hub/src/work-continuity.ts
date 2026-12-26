@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { UserEntry, type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { AssistantQuietHours, AssistantWatchRule, IdentitySaved, IdentityVersion, OngoingTaskAction } from "@kulo/protocol";
-import { computeWatchRuleVersion } from "./assistant-matter.js";
+import { computeWatchRuleVersion, isHealthAppId } from "./assistant-matter.js";
 import { AssistantDoc, ensureAssistantState, isAssistantAppActive, recordWatchRulesTriggeredInDoc } from "./assistant-state.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
@@ -16,7 +16,7 @@ import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import { findMatchingForgottenTerm } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, computeProactiveAuthEpoch,
-  ensureProactiveDeliveryState, ProactiveDeliveryDoc, settleProactiveDeliveryInTx,
+  ensureProactiveDeliveryState, isAttachNextItemRevokedInDocs, ProactiveDeliveryDoc, settleProactiveDeliveryInTx,
   verifyRealPublicationOrReceiptInTx, type ProactiveDeliveryRecord,
 } from "./proactive-delivery.js";
 import { evaluateEffectiveQuietWindow } from "./quiet-window.js";
@@ -28,8 +28,9 @@ import {
 } from "./schedule-authority.js";
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
+import { projectClosedContextInTx } from "./working-memory.js";
 import {
-  appendGoalCheckpointInDoc, applyGoalAuthorityGrantInDoc, authorizeControlCheckBackInDocs,
+  appendGoalCheckpointInDoc, applyCommitmentStatus, applyGoalAuthorityGrantInDoc, authorizeControlCheckBackInDocs,
   authorizeCreateGoalInDocs, authorizeScheduleCheckBackInDocs, buildAuthorizedAgendaFromDocs,
   buildProactivePreferencesIdempotencyKeys, bumpProactivePreferencesRevisionInDoc,
   canCallerControlCheckBackInDocs, claimCheckBackInDoc, cloneContinuity as clone,
@@ -107,13 +108,14 @@ export async function recordWorkCommitmentInTx(tx: Tx, input: RecordWorkCommitme
 }
 
 export async function settleWorkCommitmentInTx(
-  tx: Tx, input: { id: string; status: WorkCommitmentStatus; publicationRef?: string; outcomeReason?: string; now?: number },
+  tx: Tx, input: { id: string; status: WorkCommitmentStatus; publicationRef?: string; sourceEntryId?: number; outcomeReason?: string; now?: number },
 ): Promise<WorkCommitmentRecord> {
   const [doc, deliveryDoc] = await Promise.all([tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc)]);
   ensureWorkContinuityState(doc); ensureProactiveDeliveryState(deliveryDoc);
   const rec = doc.commitments[input.id];
   if (!rec) throw new KuloHttpError(404, "commitment_not_found", "承诺记录不存在。");
   const linked = rec.deliveryRecordKey ? deliveryDoc.records[rec.deliveryRecordKey] : undefined;
+  let verifiedPublication: string | undefined;
   if (rec.actor === "kulo" && input.status === "fulfilled") {
     if (linked?.disposition === "wake_owner") {
       throw new KuloHttpError(409, "unverified_commitment_fulfillment", "内部 wake_owner 唤醒不是对用户的通知履约，拒绝结清承诺。");
@@ -132,9 +134,12 @@ export async function settleWorkCommitmentInTx(
     if ((!pubOk && !notifOk) || (linked && linked.conversationId !== rec.conversationId)) {
       throw new KuloHttpError(409, "unverified_commitment_fulfillment", "缺少真实发布凭据或已确认通知收据，拒绝虚假结清承诺。");
     }
+    if (pubOk) verifiedPublication = pubRef;
   }
   const now = input.now ?? Date.now();
-  rec.status = input.status; rec.updatedAt = now;
+  const source = !verifiedPublication && input.sourceEntryId ? await tx.entry(input.sourceEntryId as EntryId) : undefined;
+  const userEntry = source && source.conversationId === rec.conversationId && (UserEntry.is(source) || KuloUserEntry.is(source));
+  applyCommitmentStatus(rec, input.status, now, { publicationRef: verifiedPublication, sourceEntryId: userEntry ? +source.id : undefined });
   if (rec.deliveryRecordKey) {
     if (input.status === "fulfilled" || input.status === "cancelled") {
       const ok = input.status === "fulfilled";
@@ -148,6 +153,24 @@ export async function settleWorkCommitmentInTx(
     }
   }
   doc.revision++; return clone(rec);
+}
+
+export async function readClosedContextInTx(tx: Tx, cid: number, now: number) {
+  const [doc, delivery, state, assistantDoc] = await Promise.all([
+    tx.doc(WorkContinuityDoc), tx.doc(ProactiveDeliveryDoc), tx.doc(KuloStateDoc), tx.doc(AssistantDoc),
+  ]);
+  const commitments = Object.values(doc.commitments ?? {}).filter(c => {
+    if (!c.closure || c.conversationId !== cid) return false;
+    if (!c.deliveryRecordKey) return true;
+    const d = delivery.records[c.deliveryRecordKey];
+    if (!d || d.conversationId !== cid || d.target !== c.topicId || d.privateContext || d.deliveryStatus !== "published"
+      || !d.sourceApp || isHealthAppId(d.sourceApp) || d.disposition === "wake_owner"
+      || (c.closure.reason === "answered" && d.publicationRef !== `pub:${cid}:${c.closure.sourceEntryId}`)) return false;
+    return !isAttachNextItemRevokedInDocs({
+      id: c.id, topicId: c.topicId, conversationId: cid, summary: c.summary, createdAt: c.recordedAt, deliveryRecordKey: d.key,
+    }, delivery, state, { assistantDoc });
+  });
+  return projectClosedContextInTx(tx, cid, now, commitments);
 }
 
 export interface SettleFiniteWatchHitInput {

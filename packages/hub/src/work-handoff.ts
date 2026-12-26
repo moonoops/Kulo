@@ -34,7 +34,7 @@ import { resolveNaturalTurnWorkTransferPlan } from "./work-handoff-parse.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import {
-  assertNotBackupRestoreFrozen, ensureWorkContinuityState, findLinkedCommitmentsInDoc, isCommitmentOwed,
+  applyCommitmentStatus, assertNotBackupRestoreFrozen, ensureWorkContinuityState, findLinkedCommitmentsInDoc, isCommitmentOwed,
   preserveCommitmentsOwedInDoc, resolveGoalInContinuityDoc, WorkContinuityDoc,
 } from "./work-continuity-doc.js";
 import {
@@ -704,7 +704,7 @@ export async function executeWorkHandoffInTx(tx: Tx, input: ExecuteWorkHandoffIn
     }
     c.deliveryRecordKey = deliveryRecord.key;
     if (isRealPublished && deliveryRecord.deliveryStatus === "published") {
-      c.status = "fulfilled"; c.updatedAt = now; syncedCommitmentIds.push(c.id);
+      applyCommitmentStatus(c, "fulfilled", now, { publicationRef: pubRef }); syncedCommitmentIds.push(c.id);
     } else if (isCommitmentOwed(c)) {
       if (requestedDeliveryStatus === "deferred") c.status = "deferred";
       c.updatedAt = Math.max(c.updatedAt, now); preservedCommitmentIds.push(c.id);

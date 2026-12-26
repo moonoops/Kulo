@@ -36,6 +36,7 @@ import { KuloIdentityFiles } from "../identity-files.js";
 import { extractVideoAudioTrack } from "../media-transcode.js";
 import { KuloModelConfiguration, ModelConfigurationDoc } from "../model-configuration.js";
 import { resolveModelInputModalities, withNativeMediaModels } from "../model-native-media.js";
+import { withRunawayGuardModels } from "../model-runaway.js";
 import { withNativeToolsModels } from "../model-native-tools.js";
 import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, probeOpenAICompatibleGateway, withThinkingLevelModels } from "../models.js";
 import { selectOrchestratorDefaultEnv } from "../env-routing-policy.js";
@@ -543,17 +544,18 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       orchestratorBrowserIdleMs: init.orchestratorBrowserIdleMs ?? 60_000, getHost: () => hostRef,
     });
     const turns = ext.turns;
-    const models: Models = withNativeMediaModels(
+    const getNativeTools = (prov: string, id: string) => {
+      if (pm && !pm.isOfficialNativeSearchAllowed(prov)) return undefined;
+      const mc = ss.getModel();
+      return (prov === KULO_GATEWAY_PROVIDER_ID ? mc.gatewayModels?.find((m) => m.id === id)
+        : mc.subscriptionModels?.[prov]?.find((m) => m.id === id) ?? mc.customProviders?.find((p) => p.id === prov)?.models.find((m) => m.id === id))?.nativeTools;
+    };
+    const nativeModels: Models = withNativeMediaModels(
       withNativeToolsModels(
         withThinkingLevelModels(turns.models(init.models ?? pm!.models)),
         {
           fetch: modelFetch,
-          getNativeTools: (prov, id) => {
-            if (pm && !pm.isOfficialNativeSearchAllowed(prov)) return undefined;
-            const mc = ss.getModel();
-            return (prov === KULO_GATEWAY_PROVIDER_ID ? mc.gatewayModels?.find((m) => m.id === id)
-              : mc.subscriptionModels?.[prov]?.find((m) => m.id === id) ?? mc.customProviders?.find((p) => p.id === prov)?.models.find((m) => m.id === id))?.nativeTools;
-          },
+          getNativeTools,
         },
       ),
       {
@@ -596,6 +598,9 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
         },
       },
     );
+    const models = withRunawayGuardModels(nativeModels, {
+      redact, linkAttempt: turns.linkAttempt, nativeToolsEnabled: model => !!getNativeTools(model.provider, model.id)?.webSearch,
+    });
     pm?.syncProviders(config.model, config.roles);
 
     const rawStorage = init.storage ?? (await openDurableStorage(path.join(config.stateDir, "kulo.sqlite")));

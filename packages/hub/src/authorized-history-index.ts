@@ -4,7 +4,7 @@ import { SqliteDb } from "./core/sqlite-db.js";
 import { denied, signature, type AuthorizedText, type HistorySourceAccess } from "./authorized-history-access.js";
 import { blobToFloat32, dotProduct, float32ToBlob, l2Normalize, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import type { HistoryQuery } from "./history-relevance.js";
-import { normalizeHistory, rankHistory, type HistoryFragment } from "./history-ranking.js";
+import { normalizeHistory, rankHistory, type rareHistoryTerms, type HistoryFragment } from "./history-ranking.js";
 import {
   RAWRAG_WINDOW_MAX_CHARS, chunkDialogueTurnsForRawRag, withinRawRagWindowGap,
   type RawRagDialogueTurn,
@@ -262,6 +262,51 @@ export class AuthorizedHistoryIndex {
         }
       }
     });
+  }
+  /** Stop on the sixth distinct earlier entry. Count visible entries for
+   * frequency, but never return them. Multiple fragments still count once. */
+  rare(sources: readonly HistorySourceAccess[], terms: ReturnType<typeof rareHistoryTerms>, target: number,
+    excluded: ReadonlySet<number>, expired: () => boolean) {
+    if (!sources.length || !terms.length || this.#backfill >= 0 || expired()) return [];
+    this.#select(sources);
+    const partitions = new Set(sources.map(s => partition(s.topic.projectId)));
+    const bucket = partitions.size === 1 ? [...partitions][0] + " AND " : "";
+    const lookup = (fts: "words" | "lexemes") => this.#db.prepare(
+      "SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.created,f.offset,f.normalized,f.role " +
+      "FROM " + fts + " JOIN fragments f ON f.id=" + fts + ".rowid " +
+      "JOIN selected s ON s.cid=f.cid JOIN positions p ON p.cid=s.cid AND p.version=s.version " +
+      "WHERE " + fts + " MATCH ? AND f.eid<?");
+    const lexical = lookup("lexemes"), literal = lookup("words");
+    type Hit = HistoryCandidate & { created: number; position: number; votes: number; strong: boolean };
+    const hits = new Map<number, Hit>();
+    for (const { text, strong } of terms) {
+      if (expired()) return [];
+      const han = /\p{Script=Han}/u.test(text);
+      const compound = /[.:/\\-]/.test(text) || (han && [...text].length >= 3);
+      const expression = (compound ? "" : bucket) + '"' + text.replaceAll('"', '""') + '"';
+      const matches = new Map<number, Hit>();
+      const rows = (compound ? literal : lexical).iterate(expression, target) as Iterable<HistoryFragment>;
+      for (const { normalized, offset, ...row } of rows) {
+        if (expired()) return [];
+        if (matches.has(row.eid)) continue;
+        let at = normalized.indexOf(text);
+        while (at >= 0 && !han && (/[a-z0-9_]/.test(normalized.charAt(at - 1))
+          || /[a-z0-9_]/.test(normalized.charAt(at + text.length)))) at = normalized.indexOf(text, at + 1);
+        if (at < 0) continue;
+        matches.set(row.eid, { ...row, position: offset + at, votes: 0, strong: false });
+        if (matches.size > 5) break;
+      }
+      if (matches.size > 5) continue;
+      for (const [id, row] of matches) {
+        if (excluded.has(id)) continue;
+        const hit = hits.get(id) ?? row;
+        hit.votes++;
+        hit.strong ||= strong && matches.size <= 2;
+        hits.set(id, hit);
+      }
+    }
+    return [...hits.values()].filter(h => h.strong || h.votes >= 2)
+      .sort((a, b) => b.votes - a.votes || b.created - a.created || b.eid - a.eid).slice(0, 8);
   }
   related(sources: readonly HistorySourceAccess[], query: HistoryQuery, limit: number, excluded: ReadonlySet<number>,
     search?: Pick<P.MemoryHistorySearch, "after" | "before" | "role">) {

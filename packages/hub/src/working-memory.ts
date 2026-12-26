@@ -1,14 +1,22 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, defineDoc, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { compact } from "./core/validation.js";
+import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
+import { projectScope } from "./chat-project-scope.js";
+import { KuloHttpError } from "./core/errors.js";
+import { asRecord, compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
+import { authorityEpoch, contextAuthorityStampInTx } from "./native-memory-scope.js";
 import { matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
-import type { KuloProjectsState } from "./projects.js";
-import { isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
+import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
+import { KuloProjectsDoc, ProjectError, type KuloProjectsState } from "./projects.js";
+import { isActiveSettingsConversation, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import * as S from "./state.js";
+import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import type { WorkCommitmentRecord } from "./work-continuity-helpers.js";
+import { memberTicketInScope } from "./workspace-binding.js";
 
 export type WorkingMemoryScope = { kind: "global" } | { kind: "project"; projectId: string } | { kind: "topic"; topicId: string };
 export type TicketOutcomeKind = "ticket_ready_for_review" | "ticket_applied" | "ticket_stopped" | "ticket_obsolete" | "ticket_superseded" | "ticket_failed";
@@ -33,12 +41,16 @@ export interface ConversationMemoryCursor {
   pendingObservedCompactionHeadId?: number; pendingTrigger?: "compaction" | "archive"; needsBaselineRefresh?: boolean;
 }
 export interface KuloWorkingMemoryState {
-  version: 1; buckets: Record<string, WorkingMemoryRecord[]>; cursors: Record<string, ConversationMemoryCursor>;
+  version: 1; revision?: number; buckets: Record<string, WorkingMemoryRecord[]>; cursors: Record<string, ConversationMemoryCursor>;
+}
+export interface ClosedContext {
+  id: string; closedAt: number; closeReason: "answered" | "completed" | "withdrawn"; closeNote: string; sourceEntryId: number;
 }
 export interface BuildWorkingMemorySnapshotOptions {
   doc: Readonly<KuloWorkingMemoryState> | undefined; state: Readonly<S.KuloDurableState> | undefined;
   projects: Readonly<KuloProjectsState> | undefined; settings: Readonly<SettingsAssistantState> | undefined;
   conversationId: number; recentWorkEnabled?: boolean; forgottenTerms?: readonly ForgottenTermEntry[]; maxBytes?: number;
+  closed?: readonly ClosedContext[]; now?: number;
 }
 export interface WorkingMemorySnapshotResult { content: string; recordCount: number; bytes: number; }
 
@@ -121,6 +133,97 @@ export function sanitizeWorkingMemoryDocInPlace(doc: KuloWorkingMemoryState, red
   }
   doc.cursors = redactCredentialData(doc.cursors, safe) as Record<string, ConversationMemoryCursor>;
 }
+async function currentReaderInTx(tx: Tx, cid: number) {
+  const [state, sets, projects, memory, personality] = await Promise.all([
+    tx.doc(S.KuloStateDoc), tx.doc(SettingsAssistantDoc), tx.doc(KuloProjectsDoc), tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc),
+  ]);
+  const tid = state.conversationToTopic?.[cid], topic = tid && state.topics?.[tid];
+  if (!topic || topic.conversationId !== cid || topic.deletedAt != null || topic.archived || topic.archivedFromRoot
+    || !S.isOrchestratorConversation(cid, state) || isActiveSettingsConversation(cid, sets)
+    || (topic.collaboration && (tid !== "root" || topic.collaboration.kind !== "direct" || topic.collaboration.members[0] !== "kulo"))
+    || !memory.enabled || memory.unverifiedReplica || memory.pendingRevokeAll || memory.historyConsent?.disabled
+    || memory.historyConsent?.pausedAt?.[cid] !== undefined) return;
+  let scope: string | null;
+  try { scope = projectScope(topic, projects); }
+  catch (err) { if (err instanceof ProjectError) return; throw err; }
+  const pid = topic.projectId ?? null, terms = forgottenForScope(personality, pid), grant = memory.historyConsent?.grants[cid];
+  const visible = (id: number, text: string) => Number.isSafeInteger(id) && id > 0 && !memory.preferences?.revokedSources?.[cid + ":" + id]
+    && (!grant || (id > grant.floor && !(grant.revokedAt && !grant.selected && id <= grant.through)
+      && !grant.gaps?.some(([from, through]) => id > from && id <= through)))
+    && !terms.some(e => matchesForgottenTerm(text, e.term)) && isSafeMemoryText(text) && !isSuspiciousMemoryInstruction(text);
+  const readableSource = async (id: number) => {
+    const entry = await tx.entry(id as EntryId), data = asRecord(entry?.data);
+    return !!entry && entry.conversationId === cid && !marksPrivateHealthTurn(entry) && !data?.privateContext
+      && !data?.excludeFromMemory && (data?.projectScope ?? null) === scope;
+  };
+  return { state, topic, pid, readableSource, visible, projects, memory, personality };
+}
+
+/** A stale editor may learn only the current status of its own still-readable record. */
+export async function assertWorkingMemoryVersionInTx(tx: Tx, expected: {
+  conversationId: number; topicId: string; authority: string; revision: number; recordId: string;
+}) {
+  const { conversationId: cid } = expected;
+  const live = await currentReaderInTx(tx, cid);
+  const doc = await tx.doc(KuloWorkingMemoryDoc), revision = doc.revision ?? 0;
+  const allowed = live && live.topic.id === expected.topicId && authorityEpoch(await contextAuthorityStampInTx(tx, cid)) === expected.authority;
+  if (allowed && revision === expected.revision) return;
+  const row = allowed && Object.values(doc.buckets).flat().find(r => r.id === expected.recordId);
+  const p = row && row.provenance;
+  const details = live && row && p && p.conversationId === cid && p.topicId === live.topic.id && (p.projectId ?? null) === live.pid
+    && !p.ticketId && row.status !== "revoked" && p.entryId && live.visible(p.entryId, row.summary)
+    && row.createdAt > (live.memory.clearedAt ?? 0) && await live.readableSource(p.entryId)
+    ? { currentRevision: revision, snapshot: { status: row.status, updatedAt: row.updatedAt } } : undefined;
+  throw new KuloHttpError(409, "working_memory_conflict", "工作记忆或访问权限已变更，请重新读取。", { details });
+}
+
+const CLOSED_WINDOW_MS = 7 * 24 * 60 * 60_000;
+const recent = (closedAt: number, now: number) => closedAt > 0 && now >= closedAt && now - closedAt < CLOSED_WINDOW_MS;
+
+// Read only settled domain records. In particular, a model-produced "resolved"
+// flush item and a worker reporting "ready" are neither accepted nor promoted.
+export async function projectClosedContextInTx(
+  tx: Tx, cid: number, now: number, commitments: readonly WorkCommitmentRecord[],
+): Promise<ClosedContext[]> {
+  const live = await currentReaderInTx(tx, cid);
+  if (!live || !live.personality.settings.recentWorkEnabled) return [];
+  const { state, topic, pid, visible, projects, memory } = live;
+  const rows: ClosedContext[] = [];
+  function add(id: string, closedAt: number | undefined, closeReason: ClosedContext["closeReason"], text: string, sourceEntryId?: number) {
+    if (!sourceEntryId || !closedAt || !recent(closedAt, now) || closedAt <= (memory.clearedAt ?? 0) || !visible(sourceEntryId, text)) return;
+    const safe = P.redactSensitiveText(P.redactSecrets(text)).replace(/\s+/g, " ").trim();
+    if (!safe || safe === "[已删除]" || /[<>]/.test(safe)) return;
+    rows.push({ id, closedAt, closeReason, sourceEntryId, closeNote: Array.from(safe).slice(0, 84).join("") });
+  }
+  for (const c of commitments) {
+    if (!c.closure || c.conversationId !== cid || c.topicId !== topic.id || (c.projectId ?? null) !== pid || c.recordedAt <= (memory.clearedAt ?? 0)
+      || c.epistemic !== "confirmed" || c.status !== (c.closure.reason === "withdrawn" ? "cancelled" : "fulfilled")) continue;
+    add(c.id, c.closure.at, c.closure.reason, c.summary, c.closure.sourceEntryId);
+  }
+  for (const t of Object.values(state.tickets)) {
+    if (t.originConversationId !== cid || t.originTopicId !== topic.id || (t.originProjectId ?? t.projectId ?? null) !== pid
+      || (t.projectId && (t.projectId !== pid || t.grantRevision !== projects.projects[t.projectId]?.grantRevision))
+      || t.createdAt <= (memory.clearedAt ?? 0) || t.parentTicketId || t.schedule || !memberTicketInScope(state, t)) continue;
+    const source = t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId;
+    const appliedAt = t.workspaceStaging?.appliedAt ?? t.externalExecution?.stagedAppliedAt;
+    const withdrawn = t.status === "stopped" ? t.stoppedAt : t.status === "closed" ? t.closure?.at : undefined;
+    if (withdrawn) add(t.id, withdrawn, "withdrawn", t.title, source);
+    else if (t.status === "ready" || t.status === "closed") add(t.id, appliedAt, "completed", t.title, source);
+  }
+  const result: ClosedContext[] = [];
+  for (const r of rows.sort((a, b) => b.closedAt - a.closedAt).slice(0, 8)) {
+    if (!await live.readableSource(r.sourceEntryId)) continue;
+    result.push(r);
+    if (result.length === 3) break;
+  }
+  return result;
+}
+
+export function formatClosedContext(r: ClosedContext) {
+  const label = { answered: "已答复", completed: "已完成", withdrawn: "已撤回" }[r.closeReason];
+  return `- [${label} · ${formatLocalDate(r.closedAt)} · entry#${r.sourceEntryId}] ${r.closeNote}`;
+}
+
 export async function commitWorkingMemory<T>(
   harness: Harness, redact: (v: string) => string, mutator: (doc: KuloWorkingMemoryState) => T,
   ctx: Context = BG, after?: (tx: Tx, res: T) => Promise<void> | void, before?: (tx: Tx) => Promise<boolean | void> | boolean | void,
@@ -133,6 +236,7 @@ export async function commitWorkingMemory<T>(
     result = mutator(copy);
     sanitizeWorkingMemoryDocInPlace(copy, redact);
     if (JSON.stringify(copy) !== prev) {
+      if (JSON.stringify(doc.buckets) !== JSON.stringify(copy.buckets)) doc.revision = (doc.revision ?? 0) + 1;
       doc.version = copy.version;
       doc.buckets = copy.buckets;
       doc.cursors = copy.cursors;
@@ -270,17 +374,21 @@ function recordVisibility(
 
 export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptions): WorkingMemorySnapshotResult {
   const empty = { content: "", recordCount: 0, bytes: 0 }, { doc, state: st, projects: projs, settings: sets, conversationId: cid } = opts;
-  if (!doc || !st || !S.isOrchestratorConversation(cid, st) || isActiveSettingsConversation(cid, sets)) return empty;
+  if (!st || !S.isOrchestratorConversation(cid, st) || isActiveSettingsConversation(cid, sets)) return empty;
   const tid = st.conversationToTopic?.[String(cid)] ?? "root", topic = st.topics?.[tid];
   if (!topic || topic.deletedAt !== undefined || (tid !== "root" && topic.collaboration)) return empty;
   const pid = topic.projectId ?? undefined;
   if (pid && (!projs?.projects?.[pid] || projs.projects[pid]!.deletedAt !== undefined)) return empty;
   const maxBytes = opts.maxBytes ?? WORKING_MEMORY_DISPLAY_MAX_BYTES, forgotten = opts.forgottenTerms ?? [], hideActive = opts.recentWorkEnabled === false;
   const cands: Array<{ r: WorkingMemoryRecord; direct: boolean; hint?: string; prio: number }> = [], seen = new Set<string>();
-  for (const recs of Object.values(doc.buckets ?? {})) {
+  for (const recs of Object.values(doc?.buckets ?? {})) {
     if (!Array.isArray(recs)) continue;
     for (const r of recs) {
       if (r.status !== "active" || !r.summary || isSuspiciousMemoryInstruction(r.summary) || !isSafeMemoryText(r.summary)) continue;
+      // Terminal ticket rows are served only through the live, expiring projection.
+      if (r.provenance.ticketId && (r.outcomeKind === "ticket_applied" || r.outcomeKind === "ticket_stopped"
+        || r.outcomeKind === "ticket_obsolete" || r.outcomeKind === "ticket_superseded"
+        || ["closed", "stopped"].includes(st.tickets[r.provenance.ticketId]?.status ?? ""))) continue;
       if (forgotten.some((e) => matchesForgottenTerm(r.summary, e.term))) continue;
       if (hideActive && r.provenance.ticketId) {
         const live = st.tickets?.[r.provenance.ticketId];
@@ -293,14 +401,14 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
       cands.push({ r, direct: vis.direct, hint: vis.hint, prio: base + (vis.direct ? 10 : 0) });
     }
   }
-  if (!cands.length) return empty;
   cands.sort((a, b) => (b.prio - a.prio) || (b.r.updatedAt - a.r.updatedAt));
-  const sec: Record<"commitments" | "decisions" | "events", string[]> = { commitments: [], decisions: [], events: [] };
+  const sec: Record<"commitments" | "decisions" | "events" | "closed", string[]> = { commitments: [], decisions: [], events: [], closed: [] };
   const render = () => [
     WORKING_MEMORY_HEADER,
     ...(sec.commitments.length ? ["### Active Commitments", ...sec.commitments] : []),
     ...(sec.decisions.length ? ["### Decisions & Facts", ...sec.decisions] : []),
     ...(sec.events.length ? ["### Recent Outcomes", ...sec.events] : []),
+    ...(sec.closed.length ? ["### Recently closed", ...sec.closed] : []),
   ].join("\n");
   let count = 0;
   for (const { r, direct, hint } of cands) {
@@ -314,6 +422,13 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
       sec[g].pop();
       continue;
     }
+    count++;
+  }
+  // Whole notes only. A short note must not displace any higher-priority row.
+  if (!hideActive && count === cands.length) for (const item of opts.closed ?? []) {
+    if (!recent(item.closedAt, opts.now ?? Date.now()) || forgotten.some(e => matchesForgottenTerm(item.closeNote, e.term))) continue;
+    sec.closed.push(formatClosedContext(item));
+    if (Buffer.byteLength(render()) > maxBytes) { sec.closed.pop(); break; }
     count++;
   }
   if (!count) return empty;

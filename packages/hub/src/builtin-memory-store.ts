@@ -10,8 +10,11 @@ import type {
   BuiltinMemoryCategory, BuiltinMemoryDurability, BuiltinMemoryEvidenceLevel,
   BuiltinMemoryScopeKind, BuiltinMemorySource, BuiltinMemoryStatus, MemoryBank,
 } from "@kulo/protocol";
+import {
+  runBankSleep, sleepChanges, sleepMembers, trimBank, unpackSleep, type SleepOptions, type SleepPermit,
+} from "./builtin-memory-sleep.js";
 import { SerialQueue } from "./core/json-store.js";
-import { SqliteDb } from "./core/sqlite-db.js";
+import { runSqliteTransaction, SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
 import {
   blobToFloat32, buildSafeFtsMatchQuery, computeMemoryContentHash, dotProduct, extractMemoryIdentifiers,
@@ -27,7 +30,7 @@ export {
   MEMORY_FTS_STOPWORDS, normalizeMemoryText, stripStructuredQueryPrefixes, tokenizeForMemoryFts,
 } from "./memory-text-tokens.js";
 
-const DAY_MS = 86_400_000, SCHEMA_VERSION = 1, MAX_ACTIVE_PER_BANK = 5_000;
+const DAY_MS = 86_400_000, SCHEMA_VERSION = 2;
 const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52, MAX_PER_REPLY_CHUNKS = 2, MAX_PER_TOPIC_PERSONAL = 2;
 
 export interface BuiltinMemoryRecallHit {
@@ -87,7 +90,7 @@ export function rankAndFoldAuthorizedCandidates(input: {
   const byHash = new Map<string, OrderedHit>();
   const ordered: OrderedHit[] = [];
   for (const { row, exactHit, effProj, freshTopFts, score } of scored) {
-    const cur = byHash.get(row.content_hash);
+    const cur = byHash.get(row.content);
     if (cur) {
       cur.mergedIds.push(row.id);
       cur.sourceCount += 1;
@@ -102,7 +105,7 @@ export function rankAndFoldAuthorizedCandidates(input: {
       score, exactHit, createdAt: row.created_at, updatedAt: row.updated_at,
       _g: exactHit || freshTopFts, _rk: assistantReplyDiversityKey(row),
     });
-    byHash.set(row.content_hash, hit);
+    byHash.set(row.content, hit);
     ordered.push(hit);
   }
   input.onTotalMatched?.(ordered.length);
@@ -144,7 +147,7 @@ function fail(code: StoreErrCode, msg: string): never {
   throw new BuiltinMemoryStoreError(code, msg);
 }
 
-export interface BuiltinMemoryRetainResult { id: string; seq: number; inserted: boolean; bank: MemoryBank }
+export interface BuiltinMemoryRetainResult { id: string; seq: number; inserted: boolean; bank: MemoryBank; removedIds?: string[]; restoredIds?: string[] }
 export interface BuiltinMemoryTopicLiveState { deleted: boolean; projectId?: string | null }
 export interface BuiltinMemoryRecallScope {
   callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; topicId?: string;
@@ -154,9 +157,10 @@ export interface BuiltinMemoryRecallScope {
   queryVector?: Float32Array; embeddingModel?: string; minCosine?: number; relativeDrop?: number; now?: number;
   onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
 }
-export interface BuiltinMemoryStoreOptions { stateDir: string; fileName?: string }
+export interface BuiltinMemoryStoreOptions { stateDir: string; fileName?: string; now?: () => number }
 
-interface MemoryRow extends ScorableMemoryRow {
+export interface MemoryRow extends ScorableMemoryRow {
+  owner_agent_id: string | null; source_binding: string | null; expires_at: number | null;
   seq: number; conversation_id: number | null; ticket_id: string | null; source: BuiltinMemorySource;
   source_id: string; source_entry_id: number | null; status: BuiltinMemoryStatus; supersedes_id: string | null;
   tokens_text: string; identifiers_text: string; embedding_model: string | null; last_accessed_at: number; access_count: number;
@@ -169,7 +173,7 @@ CREATE TABLE IF NOT EXISTS memories (
   bank TEXT NOT NULL CHECK (bank IN ('private','shared')),
   scope_kind TEXT NOT NULL CHECK (scope_kind IN ('global','project','topic')),
   project_id TEXT, topic_id TEXT, conversation_id INTEGER, ticket_id TEXT,
-  source TEXT NOT NULL CHECK (source IN ('flush','tool','worklog','external_report')),
+  source TEXT NOT NULL CHECK (source IN ('flush','tool','worklog','external_report','sleep')),
   source_id TEXT NOT NULL UNIQUE, source_entry_id INTEGER,
   evidence_level TEXT NOT NULL CHECK (evidence_level IN ('user_decision','assistant_proposal','external_reference','ticket_outcome')),
   category TEXT NOT NULL CHECK (category IN ('commitment','decision','fact','worklog')),
@@ -178,9 +182,16 @@ CREATE TABLE IF NOT EXISTS memories (
   importance REAL NOT NULL DEFAULT 0.6, content TEXT NOT NULL, tokens_text TEXT NOT NULL,
   identifiers_text TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL, embedding BLOB, embedding_model TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL, access_count INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER, owner_agent_id TEXT, source_binding TEXT,
   CHECK ((bank='private' AND scope_kind IN ('global','project','topic')) OR (bank='shared' AND scope_kind='project' AND project_id IS NOT NULL AND length(project_id)>0)),
   CHECK (scope_kind!='topic' OR (topic_id IS NOT NULL AND length(topic_id)>0)),
   CHECK (scope_kind!='project' OR (project_id IS NOT NULL AND length(project_id)>0))
+);
+CREATE TABLE IF NOT EXISTS memory_sleep_lineage (
+  synthesis_id TEXT NOT NULL, member_id TEXT NOT NULL UNIQUE, member_hash TEXT NOT NULL, run_id TEXT NOT NULL,
+  PRIMARY KEY (synthesis_id, member_id),
+  FOREIGN KEY (synthesis_id) REFERENCES memories(id) ON DELETE RESTRICT,
+  FOREIGN KEY (member_id) REFERENCES memories(id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_memories_bank_active ON memories(bank,status,project_id,scope_kind,updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memories_embed_queue ON memories(embedding_model,updated_at DESC) WHERE status='active';
@@ -197,7 +208,9 @@ export class BuiltinMemoryStore {
   #onWrite?: () => void;
   #vectorCache: Record<MemoryBank, Map<string, VectorEntry> | null> = { private: null, shared: null };
 
+  readonly #now: () => number;
   constructor(options: BuiltinMemoryStoreOptions) {
+    this.#now = options.now ?? Date.now;
     this.#sqlite = new SqliteDb({
       filePath: path.join(path.resolve(options.stateDir), options.fileName ?? "memory.sqlite"),
       wal: true, synchronous: "NORMAL", busyTimeoutMs: 5000, secureDelete: true, foreignKeys: true,
@@ -223,13 +236,25 @@ export class BuiltinMemoryStore {
     db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
     const current = this.#getMetaInt(db, "schema_version");
     if (current > SCHEMA_VERSION) fail("UNSUPPORTED_SCHEMA", `Unsupported memory.sqlite schema version ${current}`);
-    if (current < 1) {
+    if (current < SCHEMA_VERSION) runSqliteTransaction(db, () => {
+      if (current === 1) {
+        // SQLite cannot widen a CHECK in place. Preserve the AUTOINCREMENT high
+        // water even if the latest rows were deleted. FTS uses stable text IDs.
+        const seq = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='memories'").get()?.seq ?? 0);
+        db.exec("ALTER TABLE memories RENAME TO memories_v1");
+        db.exec(INIT_SCHEMA_SQL);
+        db.exec(`INSERT INTO memories SELECT *,NULL,NULL,NULL FROM memories_v1;
+          DROP TABLE memories_v1;`);
+        db.prepare("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='memories'").run(seq);
+      }
+      // Index names are released only after the old table has been dropped.
       db.exec(INIT_SCHEMA_SQL);
       const set = db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)");
       for (const [k, v] of [["schema_version", String(SCHEMA_VERSION)], ["applied_clear_epoch", "0"], ["embedding_model", ""], ["embedding_dim", "0"], ["last_applied_seq", "0"]] as const) {
         set.run(k, v);
       }
-    }
+      this.#setMeta(db, "schema_version", String(SCHEMA_VERSION));
+    });
     db.exec("INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);");
   }
 
@@ -244,27 +269,31 @@ export class BuiltinMemoryStore {
     db.prepare("DELETE FROM memories_fts WHERE memory_id = ?").run(id);
     if (status === "active" && tokensText) db.prepare("INSERT INTO memories_fts(memory_id, bank, tokens_text) VALUES(?, ?, ?)").run(id, bank, tokensText);
   }
-  #deleteByIds(db: DatabaseSync, targets: ReadonlyArray<{ id: string; bank: MemoryBank }>): void {
-    const delFts = db.prepare("DELETE FROM memories_fts WHERE memory_id = ?"), delMem = db.prepare("DELETE FROM memories WHERE id = ?");
-    for (const t of targets) {
-      delFts.run(t.id);
-      delMem.run(t.id);
-      this.#vectorCache[t.bank]?.delete(t.id);
-    }
-  }
-  #deleteTargets(targets: ReadonlyArray<{ id: string; bank: MemoryBank }>): { removedRecords: number; removedIds: string[] } {
-    if (!targets.length) return { removedRecords: 0, removedIds: [] };
-    this.#sqlite.transaction((db) => this.#deleteByIds(db, targets));
-    this.#onWrite?.();
-    return { removedRecords: targets.length, removedIds: targets.map((t) => t.id) };
-  }
-  #execChange(sql: string, ...params: SQLInputValue[]): Promise<number> {
-    return this.#enqueue(() => {
-      if (!this.#hasDb()) return 0;
-      const changed = Number(this.#sqlite.open().prepare(sql).run(...params).changes ?? 0);
-      if (changed > 0) this.#onWrite?.();
-      return changed;
-    });
+  #permit = (permit: SleepPermit = () => true, now = this.#now): SleepPermit => row => permit(row) && this.#isRowAuthorized(row, {
+    callerRole: "router", now: now(), bank: row.bank, projectId: row.project_id ?? undefined, topicId: row.topic_id ?? undefined,
+  }).allowed;
+
+  #sleeping = new Set<MemoryBank>();
+  async runSleep(options: SleepOptions) {
+    const { bank } = options;
+    if (!this.#hasDb() || this.#sleeping.has(bank)) return;
+    this.#sleeping.add(bank);
+    try {
+      return await runBankSleep({
+        read: work => this.#enqueue(() => work(this.#sqlite.open())),
+        write: work => this.#enqueue(() => {
+          const result = this.#sqlite.transaction(work);
+          if (result) {
+            this.#vectorCache[bank] = null;
+            this.#onWrite?.();
+          }
+          return result;
+        }),
+      }, {
+        ...options, authorize: this.#permit(options.authorize, options.now),
+        restore: this.#permit(options.restore ?? options.authorize, options.now),
+      });
+    } finally { this.#sleeping.delete(bank); }
   }
 
   #ensureVectorCache(db: DatabaseSync, bank: MemoryBank): Map<string, VectorEntry> {
@@ -293,7 +322,7 @@ export class BuiltinMemoryStore {
     });
   }
 
-  async retain(input: BuiltinMemoryRetainInput): Promise<BuiltinMemoryRetainResult> {
+  async retain(input: BuiltinMemoryRetainInput, permit?: SleepPermit): Promise<BuiltinMemoryRetainResult> {
     if (input.callerRole === "worker" && input.bank !== "shared") fail("FORBIDDEN", "Worker 禁止写入个人私有记忆库。");
     if (input.callerRole === "router" && input.bank !== "private") fail("FORBIDDEN", "主脑禁止向项目共享记忆库写入内容。");
     const projectId = input.projectId?.trim() || undefined, topicId = input.topicId?.trim() || undefined;
@@ -302,6 +331,8 @@ export class BuiltinMemoryStore {
     if (input.scopeKind === "topic" && !topicId) fail("INVALID_ARGUMENT", "话题级记忆缺少 topicId。");
     const content = normalizeMemoryText(input.content), sourceId = input.sourceId.trim();
     if (!content) fail("INVALID_ARGUMENT", "记忆内容不能为空。");
+    if ((input.source as string) === "sleep" || sourceId.startsWith("sleep:")) fail("FORBIDDEN", "睡眠合成来源仅供内部使用。");
+    if (input.expiresAt != null && !Number.isSafeInteger(input.expiresAt)) fail("INVALID_ARGUMENT", "过期时间无效。");
     if (!sourceId) fail("INVALID_ARGUMENT", "记忆来源标识不能为空。");
 
     const tokensText = tokenizeForMemoryFts(content).join(" "), identifiersText = extractMemoryIdentifiers(content).join(" ");
@@ -313,21 +344,27 @@ export class BuiltinMemoryStore {
     const embBlob = normVec ? float32ToBlob(normVec) : null, embModel = normVec && input.embeddingModel ? input.embeddingModel : null;
 
     return this.#enqueue(() => {
-      const now = input.now ?? Date.now();
-      let recordId = "", seq = 0, inserted = false, clearedStaleEmb = false, mutated = false;
+      // A replay carries its original event time. Expiry is checked at delivery.
+      const current = this.#now(), now = input.now ?? current;
+      let recordId = "", seq = 0, inserted = false, mutated = false;
+      const change = sleepChanges(), allowed = this.#permit(permit, () => current);
       this.#sqlite.transaction((db) => {
         if (input.expectedAppliedClearEpoch !== undefined && this.#getMetaInt(db, "applied_clear_epoch") !== input.expectedAppliedClearEpoch) {
           fail("EPOCH_MISMATCH", "内置记忆清空版本已变更，已放弃写入。");
         }
-        const existing = db.prepare("SELECT id, seq, bank, content_hash, updated_at FROM memories WHERE source_id = ?").get(sourceId) as
-          | { id: string; seq: number; bank: MemoryBank; content_hash: string; updated_at: number } | undefined;
+        const existing = db.prepare("SELECT * FROM memories WHERE source_id=?").get(sourceId) as unknown as MemoryRow | undefined;
         const findTargets = (rawId: string, excludeId?: string) => {
           const clean = rawId.trim();
           if (!clean) return [];
           const pfx = `flush:${clean}:`;
-          const rows = db.prepare("SELECT id FROM memories WHERE bank = ? AND status = 'active' AND (id = ? OR source_id = ? OR substr(source_id, 1, ?) = ?)")
-            .all(input.bank, clean, clean, pfx.length, pfx) as Array<{ id: string }>;
-          return excludeId ? rows.filter((r) => r.id !== excludeId) : rows;
+          const rows = db.prepare(`SELECT id,source FROM memories WHERE bank=?
+            AND (status='active' OR id IN (SELECT member_id FROM memory_sleep_lineage))
+            AND (id=? OR source_id=? OR substr(source_id,1,?)=?)`)
+            .all(input.bank, clean, clean, pfx.length, pfx) as Array<{ id: string; source: string }>;
+          const ids = rows.flatMap(r => r.source === "sleep" ? sleepMembers(db, r.id).map(m => m.member_id) : [r.id])
+            .filter(id => id !== excludeId);
+          unpackSleep(db, ids, change, current, allowed);
+          return ids.map(id => ({ id }));
         };
         const markTargets = (targets: Array<{ id: string }>, nextStatus: BuiltinMemoryStatus) => {
           const upd = db.prepare("UPDATE memories SET status = ?, updated_at = ? WHERE id = ?");
@@ -335,24 +372,40 @@ export class BuiltinMemoryStore {
           for (const t of targets) {
             upd.run(nextStatus, now, t.id);
             del.run(t.id);
-            this.#vectorCache[input.bank]?.delete(t.id);
+            change.removedIds.push(t.id);
           }
         };
         const scopeCols: SQLInputValue[] = [input.scopeKind, projectId ?? null, topicId ?? null, input.conversationId ?? null, input.ticketId ?? null];
-        const bodyCols: SQLInputValue[] = [input.evidenceLevel, input.category, status, input.supersedesId ?? null, durability, importance, content, tokensText, identifiersText, contentHash];
+        const expiresAt = input.expiresAt === undefined ? existing?.expires_at ?? null : input.expiresAt;
+        const owner = input.ownerAgentId ?? existing?.owner_agent_id ?? null, binding = input.sourceBinding ?? existing?.source_binding ?? null;
+        const bodyCols: SQLInputValue[] = [expiresAt, owner, binding, input.evidenceLevel, input.category, status, input.supersedesId ?? null, durability, importance, content, tokensText, identifiersText, contentHash];
         if (existing) {
           if (existing.bank !== input.bank) fail("FORBIDDEN", "禁止跨记忆库覆盖同源记忆记录。");
           recordId = existing.id;
-          const changed = existing.content_hash !== contentHash;
-          clearedStaleEmb = changed && !embBlob;
+          seq = existing.seq;
+          const changed = existing.content !== content;
+          const asleep = db.prepare("SELECT 1 FROM memory_sleep_lineage WHERE member_id=?").get(existing.id);
+          if (status === "active" && existing.status !== "active") {
+            if (!asleep) return; // business terminal, including an explicitly expired delivery
+            if (!changed && existing.source === input.source && existing.evidence_level === input.evidenceLevel
+              && existing.category === input.category && existing.durability === durability && existing.expires_at === expiresAt
+              // v1 deliveries lack both provenance fields. A replay must not promote them to a new scope.
+              && ((existing.owner_agent_id == null && existing.source_binding == null)
+                || (existing.owner_agent_id === owner && existing.source_binding === binding))
+              && existing.supersedes_id === (input.supersedesId ?? null)
+              && existing.scope_kind === input.scopeKind && existing.project_id === (projectId ?? null)
+              && existing.topic_id === (topicId ?? null) && existing.conversation_id === (input.conversationId ?? null)
+              && existing.ticket_id === (input.ticketId ?? null)) return;
+          }
+          if (asleep) unpackSleep(db, [existing.id], change, current, allowed);
+          if (changed || status !== "active") change.removedIds.push(existing.id);
           const nextUpdatedAt = Math.max(existing.updated_at, now);
           db.prepare(`UPDATE memories SET scope_kind=?,project_id=?,topic_id=?,conversation_id=?,ticket_id=?,
-            evidence_level=?,category=?,status=?,supersedes_id=?,durability=?,importance=?,content=?,tokens_text=?,identifiers_text=?,content_hash=?,
+            expires_at=?,owner_agent_id=?,source_binding=?,evidence_level=?,category=?,status=?,supersedes_id=?,durability=?,importance=?,content=?,tokens_text=?,identifiers_text=?,content_hash=?,
             embedding=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding END,
             embedding_model=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding_model END,
             updated_at=?,last_accessed_at=? WHERE id=?`).run(...scopeCols, ...bodyCols, embBlob, embBlob, changed ? 1 : 0, embModel, embModel, changed ? 1 : 0, nextUpdatedAt, nextUpdatedAt, recordId);
           this.#syncFts(db, recordId, input.bank, status, tokensText);
-          seq = existing.seq;
           mutated = true;
         } else if (status === "resolved") {
           const targets = input.supersedesId ? findTargets(input.supersedesId) : [];
@@ -363,9 +416,9 @@ export class BuiltinMemoryStore {
         } else {
           recordId = randomUUID();
           const info = db.prepare(`INSERT INTO memories (id,bank,scope_kind,project_id,topic_id,conversation_id,ticket_id,
-            source,source_id,source_entry_id,evidence_level,category,status,supersedes_id,durability,importance,
+            source,source_id,source_entry_id,expires_at,owner_agent_id,source_binding,evidence_level,category,status,supersedes_id,durability,importance,
             content,tokens_text,identifiers_text,content_hash,embedding,embedding_model,created_at,updated_at,last_accessed_at,access_count)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`).run(recordId, input.bank, ...scopeCols, input.source, sourceId, input.sourceEntryId ?? null, ...bodyCols, embBlob, embModel, now, now, now);
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`).run(recordId, input.bank, ...scopeCols, input.source, sourceId, input.sourceEntryId ?? null, ...bodyCols, embBlob, embModel, now, now, now);
           seq = Number(info.lastInsertRowid);
           inserted = true;
           mutated = true;
@@ -378,25 +431,22 @@ export class BuiltinMemoryStore {
             mutated = true;
           }
         }
-        const excess = Number((db.prepare("SELECT COUNT(*) AS cnt FROM memories WHERE bank = ? AND status = 'active'").get(input.bank) as { cnt: number }).cnt) - MAX_ACTIVE_PER_BANK;
-        if (excess > 0) {
-          const victims = db.prepare("SELECT id FROM memories WHERE bank = ? AND status = 'active' ORDER BY CASE durability WHEN 'temporary' THEN 0 ELSE 1 END ASC, access_count ASC, last_accessed_at ASC, updated_at ASC LIMIT ?")
-            .all(input.bank, excess) as Array<{ id: string }>;
-          this.#deleteByIds(db, victims.map((v) => ({ id: v.id, bank: input.bank })));
-        }
+        trimBank(db, input.bank, change);
         if (seq > 0) this.#setMeta(db, "last_applied_seq", String(Math.max(this.#getMetaInt(db, "last_applied_seq"), seq)));
       });
-      const cache = this.#vectorCache[input.bank];
-      if (cache && recordId) {
-        if (status === "active" && normVec && embModel) cache.set(recordId, { id: recordId, model: embModel, vector: normVec });
-        else if (status !== "active" || clearedStaleEmb) cache.delete(recordId);
+      if (mutated) {
+        this.#vectorCache[input.bank] = null;
+        this.#onWrite?.();
       }
-      if (mutated) this.#onWrite?.();
-      return { id: recordId, seq, inserted, bank: input.bank };
+      const revoked = new Set(change.removedIds);
+      return { id: recordId, seq, inserted, bank: input.bank, ...(revoked.size ? {
+        removedIds: [...revoked], restoredIds: change.restoredIds.filter(id => !revoked.has(id)),
+      } : {}) };
     });
   }
 
   #isRowAuthorized(row: MemoryRow, scope: BuiltinMemoryRecallScope): { allowed: boolean; effectiveProjectId?: string } {
+    if (row.durability === "temporary" && row.expires_at != null && row.expires_at <= (scope.now ?? Date.now())) return { allowed: false };
     if (row.bank !== scope.bank || row.status !== "active" || scope.excludeIds?.has(row.id)) return { allowed: false };
     if (row.bank === "shared") {
       if (!row.project_id || (sharedNeedsProject(scope) && (!scope.projectId || row.project_id !== scope.projectId))) return { allowed: false };
@@ -459,7 +509,7 @@ export class BuiltinMemoryStore {
       const db = this.#sqlite.open(), now = scope.now ?? Date.now(), authSql = this.#buildAuthSql(scope);
       if (authSql.impossible) return [];
 
-      const dateClauses: string[] = [], dateParams: number[] = [];
+      const dateClauses: string[] = [], dateParams: SQLInputValue[] = [];
       if (scope.afterMs !== undefined) {
         dateClauses.push("m.updated_at >= ?");
         dateParams.push(scope.afterMs);
@@ -468,14 +518,28 @@ export class BuiltinMemoryStore {
         dateClauses.push("m.updated_at <= ?");
         dateParams.push(scope.beforeMs);
       }
-      const dateSql = dateClauses.length ? ` AND ${dateClauses.join(" AND ")}` : "";
+      // Preserve each supporting date while returning only the authorized, active
+      // projection. Normal recall and unbounded recency scans never read lineage.
+      const dates = new Map<string, number>();
+      let dateSql = dateClauses.length ? ` AND ${dateClauses.join(" AND ")}` : "";
+      if (scope.beforeMs !== undefined || (scope.afterMs ?? 0) > 0) {
+        const matching = db.prepare(`SELECT l.synthesis_id, max(m.updated_at) AS stamp
+          FROM memory_sleep_lineage l JOIN memories m ON m.id=l.member_id
+          WHERE m.bank=? AND m.status='superseded' AND ${authSql.clause}${dateSql} GROUP BY l.synthesis_id`)
+          .all(scope.bank, ...authSql.params, ...dateParams);
+        for (const row of matching) dates.set(String(row.synthesis_id), Number(row.stamp));
+        if (dates.size) {
+          dateSql = ` AND ((${dateClauses.join(" AND ")}) OR m.id IN (${Array.from(dates, () => "?").join(",")}))`;
+          dateParams.push(...dates.keys());
+        }
+      }
 
       const ftsRankMap = new Map<string, number>(), vecRankMap = new Map<string, number>(), exactHitIds = new Set<string>();
       const rowById = new Map<string, MemoryRow>(), effectiveProjectById = new Map<string, string | undefined>();
       const accept = (row: MemoryRow): boolean => {
         const auth = this.#isRowAuthorized(row, scope);
         if (!auth.allowed) return false;
-        rowById.set(row.id, row);
+        rowById.set(row.id, dates.has(row.id) ? { ...row, updated_at: dates.get(row.id)! } : row);
         effectiveProjectById.set(row.id, auth.effectiveProjectId);
         return true;
       };
@@ -568,12 +632,12 @@ export class BuiltinMemoryStore {
     });
   }
 
-  clearAll(targetEpoch: number): Promise<{ removedRecords: number; appliedClearEpoch: number }> {
+  clearAll(targetEpoch: number) {
     return this.#enqueue(() => {
-      let removedRecords = 0;
+      const change = sleepChanges();
       const appliedClearEpoch = this.#sqlite.transaction((db) => {
-        removedRecords = Number((db.prepare("SELECT COUNT(*) AS cnt FROM memories").get() as { cnt: number }).cnt);
-        db.exec("DELETE FROM memories_fts; DELETE FROM memories;");
+        change.removedIds = db.prepare("SELECT id FROM memories").all().map(row => String(row.id));
+        db.exec("DELETE FROM memory_sleep_lineage; DELETE FROM memories_fts; DELETE FROM memories;");
         const nextEpoch = Math.max(this.#getMetaInt(db, "applied_clear_epoch"), targetEpoch);
         this.#setMeta(db, "applied_clear_epoch", String(nextEpoch));
         this.#setMeta(db, "last_applied_seq", "0");
@@ -582,34 +646,58 @@ export class BuiltinMemoryStore {
       this.#sqlite.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
       this.#clearCaches();
       this.#onWrite?.();
-      return { removedRecords, appliedClearEpoch };
+      return { ...change, removedRecords: change.removedIds.length, appliedClearEpoch };
     });
   }
 
-  #enqueueDelete(targets: (db: DatabaseSync) => Array<{ id: string; bank: MemoryBank }>) {
-    return this.#enqueue(() => !this.#hasDb() ? { removedRecords: 0, removedIds: [] } : this.#deleteTargets(targets(this.#sqlite.open())));
+  #changeScope(select: (db: DatabaseSync) => string[], permit?: SleepPermit, move?: (db: DatabaseSync) => void) {
+    return this.#enqueue(() => {
+      const change = sleepChanges();
+      if (!this.#hasDb()) return { ...change, removedRecords: 0, affectedIds: [] as string[] };
+      const affectedIds = this.#sqlite.transaction(db => {
+        const ids = select(db);
+        if (!ids.length) return ids;
+        // Validate migrated originals against their destination, never their withdrawn scope.
+        move?.(db);
+        unpackSleep(db, ids, change, this.#now(), this.#permit(permit), !move);
+        if (change.restoredIds.length) for (const bank of ["private", "shared"] as const) trimBank(db, bank, change);
+        return ids;
+      });
+      if (affectedIds.length) {
+        this.#clearCaches();
+        this.#onWrite?.();
+      }
+      return { ...change, removedRecords: change.removedIds.length, affectedIds };
+    });
   }
-  forgetPrivateTerm(term: string, projectId?: string | null): Promise<{ removedRecords: number; removedIds: string[] }> {
+
+  forgetPrivateTerm(term: string, projectId?: string | null, permit?: SleepPermit) {
     const filter = projectId === undefined ? "" : " AND project_id IS ?";
-    return this.#enqueueDelete((db) => (db.prepare("SELECT id, content FROM memories WHERE bank = 'private'" + filter)
+    return this.#changeScope(db => (db.prepare("SELECT id, content FROM memories WHERE bank = 'private'" + filter)
       .all(...(projectId === undefined ? [] : [projectId])) as Array<{ id: string; content: string }>)
-      .filter((r) => matchesForgottenTerm(r.content, term)).map((r) => ({ id: r.id, bank: "private" as const })));
+      .filter(r => matchesForgottenTerm(r.content, term)).map(r => r.id), permit);
   }
-  purgeScope(scope: { topicId?: string; projectId?: string; conversationIds?: readonly number[] }): Promise<{ removedRecords: number; removedIds: string[] }> {
+  purgeScope(scope: { topicId?: string; projectId?: string; conversationIds?: readonly number[] }, permit?: SleepPermit) {
     const parts: Array<[string, ...(string | number)[]]> = [
       ...(scope.topicId ? [["topic_id = ?", scope.topicId] as [string, string]] : []),
       ...(scope.projectId ? [["project_id = ?", scope.projectId] as [string, string]] : []),
       ...(scope.conversationIds?.length ? [[`conversation_id IN (${scope.conversationIds.map(() => "?").join(",")})`, ...scope.conversationIds] as [string, ...number[]]] : []),
     ];
-    return parts.length
-      ? this.#enqueueDelete((db) => db.prepare(`SELECT id, bank FROM memories WHERE ${parts.map((p) => p[0]).join(" OR ")}`).all(...parts.flatMap((p) => p.slice(1))) as Array<{ id: string; bank: MemoryBank }>)
-      : Promise.resolve({ removedRecords: 0, removedIds: [] });
+    return this.#changeScope(db => parts.length ? db.prepare(`SELECT id FROM memories WHERE ${parts.map(p => p[0]).join(" OR ")}`)
+      .all(...parts.flatMap(p => p.slice(1))).map(r => String(r.id)) : [], permit);
   }
 
-  reassignTopicProject = (topicId: string, nextProjectId: string | null) =>
-    this.#execChange("UPDATE memories SET project_id = ?, scope_kind = CASE WHEN ? IS NULL AND scope_kind = 'project' THEN 'topic' ELSE scope_kind END WHERE bank = 'private' AND topic_id = ?", nextProjectId, nextProjectId, topicId);
-  rebindConversationTopic = (conversationId: number, fromTopicId: string, toTopicId: string) =>
-    this.#execChange("UPDATE memories SET topic_id = ? WHERE conversation_id = ? AND topic_id = ?", toTopicId, conversationId, fromTopicId);
+  reassignTopicProject(topicId: string, nextProjectId: string | null, permit?: SleepPermit) {
+    const where = "WHERE bank='private' AND topic_id=?";
+    return this.#changeScope(db => db.prepare(`SELECT id FROM memories ${where}`).all(topicId).map(r => String(r.id)), permit,
+      db => db.prepare(`UPDATE memories SET project_id=?, scope_kind=CASE WHEN ? IS NULL AND scope_kind='project' THEN 'topic' ELSE scope_kind END ${where}`)
+        .run(nextProjectId, nextProjectId, topicId));
+  }
+  rebindConversationTopic(conversationId: number, fromTopicId: string, toTopicId: string, permit?: SleepPermit) {
+    const where = "WHERE conversation_id=? AND topic_id=?";
+    return this.#changeScope(db => db.prepare(`SELECT id FROM memories ${where}`).all(conversationId, fromTopicId).map(r => String(r.id)), permit,
+      db => db.prepare(`UPDATE memories SET topic_id=? ${where}`).run(toTopicId, conversationId, fromTopicId));
+  }
   backupTo = (destPath: string): Promise<boolean> => this.#enqueue(async () => {
     if (!this.#hasDb()) return false;
     await this.#sqlite.backupTo(destPath, { rate: 256 });

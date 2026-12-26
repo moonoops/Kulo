@@ -707,6 +707,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     isSourceLive,
     reconcileOwnerWakes: (ctx) => reconcileOwnerWakes(ctx),
     canMutateState: asstShared.canMutateState,
+    sleepActive: () => rt.memoryRuntime.builtinMemory.sleepActive,
     isForegroundBusy: () => lazy.voiceCalls().hasActiveCalls() || lazy.topics().inspectBusyTopics().length > 0,
     isVoiceCallActive: asstShared.isVoiceCallActive,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),

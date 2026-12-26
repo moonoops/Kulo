@@ -23,6 +23,8 @@ import {
   type BuiltinMemoryRecallHit, type BuiltinMemoryRetainInput,
 } from "./builtin-memory-store.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
+import type { AmbientModelService } from "./ambient-model-service.js";
+import { sleepAccess, sleepStamp } from "./builtin-memory-sleep.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
@@ -33,7 +35,7 @@ import { BuiltinMemoryDoc, markMemoryDeletion, type BuiltinMemoryDocState, type 
 import { RAW_RAG_EMBED_RECALL_MS } from "./auto-recall-budget.js";
 import { AuthorizedHistory } from "./authorized-history.js";
 import { updateHistoryBoundary } from "./authorized-history-access.js";
-import { clearNativeBindings } from "./native-memory-scope.js";
+import { authorityEpoch, contextAuthorityStampInTx, clearNativeBindings } from "./native-memory-scope.js";
 import { revokeAgentNotes } from "./topic-api-handover.js";
 import { recallDefaults } from "./memory-preferences.js";
 import { purgePreferences } from "./memory-preferences-state.js";
@@ -80,6 +82,8 @@ export interface BuiltinMemoryServiceDeps {
   isConversationBusy?: (conversationId: number) => boolean; now?: () => number;
   resolveProviderModel?: (providerId: string, modelId: string) => Promise<ResolvedRawRagProviderModel | undefined>;
   localRawRagRuntime?: LocalRawRagRuntime;
+  ambient?: () => Pick<AmbientModelService, "status" | "completeDedicatedBackgroundJson">;
+  maintenancePaused?: () => boolean;
 }
 
 async function advanceFloors(tx: Tx, doc: BuiltinMemoryDocState, convIds?: readonly number[], restrictHistory = true): Promise<void> {
@@ -103,13 +107,15 @@ export class BuiltinMemoryService {
   #doc: BuiltinMemoryDocState = plainJson(BuiltinMemoryDoc.definition.initial()) as unknown as BuiltinMemoryDocState;
   #s = { appliedEpoch: 0, lastSeq: 0, ready: false, scrubBlocked: false, failoverPaused: false, idleScanning: false, closed: false };
   #replicaClearConfirmed: boolean | undefined;
+  #sleepActive = false;
+  get sleepActive() { return this.#sleepActive; }
   #idleTimer: ReturnType<typeof setInterval> | null = null;
   #emptyCache = new Map<number, string[]>();
   #externalBusyCheck: ((conversationId: number) => boolean) | undefined;
 
   constructor(deps: BuiltinMemoryServiceDeps) {
     this.#d = deps;
-    this.store = new BuiltinMemoryStore({ stateDir: deps.stateDir });
+    this.store = new BuiltinMemoryStore({ stateDir: deps.stateDir, now: this.#now });
     this.history = new AuthorizedHistory({
       stateDir: deps.stateDir, getHarness: deps.getHarness, redact: deps.redact,
       active: this.isEffectiveActive, shared: this.isSharedEffectiveActive,
@@ -240,7 +246,7 @@ export class BuiltinMemoryService {
   }
   #ensureIdleTimer(): void {
     if (this.#idleTimer || process.env.VITEST) return;
-    this.#idleTimer = setInterval(() => void this.runIdleMaintenanceTick(BG).catch(() => {}), CFG.scanMs);
+    this.#idleTimer = setInterval(() => void this.runIdleMaintenanceTick(BG).catch(() => console.warn("[KuloBuiltinMemory] Idle maintenance incomplete")), CFG.scanMs);
     this.#idleTimer.unref?.();
   }
   async close(): Promise<void> {
@@ -343,8 +349,21 @@ export class BuiltinMemoryService {
     return cleaned;
   }
   #topicResolver = async (ctx: Context) => topicStateResolver((await this.#h().snapshot(KuloStateDoc, ctx))?.topics);
+  async restorePermit(ctx: Context) {
+    const h = this.#h();
+    const [state, projects, personality, doc] = await Promise.all([
+      h.snapshot(KuloStateDoc, ctx), h.snapshot(KuloProjectsDoc, ctx), h.snapshot(PersonalityDoc, ctx), this.#readDoc(ctx),
+    ]);
+    return sleepAccess(state, projects, doc, privateRecallMask(personality)).authorize;
+  }
+
+  async #revoke(ids: string[] | undefined, ctx: Context) {
+    if (ids?.length) await revokeBuiltinRecalls(this.#h(), { memoryIds: new Set(ids) }, "memory_revision", ctx);
+  }
+
   #retainLocked = (epochs: { clearTargetEpoch: number; engineEpoch: number }, sharedReq: boolean, payload: BuiltinMemoryRetainInput, relayKey?: string) =>
     this.#q.run(async () => {
+      const permit = await this.restorePermit(BG);
       if (!this.isEffectiveActive() || this.isBlocked || this.#doc.clearTargetEpoch !== epochs.clearTargetEpoch
         || this.#doc.engineEpoch !== epochs.engineEpoch) {
         fail(409, "builtin_memory_epoch_changed", "内置记忆状态已变更，请重试。");
@@ -353,7 +372,8 @@ export class BuiltinMemoryService {
       if (relayKey !== undefined && !await this.#h().commit((tx) => isWorkerRelayCommitted(tx, payload.ticketId!, relayKey), BG)) {
         fail(409, "ticket_relay_expired", "工单回传已失效。");
       }
-      const res = await this.store.retain(payload);
+      const res = await this.store.retain(payload, permit);
+      await this.#revoke(res.removedIds, BG);
       this.#s.lastSeq = Math.max(this.#s.lastSeq, res.seq);
       return res;
     });
@@ -362,6 +382,7 @@ export class BuiltinMemoryService {
     input: { caller: MemoryCallerContext; bank: MemoryBank; content: string; scope?: BuiltinMemoryScopeKind; category?: BuiltinMemoryCategory; callId: string },
     ctx: Context = BG,
   ): Promise<{ id: string; bank: MemoryBank; inserted: boolean }> {
+    if ("source" in input) fail(400, "builtin_memory_source", "记忆来源由系统指定。");
     if (!this.isEffectiveActive()) fail(409, "builtin_memory_inactive", "内置记忆当前未激活。");
     if (input.bank === "shared") this.#assertShared();
     const epochs = this.getCurrentEpochs();
@@ -382,6 +403,8 @@ export class BuiltinMemoryService {
       callerRole: input.caller.role, bank: input.bank, scopeKind,
       projectId: input.caller.projectId || undefined, topicId: topicId && input.bank === "private" ? topicId : undefined,
       conversationId: Number.isSafeInteger(convNum) ? convNum : undefined, ticketId: input.caller.ticketId || undefined,
+      ownerAgentId: input.caller.workerRole ?? input.caller.role,
+      sourceBinding: input.caller.ticketId ? `ticket:${input.caller.ticketId}:${input.caller.runEpoch}` : "personal-tool",
       source: "tool" as const, sourceId: `tool:${input.bank}:${input.callId}`,
       evidenceLevel: input.caller.role === "router" ? ("user_decision" as const) : ("ticket_outcome" as const),
       category: input.category ?? "fact", content: safe, expectedAppliedClearEpoch: epochs.clearTargetEpoch, now: eventTs,
@@ -397,6 +420,7 @@ export class BuiltinMemoryService {
     const { id, bank } = await this.#retainLocked(epochs, true, {
       callerRole: "worker", bank: "shared", scopeKind: "project", projectId: input.ticket.projectId,
       conversationId: input.ticket.workerConversationId, ticketId: input.ticket.id, source: "tool",
+      sourceBinding: `external-mcp:${input.runId}`, ownerAgentId: input.ticket.role,
       sourceId: `external-mcp:${input.runId}:${hash}`, evidenceLevel: "ticket_outcome", category: "fact",
       content: safe, expectedAppliedClearEpoch: epochs.clearTargetEpoch, now: this.#now(),
     }, input.ticket.finalRelay?.runEpoch === input.ticket.runEpoch ? input.ticket.finalRelay.key : undefined);
@@ -502,7 +526,8 @@ export class BuiltinMemoryService {
         && this.#d.redact(redactSecrets(redactSensitiveText(rec.supersedesId))) === rec.supersedesId
         ? rec.supersedesId : undefined;
       doc.pendingDeliveries[sourceId] = compact({
-        sourceId, bank: "private" as const, scopeKind,
+        sourceId, bank: "private" as const, scopeKind, ownerAgentId: "router",
+        sourceBinding: `flush:${rec.provenance.sourceRole ?? "unknown"}`,
         projectId: rec.provenance.projectId || undefined, topicId: rec.provenance.topicId || undefined,
         conversationId: rec.provenance.conversationId, source: "flush" as const, sourceEntryId: rec.provenance.entryId,
         evidenceLevel: rec.evidenceLevel, category, status: rec.status === "resolved" ? ("resolved" as const) : undefined,
@@ -555,7 +580,8 @@ export class BuiltinMemoryService {
           ...fields, callerRole: (item.bank === "private" ? "router" : "worker") as "router" | "worker",
           projectId: item.projectId || undefined, topicId: liveTopicId || undefined, ticketId: item.ticketId || undefined,
           expectedAppliedClearEpoch: doc.clearTargetEpoch, now: createdAt,
-        }));
+        }), sleepAccess(liveState, liveProjects, doc, privateRecallMask(personality)).authorize);
+        await this.#revoke(res.removedIds, ctx);
         this.#s.lastSeq = Math.max(this.#s.lastSeq, res.seq);
         done.push(item.sourceId);
       } catch (err) {
@@ -606,7 +632,7 @@ export class BuiltinMemoryService {
       recallScoped: this.#recallScoped,
     }, input, ctx);
   }
-  forgetPrivateTerm = (term: string, ctx: Context = BG, projectId?: string | null): Promise<{ removedRecords: number }> =>
+  forgetPrivateTerm = (term: string, ctx: Context = BG, projectId?: string | null) =>
     this.#q.run(async () => {
       await this.#commitDoc((doc) => {
         for (const [k, item] of Object.entries(doc.pendingDeliveries ?? {})) {
@@ -615,11 +641,11 @@ export class BuiltinMemoryService {
         }
       }, ctx);
       this.history.schedule();
-      const res = await this.store.forgetPrivateTerm(term, projectId);
+      const res = await this.store.forgetPrivateTerm(term, projectId, await this.restorePermit(ctx));
       if (res.removedIds.length || projectId !== undefined) await revokeBuiltinRecalls(this.#h(), {
         memoryIds: new Set(res.removedIds), preference: projectId === undefined ? undefined : { term, projectId },
       }, "forget", ctx);
-      return { removedRecords: res.removedRecords };
+      return res;
     });
 
   async schedulePurgeScope(
@@ -654,7 +680,7 @@ export class BuiltinMemoryService {
           topicId: p.kind === "topic" ? p.targetId : undefined,
           projectId: p.kind === "project" ? p.targetId : undefined,
           conversationIds: p.conversationIds?.length ? p.conversationIds : undefined,
-        }));
+        }), await this.restorePermit(ctx));
         if (res.removedIds.length) await this.#commitDoc(live => {
           const pending = live.pendingPurges.find(x => x.id === p.id);
           if (pending) pending.revokedIds = [...(p.revokedIds ?? []), ...res.removedIds];
@@ -676,7 +702,8 @@ export class BuiltinMemoryService {
   onTopicMoved = (topicId: string, nextProjectId: string | null, ctx: Context = BG) =>
     this.#q.run(async () => {
       this.history.schedule();
-      await this.store.reassignTopicProject(topicId, nextProjectId);
+      const moved = await this.store.reassignTopicProject(topicId, nextProjectId, await this.restorePermit(ctx));
+      await this.#revoke([...moved.affectedIds, ...moved.removedIds], ctx);
       await this.#readDoc(ctx);
     });
   rebindArchivedRootConversation = (oldConvId: number, archivedTopicId: string, ctx: Context = BG): Promise<void> =>
@@ -684,8 +711,64 @@ export class BuiltinMemoryService {
       await this.#commitDoc((live) => {
         for (const item of Object.values(live.pendingDeliveries ?? {})) if (item.conversationId === oldConvId && item.topicId === "root") item.topicId = archivedTopicId;
       }, ctx);
-      await this.store.rebindConversationTopic(oldConvId, "root", archivedTopicId);
+      const moved = await this.store.rebindConversationTopic(oldConvId, "root", archivedTopicId, await this.restorePermit(ctx));
+      await this.#revoke([...moved.affectedIds, ...moved.removedIds], ctx);
     });
+
+  async #sleep(ctx: Context) {
+    if (new Date(this.#now()).getHours() < 3 || this.#d.maintenancePaused?.() || !fs.existsSync(this.store.dbPath)) return;
+    const h = this.#h(), { clearTargetEpoch, engineEpoch } = this.getCurrentEpochs();
+    let conversations: number[] = [], interrupted = false;
+    const idle = () => !interrupted && !ctx.abortSignal?.aborted && this.isEffectiveActive() && !this.#d.historyPaused?.()
+      && !this.#d.maintenancePaused?.() && this.#doc.clearTargetEpoch === clearTargetEpoch && this.#doc.engineEpoch === engineEpoch
+      && !conversations.some(cid => this.#d.isConversationBusy?.(cid) || this.#externalBusyCheck?.(cid));
+    const stamp = async (tx: Tx) => {
+      const current = await tx.doc(KuloStateDoc), doc = await tx.doc(BuiltinMemoryDoc);
+      if (!idle() || !doc.enabled || doc.unverifiedReplica || doc.clearTargetEpoch !== clearTargetEpoch || doc.engineEpoch !== engineEpoch
+        || doc.pendingPurges.length || Object.keys(doc.pendingDeliveries).length || Object.values(current.tickets).some(isTicketUnfinished)) return;
+      return sleepStamp(authorityEpoch(await contextAuthorityStampInTx(tx, 0)), current, doc);
+    };
+    const epoch = await h.commit(stamp, ctx);
+    if (!epoch || !idle()) return;
+    const [state, projects, personality, memory] = await Promise.all([
+      h.snapshot(KuloStateDoc, ctx), h.snapshot(KuloProjectsDoc, ctx), h.snapshot(PersonalityDoc, ctx), this.#readDoc(ctx),
+    ]);
+    if (!state || memory.unverifiedReplica || memory.pendingPurges.length || Object.keys(memory.pendingDeliveries).length) return;
+    const { admissible, authorize } = sleepAccess(state, projects, memory, privateRecallMask(personality));
+    conversations = collectAllConversationIds(state);
+    const fence = async (work: () => Promise<boolean>) => {
+      const inspection = await h.inspect(ctx);
+      if (inspection.tasks.some(t => /^(pi\.(generation|compact)|kulo\.(memory-flush|failure-recovery))/.test(t.record.kind))) {
+        interrupted = true;
+        return false;
+      }
+      return h.commit(async tx => {
+        if (epoch !== await stamp(tx)) interrupted = true;
+        return idle() && work();
+      }, ctx);
+    };
+    const semantic = async () => {
+      const ambient = this.#d.ambient?.();
+      if (!ambient || !this.rawRag.isEnabled()) return;
+      const status = await ambient.status();
+      if (!status.running || status.mode !== "local-managed") return;
+      const calibration = await this.rawRag.sleepCalibration(idle);
+      if (calibration) return { calibration, complete: ambient.completeDedicatedBackgroundJson.bind(ambient) };
+    };
+    this.#sleepActive = true;
+    try {
+      for (const bank of ["private", "shared"] as const) {
+        if (!idle() || (bank === "shared" && !this.isSharedEffectiveActive())) break;
+        await this.store.runSleep({
+          bank, now: this.#now, clearTargetEpoch, idle, authorize: admissible, restore: authorize, fence, semantic,
+          onExpire: ids => this.#revoke(ids, ctx),
+        });
+      }
+    } finally {
+      this.#sleepActive = false;
+      await this.#syncMeta();
+    }
+  }
 
   async runIdleMaintenanceTick(ctx: Context = BG): Promise<void> {
     if (this.#s.closed || this.#s.idleScanning) return;
@@ -693,7 +776,8 @@ export class BuiltinMemoryService {
     this.history.schedule();
     try {
       await this.#q.run(() => this.#drainPurgesLocked(ctx).then(() => this.#drainDeliveriesLocked(ctx)));
-      if (!this.isEffectiveActive() || !this.#d.scheduleIdleFlush) return;
+      if (!this.isEffectiveActive()) return;
+      if (!this.#d.scheduleIdleFlush) return await this.#sleep(ctx);
       const doc = await this.#readDoc(ctx);
       const h = this.#h(), now = this.#now();
       const [state, settingsDoc, wmDoc, inspected] = await Promise.all([
@@ -720,8 +804,9 @@ export class BuiltinMemoryService {
           .flatMap((e) => e.model!.filter((m) => m.role === "assistant").flatMap((m) => extractContentText(m.content)))
           .reduce((n, s) => n + s.length, 0);
         if (items.some(isRealUserEntry) && asstChars > 0 && userChars + asstChars >= CFG.minChars
-          && (await this.#d.scheduleIdleFlush({ conversationId: cid, headEntryId: headId, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch }, ctx))) break;
+          && (await this.#d.scheduleIdleFlush({ conversationId: cid, headEntryId: headId, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch }, ctx))) return;
       }
+      if (inspected && !busy.size) await this.#sleep(ctx);
     } finally {
       this.#s.idleScanning = false;
     }
@@ -735,7 +820,7 @@ export class BuiltinMemoryService {
     redact: this.#d.redact,
     now: this.#now,
     emptyCache: this.#emptyCache,
-    evidence: (cid, target, query, expired, ctx) => this.history.evidence(cid, target, query, expired, ctx),
+    evidence: (...args) => this.history.evidence(...args),
     embedQueryForRecall: (query, opts) => this.rawRag.embedQueryForRecall(query, opts),
     getVectorFilter: () => this.rawRag.getVectorFilter(this.rawRag.hasRerank()),
     rerankHits: (query, hits, limit, opts) => this.rawRag.rerankMemoryHits(query, hits, limit, opts),

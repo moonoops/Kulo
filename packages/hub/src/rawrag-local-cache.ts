@@ -87,7 +87,7 @@ export async function dirSizeBytes(dir: string): Promise<number> {
   return total;
 }
 
-export async function verifyPresetDir(dir: string, spec: LocalRawRagPresetSpec, verifySha: boolean): Promise<boolean> {
+export async function verifyPresetDir(dir: string, spec: LocalRawRagPresetSpec, verifySha: boolean, idle?: () => boolean): Promise<boolean> {
   const abs = path.join(dir, spec.localName);
   let st;
   try {
@@ -101,7 +101,10 @@ export async function verifyPresetDir(dir: string, spec: LocalRawRagPresetSpec, 
   if (!matchedSources.length) return false;
   if (!verifySha) return true;
   const h = createHash("sha256");
-  for await (const c of createReadStream(abs)) h.update(c as Buffer);
+  for await (const c of createReadStream(abs)) {
+    if (idle && !idle()) return false;
+    h.update(c as Buffer);
+  }
   const digest = h.digest("hex");
   return matchedSources.some((s) => s.sha256 === digest);
 }

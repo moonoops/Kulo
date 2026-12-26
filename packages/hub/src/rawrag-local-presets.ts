@@ -1,5 +1,5 @@
 import type * as P from "@kulo/protocol";
-import { l2Normalize } from "./memory-text-tokens.js";
+import { dotProduct, l2Normalize } from "./memory-text-tokens.js";
 
 export type LocalRawRagRole = "embedding" | "rerank";
 
@@ -164,6 +164,67 @@ export function findLocalRawRagPreset(role: LocalRawRagRole, presetId?: string):
 export function findLocalRawRagPresetById(presetId?: string): LocalRawRagPresetSpec | undefined {
   if (!presetId) return undefined;
   return ALL_PRESETS.get(presetId);
+}
+
+export interface SleepCalibration {
+  modelKey: string;
+  profile: {
+    provider: string; modelId: string; modelRevision: string; dimensions: number;
+    normalization: "l2"; preprocessingVersion: string;
+  };
+  threshold: number;
+}
+
+/** Only immutable revisions may share document vectors and a sleep threshold. */
+export function localEmbeddingProfile(presetId?: string): SleepCalibration["profile"] | undefined {
+  const spec = findLocalRawRagPreset("embedding", presetId);
+  const sha = spec?.sources[0]?.sha256;
+  if (!spec?.dim || !sha || spec.sources.some(source => source.sha256 !== sha)) return;
+  return {
+    provider: "local", modelId: spec.id, modelRevision: sha, dimensions: spec.dim,
+    normalization: "l2", preprocessingVersion: `${spec.mode}:${spec.pooling}:document-4096:v1`,
+  };
+}
+
+// Each family contains distinct facts. Compare within families only, never
+// inflate the sample with easy negatives between unrelated subjects.
+const variants = Array.from({ length: 20 }, (_, i) => i + 1);
+const hardNegatives = [
+  variants.map(n => `项目验收日期为十一月${n}日。`),
+  variants.map(n => `后台任务默认超时时间为 ${n} 秒。`),
+  variants.map(n => `部署前先执行脚本 migrate_v${n}.sh。`),
+  "小张 小陈 小吴 小李 小孙 小赵 小高 小黄 小徐 小王 小杨 小刘 小周 小林 小胡 小何 小马 小郑 小梁 小方"
+    .split(" ").map(name => `周末取快递的人是${name}。`),
+  "日历 邮件 地图 备忘录 清单 相册 会议 通讯录 文档 订单"
+    .split(" ").flatMap(app => [`${app}已开启同步。`, `${app}未开启同步。`]),
+  "Build Export Backup Cache Restore Share Flush Migrate Import Deploy"
+    .split(" ").flatMap(id => [id, id.toLowerCase()]).map(id => `First run the task named ${id}.`),
+];
+
+/** 1,140 labelled pairs. Use the nearest-rank P99.9, with a conservative
+ * Qwen3 review floor independent of the much looser retrieval threshold. */
+export async function calibrateLocalSleep(
+  dimensions: number, embed: (texts: string[]) => Promise<Float32Array[]>, idle: () => boolean,
+): Promise<number | undefined> {
+  const scores: number[] = [];
+  for (const family of hardNegatives) {
+    const seen: Float32Array[] = [];
+    for (let i = 0; i < family.length; i += 4) {
+      if (!idle()) return;
+      const texts = family.slice(i, i + 4), batch = await embed(texts);
+      if (!idle() || batch.length !== texts.length) return;
+      for (const vector of batch) {
+        const unit = vector.length === dimensions && l2Normalize(vector);
+        if (!unit) return;
+        for (const other of seen) scores.push(dotProduct(other, unit));
+        seen.push(unit);
+      }
+    }
+  }
+  scores.sort((a, b) => a - b);
+  const p999 = scores[Math.ceil(scores.length * 0.999) - 1]!;
+  // A collapsed embedding space cannot distinguish even the labelled negatives.
+  return p999 < 1 - 1e-6 ? Math.max(0.90, p999) : undefined;
 }
 
 export function isAllowedModelDownloadHost(hostname: string): boolean {

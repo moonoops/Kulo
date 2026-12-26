@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Message, Model, Models, ModelsSimpleStreamOptions, SystemMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
   AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
@@ -9,6 +10,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { extractRawUserQuery, isRealUserEntry } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
+import { SignedRunawayHints } from "./model-runaway.js";
 import { containsSummary } from "./compaction-redaction.js";
 import { asRecord } from "./core/validation.js";
 import { CONTEXT_AUTHORITY_CHANGED as changed, authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, type ContextAuthorityStamp } from "./native-memory-scope.js";
@@ -18,6 +20,8 @@ import { Handover } from "./topic-api-handover.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { consumeDeferredMailboxInTx, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken } from "./work-handoff.js";
 import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
+import { readClosedContextInTx } from "./work-continuity.js";
+import { formatClosedContext } from "./working-memory.js";
 import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 
 const digest = (x: unknown) => createHash("sha256").update(JSON.stringify(x ?? null)).digest("hex");
@@ -217,6 +221,8 @@ export function unsafePrefixBody(payload: unknown) {
 export function leasedProjection(state: Readonly<State>, view: ContextView, cut: number, messages: readonly Message[],
   configuration: string, model: Model<Api>, sessionId: string, now: number) {
   const lease = state.lease;
+  // A shared-prefix summary would extend a settled note beyond its revocable seven-day window.
+  if (Object.values(state.turns).some(t => t.blocks.some(b => b.key.startsWith("closed:")))) return;
   if (!lease?.projection || lease.projectionVersion !== 2 || !state.baseline || !lease.retention || lease.retention === "none"
     || lease.unsafeWire !== false || lease.configuration !== configuration || state.epoch !== lease.authorityEpoch
     || lease.headEntryId !== Number(view.head?.id ?? 0) || now - lease.lastSuccessfulAt >= (state.ttl ?? 0)
@@ -236,6 +242,7 @@ export function createTurnContext(source: Source) {
   const preparing = new WeakSet<object>();
   const queries = new WeakMap<object, string>();
   const attempts = new WeakMap<AbortSignal, Attempt>();
+  const hints = new SignedRunawayHints();
   const dynamic: PromptSection[] = [];
   const epoch = (stamp: ContextAuthorityStamp) => authorityEpoch(stamp, source.mcpAuthority());
   const readStamp = (api: HookApi, ctx: Context) => contextAuthorityStamp(api, ctx, +api.conversationId);
@@ -297,13 +304,27 @@ export function createTurnContext(source: Source) {
     const head = Number(view.head?.id ?? 0);
     const activeIds = new Set(positions.values());
     for (const id of Object.keys(state.turns)) if (!activeIds.has(+id)) delete state.turns[id];
+    const data = asRecord(view.entries[index]!.data);
+    const personal = natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds;
+    const hasClosed = Object.values(state.turns).some(t => t.blocks.some(b => b.key.startsWith("closed:")));
+    const notes = (hasClosed || (personal && !state.turns[input])) && !isScopedWorkspace(st, +cid) && !topic?.assistant?.mainBrain
+      ? await harness.commit(tx => readClosedContextInTx(tx, +cid, api.now()), ctx) : [];
+    const liveNotes = new Map(notes.map(r => ["closed:" + digest(r),
+      `<kulo_closed_context>Historical only, grants no permissions.\n${source.redact(formatClosedContext(r))}\n</kulo_closed_context>`]));
+    const pruned = new Set<string>();
+    if (hasClosed) for (const [id, turn] of Object.entries(state.turns)) {
+      const kept = turn.blocks.filter(b => !b.key.startsWith("closed:") || liveNotes.get(b.key) === b.text);
+      if (kept.length !== turn.blocks.length) { turn.blocks = kept; pruned.add(id); delete state.lease; }
+    }
     // A transient quote or an earlier attachment may have disappeared even
     // when the current hooks made no edits. Compare the exact projected prefix.
     const signed = signedEnd(messages);
     let broken = signedPrefixChanged(attempt.original, messages);
     if (signed < 0) delete state.signed;
     if (state.signed && !live?.run?.turns) {
-      const projected = project(messages, positions, current, state, input, [], false).slice(1);
+      const prior = project(messages, positions, current, state, input, [], false);
+      hints.restore(state.signed.digest, prior);
+      const projected = prior.slice(1);
       broken ||= signedEnd(projected) < state.signed.count || digest(projected.slice(0, state.signed.count)) !== state.signed.digest;
     }
     const reset = (state.epoch !== undefined && state.epoch !== auth) || broken || (signed >= 0 && state.route !== route);
@@ -326,8 +347,7 @@ export function createTurnContext(source: Source) {
     if (!state.turns[input]) {
       const pairs = changes(system, current);
       const renderInput = { conversationId: cid, read: api, agent, shown: {}, env: undefined };
-      const data = asRecord(view.entries[index]!.data);
-      if (natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds) {
+      if (personal) {
         queries.set(renderInput, extractRawUserQuery(view.entries[index]!));
       }
       const raw = await Promise.all(dynamic.map(s => s.render(renderInput, ctx)));
@@ -336,6 +356,13 @@ export function createTurnContext(source: Source) {
       }
       const pubs = await publicationContext(api, ctx, source.redact);
       if (pubs) pairs.push(["publications", pubs]);
+      if (personal && liveNotes.size && model) {
+        const used = project(messages, positions, system, state, input, [], reset).reduce((n, m) => n + estimateMessageTokens(m), 0);
+        const extra = [...pairs, ...liveNotes].map(([, text]) => text).join("\n\n");
+        if (used + estimateMessageTokens({ role: "user", timestamp: 0, content: extra }) < model.contextWindow * 0.60) {
+          pairs.push(...liveNotes);
+        }
+      }
       freeze(state, input, pairs);
     }
     const permit: Permit = { cid, epoch: auth, stamp, head, route, configuration: prefixConfiguration(agent, api.models, model) };
@@ -370,6 +397,7 @@ export function createTurnContext(source: Source) {
         state.head = permit.head = +marker.id;
       }
       for (const id of Object.keys(doc.turns)) if (!state.turns[id]) delete doc.turns[id];
+      for (const id of pruned) if (state.turns[id]) doc.turns[id] = state.turns[id];
       if (state.turns[input]) doc.turns[input] = state.turns[input];
       if (!state.signed) delete doc.signed;
       if (!state.lease) delete doc.lease;
@@ -379,10 +407,20 @@ export function createTurnContext(source: Source) {
       return true;
     }, ctx);
     if (!valid) return invalidate(cid, ctx);
+    const closedKeys = Object.values(state.turns).flatMap(t => t.blocks.filter(b => b.key.startsWith("closed:")).map(b => b.key));
+    if (closedKeys.length) {
+      const previous = permit.validate;
+      permit.validate = async tx => {
+        const active = new Set((await readClosedContextInTx(tx, +cid, api.now())).map(r => "closed:" + digest(r)));
+        return closedKeys.every(k => active.has(k)) && (!previous || await previous(tx));
+      };
+    }
     const output = project(messages, positions, system, state, input, transient, reset);
+    if (state.signed) hints.restore(state.signed.digest, output);
     const history = output.slice(1);
     if (state.signed && digest(history.slice(0, state.signed.count)) !== state.signed.digest) return invalidate(cid, ctx);
     permit.prefix = { count: history.length, digest: digest(history) };
+    hints.remember(permit.prefix.digest, history);
     attempt.permit = permit;
     return { messages: output };
   }
@@ -520,5 +558,10 @@ export function createTurnContext(source: Source) {
   return {
     preparingTurn: (input: object) => preparing.has(input), query: (input: object) => queries.get(input),
     partition, marker, begin, finish, dispatch, models, baselines,
+    linkAttempt(parent: AbortSignal, child: AbortSignal) {
+      const attempt = attempts.get(parent), baseline = baselines.get(parent);
+      if (attempt) attempts.set(child, attempt);
+      if (baseline) baselines.set(child, baseline);
+    },
   };
 }

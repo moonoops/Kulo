@@ -43,7 +43,12 @@ export function isShortDeicticFollowUp(query: string): boolean {
   return Boolean(trimmed) && DEICTIC_FOLLOWUP_RE.test(trimmed);
 }
 
-export interface MainBrainTurnContextInput { conversationId: number; topicId: string; inputEntryIds: readonly number[] }
+export interface MainBrainTurnContextInput {
+  conversationId: number; topicId: string; inputEntryIds: readonly number[];
+  // Only a driver with a complete, authoritative window may supply this.
+  // Delta sync watermarks do not describe a remote model's compaction head.
+  visibleEntryIds?: ReadonlySet<number>;
+}
 export interface MainBrainAutoRecallDeps {
   harness: Pick<Harness, "snapshot" | "conversation">;
   builtinMemory: Pick<BuiltinMemoryService, "isEffectiveActive" | "recallForTool"> & {
@@ -165,9 +170,10 @@ export function createMainBrainAutoRecall(d: MainBrainAutoRecallDeps): (input: M
     const evBudget = rawRagOn && !requested && asksAboutHistory(query)
       ? Math.min(1_000, Math.max(AUTO_RECALL_MS, Math.floor(totalBudgetMs * 0.65)))
       : totalBudgetMs;
-    const evidence = input.inputEntryIds.length === 1 && bm.history
+    const canPreview = requested || asksAboutHistory(query, false) || input.visibleEntryIds;
+    const evidence = canPreview && input.inputEntryIds.length === 1 && bm.history
       ? await withinRecallBudget(
-        (evExpired) => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG),
+        (evExpired) => bm.history!.evidence(cid, input.inputEntryIds[0]!, query, evExpired, BG, input.visibleEntryIds),
         evBudget,
         startedAt,
       ).catch(() => undefined)

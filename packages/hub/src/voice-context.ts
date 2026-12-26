@@ -24,6 +24,7 @@ import { VoiceCallSummaryEntry, resolveVoiceCallGroupFromEntries, type ResolvedV
 import { voiceFactContext, VoiceFactEntry } from "./voice-facts.js";
 import { voiceSpeechEagerness, type LiveMode } from "./voice-live-session.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import { readClosedContextInTx } from "./work-continuity.js";
 import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "./working-memory.js";
 import { WORKSPACE_REPLY, workspacePrompt } from "./workspace-context.js";
 
@@ -545,14 +546,35 @@ export async function createVoiceContext(opts: {
   const [idToks, relToks] = allocatePair(estimateVoiceInstructionTokens(rawIdentity), estimateVoiceInstructionTokens(rawRelationship), remToks);
   const budgetedIdentity = rawIdentity ? bounded(rawIdentity, Math.min(PERSONA_MAX_BYTES.kulo_identity!, idBytes), idToks) : "";
   const budgetedRelationship = rawRelationship ? bounded(rawRelationship, Math.min(PERSONA_MAX_BYTES.kulo_relationship!, relBytes), relToks) : "";
+  const personaSections = [budgetedIdentity, budgetedRelationship].filter(Boolean);
+  let instructions = buildVoiceCallInstructions({ ...baseParams, personaSections });
+  // Use only the leftover space after budgeting identity, active work, call recovery and facts.
+  if (hasSnapshot && !profile.scoped && mask?.memoryEnabled && !legacyRecentWorkRaw.trim()
+    && topic && topic.conversationId === cid && (topic.projectId ?? null) === scopeNull
+    && rawIdentity === budgetedIdentity && rawRelationship === budgetedRelationship) {
+    const closed = await harness.commit(tx => readClosedContextInTx(tx, cid, nowMs), ctx);
+    while (closed.length) {
+      const snap = buildWorkingMemorySnapshot({
+        doc: wmDoc, state: opts.state, projects: projectsDoc, settings: settingsDoc, conversationId: cid, closed,
+        recentWorkEnabled: personalityDoc?.settings?.recentWorkEnabled, now: nowMs,
+        forgottenTerms: forgottenForScope(personalityDoc, scopeNull), maxBytes: MAX_WORKING_MEMORY_BYTES,
+      });
+      const block = redactSecrets(redactSensitiveText(redact(snap.content)));
+      const candidate = buildVoiceCallInstructions({ ...baseParams, personaSections,
+        highPrioritySections: [block, ...highPrioritySections.slice(workingMemoryBlock ? 1 : 0)] });
+      if (Buffer.byteLength(block) <= MAX_WORKING_MEMORY_BYTES && estimateVoiceInstructionTokens(block) <= MAX_WORKING_MEMORY_TOKENS
+        && Buffer.byteLength(candidate) <= MAX_INSTRUCTIONS_BYTES && estimateVoiceInstructionTokens(candidate) <= MAX_INSTRUCTIONS_TOKENS) {
+        instructions = candidate;
+        break;
+      }
+      closed.pop();
+    }
+  }
 
   return {
     history, messageIds: view.entries.map((e) => e.id), speechEagerness,
     ...(resumed.length ? { resumed: true as const } : {}),
     ...(resolvedGroup.callGroupId ? { callGroupId: resolvedGroup.callGroupId } : {}),
-    instructions: buildVoiceCallInstructions({
-      ...baseParams,
-      personaSections: [budgetedIdentity, budgetedRelationship].filter(Boolean),
-    }),
+    instructions,
   };
 }

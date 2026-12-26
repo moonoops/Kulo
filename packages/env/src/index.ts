@@ -2,6 +2,7 @@ export {
   probePublicEndpoint, type PublicProbeTransport,
 } from "./agent-transport.js";
 export { KuloEnvAgent } from "./agent.js";
+export { RunawayWindow, RunawayTrajectory, type RunawayObservation } from "./external-agent-rpc.js";
 export { EnvManager } from "./bridge.js";
 export {
   CLUSTER_AUTH_HEADER, type ClusterEncryptedEnvelope,

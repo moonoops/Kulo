@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { CompactionEntry, GenerationTask, defineExtension, hook, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
 import type { BuiltinMemoryStateView, MainArchiveFlushStatus, MemoryBank } from "@kulo/protocol";
 import { formatMemoryDate } from "./builtin-memory-entries.js";
-import { BuiltinMemoryService } from "./builtin-memory-service.js";
+import { BuiltinMemoryService, type BuiltinMemoryServiceDeps } from "./builtin-memory-service.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { abortConversationSafely } from "./conversation-abort.js";
 import { compact } from "./core/validation.js";
@@ -40,6 +40,8 @@ export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "completeZer
   redact: (text: string) => string;
   resolveProviderModel?: (providerId: string, modelId: string) => Promise<ResolvedRawRagProviderModel | undefined>;
   localRawRagRuntime?: LocalRawRagRuntime;
+  ambient?: BuiltinMemoryServiceDeps["ambient"];
+  foregroundBusy?: () => boolean;
 }
 
 export class HubMemoryRuntime {
@@ -61,7 +63,9 @@ export class HubMemoryRuntime {
       onModeChanged: deps.onBuiltinMemoryModeChanged, onStoreWrite: deps.onBuiltinMemoryStoreWrite,
       isClusterStandbyActive: deps.isClusterStandbyActive,
       resolveProviderModel: deps.resolveProviderModel,
-      localRawRagRuntime: deps.localRawRagRuntime,
+      localRawRagRuntime: deps.localRawRagRuntime, ambient: deps.ambient,
+      maintenancePaused: () => this.#closing || deps.getRuntimeGates().isClosed() || deps.getRuntimeGates().isRecovering()
+        || deps.getRuntimeGates().isHandoverBarrierActive() || Boolean(deps.foregroundBusy?.()),
       historyPaused: () => this.#closing || deps.getRuntimeGates().isHandoverBarrierActive(),
       onRevokeAll: async () => {
         await deps.onPreferencesRevoked?.({ allPreferences: true });
@@ -189,8 +193,9 @@ export class HubMemoryRuntime {
     void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
     if (!options?.hasCustomStorage && (at("memory.sqlite") || at(BUILTIN_MEMORY_REDACTION_PENDING_FILE))) {
       this.builtinMemory.setScrubBlocked(true);
+      const permit = await this.builtinMemory.restorePermit(BACKGROUND_CONTEXT);
       const scrubWork = this.builtinMemory.store.runExclusiveUnopened(() =>
-        scrubBuiltinMemorySecrets(this.#deps.stateDir, this.#deps.redact, compact({ isKnownSecret: options?.isKnownSecret, watermark: options?.watermark })),
+        scrubBuiltinMemorySecrets(this.#deps.stateDir, this.#deps.redact, compact({ isKnownSecret: options?.isKnownSecret, watermark: options?.watermark, permit })),
       );
       let task: Promise<void> | null = null;
       task = (async () => {

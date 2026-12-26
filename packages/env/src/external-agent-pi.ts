@@ -3,7 +3,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as P from "@kulo/protocol";
 import * as R from "./external-agent-rpc.js";
-import { piTokenUsage } from "./external-agent-usage.js";
+import { ExternalRunawayObserver, piTokenUsage } from "./external-agent-usage.js";
 import { externalRuntimePaths, nativeAgentEnvironment, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { resolveDriverImages } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt } from "./main-brain-turn-context.js";
@@ -357,6 +357,7 @@ export async function connectPi(
   });
 
   const pending = new Map<string, PendingRpc>();
+  const guard = new ExternalRunawayObserver(message => ctx.activity?.(message, "runaway_guard"));
   let seq = 0;
   const decoder = new StringDecoder("utf8");
   let stdoutBuf = "";
@@ -390,7 +391,7 @@ export async function connectPi(
     pipe.write(`${JSON.stringify(payload)}\n`);
   };
 
-  const sendCommand = (cmd: Record<string, unknown>, timeoutMs = 15_000): Promise<R.RpcValue> => {
+  const sendCommand = (cmd: Record<string, unknown>, timeoutMs = 15_000, accepted?: () => void): Promise<R.RpcValue> => {
     const id = `kulo-pi-${++seq}`;
     const commandName = asStr(cmd.type) || "unknown";
     return new Promise<R.RpcValue>((resolve, reject) => {
@@ -399,7 +400,12 @@ export async function connectPi(
         reject(new Error(`Pi RPC command "${commandName}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
-      pending.set(id, { command: commandName, resolve, reject, timer });
+      // The prompt acknowledgement and a runaway delta can share one stdout
+      // chunk. Mark submission before processing any later frame in that chunk.
+      pending.set(id, { command: commandName, reject, timer, resolve: value => {
+        try { accepted?.(); resolve(value); }
+        catch (error) { reject(error); }
+      } });
       try {
         writeLine({ ...cmd, id });
       } catch (err) {
@@ -478,13 +484,20 @@ export async function connectPi(
 
     if (type === "message_start") {
       const m = asObj(msg.message);
-      if (asStr(m.role) === "assistant") st.sawTextDelta = false;
+      if (asStr(m.role) === "assistant") { guard.resetStream(); st.sawTextDelta = false; }
       return;
     }
 
     if (type === "message_update") {
       const ev = asObj(msg.assistantMessageEvent);
       const evType = asStr(ev.type);
+      if (guard.piStream(ev)) {
+        // Abort only the active RPC prompt. A submitted native turn may already
+        // have performed side effects, even if no text made it back to Env.
+        R.ignore(() => writeLine({ type: "abort", id: `kulo-pi-${++seq}` }));
+        finish("failed", "runaway_tool_input: Pi 工具参数持续重复，已中止当前请求。请核对执行情况后更换方案。");
+        return;
+      }
       if (evType === "text_delta") {
         const delta = asStr(ev.delta);
         if (delta) {
@@ -511,7 +524,9 @@ export async function connectPi(
       return;
     }
 
-    if (type === "tool_execution_start") {
+    if (type === "tool_execution_start" || type === "tool_execution_end") {
+      guard.piExecution(msg);
+      if (type === "tool_execution_end") return;
       const toolName = trim(msg.toolName) || "tool";
       st.sawOut = true;
       ctx.event("tool", toolName);
@@ -557,6 +572,7 @@ export async function connectPi(
     }
 
     if (type === "auto_retry_start") {
+      guard.resetStream();
       ctx.activity?.("Retrying model request...");
       return;
     }
@@ -759,8 +775,8 @@ export async function connectPi(
         ...(images.length ? { images } : {}),
       },
       30_000,
+      () => ctx.submitted(confirmedModelId),
     );
-    ctx.submitted(confirmedModelId);
 
     return {
       driver,

@@ -34,7 +34,7 @@ import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-d
 import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
-import { ensureWorkContinuityState, isCommitmentOwed, WorkContinuityDoc } from "./work-continuity-doc.js";
+import { applyCommitmentStatus, ensureWorkContinuityState, isCommitmentOwed, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { withoutRevokedEntries } from "./workspace-memory-replay.js";
 
 // --- Three Independent Dimensions (Stage 1 P0-C / §4.2) ---
@@ -552,7 +552,10 @@ async function syncLinkedCommitmentsForDeliveryKeyInTx(
   for (const c of Object.values(continuityDoc.commitments)) {
     if (c.deliveryRecordKey !== deliveryKey) continue;
     if (targetStatus === "fulfilled" && isCommitmentOwed(c)) {
-      c.status = "fulfilled"; c.updatedAt = Math.max(c.updatedAt, now); dirty = true;
+      const receipt = (await tx.doc(ProactiveDeliveryDoc)).records[deliveryKey];
+      applyCommitmentStatus(c, "fulfilled", now, { publicationRef: receipt?.publicationRef,
+        sourceEntryId: receipt?.notifiedAt ? receipt.wakeEntryId : undefined });
+      dirty = true;
     } else if (targetStatus === "cancelled" && c.status !== "fulfilled" && c.status !== "cancelled") {
       c.status = "cancelled";
       if (scrubSummary) c.summary = "[已删除]";
@@ -611,7 +614,7 @@ function purgeAttachNextForRevocationsInDoc(
   return removed;
 }
 
-function isAttachNextItemRevokedInDocs(
+export function isAttachNextItemRevokedInDocs(
   item: Readonly<PrivateAttachNextItem>, doc: Readonly<ProactiveDeliveryDurableState> | undefined,
   state: Readonly<KuloDurableState> | undefined, live?: PrivateAttachLiveAuthContext,
 ): boolean {

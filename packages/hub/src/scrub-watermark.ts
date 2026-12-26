@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { redactDeviceInvitationText, redactSensitiveText } from "@kulo/protocol";
+import { sleepChanges, trimBank, unpackSleep, type SleepPermit } from "./builtin-memory-sleep.js";
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { SqliteDb, type SqliteDbOptions } from "./core/sqlite-db.js";
 import { isRecord } from "./core/validation.js";
@@ -134,7 +135,7 @@ export function recordScrubWatermark(stateDir: string, filenames: readonly strin
 
 export async function scrubBuiltinMemorySecrets(
   stateDir: string, redact: (text: string) => string,
-  options: { isKnownSecret?: (text: string) => boolean; watermark?: ScrubWatermarkOptions } = {},
+  options: { isKnownSecret?: (text: string) => boolean; watermark?: ScrubWatermarkOptions; permit?: SleepPermit } = {},
 ): Promise<{ deletedRows: number }> {
   const dbPath = path.join(stateDir, "memory.sqlite");
   const markerPath = path.join(stateDir, BUILTIN_MEMORY_REDACTION_PENDING_FILE);
@@ -164,6 +165,12 @@ export async function scrubBuiltinMemorySecrets(
     const needsCompact = matchedIds.length > 0 || hadMarker;
     if (needsCompact && !hadMarker) fs.writeFileSync(markerPath, `${Date.now()}\n`, { mode: 0o600 });
     const deleted = matchedIds.length > 0 || (hasFts && hadMarker) ? sqlite.transaction((txDb) => {
+      if (matchedIds.length && sqliteTableExists(db, "memory_sleep_lineage")) {
+        const change = sleepChanges();
+        unpackSleep(txDb, matchedIds, change, Date.now(), options.permit ?? (() => false), true);
+        if (change.restoredIds.length) for (const bank of ["private", "shared"] as const) trimBank(txDb, bank, change);
+        return change.removedIds.length;
+      }
       if (matchedIds.length) {
         const del = txDb.prepare("DELETE FROM memories WHERE id = ?");
         const delFts = hasFts ? txDb.prepare("DELETE FROM memories_fts WHERE memory_id = ?") : null;

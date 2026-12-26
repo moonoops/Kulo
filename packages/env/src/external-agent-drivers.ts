@@ -19,7 +19,7 @@ import {
   ACP_ACTIVITY_KINDS, acpClientCapabilities, extractModelsFromAcpInitialize, getAcpFlavor,
   flattenOpts, isThoughtCfg, modeFromCfg, modeFromSession, modelsFromConfig,
 } from "./external-agent-acp.js";
-import { acpTokenUsage } from "./external-agent-usage.js";
+import { acpTokenUsage, ExternalRunawayObserver } from "./external-agent-usage.js";
 import {
   externalRuntimePaths, isProtectedAcpPath, managedNativeProcess, nativeAgentEnvironment, resolveAcpPath,
 } from "./external-agent-env.js";
@@ -53,7 +53,7 @@ export interface ExternalDriverContext {
   servers: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>;
   pipe: ExternalAgentPipeFactory;
   event(type: "message" | "thought" | "tool" | "permission" | "state" | "error", text: string): void;
-  activity?(label?: string): void; quota?(snapshot: ExternalAgentQuotaProbeResult): void;
+  activity?(label?: string, source?: "runaway_guard"): void; quota?(snapshot: ExternalAgentQuotaProbeResult): void;
   contextUsage?(u: ExternalAgentContextUsage, s: { envId: string; sessionId: string; runEpoch: number }): void;
   tokenUsage?(u: ExternalAgentTokenUsage, sessionId: string): void;
   sessionMode?(mode: string, s: { envId: string; sessionId: string; runEpoch: number }): void;
@@ -305,6 +305,7 @@ export async function connectAcp(
   let settleFn: ((reason: string, err?: string) => void) | undefined, replayKick: (() => void) | undefined;
   let stderrTail = "";
   const tools = new Map<string, string>(), bufCfg = new Map<string, unknown[]>();
+  const guard = new ExternalRunawayObserver(message => ctx.activity?.(message, "runaway_guard"));
   const bufUsage = new Map<string, ExternalAgentContextUsage>(), bufMode = new Map<string, string>();
   const waiters = new Set<() => void>(), wakeAll = () => { for (const w of [...waiters]) w(); };
 
@@ -332,13 +333,25 @@ export async function connectAcp(
     }
     if (!submitted || closed || cancelReq) return { outcome: { outcome: "cancelled" } };
     const call = asObj(params.toolCall), callName = asStr(call.name).trim() || undefined;
+    const callId = asStr(call.toolCallId);
     const opts = (Array.isArray(params.options) ? params.options : []).map(asObj).filter((v) => typeof v.optionId === "string");
+    if (guard.acpBlocked(call, tools.get(callId))) {
+      guard.dismiss(callId);
+      const reject = opts.find(o => o.kind === "reject_once");
+      return {
+        outcome: reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" },
+        _meta: { source: "runaway_guard", code: "runaway_action_blocked", message: "该动作反复失败。请改换方案、请求协助或报告失败。" },
+      };
+    }
     const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind), ...(asStr(v.kind) ? { kind: asStr(v.kind).slice(0, 64) } : {}) }));
-    if (!choices.length) return { outcome: { outcome: "cancelled" } };
-    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(asStr(call.toolCallId)) || "Permission", choices, callName, extractAcpPermissionDetail(call));
+    if (!choices.length) { guard.dismiss(callId); return { outcome: { outcome: "cancelled" } }; }
+    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(callId) || "Permission", choices, callName, extractAcpPermissionDetail(call));
     const opt = opts.find((v) => v.optionId === choice);
-    if (!opt) { if (!closed && !cancelReq) permCancel = true; return { outcome: { outcome: "cancelled" } }; }
-    if (/reject|deny|cancel/i.test(asStr(opt.kind))) permCancel = true;
+    if (!opt || /reject|deny|cancel/i.test(asStr(opt.kind) || choice)) {
+      guard.dismiss(callId);
+      if (!closed && !cancelReq) permCancel = true;
+      if (!opt) return { outcome: { outcome: "cancelled" } };
+    }
     return { outcome: { outcome: "selected", optionId: choice } };
   };
   const handleNotification = (method: string, params: RpcValue) => {
@@ -396,6 +409,7 @@ export async function connectAcp(
       sawOut = true;
       const id = asStr(u.toolCallId);
       if (u.title) tools.set(id, asStr(u.title));
+      guard.acpUpdate(u, tools.get(id));
       ctx.event("tool", asStr(u.title) || tools.get(id) || "Tool update");
     }
   };

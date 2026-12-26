@@ -10,7 +10,8 @@ import type {
 export interface BuiltinMemoryRetainInput {
   callerRole: "router" | "worker"; bank: MemoryBank; scopeKind: BuiltinMemoryScopeKind;
   projectId?: string; topicId?: string; conversationId?: number; ticketId?: string;
-  source: BuiltinMemorySource; sourceId: string; sourceEntryId?: number;
+  ownerAgentId?: string; sourceBinding?: string; expiresAt?: number | null;
+  source: Exclude<BuiltinMemorySource, "sleep">; sourceId: string; sourceEntryId?: number;
   evidenceLevel: BuiltinMemoryEvidenceLevel; category: BuiltinMemoryCategory;
   status?: BuiltinMemoryStatus; supersedesId?: string; durability?: BuiltinMemoryDurability;
   importance?: number; content: string; embedding?: Float32Array; embeddingModel?: string;

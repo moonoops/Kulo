@@ -38,7 +38,8 @@ export interface BuiltinMemoryRecallHost {
   redact: (text: string) => string;
   now: () => number;
   emptyCache: Map<number, string[]>;
-  evidence: (convNum: number, targetEntryId: number, query: string, expired: () => boolean, ctx: Context) => Promise<string | undefined>;
+  evidence: (convNum: number, targetEntryId: number, query: string, expired: () => boolean, ctx: Context,
+    visibleEntryIds: ReadonlySet<number>) => Promise<string | undefined>;
   embedQueryForRecall: (query: string, opts: { timeoutMs: number; softDeadline?: boolean }) => Promise<{ queryVector: Float32Array; embeddingModel: string } | undefined>;
   getVectorFilter: () => { minCosine: number; relativeDrop: number } | undefined;
   rerankHits?: (query: string, hits: readonly BuiltinMemoryRecallHit[], limit: number, opts?: { timeoutMs?: number; minScore?: number; maxPool?: number }) => Promise<BuiltinMemoryRecallHit[]>;
@@ -87,8 +88,11 @@ export function createBuiltinMemoryRecallExtension(host: BuiltinMemoryRecallHost
         const requested = requestedQuoteSubject(query);
         const evBudget = rawRagOn && !requested ? Math.min(1_000, totalBudget) : totalBudget;
 
+        // The durable view already applies the current compaction head and
+        // edits. A zero-contribution entry is not in the visible window.
+        const visible = new Set(view!.entries.flatMap((e, i) => view!.contributions[i]?.length ? [Number(e.id)] : []));
         const evidence = await withinRecallBudget(
-          (expired) => host.evidence(convNum, targetEntryId, query, expired, ctx),
+          (expired) => host.evidence(convNum, targetEntryId, query, expired, ctx, visible),
           evBudget,
           t0,
         ).catch((error) => {

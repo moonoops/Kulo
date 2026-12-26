@@ -2,7 +2,7 @@ import path from "node:path";
 import os from "node:os";
 import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { preserveWindowsCoreEnv, resolveCrossPlatformSpawn } from "./platform-process.js";
 
@@ -314,5 +314,289 @@ export class ExternalAgentRpc {
   #fail(error: Error, notify = true, closePipe = false): void {
     if (this.#calls.failAll(error) && notify) this.h.failed(error);
     if (closePipe) this.#pipe?.close();
+  }
+}
+
+// Keep the detectors next to the RPC boundary. External agents and the built-in
+// Models adapter can observe the same signals without shipping raw inputs to Hub.
+const WINDOW = 16 * 1024;
+export class RunawayWindow {
+  readonly #ring = new Uint8Array(WINDOW);
+  #bytes = 0;
+  #high = "";
+
+  push(delta: string): boolean {
+    if (!delta) return false;
+    if (this.#high) {
+      const pair = this.#high + (/^[\uDC00-\uDFFF]/.test(delta) ? delta[0] : "");
+      this.#high = "";
+      if (this.#write(pair)) return true;
+      if (pair.length === 2) delta = delta.slice(1);
+    }
+    // Bound temporary UTF-8 conversions even for a single very large delta.
+    for (let pos = 0; pos < delta.length;) {
+      let end = Math.min(pos + 1024, delta.length);
+      if (/[\uD800-\uDBFF]/.test(delta[end - 1]!)) {
+        if (end === delta.length) this.#high = delta[--end]!;
+        else --end;
+      }
+      if (this.#write(delta.slice(pos, end))) return true;
+      if (this.#high) break;
+      pos = end;
+    }
+    return false;
+  }
+
+  #write(text: string) {
+    for (const byte of Buffer.from(text)) {
+      this.#ring[this.#bytes++ % WINDOW] = byte;
+      if (this.#bytes % 1024 === 0 && this.#periodic()) return true;
+    }
+    return false;
+  }
+
+  end(): boolean {
+    return (!!this.#high && this.#write(this.#high)) || this.#periodic();
+  }
+
+  #periodic() {
+    if (this.#bytes < WINDOW) return false;
+    const at = (i: number) => this.#ring[(this.#bytes + i) % WINDOW];
+    // A prefix of length 2*maxPeriod determines the smallest possible
+    // period (Fine–Wilf). Still require every remaining byte to match.
+    let p = 1;
+    outer: for (; p <= 256; p++) {
+      for (let i = p; i < 512; ++i) if (at(i) !== at(i - p)) continue outer;
+      break;
+    }
+    if (p > 256) return false;
+    for (let i = 512; i < WINDOW; ++i) if (at(i) !== at(i - p)) return false;
+    return true;
+  }
+}
+
+// Canonical JSON with a hard budget on the entire serialization. No prefix
+// hashes: different commands can share arbitrarily long prefixes.
+const runKey = randomBytes(32);
+function trajectoryKey(value: unknown) {
+  let remaining = 16 * 1024;
+  const hmac = createHmac("sha256", runKey);
+  const emit = (s: string) => {
+    if ((remaining -= Buffer.byteLength(s)) < 0) return false;
+    hmac.update(s);
+    return true;
+  };
+  function visit(v: unknown, depth: number): boolean {
+    if (depth > 64) return false;
+    if (v === null || typeof v === "boolean" || Number.isFinite(v)) return emit(JSON.stringify(v));
+    if (typeof v === "string") return v.length <= remaining && emit(JSON.stringify(v));
+    if (Array.isArray(v)) {
+      if (v.length > remaining || !emit("[")) return false;
+      for (let i = 0; i < v.length; i++) if ((i && !emit(",")) || !visit(v[i], depth + 1)) return false;
+      return emit("]");
+    }
+    if (!isObj(v) || !emit("{")) return false;
+    const keys: string[] = [];
+    for (const key in v) if (Object.hasOwn(v, key) && v[key] !== undefined) {
+      if (keys.length * 4 > remaining) return false;
+      keys.push(key);
+    }
+    for (const [i, key] of keys.sort().entries()) {
+      if ((i && !emit(",")) || !visit(key, depth + 1) || !emit(":") || !visit(v[key], depth + 1)) return false;
+    }
+    return emit("}");
+  }
+  return visit(value, 0) ? hmac.digest("hex") : undefined;
+}
+
+const families = {
+  timeout: /timeout|timed? out|deadline|超时/i,
+  rate_limit: /rate.?limit|too many requests|\b429\b|限流/i,
+  network: /network|econn|socket|dns|connection reset|网络错误/i,
+  auth: /unauth|invalid api key|\b401\b|认证失败/i,
+  permission: /permission|forbidden|access denied|eacces|\b403\b|权限不足/i,
+  not_found: /not[ _-]?found|enoent|\b404\b|不存在/i,
+  invalid_argument: /invalid[ _-]?arg|validation failed|bad request|\b400\b|参数无效/i,
+  process_exit: /exit(?:ed)?(?: with)?[ _=]|non-zero|process failed|退出码/i,
+};
+
+export interface RunawayObservation {
+  name: string; args: unknown; result: unknown; failed: boolean;
+  // Trusted execution metadata, never inferred from a model argument.
+  denied?: boolean; controlledRetry?: boolean;
+}
+type Outcome = Omit<RunawayObservation, "name" | "args">;
+export interface PreparedAction {
+  action?: string; tool?: string; position?: string;
+  search: boolean; polling: boolean; waiting: boolean;
+}
+
+const cursorFields = ["cursor", "offset", "page", "startLine", "start_line", "nextCursor", "next_cursor", "nextOffset", "next_offset"];
+const progressFields = [...cursorFields, "fileVersion", "file_version", "revision", "version", "mtime", "etag",
+  "artifact", "artifactId", "artifactHash", "sha256", "contentHash", "buildId", "progress", "status"];
+function fieldKey(row: RpcValue, fields: readonly string[]) {
+  const pairs = fields.flatMap(k => row[k] == null ? [] : [[k, row[k]]]);
+  return pairs.length ? trajectoryKey(pairs) : undefined;
+}
+
+function outcomeView(result: unknown) {
+  const raw = asObj(result);
+  const body = (typeof result === "string" ? result : arr(raw.content).slice(0, 8)
+    .map(b => asStr(asObj(b).text).slice(0, WINDOW + 1)).join("\n")).slice(0, WINDOW + 1);
+  const embedded = asObj(body.length <= WINDOW && body.startsWith("{") ? parseJson(body) : null);
+  const details = asObj(raw.details);
+  const row: RpcValue = {};
+  // A generic result can be huge. Only inspect the fields used for classification.
+  for (const key of [...progressFields, "error_code", "errorCode", "code", "error", "message", "exitCode", "exit_code", "exitStatus"]) {
+    row[key] = raw[key] ?? details[key] ?? embedded[key];
+  }
+  const text = [row.error_code, row.errorCode, row.code, row.status, row.error, row.message, body]
+    .filter(v => typeof v === "string" || typeof v === "number").map(v => String(v).slice(0, 2048)).join(" ");
+  return { row, text, progress: fieldKey(row, progressFields), cursor: fieldKey(row, cursorFields) };
+}
+
+// Classify only standalone search invocations. A metacharacter inside a
+// quoted regex does not start a shell pipeline or a command substitution.
+function standaloneSearch(command: string) {
+  if (!/^(?:[\w./-]+\/)?(?:rg|[ef]?grep|git\s+grep)(?:\s|$)/u.test(command)) return false;
+  let quote = "";
+  for (let i = 0; i < command.length; ++i) {
+    const c = command[i];
+    if (quote && quote === c) { quote = ""; continue; }
+    if (quote === "'") continue;
+    if (c === "\\") { ++i; continue; }
+    if (c === "`" || (c === "$" && command[i + 1] === "(")) return false;
+    if (quote) continue;
+    if (c === "'" || c === '"') quote = c;
+    else if (/[;&|<>\r\n]/u.test(c!)) return false;
+  }
+  return !quote;
+}
+
+type ActionState = { failures: number; repeats: number; progress?: string; result?: string };
+export class RunawayTrajectory {
+  readonly #state = new Map<string, ActionState>();
+  readonly #observedCursors = new Set<string>();
+  readonly #pending = new Set<string>();
+  #family?: string;
+  #errors = 0;
+  #recent: string[] = [];
+  #lastResult?: string;
+  #resultCount = 0;
+
+  prepare(name: string, args: unknown): PreparedAction {
+    const data = asObj(args), command = asStr(data.command ?? data.cmd ?? data.script ?? data.input).trim();
+    const action = trajectoryKey([name, args]), tool = trajectoryKey(name);
+    const position = fieldKey(data, cursorFields);
+    return {
+      action, tool, position,
+      search: /^(?:rg|grep)$/i.test(name) || standaloneSearch(command),
+      polling: [name, asStr(data.action)].some(s => /(?:^|_)(?:poll|status|task_output|wait_for)(?:_|$)/i.test(s)),
+      waiting: /^(?:sleep|wait|delay|kulo_wait)$/i.test(name) || /^sleep\s+[\d.]+[smhd]?$/i.test(command),
+    };
+  }
+
+  isPreparedBlocked({ action }: PreparedAction) {
+    return !!action && (this.#state.get(action)?.failures ?? 0) >= 12;
+  }
+  isBlocked(name: string, args: unknown) { return this.isPreparedBlocked(this.prepare(name, args)); }
+  record(item: RunawayObservation) { return this.recordPrepared(this.prepare(item.name, item.args), item); }
+  recordPrepared(input: PreparedAction, outcome: Outcome): string[] { return this.#observe(input, outcome); }
+
+  #observe(input: PreparedAction, outcome: Outcome, batch?: Set<string>): string[] {
+    const { action, tool, position, search, waiting, polling } = input;
+    if (!tool || (action && batch?.has(action))) return [];
+    const { row, text, progress, cursor } = outcomeView(outcome.result);
+    const noMatch = search && (row.exitCode === 1 || row.exit_code === 1 || asObj(row.exitStatus).exitCode === 1 || /(?:exit(?:ed)?(?: with)?(?: code)?[=: ]+1\b|no matches found)/i.test(text));
+    const denied = outcome.denied || row.status === "denied" || /user[ _-]?(?:denied|rejected|declined)|(?:denied|rejected) by (?:the )?user|用户(?:已|明确)?拒绝/i.test(text);
+    if (outcome.controlledRetry || waiting || noMatch || denied) {
+      if (action) this.#state.delete(action);
+      this.#resetStreaks();
+      return [];
+    }
+    const family = outcome.failed && !polling && !position && Object.entries(families).find(([, rx]) => rx.test(text))?.[0];
+    const bucket = family ? tool + family : undefined;
+    if (!action) {
+      // No precise action is available. A run of independent timeouts can
+      // still warrant a hint, but can never increment the circuit breaker.
+      this.#recent = [];
+      this.#resultCount = 0;
+      return this.#observeFamily(bucket, batch);
+    }
+    const prev = this.#state.get(action);
+    batch?.add(action);
+    const result = trajectoryKey([tool, outcome.failed, outcome.result]);
+    // A timestamp or request id changing beside an unchanged cursor is
+    // not progress. Nor is cycling through a pair of previously read pages.
+    const cursorKey = cursor && action + cursor;
+    const seen = cursorKey && this.#observedCursors.has(cursorKey);
+    if (cursorKey) this.#observedCursors.add(cursorKey);
+    const changed = !!prev && (progress || prev.progress
+      ? progress !== prev.progress && !seen
+      : !polling && !outcome.failed && !!result && result !== prev.result);
+    const repeats = changed ? 1 : (prev?.repeats ?? 0) + 1;
+    const failures = outcome.failed && !changed ? (prev?.failures ?? 0) + 1 : 0;
+    this.#state.set(action, { failures, progress, repeats, result });
+    if (changed) { this.#resetStreaks(); return []; }
+    // The action digest already includes every input cursor. New pages
+    // cannot increase a prior page's counters, even for identical output.
+    if (position && !prev) {
+      this.#errors = this.#resultCount = 0;
+      this.#recent = [...this.#recent.slice(-2), action];
+      return [];
+    }
+
+    const signals: string[] = [];
+    const signal = (name: string, count: number, threshold = 3, remind = true) => {
+      if (count < threshold) return;
+      signals.push(name);
+      if (remind && count === threshold) this.#pending.add(name);
+    };
+    signals.push(...this.#observeFamily(bucket, batch));
+    if (!result || !batch?.has(result)) {
+      if (result) batch?.add(result);
+      this.#resultCount = result && result === this.#lastResult ? this.#resultCount + 1 : 1;
+      this.#lastResult = result;
+      signal("exact_result_repeat", this.#resultCount, 3, false);
+    }
+    if (polling) signal("polling_repeat", repeats, 5);
+    else {
+      signal("exact_action_repeat", repeats);
+      if (progress || failures || (result && result === prev?.result)) signal("unchanged_progress_repeat", repeats);
+    }
+    if (!batch && !polling) {
+      const [a, b, c] = this.#recent;
+      if (a && b && a === c && b === action && b !== a) signal("abab_action_cycle", 4, 4, failures === 2 && this.#state.get(a)?.failures === 2);
+      this.#recent = [...this.#recent.slice(-2), action];
+    }
+    return signals;
+  }
+
+  #observeFamily(bucket: string | undefined, batch?: Set<string>) {
+    if (bucket && batch?.has(bucket)) return [];
+    if (bucket) batch?.add(bucket);
+    this.#errors = bucket && bucket === this.#family ? this.#errors + 1 : 1;
+    this.#family = bucket;
+    if (this.#errors === 3) this.#pending.add("same_error_family");
+    return this.#errors >= 3 ? ["same_error_family"] : [];
+  }
+
+  #resetStreaks() {
+    this.#errors = this.#resultCount = 0;
+    this.#recent = [];
+  }
+
+  recordBatchSubcallTrajectory(calls: readonly RunawayObservation[]) {
+    const seen = new Set<string>(), signals = new Set<string>();
+    for (const item of calls)
+      for (const s of this.#observe(this.prepare(item.name, item.args), item, seen)) signals.add(s);
+    return [...signals];
+  }
+
+  takeReminder() {
+    if (!this.#pending.size) return;
+    const signals = [...this.#pending].join(", ");
+    this.#pending.clear();
+    return `[KULO_RUNAWAY] ${signals}。工具调用未取得进展。请改换方案、请求协助或明确报告失败，勿将此提示写入长期记忆或用作完成依据。`;
   }
 }

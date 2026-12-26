@@ -90,7 +90,7 @@ export const isCursorAhead = (nextId: number, nextOff: number, curId: number, cu
 export const extractContentText = (content: unknown, prefix = ""): string[] =>
   typeof content === "string" ? [prefix + content]
     : Array.isArray(content)
-      ? content.filter((b): b is { type: "text"; text: string } => isRecord(b) && b.type === "text" && typeof b.text === "string" && Boolean(b.text)).map((b) => prefix + b.text)
+      ? content.filter((b): b is { type: "text"; text: string } => isRecord(b) && b.source !== "runaway_guard" && b.type === "text" && typeof b.text === "string" && Boolean(b.text)).map((b) => prefix + b.text)
       : [];
 export const wrapMemoryContextBlock = (sourceId: string, header: string, body: string): string =>
   body ? `${MEMORY_CONTEXT_PREFIX}${sourceId}]\n${header}\n${body}` : "";

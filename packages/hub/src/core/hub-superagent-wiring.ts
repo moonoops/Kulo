@@ -64,6 +64,7 @@ export interface HubSuperagentWiringDeps {
   stateDir: string; defaultProviderId?: string; harness: Harness; ambientModel: AmbientModelService; assistantLedger: AssistantLedger; identityFiles: KuloIdentityFiles;
   uploads: KuloUploadStore; proactiveWake: AssistantProactiveWakeService; checkBackRuntime: CheckBackRuntime; redactAsst: (text: string) => string;
   available?: PlanAuthority; canEmitNotification?: () => boolean; isSourceLive?: (source: string) => boolean | Promise<boolean>; reconcileOwnerWakes?: (ctx?: Context) => Promise<ReconcilePendingOwnerWakesResult>;
+  sleepActive?: () => boolean;
   canMutateState: () => boolean; isForegroundBusy: () => boolean; isVoiceCallActive: () => boolean; getIdentityDir: () => string; getAgentName: () => string;
   getUserName: () => string | undefined; getLanguage: () => P.KuloLanguage | undefined; getRootConversationId: () => number; refreshTopic: (topicId: string) => void;
   onItemsChanged: (rev: number, items: P.AssistantItemView[]) => void;
@@ -752,7 +753,7 @@ export function createHubSuperagentAssembly(deps: HubSuperagentWiringDeps): HubS
   };
 
   const runQuietSubconsciousPass: HubSuperagentAssembly["runQuietSubconsciousPass"] = async (opts = {}, ctx = BG) => {
-    if (closed || !deps.canMutateState()) return undefined;
+    if (closed || !deps.canMutateState() || deps.sleepActive?.()) return undefined;
     if ((await harness.snapshot(SubconsciousTendingDoc, ctx))?.mode !== "active") return undefined;
     const now = opts.now ?? Date.now(), recent = await assistantLedger.recentDigests({ sinceMs: now - 12 * 3_600_000, limit: 12 });
     const incrementalEvidence: WorkPackEvidenceItem[] = recent.items.filter((d) => !isHealthAppId(d.appId)).map((d) => ({ id: `digest:${d.id}`, sourceApp: d.appId, summary: d.digest, occurredAt: d.createdAt, watermark: String(d.id) }));

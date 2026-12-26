@@ -467,8 +467,18 @@ export class ExternalAgentService {
       },
       registerCleanup: (c) => { (live.cleanups ??= []).push(c); },
       event: (t, v) => this.#event(live, t, v),
-      activity: (l) => {
-        if (isTerm(run.state) || Date.now() - (live.lastHb ?? 0) < 10_000) return;
+      activity: (l, source) => {
+        if (isTerm(run.state)) return;
+        if (source === "runaway_guard" && l) {
+          // Not a heartbeat: deliver it even immediately after a tool start.
+          // Bypass appendRunEvent so inspect, receipts and reports never see it.
+          if (!req.mainBrain) live.mcp?.queueRunawayReminder(l);
+          if (this.#o.onStreamDelta || this.#s.deltaHandler) {
+            this.#emitDelta(live, { event: { sequence: run.nextSequence++, at: Date.now(), type: "state", text: l } });
+          }
+          return;
+        }
+        if (Date.now() - (live.lastHb ?? 0) < 10_000) return;
         live.lastHb = Date.now();
         this.#event(live, "state", l || "Working...");
       },

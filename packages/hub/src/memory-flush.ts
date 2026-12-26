@@ -11,12 +11,14 @@ import {
 } from "./builtin-memory-entries.js";
 export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
+import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
 import { tidyPreference } from "./memory-preference-language.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
 import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 import { DONE } from "./memory-lifecycle.js";
+import { authorityEpoch, contextAuthorityStamp } from "./native-memory-scope.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
@@ -31,7 +33,7 @@ import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import {
-  KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatUtcDate,
+  KuloWorkingMemoryDoc, assertWorkingMemoryVersionInTx, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatUtcDate,
   formatUtcDateWithWeekday, isSuspiciousMemoryInstruction, normalizeMemorySummary, tryCommitWorkingMemory,
   upsertWorkingMemoryRecord,
   type ConversationMemoryCursor, type WorkingMemoryCategory, type WorkingMemoryEvidenceLevel, type WorkingMemoryRecord,
@@ -58,6 +60,7 @@ const SKIP_KINDS = new Set<string>([
 export function extractEntryTextAndRole(
   entry: EntryRecord, redact: (text: string) => string,
 ): { role: FlushedSourceRole; text: string; timestamp: number } | undefined {
+  if (entry.model?.some(m => m.role === "toolResult" && isRecord(m.details) && m.details.source === "runaway_guard")) return;
   if (SKIP_KINDS.has(entry.kind) || marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES) || isContextSyncEntry(entry) || isLegacyInternalUserEntry(entry)) return undefined;
   if (CoordinatorEventEntry.is(entry)) {
     if (entry.data.eventKind !== "user_task_instruction" || typeof entry.data.manualText !== "string") return undefined;
@@ -176,6 +179,8 @@ function userEvidence(anchor: ScannedBatchItem, summary: string, category: Worki
 function admitFlushEvidence(record: WorkingMemoryRecord, idle: boolean, existing: readonly { id: string; category: string }[]) {
   if (record.provenance.sourceRole !== "user") return !idle;
   if (record.evidenceLevel === "assistant_proposal") return false;
+  if (record.supersedesId && existing.some(r => r.id.trim() === record.supersedesId
+    && (r.category === "commitment" || r.category === "event" || r.category === "worklog"))) return false;
   // An ordinary fact can update a running total but cannot cancel a decision.
   return !record.supersedesId || record.evidenceLevel === "user_decision"
     || existing.some(r => r.id.trim() === record.supersedesId && r.category === "fact");
@@ -223,7 +228,7 @@ export function parseFlushExtraction(options: {
     const eventTs = anchor.timestamp > 0 ? anchor.timestamp : now;
     verified.push(compact({
       id: `flush:${options.conversationId}:${anchorId}:${fingerprint.slice(0, 10)}`,
-      bucketId, category, evidenceLevel, status: canAmend && raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
+      bucketId, category, evidenceLevel, status: canAmend && category !== "commitment" && raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
       supersedesId, date: formatUtcDate(eventTs), summary: norm, fingerprint,
       provenance: compact({ conversationId: options.conversationId, topicId: options.topicId, projectId: options.projectId, entryId: anchorId, sourceRole: anchor.role }),
       createdAt: eventTs, updatedAt: eventTs,
@@ -509,6 +514,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           await patchCursor((c) => ({ ...c, consecutiveFlushFailures: failures, nextFlushEligibleAt: until }));
           await (failures >= 6 ? stop() : sleep(until));
         };
+        const authority = wmExisting.length ? authorityEpoch(await contextAuthorityStamp(h, context, convId)) : undefined;
         let rawJson: string;
         try {
           rawJson = await host.completeZeroToolJson({
@@ -536,9 +542,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         });
         if (!parsed.ok) return recordFailure();
         const verified = parsed.records.filter(rec => admitFlushEvidence(rec, isIdle, existingRecords));
+        const edit = verified.find(r => r.supersedesId && wmExisting.some(prev => prev.id === r.supersedesId));
         if (isEpochStale(task.input)) return finish(target);
         const committed: WorkingMemoryRecord[] = [];
-        let aborted = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
+        let aborted = false, stale = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
         await commitWorkingMemory(h, host.redact, (doc) => {
           for (const rec of verified) {
             const res = upsertWorkingMemoryRecord(doc, rec);
@@ -559,6 +566,17 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
             advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
           }));
         }, async (tx) => {
+          if (authority && edit?.supersedesId) {
+            try {
+              await assertWorkingMemoryVersionInTx(tx, { conversationId: convId, topicId: liveInfo.topicId, authority,
+                revision: wmDoc?.revision ?? 0, recordId: edit.supersedesId });
+            } catch (err) {
+              if (!(err instanceof KuloHttpError) || err.code !== "working_memory_conflict") throw err;
+              stale = !!err.details;
+              aborted = !stale;
+              return false;
+            }
+          }
           const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
           if (!txLive || txLive.topic.projectId !== liveInfo.topic.projectId) return !(aborted = true);
           if (builtinDoc) {
@@ -577,6 +595,7 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           activeRootId = resolveActiveRootConversationId(txState);
           return true;
         });
+        if (stale) return recordFailure();
         if (aborted) return stop();
         if (committed.length && host.onRecordsCommitted) await host.onRecordsCommitted(committed, context).catch(() => {});
         if (host.onFlushCommitted) await host.onFlushCommitted(context).catch(() => {});

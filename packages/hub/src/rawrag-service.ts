@@ -9,6 +9,9 @@ import type { BuiltinMemoryRecallHit, BuiltinMemoryStore } from "./builtin-memor
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
+import { verifyPresetDir } from "./rawrag-local-cache.js";
+import { calibrateLocalSleep, localEmbeddingProfile, type SleepCalibration } from "./rawrag-local-presets.js";
+export type { SleepCalibration } from "./rawrag-local-presets.js";
 import {
   embedWithProvider, rerankWithProvider, RawRagClientError, type RawRagRerankHit, type ResolvedRawRagProviderModel,
 } from "./rawrag-client.js";
@@ -92,7 +95,9 @@ export interface RawRagHistoryCandidateInput {
 
 export function computeRawRagModelKey(ref: P.RawRagModelRef | undefined): string | undefined {
   if (!ref) return undefined;
-  const raw = ref.source === "local"
+  // The v1 preset-only key cannot attest to an artifact or preprocessing revision.
+  const profile = ref.source === "local" ? localEmbeddingProfile(ref.presetId) : undefined;
+  const raw = profile ? JSON.stringify(profile) : ref.source === "local"
     ? (ref.presetId ? `local:${ref.presetId}:v1` : "")
     : (ref.providerId && ref.modelId ? `provider:${ref.providerId}:${ref.modelId}:v1` : "");
   if (!raw) return undefined;
@@ -183,6 +188,33 @@ export class RawRagService {
 
   hasRerank(): boolean {
     return Boolean(this.#cfg.rerank && !this.#isBreakerOpen("rerank"));
+  }
+
+  readonly #sleepThresholds = new Map<string, number>();
+  async sleepCalibration(idle: () => boolean): Promise<SleepCalibration | undefined> {
+    const { embedding: ref, revision } = this.#cfg, modelKey = this.#activeModelKey();
+    if (!modelKey || ref?.source !== "local") return;
+    const spec = findLocalRawRagPreset("embedding", ref.presetId), profile = localEmbeddingProfile(ref.presetId);
+    const allowed = () => idle() && this.isEnabled() && this.#cfg.revision === revision && !this.#isBreakerOpen("embedding");
+    if (!spec || !profile || !allowed()) return;
+    try {
+      const status = await this.local.getStatus("embedding", spec.id);
+      if (status.state !== "ready" || status.dim !== profile.dimensions || !allowed()) return;
+      let threshold = this.#sleepThresholds.get(modelKey);
+      if (threshold === undefined) {
+        if (!await verifyPresetDir(this.local.presetDir(spec.id), spec, true, allowed)) return;
+        const authorize = this.#guard(async () => {
+          if (!allowed()) throw new KuloHttpError(409, "sleep_interrupted", "记忆维护已暂停。");
+        });
+        threshold = await calibrateLocalSleep(profile.dimensions, texts =>
+          this.local.embed(spec.id, texts, "document", { priority: "background", authorize }), allowed);
+        if (threshold === undefined || !allowed()) return;
+        this.#sleepThresholds.set(modelKey, threshold);
+      }
+      return { modelKey, profile, threshold };
+    } catch {
+      if (allowed()) console.warn("[KuloBuiltinMemory] Local embedding calibration unavailable. Skipping semantic synthesis.");
+    }
   }
 
   #embeddingProfile(): RawRagEmbeddingProfile {

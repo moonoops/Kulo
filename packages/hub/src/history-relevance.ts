@@ -57,9 +57,12 @@ function hasNamedOrSpecificQuestionSubject(text: string): boolean {
   return Boolean(q && q.groups.length >= 2);
 }
 
-export const asksAboutHistory = (text: string) =>
+// A named subject alone is a relevance hint for reranking. For automatic
+// verbatim previews it still needs the entry-level rarity check.
+export const asksAboutHistory = (text: string, includeNamedSubject = true) =>
   text.length <= 512
-  && ((question.test(text) && (context.test(text) || englishPersonal.test(text) || hasNamedOrSpecificQuestionSubject(text)))
+  && ((question.test(text) && (context.test(text) || englishPersonal.test(text)
+    || ((includeNamedSubject || /\b(?:was|were)\b/i.test(text)) && hasNamedOrSpecificQuestionSubject(text))))
     || implicitRecall.test(text)
     || personalizedAdviceEn.test(text)
     || personalizedAdviceZh.test(text))

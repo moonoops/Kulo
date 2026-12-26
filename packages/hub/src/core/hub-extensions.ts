@@ -294,6 +294,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const memoryRuntime = new HubMemoryRuntime({
     stateDir: config.stateDir, getHarness: () => h().harness, getRuntimeGates: () => hr().runtimeGates,
+    ambient: () => h().ambientModel,
+    foregroundBusy: () => h().voiceCalls.hasActiveCalls() || hr().topics.inspectBusyTopics().length > 0,
     onBuiltinMemoryModeChanged: (st) => gh()?._onBuiltinMemoryModeChanged(st),
     onBuiltinMemoryStoreWrite: () => gh()?._notifyClusterDirty("memory"),
     onPreferencesRevoked: target => h().ongoingTasks.revoke(target),

@@ -442,6 +442,10 @@ export async function launchMainBrainAcpTurn(
   const hermesHome = prep.warmEnv?.HERMES_HOME ?? (process.env.HERMES_HOME?.trim() || path.join(homeDir ?? os.homedir(), ".hermes"));
   const ctx: ExternalDriverContext = {
     ...driverBase,
+    activity: (label, source) => {
+      if (source === "runaway_guard" && label) mcp.queueRunawayReminder(label);
+      o.activity?.(label, source);
+    },
     complete: (state, error) => {
       if (error === undefined) {
         o.complete(state);

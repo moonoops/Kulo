@@ -4,7 +4,7 @@ import {
   ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
-import { CTRL_RE, errMsg, FORBIDDEN, isObj } from "./external-agent-rpc.js";
+import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
 import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
 export { readBoundedBody, safeTokenEqual } from "./platform-fs.js";
 
@@ -68,6 +68,7 @@ function hasForbiddenKeys(v: unknown): boolean {
 
 export interface LoopbackMcpServer<N extends string = string> {
   server: { name: N; url: string; headers: Array<{ name: string; value: string }> };
+  queueRunawayReminder(message: string): void;
   port: number; close(): Promise<void>;
 }
 
@@ -81,6 +82,10 @@ async function startLoopbackMcp<N extends string>(cfg: {
 }): Promise<LoopbackMcpServer<N>> {
   const bearer = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
   const allowed = new Set(cfg.tools.map((t) => t.name));
+  // Each loopback listener belongs to one execution epoch. Native driver
+  // notifications may describe the same call, so never count them here too.
+  const trajectory = new RunawayTrajectory();
+  let nativeReminder: string | undefined;
   let closed = false;
   let port = 0;
   let closing: Promise<void> | undefined;
@@ -161,16 +166,34 @@ async function startLoopbackMcp<N extends string>(cfg: {
       if (hint) return reply({ isError: true, content: [{ type: "text", text: hint }] });
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
+    const name = params.name;
+    const guardBlock = (message: string, code?: string) => ({
+      type: "text", text: JSON.stringify({ source: "runaway_guard", code, message }),
+    });
+    const prepared = trajectory.prepare(name, args);
+    if (trajectory.isPreparedBlocked(prepared)) {
+      return reply({ isError: true, content: [guardBlock("该动作反复失败。请改换方案、请求协助或报告失败。", "runaway_action_blocked")] });
+    }
+    const respond = (text: string, result: unknown, failed: boolean, isError = false) => {
+      trajectory.recordPrepared(prepared, { result, failed });
+      // Append after Hub execution and archival. Guard text is never returned
+      // to the Hub as evidence, a report, or a user-authored message.
+      const reminder = trajectory.takeReminder() ?? nativeReminder;
+      nativeReminder = undefined;
+      reply({ ...(isError && { isError }), content: [{ type: "text", text }, ...(reminder ? [guardBlock(reminder)] : [])] });
+    };
     try {
       const callId = id == null ? undefined : createHash("sha256").update(JSON.stringify([typeof id, id])).digest("hex");
-      const serialized = JSON.stringify(await cfg.invoke(params.name, args, callId));
+      const result = await cfg.invoke(name, args, callId);
+      const serialized = JSON.stringify(result);
       if (serialized === undefined || Buffer.byteLength(serialized) > RESULT_LIMIT) {
         throw new Error(`${cfg.label} result unbounded`);
       }
-      reply({ content: [{ type: "text", text: redact(serialized) }] });
+      const failed = isObj(result) && (result.ok === false || result.isError === true || result.status === "failed" || result.status === "error");
+      respond(redact(serialized), result, failed);
     } catch (e) {
       const msg = redact(errMsg(e, `${cfg.label} tool failed`)).slice(0, 2000);
-      reply({ isError: true, content: [{ type: "text", text: msg }] });
+      respond(msg, msg, true, true);
     }
   });
 
@@ -185,10 +208,12 @@ async function startLoopbackMcp<N extends string>(cfg: {
   port = addr.port;
   return {
     server: { name: cfg.serverName, url: `http://127.0.0.1:${port}/mcp`, headers: [{ name: "Authorization", value: bearer.toString() }] },
+    queueRunawayReminder: message => { if (!closed) nativeReminder = message; },
     port,
     close: () => {
       if (!closing) {
         closed = true;
+        nativeReminder = undefined;
         closing = closeServer(server);
         server.closeAllConnections();
       }

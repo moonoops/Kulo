@@ -1,7 +1,7 @@
 // --- Built-in Memory ---
 
 export type BuiltinMemoryScopeKind = "global" | "project" | "topic";
-export type BuiltinMemorySource = "flush" | "tool" | "worklog" | "external_report";
+export type BuiltinMemorySource = "flush" | "tool" | "worklog" | "external_report" | "sleep";
 export type BuiltinMemoryEvidenceLevel = "user_decision" | "assistant_proposal" | "external_reference" | "ticket_outcome";
 export type BuiltinMemoryCategory = "commitment" | "decision" | "fact" | "worklog";
 export type BuiltinMemoryStatus = "active" | "resolved" | "superseded";

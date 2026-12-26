@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
-import { AgentDoc, GenerationTask, LiveDoc, defineExtension, hook, type ConversationId, type Harness, type HookApi } from "@earendil-works/pi-durable";
+import { AgentDoc, GenerationTask, LiveDoc, ToolTask, defineExtension, hook, type ConversationId, type Harness, type HookApi } from "@earendil-works/pi-durable";
+import { appendRunawayGuidance, RunawayRuns } from "./model-runaway.js";
 import { resolveRoleTurnBudget, type RunHealthRole } from "./run-health-policy.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveTicketExecutionScope } from "./state.js";
@@ -11,6 +12,7 @@ export interface RunHealthExtensionOptions {
 }
 export interface RunHealthController {
   readonly extension: ReturnType<typeof defineExtension>;
+  recordBatchSubcallTrajectory: RunawayRuns["recordBatchSubcallTrajectory"];
   onTicketSettled(ticketId: string): Promise<void>;
   close(): void;
 }
@@ -38,32 +40,47 @@ function appendGuidanceToLastMessage(messages: readonly Message[], guidanceText:
 
 export function createRunHealthController(options: RunHealthExtensionOptions = {}): RunHealthController {
   let closed = false;
+  const runs = new RunawayRuns();
   const extension = defineExtension({
     name: "kulo-run-health",
-    hooks: [hook(GenerationTask, {
+    hooks: [hook(ToolTask, {
+      beforeTool: (call, api, ctx) => closed ? undefined : runs.beforeTool(call, api, ctx),
+      afterTool: (_call, reply) => runs.afterTool(reply),
+    }), hook(GenerationTask, {
+      afterTools: async (assistant, results, api, ctx) => {
+        if (!closed) await runs.afterTools(assistant, results, api, ctx);
+        return undefined;
+      },
+      afterRun: (_run, api) => { runs.finish(api.conversationId); return undefined; },
       beforeRequest: async (request, api, context) => {
         if (closed || !request.messages.length) return undefined;
+        const reminder = await runs.takeReminder(api, context);
+        const corrected = reminder ? { messages: appendRunawayGuidance(request.messages, reminder) } : undefined;
         let recentTools = 0;
         for (let i = request.messages.length - 1; i >= 0; i -= 1) {
           const role = request.messages[i]?.role;
           if (role === "user") break;
           if (role === "toolResult") recentTools += 1;
         }
-        if (recentTools < 10 && !options.resolveRole) return undefined;
+        if (recentTools < 10 && !options.resolveRole) return corrected;
         const [live, agentDoc, role] = await Promise.all([
           api.snapshot(LiveDoc, api.conversationId, context),
           api.snapshot(AgentDoc, api.conversationId, context),
           resolveConversationRole(options, api, context),
         ]);
-        if (!role) return undefined;
+        if (!role) return corrected;
         const turns = live?.run?.turns ?? 0, budget = resolveRoleTurnBudget(role, agentDoc?.maxTurns);
-        if (turns < budget.wrapUpTurn) return undefined;
+        if (turns < budget.wrapUpTurn) return corrected;
         const tail = role === "worker"
           ? "Call kulo_report now with your verified findings and progress."
           : "Wrap up now with a concise answer or delegate remaining work via kulo_dispatch.";
-        return { messages: appendGuidanceToLastMessage(request.messages, `[KULO_RUN_HEALTH] Step limit approaching (${turns}/${budget.maxTurns}). ${tail}`) };
+        return { messages: appendGuidanceToLastMessage(corrected?.messages ?? request.messages, `[KULO_RUN_HEALTH] Step limit approaching (${turns}/${budget.maxTurns}). ${tail}`) };
       },
     })],
   });
-  return { extension, async onTicketSettled() {}, close() { closed = true; } };
+  return {
+    extension, recordBatchSubcallTrajectory: runs.recordBatchSubcallTrajectory.bind(runs),
+    async onTicketSettled() {},
+    close() { closed = true; runs.clear(); },
+  };
 }

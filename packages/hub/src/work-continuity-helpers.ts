@@ -46,6 +46,8 @@ export interface WorkCommitmentRecord {
   actor: WorkCommitmentActor; summary: string; epistemic: WorkCommitmentEpistemic;
   evidenceRefs: string[]; recordedAt: number; baselineEntryId?: number; dueAt?: number;
   status: WorkCommitmentStatus; deliveryRecordKey?: string; updatedAt: number;
+  // Not part of RecordWorkCommitmentInput. Only actual settlement paths issue this receipt.
+  closure?: { at: number; sourceEntryId: number; reason: "answered" | "completed" | "withdrawn" };
 }
 
 export type CheckBackStatus = "pending" | "paused" | "claimed" | "completed" | "cancelled";
@@ -145,6 +147,23 @@ export const redactContinuitySummary = (s: string, max: number) =>
 
 export const isCommitmentOwed = (c: Pick<WorkCommitmentRecord, "status">): boolean =>
   c.status === "owed" || c.status === "deferred";
+
+/** Preserve the transition time across replays. Never infer settlement from a summary or updatedAt. */
+export function applyCommitmentStatus(
+  c: WorkCommitmentRecord, next: WorkCommitmentStatus, now: number,
+  proof?: { publicationRef?: string; sourceEntryId?: number },
+) {
+  if (isCommitmentOwed(c) && (next === "fulfilled" || next === "cancelled")) {
+    const ref = /^pub:([1-9]\d*):([1-9]\d*)$/.exec(proof?.publicationRef ?? "");
+    const publication = ref && Number(ref[1]) === c.conversationId ? Number(ref[2]) : undefined;
+    const sourceEntryId = publication ?? proof?.sourceEntryId;
+    if (sourceEntryId && sourceEntryId > 0 && Number.isSafeInteger(sourceEntryId) && now >= c.recordedAt) {
+      c.closure = { at: now, sourceEntryId, reason: next === "cancelled" ? "withdrawn" : publication ? "answered" : "completed" };
+    }
+  } else if (next !== c.status) delete c.closure;
+  c.status = next;
+  c.updatedAt = Math.max(c.updatedAt, now);
+}
 
 export function validateGoalCheckpoint(cp: { id?: string; summary: string; assetId?: string; at: number }): GoalCheckpoint {
   const summary = reqContinuityText(cp.summary, "checkpoint.summary", MAX_CHECKPOINT_SUMMARY_CHARS + 1);

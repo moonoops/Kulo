@@ -1,10 +1,47 @@
 import type { AuthorizedText } from "./authorized-history-access.js";
 import type { HistoryCandidate } from "./authorized-history-index.js";
 import { chineseRecallQuestion, isOnlyQuestion, type HistoryQuery } from "./history-relevance.js";
-import { MEMORY_FTS_STOPWORDS, stripStructuredQueryPrefixes, tokenizeForMemoryFts } from "./memory-text-tokens.js";
+import { isTemporalMemoryToken, MEMORY_FTS_STOPWORDS, stripStructuredQueryPrefixes, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import { LEADING_SPEAKER_PREFIX_RE, safeSliceEnd, safeSliceStart } from "./rawrag-chunker.js";
 
 export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
+
+const common = new Set(("please tell explain show help give check find need want know more about thanks today morning good " +
+  "问题 这个 那个 帮我 怎么 怎么样 什么 为什么 时候 可以 需要 现在 我们 他们 你们 今天 明天 昨天 一下 看看 还有 已经 有没有 是否 还是 如何 知道 请问 关于").split(" "));
+const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+
+// Each identifier gets exactly one vote. Its components (including the
+// tokens produced for underscores in the lexical index) cannot vote again.
+export function rareHistoryTerms(raw: string) {
+  const query = stripStructuredQueryPrefixes(raw).normalize("NFKC");
+  if (query.length > 1_000 || /(?:别|不必|不要|不用|无需|禁止|不准|不需要).{0,8}(?:查|找|搜|核对|回忆|翻|记)|忘掉|忘记|记住|记下|\b(?:forget|don't|do not|never|without|remember (?:that|to))\b/iu.test(query)) return [];
+  const strong = new Set<string>(), words = new Set<string>();
+  for (const [value, quoted] of query.matchAll(/["“「《\x60]([a-z0-9_\p{Script=Han}]{2,64})["”」》\x60]|[a-z0-9_]+(?:[.:/\\-][a-z0-9_]+)*|\p{Script=Han}{2,}/giu)) {
+    if (quoted) {
+      const term = quoted.toLowerCase();
+      if (!common.has(term) && !MEMORY_FTS_STOPWORDS.has(term) && !isTemporalMemoryToken(term)) strong.add(term);
+      continue;
+    }
+    if (/^\p{Script=Han}/u.test(value)) {
+      for (const { segment } of segmenter.segment(value)) {
+        if (segment.length >= 2 && !common.has(segment)) words.add(segment);
+      }
+      continue;
+    }
+    const term = value.toLowerCase();
+    if (term.length < 3 || term.length > 160 || MEMORY_FTS_STOPWORDS.has(term) || common.has(term) || isTemporalMemoryToken(term)) continue;
+    if (/^\d{3,}$/.test(term) || (/[a-z]/i.test(term) && /[\d_.:/\\-]|[a-z][A-Z]|^[A-Z]{4,}$/.test(value))) strong.add(term);
+    else if (term.length >= 4 && /^[a-z]+$/.test(term)) words.add(term);
+  }
+  if (!strong.size && words.size < 2) return [];
+  return [...new Set([...strong, ...words])].slice(0, 12).map(text => ({ text, strong: strong.has(text) }));
+}
+
+export function historyExcerptLength(original: string): string {
+  let length = 0;
+  for (const _ of original) length++;
+  return "……（原文 " + length.toLocaleString("en-US") + " 字）";
+}
 
 export type HistoryFragment = HistoryCandidate & {
   role: "user" | "assistant";
