@@ -224,7 +224,7 @@ export type EnvToHubControlMessage =
   | ({ type: "env.public_probe_result" } & EnvPublicProbeResult)
   | { type: "env.external_agent_result"; requestId: string; result?: import("./external-agents.js").ExternalAgentResponse; error?: string }
   | { type: "env.external_agent_stream_delta"; delta: import("./external-agents.js").ExternalAgentStreamDelta }
-  | { type: "env.external_agent_tool_request"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; conversationId?: number; turnToken?: string; name: string; args: Record<string, unknown> }
+  | { type: "env.external_agent_tool_request"; requestId: string; callId?: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; conversationId?: number; turnToken?: string; name: string; args: Record<string, unknown> }
   | { type: "env.computer_preview"; subscriptionId: string; update: ComputerPreviewUpdate }
   | { type: "env.android_status"; status: import("./android-validation.js").AndroidEnvStatus }
   | { type: "env.android_result"; requestId: string; result: import("./android-validation.js").AndroidResult }
@@ -269,6 +269,7 @@ export type HubToEnvControlMessage =
   | { type: "hub.notification_decision"; result: import("./android-validation.js").AndroidNotificationClassificationResult }
   | { type: "hub.connector_ack"; ack: ConnectorBatchAck }
   | { type: "hub.connector_config"; config: ConnectorSourceConfig }
+  | { type: "hub.connector_cancel"; requestId: string }
   | { type: "hub.connector_call"; requestId: string; request: ConnectorCallRequest }
   | { type: "hub.computer_request"; requestId: string; request: ComputerUseRequest }
   | { type: "hub.computer_cancel"; requestId: string }

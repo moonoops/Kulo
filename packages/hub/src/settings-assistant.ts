@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/co
 import { AgentDoc, defineExtension, section, type Conversation, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
+import { editableInformation } from "./connection-access.js";
 import { SerialQueue } from "./core/json-store.js";
 import { defineJsonTool, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
@@ -437,6 +438,9 @@ export class SettingsAssistant implements DeviceAssistantHost {
   async describeConnection(input: P.ConnectionDescribeRequest) {
     await this.#requireCtx();
     if (!this.#h.connections) throw new Error("连接授权不可用。");
+    if (!editableInformation(this.#h.connections.getConnectionRecord(input.id)) || (input.category && input.category !== "information")) {
+      throw new Error("请在连接设置中编辑该连接。");
+    }
     return this.#h.connections.describe(input);
   }
   async workspaceAction(cmdId: string, title: string, changes: string[], run: () => Promise<unknown>, op?: WorkspaceOperation, undo?: WorkspaceUndoSupport) {
@@ -458,8 +462,14 @@ export class SettingsAssistant implements DeviceAssistantHost {
   async prepareConnection(input: Omit<P.ConnectionPrepareRequest, "clientId">, cmdId: string) {
     const { turn, current } = await this.#requireCtx();
     if (!this.#h.connections) throw new Error("连接授权不可用。");
-    ACT.assertSafeMcpPrepare(input, input.connectionId ? this.#h.connections.getConnectionRecord(input.connectionId) : undefined);
-    await this.#ensurePage(current, "connections", `connection-page:${cmdId}`);
+    const existing = input.connectionId ? this.#h.connections.getConnectionRecord(input.connectionId) : undefined;
+    if (input.connectionId && !editableInformation(existing)) throw new Error("请在连接设置中编辑该连接。");
+    ACT.assertSafeMcpPrepare(input, existing);
+    const pageId = `connection-page:${cmdId}`;
+    // Profile and memory share a module. A memory intent also switches between those pages.
+    if ((input.category ?? existing?.category) === "information") {
+      await this.clientAction("navigate", { module: "identity", intent: "configure-memory" }, pageId);
+    } else await this.#ensurePage(current, "connections", pageId);
     return this.#h.connections.prepare({ ...input, clientId: turn.clientId });
   }
   async #existingAction(cmdId: string, fromMain = false) {

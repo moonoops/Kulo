@@ -1,24 +1,53 @@
 import { useRef, useState } from "react";
 import { Button, Chip, toast } from "@heroui/react";
 import {
-  deriveConnectedExternalClients, externalClientDisplayName,
-  type EnvNodeDescriptor, type ExternalClientConnection, type KuloSettingsView, type WorkspaceAgent,
+  deriveConnectedExternalClients, externalClientDisplayName, HUB_REMOTE_ENV_ID, isHubRemoteAgentBinding, isStableExternalAgentBinding,
+  type EnvNodeDescriptor, type ExternalAgentServiceTierInfo, type ExternalClientConnection, type KuloSettingsView, type WorkspaceAgent,
 } from "@kulo/protocol";
 import { useCollaboration } from "../collaboration/context";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
-import { useI18n } from "../../kulo-i18n";
+import { useI18n, type Translate } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { formatRedactedError, generateClientId } from "../../lib/async-hooks";
-import { externalEffortLabel, externalServiceTierLabel } from "./agent-preset-fields";
 import { ExternalAgentConnectModal } from "./external-agent-connect-card";
 import { ActionMenu, ExpandableRow } from "./model-selection-fields";
+import { distinctLabels } from "./option-labels";
+import { externalEffortLabel } from "./settings-helpers";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { externalClientFlags, externalClientStatusLabel, externalClientTargets } from "./worker-role-settings";
 
-export { externalClientDisplayName };
+const TIER_LABELS: Record<string, string> = {
+  fast: "Fast", ultrafast: "Ultra Fast", ultra_fast: "Ultra Fast", "ultra-fast": "Ultra Fast", flex: "Flex", priority: "Priority",
+};
+
+function externalServiceTierLabel(tier: string | ExternalAgentServiceTierInfo, t: Translate) {
+  const id = typeof tier === "string" ? tier : tier?.id;
+  if (!id || id === "auto" || id === "__client_default__") return t("客户端默认", "Client default");
+  const name = typeof tier === "string" ? undefined : tier.name?.trim();
+  if (name) return name;
+  const lower = id.toLowerCase();
+  return lower === "default" || lower === "standard" ? t("标准", "Standard") : (TIER_LABELS[lower] ?? id);
+}
+
+function externalClientTargets(clients: readonly ExternalClientConnection[], envs: readonly EnvNodeDescriptor[]) {
+  return distinctLabels(clients, c => {
+    const device = c.envId === HUB_REMOTE_ENV_ID ? "Hub Cloud" : envs.find(e => e.id === c.envId)?.name.trim() || c.envId;
+    return `${externalClientDisplayName(c)} @ ${device}`;
+  }, c => c.id);
+}
+
+function externalClientFlags(client: ExternalClientConnection, envs: readonly EnvNodeDescriptor[], t: Translate) {
+  const supported = isStableExternalAgentBinding(client);
+  const reserved = !supported && (client.kind === "dots" || client.kind === "muse");
+  const experimental = !supported && Boolean(client.experimental || client.kind === "grok-bot");
+  const verified = Boolean(client.verifiedAt);
+  const offline = !isHubRemoteAgentBinding(client) && envs.find(e => e.id === client.envId)?.online === false;
+  const label = reserved ? t("待支持", "Reserved") : offline ? t("设备离线", "Device offline")
+    : verified ? t("已连接", "Connected") : t("待验证", "Unverified");
+  return { reserved, experimental, verified, supported, offline, label };
+}
 
 type Member = Pick<WorkspaceAgent, "id" | "name" | "assistant">;
 const membersUsing = (members: readonly Member[], id: string) => members.filter(m => m.assistant?.mainBrain?.clientId === id);
@@ -43,7 +72,7 @@ export function ExternalClientsList({
   return (
     <SettingsList label={t("第三方 Agent", "Third-party Agents")}>
       {clients.map((c) => {
-        const bound = membersUsing(members, c.id), f = externalClientFlags(c, envs), title = targets.get(c.id)!;
+        const bound = membersUsing(members, c.id), f = externalClientFlags(c, envs, t), title = targets.get(c.id)!;
         const meta = [
           c.version || "",
           c.models.length ? t(`${c.models.length} 个模型`, `${c.models.length} models`) : "",
@@ -63,7 +92,7 @@ export function ExternalClientsList({
               <>
                 {f.experimental && <Chip size="sm" variant="soft" color="warning" className="shrink-0 whitespace-nowrap">{t("实验", "Experimental")}</Chip>}
                 <Chip size="sm" variant="soft" className="shrink-0 whitespace-nowrap" color={f.verified && !f.reserved && !f.experimental && !f.offline ? "success" : undefined}>
-                  {externalClientStatusLabel(f, t)}
+                  {f.label}
                 </Chip>
               </>
             }
@@ -110,7 +139,7 @@ export function ExternalClientsList({
                 <div className="flex flex-col gap-1">
                   {c.models.map((m) => {
                     const detail = [
-                      m.efforts?.length ? m.efforts.map((e) => externalEffortLabel(e, t)).join(" / ") : "",
+                      m.efforts?.map(externalEffortLabel).join(" / "),
                       m.serviceTiers?.length ? m.serviceTiers.map((x) => externalServiceTierLabel(x, t)).join(" / ") : "",
                     ].filter(Boolean).join(" · ");
                     return (
@@ -210,7 +239,7 @@ export function ExternalClientsModule({ connected = true, settings, envs = [], o
           />
         </SettingsSection>
       </div>
-      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} connected={connected} disabled={busy || !connected} envs={envs} existingClients={clients}
+      <ExternalAgentConnectModal open={connectOpen} clientId={connectClientId} expectedRevision={revision} connected={connected} disabled={busy || !connected} envs={envs} existingClients={clients}
         onClose={() => { setConnectOpen(false); requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true })); }}
         onConnected={(res) => onSettingsUpdated(res.settings)} />
       <AppModal

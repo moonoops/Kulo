@@ -4,6 +4,8 @@ import type { Conversation, ConversationId, JsonObject } from "@earendil-works/p
 import * as P from "@kulo/protocol";
 import { AmbientModelService } from "../ambient-model-service.js";
 import { AssistantCoordinator, AssistantEchoSuppressor, AssistantSorter } from "../assistant-engine.js";
+import { homeAssistantActionBinding, syncAssistantDeviceConnections } from "../assistant-device-connections.js";
+import { KuloHttpError } from "./errors.js";
 import { AssistantLedger } from "../assistant-ledger.js";
 import { AssistantProactiveWakeService, submitWakeOrContextOnly } from "../assistant-proactive.js";
 import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
@@ -16,8 +18,8 @@ import type { AcpMainBrainRelayDispatch, AcpMainBrainRelayTurnHandle } from "../
 import { CheckBackRuntime } from "../check-back-runtime.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { GoalConvergenceDoc } from "../goal-convergence.js";
-import type { KuloIdentityFiles } from "../identity-files.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
+import { LarkDeviceRouter } from "../connectors/lark-devices.js";
 import { LarkConnectorService } from "../connectors/lark-connector.js";
 import { SparkMailService } from "../connectors/spark-mail-service.js";
 import { bindHubHealthWatchBridge, createHubAppleHealthService } from "../health-wiring.js";
@@ -163,11 +165,20 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   });
 
   const sparkMail = new SparkMailService({
-    listOnlineEnvs: envs, callConnector: (envId, req, timeoutMs) => em.callConnector(envId, req, timeoutMs),
+    sessionFor: id => rt.deviceConnections.sessionFor(id),
+    listOnlineEnvs: envs, connections: () => cm.listDeviceConnections(), callConnector: (envId, req, timeoutMs, signal) => em.callConnector(envId, req, timeoutMs, signal),
     isEnabled: async () => Boolean((await snapAsst())?.spark?.enabled), redact: redactAsst,
   });
+  const larkConfig = async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] };
+  const devices = new LarkDeviceRouter({
+    list: () => cm.listDeviceConnections(), register: (input) => cm.registerDevice(input), config: larkConfig,
+    sessionFor: id => rt.deviceConnections.sessionFor(id),
+    localDeviceId: () => rt._isLoopbackPaused() ? undefined : em.localEnvId, name: (id) => em.getEnvDescriptor(id)?.name,
+    invoke: (id, request, timeout, signal) => em.callConnector(id, request, timeout, signal),
+    ingest: (id, suffix, events) => rt._ingestInternalAssistantEvents("lark-cli", events, suffix, id),
+  });
   const larkConnector = new LarkConnectorService({
-    persistedConfig: async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] },
+    devices, runner: devices.runner, persistedConfig: larkConfig,
     saveConfig: (next) => patchAsst((doc) => {
       const prev = doc.lark;
       const prevSet = new Set(prev?.selectedProfiles ?? []), nextSet = new Set(next.selectedProfiles);
@@ -191,9 +202,13 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
     }),
     cursorStore: assistantLedger.larkCursorStore(), redact: redactAsst,
-    onEvents: (prof, evs) => rt._ingestInternalAssistantEvents("lark-cli", evs, `lark:${prof}`),
+    onEvents: (prof, evs, epoch) => devices.ingest(prof, evs, epoch),
   });
   const appleHealth = createHubAppleHealthService(harness, {
+    onSourceChange: async ingested => {
+      if (ingested && cm.listDeviceConnections().some(c => c.driverId === "apple-health" && c.deviceId === ingested)) return;
+      await syncAssistantDeviceConnections(rt, "apple-health");
+    },
     revokePlans: async () => { await lazy.ongoingTasks().revoke({ source: "apple-health" }); },
     stateDir: config.stateDir, identityDir: config.identityDir,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
@@ -206,21 +221,27 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
   const haLanAudio = new HaLanAudioRelay();
   const homeAssistant = new HomeAssistantService({
     vault: cm.localVault, ledger: assistantLedger, stateDir: config.stateDir, lanAudioRelay: haLanAudio, redact: redactAsst,
+    rememberToken: token => cm.rememberSecrets([token]),
+    actionBinding: () => homeAssistantActionBinding(rt),
+    onStatusChanged: () => syncAssistantDeviceConnections(rt, "home-assistant"),
     persistedConfig: async () => {
       const raw = (await snapAsst())?.homeAssistant ?? { enabled: false };
-      return raw.enabled && raw.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)
+      return raw.enabled && raw.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused(raw.boundNodeId)
         ? { ...raw, enabled: false } : raw;
     },
     saveConfig: (next) => patchAsst((doc) => {
       const hc = _rt.clusterHostContext;
-      const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
       const prev = doc.homeAssistant;
-      if (Boolean(prev?.enabled) !== Boolean(next.enabled) || (prev?.baseUrl || undefined) !== (next.baseUrl || undefined)) {
+      const loopback = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl);
+      const paused = loopback && prev?.bindingId === next.bindingId && rt._isLoopbackPaused(prev?.boundNodeId);
+      if (paused && next.enabled) throw new KuloHttpError(409, "ha_token_required", "请在当前主机重新绑定 Home Assistant 令牌。");
+      const boundNodeId = paused ? prev?.boundNodeId : loopback && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
+      if (Boolean(prev?.enabled) !== Boolean(next.enabled) || prev?.baseUrl !== next.baseUrl || prev?.bindingId !== next.bindingId) {
         doc.providerEpochs ??= {};
         doc.providerEpochs["home-assistant"] = (doc.providerEpochs["home-assistant"] ?? 0) + 1;
       }
       doc.homeAssistant = compact({
-        enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
+        enabled: next.enabled, baseUrl: next.baseUrl || undefined, bindingId: next.bindingId, sentinel: next.sentinel, announce: next.announce, boundNodeId,
       }) as typeof doc.homeAssistant;
     }),
     onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(logErr("[Kulo HA ingest]")),
@@ -336,7 +357,7 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
       void homeAssistant.announce({ text, urgency: ev.urgency, critical: isCriticalSafetyAlert(ev), situationId: ev.situationId }).catch(() => {});
     },
     onMutedAppsChanged: (mutedApps) =>
-      void snapAsst().then((s) => em.setConnectorConfig({ driverId: "macos-notifications", enabled: Boolean(s?.enabled), mutedApps })).catch(() => {}),
+      void snapAsst().then((s) => em.setConnectorConfig(rt.deviceConnections.notificationConfig(Boolean(s?.enabled), mutedApps))).catch(logErr("[Kulo Notifications]")),
     executePendingAction: (action) => executeAssistantPendingAction(rt, action),
   });
   const assistantSorter = new AssistantSorter({
@@ -681,13 +702,16 @@ export function createHubAssistantAssembly(deps: HubAssistantWiringDeps): HubAss
     }
     if (base === "spark" || base === "spark-mail") {
       if (!isAssistantAppActive(asstSnap, "spark")) return false;
-      const list = envs();
-      return list.length === 0 || list.some((e) => e.online);
+      const sources = cm.listDeviceConnections().filter(c => c.driverId === "spark-mail");
+      if (!sources.length) return !envs().length; // Legacy ledger-only hosts do not run a device service.
+      const target = clean.slice(base.length + 1).trim();
+      const bound = sources.filter(c => !target || c.deviceId === target || c.id === target);
+      return (await Promise.all(bound.map(c => sparkMail.status({ envId: c.deviceId, force: true })))).some(s => s.available);
     }
     if (base === "home-assistant" || base === "ha") {
       if (!isAssistantAppActive(asstSnap, "home-assistant")) return false;
       const raw = asstSnap?.homeAssistant;
-      if (raw?.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)) {
+      if (raw?.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused(raw.boundNodeId)) {
         return false;
       }
       return true;

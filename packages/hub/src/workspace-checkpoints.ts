@@ -114,7 +114,7 @@ function verifyReply(p: P.ProjectRecord, res: Result) {
         typeof event.checkpointId !== "string" || !idPattern.test(event.checkpointId) ||
         event.workspaceEpoch !== res.workspaceEpoch || event.previousVerificationInvalidated !== true ||
         !Number.isSafeInteger(event.changedFiles) || event.changedFiles < 0))) {
-    error("checkpoint_receipt_invalid", "设备返回的检查点与项目不匹配。");
+    error("checkpoint_receipt_invalid", "设备返回的检查点与工作目录不匹配。");
   }
   return res;
 }
@@ -145,7 +145,7 @@ async function assertIdle(tx: Tx, p: P.ProjectRecord) {
   const active = Object.values(st.tickets).filter(t => t.envId === p.deviceId &&
     (t.projectId === p.id || t.directoryId === p.directoryId || t.workspaceDir === p.workspaceDir) &&
     (isTicketUnfinished(t) || t.cleanupPending || st.slots.holders.includes(t.id) || hasPendingWorkspaceApply(t)));
-  if (active.length) throw new ProjectError(409, "checkpoint_busy", "请先停止项目任务，等待设备完成清理。", {
+  if (active.length) throw new ProjectError(409, "checkpoint_busy", "请先停止该目录的任务，等待设备完成清理。", {
     activeTickets: active.map(t => t.id),
   });
 }
@@ -157,7 +157,7 @@ async function acceptReceipt(d: Services, project: P.ProjectRecord, result: Resu
     const doc = await tx.doc(KuloProjectsDoc), id = project.id;
     const p = doc.projects[id], intent = doc.checkpointRestores?.[id];
     if (!p || p.deletedAt != null || doc.bindings[id] || !sameGrant(p, project)) {
-      error("checkpoint_scope_changed", "项目授权已变化，请重新核对目录。");
+      error("checkpoint_scope_changed", "目录授权已变化，请重新核对目录。");
     }
     const previous = p.workspaceEpoch ?? 0;
     if (result.workspaceEpoch === previous) {

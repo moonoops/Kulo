@@ -181,12 +181,12 @@ function buildWorkspaceSection(ticket: Readonly<TicketRecord>, workspaceMode: Ex
     return `Execution Domain: android${effectiveReadOnly ? " (read-only observation)" : ""}${androidLine}`;
   }
   if (ticket.projectId) {
-    const projectLine = `Project: ${projectName ?? ticket.projectId} (project_id=${ticket.projectId})`;
+    const projectLine = `Working directory: ${projectName ?? ticket.projectId} (project_id=${ticket.projectId})`;
     const modeLine = effectiveReadOnly
       ? `Workspace Mode: read_only — inspect and analyze only, never modify project files. Start at the current project root with relative file paths. Prefer file tools. If execution is permitted, combine calculations in one read-only inline script without temporary files or system changes. Return findings inline in the final answer. Write notes or long reports only to ${notesPath}.`
       : workspaceMode === "staged"
         ? "Workspace Mode: staged clone — your current working directory is an isolated staged working copy. Edit and run checks strictly inside the current working directory; review and approval are required before applying the diff."
-        : `Workspace Mode: direct — bound directly to project directory (${ticket.workspaceDir}). Keep edits strictly within authorized scope.`;
+        : `Workspace Mode: direct — bound directly to the working directory (${ticket.workspaceDir}). Keep edits strictly within authorized scope.`;
     return `${projectLine}\n${modeLine}${androidLine}`;
   }
   return (effectiveReadOnly
@@ -218,7 +218,7 @@ function buildDeveloperInstructions(params: {
 }): string {
   const {
     ticket, bindingKind, instructions, workspaceMode, projectName, localEnvId,
-    memoryEnabled, memoryMode, hasConnections, taskTools, lightweight, enabledMcpTools,
+    memoryEnabled, hasConnections, taskTools, lightweight, enabledMcpTools,
   } = params;
   const effectiveReadOnly = workspaceMode === "read_only" || isEffectiveExternalReadOnly(ticket);
   const rolePrompt = instructions?.trim();
@@ -254,7 +254,7 @@ function buildDeveloperInstructions(params: {
     : [];
   const optionalTools = taskTools ? [
     ...(memoryEnabled && hasMcp("kulo_memory_recall") ? [
-      "- Shared Project Memory (read-only — `kulo_memory_recall`): query shared project history when needed; project memory is read-only—submit newly verified non-secret project findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`.",
+      "- Shared workspace memory (read-only — `kulo_memory_recall`): query authorized shared history when needed. Submit newly verified non-secret findings via `proposed_facts` in `kulo_task_report` instead of `kulo_memory_ingest`.",
     ] : []),
     ...(hasConnections && hasMcp("kulo_connections") ? ["- Authorized Connections (`kulo_connections`, `kulo_connection_use`): inspect and invoke connections authorized for this task without requesting raw credentials."] : []),
     ...(hostCaps.length ? [`- Host Capabilities (${hostCaps.join(", ")}): invoke these Kulo host tools when needed within authorized task scope.`] : []),

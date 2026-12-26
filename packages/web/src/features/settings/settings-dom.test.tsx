@@ -3,16 +3,14 @@ import { act } from "react";
 import * as P from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness, type MockHttpReply } from "../../../test/helpers/dom-harness";
-import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeSettings, mo } from "../../../test/helpers/fixtures";
+import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeSettings, makeTopic, mo } from "../../../test/helpers/fixtures";
 import { setLanguage } from "../../kulo-i18n";
 
 const dom = createDomHarness();
 const { click, expectImeEnterGuard, field, fill, find, mockHttp, mount, named, press, q, qa, submitForm, toggleInput, toggleSwitch, unmount } = dom;
 let AddDeviceModal: typeof import("./add-device-modal").AddDeviceModal;
-let AssistantAwarenessSection: typeof import("./assistant-awareness-section").AssistantAwarenessSection;
 let CredentialConfigModal: typeof import("./connection-followup").CredentialConfigModal;
 let IdentityModule: typeof import("./identity-module").IdentityModule;
-let kuloRest: typeof import("../../kulo-api").kuloRest;
 let MachinesModule: typeof import("./machines-module").MachinesModule;
 let MemorySettingsPanel: typeof import("./builtin-memory-section").MemorySettingsPanel;
 let MobilePairingPanel: typeof import("./mobile-pairing-panel").MobilePairingPanel;
@@ -22,10 +20,8 @@ let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSe
 beforeAll(async () => {
   await dom.setup();
   ({ AddDeviceModal } = await import("./add-device-modal"));
-  ({ AssistantAwarenessSection } = await import("./assistant-awareness-section"));
   ({ CredentialConfigModal } = await import("./connection-followup"));
   ({ IdentityModule } = await import("./identity-module"));
-  ({ kuloRest } = await import("../../kulo-api"));
   ({ MachinesModule } = await import("./machines-module"));
   ({ MemorySettingsPanel } = await import("./builtin-memory-section"));
   ({ MobilePairingPanel } = await import("./mobile-pairing-panel"));
@@ -106,8 +102,13 @@ function cmdInvite(url: string) {
   };
 }
 
+async function inspectDevice(d: P.InterconnectedDevice) {
+  const label = "查看" + d.name + "详情";
+  if (find(label, "button")) await click(label);
+  return named("设备详情", '[role="region"]');
+}
 async function openActions(d: P.InterconnectedDevice) {
-  await click(`${d.name}操作`, "button", named(d.name, '[role="listitem"]'));
+  await click(d.name + "操作", "button", await inspectDevice(d));
   return named(`${d.name}操作`, '[role="menu"]');
 }
 
@@ -233,12 +234,14 @@ describe("PublicAccessModal & device management DOM", () => {
     };
     mockHttp({ "GET /api/devices": devices([...cards, offline], { currentDeviceId: primary.id, canManageHub: false }) });
     await mount(<MachinesModule envs={[]} />);
-    cases.forEach(([, state, label, color], i) => {
-      const card = named(cards[i]!.name, '[role="listitem"]');
+    for (const [i, [, state, label, color]] of cases.entries()) {
+      const card = await inspectDevice(cards[i]!);
       expect(named(label, '[data-slot="chip"]', card).classList.contains(`chip--${color}`)).toBe(true);
       expect(card.textContent?.includes("请检查映射端口")).toBe(state === "unreachable");
-    });
-    eq(qa('[data-slot="chip"]', named(offline.name, '[role="listitem"]')).map((c) => c.textContent?.trim()), ["离线"]);
+    }
+    const offlineDetails = await inspectDevice(offline);
+    expect(offlineDetails.textContent).toContain("离线");
+    expect(qa('[data-slot="chip"]', offlineDetails)).toHaveLength(0);
     const offMenu = await openActions(offline);
     expect(offMenu.textContent).not.toContain("移除设备");
     await click("公网中继设置", '[role="menuitem"]', offMenu);
@@ -585,6 +588,28 @@ describe("external push channel settings DOM", () => {
 });
 
 describe("IdentityModule & MemorySettingsPanel DOM", () => {
+  it("keeps migrated chat choices scoped to the authorized folder and shows the current parent title", async () => {
+    const { MemoryHistoryRow } = await import("./memory-history-row");
+    const topics = [makeTopic({ id: "group", title: "新话题" }), makeTopic({
+      id: "item", title: "旧会话", projectId: "folderA", collaboration: { kind: "item", revision: 1, members: ["kulo"], parentId: "group" },
+    })];
+    const history = { revision: "v1", enabled: true, topics: [
+      { topicId: "item", title: "旧会话", archived: true, included: false, projectId: "folderA", projectName: "报价资料" },
+      { topicId: "other", title: "日常聊天", archived: false, included: true },
+    ] };
+    const requests = mockHttp({ "GET /api/builtin-memory/history": history, "POST /api/builtin-memory/history": history });
+    await mount(<MemoryHistoryRow disabled={false} topics={topics} />);
+    await click("选择旧对话");
+    hasBody("新话题 › 旧会话 · 目录 报价资料 · 已归档");
+    expect(dlg().textContent).not.toMatch(/项目|folderA/);
+    await click("全部");
+    await click("目录 报价资料", '[role="option"]');
+    expect(dlg().textContent).not.toContain("日常聊天");
+    await toggleInput(q('input[type="checkbox"]', dlg()));
+    await click("保存选择");
+    expect(requests.at(-1)?.body).toEqual({ revision: "v1", action: "select", topicIds: ["other", "item"] });
+  });
+
   it("mounts with pending initial requests and switches to long-term memory without update depth errors", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
     const settings = makeSettings();
@@ -605,37 +630,4 @@ describe("IdentityModule & MemorySettingsPanel DOM", () => {
     }
   });
 
-  it("keeps unpaired AssistantAwarenessSection switch and FDA settings button interactive when idle", async () => {
-    const cfgSpy = vi.spyOn(kuloRest, "configureAssistantNotifications").mockResolvedValue({
-      revision: 3, digestCount24h: 0, backgroundModel: { mode: "off", running: false, revision: 1 },
-      enabled: false, localHost: true, canManageHub: true, mutedApps: [], sources: [],
-    });
-    const permSpy = vi.spyOn(kuloRest, "openConnectionPermissionSettings").mockResolvedValue({ ok: true });
-    try {
-      await mount(
-        <AssistantAwarenessSection
-          connected
-          localEnvId="local"
-          assistant={{
-            revision: 2, digestCount24h: 0, backgroundModel: { mode: "off", running: false, revision: 1 },
-            enabled: true, localHost: true, canManageHub: true, mutedApps: [],
-            sources: [{ driverId: "macos-notifications", envId: "local", envName: "This Mac", platform: "darwin", enabled: true, mutedApps: [], permission: "full_disk_access_required" }],
-          }}
-        />,
-      );
-      const sw = named("启用 macOS 通知中心感知", 'input[role="switch"]') as HTMLInputElement;
-      const fdaBtn = named("打开系统设置", "button") as HTMLButtonElement;
-      expect(sw.disabled).toBe(false);
-      expect(fdaBtn.disabled).toBe(false);
-
-      await toggleInput(sw);
-      expect(cfgSpy).toHaveBeenCalledWith({ enabled: false });
-
-      await click("打开系统设置", "button");
-      expect(permSpy).toHaveBeenCalledWith("full-disk-access");
-    } finally {
-      cfgSpy.mockRestore();
-      permSpy.mockRestore();
-    }
-  });
 });

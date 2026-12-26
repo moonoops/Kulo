@@ -310,7 +310,7 @@ export class KuloUploadStore {
   }
   #buildRec(i: UploadMetaIn & { id: string; name: string; fileName: string; size: number; sha256: string }, meta: MediaMetadata): StoredUploadRecord {
     failUpload(i.ownerId === undefined || str240(i.ownerId), "无效的上传归属");
-    failUpload(i.sourceProjectId === undefined || str240(i.sourceProjectId), "无效的上传项目");
+    failUpload(i.sourceProjectId === undefined || str240(i.sourceProjectId), "上传文件的来源目录无效");
     validatePresentation(i, { kind: meta.kind, name: i.name, mimeType: meta.mimeType });
     const diag = i.presentation === "diagram";
     return {

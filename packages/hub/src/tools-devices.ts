@@ -157,7 +157,7 @@ export function createDeviceToolsExtension(host: () => DeviceAssistantHost) {
           const connectionId = args.connection_id.trim();
           return h.applyImmediateDeviceChange(`${api.callId}:inspect`, async (ctrl) => {
             const check = ctrl.inspectSshCredential?.(connectionId);
-            if (!check?.eligible || !check.connection) throw new Error(check?.reason ?? "请先在「授权凭据」中添加并验证该 SSH 凭据。");
+            if (!check?.eligible || !check.connection) throw new Error(check?.reason ?? "请先在「连接与凭据」中添加并验证该 SSH 凭据。");
             const t = check.connection, name = args.name?.trim() || t.name, rootDir = args.root_dir?.trim() || undefined;
             const ep = `${t.username ? `${t.username}@` : ""}${t.host ?? ""}:${t.port ?? 22}`;
             return {

@@ -8,7 +8,7 @@ import {
   CompactionEntry, Harness, LiveDoc, MemoryStorage, ToolResultEntry, UserEntry, createRegistry,
   type ConversationId, type ConversationView, type EntryId, type HookApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks,
 } from "@earendil-works/pi-durable";
-import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
+import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
 import {
   EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, createContextCompactionController,
   estimateActiveContextFromContextView, estimateContextFromWatchView,
@@ -64,7 +64,7 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
       trig(200_000, c200), c1m.keepRecentTokens, trig(1_048_576, c1m),
       clamp(1_048_576, { ...DEF, backgroundTokens: 0 }).backgroundTokens,
       clamp(200_000, { ...DEF, backgroundTokens: 70_000 }).backgroundTokens,
-    ], [110_169, 32_000, 160_000, 0, 70_000]);
+    ], [110_169, 192_000, 734_003, 0, 70_000]);
     expect(trig(1_048_576, clamp(1_048_576, { ...DEF, backgroundTokens: 400_000 }))).toBeGreaterThan(200_000);
 
     const mkM = (id: string, contextWindow: number, provider = "p") => ({ provider, id, contextWindow });
@@ -87,8 +87,8 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     eq([t32.softLimit, t32.blocking], [17_818, 24_576]);
     expect(t32.warnLimit).toBeGreaterThan(17_818);
     expect(t32.warnLimit).toBeLessThan(24_576);
-    mo(thresh(500_000), { softLimit: 150_000, keepRecentTokens: 32_000, warnLimit: HARD_CEIL });
-    mo(thresh(1_048_576), { softLimit: 160_000, keepRecentTokens: 32_000, warnLimit: HARD_CEIL });
+    mo(thresh(500_000), { softLimit: 350_000, keepRecentTokens: 100_000, warnLimit: 400_000 });
+    mo(thresh(1_048_576), { softLimit: 734_003, keepRecentTokens: 192_000, warnLimit: 838_861 });
 
     const chatPol = buildChatCompactionPolicy(
       DEF, [mkM("m-32k", 32_768), mkM("m-200k", 200_000), mkM("m-1m", 1_000_000)], { keepRecentTokens: CAND_KEEP },
@@ -570,7 +570,12 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     const mkView = (entries: unknown[]) => ({ entries, docs: { "pi.live": { run: undefined, compactions: [] } } }) as unknown as ConversationView;
     const u50 = { id: 50 as EntryId, kind: UserEntry.kind, model: [{ role: "user", content: "hi", timestamp: 1 }] };
     const idleV = mkView([u50]);
-    mo(mkG("gemini-1m", 1_048_576).projectLiveContext(idleV, 1), { softLimit: 160_000, warnLimit: 200_000 });
+    const large = mkG("gemini-1m", 1_048_576), limit = large.projectLiveContext(idleV, 1);
+    mo(limit, { softLimit: 734_003, warnLimit: 838_861 });
+    await large.maybeTriggerEarlyCompaction("root", 1, { ...limit, tokens: 225_000 }, idleV, ctx);
+    const noBackground = mkG("gemini-1m", 1_048_576, { ...DEF, backgroundTokens: 0 });
+    await noBackground.maybeTriggerEarlyCompaction("root", 1, { ...limit, tokens: 930_000 }, idleV, ctx);
+    expect(calls).toHaveLength(0);
 
     const guard = mkG("m1", 256_000, comp, { hardCeilingTokens: () => 200_000, now: () => nowMs });
     const tryEarly = (tokens: number) =>
@@ -590,7 +595,7 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     eq([guard.projectLiveContext(cmpV, 1).compactionError, guard.isEarlyCompactionCircuitOpen(1, 51, nowMs)], [undefined, false]);
   });
 
-  it("uses active UTF-8 bytes on idle, charges only the unmeasured suffix and suspends after ineffective installed heads", async () => {
+  it("does not summarize on byte pressure alone, charges only the unmeasured suffix and suspends after ineffective installed heads", async () => {
     const dir = useTempDir("kulo-guard-");
     const cfg = resolveHubConfig({ stateDir: dir, model: { defaultProvider: "p", defaultModel: "m" } });
     const user = (n: number) => ({ role: "user", content: "x".repeat(n), timestamp: 1 });
@@ -615,12 +620,17 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     await idle();
     expect(compact).not.toHaveBeenCalled();
     active[1] = tool(87_382);
-    expect((await idle())?.compacted).toBe(true);
+    await idle();
+    expect(compact).not.toHaveBeenCalled();
+    active[2] = user(500_000);
+    const underPressure = () => guard.maybeTriggerEarlyCompaction("root", 1,
+      { tokens: 170_000, window: 256_000, softLimit: 128_000, warnLimit: 192_000 }, watch, ctx);
+    expect((await underPressure())?.compacted).toBe(true);
     const select = (taskId: number, firstKept: number, blocking = false) => guard.admitCompaction(
       { reason: "threshold", entries: [{ id: 1 }], messages: [user(1000)], firstKept } as never,
       { taskId, conversationId: 1, snapshot: async () => ({ compactions: [{ taskId, blocking }] }) } as never, ctx);
     expect(await select(10, 3)).toBe(true);
-    await idle();
+    await underPressure();
     expect(compact).toHaveBeenCalledTimes(1);
     expect(await select(11, 3)).toBe(false);
     // Selecting a different prefix and receiving a summary do not mark it installed.
@@ -636,6 +646,7 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     guard.recordUsage(1, 8_000, usage as never);
     const aggregate = { ...usage, kuloAggregatedUsage: true, usage: { ...usage.usage, input: 80_000, totalTokens: 86_100 } };
     guard.recordUsage(1, 8_000, aggregate as never);
+    eq([guard.wireRatio(1, { provider: "p", id: "m" }), guard.wireRatio(1, { provider: "p", id: "other" })], [2, 1]);
     const measured = view([{ id: 8, kind: "pi.assistant", model: [usage] }, { id: 9, kind: "pi.assistant", model: [aggregate] },
       { id: 10, kind: UserEntry.kind, model: [user(350)] }]);
     mo(guard.projectLiveContext(measured, 1), { tokens: 16_300, source: "usage" });

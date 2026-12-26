@@ -8,7 +8,7 @@ import { ManagedModelControls } from "./orchestrator-model";
 import {
   MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, MAIN_BRAIN_SUPPORTED_KINDS,
   buildAntigravityMainBrainGroup, buildMainBrainProviderGroups, buildMainModelChangePatch,
-  buildMainProviderChangePatch, buildMainThinkingChangePatch, resolveActiveMainModelSelection,
+  buildMainProviderChangePatch, resolveActiveMainModelSelection,
   chatModelPicker, withMainBrainProviderGroup,
 } from "./main-brain-provider-options";
 import { canUseModelCredential, modelCredentialScope } from "./model-configuration-card";
@@ -79,6 +79,14 @@ describe("per-model native tools", () => {
     ssr(<aml.ModelNativeToolsFields model={value} api={api} disabled={disabled} officialSource={official} onUpdate={noop} />);
   const sw = (html: string) => html.match(/<input\b(?=[^>]*role="switch")[^>]*>/)?.[0] ?? "";
 
+  it("keeps the provider input limit independent of the selected window through catalog and draft edits", () => {
+    const row = { ...catalog, contextWindow: 1_000_000, maxInputTokens: 524_288 };
+    const draft = aml.modelConfigFromCatalog(row, "openai-responses");
+    eq(draft.maxInputTokens, 524_288);
+    const updated = sh.toProviderModelItem({ ...draft, contextWindow: 512_000 });
+    eq([updated.contextWindow, updated.maxInputTokens], [512_000, 524_288]);
+    eq(sh.toProviderModelItem({ id: row.id }, undefined, row).maxInputTokens, 524_288);
+  });
   it("gates native search by API/source, clones drafts, shows warning when saved", () => {
     for (const api of ["openai-responses", "azure-openai-responses", "openai-codex-responses", "anthropic-messages"]) {
       expect(aml.nativeSearchAvailable(api)).toBe(true);
@@ -199,7 +207,7 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     const clients = { a: app("a", "one"), b: app("b", "two"), invalid: { ...app("invalid", "none"), verifiedAt: 0 } };
     const envs = ["a", "b"].map(id => ({ id, name: "Mac" }));
     const brain: P.MainBrainConfig = { provider: "acp:hermes", modelId: "shared", thinkingLevel: "high", posture: "federated_os" };
-    const picker = (over: Partial<P.MainBrainConfig>) => chatModelPicker({ ...noApis, mainBrain: { ...brain, ...over } }, [], clients, envs);
+    const picker = (over: Partial<P.MainBrainConfig>) => chatModelPicker({ ...noApis, mainBrain: { ...brain, ...over } }, [], clients, envs, "member");
     const legacy = picker({});
     expect(legacy.selected).toBeUndefined();
     expect(legacy.changeThinking("low")).toBeNull();
@@ -207,7 +215,7 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     eq(legacy.groups.map(g => g.models.map(m => m.id)), [["shared", "one"], ["shared", "two"]]);
     expect(new Set(legacy.groups.map(g => g.label)).size).toBe(2);
     expect(legacy.groups.every(g => g.label.startsWith("Hermes Agent · Mac"))).toBe(true);
-    const aliased = chatModelPicker(noApis, [], { a: { ...clients.a, label: "工作账号" } }, envs);
+    const aliased = chatModelPicker(noApis, [], { a: { ...clients.a, label: "工作账号" } }, envs, "member");
     eq(aliased.groups.map(g => [g.providerId, g.label]), [["client:a", "工作账号 · Mac"]]);
     const pinned = picker({ clientId: "b" });
     eq(pinned.providerId, "client:b");
@@ -496,7 +504,7 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     expect(html.match(/<button\b[^>]*>取消并停止<\/button>/)?.[0] ?? "").not.toContain("disabled");
   });
 
-  it("supports all Main Brain kinds and zero-API-key onboarding", () => {
+  it("separates Kulo from external member clients and keeps legacy settings readable", () => {
     const clients: Record<string, P.ExternalClientConnection> = {
       "codex:local": { id: "codex:local", kind: "codex", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "codex-1", name: "Codex 1" }] },
       "claude-code:local": {
@@ -516,7 +524,7 @@ describe("configured model selection, catalog cache, modalities, legacy model co
       "acp:local:kimi": { id: "acp:local:kimi", kind: "acp", agentRef: "kimi", label: "Kimi", envId: "local", verifiedAt: 1, updatedAt: 1, models: [{ id: "kimi-k2", name: "Kimi K2" }] },
     };
 
-    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "pi", "acp", "codex"]);
+    eq([...MAIN_BRAIN_SUPPORTED_KINDS], ["antigravity", "pi"]);
     eq(MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, "acp:antigravity");
     eq(MAIN_BRAIN_ANTIGRAVITY_LABEL, "Antigravity");
     expect(buildAntigravityMainBrainGroup(clients)).toBeUndefined();
@@ -525,18 +533,21 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     });
 
     const groups = buildMainBrainProviderGroups(clients);
-    eq(groups.map((g) => g.providerId), ["acp:claude-code", "acp:dsh", "acp:hermes", "acp:openclaw", "acp:opencode", "acp:acp"]);
-    eq(groups.map((g) => g.label), ["Claude Code", "DeepSeek Harness", "Hermes Agent", "OpenClaw", "OpenCode", "自定义 ACP"]);
+    eq(groups, []);
+    const members = chatModelPicker(noApis, [], clients, [], "member");
+    eq(members.groups.map(g => g.providerId), ["client:claude-code:local", "client:hermes:local", "client:openclaw:local",
+      "client:dsh:local", "client:opencode:local", "client:acp:local:kimi"]);
+    expect(members.changeProvider("client:dsh:local")).toMatchObject({ mainBrain: { provider: "acp:dsh", clientId: "dsh:local" } });
 
     const withDisconnected = withMainBrainProviderGroup([], undefined, { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "high", posture: "federated_os" });
-    eq(withDisconnected, [{ providerId: "acp:hermes", label: "Hermes Agent", models: [] }]);
+    eq(withDisconnected, []);
 
     const keylessModel: P.PublicModelGatewayConfig = {
       ...noApis, defaultProvider: "", defaultModel: "", thinkingLevel: "off",
     };
     const allGroups = withMainBrainProviderGroup([], clients, keylessModel.mainBrain);
     const toHermes = buildMainProviderChangePatch(keylessModel, "acp:hermes", allGroups, clients);
-    eq(toHermes, { mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium" } });
+    eq(toHermes, null);
 
     const hermesActive: P.PublicModelGatewayConfig = {
       ...keylessModel, mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", posture: "federated_os" },
@@ -544,15 +555,13 @@ describe("configured model selection, catalog cache, modalities, legacy model co
     eq(resolveActiveMainModelSelection(hermesActive), {
       providerId: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", isMainBrain: true,
     });
-    eq(buildMainThinkingChangePatch(hermesActive, "high"), {
-      mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "high", posture: "federated_os" },
-    });
-    eq(buildMainModelChangePatch(hermesActive, "hermes-4", allGroups), {
-      mainBrain: { provider: "acp:hermes", modelId: "hermes-4", thinkingLevel: "medium", posture: "federated_os" },
-    });
-
-    has(renderSel(allGroups, "acp:hermes", "hermes-4", "settings"), [
-      "Hermes Agent", 'value="Hermes 4"', 'title="hermes-4"', "Claude Code", "DeepSeek Harness", "OpenClaw", "OpenCode", "自定义 ACP",
+    const legacy = chatModelPicker(hermesActive, [], clients);
+    eq(legacy.missing, "请重新选择模型");
+    eq(legacy.changeProvider("client:hermes:local"), null);
+    eq(legacy.changeThinking("high"), null);
+    eq(buildMainModelChangePatch(hermesActive, "hermes-4", allGroups), null);
+    has(renderSel(members.groups, "client:hermes:local", "hermes-4", "settings"), [
+      "Hermes Agent", 'value="Hermes 4"', 'title="hermes-4"', "Claude Code", "DeepSeek Harness", "OpenClaw", "OpenCode", "Kimi",
     ], ["Antigravity", "Codex"]);
 
     const keylessSettings = makeSettings({

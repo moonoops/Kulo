@@ -12,7 +12,7 @@ export function HandoffStage({ ticket, deviceName }: { ticket: TicketRecord; dev
   const h = ticket.handoff;
   if (!h) return null;
   const evidence = h.evidence === "reviewed" ? t("负责人已复核", "Reviewed by owner")
-    : h.evidence === "reported" ? t("执行者已报告，待复核", "Reported by worker, awaiting review")
+    : h.evidence === "reported" ? t("执行者已报告，待复核", "Agent report awaiting review")
     : t("尚未验证", "Unverified");
   const detail = [
     h.stage === "running" ? undefined : h.confirmedModelId || h.executor,
@@ -25,8 +25,8 @@ export function HandoffStage({ ticket, deviceName }: { ticket: TicketRecord; dev
 }
 
 /** The parent unmounts the review when the generation, permission or connection changes. */
-export function StagedReview({ ticket, project, device, blocked, refresh }: {
-  ticket: TicketRecord; project: string; device: string; blocked: boolean; refresh?: () => void;
+export function StagedReview({ ticket, device, blocked, refresh }: {
+  ticket: TicketRecord; device: string; blocked: boolean; refresh?: () => void;
 }) {
   const { t } = useI18n();
   const [diff, setDiff] = useState<StagedWorkspaceDiffDetail>();
@@ -74,7 +74,7 @@ export function StagedReview({ ticket, project, device, blocked, refresh }: {
       refresh?.();
     }
   };
-  if (done) return <p role="status">{t("已应用到项目", "Applied to project")}</p>;
+  if (done) return <p role="status">{t("已应用到原目录", "Applied to the original folder")}</p>;
   const risky = [...new Set([...(diff?.sensitivePaths ?? []), ...(diff?.autoExecPaths ?? [])])];
   const count = diff && diff.added.length + diff.modified.length + diff.deleted.length + (diff.emptyDirsAdded?.length ?? 0) + (diff.emptyDirsDeleted?.length ?? 0);
   return <section className="flex min-w-0 flex-col gap-3" aria-label={t("暂存改动", "Staged changes")}>
@@ -92,11 +92,11 @@ export function StagedReview({ ticket, project, device, blocked, refresh }: {
       {diff.truncated && <p role="status" className="text-sm text-warning">{t("仅显示部分差异。应用将包含全部改动。", "Preview truncated. Applying includes all changes.")}</p>}
       {diff.conflictFiles.length > 0 ? <p className="break-words text-sm text-warning" role="alert">{t("存在冲突，未应用", "Conflicts, not applied")} · {diff.conflictFiles.join(", ")}</p>
         : !diff.digest ? <p role="status">{t("请先升级执行设备以核对文件版本。", "Update the execution device to verify file versions.")}</p>
-        : diff.hasChanges && canApply && <Button className="self-start" size="sm" isDisabled={blocked || !!pending} onPress={() => setConfirm(true)}>{t("应用到项目", "Apply to project")}</Button>}
+        : diff.hasChanges && canApply && <Button className="self-start" size="sm" isDisabled={blocked || !!pending} onPress={() => setConfirm(true)}>{t("应用到原目录", "Apply to original folder")}</Button>}
       <ConfirmDialog open={confirm} isKeyboardDismissDisabled={false} title={t("应用全部改动？", "Apply all changes?")}
         description={<div className="flex flex-col gap-2 break-words">
-          <p>{device} · {project}</p>
-          <p>{t("将直接修改项目目录，共 " + count + " 项。不会发布或外发。", "This writes " + count + " changes to the project. Nothing will be published or sent.")}</p>
+          <p className="[overflow-wrap:anywhere]">{device} · <bdi>{ticket.workspaceDir}</bdi></p>
+          <p>{t("将向原目录写入 " + count + " 项改动。不会发布或外发。", "This writes " + count + " changes to the original folder. Nothing will be published or sent.")}</p>
           {diff.deleted.length > 0 && <p>{t("删除", "Deletions")} · {diff.deleted.join(", ")}</p>}
           {risky.length > 0 && <p className="text-warning">{t("包含敏感或可执行文件", "Includes sensitive or executable paths")} · {risky.join(", ")}</p>}
         </div>}

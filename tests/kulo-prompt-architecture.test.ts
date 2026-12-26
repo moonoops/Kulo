@@ -122,7 +122,9 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
         && r.messages[0].content.startsWith("You are a context summarization assistant.");
     let longReply = false;
     const f = await promptHub({
-      enableLocalEnv: true, scripted: { models: [{ id: "test", contextWindow: 8_000 }] },
+      // Both bilingual system prompts and tools must fit before testing compaction.
+      enableLocalEnv: true, scripted: { models: [{ id: "test", contextWindow: 16_384, maxTokens: 2_048 }] },
+      config: { model: { compaction: { enabled: true, reserveTokens: 2_048, keepRecentTokens: 2_048, backgroundTokens: 4_096 } } },
       reply: (req) => (isComp(req)
         ? textTurn("## Goal\nTest\n## Next Steps\n1. Continue")
         : textTurn(longReply ? "Ack " + "detail ".repeat(400) : "Hello!")),
@@ -171,14 +173,26 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       ["/api/personality/identity/preset?lang=en", TPL_EN["identity-agreement.md"]],
     ] as const) eq((await api.get<{ content: string }>(rt)).data.content, exp);
 
+    const cv = f.hub.rootConversation;
+    const key = (await cv.agent(ctx)).model!;
+    const setTail = (keepRecentTokens: number) => cv.configure({ compaction: { modelOverrides: {
+      [key.provider + "/" + key.modelId]: { keepRecentTokens },
+    } } }, ctx);
+    await setTail(1);
     for (const [language, msg, idHdr, langHint, roleTxt] of [
       ["zh-CN", "你好", "# 身份约定", "defaulting to Chinese", "侦察员"],
       ["en", "Hello", "# Identity Agreement", "defaulting to English", "Scout"],
     ] as const) {
       const pres = f.hub.getSettingsView().blocks.presentation;
       await f.hub.updateSettingsBlock("presentation", pres.revision, { ...pres.value, language });
-      await sendAndWait(f.hub, msg);
-      const s = secsOf(f.reqs.at(-1)!);
+      // Explicitly install a new baseline instead of depending on the old
+      // undersized fixture to force compaction on each language switch.
+      await cv.waitForIdle(ctx);
+      const task = await f.hub.harness.waitForTask(await cv.compact(undefined, ctx), ctx);
+      if (task.state.outcome.status !== "completed" || !task.state.outcome.result.submissionId) throw new Error("missing summary");
+      await (await f.hub.harness.submission(task.state.outcome.result.submissionId, ctx))!.wait(ctx);
+      expect((await sendAndWait(f.hub, msg)).status).toBe("done");
+      const s = secsOf(f.reqs.findLast(r => !!secsOf(r).kulo_orchestrator)!);
       has(s.kulo_identity, [idHdr]);
       has(s.kulo_orchestrator, [langHint]);
       has(s.kulo_orchestrator, ["internal thinking/reasoning"]);
@@ -188,6 +202,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       has(s.kulo_orchestrator, ["kulo_publish_asset", "published", "assignment_versions"]);
       has(s.kulo_memory, ["kulo_history_search", "kulo_history_read", "kulo_memory_recall"]);
     }
+    await setTail(2_048);
     const customDoc = "# Custom Identity\nKeep my own exact wording.\n";
     await f.hub.identityFiles.save({
       file: "identity-agreement.md", expected: zhId.data.version, content: customDoc, summary: "Save", dualSignConfirmed: true,
@@ -214,7 +229,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     longReply = true;
     await sendAndWait(f.hub, "After TTS");
     expect((await f.hub.rootConversation.agent(ctx)).deferred.map((t) => t.name)).toContain("kulo_synthesize_speech");
-    for (let i = 0; i < 10; i++) await sendAndWait(f.hub, `T${i} ${"context ".repeat(600)}`);
+    for (let i = 0; i < 10; i++) expect((await sendAndWait(f.hub, `T${i} ${"context ".repeat(600)}`)).status).toBe("done");
     const taskId = await f.hub.rootConversation.compact(undefined, ctx);
     eq((await f.hub.harness.waitForTask(taskId, ctx)).state.outcome.status, "completed");
     const compReq = f.reqs.find(isComp);
@@ -283,7 +298,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       promptCapabilities: { image: true },
     });
     expect(projCaps.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_task_context", "kulo_task_report", "kulo_memory_recall", "kulo_child_task", "kulo_connections"]));
-    eq([projCaps.suppressedReasons.kulo_memory_ingest, projCaps.suppressedReasons.kulo_present], ["tier2_readonly", "worker_with_vision"]);
+    eq([projCaps.suppressedReasons.kulo_memory_ingest, projCaps.suppressedReasons.kulo_present], ["tier2_readonly", "main_only"]);
     noTools(projCaps.enabledMcpTools, ["kulo_agents", "kulo_request_collaboration", "kulo_collab_call", "kulo_dispatch", "kulo_desktop", "kulo_android", "kulo_memory_ingest"]);
 
     const ephReadOnlyCaps = arbitrateCapabilities({
@@ -458,7 +473,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     for (const [conversationId, want, omit] of [
       [1, ["T-A", "T-P1"], ["kulo_board"]], [50, ["T-A", "T-P1"], []], [10, ["T-A"], ["T-P1"]],
       [11, ["No active or recent tickets in scope."], ["T-A", "T-P1"]], [20, ["T-P1"], ["T-A"]],
-      [30, ["project linked to this conversation is unavailable"], ["T-A", "T-P1"]],
+      [30, ["directory linked to this conversation is unavailable"], ["T-A", "T-P1"]],
     ] as Array<[number, string[], string[]]>) {
       const c = buildRecentWorkSnapshot({ state: state as never, projects: projects as never, settings: settings as never, conversationId }).content;
       has(c, want);

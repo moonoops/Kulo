@@ -15,7 +15,7 @@ import {
 } from "../capability-kernel.js";
 import type { AppleHealthService } from "../connectors/apple-health-service.js";
 import type { AppleHealthQueryAction } from "../connectors/apple-health-store.js";
-import { assertExternalAgentScope } from "../external-agent-tools.js";
+import { assertExternalAgentScope, type ExternalAgentToolScope } from "../external-agent-tools.js";
 import { isSafeMemoryText } from "../memory-helpers.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
 import type { HubConnectionsBridge } from "../hub-connections-bridge.js";
@@ -35,6 +35,7 @@ import { computerUseSessionId } from "../tools-computer-use.js";
 import { UiCardError, type KuloUiCards } from "../ui-cards.js";
 import { UploadError, type KuloUploadStore } from "../uploads.js";
 import { ticketReviewScope, type TicketReviewScope } from "../ticket-review.js";
+import { androidTargetsOf } from "../ticket-dispatch.js";
 import { assertMediaSourcePolicy, canUseUploadSource, snapshotUploadScope } from "../upload-access.js";
 import type { KuloVoiceService } from "../voice-service.js";
 import { isWorkerProjectGrantCurrent } from "../worker-project-scope.js";
@@ -75,7 +76,7 @@ export interface HubCapabilityAssembly {
   resolveExternalWorkerMcpTools(ticket: Readonly<P.TicketRecord>): string[];
   isExternalWorkerToolAllowed(ticket: Readonly<P.TicketRecord>, toolName: P.ExternalAgentMcpToolName): boolean;
   getSkillBundlePathsForAgent(kind: P.ExternalAgentKind): Promise<string[]>;
-  getCapabilityFlags(): { browserPoolEnabled: boolean; desktopEnabled: boolean; androidAvailable: boolean };
+  getCapabilityFlags(ticket?: Readonly<P.TicketRecord>): { browserPoolEnabled: boolean; desktopEnabled: boolean; androidAvailable: boolean };
   commitProposedFacts(
     ticket: Readonly<P.TicketRecord>, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context,
   ): Promise<void>;
@@ -180,7 +181,7 @@ function capCtxFromMain(src: MainBrainCapabilitySource): CapabilityCallContext {
 }
 
 function capCtxFromWorker(
-  s: { envId: string; runId: string; taskId: string; runEpoch: number },
+  s: ExternalAgentToolScope,
   t: Readonly<P.TicketRecord> | undefined,
 ): CapabilityCallContext {
   return compact({
@@ -188,7 +189,8 @@ function capCtxFromWorker(
     workerConversationId: t?.workerConversationId, topicId: t?.originTopicId, ticketId: s.taskId, taskId: s.taskId,
     runId: s.runId, runEpoch: s.runEpoch, envId: t?.inheritedBrowserSession?.envId ?? s.envId, projectId: t?.projectId,
     readOnly: t ? P.isEffectiveExternalReadOnly(t) : true, ownerId: `ticket:${s.taskId}`, audience: "worker" as const,
-    androidDeviceIds: t?.androidDeviceIds, browserSessionId: t?.inheritedBrowserSession?.sessionId,
+    androidDeviceIds: t ? androidTargetsOf(t) : [], browserSessionId: t?.inheritedBrowserSession?.sessionId,
+    callId: s.callId, androidCalls: s.androidCalls,
   });
 }
 
@@ -273,11 +275,11 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     if (ctx.scope === "main") return;
     return async () => {
       const { ticketId, runId, runEpoch, envId, projectId } = ctx;
-      if (!ticketId || !runId || !runEpoch || !envId || !projectId) return forbid("缺少项目任务身份。");
+      if (!ticketId || !runId || !runEpoch || !envId || !projectId) return forbid("缺少关联目录或任务信息。");
       await d.harness.commit(async (tx) => {
         const ticket = assertExternalAgentScope({ taskId: ticketId, runId, runEpoch, envId }, (await tx.doc(KuloStateDoc)).tickets);
         if (ticket.projectId !== projectId || (write && P.isEffectiveExternalReadOnly(ticket))
-          || !(await isWorkerProjectGrantCurrent(tx, ticket))) return forbid("项目或任务授权已变更。");
+          || !(await isWorkerProjectGrantCurrent(tx, ticket))) return forbid("目录或任务授权已变更。");
       }, BACKGROUND_CONTEXT);
     };
   };
@@ -303,14 +305,20 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     return pool;
   };
 
-  const listOnlineAndroids = () => d.envManager.listEnvs()
-    .filter((e) => P.hasAndroidNativeCapability(e) && e.online && e.android?.enabled !== false && !e.android?.paused)
+  const listOnlineAndroids = (allowPaused = false) => d.envManager.listEnvs()
+    .filter((e) => P.hasAndroidNativeCapability(e) && e.online && (allowPaused || (e.android?.enabled !== false && !e.android?.paused)))
     .map((e) => e.id);
 
-  const assertAndroidActive = async (ctx: CapabilityCallContext) => {
+  const assertAndroidActive = async (ctx: CapabilityCallContext, deviceId: string, allowPaused = false) => {
+    await ctx.assertScope?.();
+    if (!listOnlineAndroids(allowPaused).includes(deviceId)) {
+      throw new CapabilityKernelError("android_grant_denied", "目标手机已离线、暂停或未启用，请检查手机状态。");
+    }
     if (!ctx.ticketId || ctx.runEpoch === undefined) return;
     const t = (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ctx.ticketId];
-    if (!t || t.status !== "running" || t.runEpoch !== ctx.runEpoch) {
+    if (!t || t.status !== "running" || t.waiting || t.runEpoch !== ctx.runEpoch || t.externalExecution?.runId !== ctx.runId ||
+        t.workerConversationId !== ctx.workerConversationId || !androidTargetsOf(t).includes(deviceId) ||
+        (P.isEffectiveExternalReadOnly(t) && !ctx.readOnly)) {
       throw new Error("Android 操作对应的任务执行资格已失效。");
     }
   };
@@ -444,6 +452,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     },
     android: {
       hubId: d.getAndroidHubId,
+      assertActive: assertAndroidActive,
       execute: (deviceId, req, sig) => d.envManager.requestAndroid(deviceId, req, sig),
       listDevices: (ctx) => {
         const allowed = ctx.androidDeviceIds !== undefined ? new Set(ctx.androidDeviceIds) : undefined;
@@ -451,26 +460,26 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
           .filter((e) => P.hasAndroidNativeCapability(e) && (!allowed || allowed.has(e.id)))
           .map((e) => ({ id: e.id, name: e.name, online: e.online, paused: Boolean(e.android?.paused), grants: e.android?.grants ?? [] }));
       },
-      grantedDeviceIds: (ctx) => ctx.androidDeviceIds ?? listOnlineAndroids(),
+      grantedDeviceIds: (_ctx, allowPaused) => listOnlineAndroids(allowPaused),
       resolveInput: ({ ctx, deviceId }, action, args) => {
         if (!d.mediaDelivery) throw new Error("音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
         return resolveValidatedAndroidInput(
           { uploads: d.uploads, mediaSource: (cid) => d.mediaDelivery!.mediaSource(cid), validateMediaInput: (id, src) => d.mediaDelivery!.validateMediaInput(id, src) },
           {
             ticketId: ctx.ticketId, conversationId: ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0),
-            runEpoch: ctx.runEpoch, deviceId, assertActive: () => assertAndroidActive(ctx),
+            runEpoch: ctx.runEpoch, deviceId, assertActive: () => assertAndroidActive(ctx, deviceId),
           },
           action, args,
         );
       },
-      resolveAssets: async ({ ctx, deviceId, stageForUser }, res) => {
+      resolveAssets: async ({ ctx, deviceId, stageForUser, allowPaused }, res) => {
         if (ctx.ticketId && ctx.runEpoch !== undefined && d.mediaDelivery) {
           const resolved = await resolveAndroidToolAssets(
             { uploads: d.uploads, snapshotState: () => d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), stageWorkerArtifact: (att, src, callId) => d.mediaDelivery!.stageWorkerArtifact(att, src, callId) },
             {
               ticketId: ctx.ticketId, conversationId: ctx.workerConversationId ?? ctx.conversationId ?? 0,
               runEpoch: ctx.runEpoch, deviceIds: ctx.androidDeviceIds ?? [], readOnly: Boolean(ctx.readOnly),
-              deviceId, supportsImages: false, stageForUser, assertActive: () => assertAndroidActive(ctx),
+              deviceId, supportsImages: false, stageForUser, assertActive: () => assertAndroidActive(ctx, deviceId, allowPaused),
             },
             res,
           );
@@ -650,7 +659,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
   const mainBrainCapabilities: MainBrainCapabilitiesDeps = {
     browser: (src, args) => capKernel.browser(capCtxFromMain(src), args),
     desktop: (src, args) => capKernel.desktop(capCtxFromMain(src), args),
-    android: (src, args) => capKernel.android(capCtxFromMain(src), args),
+    android: (src, args) => capKernel.android({ ...capCtxFromMain(src), androidCalls: src.androidCalls, assertScope: src.assertScope }, args),
     skill: (src, args) => capKernel.skill(capCtxFromMain(src), args),
     web: (src, args) => capKernel.web(capCtxFromMain(src), args),
     present: (src, args) => {
@@ -729,16 +738,19 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
     },
   };
 
-  const getCapabilityFlags = () => ({
+  const getCapabilityFlags = (ticket?: Readonly<P.TicketRecord>) => ({
     browserPoolEnabled: d.computer.settings.browserEnabled,
     desktopEnabled: d.computer.settings.desktopEnabled,
-    androidAvailable: listOnlineAndroids().length > 0,
+    androidAvailable: ticket ? androidTargetsOf(ticket).length > 0 : listOnlineAndroids().length > 0,
   });
 
   const externalWorkerCapabilities: ExternalCapabilityRuntime = {
     browser: async (s, args) => capKernel.browser(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
     desktop: async (s, args) => capKernel.desktop(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
-    android: async (s, args) => capKernel.android(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
+    android: async (s, args) => {
+      const ticket = assertExternalAgentScope(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets);
+      return capKernel.android({ ...capCtxFromWorker(s, ticket), envId: s.envId }, args);
+    },
     skill: async (s, args) => capKernel.skill(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
     web: async (s, args) => capKernel.web(capCtxFromWorker(s, (await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[s.taskId]), args),
     livingSummary: async (s, args) => {
@@ -773,7 +785,7 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
         ?? Object.values(clients).find((c) => c.kind === binding.kind && c.envId === binding.envId)
       : undefined;
     const hints = matchedClient?.capabilityHints ?? DEFAULT_HINTS_BY_KIND[kind];
-    const flags = getCapabilityFlags();
+    const flags = getCapabilityFlags(ticket);
     const isAndroidDomain = ticket.executionDomain === "android";
     const enabled = arbitrateCapabilities({
       kind, posture: P.mainBrainPostureForKind(kind),
@@ -783,9 +795,9 @@ export function createHubCapabilityAssembly(d: HubCapabilityAssemblyDeps): HubCa
       promptCapabilities: hints?.imageInput === false ? { image: false } : { image: true },
       host: {
         browserEnabled: !isAndroidDomain && flags.browserPoolEnabled, desktopEnabled: !isAndroidDomain && flags.desktopEnabled,
-        androidOnline: Boolean(ticket.androidDeviceIds?.length || flags.androidAvailable),
+        androidOnline: flags.androidAvailable,
         memoryEnabled: !ticket.memberExecution && d.memoryRuntime.builtinMemory.isSharedEffectiveActive(),
-        hasConnections: Boolean(ticket.connectionIds?.length),
+        hasConnections: !!ticket.connectionIds?.length && d.connectionsBridge.hasTicketConnections(ticket),
         allowCollab: !ticket.memberExecution && !!Object.keys(ticket.externalExecution?.children ?? {}).length, hasSkills: true,
       },
     }).enabledMcpTools;

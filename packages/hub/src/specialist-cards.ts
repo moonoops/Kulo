@@ -14,7 +14,7 @@ import { UiCardsDoc, type KuloUiCards } from "./ui-cards.js";
 export type Decision =
   | { kind: "background"; offer: NonNullable<ReturnType<typeof backgroundOffer>> }
   | { kind: "evolver"; id: string; revision: number }
-  | { kind: "create"; plan: P.ApprovedRecurringPlan; grants: string[]; account?: string }
+  | { kind: "create"; plan: P.ApprovedRecurringPlan; grants: string[]; account?: string; handoffGrant?: string }
   | { kind: "change"; change: P.OngoingTaskActionInput; origin: string; caller: string }
   | { kind: "pause"; changes: { id: string; version: string }[]; until: number; origin: string; caller: string }
   | { kind: "feedback"; sourceEntryId: number; memberId: string; text: string; topicId: string; revision: number };

@@ -35,7 +35,7 @@ describe("Third-party Personal Agents UI", () => {
     expect(emptyHtml).toContain("第三方 Agent");
     expect(emptyHtml).toContain("连接");
     expect(emptyHtml).toContain("尚未连接第三方 Agent");
-    expect(emptyHtml).toContain("高级网络选项");
+    expect(emptyHtml).not.toContain("高级网络选项");
     expect(emptyHtml).not.toContain("kulo-personal-bot-grid");
 
     expect(PERSONAL_BOT_CATALOG.map((item) => item.name)).toEqual(["GPT Dots", "Meta Muse", "Grok Bot", "Gemini Agent"]);
@@ -62,9 +62,10 @@ describe("Third-party Personal Agents UI", () => {
         ])}
       />,
     );
-    for (const label of ["管理 Spark 晨报助手", "已连接", "Gemini Agent", "每天 8 点同步 Gmail 摘要", "高级网络选项"]) {
+    for (const label of ["管理 Spark 晨报助手", "已连接", "Gemini Agent", "每天 8 点同步 Gmail 摘要"]) {
       expect(listHtml).toContain(label);
     }
+    expect(listHtml).not.toContain("高级网络选项");
     expect(listHtml).not.toContain("kulo-personal-bot-grid");
     expect(listHtml).not.toContain("再添一个");
   });

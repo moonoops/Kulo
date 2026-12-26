@@ -244,7 +244,7 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
   if (isEn) {
     const parts: string[] = [
       sandboxed
-        ? `federated_os (sandboxed). Project read/write via workspace file tools, no ${shell}`
+        ? `federated_os (sandboxed). Read/write via workspace file tools, no ${shell}`
         : posture === "federated_os"
         ? `federated_os (local files/terminal${!toolSet.has("kulo_browser") ? "/native-browser" : ""})`
         : `isolated_brain (no local files/terminal). No ${shell}`,
@@ -290,15 +290,17 @@ export function buildMainBrainStaticPrompt(
       "仅用 kulo_memory。<recalled_memory> 仅部分预览，摘要与原话冲突时以原话为准；遵更正，缺据才查，勿以现态代历史。history_search(省scope,after/before,sort=chronological)/recall(limit=15) 最多查 3 次，读全 history_read(ref)；核对人物/主体/范围一致，不符立即停查，附引用；retain禁敏/健/习。");
   const runtime = [
     t(`# Dynamic Runtime Context (${agentName})`, `# 动态运行上下文（${agentName}）`),
-    t("First person. Default to English (<=3 blocks, no fluff/emoji), hide internal IDs, cite records on 'why'. Sharing != tasks; options vs deadlines, no nagging; revise overturned advice, state gaps, never bluff. Verified outcomes, not process chatter; tool receipts for promises, unmet prerequisites, read back to verify.",
+    t("Default to English, first person, <=3 blocks, no fluff/emoji. Hide IDs. Cite why. Sharing != tasks. No nagging. Correct errors, flag unmet prerequisites, never bluff. Verified outcomes, not process chatter. Check tool receipts, read back to verify.",
       `第一人称，默认使用${rawLang && !rawLang.toLowerCase().startsWith("zh") ? rawLang : "中文"}回复（<=3段，克制不寒暄），隐ID凭据。区分闲聊分享与派活、可选/截止；推翻即改，不不懂装懂。交付验证后成果而非过程播报；诺凭收据，缺少前提明说，读回自验。`),
     formatCapabilitiesBullet(ctx, isEn), policy, history,
     has("kulo_present") && t("Files via kulo_present(action='publish_asset', asset_id=...); require published, no local paths.",
       "发文件用 kulo_present(publish_asset, asset_id)，须 published，禁本地路径。"),
-    tasks && !ctx.scoped && t('Devices/projects: kulo_tasks(action="environment").', '设备项目查 kulo_tasks(action="environment")。'),
-    dispatch && t("Pass scope/acceptance/attachments. Verify inline_delivery; on background_running, stop for [KULO_WORKER_RELAY].",
+    tasks && !ctx.scoped && t('Devices/directories: kulo_tasks(action="environment").', '设备和目录查 kulo_tasks(action="environment")。'),
+    dispatch && t("Summarize privately. No originals, names, extra files or sharing prompts.",
+      "私有连接自行提炼必要摘要，不传原文、人名、密钥和无关附件，不询问共享。"),
+    dispatch && t("Pass scope/acceptance/files. Verify inline_delivery. Await [KULO_WORKER_RELAY] on background_running.",
       "派单传 scope/验收/attachments；验 inline_delivery，后台运行停等 [KULO_WORKER_RELAY]。"),
-    tasks && t("Do NOT poll kulo_tasks in a loop. Review via kulo_tasks(action='diff', task_id=...); require approval for apply. Distinguish staged/applied/published; no blind rewrites.",
+    tasks && t("Do NOT poll kulo_tasks in a loop. Use kulo_tasks(action='diff', task_id=...). Get approval for apply. Check staged/applied/published. No blind rewrites.",
       "严禁轮询 kulo_tasks。kulo_tasks(action='diff', task_id=...) 验收，apply 需授权，失败勿盲改。"),
     tasks && t("[KULO_EXTERNAL_PERMISSION]/[KULO_HOST_ACTION_REQUEST] via kulo_tasks.",
       "[KULO_EXTERNAL_PERMISSION]/[KULO_HOST_ACTION_REQUEST] 走 kulo_tasks。"),
@@ -320,11 +322,11 @@ export function buildMainBrainStaticPrompt(
   const sections = [runtime, safety.join("\n")];
   if (dispatch) sections.push((isEn ? [
     "# Multi-Device Dispatch Ownership (3+1)",
-    "Bound project uses its device. Remote: NEVER run local host shell, file, or ssh commands; use kulo_dispatch(project_id=..., target_device=...).",
-    ctx.scoped ? "Linked projects only." : "Default to online local/always-on device; sender device for 'my screen'; clarify ambiguous/offline.",
+    "Use the linked directory’s device. Remote: NEVER run local host shell, file, or ssh commands; use kulo_dispatch(project_id=..., target_device=...).",
+    ctx.scoped ? "Linked directories only." : "Default to online local/always-on device; sender device for 'my screen'; clarify ambiguous/offline.",
   ] : [
     "# 多设备派单归属原则（3+1）",
-    "绑定项目直达其设备；远程严禁在本机直接执行 shell、文件读写或 ssh，用 kulo_dispatch(project_id, target_device)。",
+    "关联目录使用所在设备。远程严禁在本机直接执行 shell、文件读写或 ssh，用 kulo_dispatch(project_id, target_device)。",
     ctx.scoped ? "限关联目录。" : "默认在线本机/常驻机；「我的电脑/屏幕」指发端；歧义/离线先确认。",
   ]).join("\n"));
   const staticIdentityDocs = ctx.identityDocuments?.filter((d) => !DYNAMIC_PERSONAL_IDENTITY_FILES.has(d.file));
@@ -375,9 +377,9 @@ function formatTopicBindingLines(
         `（远程设备：${boundProject!.deviceId} —— 必须经 kulo_dispatch 派发执行，严禁使用本机工具）`,
       )
       : "";
-    lines.push(`${t("- Bound project: ", "- 当前话题绑定项目：")}${label}${remoteNote}`);
+    lines.push(`${t("- Working directory: ", "- 当前工作目录：")}${label}${remoteNote}`);
   } else if (includeEmpty) {
-    lines.push(t("- Bound project: none (unbound)", "- 当前话题绑定项目：无（已解绑）"));
+    lines.push(t("- Working directory: none (unbound)", "- 当前工作目录：无（已解绑）"));
   }
   if (ctx.topicTargetDeviceId) {
     const targetRemote = Boolean(ctx.localEnvId && ctx.topicTargetDeviceId !== ctx.localEnvId);
@@ -445,7 +447,7 @@ function buildSessionSeedWithBudget(
       : activeProjects;
     const shown = ordered.slice(0, MAX_SEED_PROJECTS).map((p) => `${redact(p.name)}(${p.id}@${p.deviceId})`);
     const more = activeProjects.length > shown.length ? t(` …(${activeProjects.length} total)`, ` …共${activeProjects.length}个`) : "";
-    lines.push(`${t("- Projects: ", "- 项目：")}${shown.join(t(", ", "、"))}${more}`);
+    lines.push(`${t("- Directories: ", "- 目录：")}${shown.join(t(", ", "、"))}${more}`);
   }
 
   const dynamicDocs = (ctx.identityDocuments ?? []).filter(
@@ -454,8 +456,8 @@ function buildSessionSeedWithBudget(
   let sessionContextSection = "";
   if (lines.length) {
     if (!ctx.scoped && (ctx.enabledMcpTools === undefined || ctx.enabledMcpTools.includes("kulo_tasks"))) lines.push(t(
-      "Call kulo_tasks(action=\"environment\") for full live devices and project paths.",
-      "完整实时设备与项目路径请调 kulo_tasks(action=\"environment\")。",
+      "Call kulo_tasks(action=\"environment\") for full live devices and directory paths.",
+      "完整实时设备与工作目录请调 kulo_tasks(action=\"environment\")。",
     ));
     sessionContextSection = `${t("# Session Context", "# 会话环境索引")}\n${lines.join("\n")}`;
   }

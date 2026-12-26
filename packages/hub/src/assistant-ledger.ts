@@ -412,12 +412,14 @@ export class AssistantLedger {
       let deduplicatedCount = 0;
       this.#sqlite.transaction((db) => {
         const chkEx = db.prepare("SELECT id FROM events WHERE stream_id=? AND source_epoch=? AND native_event_id=? AND event_version=? LIMIT 1");
-        const exact = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND event_version=? LIMIT 1");
+        const accountStream = driverId === "lark-cli" && /(?:^|:)lark-account:[a-f0-9]{64}$/.test(streamId);
+        const keyColumn = accountStream ? "stream_id" : "app_id";
+        const exact = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND " + keyColumn + "=? AND native_event_id=? AND event_version=? LIMIT 1");
         const chkCr = db.prepare("SELECT id,env_id FROM events WHERE dedupe_key=? AND occurred_at BETWEEN ? AND ? LIMIT 1");
         const insEv = db.prepare(INS_EVENT);
-        const recalled = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND json_extract(message_meta_json,'$.deleted')=1 LIMIT 1");
+        const recalled = db.prepare("SELECT 1 FROM events WHERE driver_id=? AND " + keyColumn + "=? AND native_event_id=? AND json_extract(message_meta_json,'$.deleted')=1 LIMIT 1");
         const findPrior = db.prepare("SELECT id,message_meta_json,snapshot_ref FROM events WHERE stream_id=? AND native_event_id=? AND id!=? AND deleted_at IS NULL");
-        const findSourcePrior = db.prepare("SELECT id,message_meta_json,snapshot_ref FROM events WHERE driver_id=? AND app_id=? AND native_event_id=? AND id!=? AND deleted_at IS NULL");
+        const findSourcePrior = db.prepare("SELECT id,message_meta_json,snapshot_ref FROM events WHERE driver_id=? AND " + keyColumn + "=? AND native_event_id=? AND id!=? AND deleted_at IS NULL");
         const withdraw = db.prepare("UPDATE assistant_dispatch SET decision_json='{}',recipients_json=NULL,attempts_json=NULL,settled_at=?,outcome='invalid' WHERE digest_id=?");
         const markRec = db.prepare("UPDATE events SET body=?,title='',subtitle=NULL,snapshot_ref=NULL,snapshot_version=NULL,message_meta_json=?,sorter_pending=0,pending_rules_json=NULL WHERE id=?");
         const findDig = db.prepare("SELECT id,app_label,thread_hint,category,event_ids_json FROM digests WHERE event_ids_json LIKE ?");
@@ -425,10 +427,11 @@ export class AssistantLedger {
         const delFts = db.prepare("DELETE FROM digests_fts WHERE digest_id=?"), insFts = db.prepare(INS_FTS);
 
         for (const raw of batch.events) {
+          const source = accountStream ? streamId : raw.appId;
           const canonical = driverId === "lark-cli" || driverId === "home-assistant";
           if (chkEx.get(streamId, sourceEpoch, raw.nativeEventId, raw.eventVersion) ||
-            (canonical && (exact.get(driverId, raw.appId, raw.nativeEventId, raw.eventVersion) ||
-              !raw.messageMeta?.deleted && recalled.get(driverId, raw.appId, raw.nativeEventId)))) {
+            (canonical && (exact.get(driverId, source, raw.nativeEventId, raw.eventVersion) ||
+              !raw.messageMeta?.deleted && recalled.get(driverId, source, raw.nativeEventId)))) {
             deduplicatedCount++;
             continue;
           }
@@ -463,7 +466,7 @@ export class AssistantLedger {
           const snapshotVersion = snapshotRef && this.#snapshots.archive(db, snapshotRef, imported);
           if (snapshotVersion) db.prepare("UPDATE events SET snapshot_version=? WHERE id=?").run(snapshotVersion, id);
           if (messageMeta?.deleted) {
-            const previous = canonical ? findSourcePrior.all(driverId, raw.appId, raw.nativeEventId, id) : findPrior.all(streamId, raw.nativeEventId, id);
+            const previous = canonical ? findSourcePrior.all(driverId, source, raw.nativeEventId, id) : findPrior.all(streamId, raw.nativeEventId, id);
             for (const prior of previous as Row[]) {
               const pid = optStr(prior.id);
               if (!pid) continue;

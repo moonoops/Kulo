@@ -12,7 +12,7 @@ import { AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as HEALTH_SUMMARY 
 import { HEALTH_PRIVATE_TOOL_NAMES as HEALTH_TOOLS, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { isErrCode, own, safeInt, sha256, vals } from "./capability-helpers.js";
 import { startApiContext } from "./topic-api-handover.js";
-import { assistantConflict, primaryAssistant, assistantFingerprint, validateTopicAssistant, isAssistantAvailable, checkAssistantModel, type CheckAssistantModel } from "./topic-assistant.js";
+import { assistantConflict, primaryAssistant, retainedAssistant, assistantFingerprint, validateTopicAssistant, isAssistantAvailable, checkAssistantModel, type CheckAssistantModel } from "./topic-assistant.js";
 import { mainBrainWorkspace, resolveMainBrainScope } from "./main-brain-scope.js";
 import { clientToExternalBinding } from "./main-brain-delta-sync.js";
 import { chatProjectScope } from "./chat-project-scope.js";
@@ -352,7 +352,11 @@ export class HubTopicManager {
     const check = async (tx: D.Tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       const topic = liveTopic(st, id);
-      if (topic.collaboration) fail(409, "workspace_agent_managed", "请在 Agent 设置中更换模型。");
+      const legacy = retainedAssistant(topic.collaboration, "kulo")?.mainBrain;
+      const root = topic.id === "root" && topic.collaboration?.kind === "direct" && topic.collaboration.members[0] === "kulo";
+      if (topic.collaboration && !root && (!legacy || P.isKuloMainBrainProvider(legacy.provider))) {
+        fail(409, "workspace_agent_managed", "请在 Agent 设置中更换模型。");
+      }
       const cid = topic.conversationId;
       if (cid !== patch.expectedConversationId || (topic.assistantRevision ?? 0) !== patch.expectedAssistantRevision) throw assistantConflict();
       if (topic.archived) fail(409, "topic_archived", "请先还原话题，再切换 AI。");
@@ -395,6 +399,7 @@ export class HubTopicManager {
       if (first.token !== token) throw assistantConflict();
       const prior = topic.assistant;
       topic.assistant = assistant;
+      if (topic.id !== "root" && topic.collaboration) topic.collaboration.legacyAssistant = clone(assistant);
       topic.assistantRevision = (topic.assistantRevision ?? 0) + 1;
       topic.updatedAt = Date.now();
       const rootAgent = topic.id === "root" && st.workspaceAgents?.kulo;
@@ -464,7 +469,7 @@ export class HubTopicManager {
       if (patch.targetDeviceId !== undefined) {
         const target = (patch.targetDeviceId ?? "").trim();
         const changed = target !== (t.targetDeviceId ?? "");
-        if (t.projectId && (target || changed)) fail(409, "project_topic_device_locked", "项目会话已绑定项目所在设备，不能单独修改目标设备。");
+        if (t.projectId && (target || changed)) fail(409, "project_topic_device_locked", "会话已绑定目录所在设备，不能单独修改目标设备。");
         if (!t.projectId && changed) {
           assertTargetDeviceOnline(this.#d.envManager, target);
           if (await this.#busy(tx, t.conversationId, st)) fail(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");

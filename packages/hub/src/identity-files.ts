@@ -15,7 +15,7 @@ import {
 import { KuloHttpError } from "./core/errors.js";
 import { isRecord } from "./core/validation.js";
 import {
-  buildPendingRecoveryReceiptKey, IDENTITY_AGREEMENT_FILE, MANAGED_IDENTITY_DIRECTORY_KEY,
+  buildPendingRecoveryReceiptKey, MANAGED_IDENTITY_DIRECTORY_KEY,
   PROACTIVE_PREFERENCES_FILE, PROACTIVE_PREFERENCES_PENDING_FILE,
 } from "./identity-proactive-prefs.js";
 import {
@@ -133,14 +133,11 @@ let lastBackupTime = 0;
 const lastActivePrefsByDir = new Map<string, { revision: number; content: string }>();
 const completedPrefsByDir = new Map<string, Map<string, { opDigest?: string; receipt: IdentitySaved & { proactivePreferencesRevision: number } }>>();
 const pendingCommitByDir = new Map<string, NonNullable<ProactivePreferencesLockHooks["commitInLock"]>>();
-const observedPrefsRevisionByVersion = new WeakMap<IdentityVersion, number>();
 const globalProactivePrefsListeners = new Set<() => void>();
 const isBusinessRejection = (e: unknown): boolean => e instanceof KuloHttpError && e.status >= 400 && e.status < 500;
 
 export const onGlobalProactivePreferencesChanged = (fn: () => void): (() => void) =>
   (globalProactivePrefsListeners.add(fn), () => { globalProactivePrefsListeners.delete(fn); });
-export const getObservedProactivePreferencesRevision = (v: IdentityVersion | undefined): number | undefined =>
-  v?.preferencesRevision ?? (v ? observedPrefsRevisionByVersion.get(v) : undefined);
 
 export interface ProactivePreferencesCommandLookupInput {
   commandId?: string; idempotencyKey?: string; operationId?: string; opDigest: string;
@@ -520,7 +517,7 @@ export class KuloIdentityFiles {
         : (commitFn ? await commitFn({ operationId: p.operationId, commandId: p.commandId, idempotencyKey: p.idempotencyKey, opDigest: p.opDigest, expectedSha256: p.expectedSha256, operation: p.operation, unchanged: false, nextContent: text, nextVersion: ver, backupId: p.backupId, proposedRevision: p.preferencesRevision, metadata }) : undefined);
       const rev = r1 !== undefined ? r1 : p.preferencesRevision;
       this.#proactivePrefsRevision = Math.max(this.#proactivePrefsRevision, rev);
-      ver.preferencesRevision = rev; observedPrefsRevisionByVersion.set(ver, rev);
+      ver.preferencesRevision = rev;
       const reconciledReceipt = { file: PROACTIVE_PREFERENCES_FILE, version: ver, backupId: p.backupId, unchanged: false, metadata, proactivePreferencesRevision: rev };
       const effDig = p.opDigest ?? digest(Buffer.from(p.operation === "rollback" ? `rollback:${p.backupId}` : `write:${text}`, "utf8"));
       recordCompletedPrefsReceiptInDir(root.path, { commandId: p.commandId, idempotencyKey: p.idempotencyKey, operationId: p.operationId }, effDig, reconciledReceipt);
@@ -559,7 +556,6 @@ export class KuloIdentityFiles {
             directoryRevision: state.directoryRevision, sha256: null,
             ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: snapRev } : {}),
           };
-          if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, snapRev);
           return { file: value, content, exists: false, configured: false, version, lastBackup: null };
         });
       }
@@ -577,7 +573,6 @@ export class KuloIdentityFiles {
           directoryRevision: state.directoryRevision, sha256: cur.sha256,
           ...(value === PROACTIVE_PREFERENCES_FILE ? { preferencesRevision: snapRev } : {}),
         };
-        if (value === PROACTIVE_PREFERENCES_FILE) observedPrefsRevisionByVersion.set(version, snapRev);
         return { file: value, content, exists: cur.exists, configured: true, version, lastBackup };
       });
     });
@@ -673,7 +668,6 @@ export class KuloIdentityFiles {
               if (hit.status === "conflict") throw mkErr(409, hit.code ?? "proactive_preferences_command_conflict", hit.message ?? "同一幂等 commandId 不能用于不同的偏好修改内容。");
               if (hit.status === "completed") {
                 const scVer: IdentityVersion = { ...hit.receipt.version, preferencesRevision: hit.receipt.proactivePreferencesRevision };
-                observedPrefsRevisionByVersion.set(scVer, hit.receipt.proactivePreferencesRevision);
                 return { ...hit.receipt, version: scVer };
               }
             }
@@ -687,7 +681,6 @@ export class KuloIdentityFiles {
               if (pre?.shortCircuit) {
                 recordCompletedPrefsReceiptInDir(root.path, { commandId: lockHooks.commandId, idempotencyKey: lockHooks.idempotencyKey, operationId: lockHooks.operationId }, opDig, pre.shortCircuit);
                 const scVer: IdentityVersion = { ...pre.shortCircuit.version, preferencesRevision: pre.shortCircuit.proactivePreferencesRevision };
-                observedPrefsRevisionByVersion.set(scVer, pre.shortCircuit.proactivePreferencesRevision);
                 return { ...pre.shortCircuit, version: scVer };
               }
             }
@@ -706,7 +699,6 @@ export class KuloIdentityFiles {
                 const curSnap = await this.#snapshot(root, input.file);
                 if (curSnap.sha256 === hit.receipt.version.sha256) {
                   const scVer: IdentityVersion = { ...hit.receipt.version, preferencesRevision: hit.receipt.proactivePreferencesRevision };
-                  observedPrefsRevisionByVersion.set(scVer, hit.receipt.proactivePreferencesRevision);
                   return { ...hit.receipt, version: scVer };
                 }
               }
@@ -725,7 +717,7 @@ export class KuloIdentityFiles {
               const opId = lockHooks?.operationId ?? `ppop-unch-${digest(Buffer.from(idempKey, "utf8")).slice(0, 24)}`;
               const committedRev = await lockHooks?.commitInLock?.({ operationId: opId, commandId: lockHooks?.commandId, idempotencyKey: idempKey, opDigest: opDig, expectedSha256: input.expected.sha256, operation, unchanged: true, nextContent: old.exists ? decodeUtf8(old.bytes) : "", nextVersion: unchangedVer, backupId: null, proposedRevision: this.#proactivePrefsRevision, metadata });
               if (committedRev !== undefined) this.syncProactivePreferencesRevisionFloor(committedRev);
-              unchangedRev = this.#proactivePrefsRevision; unchangedVer.preferencesRevision = unchangedRev; observedPrefsRevisionByVersion.set(unchangedVer, unchangedRev);
+              unchangedRev = this.#proactivePrefsRevision; unchangedVer.preferencesRevision = unchangedRev;
               recordCompletedPrefsReceiptInDir(root.path, { commandId: lockHooks?.commandId, idempotencyKey: idempKey, operationId: opId }, opDig, { file: PROACTIVE_PREFERENCES_FILE, version: unchangedVer, backupId: null, unchanged: true, metadata, proactivePreferencesRevision: unchangedRev });
             }
             return {
@@ -780,7 +772,6 @@ export class KuloIdentityFiles {
                 this.#proactivePrefsRevision = Math.max(proposed, committedRev ?? proposed);
                 proactivePreferencesRevision = this.#proactivePrefsRevision;
                 nextVersion.preferencesRevision = proactivePreferencesRevision;
-                observedPrefsRevisionByVersion.set(nextVersion, proactivePreferencesRevision);
                 recordCompletedPrefsReceiptInDir(root.path, { commandId: pRec.commandId, idempotencyKey: pRec.idempotencyKey, operationId: pRec.operationId }, pRec.opDigest, {
                   file: PROACTIVE_PREFERENCES_FILE, version: nextVersion, backupId, unchanged: false, metadata, proactivePreferencesRevision,
                 });

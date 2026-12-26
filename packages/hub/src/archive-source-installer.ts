@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import fs, { constants as fsConstants } from "node:fs";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { isRecord } from "./core/validation.js";
 import {
   buildCleanEnv, createTempDir, ignoreEnoent, isErrCode, isOwnedByCurrentUser, isRegularDir, isRegularFile,
-  killProcessTree, mkdirPrivate, readCheckedJson, readNoFollowFileSync, rmSafe, sha256, walkRegularTree,
+  killProcessTree, mkdirPrivate, readCheckedJson, readNoFollowFileSync, rmSafe, sha256,
 } from "./capability-helpers.js";
 
 export function onceClose(fn: () => Promise<void>): () => Promise<void> {
@@ -167,15 +167,6 @@ export async function runManagedCommand(
   });
 }
 
-export async function listRegularSubdirs(root: string, pattern: RegExp): Promise<string[]> {
-  const dirs: string[] = [];
-  for (const name of await fsp.readdir(root)) {
-    const dir = path.join(root, name);
-    if (pattern.test(name) && isRegularDir(await fsp.lstat(dir))) dirs.push(dir);
-  }
-  return dirs;
-}
-
 export async function cleanupOwnedDirs(
   root: string, pattern: RegExp, receiptFile: string, canRemove: (rec: Record<string, unknown>) => boolean,
   opts: { maxBytes?: number; ignoreEnoentRoot?: boolean; checkOwner?: boolean; filterName?: (name: string) => boolean } = {},
@@ -225,50 +216,6 @@ export async function pruneDirectoryEntries(
       bytes -= r.bytes;
     }
   }
-}
-
-export async function hashRegularTree(
-  root: string, opts: { maxFiles: number; maxBytes: number; onBad: () => never; onLimit: () => never },
-): Promise<string> {
-  const hash = createHash("sha256");
-  await walkRegularTree(root, {
-    ...opts,
-    onFile: async (src, rel) => void hash.update(rel).update("\0").update(await fsp.readFile(src)).update("\0"),
-  });
-  return hash.digest("hex");
-}
-
-export const copyRegularTree = (
-  srcRoot: string, destRoot: string, opts: { maxFiles: number; maxBytes: number; onBad: () => never; onLimit: () => never },
-): Promise<void> => walkRegularTree(srcRoot, {
-  ...opts,
-  onDir: (rel) => mkdirPrivate(rel ? path.join(destRoot, rel) : destRoot).then(() => undefined),
-  onFile: (src, rel) => fsp.copyFile(src, path.join(destRoot, rel)),
-});
-
-export async function isExecutableFile(file: string): Promise<boolean> {
-  try {
-    return (await fsp.stat(file)).isFile() && (await fsp.access(file, fsConstants.X_OK), true);
-  } catch {
-    return false;
-  }
-}
-
-export async function findExecutableOnPath(
-  bin: string, parent: NodeJS.ProcessEnv,
-  opts: { platform?: NodeJS.Platform; execPath?: string; checkExecutable?: (file: string) => Promise<boolean> } = {},
-): Promise<{ full: string; dir: string; extraPathDirs: string[] } | undefined> {
-  const plat = opts.platform ?? process.platform, pLib = plat === "win32" ? path.win32 : path.posix;
-  const execDir = pLib.dirname(opts.execPath ?? process.execPath), home = parent.HOME ?? parent.USERPROFILE, check = opts.checkExecutable ?? isExecutableFile;
-  const cands = [...new Set([
-    ...(parent.PATH ?? "").split(plat === "win32" ? ";" : ":"), execDir,
-    ...(plat === "win32" ? [] : ["/opt/homebrew/bin", "/usr/local/bin", ...(home ? [pLib.join(home, ".local", "bin")] : [])]),
-  ].map((s) => s.trim()).filter(Boolean))];
-  for (const dir of cands) {
-    const full = pLib.join(dir, bin);
-    if (await check(full)) return { full, dir, extraPathDirs: [...new Set([execDir, dir].filter(Boolean))] };
-  }
-  return undefined;
 }
 
 export function verifyPackageFiles(

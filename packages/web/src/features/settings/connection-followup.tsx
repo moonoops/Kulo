@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Button, Card } from "@heroui/react";
-import { redactSensitiveText } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
+import { ConnectionAccessFields, initialAccess } from "./connection-access";
 import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, useKeyedAction } from "../../lib/async-hooks";
+import { useKeyedAction } from "../../lib/async-hooks";
 import { openNativeAppPermissionSettings } from "../system-permissions/system-permissions";
 import {
   buildCheckedSaveRequest, clearConnectionDraftSecrets, connectionKindLabel, createConnectionDraft,
   CredentialFormFields, nativePermissionPromptMessage, safeConnectionInputError, switchDraftKind, useDraftFields,
 } from "./connection-setup-inputs";
-import { deviceApi } from "./device-api";
+import { deviceApi, guardImeEnter } from "./device-api";
 import type { SshCredentialPrefill } from "./settings-assistant-actions";
 import { loadingRow, modalFooter, Note, onSubmitForm } from "./settings-shared-utils";
 
@@ -30,6 +30,19 @@ const KNOWN_CODES = new Set<P.ConnectionTestErrorCode>([
   "connection_cancelled", "connection_execution_failed",
 ]);
 
+function sshError(code?: P.ConnectionTestErrorCode) {
+  switch (code) {
+    case "connection_local_network_blocked": return t("请允许 Kulo 访问本地网络。", "Allow Kulo to access your local network.");
+    case "connection_host_scan_failed": return t("无法读取服务器指纹，请检查地址和端口。", "Check the server address and port, then scan again.");
+    case "connection_host_mismatch": return t("服务器指纹已变化，请重新核对。", "The server fingerprint changed. Verify it again.");
+    case "connection_auth_failed": return t("请检查 SSH 账号和凭据。", "Check the SSH account and credentials.");
+    case "connection_key_invalid": return t("请检查 SSH 私钥和口令。", "Check the SSH key and passphrase.");
+    case "connection_program_unavailable": return t("请在主机上安装 SSH 客户端。", "Install an SSH client on the host.");
+    case "connection_cancelled": return t("连接已取消。", "Connection cancelled.");
+    default: return t("无法连接，请检查服务器和网络。", "Check the server and network, then reconnect.");
+  }
+}
+
 export function connectionFollowupResult(res: P.ConnectionTestResult): ConnectionFollowupState {
   const mismatch = res.hostMismatch ? { hostMismatch: true, previousFingerprint: res.previousFingerprint } : {};
   if (res.requiresTrust) {
@@ -40,7 +53,7 @@ export function connectionFollowupResult(res: P.ConnectionTestResult): Connectio
   if (res.connection.status === "verified") return { phase: "ready" };
   return {
     phase: "error",
-    error: redactSensitiveText(res.connection.error || t("连接尚不可用，请重试。", "Connection unavailable. Try again.")),
+    error: sshError(res.errorCode),
     ...(res.errorCode ? { errorCode: res.errorCode } : {}), ...mismatch,
   };
 }
@@ -146,7 +159,7 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
       if (gen.current !== id) return;
       const raw = cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string" ? cause.code : "";
       const errorCode = KNOWN_CODES.has(raw as P.ConnectionTestErrorCode) ? (raw as P.ConnectionTestErrorCode) : undefined;
-      setState({ phase: "error", error: formatRedactedError(cause, t("连接失败，请重试。", "Connection failed.")), ...(errorCode ? { errorCode } : {}) });
+      setState({ phase: "error", error: sshError(errorCode), ...(errorCode ? { errorCode } : {}) });
       changedRef.current();
     }
   };
@@ -156,7 +169,7 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
     void net.run("net", async () => {
       const out = await openNativeAppPermissionSettings("local-network", { localHost: p.localHost });
       if (net.mounted.current) setNotice(nativePermissionPromptMessage("local-network", out, p.connection.name));
-    }, { onError: (_, c) => setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name, c instanceof Error ? redactSensitiveText(c.message) : undefined)) });
+    }, { onError: () => setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name)) });
   };
   useEffect(() => {
     void check();
@@ -204,6 +217,7 @@ export function CredentialConfigModal(p: {
   const initKind: CredentialModalKind = !sshOk && (p.initialKind ?? "ssh") === "ssh" ? "account" : (p.initialKind ?? "ssh");
   const effKind: CredentialModalKind = p.existing && MODAL_KINDS.includes(p.existing.kind as CredentialModalKind) ? (p.existing.kind as CredentialModalKind) : initKind;
   const input = makeCredInput(effKind, p.existing, p.sshPrefill);
+  const [access, setAccess] = useState(() => initialAccess(p.existing));
   const [initDraft, setInitDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [draft, setDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
@@ -214,6 +228,7 @@ export function CredentialConfigModal(p: {
   useEffect(() => {
     if (!p.open) return;
     const next = createConnectionDraft(makeCredInput(effKind, p.existing, p.sshPrefill), p.existing);
+    setAccess(initialAccess(p.existing));
     setInitDraft(next);
     setDraft(next);
     setPickedAlias(null);
@@ -243,7 +258,7 @@ export function CredentialConfigModal(p: {
   const submit = () => {
     if (off) return;
     void act.run("save", async () => {
-      const { connection: saved } = await kuloRest.saveConnection(buildCheckedSaveRequest(draft, input, p.existing));
+      const { connection: saved } = await kuloRest.saveConnection({ ...buildCheckedSaveRequest(draft, input, p.existing), allAgentsAvailable: access.allAgentsAvailable });
       if (!act.mounted.current) return;
       setDraft(clearConnectionDraftSecrets);
       p.onSaved(saved);
@@ -258,14 +273,14 @@ export function CredentialConfigModal(p: {
   return (
     <AppModal
       open={p.open} onClose={p.onClose} title={title} size="lg" busy={busy}
-      isDirty={JSON.stringify(draft) !== JSON.stringify(initDraft)} confirmDiscardWhenDirty
+      isDirty={JSON.stringify(draft) !== JSON.stringify(initDraft) || access.allAgentsAvailable !== !!p.existing?.allAgentsAvailable} confirmDiscardWhenDirty
       dialogClassName="w-full max-w-[560px] rounded-3xl"
       footer={modalFooter({
         formId: "kulo-credential-config-form", busy, pending: busy, confirmDisabled: off, onCancel: p.onClose,
         confirmLabel: draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials"),
       })}
     >
-      <form ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={onSubmitForm(submit)}>
+      <form onKeyDown={guardImeEnter} ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={onSubmitForm(submit)}>
         {!p.available && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />}
         {act.error && <StatusAlert status="danger" title={act.error} />}
         {p.mode === "create" && (
@@ -298,6 +313,7 @@ export function CredentialConfigModal(p: {
         <FormField label={t("名称", "Name")} value={draft.name} onChange={(v) => ops.change("name", v)} autoFocus maxLength={120} isRequired isDisabled={off} placeholder={draft.kind === "ssh" ? t("例如：开发服务器", "e.g. Dev server") : ""} />
         {draft.kind === "custom" && <FormField label={t("分类说明", "Type label")} value={draft.typeLabel} onChange={(v) => ops.change("typeLabel", v)} maxLength={120} isRequired isDisabled={off} />}
         <CredentialFormFields draft={draft} existing={p.existing} disabled={off} fieldVariant="secondary" ops={ops} />
+        <ConnectionAccessFields value={access} onChange={setAccess} disabled={off} sharingOnly />
         <FormField label={t("用途", "Purpose")} multiline rows={2} value={draft.instructions} onChange={(v) => ops.change("instructions", v)} maxLength={8000} isDisabled={off} />
       </form>
     </AppModal>

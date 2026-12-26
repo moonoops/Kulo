@@ -84,6 +84,23 @@ describe("workspace collaboration", () => {
     await code(next.hub.collaboration.saveAgent({ ...coder, id: agent.id, revision: updated.data.revision }), "collaboration_changed");
   });
 
+  it("defaults new items to chat members without changing explicit or coordinator-only memberships", async () => {
+    const { hub } = await createHubFixture();
+    const ws = hub.collaboration;
+    const main = await ws.saveTopic({ title: "New" });
+    expect(main.collaboration?.members).toEqual(["kulo"]);
+    const legacy = await ws.saveTopic({ title: "Legacy", members: ["orchestrator", "kulo"], adminId: "orchestrator" });
+    const item = await ws.saveTopic({ title: "New item", parentId: legacy.id }, undefined, BG, "mobile");
+    expect(item.collaboration?.members).toEqual(["kulo"]);
+    expect(item.collaboration?.adminId).toBeUndefined();
+    const explicit = await ws.saveTopic({ title: "Explicit", parentId: legacy.id, members: ["orchestrator"] });
+    const updated = await ws.saveTopic({ ...update(explicit), title: "Renamed" });
+    expect(updated.collaboration).toMatchObject({ members: ["orchestrator"], adminId: "orchestrator" });
+    const solo = await ws.saveTopic({ title: "Legacy solo", members: ["orchestrator"] });
+    const inherited = await ws.saveTopic({ title: "Solo item", parentId: solo.id });
+    expect(inherited.collaboration?.members).toEqual(["orchestrator"]);
+  });
+
   it("keeps membership, inherited permissions and parent archival consistent across old and new routes", async () => {
     const { hub, startHttpServer } = await createHubFixture();
     const { api } = await startHttpServer();

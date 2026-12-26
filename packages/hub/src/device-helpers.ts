@@ -58,7 +58,9 @@ export const peerConfig = (
 
 export function parseDeviceInfo(v: unknown): P.DeviceSystemInfo {
   if (!P.isDeviceSystemInfo(v)) devErr("设备信息无效。");
-  return compact({ hostname: v.hostname, platform: v.platform, arch: v.arch, release: v.release, cpu: v.cpu, memoryBytes: v.memoryBytes, ips: P.filterDeviceIps(v.ips), model: v.model || undefined });
+  return compact({ hostname: v.hostname, platform: v.platform, arch: v.arch, release: v.release, cpu: v.cpu,
+    memoryBytes: v.memoryBytes, ips: P.filterDeviceIps(v.ips), model: v.model?.trim() || undefined,
+    osVersion: v.osVersion?.trim() || undefined, formFactor: v.formFactor });
 }
 
 export const isDeviceName = (v: unknown): v is string => typeof v === "string" && !!v.trim() && v.trim().length <= 100 && !CTRL.test(v);

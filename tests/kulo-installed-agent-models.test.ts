@@ -5,25 +5,28 @@ import * as P from "@kulo/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { augmentedNativePath, resolveExternalExecutable } from "../packages/env/src/external-agent-drivers.js";
 import { readExternalVersion } from "../packages/env/src/external-agent-rpc.js";
+import { verifyBackstageSubscriptionGrant } from "../packages/hub/src/backstage-review-evidence.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { applyExternalClientUpdate, KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { SpecialistModels } from "../packages/hub/src/specialist-models.js";
 import { ZERO_TOOL_THINKING_HEADROOM_TOKENS } from "../packages/hub/src/zero-tool-thinking.js";
-import { createHubFixture, waitForTopicSettled } from "./helpers/hub-harness.js";
+import { createHubFixture, sendAndWait, waitForTicketStatus, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
 import { stubEnv, useTempDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
 type Run = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 type Call = Extract<P.ExternalAgentRequest, { operation: "model_complete" }>;
-function client(kind: "pi" | "antigravity", envId = "local"): P.ExternalClientConnection {
+function client(kind: "pi" | "antigravity" | "dsh", envId = "local"): P.ExternalClientConnection {
   return {
     id: kind + ":" + envId, envId, kind, verifiedAt: 10, updatedAt: 10, version: "1.0.0",
     models: [{ id: kind === "pi" ? "catalog/model/a" : "neon", name: "Test", efforts: ["low", "medium", "high"] }],
     capabilities: { mainBrain: true, cancel: true, resume: true, models: true, permissions: true, collaboration: false, terminalEvidence: "native" },
   };
 }
-const pi = client("pi"), other = client("pi", "paired"), agy = client("antigravity");
+const pi = client("pi"), other = client("pi", "paired"), agy = client("antigravity"), dsh = client("dsh");
 function choice(c: P.ExternalClientConnection, thinkingLevel = "medium"): P.TopicAssistant {
   return { defaultModel: "", thinkingLevel, mainBrain: {
     clientId: c.id, provider: P.mainBrainProviderId(c.kind), modelId: c.models[0]!.id, thinkingLevel,
@@ -34,7 +37,7 @@ async function fixture(reply = (_: Call) => "reply") {
   const fx = await createHubFixture({ enableLocalEnv: true, fallback: "unexpected direct model" });
   const { hub, localEnvRoot } = fx;
   const envs = [pi, other].map(c => makeEnvDescriptor({
-    id: c.envId, rootDir: localEnvRoot, capabilities: ["external-agents", P.EXTERNAL_AGENT_COMPLETION_CAPABILITY],
+    id: c.envId, rootDir: localEnvRoot, capabilities: ["worker-isolation", "external-agents", P.EXTERNAL_AGENT_COMPLETION_CAPABILITY],
   }));
   vi.spyOn(hub.envManager, "listEnvs").mockReturnValue(envs);
   vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation(id => envs.find(e => e.id === id));
@@ -172,6 +175,131 @@ describe("installed Agent routing", () => {
     const groupChat = provider.requests.map(r => JSON.parse(r.text)).find(r => JSON.stringify(r.messages).includes(text));
     expect(groupChat).toMatchObject({ model: "demo", reasoning_effort: "low" });
   }, 45_000);
+
+  it("denies a verified DSH on all primary write paths and still routes direct and delegated member requests to it", async () => {
+    const { hub, connect, startHttpServer, agent, ask, runs, save } = await fixture();
+    await connect(dsh);
+    const { api } = await startHttpServer();
+    const selected = choice(dsh);
+    const primary = await agent("kulo");
+    const path = "/api/collaboration/agents";
+    const attempted = await api.post(path, { id: primary.id, name: primary.name, revision: primary.revision,
+      instructions: "", memory: "", assistant: selected });
+    expect(attempted.status).toBe(400);
+    expect(attempted.data).toMatchObject({ error: expect.stringContaining("重新选择") });
+    const topic = await hub.createTopic("Classic");
+    const change = { assistant: selected, expectedConversationId: topic.conversationId, expectedAssistantRevision: topic.assistantRevision ?? 0 };
+    expect((await api.patch("/api/topics/" + topic.id, change)).status).toBe(400);
+    const b = hub.getSettingsView().blocks.model;
+    for (const provider of ["acp:dsh", "dsh", "acp:hermes", "acp:claude-code", "acp:opencode", "acp:openclaw", "acp:acp", "acp:codex"]) {
+      const forged = { expectedRevision: b.revision, value: { mainBrain: { ...selected.mainBrain, provider } } };
+      const result = await api.post("/api/settings/model", forged);
+      expect(result.status).toBe(400);
+      expect(result.data).toMatchObject({ error: expect.stringContaining("重新选择") });
+    }
+    expect(hub.getSettingsView().blocks.model.revision).toBe(b.revision);
+    expect(await agent("kulo")).toEqual(primary);
+    expect(() => verifyBackstageSubscriptionGrant({ mainBrain: selected.mainBrain!, externalClients: { [dsh.id]: dsh },
+      grant: undefined, ambient: hub.ambientModel })).toThrow(expect.objectContaining({ code: "backstage_provider_unsupported" }));
+    expect(runs).toHaveLength(0);
+    const member = await api.post<P.WorkspaceAgent>(path, { name: "DSH", instructions: "Review only", memory: "", assistant: selected });
+    expect(member.status).toBe(200);
+    const direct = await ask(member.data.id);
+    expect(direct).toMatchObject({ binding: { kind: "dsh", envId: "local" }, modelId: dsh.models[0]!.id });
+    expect(direct.mainBrain?.staticPrompt).toContain("DSH");
+    const group = await hub.collaboration.saveTopic({ title: "Team", members: ["kulo", member.data.id] });
+    expect((await ask(group.id, "@DSH 你好")).binding.kind).toBe("dsh");
+    await save("kulo", choice(agy));
+    const card = await hub.dispatchTicket({ commandId: randomUUID(), memberId: member.data.id,
+      title: "Review", scope: "read only", goal: "Review this request", workspaceMode: "read_only" });
+    await waitForTicketStatus(hub, card.id, "ready");
+    expect(runs.filter(r => !r.mainBrain)).toEqual([expect.objectContaining({
+      binding: expect.objectContaining({ kind: "dsh" }), modelId: dsh.models[0]!.id, readOnly: true, allowSubagents: false,
+    })]);
+    const ticket = (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[card.id]!;
+    expect(ticket.memberExecution).toMatchObject({ memberId: member.data.id, authorId: "kulo", mode: "delegated" });
+    expect(ticket.relayAssistant?.mainBrain?.provider).toBe("acp:antigravity");
+  });
+
+  it("keeps the mobile root PATCH working after a desktop Agent edit and checks both the revision and primary binding", async () => {
+    const { hub, connect, startHttpServer, agent, ask, save, runs } = await fixture();
+    await connect(dsh);
+    await save("kulo", choice(agy));
+    const { api } = await startHttpServer();
+    const root = (await hub.listTopics()).find(t => t.id === "root")!;
+    expect(root.collaboration).toMatchObject({ kind: "direct", members: ["kulo"] });
+    const change = (assistant: P.TopicAssistant) => api.patch<P.TopicSummary>("/api/topics/root", { assistant,
+      expectedConversationId: root.conversationId, expectedAssistantRevision: root.assistantRevision ?? 0 });
+    expect((await change(choice(dsh))).status).toBe(400);
+    expect((await agent("kulo")).assistant).toMatchObject(choice(agy));
+    expect(runs).toHaveLength(0);
+    expect((await change(choice(pi))).status).toBe(200);
+    expect((await change(choice(agy))).status).toBe(409);
+    expect((await agent("kulo")).assistant).toMatchObject(choice(pi));
+    expect((await ask("kulo")).binding.kind).toBe("pi");
+  });
+
+  it("retains old selections and history across restart and only resumes after an explicit change for that conversation", async () => {
+    const { hub, stateDir, identityDir, localEnvRoot, close, connect } = await fixture();
+    await sendAndWait(hub, "History before the upgrade");
+    await connect(dsh);
+    const classic = await hub.createTopic("Classic");
+    const solo = await hub.collaboration.saveTopic({ title: "Only Kulo", members: ["kulo"] });
+    const assistant = choice(dsh);
+    await hub.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      const cfg = await tx.doc(KuloSettingsDoc);
+      cfg.model.mainBrain = assistant.mainBrain;
+      const topic = st.topics!.root!;
+      topic.assistant = structuredClone(assistant);
+      st.workspaceAgents!.kulo!.assistant = structuredClone(assistant);
+      st.topics![classic.id]!.assistant = structuredClone(assistant);
+      st.topics![solo.id]!.collaboration!.legacyAssistant = structuredClone(assistant);
+      st.topics![solo.id]!.assistant = structuredClone(assistant);
+      (await tx.doc(MainBrainStateDoc)).sessions[String(topic.conversationId)] = {
+        sessionId: "old-dsh-session", envId: dsh.envId, clientId: dsh.id, assistant: structuredClone(assistant),
+      };
+    }, BG);
+    await close();
+    const resumed = await createHubFixture({ config: { stateDir, identityDir, localEnvRoot }, fallback: "Direct after reselection" });
+    const h = resumed.hub, main = h._rt.mainBrain!.runner;
+    const request = vi.spyOn(h.envManager, "requestExternalAgent").mockRejectedValue(new Error("unexpected external request"));
+    const primary = (await h.collaboration.listAgents()).find(a => a.id === "kulo")!;
+    expect(primary.assistant).toMatchObject(assistant);
+    expect(h.getSettingsView().blocks.model.value.mainBrain).toMatchObject(assistant.mainBrain!);
+    const current = h.getSettingsView().blocks.model;
+    await expect(h.updateSettingsBlock("model", current.revision, { mainBrain: current.value.mainBrain })).rejects.toThrow("重新选择");
+    await h.updateSettingsBlock("model", current.revision, { contextWindow: 128000, defaultModel: current.value.defaultModel });
+    expect(h.getSettingsView().blocks.model.value.mainBrain).toMatchObject(assistant.mainBrain!);
+    await expect(h.collaboration.saveAgent((await h.collaboration.listAgents())[0])).rejects.toThrow("重新选择");
+    for (const topicId of ["root", classic.id, solo.id]) {
+      await expect(h.sendUserMessage("Do not disclose", { topicId })).rejects.toMatchObject({ code: "topic_assistant_unavailable" });
+    }
+    await main.prewarm();
+    await main.prewarm(dsh.envId, { envId: dsh.envId, kind: "dsh" });
+    const cid = Number(h.rootConversation.id);
+    await main.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "Queued before upgrade" }).done;
+    expect(main.getLiveOverlay(cid)?.runFailure?.message).toContain("重新选择");
+    expect(request).not.toHaveBeenCalled();
+    expect(resumed.scripted!.calls).toHaveLength(0);
+    const history = (await h.getTopicView("root")).messages;
+    expect(history.some(m => m.text === "History before the upgrade")).toBe(true);
+    expect(history.some(m => m.text === "Do not disclose")).toBe(false);
+    expect((await h.harness.snapshot(MainBrainStateDoc, BG))!.sessions[String(cid)]!.sessionId).toBe("old-dsh-session");
+    const direct: P.TopicAssistant = { defaultProvider: "openai", defaultModel: "test-model", thinkingLevel: "off" };
+    await h.collaboration.saveAgent({ ...(await h.collaboration.listAgents())[0], assistant: direct });
+    await sendAndWait(h, "Fresh message");
+    for (const before of [classic, solo]) {
+      await expect(h.sendUserMessage("Still blocked", { topicId: before.id })).rejects.toThrow("重新选择");
+      const topic = (await h.listTopics()).find(t => t.id === before.id)!;
+      const changed = await h.patchTopic(before.id, { assistant: direct, expectedConversationId: topic.conversationId,
+        expectedAssistantRevision: topic.assistantRevision ?? 0 });
+      if (before.id === solo.id) expect(changed.collaboration?.legacyAssistant).toEqual(direct);
+      await sendAndWait(h, "Fresh message", { topicId: before.id });
+    }
+    expect(resumed.scripted!.calls.map(c => c.modelId)).toEqual(["test-model", "test-model", "test-model"]);
+    expect(request).not.toHaveBeenCalled();
+  });
 
   it("updates both the Agent default and its external client effort without changing the selected client or consent", async () => {
     const { save, ask, hub, agent } = await fixture();

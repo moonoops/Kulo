@@ -1,4 +1,4 @@
-import type { ThinkingEffort, TopicAssistant } from "./domain.js";
+import type { ThinkingEffort, TopicAssistant, TopicSummary } from "./domain.js";
 
 /** Public identity captured with an answer so renames cannot change attribution. */
 export interface WorkspaceAuthor {
@@ -82,6 +82,15 @@ export interface CollaborationDirectory {
   grantRevision: number;
 }
 
+/** For old chats the original directory identity is never a fallback grant. */
+export function matchesTopicDirectory(topic: Pick<TopicSummary, "projectId" | "collaboration">, id: string, revision?: number) {
+  const scope = topic.collaboration;
+  const pinned = scope?.legacyGrantRevision;
+  if (pinned !== undefined && (id !== topic.projectId || revision !== pinned)) return false;
+  const ref = scope?.directories?.find(d => d.projectId === id);
+  return ref ? ref.grantRevision === revision : pinned === undefined && topic.projectId === id;
+}
+
 export interface TopicCollaboration {
   kind: "direct" | "topic" | "item";
   members: string[];
@@ -94,6 +103,8 @@ export interface TopicCollaboration {
   archivedWithParent?: boolean;
   /** Existing topic-specific choice, retained until its membership changes. */
   legacyAssistant?: TopicAssistant;
+  /** Original grant of a historical item. Unlinking must not grant access via its legacy projectId. */
+  legacyGrantRevision?: number;
   /** Stored only on a group. Items resolve the current parent on each new turn. */
   thinkingLevels?: Record<string, ThinkingEffort>;
   avatar?: string;

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Button, Popover, Spinner } from "@heroui/react";
 import {
-  canUseExternalChat, MAIN_BRAIN_SUPPORTED_KINDS,
+  canUseExternalChat, isKuloMainBrainKind, MAIN_BRAIN_SUPPORTED_KINDS,
   type ExternalAgentScanCandidate, type ExternalClientConnection, type KuloSettingsView,
 } from "@kulo/protocol";
 import { KuloApiError, kuloRest } from "../../kulo-api";
@@ -18,8 +18,7 @@ export interface FirstChatSetup {
 }
 
 type Candidate = ExternalAgentScanCandidate;
-const chatKinds = new Set<string>(MAIN_BRAIN_SUPPORTED_KINDS);
-const supportsChat = (c: Candidate) => c.status === "supported" && chatKinds.has(c.kind) && (c.kind !== "codex" || c.canChat === true);
+const supportsChat = (c: Candidate) => c.status === "supported" && isKuloMainBrainKind(c.kind);
 const selectable = (c: Candidate) => c.online && c.installed && supportsChat(c) && c.authenticated !== false;
 const candidateKey = (c: Candidate) => `${c.kind}:${c.envId}`;
 const changed = () => t("应用或设置已变化，请重新检测。", "The app or settings changed. Scan again.");
@@ -74,7 +73,6 @@ function describeCandidate(c: Candidate, verified: boolean, device: string) {
   const status = !c.online ? t("离线", "Offline") : c.authenticated === true ? t("已登录", "Signed in")
     : c.authenticated === false ? t("请在原应用登录", "Sign in to the app") : t("已发现", "Detected");
   const capability = c.status !== "supported" ? t("暂不支持", "Unsupported")
-    : !supportsChat(c) ? t("仅可执行", "Tasks only")
     : !selectable(c) ? "" : verified ? t("可以对话", "Ready to chat") : t("需要验证", "Verification needed");
   return [device, status, capability].filter(Boolean).join(" · ");
 }
@@ -83,13 +81,17 @@ interface PickerProps extends FirstChatSetup {
   connected: boolean; open: boolean; onOpenChange: (open: boolean) => void;
 }
 
+export const chooseAIButton = (onPress?: () => void) => (
+  <Button size="sm" className="kulo-composer-configure shrink-0" onPress={onPress}>{t("选择 AI", "Choose AI")}</Button>
+);
+
 export function FirstChatAIButton(p: PickerProps) {
   useI18n();
   const request = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState<string>();
   const [failure, setFailure] = useState<{ key: string; message: string; login: boolean }>();
   const scan = useAbortableResource(async (signal) => {
-    if (p.settings) return kuloRest.scanExternalAgents({}, { signal });
+    if (p.settings) return kuloRest.scanExternalAgents({ kinds: [...MAIN_BRAIN_SUPPORTED_KINDS] }, { signal });
     const settings = await kuloRest.getSettings(signal);
     signal.throwIfAborted();
     if (settings) p.onSettingsUpdated(settings);
@@ -142,7 +144,7 @@ export function FirstChatAIButton(p: PickerProps) {
     changeOpen(false);
     p.onOpenSettings(page);
   };
-  const installed = (scan.data?.candidates ?? []).filter((c) => c.installed)
+  const installed = (scan.data?.candidates ?? []).filter((c) => c.installed && isKuloMainBrainKind(c.kind))
     .sort((a, b) => Number(selectable(b)) - Number(selectable(a)));
   const devices = distinctLabels(scan.data?.devices ?? [], (d) => d.name, (d) => d.id);
   const single = installed.filter(selectable).length === 1;
@@ -151,7 +153,7 @@ export function FirstChatAIButton(p: PickerProps) {
   const title = t("选择聊天 AI", "Choose a chat AI");
   return (
     <Popover isOpen={p.open} onOpenChange={changeOpen}>
-      <Button size="sm" className="kulo-composer-configure shrink-0">{t("选择 AI", "Choose AI")}</Button>
+      {chooseAIButton()}
       <Popover.Content placement="top end" className="w-[360px] max-w-[calc(100vw-24px)] motion-reduce:animate-none">
         <Popover.Dialog className="flex min-w-0 flex-col gap-3">
           <Popover.Heading className="text-sm font-semibold text-foreground">{title}</Popover.Heading>
@@ -160,7 +162,7 @@ export function FirstChatAIButton(p: PickerProps) {
             : scan.error ? <p role="alert" className="break-words text-sm text-danger">{scan.error}</p>
             : scan.loading || !scan.data ? <div role="status" className="flex items-center gap-2 text-sm"><Spinner size="sm" />{scanning}</div>
             : !installed.length ? <p role="status" className="kulo-item-description">{noComputer
-              ? t("没有在线的电脑。", "No computers are online.") : t("未发现已安装的 AI 应用。", "No installed AI apps found.")}</p>
+              ? t("没有在线的电脑。", "No computers are online.") : t("未发现可用的 Pi 或 Antigravity。", "No available Pi or Antigravity apps found.")}</p>
             : (
               <div className="kulo-list-surface scrollbar max-h-[40dvh] overflow-y-auto" role="group" aria-label={t("已发现的 AI 应用", "Detected AI apps")}>
                 {installed.map((c) => {

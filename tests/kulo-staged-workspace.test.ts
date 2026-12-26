@@ -354,7 +354,7 @@ describe("Worker Staged Writes & Lifecycle", () => {
           x.finish("completed");
           return;
         }
-        wMand = sys.includes("isolated staged working copy") && sys.includes("Project: StagedRepo") && !sys.includes(liveReal);
+        wMand = sys.includes("isolated staged working copy") && sys.includes("Working directory: StagedRepo") && !sys.includes(liveReal);
         const sDir1 = await fixtureStagedDir(fx.hub, x.req.taskId);
         writeTree(sDir1, { "index.ts": "v=2;\n", "helper.ts": "h=1;\n" });
         const wEnv = await fx.hub.envManager.createWorkerExecutionEnv("local", pDir, {
@@ -597,7 +597,7 @@ describe("External Agent Staged Workspace, Audit & Bounds", () => {
     await waitReady(hub, card.id);
     ok(
       obsCwd !== projectDir, obsCwd.includes(j(card.id, "staged")),
-      obsPrompt.includes(`Project: Demo (project_id=${project.id})`),
+      obsPrompt.includes(`Working directory: Demo (project_id=${project.id})`),
       obsPrompt.includes("Workspace Mode: staged clone"),
     );
     no(obsPrompt.includes(sec));

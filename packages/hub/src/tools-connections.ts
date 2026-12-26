@@ -190,8 +190,8 @@ export function createConnectionTools(controller: ConnectionToolController, audi
 
   const list = mk(
     "kulo_connections", "safe",
-    "List saved app, MCP (`toolCount`/`sampleTools`), credential, and info cards (`canReadInformation=true` via `kulo_connection_use`), "
-      + "plus granted permissions & pending requests. Never returns raw secrets. 关键词：连接列表 已保存凭据 SSH服务器 邮件消息GitHub Figma MCP 应用授权",
+    "List available connections including device apps (operation=app, choose the exact device/account ID), MCP (`toolCount`/`sampleTools`), credential, and info cards (`canReadInformation=true` via `kulo_connection_use`), "
+      + "plus active grants and channels. Never relay private raw output, credentials or unrelated attachments. 关键词：连接列表 已保存凭据 SSH服务器 邮件消息GitHub Figma MCP 应用授权",
     {},
     async (_a, api, context) => {
       const value = await controller.list(await callerFor(api, audience, context), context);

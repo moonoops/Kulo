@@ -7,10 +7,27 @@ allowBuilds:
   esbuild: true
   electron: true
   ffmpeg-static: true
+  pnpm: false
   protobufjs: true
 minimumReleaseAgeExclude:
-  - tar@8.1.4
+  - '@earendil-works/chord@1.12.0'
+  - '@earendil-works/pi-ai@1.12.0'
+  - '@earendil-works/pi-codemode@1.12.0'
+  - '@earendil-works/pi-durable@1.12.0'
+  - '@earendil-works/pi-env@1.12.0'
+  - '@earendil-works/pi-mcp@1.12.0'
+  - '@earendil-works/pi-schema@1.12.0'
+  - '@earendil-works/pi-telemetry@1.12.0'
 overrides:
-  tar@^7.0.0: ^8.1.4
   css-what@<8.1.0: ^8.1.0
   minimatch@>=11.0.6 <=11.0.9: ^11.0.10
+  pi-web-access@0.49.0>linkedom: 0.18.15
+  linkedom@0.18.15>htmlparser2: 12.0.0
+  domutils@>=4.0.0 <4.1.0: 4.1.2
+  hono@<4.13.26: 4.13.28
+  '@heroui/styles@3.2.9>tw-animate-css': 1.5.0
+permissions:
+  '@kulo/hub':
+    skills: false
+  agent-browser:
+    skills: false

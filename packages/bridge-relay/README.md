@@ -2,7 +2,7 @@
 
 Kulo Bridge Relay is an optional, minimal, zero-payload-storage reverse HTTPS-to-WebSocket tunnel for Kulo Personal Bridge (`/_bridge/personal/*`). It lets personal cloud agents (such as ChatGPT Dots, Grok Bot, and Meta Muse) reach a Kulo Hub behind NAT without exposing a public IP or home router port.
 
-Distributed under the [Apache-2.0 license](LICENSE), the relay runs independently on **Cloudflare Workers** (Hibernatable WebSocket Durable Objects) or **Node.js 22 / Docker** (with SQLite state).
+Distributed under the [Apache-2.0 license](LICENSE), the relay runs independently on **Cloudflare Workers** (Hibernatable WebSocket Durable Objects) or **Node.js 22.24 / Docker** (with SQLite state).
 
 ## Security & Privacy Model
 

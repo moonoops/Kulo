@@ -6,7 +6,7 @@ import { makeSettings } from "../test/helpers/fixtures";
 import { deferred, findElements, findElementsWhere, pressButton, renderWithHooks, resetReactHarness, visibleText } from "../test/helpers/react-harness";
 import { FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
 import {
-  buildMainBrainProviderGroups, buildMainModelChangePatch, buildMainProviderChangePatch, buildMainThinkingChangePatch,
+  buildMainBrainProviderGroups, buildMainModelChangePatch, buildMainProviderChangePatch, buildMainThinkingChangePatch, firstChatModelPatch,
 } from "./features/settings/main-brain-provider-options";
 import { KuloApiError, kuloRest } from "./kulo-api";
 import { focusComposerIfUnblocked } from "./features/shell/use-conversation-state";
@@ -115,6 +115,20 @@ async function picker(candidates: ExternalAgentScanCandidate[], settings = first
   return { props, data, scan, connect, save, render, press };
 }
 
+it("uses the same AI trigger for first chat and per-agent setup without submitting the draft", async () => {
+  const { tree, onConfigure, onSubmit } = renderC({ draftText: "draft" });
+  const trigger = (view: Parameters<typeof findElements>[0]) => findElements<ComponentProps<typeof Button>>(view, Button)
+    .find(b => typeof b.props.className === "string" && b.props.className.includes("kulo-composer-configure"))!.props;
+  const direct = trigger(tree);
+  expect(direct.children).toBe("选择 AI");
+  pressButton(tree, "选择 AI", Button);
+  expect(onConfigure).toHaveBeenCalledOnce();
+  expect(onSubmit).not.toHaveBeenCalled();
+  resetReactHarness();
+  const first = trigger((await picker([])).render());
+  expect([first.children, first.size, first.className]).toEqual([direct.children, direct.size, direct.className]);
+});
+
 it("opens the in-place picker from a draft and requires an explicit send after choosing, including with an attachment", () => {
   const attachment = { id: "file", kind: "file" as const, url: "/file", name: "安排.pdf", size: 3, mimeType: "application/pdf" };
   const opts: ComponentProps<typeof KuloComposer> = {
@@ -154,14 +168,16 @@ it("distinguishes identically named computers before the first connection", asyn
 });
 
 it("only validates the selected chat AI and saves its exact client and default model without a gateway", async () => {
-  const p = await picker([codex, agy, { ...agy, kind: "claude-code", label: "Claude Code", authenticated: null }]);
+  const p = await picker([codex, agy, { ...agy, kind: "pi", label: "Pi", authenticated: null }]);
   expect(p.scan).toHaveBeenCalledOnce();
   expect(p.connect).not.toHaveBeenCalled();
   expect(p.save).not.toHaveBeenCalled();
   const list = visibleText(p.render());
-  for (const label of ["已登录", "仅可执行", "需要验证", "已发现"]) expect(list).toContain(label);
+  expect(p.scan.mock.calls[0]![0]).toEqual({ kinds: ["antigravity", "pi"] });
+  expect(list).not.toContain("Codex");
+  for (const label of ["已登录", "需要验证", "已发现"]) expect(list).toContain(label);
   p.press(/验证并使用 Antigravity/);
-  p.press(/验证并使用 Claude Code/);
+  p.press(/验证并使用 Pi/);
   await tick();
   expect(p.connect).toHaveBeenCalledOnce();
   eq(p.connect.mock.calls[0]![0], { kind: agy.kind, envId: agy.envId, clientId: "console", runTest: true, commandId: expect.any(String) });
@@ -172,21 +188,16 @@ it("only validates the selected chat AI and saves its exact client and default m
   expect(p.props.onOpenSettings).not.toHaveBeenCalled();
 });
 
-it.each([true, false])("checks the verified Codex chat capability after discovery before selecting it (%s)", async (mainBrain) => {
-  const p = await picker([{ ...codex, canChat: true }]);
+it.each([true, false])("excludes Codex even when discovery and the client report chat capability (%s)", async (mainBrain) => {
+  const p = await picker([{ ...codex, canChat: mainBrain }, { ...agy, kind: "dsh", label: "DSH" }]);
   const app: ExternalClientConnection = {
     ...client, id: "codex:desk", kind: "codex", models: [{ id: "astra", name: "Astra", isDefault: true }],
     capabilities: { mainBrain, models: true, permissions: true, collaboration: true, resume: true, cancel: true, terminalEvidence: "native" },
   };
-  const settings = firstSettings();
-  settings.externalClients = { [app.id]: app };
-  p.connect.mockResolvedValueOnce({ ...connectedResult(), clientId: app.id, kind: app.kind, label: "Codex", settings });
-  p.press(/验证并使用 Codex/);
-  await tick();
-  if (mainBrain) expect(p.save.mock.calls[0]?.[2]).toMatchObject({ mainBrain: {
-    provider: "acp:codex", clientId: app.id, modelId: "astra",
-  } });
-  else expect(p.save).not.toHaveBeenCalled();
+  expect(firstChatModelPatch(model, app)).toBeNull();
+  expect(visibleText(p.render())).not.toMatch(/Codex|DSH|验证并使用/);
+  expect(p.connect).not.toHaveBeenCalled();
+  expect(p.save).not.toHaveBeenCalled();
 });
 
 it("recovers a failed settings load before searching or testing any AI", async () => {
@@ -205,7 +216,7 @@ it("recovers a failed settings load before searching or testing any AI", async (
   expect(connect).not.toHaveBeenCalled();
 });
 
-it.each([["仅可执行", [codex]], ["未发现", []], ["请在原应用登录", [{ ...agy, authenticated: false }]]] as const)(
+it.each([["暂不支持", [{ ...agy, status: "reserved" }]], ["未发现", []], ["请在原应用登录", [{ ...agy, authenticated: false }]]] as const)(
   "offers recovery without verification in the %s state", async (message, candidates) => {
     const p = await picker([...candidates]);
     const list = visibleText(p.render());
@@ -296,7 +307,7 @@ it("limits chat models to the chosen client until the provider is changed", () =
   eq(buildMainModelChangePatch(value, "one", groups), { mainBrain: { ...brain, modelId: "one" } });
   eq(buildMainThinkingChangePatch(value, "high"), { mainBrain: { ...brain, thinkingLevel: "high" } });
   eq(buildMainProviderChangePatch(value, brain.provider, groups, clients), { mainBrain: brain });
-  eq(buildMainProviderChangePatch(value, "acp:hermes", groups, clients), { mainBrain: { provider: "acp:hermes", modelId: "other", thinkingLevel: "medium" } });
+  eq(buildMainProviderChangePatch(value, "acp:hermes", groups, clients), null);
 });
 
 it.each([false, true])("M11 Stop restores focus when unblocked (overlay=%s)", (blocked) => {

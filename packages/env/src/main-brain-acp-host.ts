@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  mainBrainPostureForKind, MAIN_BRAIN_SUPPORTED_KINDS as CHAT_KINDS,
+  mainBrainPostureForKind, EXTERNAL_CHAT_KINDS, MAIN_BRAIN_SUPPORTED_KINDS as PRIMARY_KINDS,
   type ExecutionTrustMode, type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
@@ -18,8 +18,7 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import {
-  decideMainBrainPermission, isAllowedMainBrainPermission, MAIN_BRAIN_ALLOWED_PERMISSIONS,
-  selectMainBrainPermissionChoice,
+  decideMainBrainPermission,
 } from "./main-brain-permission-policy.js";
 import {
   buildThreePlaneTurnPrompt, mainBrainInstructionTracker, usesOutOfBandStaticSoulChannel,
@@ -48,7 +47,8 @@ export {
 
 export const MAIN_BRAIN_DEFAULT_AGENT_NAME = "kulo-main" as const;
 export const MAIN_BRAIN_ISOLATION_ERROR_CODE = "main_brain_isolation_failed" as const;
-export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Set(CHAT_KINDS);
+export const MAIN_BRAIN_SUPPORTED_KINDS: ReadonlySet<ExternalAgentKind> = new Set(PRIMARY_KINDS);
+const CHAT_KINDS: ReadonlySet<ExternalAgentKind> = new Set(EXTERNAL_CHAT_KINDS);
 export const MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS: ReadonlySet<string> = new Set("plan grill-me learn schedule compact goal automation plugin".split(" "));
 const FOREIGN_DIRS = [".gemini/config/skills", ".gemini/config/plugins", ".gemini/skills", ".gemini/plugins", ".gemini/antigravity/skills", ".agents/skills"];
 const DSH_DISABLED_PLUGINS = [
@@ -238,10 +238,10 @@ type MainBrainWorkspace = Partial<Pick<Extract<ExternalAgentRequest, { operation
 function mainBrainProjectGrant(req: MainBrainWorkspace, registry?: ProjectDirectoryRegistry) {
   const { projectId, directoryId, grantRevision, cwd } = req;
   if (!registry || !projectId || !directoryId || !grantRevision || !cwd || cwd === "/") {
-    throw new Error("Incomplete main-brain project directory grant");
+    throw new Error("Incomplete main-brain directory grant");
   }
   const grant = registry.validate(projectId, cwd, grantRevision);
-  if (grant.directoryId !== directoryId || grant.workspaceDir !== canon(cwd)) throw new Error("Project directory grant changed");
+  if (grant.directoryId !== directoryId || grant.workspaceDir !== canon(cwd)) throw new Error("Working directory grant changed");
   return grant;
 }
 
@@ -252,7 +252,7 @@ export function resolveMainBrainWorkspace(
   const { projectId, directoryId, grantRevision, cwd } = req;
   if (projectId !== undefined || directoryId !== undefined || grantRevision !== undefined) {
     if (posture !== "federated_os" || req.readOnly || (req.workspaceMode && req.workspaceMode !== "direct")) {
-      throw new Error("Main-brain project access requires a direct federated workspace");
+      throw new Error("Main-brain directory access requires a direct federated workspace");
     }
     return mainBrainProjectGrant(req, registry).workspaceDir;
   }
@@ -291,7 +291,7 @@ export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
 }): PreparedMainBrainLaunch {
   const { kind, stateDir } = o;
   if (kind === "codex" && o.posture === "federated_os") throw new Error("Codex chat requires isolation");
-  if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
+  if (!CHAT_KINDS.has(kind)) throw new Error(`Unsupported chat client: ${kind}`);
   const posture = resolveMainBrainPosture(kind, o.posture);
   const agentName = sanitizeAgentName(o.agentName);
   const home = o.homeDir ?? os.homedir();
@@ -387,7 +387,7 @@ export async function launchMainBrainAcpTurn(
   if (!mb || mb.mode !== "main_brain") throw new Error("Missing mainBrain options");
   const kind = req.binding.kind;
   if (kind === "codex" && (!req.modelRequirement || mb.posture === "federated_os")) throw new Error("Codex chat requires a verified isolated model");
-  if (!MAIN_BRAIN_SUPPORTED_KINDS.has(kind)) throw new Error(`Unsupported main-brain client: ${kind}`);
+  if (!CHAT_KINDS.has(kind)) throw new Error(`Unsupported chat client: ${kind}`);
   if (!o.executable) throw new Error(`${kind === "antigravity" ? "Antigravity" : kind} executable unavailable`);
 
   const prep = prepareMainBrainAcpLaunchConfig({
@@ -403,7 +403,7 @@ export async function launchMainBrainAcpTurn(
     }
     if (target !== undefined) {
       projectRegistry.assertNoOtherProject(target, req.projectId);
-      if (req.projectId && !within(canon(target), prep.cwd)) throw new Error("Outside authorized project directory");
+      if (req.projectId && !within(canon(target), prep.cwd)) throw new Error("Outside authorized working directory");
     }
   } : undefined;
 

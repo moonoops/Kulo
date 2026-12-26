@@ -30,7 +30,7 @@ export function pickDirectory(dev: ProjectDevice, path: string, projects: readon
   const key = directoryKey(dev.id, path);
   const p = projects.find((project) => !project.deletedAt && directoryKey(project.deviceId, project.workspaceDir) === key);
   if (p) {
-    if (p.dataPolicy || p.availability !== "ready") throw new Error(t("目录暂不可用", "The folder is unavailable"));
+    if (p.dataPolicy || (p.availability !== "ready" && !p.requiresAuthorization)) throw new Error(t("目录暂不可用", "The folder is unavailable"));
     return linkedDirectory({ projectId: p.id, grantRevision: p.grantRevision }, projects);
   }
   return { deviceId: dev.id, deviceName: dev.name, path, commandId: crypto.randomUUID() };
@@ -43,8 +43,11 @@ export async function authorizeDirectories(
   create: (input: P.CreateProjectInput) => Promise<{ project: P.ProjectView }>,
   onGranted: (row: TopicDirectory, project: P.ProjectView) => void,
 ) {
-  const invalid = rows.some((entry) => entry.grant ? !currentDirectory(entry, projects) :
-    (!entry.commandId || !entry.deviceId || !projectDirectoryBasename(entry.path) || entry.path !== entry.path.trim()));
+  const invalid = rows.some((entry) => {
+    if (!entry.grant) return !entry.commandId || !entry.deviceId || !projectDirectoryBasename(entry.path) || entry.path !== entry.path.trim();
+    const p = currentDirectory(entry, projects);
+    return !p || p.requiresAuthorization || p.availability === "unavailable";
+  });
   if (invalid) throw new Error(t("目录已变更或不可用，请重新选择。", "A folder changed or is unavailable. Select it again."));
   const grants: P.CollaborationDirectory[] = [];
   for (const row of rows) {

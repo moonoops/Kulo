@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
+  ROOT_CONVERSATION_ID,
   type ConversationId, type JsonObject, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
-import { resolveValidatedAndroidInput } from "../android-delivery.js";
 import { LARK_BUNDLES } from "../assistant-state.js";
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import { assertTicketControlCasInTx, assertTicketOperationInTx, captureTicketControlSnapshotInTx, ticketReviewScope } from "../ticket-review.js";
@@ -19,11 +18,7 @@ import type { CustomizationCaller, KuloCustomizationService } from "../customiza
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
 import { canAnswerWorkerPermission } from "../scheduler-relay.js";
 import { submitStagedDecisionInTx } from "../staged-review.js";
-import { validateRelationshipReviewDecision } from "../personality.js";
 import { KuloProjectsDoc, ProjectError } from "../projects.js";
-import { RELATIONSHIP_REVIEW_INSTRUCTIONS } from "../prompts/events-and-jobs.js";
-import { buildRecentWorkSnapshot } from "../task-boards.js";
-import { RelationshipReviewsDoc } from "../personality.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "../settings-assistant.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "../state.js";
 import { workerBoardContext, readTaskBoard, searchTaskBoards, writeTaskBoardInTx } from "../task-boards.js";
@@ -36,7 +31,6 @@ import { injectEventToolsInTx } from "../tool-surface.js";
 import {
   computePendingActionPayloadHash, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
 } from "../tools-assistant.js";
-import type { AndroidToolScope } from "../tools-android.js";
 import type { AskUserForTicketParams, BoardToolParams } from "../tools-router.js";
 import { submitNativeInput } from "../native-input-cards.js";
 import { cardProjectScope, isNativeInputCard, UiCardError, type UiSubmitOutcome } from "../ui-cards.js";
@@ -75,6 +69,8 @@ export async function executeAssistantPendingAction(rt: HubRuntime, action: P.As
     return { ok: false, preDispatch: true, error: "待确认动作缺少有效目标绑定（binding），已拒绝执行。" };
   }
   const b = action.binding;
+  const confirmedHa = (work: () => Promise<unknown>, fallback: string) =>
+    runHa(() => rt.homeAssistant.runConfirmed(b, work), fallback);
   switch (action.kind) {
     case "spark_create_draft": {
       const targetEnvId = (b.envId ?? action.envId)?.trim();
@@ -98,19 +94,19 @@ export async function executeAssistantPendingAction(rt: HubRuntime, action: P.As
       return compact({ ok: res.ok, preDispatch: res.preDispatch, error: res.error || undefined });
     }
     case "ha_call_service":
-      return runHa(() => rt.homeAssistant.callService(compact({
+      return confirmedHa(() => rt.homeAssistant.callService(compact({
         domain: str(ap.domain) ?? "", service: str(ap.service) ?? "", entityId: str(ap.entityId),
         serviceData: ap.serviceData !== undefined ? sanitizeServiceData(ap.serviceData) : undefined, triggerSource: "user_confirmed_l2" as const,
       })), "HA 服务调用失败。");
     case "ha_upsert_automation": {
       const configId = str(ap.configId) ?? "", cfg = asRecord(ap.config);
       return !configId || !cfg ? { ok: false, preDispatch: true, error: "自动化参数缺失。" }
-        : runHa(() => rt.homeAssistant.upsertAutomation({ configId, config: cfg }), "写入 HA 自动化失败。");
+        : confirmedHa(() => rt.homeAssistant.upsertAutomation({ configId, config: cfg }), "写入 HA 自动化失败。");
     }
     case "ha_delete_automation": {
       const configId = str(ap.configId) ?? "";
       return !configId ? { ok: false, preDispatch: true, error: "缺少自动化 ID。" }
-        : runHa(() => rt.homeAssistant.deleteAutomation(configId), "删除 HA 自动化失败。");
+        : confirmedHa(() => rt.homeAssistant.deleteAutomation(configId), "删除 HA 自动化失败。");
     }
     case "lark_send_reply": {
       const profile = readNonEmptyString(ap.profile) ?? "default";
@@ -129,7 +125,7 @@ export async function executeAssistantPendingAction(rt: HubRuntime, action: P.As
       const res = await rt.larkConnector.executeConfirmedReply(compact({
         profile, chatId, text, threadId, replyToMessageId,
         expectedBinding: {
-          profile: b.profile ?? profile,
+          profile: b.profile ?? profile, envId: b.envId, sourceVersion: b.sourceVersion,
           accountId: b.accountId,
           chatId: b.chatId ?? chatId,
           threadId: b.threadId,
@@ -761,65 +757,6 @@ export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Read
   return compact({ boardContext, reviewContext: pack.promptSection, reviewMaterialized: tk.externalExecution ? pack.materialized : undefined });
 }
 
-export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScope & { deviceId: string }, action: P.AndroidAction, args: Record<string, unknown>) {
-  return resolveValidatedAndroidInput({ uploads: rt.uploads, mediaSource: (cid) => rt.mediaSource(cid), validateMediaInput: (id, src) => rt._rt.mediaDelivery.validateMediaInput(id, src) }, scope, action, args);
-}
-
-export async function canReviewRelationship(rt: HubRuntime): Promise<boolean> {
-  if (rt._rt.closed || rt._rt.recovering) return false;
-  const [st, sa] = await Promise.all([rt.harness.snapshot(KuloStateDoc, BG), rt.harness.snapshot(SettingsAssistantDoc, BG)]);
-  const cids = new Set([
-    Number(rt.rootConversation.id),
-    ...Object.values(st?.topics ?? {}).filter((t) => !t.deletedAt).map((t) => t.conversationId),
-    ...(sa?.conversationId == null ? [] : [sa.conversationId]),
-  ]);
-  const busy = await Promise.all([...cids].map(async (id) => {
-    const [live, inbox] = await Promise.all([rt.harness.snapshot(LiveDoc, id as ConversationId, BG), rt.harness.snapshot(InboxDoc, id as ConversationId, BG)]);
-    return Boolean(live?.run || inbox?.items.length || live?.compactions?.some((c) => c.blocking));
-  }));
-  return !busy.some(Boolean);
-}
-
-export async function reviewRelationship(rt: HubRuntime, inp: { current: string; updates: string; signal: AbortSignal }) {
-  if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
-  if (!await canReviewRelationship(rt)) return { content: null, defer: true };
-  if (!rt._rt.settingsStore.getModel().defaultModel.trim()) return { content: null, defer: true };
-  const agent = rt._resolveOrchestratorAgent();
-  const [st, pr, forgotten] = await Promise.all([
-    rt.harness.snapshot(KuloStateDoc, BG), rt.harness.snapshot(KuloProjectsDoc, BG), rt.personality.getForgottenTerms(),
-  ]);
-  const conv = await rt.harness.createConversation({
-    ownership: { kind: "ownerless" },
-    agent: { ...agent, extensions: [rt._rt.ext.redactionExt], maxTurns: 1, instructions: RELATIONSHIP_REVIEW_INSTRUCTIONS },
-  }, BG);
-  await rt.harness.commit(async (tx) => {
-    const r = await tx.doc(RelationshipReviewsDoc);
-    r.conversationIds = [...r.conversationIds, Number(conv.id)].slice(-128);
-  }, BG);
-  const abort = () => void conv.abort(BG).catch((e) => console.error("[KuloRelationshipAbort]", e));
-  inp.signal.addEventListener("abort", abort, { once: true });
-  try {
-    if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
-    const sub = await conv.submit({
-      type: "input", whenBusy: "reject",
-      content: JSON.stringify({
-        current: inp.current, newConversationEvidence: inp.updates,
-        currentActivity: { foregroundBusy: false, work: buildRecentWorkSnapshot({ state: st, projects: pr, conversationId: Number(rt.rootConversation.id) }).content },
-        ...(forgotten.length ? { forgottenTerms: forgotten.map((i) => i.term) } : {}),
-      }),
-    }, BG);
-    await sub.wait(BG);
-    if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
-    const entry = (await conv.entries({}, 10, undefined, BG)).items.find((i) => AssistantEntry.is(i));
-    const msg = entry && AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
-    if (!msg || msg.role !== "assistant") throw new Error("主模型未返回有效的协作关系检查结果。");
-    if (msg.stopReason === "error" || msg.stopReason === "aborted" || msg.stopReason === "length") throw new Error("主模型未完整完成协作关系检查。");
-    return validateRelationshipReviewDecision(msg.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim(), inp.current, forgotten);
-  } finally {
-    inp.signal.removeEventListener("abort", abort);
-  }
-}
-
 export { computeHubUsageStats } from "./hub-usage.js";
 
 export async function transcribeHubVoiceAsset(
@@ -832,17 +769,17 @@ export async function transcribeHubVoiceAsset(
     if (topicId && (!t || t.deletedAt != null)) throw new VoiceError(404, "voice_topic_not_found", "通话所属会话不存在或已删除。");
     if ((opts.expectedConversationId != null && opts.expectedConversationId !== t?.conversationId)
       || (opts.projectId !== undefined && t?.projectId != null && opts.projectId !== t.projectId)) {
-      throw new ProjectError(409, "project_binding_changed", "会话或项目已变更，请确认后重试。");
+      throw new ProjectError(409, "project_binding_changed", "会话或关联目录已变更，请确认后重试。");
     }
     const projectId = opts.projectId ?? t?.projectId;
-    const scope = await chatProjectScope(tx, { projectId, targetDeviceId: t?.targetDeviceId }, undefined, opts.expectedProjectScope);
+    const scope = await chatProjectScope(tx, { projectId, targetDeviceId: t?.targetDeviceId, collaboration: t?.collaboration }, undefined, opts.expectedProjectScope);
     return { scope, cid: t?.conversationId, topicProject: t?.projectId ?? null };
   };
   const dest = await rt.harness.commit(readTarget, c);
   const recheck = () => rt.harness.commit(async (tx) => {
     const cur = await readTarget(tx);
     if (cur.cid !== dest.cid || cur.scope !== dest.scope || cur.topicProject !== dest.topicProject) {
-      throw new ProjectError(409, "project_binding_changed", "会话或项目已变更，请确认后重试。");
+      throw new ProjectError(409, "project_binding_changed", "会话或关联目录已变更，请确认后重试。");
     }
     const access = await ticketReviewScope(tx);
     const sameTopic = cur.cid !== undefined && (opts.projectId === undefined || opts.projectId === cur.topicProject);

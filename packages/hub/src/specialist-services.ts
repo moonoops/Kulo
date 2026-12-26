@@ -10,8 +10,9 @@ import type { RecurringHost } from "./recurring-plan.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { SpecialistCards, type Decision, type Choice } from "./specialist-cards.js";
 import { SpecialistRequests } from "./specialist-requests.js";
-import { approveService, recurringGrant, runMemberStep } from "./specialist-execution.js";
+import { approveService, recurringGrant, recurringHandoffGrant, runMemberStep } from "./specialist-execution.js";
 import { backgroundOffer, chooseBackground, retireAccount, safeBackground, SpecialistModels, updateBackground } from "./specialist-models.js";
+import { prepareRecurringHandoff } from "./recurring-handoff.js";
 import { KuloStateDoc } from "./state.js";
 
 export class SpecialistServices {
@@ -41,7 +42,8 @@ export class SpecialistServices {
       pauseSchedule: id => hub.ongoingTasks.pauseApproved(id),
     });
     this.recurring = {
-      grant: recurringGrant,
+      grant: recurringGrant, handoffGrant: recurringHandoffGrant,
+      handoff: input => prepareRecurringHandoff(hub, input),
       execute: async input => {
         if (input.evolverId && input.requestId === input.evolverId && input.memberId === "evolver") {
           const run = await this.evolver.periodic(input.requestId, input.runId, input.signal);

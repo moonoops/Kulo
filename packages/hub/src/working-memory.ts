@@ -7,6 +7,7 @@ import { projectScope } from "./chat-project-scope.js";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
+import { tidyPreference } from "./memory-preference-language.js";
 import { isSafeMemoryText } from "./memory-helpers.js";
 import { authorityEpoch, contextAuthorityStampInTx } from "./native-memory-scope.js";
 import { matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
@@ -84,6 +85,30 @@ const OUTCOME_LABEL: Record<TicketOutcomeKind, string> = {
   ticket_ready_for_review: "待审核交付", ticket_applied: "已合入应用", ticket_stopped: "已停止",
   ticket_obsolete: "已作废（未交付）", ticket_superseded: "已被新任务取代（未交付）", ticket_failed: "执行失败",
 };
+
+// The anchor establishes who spoke. Only a complete, affirmative utterance can
+// establish a decision. Do not let a paraphrase change the object or polarity.
+function tentative(text: string) {
+  return /[?？“”「」『』"`]|(?:吗|呢|么|吧)$|要不要|该不该|能不能|可不可以|好不好|行不行|对不对|[是能可]否|怎么|如何|什么|你觉得/u.test(text)
+    || /如果|假设|假如|假定|要是|或许|可能|也许|不确定|考虑|待定|没决定|未决定|没想好|待确认|讨论|探讨|举例|例如|例子|示例|转述|引用/u.test(text)
+    || /\b(?:if|unless|whether|maybe|perhaps|suppose|assuming|hypothetical|might|could|should|would|unsure|tentative|considering|discuss|example|quote)\b/iu.test(text);
+}
+
+const explicitChoice = /^(?:我(?:们)?(?:已(?:经)?|正式)?(?:决定|确定|确认|选择|承诺|拍板)|就(?:这么定|按|用|选)|(?:i|we)\s+(?:(?:have|already)\s+)?(?:decide(?:d)?|choose|chose|confirm(?:ed)?|commit(?:ted)?\s+to)\b)[，,:：\s]*/iu;
+export function userEvidence(
+  anchor: { text: string; charOffset?: number; isPartial?: boolean }, summary: string, category: WorkingMemoryCategory,
+): WorkingMemoryEvidenceLevel {
+  const source = tidyPreference(anchor.text), claim = tidyPreference(summary);
+  if (anchor.isPartial || anchor.charOffset || tentative(source) || tentative(claim)) return "assistant_proposal";
+  const prefix = source.match(explicitChoice)?.[0];
+  if (category === "fact") {
+    const decisionClaim = /决定|承诺|确认|\b(?:decide[ds]?|commit(?:ted)?|confirmed)\b/iu.test(claim);
+    return prefix || decisionClaim ? "assistant_proposal" : "external_reference";
+  }
+  if (!prefix || prefix.length >= source.length) return "assistant_proposal";
+  const firstPerson = claim.replace(/^用户/u, "我").replace(/^(?:the )?user\b/iu, "I");
+  return source === firstPerson ? "user_decision" : "assistant_proposal";
+}
 
 export const isSuspiciousMemoryInstruction = (text: string) => Boolean(text && SUSPICIOUS.some((p) => p.test(text)));
 export const bucketIdForScope = (s: WorkingMemoryScope) => (s.kind === "global" ? "global" : s.kind === "project" ? `project:${s.projectId}` : `topic:${s.topicId}`);
@@ -343,7 +368,7 @@ function recordVisibility(
   const liveProj = (id?: string) => !id || Boolean(projs?.projects?.[id] && projs.projects[id]!.deletedAt === undefined);
   const show = (direct: boolean, title?: string, prId?: string) => ({
     visible: true, direct,
-    hint: direct ? undefined : r.provenance.ticketId ?? (prId ? (projs?.projects?.[prId]?.name ? `项目「${projs.projects[prId]!.name.slice(0, 32)}」` : "项目检索") : title ? `话题「${title.slice(0, 32)}」` : "历史摘要"),
+    hint: direct ? undefined : r.provenance.ticketId ?? (prId ? (projs?.projects?.[prId]?.name ? `目录「${projs.projects[prId]!.name.slice(0, 32)}」` : "目录检索") : title ? `话题「${title.slice(0, 32)}」` : "历史摘要"),
   });
   const pTid = r.provenance.topicId;
   const pTopic = pTid ? st?.topics?.[pTid] : undefined;

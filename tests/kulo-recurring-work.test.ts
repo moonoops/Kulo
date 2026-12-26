@@ -71,7 +71,10 @@ async function fixture(disk = false) {
   }));
   const scheduler = new MainCheckinScheduler({
     get harness() { return harness; }, isClosed: () => false, isRecovering: () => false, canMutateState: () => true,
-    now: () => clocks.now, redact: t => t, recurring: { grant: async (_tx, _plan, id) => grants.get(id), execute, lark },
+    now: () => clocks.now, redact: t => t, recurring: { grant: async (_tx, _plan, id) => grants.get(id), execute, lark,
+      // The scheduler-only fixture models an explicitly shared account.
+      handoff: async ({ material }) => ({ material: material!, restricted: false, assertCurrent: async () => {} }),
+    },
   });
   const registry = createRegistry();
   registry.install(scheduler.extension);
@@ -131,6 +134,16 @@ async function fixture(disk = false) {
 }
 
 describe("approved scheduled member work", () => {
+  it("keeps the bound recurring plan live when only a different Lark connection is removed", async () => {
+    const f = await fixture();
+    await f.ongoing.createApproved(f.plan);
+    expect(await f.ongoing.revoke({ source: "lark", profiles: ["other"] })).toBe(0);
+    expect((await f.row()).status).toBe("active");
+    expect(await f.ongoing.revoke({ source: "lark", profiles: ["test"] })).toBe(1);
+    expect((await f.row()).status).toBe("paused");
+    expect(f.doc.writes).toEqual([]);
+  });
+
   it("runs a confirmed plan from Coder's chat on the bound models and publishes only failures to that chat", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(day(21, 10));
@@ -140,6 +153,7 @@ describe("approved scheduled member work", () => {
       config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
       scripted: { models }, enableLocalEnv: false,
       respond: (ctx, call) => {
+        if (extractSystemText(ctx).includes("私有连接材料交接")) return JSON.stringify({ material: "需求标记 XQ73，增加离线检索。" });
         if (extractSystemText(ctx).includes("已批准的计划里执行一个独立步骤")) {
           return call.model.id === "designer-api" ? "排版稿" : "初稿 " + (++n);
         }
@@ -164,7 +178,8 @@ describe("approved scheduled member work", () => {
       (await tx.doc(AssistantDoc)).lark = { enabled: true, selectedProfiles: ["test"] };
     }, BG);
     doc.disconnected = true;
-    doc.messages = [{ chat_id: "oc_proj", message_id: "m", create_time: day(21, 14), content: "仅 Coder 可见的群原文" }];
+    doc.messages = [{ chat_id: "oc_proj", message_id: "m", create_time: day(21, 14), sender_name: "无关人名 RL27",
+      content: "原文标记 RAW82，需求标记 XQ73，增加离线检索。\n附件：保密简历 ATTACH93" }];
     const save = (name: string) => hub.collaboration.saveAgent({
       name, memory: "private-note-" + name, instructions: "duty-" + name,
       assistant: { defaultProvider: "openai", defaultModel: name.toLowerCase() + "-api", thinkingLevel: "off" },
@@ -202,10 +217,15 @@ describe("approved scheduled member work", () => {
     await tick(21);
     const calls = () => fx.scripted!.calls.filter(c => extractSystemText(c.ctx).includes("已批准的计划里执行一个独立步骤"));
     expect(calls().map(c => c.modelId)).toEqual(["coder-api", "designer-api"]);
-    expect(allUserText(calls()[0]!.ctx)).toContain("仅 Coder 可见的群原文");
+    const review = fx.scripted!.calls.filter(c => extractSystemText(c.ctx).includes("私有连接材料交接"));
+    expect(review.map(c => c.modelId)).toEqual(["test-model"]);
+    expect(allUserText(review[0]!.ctx)).toContain("RAW82");
+    expect(allUserText(review[0]!.ctx)).not.toMatch(/RL27|ATTACH93|private-note|duty-Coder/);
+    expect(allUserText(calls()[0]!.ctx)).toContain("XQ73");
+    expect(JSON.stringify(calls())).not.toMatch(/RL27|RAW82|ATTACH93/);
     expect(JSON.parse(allUserText(calls()[1]!.ctx))).toEqual({ instruction: "排版", material: "初稿 1" });
     expect(JSON.stringify(calls())).not.toContain("private-note-");
-    expect(JSON.stringify(calls()[1])).not.toContain("仅 Coder 可见的群原文");
+    expect(JSON.stringify(calls()[1])).not.toContain("XQ73");
     expect(doc.writes).toEqual(["<p>排版稿</p>"]);
     await tick(22);
     expect(calls().map(c => c.modelId)).toEqual(["coder-api", "designer-api", "coder-api"]);

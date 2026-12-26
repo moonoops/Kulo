@@ -23,7 +23,7 @@ import { ContentPublicationEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
-import { readWorkspaceAuthor, workspaceMember } from "./workspace-context.js";
+import { privateLegacyItem, readWorkspaceAuthor, workspaceMember } from "./workspace-context.js";
 
 export const signature = (fields: unknown) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 export function denied(): never {
@@ -162,7 +162,7 @@ function participates(access: HistoryAccess, topic: P.TopicSummary, reader: stri
 // expires outstanding reads without forcing a full re-embedding of the group.
 export function sourceBinding(access: HistoryAccess, source: HistorySourceAccess) {
   const c = source.topic.collaboration;
-  if (!c || source.topic.id === "root") return source.version;
+  if (!c || source.topic.id === "root" || privateLegacyItem(access.state, source.topic)) return source.version;
   const parent = c.parentId ? access.state.topics?.[c.parentId]?.collaboration : undefined;
   return signature([source.version, c.kind, c.members, c.kind === "direct" ? null : c.revision, c.parentId, parent?.revision]);
 }
@@ -174,7 +174,8 @@ export function historyView(access: HistoryAccess, caller: number, scope: P.Memo
     throw new KuloHttpError(403, "history_access_changed", "当前会话不支持这个检索范围。私聊请省略 scope，群聊或事项请传 conversation。");
   }
   const root = here.topic.id === "root";
-  const group = root ? undefined : here.topic.collaboration;
+  const legacy = privateLegacyItem(access.state, here.topic);
+  const group = root || legacy ? undefined : here.topic.collaboration;
   const shared = group && group.kind !== "direct";
   const active = access.state.workspaceReplies?.[caller];
   if (shared && purpose !== "owner" && active?.revision !== (here.topic.assistantRevision ?? 0)) denied();
@@ -183,9 +184,11 @@ export function historyView(access: HistoryAccess, caller: number, scope: P.Memo
   if (group && !readers.some(id => participates(access, here.topic, id))) denied();
   const sources = [...access.allowed.values()].filter(source => {
     if (source.cid === caller) return true;
-    if (scope === "conversation" || shared) return false;
+    if (scope === "conversation" || shared || source.scope !== here.scope) return false;
+    if (legacy) return privateLegacyItem(access.state, source.topic)
+      && source.topic.collaboration?.parentId === here.topic.collaboration?.parentId;
     const c = source.topic.collaboration;
-    if (!c || source.topic.id === "root") return !group && source.scope === here.scope;
+    if (!c || source.topic.id === "root") return !group;
     // Expanded lookup is only for an explicit request in a private chat.
     // Access to a directory never implies membership or grants to siblings.
     if (purpose === "preview") return false;

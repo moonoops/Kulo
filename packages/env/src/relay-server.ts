@@ -1,6 +1,9 @@
 import type { Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import { KULO_RELAY_SUBPROTOCOL, isValidSpkiSha256, type EnvRelayStatusReport, type HubRelayConfigDirective as RelayDir, type RelayDirectTarget } from "@kulo/protocol";
+import {
+  KULO_RELAY_SUBPROTOCOL, RELAY_MAX_DIRECT_FORWARDS, isValidSpkiSha256, normalizeIp,
+  type EnvRelayStatusReport, type HubRelayConfigDirective as RelayDir, type RelayDirectForward, type RelayDirectTarget,
+} from "@kulo/protocol";
 import type WebSocket from "ws";
 import { hasSystemTailscaleInterface } from "./device-network.js";
 import { verifyPinnedTarget } from "./pinned-tls.js";
@@ -25,6 +28,7 @@ const validDir = (d: RelayDir) =>
 class RelayBackhaul {
   readonly #ac = new AbortController();
   readonly #socks = new Set<Socket>();
+  readonly #forwards = new Map<Socket, RelayDirectForward>();
   readonly #wait = new Map<PublicIngressConnection, NodeJS.Timeout>();
   #direct?: RelayDirectTarget; #fails = 0; #probeT?: NodeJS.Timeout;
   #ws?: WebSocket; #target?: WsRelayTarget; #mux?: RelayMux;
@@ -32,6 +36,7 @@ class RelayBackhaul {
 
   constructor(private readonly cfg: RelayDir, private readonly opts: RelayServerOptions, private readonly auth: (b: RelayBackhaul) => boolean, private readonly onChange: () => void) {}
   get activeConnections() { return this.#socks.size; }
+  get directForwards() { return this.#forwards.size ? [...this.#forwards.values()] : undefined; }
   get mode(): EnvRelayStatusReport["backhaulMode"] { return this.#direct ? "direct-tcp" : this.#mux ? "ws-relay" : undefined; }
   get unavailable() { return !this.mode && this.#wsFail; }
   #live = () => !this.#ac.signal.aborted && this.auth(this);
@@ -53,16 +58,32 @@ class RelayBackhaul {
     const s = inc.clientSocket;
     if (!this.#live() || s.destroyed) { s.destroy(); return; }
     this.#socks.add(s);
-    s.once("close", () => { clearTimeout(this.#wait.get(inc)); this.#wait.delete(inc); if (this.#socks.delete(s)) this.onChange(); });
-    this.onChange();
+    const closed = () => {
+      clearTimeout(this.#wait.get(inc)); this.#wait.delete(inc); this.#forwards.delete(s);
+      if (this.#socks.delete(s)) this.onChange();
+    };
+    s.once("close", closed);
     const t = this.#direct;
     if (t) {
-      try { await connectPublicIngress(inc, t); if (this.#direct === t) this.#fails = 0; return; }
+      try {
+        await connectPublicIngress(inc, { ...t, onForward: (up) => {
+          // Publish one snapshot with the actual TCP source before forwarding ClientHello.
+          const address = up.localAddress && normalizeIp(up.localAddress), port = up.localPort;
+          if (address && port && this.#forwards.size < RELAY_MAX_DIRECT_FORWARDS) {
+            this.#forwards.set(s, { address, port });
+            up.once("close", closed);
+          }
+          this.onChange();
+        } });
+        if (this.#direct === t) this.#fails = 0;
+        return;
+      }
       catch {
         if (!this.#live() || s.destroyed) { s.destroy(); return; }
-        if (this.#direct === t && ++this.#fails >= 2) { this.#direct = undefined; this.#schedProbe(); this.onChange(); }
+        if (this.#direct === t && ++this.#fails >= 2) { this.#direct = undefined; this.#schedProbe(); }
       }
     }
+    this.onChange();
     if (this.#mux) { this.#mux.accept(inc); return; }
     this.#wait.set(inc, setTimeout(() => s.destroy(), 5_000).unref()); this.#openWs();
   }
@@ -101,7 +122,7 @@ class RelayBackhaul {
     for (const [inc, t] of this.#wait) { clearTimeout(t); inc.clientSocket.destroy(); }
     this.#wait.clear();
   }
-  close() { this.stopNew(); this.#dropWs(); for (const s of this.#socks) s.destroy(); this.#socks.clear(); }
+  close() { this.stopNew(); this.#dropWs(); for (const s of this.#socks) s.destroy(); this.#socks.clear(); this.#forwards.clear(); }
 }
 
 export class RelayServer {
@@ -218,6 +239,8 @@ export class RelayServer {
     };
     if (this.#bindErr) Object.assign(rep, { state: "error", ...this.#bindErr });
     else if (act?.bh.unavailable) Object.assign(rep, { state: "error", errorCode: "backhaul_unavailable", error: "Relay backhaul unavailable" });
+    const directForwards = act?.bh.directForwards;
+    if (rep.state === "listening" && directForwards) rep.directForwards = directForwards;
     const raw = JSON.stringify(rep);
     if (!force && this.#lastJson === raw) return;
     this.#lastJson = raw; this.opts.onStatusChange(rep);

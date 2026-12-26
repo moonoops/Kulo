@@ -51,13 +51,14 @@ export async function planProblem(
   return undefined;
 }
 
-export type PlanRevoke = { topicId?: string; changedOwner?: string; preferenceIds?: readonly string[]; allPreferences?: boolean; source?: string; mutedApp?: string };
+export type PlanRevoke = { topicId?: string; changedOwner?: string; preferenceIds?: readonly string[]; allPreferences?: boolean; source?: string; profiles?: readonly string[]; mutedApp?: string };
 export function revocationReason(
-  target: PlanRevoke, topicId: string | undefined, sources: readonly string[], ids?: readonly string[], apps?: readonly string[],
+  target: PlanRevoke, topicId: string | undefined, sources: readonly string[], ids?: readonly string[], apps?: readonly string[], profile?: string,
 ): MainCheckinPausedReason | undefined {
   if (target.changedOwner && topicId === target.changedOwner) return "owner_unavailable";
   if (target.topicId && topicId === target.topicId) return "topic_deleted";
-  if (target.source && sources.includes(target.source) || target.mutedApp && apps?.includes(target.mutedApp)) return "source_revoked";
+  const selected = target.source !== "lark" || !target.profiles || target.profiles.some((id) => profile === id || apps?.includes("lark:" + id));
+  if (target.source && selected && sources.includes(target.source) || target.mutedApp && apps?.includes(target.mutedApp)) return "source_revoked";
   if (ids?.some((id) => target.allPreferences || target.preferenceIds?.includes(id))) return "preference_changed";
   return undefined;
 }

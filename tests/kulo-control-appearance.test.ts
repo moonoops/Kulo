@@ -37,6 +37,9 @@ describe("shared control appearance ownership", () => {
   it("loads the contract after HeroUI and applies it through the body to Portals", () => {
     const entry = fs.readFileSync(path.join(webSource, "kulo.css"), "utf8");
     const document = fs.readFileSync(path.join(webSource, "../index.html"), "utf8");
+    // The first component chunk must not give the reset higher precedence than dialogs.
+    const head = document.split(/<script|<link\s+rel="stylesheet"/)[0];
+    expect(head).toMatch(/<style>\s*@layer\s+properties,\s*theme,\s*base,\s*components,\s*utilities;\s*<\/style>/);
     expect(entry.indexOf('@import "./kulo-controls.css";')).toBeGreaterThan(entry.indexOf('@import "@heroui/styles";'));
     expect(document).toMatch(/<body\b[^>]*\bclass=["'][^"']*\bkulo-ui\b/);
     const controls = fs.readFileSync(path.join(webSource, "kulo-controls.css"), "utf8");

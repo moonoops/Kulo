@@ -235,7 +235,8 @@ export class TicketControlService {
         fail(409, "ticket_authority_changed", "任务等待确认卡片已更换，旧确认卡片已失效。");
       }
       if (originConvId !== undefined) await checkDeclinedDraft(tx, live.id, memberSource?.input?.id);
-      const member = live.memberExecution;
+      // A terminal ticket cannot be reassigned. Its original private chat may now be a historical item.
+      const member = isTicketClosed(live) ? undefined : live.memberExecution;
       if (member && !member.previewOnly && !p.internalResume && !p.decisionOptionId) {
         const limit = originConvId === undefined ? memberFileBoundary(p.text) : memberSource?.fileBoundary;
         if (limit === "preview" || (limit === "read_only" && !live.readOnly)) {
@@ -475,7 +476,7 @@ export class TicketControlService {
         live.recovery = live.autoRecoverySuppressed = undefined;
       }
       if (live.projectId && !TD.matchesTicketProjectBinding(assertProjectBinding(await tx.doc(KuloProjectsDoc), live.projectId), live, false)) {
-        fail(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
+        fail(409, "project_binding_changed", "工作目录已改变，请创建新任务。");
       }
       await p.onWorkspaceResponse?.(tx);
       let settledUiCard: P.UiCardSnapshot | undefined;

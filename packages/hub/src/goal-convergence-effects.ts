@@ -562,7 +562,6 @@ export function hasNegatedOrUndecidedActionClause(text: string, kind: Confirmati
   return false;
 }
 
-export const NEGATED_INTENT_RE = REL_CLAUSE_NEG_RE;
 export const INTERROGATIVE_RE = /[?？]|(?:吗|呢|星期几|几点|什么意思|怎么弄|为什么|怎么样|如何)\s*$/u;
 export const REL_RECEIPT_OR_DEFER_RE = /(?:确认\s*收到|已\s*收到|收到[^\n。；;]{0,24}?(?:提案|方案|更新|约定|偏好|草稿)|知悉|知道了|了解了|先收下|稍后|回头|晚点|待会|改天|以后|之后再|再看|先看(?:一下|看)?|先放(?:着|一放)?|暂不|缓一缓|等等再|\b(?:later|noted|got\s+it|received|acknowledge(?:\s+receipt)?|check\s+later|review\s+later|look\s+at\s+(?:it|this)\s+later|hold\s+on)\b)/iu;
 export const REL_ADOPTION_APPROVE_RE = /(?:同意(?:\s*(?:按此|修改|更新|写入|采纳|应用|保存|生效|这条|该|上述|此|提案|方案|协作))?|确认\s*(?:同意|批准|更新|修改|写入|应用|采纳|保存|生效|落地)|批准(?:\s*(?:修改|更新|写入|应用|采纳|保存|关系提案|协作关系|这条|该|提案|方案))?|采纳(?:\s*(?:并|这条|该|提案|方案|更新|修改))?|(?:请|正式|直接|立即)\s*(?:应用|写入|采纳)\s*(?:这条|该|上述)?(?:提案|方案|关系|约定|偏好)|按(?:这个|此|上述)(?:改|更新|修改|保存|写入|应用)|就这么(?:改|更新|定|保存)|\b(?:approve(?:\s+and\s+(?:apply|save))?|confirm\s+(?:and\s+)?(?:apply|update|save|write|adopt)|agree\s+to\s+(?:apply|update|save|adopt)|apply\s+(?:this|the)\s+(?:relationship\s+)?(?:proposal|update))\b)/iu;

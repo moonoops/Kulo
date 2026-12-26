@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { PreparedDeviceRoleChange } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { editableInformation, privateConnectionChat } from "./connection-access.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import { validateConfigurationModel } from "./model-configuration.js";
 import { supportsNativeWebSearch } from "./model-native-tools.js";
@@ -151,15 +152,15 @@ export function assertSafeMcpPrepare(
 ) {
   if (input.kind !== "mcp" && !input.mcpPresetId && ex?.kind !== "mcp") return;
   if (input.mcpPresetId === "composio" || ex?.mcpPresetId === "composio") {
-    throw new Error("Composio 连接请通过左侧「添加应用 → Composio」或该行的「编辑 / 管理应用」配置。");
+    throw new Error("Composio 连接请通过左侧「添加连接 → Composio」或连接详情中的「编辑配置 / 管理应用」配置。");
   }
   if (input.mcpTransport === "stdio" || input.mcpCommand !== undefined || input.mcpArgs !== undefined
     || input.mcpCwd !== undefined || ex?.mcpTransport === "stdio") {
-    throw new Error("Stdio MCP 命令必须在左侧「添加应用 → 自定义 MCP」表单中手动填写，不支持由助手自动预填。");
+    throw new Error("Stdio MCP 命令必须在左侧「添加连接 → 自定义 MCP」表单中手动填写，不支持由助手自动预填。");
   }
   const url = input.url ?? ex?.url;
   if (url && (!url.startsWith("https://") || isNonPublicUrl(url))) {
-    throw new Error("助手只能预填公开的 HTTPS MCP 地址，环回或内网地址请在左侧「添加应用 → 自定义 MCP」表单中手动配置。");
+    throw new Error("助手只能预填公开的 HTTPS MCP 地址，环回或内网地址请在左侧「添加连接 → 自定义 MCP」表单中手动配置。");
   }
 }
 
@@ -321,6 +322,7 @@ function describeDiff(pName: string, a: P.CustomModelConfig, b: P.CustomModelCon
   const pair = (label: string, va: string, vb: string) => (va !== vb ? [`${label} ${va} → ${vb}`] : []);
   const parts = [
     ...pair("上下文", fmtTok(a.contextWindow), fmtTok(b.contextWindow)),
+    ...pair("输入上限", fmtTok(a.maxInputTokens), fmtTok(b.maxInputTokens)),
     ...pair("最大输出", fmtTok(a.maxTokens), fmtTok(b.maxTokens)),
     ...pair("模态", mods(a), mods(b)),
     ...pair("思考档位", descThink(a), descThink(b)),
@@ -416,7 +418,16 @@ export async function readSettingsSection(
       return { appearance: t?.appearance ?? "system", customization: t?.appearanceCustomization ?? null, defaults: P.DEFAULT_APPEARANCE_CUSTOMIZATION };
     }
     case "capabilities": return rt.host.workspaceRead?.(cid ?? "main-chat") ?? { unavailable: true };
-    case "connections": return rt.host.connections?.snapshot(cid) ?? { unavailable: true };
+    case "connections": {
+      const manager = rt.host.connections;
+      if (!manager) return { unavailable: true };
+      if (fromMain) {
+        const st = await rt.host.harness.snapshot(KuloStateDoc, BG);
+        if (!callerConvId || !privateConnectionChat(st, callerConvId)) return { unavailable: true };
+        return manager.snapshot(cid);
+      }
+      return { connections: manager.listConnectionRecords().filter(editableInformation) };
+    }
     case "schedules": return rt.host.scheduledTasks ? { tasks: await rt.host.scheduledTasks(), note: "Use Orchestrator or the ongoing tasks page to manage schedules, subscriptions and check-ins." } : { unavailable: true };
     case "archives": {
       const topics = (await rt.host.harness.snapshot(KuloStateDoc, BG))?.topics ?? {};
@@ -517,7 +528,7 @@ async function decideDeviceAction(
       await ctrl.removeDevice(op.deviceId, true);
       result = { removed: op.deviceId };
     } else if (op.kind === "device-ssh-add") {
-      if (!op.connectionId) throw new Error("旧版 SSH 接入确认已失效，请先在「授权凭据」验证 SSH 凭据后重新发起。");
+      if (!op.connectionId) throw new Error("旧版 SSH 接入确认已失效，请先在「连接与凭据」验证 SSH 凭据后重新发起。");
       result = await ctrl.addSsh(compact({ connectionId: op.connectionId, name: op.name, rootDir: op.rootDir }));
     } else if (op.kind === "device-join") {
       if (!ctrl.canSwitchRole() || !ctrl.view(clientId).canSwitchRole || !ctrl.joinPeer || !rt.host.joinStaging) {

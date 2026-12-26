@@ -11,7 +11,8 @@ function kulo(requestJSON) {
   function date(value) { var parsed = new Date(value); return isNaN(parsed.getTime()) ? null : parsed.toISOString(); }
   function enabledAccounts() {
     var result = [], accounts = app.accounts;
-    for (var index = 0; index < Math.min(accounts.length, 50); index++) {
+    if (accounts.length > 50) fault("connection_app_account_unavailable");
+    for (var index = 0; index < accounts.length; index++) {
       var account = accounts[index];
       if (!account.enabled()) continue;
       if (request.appId === "messages") {
@@ -24,14 +25,21 @@ function kulo(requestJSON) {
   }
   var accounts = enabledAccounts();
   if (request.appId === "messages") {
-    if (request.action === "probe") return JSON.stringify({ authorized: true, accountReady: true, username: bounded(accounts[0].id(), 256) });
+    var messageAccount = accounts.length === 1 ? String(accounts[0].id() || "") : "";
+    if (request.action === "probe") return JSON.stringify({ authorized: true, accountReady: true,
+      username: messageAccount && messageAccount.length <= 256 ? messageAccount : undefined });
     if (request.action !== "messages.send") fault("connection_app_invalid_parameters");
+    if (!messageAccount || messageAccount.length > 256 || (request.expectedUsername && request.expectedUsername !== messageAccount)) {
+      fault("connection_app_account_unavailable");
+    }
     var target, service;
     if (p.chatId) {
       var chats = app.chats.whose({ id: p.chatId });
       if (chats.length !== 1) fault("connection_app_target_unavailable");
       target = chats[0];
-      service = String(target.account().serviceType());
+      var chatAccount = target.account();
+      if (!chatAccount || String(chatAccount.id()) !== messageAccount) fault("connection_app_target_unavailable");
+      service = String(chatAccount.serviceType());
       if (p.service && p.service.toLowerCase() !== service.toLowerCase()) fault("connection_app_target_unavailable");
     } else {
       service = p.service || "iMessage";
@@ -69,11 +77,21 @@ function kulo(requestJSON) {
     return selected;
   }
   function summary(message) { return { messageId: String(message.id()), subject: bounded(message.subject(), 2_000), sender: bounded(message.sender(), 1_024), receivedAt: date(message.dateReceived()), read: Boolean(message.readStatus()) }; }
+  // The system default must refer to one enabled account. An account's
+  // first alias is not evidence of the intended sender.
+  var primary = String(app.primaryEmail() || "").trim();
+  if (!primary && accounts.length === 1 && accounts[0].emailAddresses().length === 1) primary = String(accounts[0].emailAddresses()[0]);
+  function accountFor(address) {
+    return accounts.filter(function(account) {
+      return account.emailAddresses().some(function(value) { return String(value).toLowerCase() === address.toLowerCase(); });
+    });
+  }
+  if (!primary || primary.length > 256 || accountFor(primary).length !== 1) primary = "";
+  if (request.expectedUsername && request.expectedUsername !== primary) fault("connection_app_account_unavailable");
   if (request.action === "probe") {
     var count = app.inbox().messages.length;
     if (typeof count !== "number" || !isFinite(count) || count < 0) fault("connection_app_mailbox_unavailable");
-    var primary = String(app.primaryEmail() || accounts[0].emailAddresses()[0]);
-    return JSON.stringify({ authorized: true, accountReady: true, readable: true, username: bounded(primary, 256) });
+    return JSON.stringify({ authorized: true, accountReady: true, readable: true, username: primary || undefined });
   }
   if (request.action === "mail.list") {
     var box = mailbox();
@@ -89,10 +107,10 @@ function kulo(requestJSON) {
     return JSON.stringify({ message: Object.assign(summary(message), { body: body.slice(0, 32_000), truncated: body.length > 32_000 }) });
   }
   if (request.action !== "mail.draft" && request.action !== "mail.send") fault("connection_app_invalid_parameters");
-  if (p.sender && !accounts.some(function(account) { return account.emailAddresses().some(function(value) { return String(value).toLowerCase() === p.sender.toLowerCase(); }); })) fault("connection_app_account_unavailable");
+  if (!primary || (p.sender && p.sender.toLowerCase() !== primary.toLowerCase())) fault("connection_app_account_unavailable");
   var draft = app.OutgoingMessage({ subject: p.subject, content: p.body, visible: false });
   app.outgoingMessages.push(draft);
-  if (p.sender) draft.sender = p.sender;
+  draft.sender = primary;
   p.to.forEach(function(address) { draft.toRecipients.push(app.ToRecipient({ address: address })); });
   p.cc.forEach(function(address) { draft.ccRecipients.push(app.CcRecipient({ address: address })); });
   p.bcc.forEach(function(address) { draft.bccRecipients.push(app.BccRecipient({ address: address })); });

@@ -19,8 +19,7 @@ import {
 } from "@kulo/protocol";
 import { KuloCapabilities, KuloCapabilitiesDoc } from "../packages/hub/src/capabilities.js";
 import type { KuloModelConfig } from "../packages/hub/src/config.js";
-import { ImageConfigurationDoc, KuloImageConfiguration } from "../packages/hub/src/image-configuration.js";
-import { discoverImageProviderAdapters } from "../packages/hub/src/image-provider-adapters.js";
+import { discoverImageProviderAdapters, ImageConfigurationDoc, KuloImageConfiguration } from "../packages/hub/src/image-configuration.js";
 import { customImageRequest, generateImage } from "../packages/hub/src/media-adapters.js";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
 import { FileCredentialStore, KuloProviderManager } from "../packages/hub/src/providers.js";

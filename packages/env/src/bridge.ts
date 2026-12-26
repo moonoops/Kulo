@@ -20,13 +20,15 @@ import {
 } from "./bridge-ws.js";
 import { type ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { executeComputerUseWithCompat } from "./computer-browser-batch.js";
+import { callDeviceConnector, normalizedConnectorConfig } from "./connectors/connector-rpc.js";
+import { connectorConfigForDevice } from "./connectors/device-connectors.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import { isExternalAgentRequest, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
 import { canonicalExecutionPath as canon, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
 import { closeServer, listenServer } from "./platform-fs.js";
 import type { AuthorizeDirectoryInput } from "./project-directories.js";
 import {
-  AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, errMsg, failRpcMap,
+  AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, failRpcMap,
   isDesktopPlatform, isOpenWs, PendingRpcChannel, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
 } from "./rpc-channel.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
@@ -64,7 +66,6 @@ export class EnvManager {
   readonly #streamDeltas = new Set<(delta: P.ExternalAgentStreamDelta) => void>();
   #srv: net.Server | null = null;
   #l: LocalEnvServices | null = null;
-  #hydrated: boolean;
   #pingT?: NodeJS.Timeout;
 
   constructor(options: EnvManagerOptions = {}) {
@@ -73,7 +74,6 @@ export class EnvManager {
       throw new Error("Each Env identity requires a non-empty, unique node credential");
     }
     this.#o = options;
-    this.#hydrated = options.initialExecutionTrustMode !== undefined;
     const rawId = options.localEnvId?.trim();
     const localEnvId = rawId && ENV_ID_RE.test(rawId) ? rawId : "local";
     this.#compCfg = options.computerUseService ? undefined : computerUseConfiguration();
@@ -140,7 +140,7 @@ export class EnvManager {
   get localEnvId(): string { return this.#s.localEnvId; }
   get hubInstanceId(): string { return this.#s.hubInstanceId; }
   isLocalEnv(id: string): boolean { return id === this.#s.localEnvId; }
-  handleEnvWebSocket(ws: WebSocket): void { attachEnvWebSocket(ws, this.#s); }
+  handleEnvWebSocket(ws: WebSocket, transport?: P.DeviceTransport): void { attachEnvWebSocket(ws, this.#s, transport); }
   setClusterHandlers(h?: EnvClusterHandlers): void { this.#s.cluster = h; }
   setConnectorHandlers(h?: ConnectorHandlers): void { this.#s.connectors = h; }
   sendRelayConfig(id: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(id, d); }
@@ -178,7 +178,6 @@ export class EnvManager {
     s.executionTrustMode = mode;
     if (revision !== undefined && Number.isSafeInteger(revision) && revision >= 1) s.trustRev = revision;
     else if (changed) s.trustRev += 1;
-    this.#hydrated = true;
     if (changed) this.retireIdleWorkerEnvironments();
     this.#broadcastPi(
       (p) => hasTrusted(p.descriptor.capabilities),
@@ -196,6 +195,7 @@ export class EnvManager {
     if (s.localDescriptor) s.localDescriptor = { ...s.localDescriptor, id: clean };
     moveKey(s.names, prev, clean, false);
     moveKey(s.cStat, `${prev}:macos-notifications`, `${clean}:macos-notifications`);
+    this.#l?.notificationSensor?.setEnvId(clean, connectorConfigForDevice(s.cCfg, clean));
     for (const e of s.workerConnections.values()) if (e.envId === prev) e.envId = clean;
     this.#notify();
   }
@@ -255,9 +255,9 @@ export class EnvManager {
   }
   setConnectorConfig(cfg: P.ConnectorSourceConfig): void {
     const s = this.#s;
-    s.cCfg = { driverId: cfg.driverId, enabled: Boolean(cfg.enabled), mutedApps: [...new Set(cfg.mutedApps.map((i) => i.trim()).filter(Boolean))].slice(0, 256) };
-    this.#l?.notificationSensor?.configure(s.cCfg);
-    this.#broadcastPi((p) => p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY), () => ({ type: "hub.connector_config", config: s.cCfg }));
+    s.cCfg = normalizedConnectorConfig(cfg);
+    this.#l?.notificationSensor?.configure(connectorConfigForDevice(s.cCfg, s.localEnvId));
+    this.#broadcastPi((p) => p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY), (p) => ({ type: "hub.connector_config", config: connectorConfigForDevice(s.cCfg, p.descriptor.id, p.descriptor.capabilities) }));
   }
   getConnectorStatuses(): P.ConnectorSourceStatus[] {
     const out: P.ConnectorSourceStatus[] = this.#l?.notificationSensor ? [this.#l.notificationSensor.status] : [];
@@ -267,22 +267,8 @@ export class EnvManager {
     }
     return out;
   }
-  async callConnector(id: string, request: P.ConnectorCallRequest, timeoutMs = 20_000): Promise<P.ConnectorCallResult> {
-    const fail = (code: string, error: string) => ({ ok: false as const, code, error });
-    if (!P.isConnectorCallRequest(request)) return fail("invalid_request", "连接器请求格式无效");
-    if (this.isLocalEnv(id)) return this.#s.localDescriptor && this.#l ? this.#l.sparkConnector.invoke(request) : fail("env_unavailable", "本机执行环境未启用");
-    const p = this.#s.peers.get(id);
-    if (!p || p.state !== "online" || !p.ws || p.descriptor.executionKind !== "pi-env") return fail("env_offline", `设备 ${id} 当前不在线`);
-    if (!p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY)) return fail("connectors_unsupported", `设备 ${p.descriptor.name} 需要更新至新版 Kulo`);
-    if (request.driverId === "spark-mail" && request.action === "create_draft" && request.params?.requireAccountBinding === true
-        && !p.descriptor.capabilities.includes(P.SPARK_VERIFIED_BINDING_CAPABILITY)) {
-      return fail("spark_binding_unsupported", `设备 ${p.descriptor.name} 需要更新至新版 Kulo 以支持 Spark 账号与线索归属核验`);
-    }
-    return this.#s.rpc.connector.send(p.ws, "hub.connector_call", { request }, {
-      id: `cc-${randomBytes(8).toString("hex")}`, envId: id, meta: undefined, timeoutMs,
-      timeoutError: () => codedErr("连接器调用超时", "timeout"),
-      wrapDispatchError: () => codedErr("发送连接器调用失败", "send_failed"),
-    }).catch((err: unknown) => fail((err as { code?: string })?.code ?? "env_disconnected", errMsg(err, "发送连接器调用失败")));
+  callConnector(id: string, request: P.ConnectorCallRequest, timeoutMs = 20_000, signal?: AbortSignal): Promise<P.ConnectorCallResult> {
+    return callDeviceConnector(this.#s, this.#l, id, request, timeoutMs, signal);
   }
   getConnectionState(id: string): "online" | "reconnecting" | "offline" {
     return this.isLocalEnv(id) ? (this.#s.localDescriptor?.online ? "online" : "offline") : (this.#s.peers.get(id)?.state ?? "offline");
@@ -331,7 +317,7 @@ export class EnvManager {
       if (local.notificationSensor) {
         local.notificationSensor.setHubIdentity(s.hubId);
         s.cStat.set(`${s.localEnvId}:macos-notifications`, local.notificationSensor.status);
-        if (s.cCfg.enabled) local.notificationSensor.configure(s.cCfg);
+        if (s.cCfg.enabled) local.notificationSensor.configure(connectorConfigForDevice(s.cCfg, s.localEnvId));
       }
     }
     const maxMissed = this.#o.maxMissedPings ?? 3;
@@ -488,10 +474,10 @@ export class EnvManager {
   }
   #projReq(id: string, request: P.ProjectEnvRequest): Promise<ProjectResultValue> {
     this.#openPi(id);
-    const p = this.#onlinePeer(id, `Project device '${id}' is offline`);
+    const p = this.#onlinePeer(id, `Device '${id}' is offline`);
     return this.#s.rpc.project.send(p.ws, "hub.project_request", { request }, {
       envId: id, meta: undefined, timeoutMs: request.action.startsWith("checkpoint_") ? 180_000 : request.action.startsWith("staged_") ? 60_000 : 15_000,
-      timeoutError: "Project device did not confirm the operation in time",
+      timeoutError: "The device did not confirm the directory operation in time",
     });
   }
   #runRpc<Q, R>(
@@ -596,10 +582,10 @@ export class EnvManager {
     if (this.isLocalEnv(id)) {
       if (this.#l) return await executeLocalProjectAction(this.#l, req, this.#s.localEnvId) as T;
       if (req.action === "staged_discard") return { discarded: false } as unknown as T;
-      throw new Error(req.action.startsWith("staged_") ? "Local staged workspace service is not enabled" : "Local project environment is not enabled");
+      throw new Error(req.action.startsWith("staged_") ? "Local staged workspace service is not enabled" : "Local directory access is not enabled");
     }
     const res = await this.#projReq(id, req);
-    if (!ok(res)) throw new Error(`Project device returned an invalid ${label}`);
+    if (!ok(res)) throw new Error(`Device returned an invalid ${label}`);
     return res as T;
   }
   workspaceCheckpoint(id: string, req: P.WorkspaceCheckpointRequest): Promise<P.WorkspaceCheckpointResult> {
@@ -645,9 +631,9 @@ export class EnvManager {
     const ids = s.pRev.get(id) ?? new Set<string>();
     s.pRev.set(id, ids);
     ids.add(projectId);
-    if (abortPeerStreamsIfOffline(s.peers.get(id), (m) => m.projectId === projectId, "Project execution revoked during disconnect")) return { cleanupPending: true };
+    if (abortPeerStreamsIfOffline(s.peers.get(id), (m) => m.projectId === projectId, "Directory access revoked during disconnect")) return { cleanupPending: true };
     const result = await this.#projReq(id, { action: "revoke", projectId });
-    if (!hasTyped(result, "cleanupPending", "boolean")) throw new Error("Invalid project revocation response");
+    if (!hasTyped(result, "cleanupPending", "boolean")) throw new Error("Invalid directory revocation response");
     if (!(result as { cleanupPending: boolean }).cleanupPending) ids.delete(projectId);
     return result as { cleanupPending: boolean };
   }
@@ -704,7 +690,7 @@ export class EnvManager {
     const localCleanup = Promise.allSettled([this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
     this.invalidateWorkerEnvironments();
     await Promise.all(s.cleanupTasks);
-    s.rpc.project.fail(before("project operation completed"));
+    s.rpc.project.fail(before("directory operation completed"));
     this.#pingT = clearTimer(this.#pingT);
     s.localConnection?.close();
     s.localConnection = null;

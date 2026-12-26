@@ -393,7 +393,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     const has = (id: string) => m.hasGrant(id, 1, card.id);
     gr("Tssh");
     const runSsh = () => m.use("Tssh", 1, card.id, { kind: "ssh", command: "id" });
-    await rThr(runSsh(), "「授权凭据」");
+    await rThr(runSsh(), "「连接与凭据」");
     await rej(runSsh(), "host_untrusted");
     await rej(m.resolveSshForDevice(card.id), { code: "connection_ssh_unverified", status: 409 });
     vi.mocked(f.executor.scan).mockRejectedValueOnce(errObj("local_network_blocked"));
@@ -676,15 +676,19 @@ describe("connection credential ingress & HTTP boundary", () => {
     const saVals = ["sa-s1", "sa-p2"];
     await sendSA(`请保存星云会话凭据：\n会话票据=${saVals[0]}\n校验材料=${saVals[1]}`, "sac");
     const saC = (await m.snapshot()).connections.find((c) => c.id !== c1.id && c.kind === "custom")!;
-    const saD = await sa.describeConnection({
+    await rThr(sa.describeConnection({
       id: saC.id, expectedRevision: saC.revision, name: "星云会话", typeLabel: "会话", credentialFields: saC.credentialFields,
-    });
+    }), "连接设置");
+    await rThr(sa.prepareConnection({ connectionId: saC.id }, "edit-private"), "连接设置");
+    const listing = js(await sa.read("connections"));
+    expect(listing).not.toContain(saC.id);
+    expect(listing).not.toContain(c1.id);
     await sendSA(`请记住账号：demo@e.test，密码：${pw}，网站 https://e.test/login`, "saa");
     eq((await m.snapshot()).connections.some((c) => c.kind === "account"), true);
     sa.updateContext({ ...ctx, hasUnsavedChanges: true });
-    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" }), "未保存");
+    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saC.revision, name: "x" }), "未保存");
     sa.forgetContext(ctx.clientId);
-    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saD.revision, name: "x" }), "断开");
+    await rThr(sa.describeConnection({ id: saC.id, expectedRevision: saC.revision, name: "x" }), "断开");
     const worker = await h.harness.createConversation({ ownership: { kind: "ownerless" } }, BG);
     await seedKuloTicket(h, "off", "T-99", { workerConversationId: Number(worker.id) });
     await h.harness.commit(async (tx) => {
@@ -862,11 +866,12 @@ describe("Composio v3.1 bridge, security, ak_ redaction & 404 refresh", () => {
 
   async function invokeRoute(
     connections: KuloConnections, method: string, pathname: string, body: Rec = {}, assertSameOrigin: () => void = () => {},
+    authority = { hasOwnerHubControl: true, isSshPrincipal: false },
   ) {
     let out = { status: 0, payload: undefined as unknown };
     const handled = await handleComposioRoutes({
       req: { method } as http.IncomingMessage, res: {} as http.ServerResponse, pathname, connections,
-      assertSameOrigin, readJsonObject: async () => body, sendJson: (_r, status, payload) => { out = { status, payload }; },
+      authority, assertSameOrigin, readJsonObject: async () => body, sendJson: (_r, status, payload) => { out = { status, payload }; },
     });
     return { handled, status: out.status, payload: out.payload as Rec };
   }
@@ -989,14 +994,22 @@ describe("Composio v3.1 bridge, security, ak_ redaction & 404 refresh", () => {
       checks += 1;
       throw errObj("origin_required", 403);
     }), "origin_required");
-    const r1 = await postSess({ name: "Composio", apiKey: KEY, allowedToolkits: ["gmail"] });
+    for (const authority of [{ hasOwnerHubControl: false, isSshPrincipal: false }, { hasOwnerHubControl: true, isSshPrincipal: true }]) {
+      for (const patch of [{ allAgentsAvailable: true }, { remark: "备注" }]) {
+        await rej(invokeRoute(conn, "POST", "/api/connections/composio/connect-session", { apiKey: KEY, ...patch }, undefined, authority), { status: 403 });
+      }
+    }
+    await rej(postSess({ apiKey: KEY, allAgentsAvailable: "yes" }), { status: 400 });
+    await rej(postSess({ apiKey: KEY, remark: "x".repeat(121) }), { status: 400 });
+    eq(seq, 0);
+    const r1 = await postSess({ name: "Composio", apiKey: KEY, allowedToolkits: ["gmail"], allAgentsAvailable: true, remark: "工作" });
     const c1 = r1.payload.connection as { id: string; revision: number };
     eq([checks, r1.handled, r1.status], [1, true, 201]);
-    mo(c1, { mcpComposioSessionId: "trs_route_01", mcpAllowedToolkits: ["gmail"] });
+    mo(c1, { allAgentsAvailable: true, remark: "工作", mcpComposioSessionId: "trs_route_01", mcpAllowedToolkits: ["gmail"] });
     const r2 = await postSess({ id: c1.id, expectedRevision: c1.revision, name: "Team", allowedToolkits: [] });
     const c2 = r2.payload.connection as { revision: number; mcpAllowedToolkits?: string[] };
     eq([r2.status, c2.mcpAllowedToolkits, (await conn.getComposioContext(c1.id)).apiKey], [200, undefined, KEY]);
-    mo(c2, { name: "Team", mcpComposioSessionId: "trs_route_02", hasCredential: true });
+    mo(c2, { name: "Team", allAgentsAvailable: true, remark: "工作", mcpComposioSessionId: "trs_route_02", hasCredential: true });
     const r3 = await invokeRoute(conn, "POST", `/api/connections/${encodeURIComponent(c1.id)}/composio/link`, { toolkit: "gmail" });
     mo(r3, { status: 200, payload: { redirectUrl: "https://connect.composio.dev/link/lt_recovered" } });
     mo(conn.getConnectionRecord(c1.id), { revision: c2.revision, mcpComposioSessionId: "trs_route_03" });

@@ -111,6 +111,50 @@ it("merges read acknowledgements monotonically, scopes them to the Hub and leave
   eq(ofT(ws, "topic.read"), []);
 });
 
+it("uses the newest summary per topic for navigation and activity on both snapshot paths", async () => {
+  const ws = await mount();
+  const latest = makeTopic({ id: "A", origin: "proactive", proactiveSeq: 3, title: "Latest", updatedAt: 30 });
+  const stale = makeTopic({ id: "A", title: "Older", updatedAt: 10 });
+  const second = makeTopic({ id: "B", updatedAt: 15 });
+  const deleted = { ...second, updatedAt: 20, deletedAt: 31 };
+  ws.rx(vs(0, "root", { topics: [topics[0], latest, stale, second, deleted] }));
+  eq(ren().topics, [topics[0], latest, deleted]);
+  const states = drawTopics(false);
+  expect(states.A?.unread).toBe(true);
+  expect(states.B).toBeUndefined();
+  ws.rx(F("topics", { topics: [topics[0], stale, latest, deleted, second] }));
+  eq(ren().topics, [topics[0], latest, deleted]);
+  expect(drawTopics(false).A?.unread).toBe(true);
+});
+
+it("refreshes topic task status on ticket deltas without rewriting seen activity for unrelated changes", async () => {
+  const ws = await mount();
+  const write = vi.spyOn(localStorage, "setItem");
+  const tk = makeTicket({ originTopicId: "A", status: "queued" });
+  ws.rx(snap([tk], 1, { topics, selectionVersion: 0 }));
+  const first = drawTopics(false);
+  expect(first.A).toEqual({ running: false, queued: true, unread: false });
+  expect(write.mock.calls.some(([key]) => key.startsWith("kulo:topics:seen-activity"))).toBe(true);
+  write.mockClear();
+  ws.rx(F("topic_activity", { topicId: "B", activity: activity(0, true) }));
+  const busy = drawTopics(false);
+  expect(busy.A).toBe(first.A);
+  expect(busy.B?.running).toBe(true);
+  drawTopics(false);
+  write.mockClear();
+  ws.rx(F("topic_activity", { topicId: "B", activity: activity(0, false) }));
+  expect(drawTopics(false).B?.running).toBe(false);
+  expect(write.mock.calls.some(([key]) => key.startsWith("kulo:topics:seen-activity"))).toBe(false);
+  ws.rx(dlt(1, [{ ...tk, status: "running" }]));
+  expect(drawTopics(false).A).toEqual({ running: true, queued: false, unread: true });
+  ws.rx(dlt(2, [{ ...tk, status: "running", originTopicId: "B" }]));
+  const moved = drawTopics(false);
+  expect(moved.A?.running).toBe(false);
+  expect(moved.B?.running).toBe(true);
+  ws.rx(dlt(3, [], [tk.id]));
+  expect(drawTopics(false).B?.running).toBe(false);
+});
+
 it("publishes only rendered, focused, selected replies and consumes remote reads without hiding the next one", async () => {
   const ws = await mount();
   let focused = false;

@@ -13,9 +13,6 @@
 .kulo-task-detail-metrics > div { display: flex; min-width: 0; align-items: center; gap: var(--kulo-space-3); }
 .kulo-task-detail-metrics > div + div::before { content: "·"; color: var(--muted); }
 .kulo-task-action-buttons { display: flex; flex-wrap: wrap; gap: var(--kulo-control-gap); }
-.kulo-task-detail-links { display: flex; min-width: 0; flex-wrap: wrap; gap: var(--kulo-space-1); }
-.kulo-task-detail-links:empty { display: none; }
-.kulo-task-detail-links > * { max-width: 100%; }
 .kulo-task-action-error, .kulo-task-event-code[data-error="true"] { color: var(--danger); }
 .kulo-task-detail-trigger, .kulo-task-event-trigger { display: flex; width: 100%; min-width: 0; min-height: var(--kulo-control-height); align-items: center; padding: var(--kulo-space-2) 0; text-align: left; }
 .kulo-task-detail-trigger { justify-content: space-between; gap: var(--kulo-space-3); font-weight: 500; }
@@ -39,4 +36,3 @@
 @container (max-width: 480px) { .kulo-task-overview { align-items: flex-start; } .kulo-task-detail-controls { width: 100%; } .kulo-task-event { grid-template-columns: 64px minmax(0, 1fr); } .kulo-task-event::before { inset-inline-start: 56px; } .kulo-task-event::after { inset-inline-start: 53px; } .kulo-task-event-time { padding-inline-end: var(--kulo-space-3); } }
 @media (pointer: coarse) { .kulo-task-detail-trigger, .kulo-task-event-trigger { min-height: 44px; } }
 .kulo-task-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--kulo-space-1) var(--kulo-space-3); }
-.kulo-task-heading > [aria-label="当前项目"] { grid-column: 1 / -1; }

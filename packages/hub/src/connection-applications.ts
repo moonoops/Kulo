@@ -1,3 +1,4 @@
+import { BEFORE_DISPATCH, NATIVE_ERRORS, NativeApplicationFailure, executeNative, isNativeWrite, probeNative } from "@kulo/env";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,8 +10,8 @@ import {
   type ConnectionUseResult, type NativeAppPermissionKind,
 } from "@kulo/protocol";
 import { ensureCachedBinary, runManagedCommand } from "./archive-source-installer.js";
-import { assertAllowedKeys, boundedText, checkInt, combineAbortSignal, isPlainRecord, kset, raiseHttp } from "./capability-helpers.js";
-import { KuloHttpError, isKuloHttpError } from "./core/errors.js";
+import { assertAllowedKeys, boundedText, checkInt, combineAbortSignal, isPlainRecord, kset, raiseHttp, sha256 } from "./capability-helpers.js";
+import { isKuloHttpError } from "./core/errors.js";
 import { cloneJson } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 
@@ -18,12 +19,16 @@ export type ConnectionApplicationOperation = Extract<ConnectionUseOperation, { k
 export type WebConnectionApplicationId = "github" | "figma";
 type NativeApplicationId = "messages" | "mail";
 
+type AppIdentity = { username?: string; accountFingerprint?: string };
+export function matchesAppIdentity(saved: AppIdentity, current: AppIdentity): boolean {
+  return saved.accountFingerprint ? current.accountFingerprint === saved.accountFingerprint : !saved.username || saved.username === current.username;
+}
 export interface ConnectionApplicationBackend {
-  probe(appId: ConnectionApplicationId, secrets: ConnectionSecrets, signal?: AbortSignal, options?: { requestPermission?: boolean }): Promise<{ username?: string }>;
-  execute(appId: ConnectionApplicationId, secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal): Promise<ConnectionUseResult>;
+  probe(appId: ConnectionApplicationId, secrets: ConnectionSecrets, signal?: AbortSignal, options?: { requestPermission?: boolean }): Promise<AppIdentity>;
+  execute(appId: ConnectionApplicationId, secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal, expectedUsername?: string): Promise<ConnectionUseResult>;
 }
 export interface NativeApplicationRequest {
-  appId: NativeApplicationId; action: string; params?: Record<string, unknown>; requestPermission?: boolean; databasePath?: string;
+  appId: NativeApplicationId; action: string; params?: Record<string, unknown>; requestPermission?: boolean; databasePath?: string; expectedUsername?: string;
 }
 export type NativeApplicationRunner = (request: NativeApplicationRequest, signal?: AbortSignal) => Promise<Record<string, unknown>>;
 export interface NativeConnectionApplicationsOptions {
@@ -38,7 +43,7 @@ const NATIVE_PERMISSION_URLS: Record<NativeAppPermissionKind, string> = {
 };
 const MAIL_SEND_P =
   "to: string[]，必填且非空，元素为邮箱地址；subject: string、body: string，均必填；" +
-  "cc?: string[]；bcc?: string[]；sender?: string，须为已配置的发件邮箱；收件人总数最多 20。";
+  "cc?: string[]；bcc?: string[]；sender?: string，须与绑定的默认发件邮箱一致；收件人总数最多 20。";
 
 type ActRow = [string, string, boolean, string];
 const mkApp = (
@@ -105,25 +110,31 @@ export const getConnectionApplication = (appId: unknown): ConnectionApplicationD
 export async function probeAppForSave(
   appId: unknown, secrets: ConnectionSecrets, applications: ConnectionApplicationBackend,
   signal: AbortSignal, requestPermission: boolean, assertReady: () => void, validateUsername: (raw: string) => string | undefined,
-): Promise<string | undefined> {
+): Promise<AppIdentity> {
   const app = getConnectionApplication(appId);
   if (app.authentication === "token" && !secrets.apiKey) raiseHttp(409, "connection_credential_missing", "请填写应用访问令牌。");
   const res = await applications.probe(app.id, secrets, signal, { requestPermission });
   assertReady();
-  return res.username !== undefined ? validateUsername(res.username) : undefined;
+  const username = res.username !== undefined ? validateUsername(res.username) : undefined;
+  if (res.accountFingerprint !== undefined && !/^[a-f0-9]{64}$/.test(res.accountFingerprint)) invalidWebRes();
+  return { username, accountFingerprint: res.accountFingerprint };
 }
 
 /** Probes configured application connections (30s cache) to build snapshot views. */
 export function probeApplicationViews<
-  T extends Pick<ConnectionRecordView, "id" | "kind" | "appId" | "status" | "revision" | "error">,
+  T extends Pick<ConnectionRecordView, "id" | "kind" | "appId" | "status" | "revision" | "error" | "username">,
 >(opts: {
   getRecord: (id: string) => T | undefined; allRecords: () => readonly T[];
   platform: NodeJS.Platform; probes: Map<string, ApplicationProbeCacheEntry>;
   applications: ConnectionApplicationBackend; getSecrets: (rec: T) => Promise<ConnectionSecrets>;
   trackAbort: <R>(tid: string, cid: string, fn: (sig: AbortSignal) => Promise<R>, o: { timeoutMs: number }) => Promise<R>;
 }): Promise<ConnectionApplicationView[]> {
-  return Promise.all(CONNECTION_APPLICATIONS.map(async (def): Promise<ConnectionApplicationView> => {
-    const rec = opts.allRecords().find((i) => i.kind === "app" && i.appId === def.id);
+  const records = opts.allRecords();
+  const instances = CONNECTION_APPLICATIONS.flatMap(def => {
+    const rows = records.filter(i => i.kind === "app" && i.appId === def.id);
+    return (rows.length ? rows : [undefined]).map(rec => ({ def, rec }));
+  });
+  return Promise.all(instances.map(async ({ def, rec }): Promise<ConnectionApplicationView> => {
     if (def.authentication === "macos" && opts.platform !== "darwin") {
       return compact({ ...cloneJson(def), status: "unavailable" as const, connectionId: rec?.id, error: "此应用需要在 Mac 上连接。" });
     }
@@ -135,7 +146,8 @@ export function probeApplicationViews<
         try {
           const secrets = await opts.getSecrets(rec);
           sig.throwIfAborted();
-          await opts.applications.probe(def.id, secrets, sig, { requestPermission: false });
+          const current = await opts.applications.probe(def.id, secrets, sig, { requestPermission: false });
+          if (!matchesAppIdentity(rec, current)) return { revision: rec.revision, at: Date.now(), connected: false, error: "应用账号已变化，请重新连接。" };
           sig.throwIfAborted();
           return { revision: rec.revision, at: Date.now(), connected: true };
         } catch {
@@ -153,83 +165,17 @@ export function probeApplicationViews<
 
 // --- Native macOS Applications ---
 
-const NATIVE_ERRORS: Record<string, string> = {
-  connection_app_platform_unavailable: "本机应用仅支持 macOS。",
-  connection_app_unavailable: "本机应用组件不可用，请更新或重装 Kulo。",
-  connection_app_not_running: "请先打开本机信息或邮件 App 再重试。",
-  connection_app_automation_required: "请在系统设置允许 Kulo 自动化控制此应用。",
-  connection_messages_full_disk_access_required: "无法读取信息数据库，请授予完全磁盘访问权限后重启 Kulo。",
-  connection_messages_database_missing: "本机信息数据库不存在，请先登录信息 App。",
-  connection_messages_schema_unsupported: "当前信息数据库格式不受支持，请更新 Kulo。",
-  connection_app_account_unavailable: "本机应用没有已启用的登录账号。",
-  connection_app_mailbox_unavailable: "未找到对应邮箱或邮件。",
-  connection_app_target_unavailable: "未找到对应的信息对话或发送账号。",
-  connection_app_invalid_parameters: "应用操作参数无效。",
-  connection_app_send_rejected: "应用未接受发送请求，请检查账号与收件人。",
-  connection_app_delivery_unknown: "发送结果未确认，请先在本机应用中检查，避免重复发送。",
-  connection_app_cancelled: "本机应用操作已取消。",
-  connection_app_timeout: "本机应用操作超时，请重试。",
-  connection_app_failed: "本机应用操作未完成，请检查授权状态。",
-};
-const BEFORE_DISPATCH = kset(
-  "connection_app_invalid_parameters connection_app_platform_unavailable connection_app_not_running "
-  + "connection_app_automation_required connection_app_account_unavailable connection_app_mailbox_unavailable "
-  + "connection_app_target_unavailable connection_app_send_rejected connection_app_delivery_unknown",
-);
-const EMAIL_RE = /^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$/;
-const NATIVE_KEYS: Record<string, ReadonlySet<string>> = {
-  "messages.list": kset("limit"), "messages.read": kset("chatId limit before"), "messages.send": kset("chatId to text service"),
-  "mail.list": kset("account mailbox limit unreadOnly"), "mail.read": kset("messageId account mailbox"),
-  "mail.draft": kset("to cc bcc subject body sender"), "mail.send": kset("to cc bcc subject body sender"),
-};
 function failNative(code: keyof typeof NATIVE_ERRORS): never {
   return raiseHttp(code === "connection_app_invalid_parameters" ? 400 : 409, code, NATIVE_ERRORS[code]!);
 }
 function badNative(): never {
   return failNative("connection_app_invalid_parameters");
 }
-const isNativeWrite = (a: string): boolean => a === "messages.send" || a === "mail.send" || a === "mail.draft";
-const nativeText = (v: unknown, max: number, required = false, multiline = false): string | undefined =>
-  boundedText(v, max, badNative, { optional: !required, multiline, utf8Bytes: true });
-function nativePositiveId(v: unknown, maxBig = 9_223_372_036_854_775_807n): string {
-  if (typeof v !== "string" || !/^[1-9][0-9]{0,18}$/.test(v) || BigInt(v) > maxBig) badNative();
-  return v;
-}
-const nativeEmail = (v: unknown): string => {
-  const addr = nativeText(v, 320, true)!;
-  if (!EMAIL_RE.test(addr)) badNative();
-  return addr;
-};
-const nativeRecipients = (v: unknown, required = false): string[] => {
-  if (v === undefined && !required) return [];
-  if (!Array.isArray(v) || v.length > 20 || (required && !v.length)) badNative();
-  return v.map(nativeEmail);
-};
-
-function parseNativeParams(appId: NativeApplicationId, action: string, raw: unknown): Record<string, unknown> {
-  const allowed = NATIVE_KEYS[action];
-  if (!action.startsWith(`${appId}.`) || !allowed) badNative();
-  const input = assertAllowedKeys(raw === undefined ? {} : raw, allowed, badNative, true);
-  if (action === "messages.list") return { limit: checkInt(input.limit, 1, 50, badNative, 20) };
-  if (action === "messages.read") {
-    return compact({ chatId: nativeText(input.chatId, 1_024, true), limit: checkInt(input.limit, 1, 50, badNative, 20), before: input.before !== undefined ? nativePositiveId(input.before) : undefined });
+async function nativeOperation<T>(work: Promise<T>): Promise<T> {
+  try { return await work; } catch (error) {
+    if (error instanceof NativeApplicationFailure) failNative(error.code);
+    throw error;
   }
-  if (action === "messages.send") {
-    const chatId = nativeText(input.chatId, 1_024), to = nativeText(input.to, 320);
-    if (Boolean(chatId) === Boolean(to) || (input.service !== undefined && !["iMessage", "SMS"].includes(String(input.service)))) badNative();
-    if (to && !/^\+?[0-9][0-9 ()-]{4,30}$/.test(to) && !EMAIL_RE.test(to)) badNative();
-    return compact({ chatId, to: chatId ? undefined : to, text: nativeText(input.text, 64_000, true, true), service: input.service });
-  }
-  if (action === "mail.list" || action === "mail.read") {
-    if (input.unreadOnly !== undefined && typeof input.unreadOnly !== "boolean") badNative();
-    return compact({
-      account: nativeText(input.account, 512), mailbox: nativeText(input.mailbox, 512),
-      ...(action === "mail.list" ? { limit: checkInt(input.limit, 1, 50, badNative, 20), unreadOnly: input.unreadOnly ?? false } : { messageId: nativePositiveId(input.messageId, BigInt(Number.MAX_SAFE_INTEGER)) }),
-    });
-  }
-  const to = nativeRecipients(input.to, true), cc = nativeRecipients(input.cc), bcc = nativeRecipients(input.bcc);
-  if (to.length + cc.length + bcc.length > 20) badNative();
-  return compact({ to, cc, bcc, subject: nativeText(input.subject, 2_000, true), body: nativeText(input.body, 64_000, true, true), sender: input.sender !== undefined ? nativeEmail(input.sender) : undefined });
 }
 
 export class NativeConnectionApplications {
@@ -293,29 +239,12 @@ export class NativeConnectionApplications {
 
   async probe(appId: string, _secrets: ConnectionSecrets, signal?: AbortSignal, options?: { requestPermission?: boolean }): Promise<{ username?: string }> {
     this.#assertPlatform(appId);
-    const requestPermission = options?.requestPermission === true;
-    const probeDb = async () => {
-      if ((await this.#run({ appId, action: "messages.probe_read", databasePath: this.#messagesDbPath() }, signal)).readable !== true) {
-        failNative("connection_messages_full_disk_access_required");
-      }
-    };
-    if (appId === "messages" && !requestPermission) await probeDb();
-    const result = await this.#run({ appId, action: "probe", requestPermission }, signal);
-    if (appId === "messages" && requestPermission) await probeDb();
-    if (result.authorized !== true || result.accountReady !== true || (appId === "mail" && result.readable !== true)) failNative("connection_app_account_unavailable");
-    return compact({ username: typeof result.username === "string" && result.username.length <= 256 ? result.username : undefined });
+    return nativeOperation(probeNative(appId, this.#run.bind(this), this.#messagesDbPath(), signal, options?.requestPermission));
   }
 
-  async execute(appId: string, _secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal): Promise<ConnectionUseResult> {
+  async execute(appId: string, _secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal, expectedUsername?: string): Promise<ConnectionUseResult> {
     this.#assertPlatform(appId);
-    if (!operation || operation.kind !== "app" || typeof operation.action !== "string") badNative();
-    const result = await this.#run(compact({
-      appId, action: operation.action, params: parseNativeParams(appId, operation.action, operation.params),
-      requestPermission: false, databasePath: appId === "messages" && operation.action !== "messages.send" ? this.#messagesDbPath() : undefined,
-    }), signal);
-    const output = JSON.stringify(result);
-    if (Buffer.byteLength(output, "utf8") > 128 * 1024) failNative("connection_app_failed");
-    return { kind: "app", output };
+    return nativeOperation(executeNative(appId, this.#run.bind(this), this.#messagesDbPath(), operation, signal, expectedUsername));
   }
 }
 
@@ -566,12 +495,14 @@ export class WebConnectionApplications {
     }
   }
 
-  async probe(id: string, secrets: ConnectionSecrets, signal?: AbortSignal): Promise<{ username?: string }> {
+  async probe(id: string, secrets: ConnectionSecrets, signal?: AbortSignal): Promise<AppIdentity> {
     const app = webAppId(id);
     const { data } = await this.#request(app, secrets, app === "github" ? "/user" : "/v1/me", "GET", undefined, signal);
     const username = isPlainRecord(data) ? (app === "github" ? data.login : data.handle) : undefined;
     if (typeof username !== "string" || !username.trim() || username.length > 256) invalidWebRes();
-    return { username: this.#redact(username, secrets) };
+    const stableId = isPlainRecord(data) ? data.id : undefined;
+    const identified = (typeof stableId === "string" && stableId.trim() && stableId.length <= 256) || Number.isSafeInteger(stableId);
+    return compact({ username: this.#redact(username, secrets), accountFingerprint: identified ? sha256(JSON.stringify([app, String(stableId)])) : undefined });
   }
 
   async execute(id: string, secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal): Promise<{ kind: "app"; output: string; status?: number }> {
@@ -610,11 +541,11 @@ export class LocalConnectionApplications implements ConnectionApplicationBackend
     signal?.throwIfAborted();
     return this.#backend(id).probe(id, secrets, signal, { requestPermission: options.requestPermission === true });
   }
-  async execute(id: ConnectionApplicationId, secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal) {
+  async execute(id: ConnectionApplicationId, secrets: ConnectionSecrets, operation: ConnectionApplicationOperation, signal?: AbortSignal, expectedUsername?: string) {
     signal?.throwIfAborted();
     if (!operation || operation.kind !== "app" || !getConnectionApplication(id).actions.some((a) => a.id === operation.action)) {
       raiseHttp(400, "connection_application_action_invalid", "此应用不支持该操作。");
     }
-    return this.#backend(id).execute(id, secrets, operation, signal);
+    return this.#backend(id).execute(id, secrets, operation, signal, expectedUsername);
   }
 }

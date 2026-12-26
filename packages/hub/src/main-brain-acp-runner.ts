@@ -64,6 +64,7 @@ const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "pr
 export { MainBrainStateDoc };
 type IdentityDocuments = Array<{ file: string; text: string }>;
 export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
+  memberConnectionScope?: () => string;
   openOutputs?: (turn: ActiveTurn, clearEpoch: number, projectId?: string) => ActiveTurn["output"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: D.Harness;
@@ -119,6 +120,7 @@ export class MainBrainAcpRunner {
       markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
       batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
+      androidCalls: a.androidCalls ??= new Map(),
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
         await a.assertScope?.();
@@ -446,7 +448,7 @@ export class MainBrainAcpRunner {
       const client = selectMainClient(this.#d, { ...settings, model: { ...settings.model, mainBrain: mb } }, requestedKind, prev?.clientId, isFederated ? project?.deviceId : undefined);
       if (isTicketWake(wakeId) && prev && (prev.clientId !== client?.id || prev.envId !== client?.envId)) return;
       if (mb.clientId && !client && (settings.model.mainBrain?.clientId || route.revision || route.detached)) throw new MainBrainScopeError("所选 AI 不可用，请检查设备连接或重新选择 AI。");
-      if (project && !client) throw new MainBrainScopeError("项目设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
+      if (project && !client) throw new MainBrainScopeError("目录所在设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
       if (!client) {
         await this.#commitCarried(item, a);
         const msg = requestedKind === "antigravity"
@@ -460,7 +462,12 @@ export class MainBrainAcpRunner {
       a.assistant = { defaultModel: "", thinkingLevel, mainBrain: { ...mb, thinkingLevel, clientId: client.id } };
       const chosen = mb;
       const workspace = mainBrainWorkspace(scope, isFederated, envMgr.getEnvDescriptor(client.envId), envMgr.localEnvId);
+      // Scoped native sessions can retain a tool response outside Durable.
+      // A changed connector grant requires a fresh session, including after restart.
+      const memberConnections = profile.scoped ? this.#d.memberConnectionScope : undefined;
+      const access = memberConnections?.();
       a.assertScope = async (finishing = false) => {
+        if (access !== memberConnections?.()) throw new MainBrainScopeError("成员连接授权已变化。");
         const cfg = this.#d.getSettings();
         assertPinnedChatClient(route.pinned ? { model: { mainBrain: chosen }, externalClients: cfg.externalClients } : cfg, chosen, client);
         await assertMainBrainScopeCurrent(this.#d, tid, cid, scope, isFederated, () => envMgr.getEnvDescriptor(client.envId), envMgr.localEnvId);
@@ -483,7 +490,7 @@ export class MainBrainAcpRunner {
       const safeSkillBundles = profile.scoped ? [] : await mainSkillBundles(this.#d, settings, client.kind);
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
       a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
-      const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION]));
+      const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION, ...(access ? [access] : [])]));
       const convWatermarkMatches = !route.watermarks
         || (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope);
       const sameClient = !item.forceNewSession && convWatermarkMatches && canReuseMainBrainSession(prev, a, client, posture, runtimeBinding);

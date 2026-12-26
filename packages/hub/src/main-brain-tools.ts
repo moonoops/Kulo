@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { UserEntry, type EntryId, type Harness } from "@earendil-works/pi-durable";
 import {
@@ -7,6 +7,7 @@ import {
   type IdentityVersion, type MainBrainMcpToolName, type MainCheckinScheduleSpec, type TopicAssistant,
 } from "@kulo/protocol";
 import type { AssistantCoordinator } from "./assistant-engine.js";
+import type { AndroidCalls } from "./capability-kernel.js";
 import { findAssistantHistory, readAssistantHistory } from "./assistant-history-view.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
 import { findMutedAppsConflict, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "./assistant-proactive.js";
@@ -25,7 +26,7 @@ import {
 import { isActiveRootConversation, KuloStateDoc } from "./state.js";
 import {
   buildBoundPendingAction, normalizeLarkReplyText, normalizeSparkDraftBodyText, normalizeSparkSingleLine,
-  resolveLarkProfileAccountId, type AssistantWatchRuleHost,
+  larkReplyBinding, type AssistantWatchRuleHost,
 } from "./tools-assistant.js";
 import { buildProactivePreferencesIdempotencyKeys, ensureWorkContinuityState, WorkContinuityDoc } from "./work-continuity-doc.js";
 
@@ -97,6 +98,8 @@ export interface MainBrainCapabilitySource {
   inputEntryIds: number[];
   sourceDeviceId?: string;
   callId: string;
+  androidCalls?: AndroidCalls;
+  assertScope?: () => Promise<void>;
   markPrivateHealth: () => void;
 }
 export type MainBrainCapabilityHandler = (src: MainBrainCapabilitySource, args: Record<string, unknown>) => Promise<unknown>;
@@ -161,6 +164,7 @@ export async function dispatchMainBrainCapability(
   turn: Omit<MainBrainCapabilitySource, "callId">,
   h: MainBrainToolArgHelpers,
   onUnavailable: (toolName: MainBrainCapabilityToolName, key: keyof MainBrainCapabilitiesDeps) => never,
+  callId?: string,
 ): Promise<unknown> {
   const args = assertSafeCapabilityArgs(rawArgs, h);
   if (toolName === "kulo_life" && typeof args.action === "string" && args.action.startsWith("health_")) {
@@ -169,7 +173,7 @@ export async function dispatchMainBrainCapability(
   const key = MAIN_BRAIN_CAPABILITY_TOOL_MAP[toolName];
   const handler = capabilities?.[key];
   if (!handler) onUnavailable(toolName, key);
-  return handler({ ...turn, callId: `mb-${toolName}:${turn.conversationId}:${randomUUID()}` }, args);
+  return handler({ ...turn, callId: callId ?? `mb-${toolName}:${turn.conversationId}:${randomUUID()}` }, args);
 }
 
 const MESSAGES_FIELDS = [
@@ -237,7 +241,6 @@ export async function dispatchMainBrainMessages(
     const chatId = h.reqText(a.chat_id, "chat_id", 160);
     const fullBody = normalizeLarkReplyText(deps.redact(h.reqText(a.text, "text", 4000)));
     if (!fullBody) h.badArg("回复内容不能为空。");
-    const profile = h.optText(a.profile, "profile", 120) ?? "default";
     const threadId = h.optText(a.thread_id, "thread_id", 200);
     const replyToMessageId = h.optText(a.reply_to_message_id, "reply_to_message_id", 200);
     if (threadId && !replyToMessageId) {
@@ -247,18 +250,19 @@ export async function dispatchMainBrainMessages(
       );
     }
     const title = h.optText(a.title, "title", 120) ?? "飞书回复待确认";
-    const [suppressAlertNotification, larkSnap, targetDisplay] = await Promise.all([
+    const binding = larkReplyBinding(await deps.larkConnector.status({ force: true }), h.optText(a.profile, "profile", 120));
+    if (!binding) return h.badArg("请明确选择已连接且可用的飞书账号。");
+    const { profile, accountId, envId, sourceVersion } = binding;
+    const [suppressAlertNotification, targetDisplay] = await Promise.all([
       Promise.resolve(deps.isConversationInProactiveWake?.(turn.conversationId)).then(Boolean),
-      deps.larkConnector.status(),
       deps.larkConnector.resolveReplyTargetDisplay?.({ profile, chatId, threadId, replyToMessageId }).catch(() => undefined),
     ]);
-    const accountId = resolveLarkProfileAccountId(larkSnap, profile);
     const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
     return {
       proposed: true,
       card: await deps.proposeDecisionCard(compact({
         situationKey, sourceApp: `lark:${profile}`,
-        sourceLabel: profile === "default" ? "飞书" : `飞书 (${profile})`,
+        sourceLabel: binding.label,
         title: title.slice(0, 80), summary: fullBody.slice(0, 140), suppressAlertNotification,
         pendingAction: buildBoundPendingAction({
           pfx: "lark-reply", kind: "lark_send_reply",
@@ -266,7 +270,7 @@ export async function dispatchMainBrainMessages(
           driverId: "lark-cli", operation: replyToMessageId ? "im.messages.reply" : "im.messages.send",
           params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
           binding: compact({
-            driverId: "lark-cli" as const,
+            driverId: "lark-cli" as const, envId, sourceVersion,
             profile,
             accountId,
             chatId,
@@ -309,7 +313,7 @@ export async function dispatchMainBrainMessages(
     const boundEnvId = st.envId ?? envId;
     const rcpt = to ? (subj ? `${to} · ${subj}` : to) : (subj || "Spark 草稿箱");
     const suppressAlertNotification = Boolean(await deps.isConversationInProactiveWake?.(turn.conversationId));
-    const situationKey = `spark-mail:${threadId || to || subj || randomUUID()}`;
+    const situationKey = `spark-mail:${st.connectionId ? st.connectionId + ":" : ""}${threadId || to || subj || randomUUID()}`;
     return {
       proposed: true,
       card: await deps.proposeDecisionCard(compact({
@@ -324,7 +328,7 @@ export async function dispatchMainBrainMessages(
           driverId: "spark-mail", envId: boundEnvId, operation: "create_draft",
           params: compact({ replyToThreadId: threadId, to, subject: subj, body: fullBody }),
           binding: compact({
-            driverId: "spark-mail" as const,
+            driverId: "spark-mail" as const, connectionId: st.connectionId, connectionRevision: st.connectionRevision,
             envId: boundEnvId,
             accountId: st.accountId,
             threadId,

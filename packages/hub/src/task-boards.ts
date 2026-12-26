@@ -142,16 +142,16 @@ export function canAccessTicketInScope(t: Readonly<P.TicketRecord>, sc: Readonly
 
 function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, originConvId: number, st: Readonly<S.KuloDurableState>, projs: Projs) {
   if (b.projectId) {
-    if (projId !== b.projectId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已锁定至项目 '${b.projectId}'，不能挂载不同项目或无项目工单。`);
+    if (projId !== b.projectId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已锁定至目录 '${b.projectId}'，不能挂载其他目录或未关联目录的工单。`);
     return;
   }
   if (!projId) return;
   for (const tid of b.ticketIds) {
     const pr = st.tickets[tid];
     if (!pr) continue;
-    if (pr.projectId && pr.projectId !== projId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已关联其他项目工单，禁止跨项目绑定。`);
+    if (pr.projectId && pr.projectId !== projId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已关联其他目录的工单，不能跨目录绑定。`);
     if (!pr.projectId && (pr.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== originConvId) {
-      throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 属于其他会话的无项目任务，不能直接升级锁定至当前项目。`);
+      throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 属于其他会话的独立任务，不能绑定到当前目录。`);
     }
   }
   b.projectScope = projectScope({ projectId: projId }, projs)!;
@@ -280,7 +280,7 @@ export function writeTaskBoardInTx(
   const cmd = p.commandId.trim();
   if (!cmd) throw new ProjectError(400, "invalid_command_id", "写入交接板需要有效的 command_id。");
   const sc = resolveBoardCallerScope(st, projs, sets, p.conversationId);
-  if (sc.missingProject) throw new ProjectError(403, "board_forbidden", "当前项目不可用。");
+  if (sc.missingProject) throw new ProjectError(403, "board_forbidden", "当前目录不可用。");
   if (sc.isActiveSettings) throw new ProjectError(403, "board_forbidden", "设置助手会话不能操作任务交接板。");
 
   const prior = st.processedCommands?.[cmd];
@@ -514,7 +514,7 @@ export function buildRecentWorkSnapshot(input: {
   const sel = [...tickets].sort((a, b) => RW_PRIO[a.status] - RW_PRIO[b.status] || rank(a) - rank(b) || at(b) - at(a) || a.id.localeCompare(b.id)).slice(0, RECENT_WORK_TICKET_LIMIT);
   const lines = [
     "## Recent Work", RW_NOTE,
-    ...(caller.missingProject ? ["The project linked to this conversation is unavailable; confirm the target project with the user before continuing project work."] : []),
+    ...(caller.missingProject ? ["The directory linked to this conversation is unavailable. Confirm the target directory with the user before continuing."] : []),
     ...(sel.length ? sel.map(recentTicketLines) : ["No active or recent tickets in scope."]),
     ...(tickets.length > sel.length ? [`${tickets.length - sel.length} additional ticket(s) in scope; inspect via kulo_status.`] : []),
   ];

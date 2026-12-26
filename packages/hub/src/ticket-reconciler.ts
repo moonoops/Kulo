@@ -6,6 +6,7 @@ import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
+import type { AndroidCalls } from "./capability-kernel.js";
 import { externalPermissionFingerprint } from "./action-confirmations.js";
 import { checkWorkerModelInTx, ensureConfirmedWorker } from "./worker-model-runtime.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
@@ -14,6 +15,7 @@ import { privateMetadata } from "./orchestrator-tool-overflow.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
+import { connectionPermitted, currentConnectionRequest, liveTicketConnections, privateConnectionChat, privateConnectionExecutor } from "./connection-access.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import {
   assertExternalAgentScope, createExternalAgentToolHandler, ExternalAgentToolError, McpOutputTurn,
@@ -24,7 +26,8 @@ import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
 import type { HubHostActions } from "./hub-host-actions.js";
 import type { HubWatchdog } from "./restart-gate.js";
-import type { KuloMediaJobs } from "./media-jobs.js";
+import { KuloMediaJobsDoc } from "./media-jobs.js";
+import { hasMediaWait, matchesMediaDelivery, reconcileMediaWait } from "./ticket-media-wait.js";
 import { authorityEpoch, contextAuthorityStampInTx, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
@@ -49,7 +52,6 @@ import { sanitizeDiskFilename } from "./uploads.js";
 import { canUseUploadSource } from "./upload-access.js";
 
 const BG = BACKGROUND_CONTEXT;
-const SETTLED_MEDIA = new Set(["completed", "failed", "stopped", "needs_user", "needs_reconciliation"]);
 const DONE_SUB = new Set(["ready", "failed", "stopped"]);
 const usesEnv = (t: Readonly<P.TicketRecord>, envId: string) => t.envId === envId || TD.androidTargetsOf(t).includes(envId);
 const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.TicketRecord> =>
@@ -65,7 +67,6 @@ type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projec
     connectionsBridge: Pick<HubConnectionsBridge, "resumeConnectionDecision">;
     stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
     remoteAgents?: { isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean; request: (req: P.ExternalAgentRequest) => Promise<P.ExternalAgentResponse> };
-    mediaJobs: () => KuloMediaJobs;
     workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
     rescheduleStopped?: (ticketId: string, epoch: number) => Promise<boolean>;
     notifyInlineWaiters: (ticketId: string) => void;
@@ -94,35 +95,25 @@ export class TicketReconciler {
     }, ctx);
   }
 
-  queueWaitReconcile() {
-    this.#waitTransition = this.#waitTransition.then(async () => {
-      const { runtimeGates, ports } = this.d;
+  queueWaitReconcile(delivery?: { ticketId: string; jobId: string }) {
+    const run = this.#waitTransition.then(async () => {
+      const { harness, runtimeGates, ports, connectionManager } = this.d;
       if (runtimeGates.isClosed()) return;
-      for (const t of await this.#tickets()) {
-        const wr = t.waiting?.reason;
-        if ((wr !== "external" && wr !== "user") || !S.isTicketUnfinished(t)) continue;
-        for (const id of t.waiting?.externalJobIds ?? []) {
-          const job = await ports.mediaJobs().get(id);
-          if (!SETTLED_MEDIA.has(job.status)) continue;
-          await this.#editTicket(t.id, BG, (cur) => {
-            const cwr = cur.waiting?.reason;
-            if (!S.isTicketUnfinished(cur) || (cwr !== "external" && cwr !== "user") || !cur.waiting?.externalJobIds?.includes(id)) {
-              return;
-            }
-            if (job.status === "needs_user" || job.status === "needs_reconciliation") {
-              cur.waiting.reason = "user";
-              cur.waiting.detail = job.error ?? "媒体作业需要处理。";
-              cur.latestReport = { state: "blocked", summary: cur.waiting.detail, question: cur.waiting.detail, at: Date.now() };
-            } else {
-              cur.waiting.externalJobIds = cur.waiting.externalJobIds.filter((i) => i !== id);
-              cur.wakePending = true;
-              cur.resumePrompt = [cur.resumePrompt, `媒体作业 ${id} 的状态为 ${job.status}，使用原作业结果，不要重新提交。`].filter(Boolean).join("\n");
-              cur.resumeAttachmentIds = [...new Set([...(cur.resumeAttachmentIds ?? []), ...job.assets.map((a) => a.id)])];
-            }
-          });
-        }
+      const tickets = async () => {
+        if (!delivery) return this.#tickets();
+        const t = (await harness.snapshot(S.KuloStateDoc, BG))?.tickets[delivery.ticketId];
+        return t && matchesMediaDelivery(t, delivery.jobId) ? [t] : [];
+      };
+      for (const t of await tickets()) {
+        if (!hasMediaWait(t) || !S.isTicketUnfinished(t)) continue;
+        await harness.commit(async tx => {
+          const state = await tx.doc(S.KuloStateDoc), live = state.tickets[t.id];
+          if (!live || !hasMediaWait(live) || (delivery && !matchesMediaDelivery(live, delivery.jobId))) return;
+          const jobs = (await tx.doc(KuloMediaJobsDoc)).jobs;
+          reconcileMediaWait(live, jobs, state.workerArtifacts?.[live.id] ?? [], s => connectionManager.redact(P.redactSensitiveText(s)));
+        }, BG);
       }
-      for (const t of await this.#tickets()) {
+      for (const t of await tickets()) {
         if ((t.status !== "running" && t.status !== "pausing") || (t.waiting?.reason === "quota" && t.activeTaskId !== undefined)) {
           continue;
         }
@@ -131,20 +122,22 @@ export class TicketReconciler {
         if (w) await this.parkTicket(t.id, w);
       }
       const recovering = runtimeGates.isRecovering();
-      for (const t of await this.#tickets()) {
+      for (const t of await tickets()) {
         if (t.status !== "waiting") continue;
         if (!recovering && t.wakePending && t.waiting?.reason !== "quota") await this.resumeWaitingTicket(t.id, BG);
         else if (t.waiting?.reason === "connection") await this.relayConnectionRequest(t.id);
         else if (t.waiting?.reason === "coordinator" && t.waiting.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(t.id);
       }
-    }).catch((e) => console.error("[KuloWaitReconcile]", e));
-    return this.#waitTransition;
+    });
+    this.#waitTransition = run.catch((e) => console.error("[KuloWaitReconcile]", e));
+    // Let media delivery retry a failed transaction without poisoning subsequent scans.
+    return delivery ? run : this.#waitTransition;
   }
 
   queueEnvReconcile() {
     this.#envTransition = this.#envTransition.then(async () => {
       const { harness, envManager, projects, runtimeGates, ports } = this.d;
-      if (runtimeGates.isClosed()) return;
+      if (runtimeGates.isClosed() || runtimeGates.isRecovering()) return;
       for (const t of await this.#tickets()) {
         if (!S.isTicketUnfinished(t) || (t.externalExecution && t.status === "running")) continue;
         if (!this.#online(t) && (t.status === "running" || t.status === "queued" || t.status === "pausing")) {
@@ -197,7 +190,7 @@ export class TicketReconciler {
     const t = (await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId];
     if (!t || t.status !== "waiting" || t.waiting?.reason !== "connection" || !t.waiting.waitToken) return;
     const req = await connectionManager.getRequest(t.waiting.waitToken);
-    if (!req) return;
+    if (!req || req.ticketId !== t.id || req.conversationId !== t.workerConversationId) return;
     if (req.status !== "pending") {
       await ports.connectionsBridge.resumeConnectionDecision(req.id, req.status === "approved", BG);
       return;
@@ -207,6 +200,11 @@ export class TicketReconciler {
     const payload = JSON.stringify({ requestId: req.id, ticketId, connectionId: req.connectionId, reason: req.reason });
     const submitted = await harness.commit(async (tx) => {
       const acpMainBrain = P.isMainBrainProviderId((t.relayAssistant ?? (await tx.doc(KuloSettingsDoc)).model)?.mainBrain?.provider);
+      const live = await tx.doc(S.KuloStateDoc);
+      if (live.tickets[t.id]?.waiting?.waitToken !== req.id || !await isWorkerRelayOriginCurrent(tx, t)) return;
+      const record = connectionManager.getConnectionRecord(req.connectionId);
+      if (!currentConnectionRequest(t, req) || connectionManager.getRequest(req.id)?.status !== "pending" || !record ||
+          !privateConnectionChat(live, TD.originConvIdOf(t)) || !connectionPermitted(record, privateConnectionExecutor(t.memberExecution), true)) return false;
       return TD.submitOriginEventInTx(tx, origin, {
         content: connectionManager.redact(formatConnectionRequestMessage(payload, { acpMainBrain })),
         requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
@@ -214,6 +212,11 @@ export class TicketReconciler {
         eventTools: ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"],
       });
     }, BG);
+    if (submitted === false) {
+      if (connectionManager.getRequest(req.id)?.status === "pending") connectionManager.decide(req.id, false);
+      await ports.connectionsBridge.resumeConnectionDecision(req.id, false, BG);
+      return;
+    }
     if (submitted?.acpRelay && ports.onAcpMainBrainRelay) {
       await ports.ensureTopicWatchedByConversation(Number(origin.id), BG).catch(() => {});
       await Promise.resolve(ports.onAcpMainBrainRelay(submitted.acpRelay, BG)).catch(() => {});
@@ -319,6 +322,7 @@ export class TicketReconciler {
       const now = Date.now();
       S.transitionTicketStatus(live, "pausing", now);
       live.waiting = keepWait(live, preserved);
+      if (live.waiting.reason === "connection") live.waiting.connectionRequestEpoch = t.runEpoch;
       live.updatedAt = now;
       return true;
     }, BG);
@@ -392,9 +396,12 @@ export class TicketReconciler {
 
   async resumeWaitingTicket(ticketId: string, ctx: Context) {
     const { harness, runtimeGates, ports } = this.d;
+    // Startup reconciliation may discover a wake before the recovery fence is
+    // released. Keep the durable wake marker and resume only after the fence.
+    if (runtimeGates.isRecovering()) return;
     const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     const wr = t?.waiting?.reason;
-    if (!t || t.status !== "waiting" || wr === "quota" || t.cleanupPending || t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) return;
+    if (!t || t.status !== "waiting" || hasMediaWait(t) || wr === "quota" || t.cleanupPending || t.schedule?.plan?.pauseReason || t.schedule?.plan?.cancelledAt) return;
     if ((wr === "user" || wr === "connection" || wr === "coordinator") && !t.wakePending) return;
     if (!t.wakePending && t.schedule?.nextRunAt != null && S.hasPendingWorkspaceApply(t)) return;
     const now = Date.now();
@@ -494,11 +501,13 @@ function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRec
 
 export class TicketExternalRuntime {
   readonly #outputs = new Map<string, McpOutputTurn>();
+  readonly #androidCalls = new Map<string, AndroidCalls>();
   constructor(private readonly d: ExternalRuntimeDeps) {}
 
   revalidateOutputs() { for (const output of this.#outputs.values()) output.revalidate(); }
 
   discardOutput(id: string) {
+    this.#androidCalls.delete(id);
     this.#outputs.get(id)?.discard();
     this.#outputs.delete(id);
   }
@@ -543,7 +552,7 @@ export class TicketExternalRuntime {
   }
 
   async #requireGrant(t: Readonly<P.TicketRecord>, ctx: Context = BG) {
-    if (!await this.#authorizedTicket(t, ctx)) throw new ExternalAgentToolError("capability_disabled", "任务或项目访问权限已变更。");
+    if (!await this.#authorizedTicket(t, ctx)) throw new ExternalAgentToolError("capability_disabled", "任务或目录访问权限已变更。");
     return t;
   }
 
@@ -582,6 +591,11 @@ export class TicketExternalRuntime {
         await assertCapabilityAllowed(scope, toolName);
         const fn = d.capabilities?.[key];
         if (!fn) throw new ExternalAgentToolError("capability_unavailable", `能力内核尚未注入 ${toolName} 处理程序。`);
+        if (key === "android" && scope.callId) {
+          let calls = this.#androidCalls.get(scope.runId);
+          if (!calls) this.#androidCalls.set(scope.runId, calls = new Map());
+          return fn({ ...scope, androidCalls: calls }, args);
+        }
         return fn(scope, args);
       };
     const output = (scope: ExternalAgentToolScope) => {
@@ -601,7 +615,8 @@ export class TicketExternalRuntime {
       },
       read: async (scope) => {
         const t = await snapT(scope);
-        return { ticket: cloneDurable(t), children: cloneDurable(t.externalExecution!.children ?? {}) };
+        const ticket = cloneDurable(t.connectionIds?.length ? { ...t, connectionIds: liveTicketConnections(d.connectionManager, t) } : t);
+        return { ticket, children: cloneDurable(t.externalExecution!.children ?? {}) };
       },
       report: async (scope, report, files) => {
         const t = await snapT(scope);
@@ -612,7 +627,7 @@ export class TicketExternalRuntime {
           const live = assertExternalAgentScope(scope, (await tx.doc(S.KuloStateDoc)).tickets);
           await checkWorkerModelInTx(tx, d.envManager, live, true);
           if (!matchesWorkerRelayRun(live, t) || !await isWorkerProjectGrantCurrent(tx, live)
-            || (live.externalExecution?.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx))) throw new Error("任务或项目访问权限已变更。");
+            || (live.externalExecution?.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx))) throw new Error("任务或目录访问权限已变更。");
           applyExternalReportInTx(live, finalized, nextVer);
         }, BG);
         await d.runtimeGates.broadcastTickets(BG);
@@ -626,9 +641,9 @@ export class TicketExternalRuntime {
       },
       memory: async (scope, toolName, args) => {
         const t = await snapT(scope);
-        if (!t.projectId) throw new Error("非项目独立任务不访问共享项目记忆库。");
+        if (!t.projectId) throw new Error("未关联工作目录的任务不能访问共享记忆库。");
         const builtin = d.getBuiltinMemory?.();
-        if (!builtin?.isSharedEffectiveActive()) throw new Error("共享项目记忆当前未开启。");
+        if (!builtin?.isSharedEffectiveActive()) throw new Error("当前未开启工作目录的共享记忆。");
         if (toolName === "kulo_memory_recall") {
           const hits = await builtin.recallForWorkerTicket(t, String(args.query ?? ""), 6, BG);
           return { results: hits.map((h) => ({ id: h.id, text: h.content, score: h.score, occurred_start: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })) };
@@ -640,11 +655,10 @@ export class TicketExternalRuntime {
         const granted = new Set(list.grantedConnectionIds);
         const entries = list.connections
           .filter((e) => granted.has(e.id))
-          .map(({ mcpArgs: _a, mcpCwd: _c, instructions, ...rest }) =>
+          .map(({ instructions, ...rest }) =>
             compact({ ...rest, instructions: instructions ? instructions.slice(0, 1_000) : undefined }),
           );
-        const apps = new Set(entries.filter((e) => e.kind === "app" && e.appId).map((e) => e.appId!));
-        return { ...list, connections: entries, applications: (list.applications ?? []).filter((a) => apps.has(a.id)), requests: [] };
+        return { ...list, connections: entries, applications: list.applications.filter(a => granted.has(a.connectionId)), requests: [] };
       },
       connectionUse: async (scope, input) => d.ports.connectionsBridge.use(this.#connCaller(await snapT(scope)), input, BG),
       inspect: async (scope, childTaskId) => {
@@ -696,7 +710,7 @@ export class TicketExternalRuntime {
         const live = assertExternalAgentScope({ envId: t.envId, taskId: ticketId, runEpoch, runId: ext.runId! }, (await tx.doc(S.KuloStateDoc)).tickets);
         await checkWorkerModelInTx(tx, d.envManager, live, true);
         if (!matchesWorkerRelayRun(live, t) || !await isWorkerProjectGrantCurrent(tx, live)
-          || (live.externalExecution?.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx))) throw new Error("任务或项目访问权限已变更。");
+          || (live.externalExecution?.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx))) throw new Error("任务或目录访问权限已变更。");
         live.externalExecution!.pendingPermissions = cloneDurable(run.permissions);
         if (live.externalExecution!.userPromptedPermissions?.length) {
           const active = new Set(run.permissions.map((p) => p.id));
@@ -725,7 +739,7 @@ export class TicketExternalRuntime {
       const cur = state?.tickets[t.id];
       if (!cur || isTicketClosed(cur) || !matchesWorkerRelayRun(cur, t) || cur.scratchDir !== t.scratchDir
         || workerSessionScope(cur) !== scope || !matchesWorkerProjectGrant(projects, cur)) {
-        throw new Error("任务已结束或项目授权已变更，停止转存附件。");
+        throw new Error("任务已结束或目录授权已变更，停止转存附件。");
       }
       if (cur.externalExecution?.modelRequirement || cur.delegation) {
         assertExactWorkerAccess(cur, await harness.snapshot(KuloSettingsDoc, ctx), envManager.getEnvDescriptor(cur.envId));

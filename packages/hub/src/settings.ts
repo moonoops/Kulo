@@ -213,6 +213,7 @@ export function sanitizeCustomModelList(rawModels: unknown, api?: P.CustomProvid
       name: typeof o.name === "string" && o.name.trim() ? o.name.trim().slice(0, 120) : undefined,
       contextWindow: isChat && typeof o.contextWindow === "number" && Number.isFinite(o.contextWindow)
         ? PC.clampInt(o.contextWindow, C.DEFAULT_CONTEXT_WINDOW, 4096, 10_000_000) : undefined,
+      maxInputTokens: C.tokenLimit(o.maxInputTokens),
       maxTokens: isChat && typeof o.maxTokens === "number" && Number.isFinite(o.maxTokens)
         ? PC.clampInt(o.maxTokens, C.DEFAULT_MAX_TOKENS, 256, 1_000_000) : undefined,
       reasoning: o.reasoning !== undefined ? Boolean(o.reasoning) : undefined,

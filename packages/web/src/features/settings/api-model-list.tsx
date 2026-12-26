@@ -100,6 +100,7 @@ export function modelConfigFromCatalog(
     ...(item.name && item.name !== item.id ? { name: item.name } : {}),
     modalities, vision: item.modalities?.includes("image") ?? item.vision,
     contextWindow: item.contextWindow || DEFAULT_MODEL_CONTEXT_WINDOW, maxTokens: item.maxTokens || DEFAULT_MODEL_MAX_TOKENS,
+    ...(item.maxInputTokens !== undefined && { maxInputTokens: item.maxInputTokens }),
     reasoning, thinkingEnabled: item.thinkingEnabled ?? reasoning,
     ...(item.thinkingLevelMap ? { thinkingLevelMap: item.thinkingLevelMap } : {}),
     thinkingLevels: thinkingLevelsFromCatalogItem(item, api),

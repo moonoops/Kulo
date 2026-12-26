@@ -18,6 +18,7 @@ export type LarkCliEnvelopeResult<T = unknown> =
   | { ok: false; error: LarkCliParsedError };
 
 export interface ParsedLarkAuthStatus {
+  sourceEpoch?: string;
   view: LarkProfileView; appId?: string; openId?: string; userName?: string;
   scopes: string[]; grantedAt?: string; tokenStatus?: string; dpopKeyStatus?: string;
 }

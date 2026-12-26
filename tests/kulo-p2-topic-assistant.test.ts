@@ -17,14 +17,14 @@ import { waitFor } from "./helpers/temp-env.js";
 const capabilities: P.ExternalAgentCapabilities = {
   mainBrain: true, models: true, permissions: true, collaboration: true, resume: true, cancel: true, terminalEvidence: "native",
 };
-function app(kind: "antigravity" | "codex", envId = "local"): P.ExternalClientConnection {
+function app(kind: "antigravity" | "codex" | "pi", envId = "local"): P.ExternalClientConnection {
   return {
     id: kind + ":" + envId, envId, kind, version: "synthetic-1", verifiedAt: 10, updatedAt: 10, capabilities,
     accountRef: kind === "codex" ? "a".repeat(64) : "b".repeat(64),
-    models: [{ id: kind === "codex" ? "astra" : "neon", efforts: ["medium"], name: kind }],
+    models: [{ id: kind === "codex" ? "astra" : kind === "pi" ? "demo/astra" : "neon", efforts: ["medium"], name: kind }],
   };
 }
-const agy = app("antigravity"), codex = app("codex"), remote = app("antigravity", "remote");
+const agy = app("antigravity"), codex = app("codex"), remote = app("antigravity", "remote"), pi = app("pi");
 const destination = (c: P.ExternalClientConnection): P.TopicAssistant => ({
   defaultModel: "", thinkingLevel: "medium",
   mainBrain: { clientId: c.id, provider: P.mainBrainProviderId(c.kind), modelId: c.models[0]!.id, thinkingLevel: "medium" },
@@ -41,7 +41,7 @@ async function scenario() {
   const envs = ["local", "remote"].map(id => makeEnvDescriptor({
     id, kind: id === "local" ? "local" : "reverse-ws", rootDir: fx.localEnvRoot, capabilities: [P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY],
   }));
-  const clients = [agy, codex, remote].map(c => structuredClone(c));
+  const clients = [agy, codex, remote, pi].map(c => structuredClone(c));
   const provision = async () => hub.harness.commit(async tx => {
     const cfg = await tx.doc(KuloSettingsDoc);
     cfg.externalClients = Object.fromEntries(clients.map(c => [c.id, structuredClone(c)]));
@@ -80,6 +80,10 @@ async function scenario() {
     const b = hub.getSettingsView().blocks.model;
     await hub.updateSettingsBlock("model", b.revision, { ...b.value, mainBrain: destination(c).mainBrain }, BG);
   };
+  const coder = async () => {
+    const member = await hub.collaboration.saveAgent({ name: "Coder", instructions: "", memory: "", assistant: destination(codex) });
+    return (await hub.listTopics()).find(t => t.id === member.topicId)!;
+  };
   const send = async (t: P.TopicSummary, text: string, requestId = randomUUID()) => {
     const n = runs.length + 1;
     await hub.sendUserMessage(text, { topicId: t.id, requestId, expectedAssistantRevision: t.assistantRevision ?? 0 }, BG);
@@ -95,7 +99,7 @@ async function scenario() {
     return res;
   };
   await choose(agy);
-  return { hub, clients, envs, controls, runs, probes, apiInputs, provision, choose, send, change };
+  return { hub, coder, clients, envs, controls, runs, probes, apiInputs, provision, choose, send, change };
 }
 
 describe("topic-local assistant routing", () => {
@@ -127,17 +131,18 @@ describe("topic-local assistant routing", () => {
     const one = await f.send(first, "itinerary", id);
     expect(one.binding.kind).toBe("antigravity");
     await expect(f.hub.compactTopic(first.id)).rejects.toMatchObject({ code: "topic_assistant_native" });
-    await f.choose(codex);
+    await f.choose(pi);
     const second = await f.hub.createTopic("development");
-    expect(second.assistant?.mainBrain?.clientId).toBe(codex.id);
+    expect(second.assistant?.mainBrain?.clientId).toBe(pi.id);
     expect((await f.send(first, "old topic")).sessionId).toBe("antigravity-session-1");
     const dev = await f.send(second, "independent development");
-    expect(dev.modelRequirement).toEqual({ modelId: "astra", accountRef: codex.accountRef, version: codex.version });
+    expect(dev).toMatchObject({ binding: { kind: "pi", envId: pi.envId }, modelId: "demo/astra" });
     expect(dev.prompt).not.toContain("itinerary");
-    const target = await f.change(first, destination(codex));
+    expect((await f.change(first, destination(codex))).status).toBe(400);
+    const target = await f.change(first, destination(pi));
     expect(target.status).toBe(200);
     expect(target.data.assistantRevision).toBe(1);
-    expect(f.probes).toEqual([codex.id]);
+    expect(f.probes).toEqual([pi.id]);
     expect(f.runs).toHaveLength(3);
     expect((await f.change(first, destination(remote))).status).toBe(409);
     expect(f.probes).toHaveLength(1);
@@ -156,7 +161,7 @@ describe("topic-local assistant routing", () => {
     expect(resumed.prompt).toContain("continue trip");
     expect(resumed.prompt).not.toContain("itinerary");
     expect(f.runs).toHaveLength(5);
-    expect(f.hub.getSettingsView().blocks.model.value.mainBrain?.clientId).toBe(codex.id);
+    expect(f.hub.getSettingsView().blocks.model.value.mainBrain?.clientId).toBe(pi.id);
     expect(f.apiInputs).toEqual([]);
   });
 
@@ -164,7 +169,7 @@ describe("topic-local assistant routing", () => {
     const f = await scenario();
     const first = await f.hub.createTopic("existing");
     await f.send(first, "legacy user");
-    await f.choose(codex);
+    await f.choose(pi);
     await f.hub.harness.commit(async tx => {
       const state = await tx.doc(KuloStateDoc);
       const bindings = await tx.doc(MainBrainStateDoc);
@@ -191,17 +196,18 @@ describe("topic-local assistant routing", () => {
     expect((await f.change(t, forged)).status).toBe(400);
     expect(f.probes).toHaveLength(0);
     f.controls.probeFailure = true;
-    expect((await f.change(t, destination(codex))).status).toBe(409);
+    expect((await f.change(t, destination(pi))).status).toBe(409);
     f.controls.probeFailure = false;
     expect((await f.change({ ...t, conversationId: 777 }, destination(codex))).status).toBe(409);
     f.envs[0]!.capabilities = [];
-    expect((await f.change(t, destination(codex))).status).toBe(409);
+    const member = await f.coder();
+    await expect(f.hub.sendUserMessage("worker-only", { topicId: member.id })).rejects.toMatchObject({ code: "topic_assistant_unavailable" });
     expect((await f.send(t, "stays with agy")).sessionId).toBe("antigravity-session-1");
     f.controls.waiting = true;
     await f.hub.sendUserMessage("busy", { topicId: t.id }, BG);
     await waitFor(async () => f.runs.length === 3, 3000);
     expect((await f.change(t, destination(remote))).status).toBe(409);
-    expect(f.probes).toEqual([codex.id]);
+    expect(f.probes).toEqual([pi.id]);
     await f.hub.abortForegroundTurn(t.id);
     f.controls.waiting = false;
     expect((await f.change(t, destination(remote))).status).toBe(200);
@@ -228,7 +234,7 @@ describe("topic-local assistant routing", () => {
     expect(payload).toContain("VISIBLE_MARKER");
     expect(payload).not.toMatch(/CLIENT_THOUGHTS|INTERNAL_LOG/);
     expect((await f.hub.getTopicView(t.id)).messages.some(m => m.text === "first public goal")).toBe(true);
-    const next = await f.change(pick.data, destination(codex));
+    const next = await f.change(pick.data, destination(pi));
     expect(next.status).toBe(200);
     const actual = await f.send(next.data, "native followup");
     expect(actual.prompt).toContain("api-answer");
@@ -281,13 +287,14 @@ describe("topic-local assistant routing", () => {
     await f.provision();
     await f.choose(agy);
     expect((await f.send(t, "new account")).sessionId).toBeUndefined();
-    const changed = await f.change(t, destination(codex));
-    expect(changed.status).toBe(200);
+    const member = await f.coder();
+    const run = await f.send(member, "independent member");
+    expect(run.modelRequirement).toEqual({ modelId: "astra", accountRef: codex.accountRef, version: codex.version });
     f.controls.wrongModel = true;
-    await f.hub.sendUserMessage("guarded", { topicId: t.id, requestId: randomUUID() }, BG);
-    await waitFor(async () => (await f.hub.getTopicView(t.id)).live.runFailure?.detail?.includes("所选型号"), 4000);
-    expect((await f.hub.getTopicView(t.id)).messages.some(m => m.text === "answer-3")).toBe(false);
+    await f.hub.sendUserMessage("guarded", { topicId: member.id, requestId: randomUUID() }, BG);
+    await waitFor(async () => (await f.hub.getTopicView(member.id)).live.runFailure?.detail?.includes("所选型号"), 4000);
+    expect((await f.hub.getTopicView(member.id)).messages.some(m => m.text === "answer-4")).toBe(false);
     expect((await f.hub.harness.snapshot(MainBrainStateDoc, BG))?.sessions[String(t.conversationId)]?.clientId).toBe(agy.id);
-    expect((await f.hub.harness.snapshot(KuloStateDoc, BG))?.topics?.[t.id]?.assistant?.mainBrain?.clientId).toBe(codex.id);
+    expect((await f.hub.harness.snapshot(KuloStateDoc, BG))?.topics?.[member.id]?.assistant?.mainBrain?.clientId).toBe(codex.id);
   });
 });

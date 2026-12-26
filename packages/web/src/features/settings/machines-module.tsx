@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Card, Chip, Popover, Skeleton, toast } from "@heroui/react";
+import { useEffect, useRef, useState } from "react";
+import { Button, Skeleton, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { DeviceTypeIcon, WatchConnectionBadge, deviceDisplayKind } from "../../components/device-identity";
+import { deviceDisplayKind } from "../../components/device-identity";
 import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
@@ -10,80 +10,16 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { useKeyedAction, useWorkspaceSnapshot } from "../../lib/async-hooks";
 import { AddDeviceModal } from "./add-device-modal";
 import { ApnsPushSection } from "./apns-push-section";
-import { deviceAddresses, deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
-import { copyDeviceText } from "./device-clipboard";
-import { ActionMenu } from "./model-selection-fields";
-import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
+import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
+import { PublicAccessModal } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
+import { DeviceTopology } from "./device-topology";
 import type { SettingsAssistantEntryIntent, SshCredentialPrefill } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
-import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch, statusChip } from "./settings-shared-utils";
+import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch } from "./settings-shared-utils";
 import "./device-interconnection.css";
 
-const OS_NAMES: Record<string, string> = {
-  darwin: "macOS", macos: "macOS", win32: "Windows", windows: "Windows",
-  linux: "Linux", android: "Android", ios: "iOS",
-};
 const isCode = (e: unknown, code: string) => e instanceof KuloApiError && e.code === code;
-const statusLabel = (s: P.InterconnectedDevice["status"]) =>
-  s === "online" ? t("在线", "Online") : s === "pending" ? t("等待接入", "Awaiting connection") : t("离线", "Offline");
-const syncChip = (s: string) =>
-  s === "synced" ? statusChip(t("已同步", "Synced"), "success")
-    : s === "error" ? statusChip(t("同步异常", "Sync error"), "danger") : statusChip(t("同步中", "Syncing"), "default");
-const deviceSystem = (d: P.InterconnectedDevice) =>
-  deviceDisplayKind(d) === "watchos" ? ["watchOS", d.info?.arch].filter(Boolean).join(" · ")
-    : d.info ? [OS_NAMES[d.info.platform.toLowerCase()] ?? d.info.platform, d.info.arch].filter(Boolean).join(" · ") : "";
-const deviceMemory = (d: P.InterconnectedDevice) =>
-  d.info && d.info.memoryBytes > 0 ? `${Math.round((d.info.memoryBytes / 1024 ** 3) * 10) / 10} GB` : "";
-
-function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
-  useI18n();
-  const { all, preview, ipv4, ipv6, other } = deviceAddresses(device.info?.ips ?? []);
-  const n = all.length;
-  if (!n) return null;
-  const groups = [["IPv4", ipv4], ["IPv6", ipv6], [t("其他", "Other"), other]] as const;
-  const copyIp = (a: string) => void copyDeviceText(a).then(
-    () => toast.success(t("IP 地址已复制", "IP address copied")),
-    (e) => toast.danger(errText(e, t("复制失败", "Failed to copy"))),
-  );
-  return (
-    <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1" aria-label={t("常用 IP 地址", "Common IP addresses")}>
-        {preview.map((a) => <code className="break-words text-xs text-muted" key={a}>{a}</code>)}
-      </div>
-      <Popover>
-        <Button size="sm" variant="ghost" className="ml-auto px-2 text-sm"
-          aria-label={t(`查看${device.name}的全部 ${n} 个 IP 地址`, `View all ${n} IP addresses for ${device.name}`)}>
-          {n > 2 ? t(`全部 ${n} 个`, `All ${n}`) : t("查看地址", "View addresses")}
-          <KuloIcon name="chevron-down" size={14} />
-        </Button>
-        <Popover.Content placement="bottom end" className="w-[min(360px,calc(100vw-24px))]">
-          <Popover.Dialog className="flex max-h-[inherit] flex-col">
-            <div className="flex shrink-0 items-center justify-between gap-4 pb-3">
-              <Popover.Heading>{t("IP 地址", "IP addresses")}</Popover.Heading>
-              <span className="text-xs text-muted">{t(`${n} 个`, `${n} addresses`)}</span>
-            </div>
-            <div className="kulo-device-address-scroll flex flex-col gap-3">
-              {groups.map(([label, ips]) => ips.length > 0 && (
-                <section key={label} aria-label={label}>
-                  <h4 className="mb-1 text-xs font-medium text-muted">{label}</h4>
-                  {ips.map((a) => (
-                    <div className="flex items-center gap-2 py-1" key={a}>
-                      <code className="min-w-0 flex-1 break-words text-xs">{a}</code>
-                      <Button size="sm" variant="ghost" isIconOnly aria-label={t(`复制 ${a}`, `Copy ${a}`)} onPress={() => copyIp(a)}>
-                        <KuloIcon name="copy" size={15} />
-                      </Button>
-                    </div>
-                  ))}
-                </section>
-              ))}
-            </div>
-          </Popover.Dialog>
-        </Popover.Content>
-      </Popover>
-    </div>
-  );
-}
 
 function JoinDeviceModal({ open, onClose, onJoined }: { open: boolean; onClose: () => void; onJoined: () => Promise<void> | void }) {
   useI18n();
@@ -148,87 +84,6 @@ function JoinDeviceModal({ open, onClose, onJoined }: { open: boolean; onClose: 
         {error && <StatusAlert status={force ? "warning" : "danger"} title={error} />}
       </form>
     </AppModal>
-  );
-}
-
-function DeviceCard({ d, view, busy, onAction, onPromote }: {
-  d: P.InterconnectedDevice; view: P.DeviceInterconnectionView; busy: boolean;
-  onAction: (key: string) => void; onPromote?: () => void;
-}) {
-  useI18n();
-  const { info } = d;
-  const primary = isPrimaryDevice(d);
-  const standby = !primary && d.clusterRole === "standby";
-  const online = d.status === "online";
-  const kind = deviceDisplayKind(d);
-  const isWatch = kind === "watchos";
-  const role = primary ? t("主机", "Host") : standby ? t("备用主机", "Standby host") : t("设备", "Device");
-  const canStandby = Boolean(view.canManageStandby && !view.hubError);
-  const canManage = view.canManageHub ?? true;
-  const canPublic = Boolean(view.canManagePublicAccess) && (primary || (kind === "computer" && (d.publicRelayCapable || d.publicAccess?.enabled)));
-  const pubSt = d.publicAccess?.enabled && (primary || online) ? d.publicAccessStatus : undefined;
-  const badge = publicAccessBadge(pubSt, primary);
-  const syncSt = standby && !view.hubError ? d.syncStatus?.state : undefined;
-  const baseItems: Array<{ id: string; label: string; separatorBefore?: boolean }> = [
-    ...(canManage ? [{ id: "rename", label: t("重命名", "Rename") }] : []),
-    ...(canPublic ? [{ id: "public-access", label: primary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings") }] : []),
-    ...(!primary && !standby && canStandby && online && d.warmStandbyCapable ? [{ id: "set-standby", label: t("设为备用主机", "Set as standby host") }] : []),
-    ...(standby && canStandby && online ? [{ id: "handover", label: t("切换为主机", "Switch to host") }] : []),
-    ...(standby && canStandby ? [{ id: "unset-standby", label: t("取消备用主机", "Remove standby role") }] : []),
-  ];
-  const menuItems = baseItems.length && !primary && canManage
-    ? [...baseItems, { id: "remove", label: t("移除设备", "Remove device"), separatorBefore: true }] : baseItems;
-  const mem = deviceMemory(d);
-  const specs = [
-    [t("系统", "System"), deviceSystem(d)],
-    info?.cpu && [t("处理器", "Processor"), info.cpu],
-    mem && [t("内存", "Memory"), mem],
-    isWatch && d.companionDeviceId && [
-      t("关联 iPhone", "Paired iPhone"),
-      view.devices.find((c) => c.id === d.companionDeviceId)?.name ?? t("名称未知", "Name unavailable"),
-      "col-span-full",
-    ],
-  ].filter((x): x is string[] => Boolean(x));
-
-  return (
-    <Card className="kulo-device-card min-w-0 gap-4 rounded-(--kulo-card-radius) border border-(--kulo-card-edge) p-4 shadow-none" variant="secondary" role="listitem" aria-label={d.name}>
-      <Card.Header className="flex flex-col gap-3">
-        <div className="flex min-h-6 items-center justify-between gap-3 text-xs text-muted">
-          <span>{d.id === view.currentDeviceId ? `${role} · ${t("本机", "This device")}` : role}</span>
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
-            {syncSt && syncChip(syncSt)}
-            <Chip className="gap-1 px-2 whitespace-nowrap" size="sm" variant="soft" color={online ? "success" : d.status === "pending" ? "warning" : "default"}>
-              <span className="size-[5px] shrink-0 rounded-full bg-current" aria-hidden="true" />
-              <Chip.Label>{statusLabel(d.status)}</Chip.Label>
-            </Chip>
-            {badge && statusChip(badge.label, badge.color)}
-            {isWatch && online && <WatchConnectionBadge mode={d.connectionMode} />}
-          </div>
-        </div>
-        <div className="kulo-device-card-identity" data-device-kind={kind}>
-          <div className="kulo-device-icon grid size-9 shrink-0 place-items-center rounded-[10px] bg-surface text-muted">
-            <DeviceTypeIcon kind={kind} size={22} />
-          </div>
-          <Card.Title className="kulo-device-card-name" title={d.name}>{d.name}</Card.Title>
-          <div className="flex items-center gap-1">
-            {onPromote && actionBtn(t("切为主机", "Switch to host"), onPromote, { variant: "primary", isDisabled: busy })}
-            {menuItems.length > 0 && (
-              <ActionMenu ariaLabel={t(`${d.name}操作`, `Actions for ${d.name}`)} icon="more" disabled={busy || Boolean(view.hubError)} items={menuItems} onAction={onAction} />
-            )}
-          </div>
-        </div>
-      </Card.Header>
-      <Card.Content>
-        {info || isWatch
-          ? <dl className="kulo-device-specs">{specs.map(([dt, dd, cls]) => <div key={dt} className={cls}><dt>{dt}</dt><dd>{dd}</dd></div>)}</dl>
-          : <p className="text-sm text-muted">{t("等待设备信息", "Waiting for device information")}</p>}
-        {[d.error, standby && d.syncStatus?.state === "error" && d.syncStatus.error].map((msg, i) => (
-          msg && <p key={i} role="alert" className="break-words text-xs text-danger">{msg}</p>
-        ))}
-        {pubSt?.state === "unreachable" && pubSt.error && <p className="truncate text-xs text-danger" title={pubSt.error}>{pubSt.error}</p>}
-      </Card.Content>
-      {Boolean(info?.ips.length) && <Card.Footer className="mt-auto border-t border-separator pt-3"><DeviceAddresses device={d} /></Card.Footer>}
-    </Card>
   );
 }
 
@@ -335,24 +190,18 @@ export function MachinesModule({
     });
   };
 
-  const isHost = (d: P.InterconnectedDevice) => isPrimaryDevice(d) || d.clusterRole === "standby";
-  const hosts = (view?.devices.filter(isHost) ?? []).sort((a, b) => (isPrimaryDevice(a) ? 0 : 1) - (isPrimaryDevice(b) ? 0 : 1));
-  const remotes = view?.devices.filter((d) => !isHost(d)) ?? [];
   const findDev = (id?: string) => view?.devices.find((d) => d.id === id);
   const curDev = findDev(view?.currentDeviceId);
   const pubDev = dlg?.kind === "public" ? findDev(dlg.id) : undefined;
-  const failover = new Map((clusterStatus?.failoverOffer?.candidates ?? []).map((c) => [c.nodeId, c]));
   const canShowHost = Boolean(view && !view.hubError && (view.canManageHub ?? true));
   const isCurComp = Boolean(curDev && curDev.kind !== "ssh" && deviceDisplayKind(curDev) === "computer");
-  const mode = !view?.enabled ? t("单机模式", "Standalone mode")
+  const mode = view?.hubError ? t("主机不可达", "Host unreachable")
+    : !view?.enabled ? t("单机模式", "Standalone mode")
+    : view.currentDeviceKnown === false ? t("主机 · " + view.hubName, "Host · " + view.hubName)
     : view.role === "joined" ? t(`已连接主机 ${view.hubName}`, `Connected to host ${view.hubName}`) : t("本机作为主机", "This device is the host");
   const renameOpen = dlg?.kind === "rename";
   const renameKind = renameOpen && isPrimaryDevice(dlg.device) ? t("主机", "Host") : t("设备", "Device");
-
-  const renderCard = (d: P.InterconnectedDevice) => {
-    const cand = failover.get(d.id);
-    const canProm = !isPrimaryDevice(d) && d.clusterRole === "standby"
-      && Boolean(view?.hubError && cand?.reachable && cand?.canPromote && onPromoteCandidate);
+  const onDeviceAction = (d: P.InterconnectedDevice, key: string) => {
     const acts: Record<string, () => void> = {
       rename: () => setDlg({ kind: "rename", device: d, name: d.name }),
       "public-access": () => setDlg({ kind: "public", id: d.id }),
@@ -361,11 +210,8 @@ export function MachinesModule({
       handover: () => onRequestHandover?.(d.id, d.name),
       remove: () => setDlg({ kind: "remove", device: d }),
     };
-    return <DeviceCard key={d.id} d={d} view={view!} busy={busy} onAction={(k) => acts[k]?.()} onPromote={canProm ? () => onPromoteCandidate!(cand!) : undefined} />;
+    acts[key]?.();
   };
-  const gridSec = (title: string, label: string, body: ReactNode) => (
-    <SettingsSection title={title}><div className="kulo-device-grid" role="list" aria-label={label}>{body}</div></SettingsSection>
-  );
   const roleBtn = (lbl: string, kind: "join" | "leave") => actionBtn(lbl, () => setDlg({ kind }), { variant: "secondary", isDisabled: busy });
 
   const confirm = isConfirmDlg(dlg) ? dlg : undefined;
@@ -409,36 +255,30 @@ export function MachinesModule({
       ) : (
         <>
           {view.hubError && !suppressHubOfflineAlert && <StatusAlert status="warning" title={view.hubError} />}
-          <div className="flex items-center justify-between gap-4 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
             <div className="flex min-w-0 flex-col gap-1.5">
               <span className="text-sm font-semibold">
                 {view.role === "joined" ? t("设备互联", "Device connections") : t("启用设备互联", "Enable device connections")}
               </span>
               <span className="break-words text-xs text-muted" aria-live="polite">{mode}</span>
             </div>
-            <div className="flex shrink-0 items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               {view.role === "hub" && view.canSwitchRole && roleBtn(t("接入现有主机", "Join host"), "join")}
               {view.role === "joined" && view.canSwitchRole ? roleBtn(t("断开连接", "Disconnect"), "leave")
                 : srSwitch({ label: t("启用设备互联", "Enable device connections"), isSelected: view.enabled, isDisabled: busy || view.role === "joined", onChange: (v) => void setEnabled(v) })}
             </div>
           </div>
-          {gridSec(t("主机", "Host"), t("主机列表", "Hosts"), hosts.map(renderCard))}
-          {view.enabled && gridSec(t("设备", "Device"), t("设备列表", "Devices"), (
-            <>
-              {remotes.map(renderCard)}
-              {canShowHost && (
-                <Card className="min-w-0 min-h-[180px] rounded-(--kulo-card-radius) border border-dashed border-border p-4 shadow-none" variant="transparent" role="listitem" aria-label={t("添加设备", "Add device")}>
-                  <Card.Content className="flex flex-col items-center justify-center gap-3">
-                    <div className="text-muted"><KuloIcon name="devices" size={26} /></div>
-                    {remotes.length === 0 && <p className="text-sm text-muted">{t("尚未添加设备", "No devices added")}</p>}
-                    <Button size="sm" variant="primary" isDisabled={busy} onPress={() => setDlg({ kind: "add" })}>
-                      <KuloIcon name="add" size={17} />{t("添加设备", "Add device")}
-                    </Button>
-                  </Card.Content>
-                </Card>
-              )}
-            </>
-          ))}
+          <SettingsSection
+            title={view.enabled ? t("设备拓扑", "Device topology") : t("主机", "Host")}
+            action={view.enabled && canShowHost && (
+              <Button size="sm" variant="primary" isDisabled={busy} onPress={() => setDlg({ kind: "add" })}>
+                <KuloIcon name="add" size={17} />{t("添加设备", "Add device")}
+              </Button>
+            )}
+          >
+            <DeviceTopology key={view.hubId} view={view} busy={busy} onAction={onDeviceAction}
+              failover={clusterStatus?.failoverOffer ?? view.failoverOffer} onPromote={onPromoteCandidate} />
+          </SettingsSection>
           {view.enabled && canShowHost && isCurComp && <ApnsPushSection key={`apns/${view.hubId}/${view.currentDeviceId}`} refreshRevision={pushRev} />}
           {canShowHost && (!curDev || isCurComp) && <PushChannelsSection key={`${view.hubId}/${view.currentDeviceId}`} />}
           <AddDeviceModal

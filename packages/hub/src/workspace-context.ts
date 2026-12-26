@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { UserEntry, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord, compact } from "./core/validation.js";
 import { CoordinatorEventEntry, type KuloDurableState, WorkerRelayEntry } from "./state.js";
@@ -27,6 +27,21 @@ export function workspaceTurnId(cid: number, marker: number, live?: LiveState, n
 export function workspaceTopic(st: State, cid: number) {
   const tid = st?.conversationToTopic?.[String(cid)];
   return tid ? st?.topics?.[tid] : undefined;
+}
+
+// Only a still-private migrated chat can retain its original preference and
+// citation scope. Never infer it from a directory shared by unrelated groups.
+export function privateLegacyItem(st: State, topic?: P.TopicSummary) {
+  const c = topic?.collaboration;
+  if (!topic?.projectId || c?.kind !== "item" || !c.parentId || !c.legacyGrantRevision || c.members.length !== 1
+    || c.members[0] !== "kulo" || !P.matchesTopicDirectory(topic, topic.projectId, c.legacyGrantRevision)) return false;
+  const parent = st?.topics?.[c.parentId];
+  return !!parent && parent.deletedAt == null && parent.collaboration?.kind === "topic" && parent.collaboration.members.length === 1
+    && parent.collaboration.members[0] === "kulo" && P.matchesTopicDirectory(parent, topic.projectId, c.legacyGrantRevision);
+}
+
+export function usesMemberMemory(st: State, cid: number) {
+  return isScopedWorkspace(st, cid) && !privateLegacyItem(st, workspaceTopic(st, cid));
 }
 
 export function isScopedWorkspace(st: State, cid: number) {
@@ -123,13 +138,15 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
 
 export function workspaceProjectAllowed(t: P.TopicSummary | undefined, project?: P.ProjectRecord) {
   if (!t?.collaboration || t.id === "root") return true;
-  return !!project && (t.projectId === project.id
-    || !!t.collaboration.directories?.some(ref => ref.projectId === project.id && ref.grantRevision === project.grantRevision));
+  return !!project && !project.requiresAuthorization && project.deletedAt == null && project.dataPolicy === undefined
+    && P.matchesTopicDirectory(t, project.id, project.grantRevision);
 }
 
 // Chat participants can use their own history and the topic's explicit projects.
 // New or deferred tools must opt in rather than inheriting the owner's surface.
+const connectionTools = ["kulo_connections", "kulo_connection_use"];
 const scopedTools = new Set([
+  ...connectionTools,
   "web_search", "web_fetch", "kulo_tool_output_read", "kulo_history_search", "kulo_history_read", "kulo_expression",
   "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset",
   "kulo_web", "kulo_present", "kulo_memory", "kulo_publish_asset",
@@ -176,7 +193,9 @@ export function workspaceTools<T extends { name: string }>(t: P.TopicSummary | u
 // Pin only tools the current runtime actually offers to this conversation.
 export function workspacePreloads(t: P.TopicSummary | undefined): ReadonlySet<string> {
   const c = t?.collaboration;
-  return c?.kind === "direct" && c.members.length === 1 && c.members[0] === "orchestrator" ? planTools : new Set();
+  if (!c || t?.id === "root") return new Set();
+  return new Set(c.kind === "direct" && c.members.length === 1 && c.members[0] === "orchestrator"
+    ? [...connectionTools, ...planTools] : connectionTools);
 }
 export function workspaceToolConfig<T extends { name: string }>(t: P.TopicSummary | undefined, available: T[]) {
   const tools = workspaceTools(t, available);

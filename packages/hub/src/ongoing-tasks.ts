@@ -182,7 +182,7 @@ export class OngoingTasks {
         const { checkin: c, watch: w, ticket: t, view } = row;
         if (target.changedOwner && t) continue;
         const deps = c?.preferenceIds ?? w?.plan?.preferenceIds ?? t?.schedule?.plan?.preferenceIds;
-        const reason = revocationReason(target, view.topicId, c ? planSources(c) : w ? watchSources(w) : [], deps, w?.apps);
+        const reason = revocationReason(target, view.topicId, c ? planSources(c) : w ? watchSources(w) : [], deps, w?.apps, c?.work?.account?.profile);
         if (!reason || view.status === "cancelled" || view.status === "expired" || view.status === "completed") continue;
         pending.push(await this.#change(tx, row, { id: view.id, version: view.version, action: "pause" }, now, reason));
       }

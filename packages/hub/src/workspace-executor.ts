@@ -1,10 +1,10 @@
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { asRecord, compact } from "./core/validation.js";
 import { memberFileBoundary } from "./member-preview.js";
 import type { KuloDurableState } from "./state.js";
 import type { DispatchSourceContext, DispatchTicketInput } from "./ticket-dispatch.js";
-import { assistantFromModel, customEffortLabel, groupEffort, withEffort } from "./topic-assistant.js";
+import { assistantFromModel, customEffortLabel, groupEffort, retainedAssistant, withEffort } from "./topic-assistant.js";
 import { memberGrantKey, memberInScope } from "./workspace-binding.js";
 import { workspaceDispatchPolicy } from "./workspace-assignment.js";
 import { workspaceMember, workspaceTopic } from "./workspace-context.js";
@@ -34,11 +34,12 @@ export function workspaceActor(st: State, cid: number) {
   return t?.id === "root" || !c ? "kulo" : c.kind === "direct" ? c.members[0] : st.workspaceReplies?.[String(cid)]?.author.id;
 }
 
-export function workspaceSelection(st: State, cfg: Settings, id: string) {
+export function workspaceSelection(st: State, cfg: Settings, id: string, scope?: P.TopicCollaboration) {
   // The Agent's own selection is also used for scheduled reruns.
   if (isSystemSpecialist(id)) return;
-  const stored = st.workspaceAgents?.[id]?.assistant;
+  const stored = retainedAssistant(scope, id) ?? st.workspaceAgents?.[id]?.assistant;
   const choice = id === "kulo" ? stored ?? st.topics?.root?.assistant ?? { ...cfg.model, thinkingLevel: cfg.model.thinkingLevel ?? "off" } : stored;
+  if (id === "kulo" && choice?.mainBrain && !P.isKuloMainBrainProvider(choice.mainBrain.provider)) return;
   return choice && assistantFromModel(choice);
 }
 
@@ -53,7 +54,7 @@ function executionEfforts(st: State, cfg: ExecutionSettings, topic: P.TopicSumma
   };
   const scope = topic.collaboration;
   if (!scope) return {};
-  if (params.executeAt !== undefined) return { relayEffort: workspaceSelection(st, cfg, authorId)?.thinkingLevel };
+  if (params.executeAt !== undefined) return { relayEffort: workspaceSelection(st, cfg, authorId, topic.collaboration)?.thinkingLevel };
   const reply = st.workspaceReplies?.[String(topic.conversationId)];
   const fromTurn = params.originToolTaskId !== undefined || params.originTurn !== undefined;
   const active = fromTurn && reply?.author.id === authorId && topic.assistant;
@@ -120,7 +121,7 @@ export function resolveWorkspaceExecutor(
     fail("member_reconfirmation_required", "这份备份的授权尚未核实，请明确点名本次执行者。");
   }
   const member = workspaceMember(st, id, cfg.presentation?.agentName);
-  const selected = workspaceSelection(st, cfg, id);
+  const selected = workspaceSelection(st, cfg, id, topic.collaboration);
   const { level, thinkingLevelOverride, relayEffort, authorThinkingLevelOverride } = executionEfforts(st, cfg, topic, authorId, id, params, recovery);
   const assistant = selected && level ? withEffort(selected, level) : selected;
   const grantKey = assistant && memberGrantKey(assistant, cfg.externalClients, cfg.model);
@@ -147,7 +148,7 @@ export function resolveWorkspaceExecutor(
     thinkingLevelOverride, authorThinkingLevelOverride,
     thinkingLevelLabel: recovery ? recovery.memberExecution?.thinkingLevelLabel : customEffortLabel(cfg, assistant, thinkingLevelOverride),
     authorThinkingLevelLabel: recovery ? recovery.memberExecution?.authorThinkingLevelLabel
-      : authorThinkingLevelOverride && customEffortLabel(cfg, workspaceSelection(st, cfg, authorId), authorThinkingLevelOverride),
+      : authorThinkingLevelOverride && customEffortLabel(cfg, workspaceSelection(st, cfg, authorId, topic.collaboration), authorThinkingLevelOverride),
     scope: scope === "item" || scope === "topic" ? scope : "private" as const,
     mode: id === authorId ? "self" as const : "delegated" as const,
     previewOnly: previewOnly ? true as const : undefined,
@@ -183,7 +184,7 @@ export function explicitMemberProject(text: string, candidates: readonly Pick<P.
   const matches = candidates.filter(p => explicitReference(text, p.id) || explicitReference(text, p.workspaceDir)
     || (local(p.deviceId) && process.platform === "darwin" && /^\/private\/(var|tmp)\//.test(p.workspaceDir)
       && explicitReference(text, p.workspaceDir.slice("/private".length))));
-  if (matches.length > 1) fail("member_project_ambiguous", "消息中包含多个目录，请明确本次使用哪个项目。");
+  if (matches.length > 1) fail("member_project_ambiguous", "消息中包含多个目录，请明确本次使用哪个目录。");
   return matches[0]?.id;
 }
 

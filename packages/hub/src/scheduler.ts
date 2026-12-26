@@ -53,6 +53,7 @@ export interface WorkerTicketTaskDependencies {
   recallExternalMemory?: TAsync<string | undefined>;
   retainExternalMemory?: (ticket: RO, report: P.WorkerReportRecord, context: Context) => Promise<void>;
   consumeExternalPendingReports?: (ticket: RO, reports: readonly P.ExternalAgentPendingReport[], context: Context) => Promise<string[]>;
+  connectionScopeCurrent?: (ticket: RO) => boolean;
   hasTicketConnections?: (ticket: RO) => boolean; isExternalMemoryEnabled?: () => boolean;
   getExternalMemoryMode?: () => "builtin" | "none";
   resolveMemberAgent?: (assistant: P.TopicAssistant) => Pick<AgentChange, "model" | "thinkingLevel">;

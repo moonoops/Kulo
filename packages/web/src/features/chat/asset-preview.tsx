@@ -3,7 +3,7 @@ import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
 import { createPortal } from "react-dom";
 import {
   lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState,
-  type ComponentType, type KeyboardEvent, type PointerEvent, type ReactNode,
+  type ComponentType, type KeyboardEvent, type PointerEvent,
 } from "react";
 import { AppModal } from "../../components/ui-primitives";
 import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";

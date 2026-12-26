@@ -8,6 +8,11 @@ export interface AndroidOperationPolicy {
 }
 export const ANDROID_MAX_RESULT = 1024 * 1024;
 export const ANDROID_MAX_REQUEST = 128 * 1024;
+// The first digest scopes retries to a single MCP session. The second lets a
+// live run detect a reconnect reusing an unresolved request number. Neither
+// the session token nor the client's raw request ID crosses the Env bridge.
+export const androidMcpCallId = (scope: string, request: string) => scope + ":" + request;
+export const androidMcpRequestDigest = (callId: string) => /^[a-f0-9]{64}:[a-f0-9]{64}$/.test(callId) ? callId.slice(65) : undefined;
 const actionSet = new Set<string>(ANDROID_ACTIONS);
 const toolByAction = new Map(ANDROID_TOOL_CATALOG.map((tool) => [tool.action, tool]));
 const DATA_REF_ACTIONS = new Set(

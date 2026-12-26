@@ -18,8 +18,9 @@ import { cloneDurable as clone } from "./ticket-card-view.js";
 import { startApiContext } from "./topic-api-handover.js";
 import {
   checkAssistantModel, defaultMemberAssistant, followedAssistant, initialAgentAssistant, memberAssistant, primaryAssistant,
-  validateTopicAssistant, withEffort, type CheckAssistantModel,
+  assertAssistantAllowed, validateTopicAssistant, withEffort, type CheckAssistantModel,
 } from "./topic-assistant.js";
+import { migrateProjectTopics } from "./workspace-topic-migration.js";
 import { effortView, refreshEffortViews, setGroupEffort } from "./workspace-efforts.js";
 import type { KuloUploadStore } from "./uploads.js";
 import {
@@ -111,6 +112,14 @@ function invalidateReplies(st: State, t: Topic, assistant?: P.TopicAssistant) {
   if (st.workspaceReplies) delete st.workspaceReplies[String(t.conversationId)];
 }
 
+// A migrated chat can regain its original access when explicitly relinked.
+// Additional folders in its parent are never implicitly shared with old history.
+function inheritedDirectories(item?: Topic, parent?: P.TopicCollaboration) {
+  const revision = item?.collaboration?.legacyGrantRevision;
+  const grants = parent?.directories ?? [];
+  return revision === undefined ? grants : grants.filter(d => d.projectId === item?.projectId && d.grantRevision === revision);
+}
+
 export class WorkspaceCollaboration {
   readonly #d: Dependencies;
   constructor(deps: Dependencies) { this.#d = deps; }
@@ -165,6 +174,14 @@ export class WorkspaceCollaboration {
     }, ctx);
   }
 
+  migrateLegacyProjects(ctx: Context = BG) {
+    return this.#d.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      await migrateProjectTopics(tx, st, await tx.doc(KuloProjectsDoc), cid => this.#d.busy(tx, cid, st),
+        (title, scope) => this.#create(tx, st, title, scope));
+    }, ctx);
+  }
+
   // Subscription models may advertise capabilities only in the live catalog.
   // A custom effort maps to a virtual model ID after validation against its configured options.
   #supportsLiveEffort = (choice: P.TopicAssistant) => {
@@ -172,8 +189,8 @@ export class WorkspaceCollaboration {
     return !resolved || resolved.model.modelId !== choice.defaultModel || resolved.thinkingLevel === choice.thinkingLevel;
   };
 
-  async #validateAssistant(choice: P.TopicAssistant, cfg: KuloDurableSettings) {
-    const selected = validateTopicAssistant(choice, cfg, await checkAssistantModel(choice, this.#d.checkAssistantModel));
+  async #validateAssistant(choice: P.TopicAssistant, cfg: KuloDurableSettings, agentId: string) {
+    const selected = validateTopicAssistant(choice, cfg, await checkAssistantModel(choice, this.#d.checkAssistantModel), agentId);
     if (!selected.mainBrain && !this.#supportsLiveEffort(selected)) invalid("所选模型不支持这个思考强度。");
     return selected;
   }
@@ -282,7 +299,7 @@ export class WorkspaceCollaboration {
       const previous = view.groupId ? member.effort ?? null : member.defaultLevel;
       if (previous === thinkingLevel) return { view };
       if (thinkingLevel !== null) {
-        await this.#validateAssistant(withEffort(defaultMemberAssistant(st, agentId, cfg), thinkingLevel), cfg);
+        await this.#validateAssistant(withEffort(defaultMemberAssistant(st, agentId, cfg, st.topics?.[topicId]?.collaboration), thinkingLevel), cfg, agentId);
       }
       let updates: Update[] = [];
       if (view.groupId) setGroupEffort(st, view.groupId, agentId, thinkingLevel);
@@ -464,11 +481,12 @@ export class WorkspaceCollaboration {
       if (specialist && model === null) {
         assistant = undefined;
       } else if (model == null || (initial && isDeepStrictEqual(model, initial))) {
+        if (model && initial) assertAssistantAllowed(initial, id);
         assistant = old ? initial
           : initialAgentAssistant(initial, cfg, await checkAssistantModel(initial, this.#d.checkAssistantModel));
       } else {
         if (!isRecord(model)) invalid("请选择可用的模型。");
-        assistant = await this.#validateAssistant(model as unknown as P.TopicAssistant, cfg);
+        assistant = await this.#validateAssistant(model as unknown as P.TopicAssistant, cfg, id);
       }
       if (isSystemSpecialist(id) && old) {
         const mb = assistant?.mainBrain;
@@ -481,7 +499,7 @@ export class WorkspaceCollaboration {
         if (effort != null && effort !== old.thinkingLevelOverride) {
           const followed = followedAssistant(st, cfg);
           if (assistant || !followed) invalid("请选择跟随 Kulo 的直连模型。");
-          await this.#validateAssistant({ ...followed, thinkingLevel: effort }, cfg);
+          await this.#validateAssistant({ ...followed, thinkingLevel: effort }, cfg, id);
         }
         const thinkingLevelOverride = assistant ? undefined : effort === undefined ? old.thinkingLevelOverride : effort ?? undefined;
         const edit = await this.#saveSpecialist(tx, st, cfg, id, old, { name, avatar, assistant, thinkingLevelOverride, enabled, consent });
@@ -498,7 +516,7 @@ export class WorkspaceCollaboration {
         for (const t of vals(st.topics)) {
           if (t.deletedAt != null || (t.id !== topic.id && !t.collaboration?.members.includes(id))) continue;
           await this.#ensureIdle(tx, st, t);
-          invalidateReplies(st, t, t.id === topic.id ? assistant : undefined);
+          invalidateReplies(st, t, t.id === topic.id ? assistant : t.collaboration?.legacyAssistant);
         }
         topic.collaboration = direct;
         topic.title = id === "kulo" ? `与 ${name} 对话` : name;
@@ -598,16 +616,17 @@ export class WorkspaceCollaboration {
       const members = c.members.filter(id => parent.members.includes(id));
       if (!members.length) throw empty();
       const admin = parent.adminId && members.includes(parent.adminId) ? parent.adminId : undefined;
-      const directoriesChanged = !isDeepStrictEqual(clone(c.directories ?? []), parent.directories ?? []);
+      const directories = inheritedDirectories(t, parent);
+      const directoriesChanged = !isDeepStrictEqual(clone(c.directories ?? []), directories);
       if (members.length === c.members.length && c.adminId === admin && !directoriesChanged) continue;
       await this.#ensureIdle(tx, st, t, directoriesChanged);
       c.members = members;
       if (admin) c.adminId = admin;
       else delete c.adminId;
-      if (parent.directories?.length) c.directories = clone(parent.directories);
+      if (directories.length) c.directories = clone(directories);
       else delete c.directories;
       c.revision++;
-      invalidateReplies(st, t);
+      invalidateReplies(st, t, c.legacyAssistant);
     }
   }
 
@@ -650,7 +669,9 @@ export class WorkspaceCollaboration {
         return clone(old);
       }
       const inherited = parent?.collaboration;
-      const inheritedMembers = inherited?.members.filter(id => isWorkspaceAgentEnabled(st, id));
+      const enabled = inherited?.members.filter(id => isWorkspaceAgentEnabled(st, id));
+      // Keep coordinator-only legacy groups usable without inviting anyone outside the group.
+      const inheritedMembers = enabled && enabled.length > 1 ? enabled.filter(id => id !== "orchestrator") : enabled;
       const members = workspaceMembers(input.members === undefined ? previous?.members ?? inheritedMembers ?? ["kulo"] : input.members, st, parent);
       for (const id of members) if (!previous?.members.includes(id)) assertWorkspaceAgentEnabled(st, id);
       const adminId = parent
@@ -661,13 +682,14 @@ export class WorkspaceCollaboration {
       const note = input.note === undefined ? previous?.note : workspaceText(input.note, 32000, this.#d.redact);
       const projects = await tx.doc(KuloProjectsDoc);
       const legacy = parent?.projectId ?? old?.projectId;
-      if (legacy) projectScope({ projectId: legacy }, projects);
-      const directories = workspaceDirectories(parent ? inherited?.directories ?? []
+      if (legacy) projectScope({ projectId: legacy, collaboration: previous ?? inherited }, projects);
+      const directories = workspaceDirectories(parent ? inheritedDirectories(old, inherited)
         : input.directories === undefined ? previous?.directories ?? [] : input.directories, projects);
       const collab: P.TopicCollaboration = compact({
         kind: parent ? "item" as const : "topic" as const, revision: (previous?.revision ?? 0) + 1,
         members, adminId, avatar, parentId: parent?.id, note: note || undefined,
-        done: parent ? (typeof input.done === "boolean" ? input.done : previous?.done ?? false) : undefined,
+        done: parent ? (typeof input.done === "boolean" ? input.done : old ? previous?.done : false) : undefined,
+        legacyGrantRevision: previous?.legacyGrantRevision,
         directories: directories.length ? directories : undefined,
       });
       if (!parent && previous?.thinkingLevels) {

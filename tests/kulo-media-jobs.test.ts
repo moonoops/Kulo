@@ -30,6 +30,7 @@ import { createMediaHttpHandler, parseMediaRange, type MediaHttpOptions } from "
 import { enqueuePendingMediaRelay, MediaNoticesDoc, pruneMediaNotices, type MediaNoticesState } from "../packages/hub/src/hub-media-delivery.js";
 import { KuloMediaJobs, KuloMediaJobsDoc, MediaJobError, type MediaCapabilities,
   type MediaJobsOptions } from "../packages/hub/src/media-jobs.js";
+import { KuloMediaExportsDoc } from "../packages/hub/src/tools-media-export.js";
 import { isValidWebp, isValidWebpHeader, MediaThumbnailCache, THUMBNAIL_VERSION as TV } from "../packages/hub/src/media-thumbnails.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
 import {
@@ -386,11 +387,17 @@ describe("durable media jobs", () => {
       [dup.id, PNG, false]);
     expect(up0.record.referenceScopes).toContain("conversation:1");
     await f.bad({ prompt: "changed" }, "media_operation_conflict");
+    const receipt = { assetId: done.assets[0]!.id, target: path.join(f.dir, "legacy.png"),
+      hash: up0.record.sha256!, size: PNG.length, fingerprint: "original", completed: true };
+    const archived = { done: receipt, pending: { ...receipt, target: path.join(f.dir, "partial.png"), completed: false } };
+    await f.harness.commit(async tx => { (await tx.doc(KuloMediaExportsDoc)).operations = structuredClone(archived); }, CTX);
     await f.close();
     const fRe = await openJobs({ dir: f.dir, autoStart: true });
     is((await fRe.mk()).id, j1.id);
     await fRe.jobs.drain();
     times(fRe.fetcher, 0);
+    eq((await fRe.harness.snapshot(KuloMediaExportsDoc, CTX))?.operations, archived);
+    eq(Object.values(archived).map(r => fs.existsSync(r.target)), [false, false]);
     const fs1 = await openJobs({ autoStart: true });
     const [ref, foreign] = [fs1.addRef("r.png", { owner: "u1" }), fs1.addRef("p.png",
       { owner: "u2", scope: null })];
@@ -658,6 +665,7 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     await f.hub.mediaJobs.start();
     await waitFor(() => delivered(f.hub, b1Job.id));
     is((await f.hub.mediaJobs.get(b1Job.id)).error, undefined);
+    len((await imgParts(f.hub)).filter(part => part.type === "image" && part.assetId === b1Job.assets[0]!.id), 1);
     const secret = "runtime-remembered-secret-9876543210";
     const errBase = await imageServer({ [FLARE]: { status: 400 }, [SUN]: { status: 400 } });
     const fRed = await relayHub();
@@ -829,6 +837,15 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
         const assetId = job.assets[0]!.id;
         expect(x.req.prompt).toContain(job.id);
         expect(x.req.prompt).toContain(assetId);
+        expect(x.req.prompt).not.toMatch(/kulo_(media_export|wait|report)\b/);
+        const current = (await h.inspectTicketDetail(x.req.taskId)).ticket;
+        const inputs = path.join(current.scratchDir!, "inputs");
+        const files = fs.readdirSync(inputs);
+        len(files, 1);
+        const input = path.join(inputs, files[0]!);
+        expect(x.req.prompt).toContain(input);
+        eq(fs.readFileSync(input), PNG);
+        no(x.req.prompt, h.uploads.getUpload(assetId)!.filePath);
         await x.callHubTool(h, "kulo_task_report", { state: "ready", summary: "完成" });
         x.finish("completed");
       },
@@ -843,7 +860,12 @@ describe("media relay policy, coalescing, wait recovery, and peer session scope"
     needAuth = false;
     await h2.mediaJobs.resume(j2.id);
     await waitForTicketStatus(h2, t2.id, "ready");
-    is(subs2, 1);
+    await h2.mediaJobs.drain();
+    const completed = await job0(h2);
+    await h2._rt.mediaDelivery.onMediaCompleted(completed);
+    const state = await h2.harness.snapshot(KuloStateDoc, CTX);
+    eq(state?.workerArtifacts?.[t2.id]?.map(a => a.id), [completed.assets[0]!.id]);
+    eq([subs2, p2, state?.tickets[t2.id]?.status, await imgParts(h2)], [1, 2, "ready", []]);
   });
 
   it("scopes PeerMediaSessionStore across relay/LAN switches, discovery, invalidation, proxy", () => {

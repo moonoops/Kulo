@@ -40,7 +40,7 @@ export const pushChannelsApi = {
 
 const CATS = P.ApnsPushCategorySchema.options;
 const TYPE_OPTS = [{ value: "bark", label: "Bark" }, { value: "ntfy", label: "ntfy" }, { value: "webhook", label: "Webhook" }] as const;
-const CAT_LABELS: Record<P.ApnsPushCategory, Pair> = {
+export const CAT_LABELS: Record<P.ApnsPushCategory, Pair> = {
   reply_completed: ["回复完成", "Reply ready"],
   attention_required: ["请求待确认", "Request needs attention"],
   run_failed: ["运行失败", "Run failed"],
@@ -74,14 +74,14 @@ const SECRET_SPEC = {
   ] as const,
 };
 const initDraft = (ch?: P.PushChannelView) => ({
-  address: "", type: undefined as P.PushChannelType | undefined, name: ch?.name, always: ch?.triggerMode === "always_offline",
+  address: "", type: undefined as P.PushChannelTarget["type"] | undefined, name: ch?.name, always: ch?.triggerMode === "always_offline",
   preview: (ch?.contentPreview ?? null) as P.ApnsContentPreviewMode | null, categories: ch?.categories ?? CATS,
   secret: "", authType: (ch?.type === "ntfy" ? ch.authType : "none") as AuthType, token: "", username: "", password: "", clear: false,
 });
 type Draft = ReturnType<typeof initDraft>;
 class InvalidDraft extends Error { constructor(msg: string, readonly advanced = false) { super(msg); } }
 
-function buildCreds(type: P.PushChannelType, d: Draft, ch?: P.PushChannelView): Creds {
+function buildCreds(type: P.PushChannelTarget["type"], d: Draft, ch?: P.PushChannelView): Creds {
   if (type !== "ntfy") {
     const [field, schema, , , , err] = SECRET_SPEC[type];
     if (d.clear) return { [field]: null };
@@ -132,7 +132,7 @@ const mustParse = <T,>(r: { success: boolean; data?: T }) => {
 };
 
 export function PushChannelModal({ channel, onClose, onSaved, onSecretRotated, signingSecretPanel, onAccessDenied }: {
-  channel?: P.PushChannelView; onClose: () => void; onSaved: (ch: P.PushChannelView, secret?: string) => void;
+  channel?: Exclude<P.PushChannelView, { type: "telegram" }>; onClose: () => void; onSaved: (ch: P.PushChannelView, secret?: string) => void;
   onSecretRotated?: (ch: P.PushChannelView, secret: string) => void; signingSecretPanel?: ReactNode; onAccessDenied?: (c: unknown) => boolean;
 }) {
   useI18n();

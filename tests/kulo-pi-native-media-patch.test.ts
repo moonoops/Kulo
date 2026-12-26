@@ -579,7 +579,7 @@ describe("Hub Main Brain Pi native audio & video routing", () => {
           kind: "pi",
           envId: localEnvId,
           executable: "/usr/local/bin/pi",
-          version: "1.10.0",
+          version: "1.12.0",
           verifiedAt: Date.now(),
           updatedAt: Date.now(),
           capabilityHints: PI_CAPABILITY_HINTS,

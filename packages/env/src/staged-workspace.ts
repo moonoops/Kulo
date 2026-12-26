@@ -35,14 +35,14 @@ export class StagedWorkspaceConflictError extends Error {
   readonly code = "staged_workspace_conflict";
   readonly name = "StagedWorkspaceConflictError";
   constructor(readonly conflictFiles: string[]) {
-    super(`目标项目目录在任务执行期间发生了并发修改，存在冲突文件：${conflictFiles.join(", ")}`);
+    super(`目标目录在任务执行期间被其他操作修改，存在冲突文件：${conflictFiles.join(", ")}`);
   }
 }
 export class StagedWorkspaceOversizedError extends Error {
   readonly code = "staged_workspace_oversized";
   readonly name = "StagedWorkspaceOversizedError";
   constructor(readonly details: { totalBytes: number; totalFiles: number; maxBytes: number; maxFiles: number }) {
-    super(`当前文件系统不支持写时复制克隆，且项目非构建缓存文件体积过大（约 ${Math.round(details.totalBytes / 1048576)} MiB / ${details.totalFiles} 个文件，上限 ${Math.round(details.maxBytes / 1048576)} MiB / ${details.maxFiles} 个文件）。`);
+    super(`当前文件系统不支持写时复制克隆，且工作目录中除构建缓存外的文件总量过大（约 ${Math.round(details.totalBytes / 1048576)} MiB / ${details.totalFiles} 个文件，上限 ${Math.round(details.maxBytes / 1048576)} MiB / ${details.maxFiles} 个文件）。`);
   }
 }
 
@@ -147,7 +147,7 @@ function assertNoSymlinkEscape(rootDir: string, rel: string, allowTargetLink = f
   }
   const target = path.join(rootDir, ...segs);
   if (!allowTargetLink && fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
-    throw new Error(`Refusing to overwrite symbolic link in project workspace: ${rel}`);
+    throw new Error(`Refusing to overwrite symbolic link in the original directory: ${rel}`);
   }
   return target;
 }
@@ -436,7 +436,7 @@ export function applyStagedChanges({ sourceDir, stagedDir, baseline, paths, allo
   sourceDir: string; stagedDir: string; baseline: WorkspaceManifest; paths?: string[]; allowConflicts?: boolean;
 }): StagedWorkspaceApplyResult {
   const detail = computeStagedDiff({ sourceDir, stagedDir, baseline, maxPreviewBytes: 4096 });
-  if (expectedDigest !== undefined && expectedDigest !== detail.digest) throw new Error("暂存内容或原项目已变化，请重新查看差异后确认。");
+  if (expectedDigest !== undefined && expectedDigest !== detail.digest) throw new Error("暂存内容或原目录已变化，请重新查看差异后确认。");
   const filterSet = paths?.length
     ? new Set(paths.map((p) => { const c = toPosix(p.trim()).replace(/^\/+/, ""); assertSafeRel(c); return c; }))
     : undefined;
@@ -460,7 +460,7 @@ export function applyStagedChanges({ sourceDir, stagedDir, baseline, paths, allo
     try {
       if (isLink) {
         const rawLink = fs.readlinkSync(srcFile);
-        assertLinkWithin(canonicalSourceRoot, destFile, rawLink, rel, "project workspace");
+        assertLinkWithin(canonicalSourceRoot, destFile, rawLink, rel, "the original directory");
         fs.symlinkSync(rawLink, tempPath); fs.renameSync(tempPath, destFile);
         baseline[rel] = inspectSymlink(rawLink);
       } else {

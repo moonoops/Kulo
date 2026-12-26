@@ -66,7 +66,8 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
   catalog.setScope("specialist-" + ++scenario);
   const calls = mockHttp({
     "GET /api/providers": { providers: [] }, ["GET " + bg]: off, ["POST " + agentsPath]: agent,
-    "GET /api/avatars/catalog": {}, ...routes,
+    "GET /api/avatars/catalog": {}, "GET /api/devices": { currentDeviceId: "local" },
+    "POST /api/external-clients/scan": { scannedAt: 1, devices: [], candidates: [] }, ...routes,
   });
   const close = vi.fn();
   const render = (view: typeof config, current = agent) => mount(<CollaborationContext.Provider value={context(members.map(a => a.id === agent.id ? current : a))}>
@@ -74,7 +75,13 @@ async function open(agent: WorkspaceAgent, routes = {}, members = all, config = 
       onSettingsUpdated={vi.fn()} onClose={close} />
   </CollaborationContext.Provider>);
   await render(config);
-  return { writes: () => calls.filter(c => c.method !== "GET"), close, calls, render };
+  return { writes: () => calls.filter(c => c.method !== "GET" && c.path !== "/api/external-clients/scan"), close, calls, render };
+}
+
+async function selectLaptop() {
+  const panel = q('[role="dialog"][aria-label="选择模型"]');
+  await press(q('button[aria-haspopup="listbox"]', panel));
+  await click("Laptop", '[role="option"]');
 }
 
 describe("built-in specialist Agents", () => {
@@ -120,7 +127,7 @@ describe("built-in specialist Agents", () => {
 
   it("keeps the selected effort when pinning a followed model and saves no residual override", async () => {
     const { writes } = await open({ ...reviewer, thinkingLevelOverride: "low" });
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     await click("Direct Chat", '[role="option"]');
     expect(named("低", 'button[aria-haspopup="listbox"]')).toBeTruthy();
     await click("保存");
@@ -178,7 +185,7 @@ describe("built-in specialist Agents", () => {
     expect(writes()[0].body).toMatchObject({ assistant: { ...direct, thinkingLevel: "careful" } });
     await dom.cleanup();
     const reopened = await open({ ...reviewer, assistant: { ...direct, thinkingLevel: "careful" } }, {}, all, config);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     await click("Basic", '[role="option"]');
     expect(named("关闭", 'button[aria-haspopup="listbox"]').hasAttribute("disabled")).toBe(true);
     await click("保存");
@@ -214,9 +221,10 @@ describe("built-in specialist Agents", () => {
 
   it("excludes Antigravity for specialists and can explicitly restore following Kulo", async () => {
     const { writes, calls } = await open({ ...reviewer, assistant: direct });
-    await press(q('button[aria-haspopup="listbox"]'));
-    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["跟随 Kulo", "Direct Chat", "Quick Chat"]);
-    await click("跟随 Kulo", '[role="option"]');
+    await click("选择模型");
+    expect(find("Antigravity", '[role="row"]')).toBeUndefined();
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Direct Chat", "Quick Chat"]);
+    await click("跟随 Kulo");
     await click("保存");
     expect(writes()[0]?.body).toEqual({ id: reviewer.id, revision: 5, name: reviewer.name, avatar: reviewer.avatar, assistant: null,
       expectedModelRevision: settings.blocks.model.revision });
@@ -225,7 +233,9 @@ describe("built-in specialist Agents", () => {
 
   it.each(["pi", "antigravity"])("offers a verified %s client for Kulo's own conversation", async kind => {
     const { writes } = await open(kulo, { "GET /api/settings": withPi }, all, withPi);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
+    if (kind === "pi") await selectLaptop();
+    else await click("Antigravity", '[role="row"]');
     expect(find("Bad model", '[role="option"]')).toBeUndefined();
     await click(kind === "pi" ? "Pi Fast" : "External client", '[role="option"]');
     await click("保存");
@@ -243,7 +253,7 @@ describe("built-in specialist Agents", () => {
     expect(document.body.textContent).toContain("型号已失效 · legacy");
     expect(find("允许后台推理", "button")).toBeUndefined();
     expect(writes()).toEqual([]);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     expect(find("Legacy", '[role="option"]')).toBeUndefined();
     await click("Pi Chat", '[role="option"]');
     await click("保存");
@@ -253,10 +263,12 @@ describe("built-in specialist Agents", () => {
 
   it("offers only verified Pi clients alongside direct models and binds Evolver to the selected device", async () => {
     const { writes } = await open(reviewer, {}, all, withPi);
-    await press(q('button[aria-haspopup="listbox"]'));
-    const items = qa('[role="option"]');
-    expect(items.map(el => el.textContent)).toEqual(["跟随 Kulo", "Direct Chat", "Quick Chat", "Pi Chat", "Pi Chat", "Pi Fast"]);
-    await press(items[4]);
+    await click("选择模型");
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Direct Chat", "Quick Chat"]);
+    expect(qa('[aria-label="外部 Agent"] [role="row"]').map(el => el.textContent)).toEqual(["Pi"]);
+    await selectLaptop();
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Pi Chat", "Pi Fast"]);
+    await click("Pi Chat", '[role="option"]');
     await click("中", 'button[aria-haspopup="listbox"]');
     await click("高", '[role="option"]');
     await click("保存");
@@ -266,8 +278,9 @@ describe("built-in specialist Agents", () => {
 
   it.each([true, false])("requires a new decision when Orchestrator switches Pi devices (allow=%s)", async allow => {
     const { writes } = await open({ ...planner, assistant: piSelection("local") }, {}, all, withPi);
-    await press(q('button[aria-haspopup="listbox"]'));
-    await press(qa('[role="option"]')[4]);
+    await click("选择模型");
+    await selectLaptop();
+    await click("Pi Chat", '[role="option"]');
     await click("保存");
     const dialog = q('[role="alertdialog"]');
     expect(dialog.textContent).toContain("Laptop");
@@ -284,7 +297,7 @@ describe("built-in specialist Agents", () => {
   it("confirms a different Pi model on the same device, but keeps existing consent for an effort-only edit", async () => {
     const pinned = { ...planner, assistant: piSelection("laptop") };
     const { writes } = await open(pinned, {}, all, withPi);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     await click("Pi Fast", '[role="option"]');
     await click("保存");
     await click("仅用于对话", "button", q('[role="alertdialog"]'));
@@ -337,13 +350,16 @@ describe("built-in specialist Agents", () => {
     expect(openModels).not.toHaveBeenCalled();
     await open(planner, {}, team.agents, config);
     expect(find("允许后台推理", "button")).toBeUndefined();
-    await press(q('button[aria-haspopup="listbox"]'));
-    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["跟随 Kulo", "Pi Chat", "Pi Chat", "Pi Fast"]);
+    await click("选择模型");
+    expect(named("跟随 Kulo")).toBeTruthy();
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Pi Chat"]);
+    await selectLaptop();
+    expect(qa('[role="option"]').map(el => el.textContent)).toEqual(["Pi Chat", "Pi Fast"]);
   });
 
   it.each([true, false])("requires an explicit background decision (allow=%s) on a model change", async allow => {
     const { writes } = await open(planner);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     await click("Quick Chat", '[role="option"]');
     await click("保存");
     const dialog = q('[role="alertdialog"]');
@@ -400,7 +416,7 @@ describe("built-in specialist Agents", () => {
     const { writes } = await open(planner, { ["GET " + bg]: read });
     await fill("名称", "新名称");
     expect(named("保存").hasAttribute("disabled")).toBe(false);
-    await press(q('button[aria-haspopup="listbox"]'));
+    await click("选择模型");
     await click("Quick Chat", '[role="option"]');
     expect(named("保存").hasAttribute("disabled")).toBe(true);
     await click("重试");
@@ -448,8 +464,8 @@ describe("built-in specialist Agents", () => {
     const bound = context([external, { ...planner, assistant: direct }]);
     expect(workspaceComposerSetup(topic, bound, undefined, empty, openModels)).toEqual({});
     const { writes } = await open({ ...planner, assistant: direct }, {}, team.agents, empty);
-    await press(q('button[aria-haspopup="listbox"]'));
-    await click("跟随 Kulo", '[role="option"]');
+    await click("选择模型");
+    await click("跟随 Kulo");
     await click("保存");
     const dialog = q('[role="alertdialog"]');
     expect(dialog.textContent).toContain("没有可跟随的直连模型");
@@ -470,36 +486,74 @@ describe("built-in specialist Agents", () => {
     expect(verifyDraftTargets(workspaceDraft("@Kulo 继续", group, all), group, [kulo, disabled]).workspaceMentions?.[0].id).toBe("kulo");
   });
 
+  it("keeps built-ins first and naturally sorts custom names only in the Agent settings table", async () => {
+    catalog.setScope("specialist-" + ++scenario);
+    mockHttp({ "GET /api/providers": { providers: [] } });
+    const ten = { ...ordinary, id: "ten", name: "Agent 10" };
+    const two = { ...ordinary, id: "two", name: "Agent 2" };
+    const ctx = context([ordinary, disabled, ten, planner, two, kulo]);
+    const original = [...ctx.agents];
+    await mount(<CollaborationContext.Provider value={ctx}>
+      <AgentsModule settings={settings} connected />
+    </CollaborationContext.Provider>);
+    const table = named("Agent", '[role="grid"]');
+    expect(qa('[role="columnheader"]', table).map(cell => cell.textContent)).toEqual(["名称", "模型", "启用", "操作"]);
+    expect(qa('[role="rowheader"]', table).map(cell => cell.textContent)).toEqual(["Kulo", "管家", "复盘", "Agent 2", "Agent 10", "Evolver"]);
+    const rows = qa("tbody tr", table);
+    expect(rows.map(row => row.children[1].textContent)).toEqual([
+      expect.stringContaining("Direct Chat"), "跟随 Kulo", "跟随 Kulo", "未选择", "未选择", "未选择",
+    ]);
+    expect(q('[role="switch"]', table).closest("td")).toBe(rows[2].children[2]);
+    expect(named("设置 Evolver", "button", table).closest("td")).toBe(rows[5].children[3]);
+    await click("设置 Evolver");
+    expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith(ordinary.id);
+    expect(ctx.agents).toEqual(original);
+  });
+
   it("keeps the Evolver switch outside the edit button and submits only the enabled change", async () => {
     catalog.setScope("specialist-" + ++scenario);
     const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["GET " + bg]: off, ["POST " + agentsPath]: disabled });
     const ctx = context();
     await mount(<CollaborationContext.Provider value={ctx}>
-      <AgentsModule settings={settings} connected onSettingsUpdated={vi.fn()} />
+      <AgentsModule settings={settings} connected />
     </CollaborationContext.Provider>);
-    const list = q('[role="group"][aria-label="Agent"]');
+    const list = named("Agent", '[role="grid"]');
     expect(qa('[role="switch"]', list)).toHaveLength(1);
     expect(q('[role="switch"]', list).closest("button")).toBeNull();
     await toggleSwitch("启用 复盘", list);
     expect(ctx.editAgent).not.toHaveBeenCalled();
     expect(calls.filter(c => c.method === "POST").map(c => c.body)).toEqual([{ id: "evolver", revision: 5, name: "复盘", enabled: false }]);
     await click("设置 复盘");
-    expect(ctx.editAgent).toHaveBeenCalledWith("evolver");
+    expect(ctx.editAgent).toHaveBeenCalledExactlyOnceWith("evolver");
   });
 
-  it("exposes a restrained advanced entry to open the original Orchestrator conversation", async () => {
+  it.each([kulo, planner, reviewer, ordinary])("keeps navigation in the relevant Agent editor for $id and protects drafts", async agent => {
     catalog.setScope("specialist-" + ++scenario);
     const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["GET " + bg]: off });
     const ctx = context();
+    const identity = vi.fn(), close = vi.fn();
     await mount(<CollaborationContext.Provider value={ctx}>
-      <AgentsModule settings={settings} connected onSettingsUpdated={vi.fn()} />
+      <AgentEditor id={agent.id} connected settings={settings} envs={[]} onShowIdentity={identity}
+        onSettingsUpdated={vi.fn()} onClose={close} />
     </CollaborationContext.Provider>);
-    expect(find("运行设置", "button")?.getAttribute("aria-expanded")).toBe("false");
-    await click("运行设置");
-    expect(find("运行设置", "button")?.getAttribute("aria-expanded")).toBe("true");
-    await click("打开 管家 原话题");
-    expect(ctx.openTopic).toHaveBeenCalledExactlyOnceWith("plan");
-    expect(ctx.editAgent).not.toHaveBeenCalled();
+    expect(!!find("助理身份", "button")).toBe(agent === kulo);
+    expect(!!find("打开原话题", "button")).toBe(agent === planner);
+    if (agent === planner) {
+      await click("打开原话题");
+      expect(ctx.openTopic).toHaveBeenCalledExactlyOnceWith("plan");
+      expect(close).toHaveBeenCalledOnce();
+    } else if (agent === kulo) {
+      await fill("名称", "未保存的名称");
+      await click("助理身份");
+      await click("取消", "button", q('[role="alertdialog"]'));
+      expect(dom.field("名称").value).toBe("未保存的名称");
+      expect(close).not.toHaveBeenCalled();
+      expect(identity).not.toHaveBeenCalled();
+      await click("助理身份");
+      await click("放弃并继续", "button", q('[role="alertdialog"]'));
+      expect(identity).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    }
     expect(calls.filter(c => c.method !== "GET")).toEqual([]);
   });
 
@@ -511,7 +565,7 @@ describe("built-in specialist Agents", () => {
     });
     const ctx = { ...context([planner, disabled]), reload: vi.fn(async () => {}) };
     await mount(<CollaborationContext.Provider value={ctx}>
-      <AgentsModule settings={settings} connected onSettingsUpdated={vi.fn()} />
+      <AgentsModule settings={settings} connected />
     </CollaborationContext.Provider>);
     await toggleSwitch("启用 复盘");
     const input = q<HTMLInputElement>('[role="switch"]');

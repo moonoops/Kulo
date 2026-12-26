@@ -59,7 +59,7 @@ async function fixture(queueMemory = false) {
       id: "p", name: "test", notes: "", directoryId: "dir", workspaceDir: "/project",
       revision: 1, grantRevision: 1, deviceId: "local", createdAt: 1, updatedAt: 1,
     };
-    (await tx.doc(KuloSettingsDoc)).model.mainBrain = { provider: "acp:codex", modelId: "one", thinkingLevel: "medium" };
+    (await tx.doc(KuloSettingsDoc)).model.mainBrain = { provider: "acp:antigravity", modelId: "one", thinkingLevel: "medium" };
     (await tx.doc(MainBrainStateDoc)).sessions[String(cid)] = { envId: "local", clientId: "owner", sessionId: "session" };
     st.tickets.T1!.relayOwnerKey = await workerRelayOwnerKey(tx, cid);
   }, ctx);

@@ -36,7 +36,7 @@ docker run -d --name kulo-push-relay \
 curl --fail http://127.0.0.1:8080/healthz
 ```
 
-The final image runs as the Node user, uses built-in modules and writes SQLite state under `/data`. Keep the volume across upgrades. Point an HTTPS reverse proxy at the published loopback port. For a standalone Node installation, use Node 22.13 or newer in the 22.x line and run these commands from the package directory.
+The final image runs as the Node user, uses built-in modules and writes SQLite state under `/data`. Keep the volume across upgrades. Point an HTTPS reverse proxy at the published loopback port. For a standalone Node installation, use Node 22.24.0 or newer in the 22.x line and run these commands from the package directory.
 
 ```sh
 npm install --include=dev --ignore-scripts

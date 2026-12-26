@@ -309,7 +309,7 @@ export class SpecialistRequests {
     const hub = this.hub;
     const account = plan.source || plan.target ? await hub.larkConnector.recurringAccount(plan.profile) : undefined;
     if (account) plan.profile = account.profile;
-    const { grants, details, external, authEpoch } = await hub.harness.commit(async tx => {
+    const { grants, handoffGrant, details, external, authEpoch } = await hub.harness.commit(async tx => {
       const grants = await requireApproval(tx, { ...hub._rt.specialists.recurring, lark: hub.larkConnector }, plan, Date.now());
       const [st, cfg, asst] = await Promise.all([tx.doc(KuloStateDoc), tx.doc(KuloSettingsDoc), tx.doc(AssistantDoc)]);
       let external = false;
@@ -319,10 +319,11 @@ export class SpecialistRequests {
         if (model.mainBrain) external = true;
         const target = model.mainBrain ? model.mainBrain.clientId + "/" + model.mainBrain.modelId : model.defaultProvider + "/" + model.defaultModel;
         return [`${i + 1}. ${st.workspaceAgents?.[s.memberId]?.name}（${target}）`, s.once ? "仅首轮" : "", s.optional ? "可选" : "",
-          i ? "仅收前序稿件" : plan.source ? "读取所选群增量" : "", s.instruction].filter(Boolean).join(" · ");
+          i ? "仅收前序稿件" : plan.source ? "由 Kulo 按需交接所选群增量" : "", s.instruction].filter(Boolean).join(" · ");
       });
       return {
         grants,
+        handoffGrant: plan.source ? await hub._rt.specialists.recurring.handoffGrant?.(tx) : undefined,
         details,
         external,
         authEpoch: computeScheduleTargetAuthEpoch(st, asst, { topicId: o.topicId, callerId: o.caller }, [plan.topicId]),
@@ -341,7 +342,7 @@ export class SpecialistRequests {
       plan.notify === "failure" ? "仅失败提醒" : "每次提醒", plan.expiresAt && "截止 " + new Date(plan.expiresAt).toLocaleString("zh-CN"),
       external && "外部客户端可能自带工具和账号。Kulo 只能限制通过自身执行的操作。"].filter(Boolean).join("\n");
     return this.#offer(o, () => hub._rt.specialists.cards.show(o.cid,
-      attachScheduleDecisionAuthEpoch(compact({ kind: "create" as const, plan, grants, account: account?.fingerprint }), authEpoch),
+      attachScheduleDecisionAuthEpoch(compact({ kind: "create" as const, plan, grants, handoffGrant, account: account?.fingerprint }), authEpoch),
       "确认计划 · " + plan.title, summary,
       ["approve", "reject"], validate));
   }

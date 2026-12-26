@@ -18,11 +18,9 @@ describe("workspace topics and items", () => {
       item("archived", "first", { archived: true }), item("deleted", "first", { deletedAt: 1 }),
       topic("direct", { collaboration: { kind: "direct", members: ["coder"], revision: 1 } }),
     ];
-    const ids = (q = "", collapsed: string[] = []) => topicTree(all, q, new Set(collapsed)).map((row) => row.topic.id);
-    expect(ids()).toEqual(["second", "first", "top", "ordinary"]);
-    expect(ids("", ["first"])).toEqual(["second", "first"]);
-    expect(ids("ordinary", ["first"])).toEqual(["first", "ordinary"]);
-    expect(ids("direct")).toEqual([]);
+    const ids = (collapsed: string[] = []) => topicTree(all, new Set(collapsed), []).map((row) => row.topic.id);
+    expect(ids()).toEqual(["second", "first", "top", "ordinary", "project"]);
+    expect(ids(["first"])).toEqual(["second", "first", "project"]);
   });
 
   it("clears a removed admin and keeps member order and previous drafts intact", () => {

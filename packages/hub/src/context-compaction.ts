@@ -1,13 +1,15 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, Models, ToolCall } from "@earendil-works/pi-ai";
-import { calculateContextTokens as calcT, estimateMessageTokens as estT } from "@earendil-works/pi-ai/utils/estimate";
+import { calculateContextTokens as calcT, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import * as D from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import * as BM from "./builtin-memory-entries.js";
 import { kset, own } from "./capability-helpers.js";
 import * as CF from "./config.js";
+import { estimateBudgetTokens as sM } from "./context-token-estimate.js";
 import { compact } from "./core/validation.js";
 import type { NativeSearchMessage } from "./model-native-tools.js";
+import type { createOrchestratorToolOverflowExtension } from "./orchestrator-tool-overflow.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { ProjectError } from "./projects.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "./state.js";
@@ -147,9 +149,7 @@ const SKIP = kset("aborted error deferred");
 export const EARLY_COMPACT_CIRCUIT_WINDOW_MS = 10 * 60 * 1000;
 export const EARLY_COMPACT_CIRCUIT_MAX_FAILURES = 2;
 const HARD_C = CF.HARD_CONTEXT_GUARD_CEILING_TOKENS;
-const ACTIVE_TOOLS = 256 * 1024;
 type CV = D.ConversationView;
-type CC = P.CompactionConfig;
 export interface EstimatedContextTokens { tokens: number; source: P.LiveContextSource }
 export interface CompactablePrefixAnalysis { canCompact: boolean; cutIndex?: number; droppedTokens: number }
 
@@ -161,13 +161,7 @@ export function calibrateWireRatio(estimatedInput: number, measuredInput: number
 export const calibratedContextTokens = (estimate: number, ratio: number, anchor = 0) =>
   anchor + Math.ceil(estimate * ratio);
 
-export function activeToolResultTextBytes(messages: readonly Message[]) {
-  let bytes = 0;
-  for (const m of messages) if (m.role === "toolResult") {
-    for (const part of m.content) if (part.type === "text") bytes += Buffer.byteLength(part.text);
-  }
-  return bytes;
-}
+export { activeToolResultTextBytes } from "./orchestrator-tool-overflow.js";
 
 /** Compare only the replaced prefix and its installed summary. New suffix traffic is unrelated. */
 export class SoftCompactionState {
@@ -181,7 +175,6 @@ export class SoftCompactionState {
 
 const okM = (m: Message): m is AssistantMessage => m.role === "assistant" && !SKIP.has(m.stopReason)
   && !(m as NativeSearchMessage).kuloAggregatedUsage && calcT(m.usage) > 0;
-const sM = (ms: readonly Message[]) => ms.reduce((a, m) => a + estT(m), 0);
 const mkE = (m: AssistantMessage | undefined, n: number | undefined, ratio: number): EstimatedContextTokens | undefined =>
   n == null ? undefined : { tokens: calibratedContextTokens(n, ratio, m && calcT(m.usage)), source: m ? "usage" : "estimate" };
 const liveOf = (v: CV) => v.docs["pi.live"] as D.LiveState | undefined;
@@ -192,18 +185,20 @@ function sE(es: readonly Rec[], from: number) {
   const sl = es.slice(from);
   return sl.some((e) => e.edits?.length) ? undefined : sM(sl.flatMap((e) => (e.model ?? []).filter((m) => m.role !== "assistant" || !SKIP.has(m.stopReason))));
 }
-function eAct(v: D.ContextView, ratio = 1): EstimatedContextTokens {
+function eAct(v: D.ContextView, ratio = 1, route?: string): EstimatedContextTokens {
   const after = v.head?.id ?? -Infinity;
   const idx = v.entries.findLastIndex((e, i) => e.id > after && !!v.contributions[i]?.some(okM));
-  const m = idx >= 0 ? v.contributions[idx]!.findLast(okM) : undefined;
-  return mkE(m, sM(m ? v.messages.slice(v.messages.lastIndexOf(m) + 1) : v.messages), ratio)!;
+  const reply = idx >= 0 ? v.contributions[idx]!.findLast(okM) : undefined;
+  const m = !route || (reply && reply.provider + "/" + reply.model === route) ? reply : undefined;
+  return mkE(m, sM(v.messages, m ? v.messages.lastIndexOf(m) + 1 : 0), ratio)!;
 }
-function eW(v: CV, ratio = 1): EstimatedContextTokens | undefined {
+function eW(v: CV, ratio = 1, route?: string): EstimatedContextTokens | undefined {
   const { entries: es } = v;
   if (!es.length) return v.before == null ? { tokens: 0, source: "estimate" } : undefined;
   const head = es.findLastIndex((e) => e.head != null);
   const idx = es.findLastIndex((e, i) => i > head && D.AssistantEntry.is(e) && !!e.model?.some(okM));
-  if (idx >= 0) return mkE(es[idx]!.model!.findLast(okM), sE(es, idx + 1), ratio);
+  const reply = idx >= 0 ? es[idx]!.model!.findLast(okM) : undefined;
+  if (reply && (!route || reply.provider + "/" + reply.model === route)) return mkE(reply, sE(es, idx + 1), ratio);
   return v.before != null || head !== -1 ? undefined : mkE(undefined, sE(es, 0), ratio);
 }
 export { eAct as estimateActiveContextFromContextView, eW as estimateContextFromWatchView };
@@ -220,7 +215,9 @@ export function analyzeCompactablePrefix(v: D.ContextView, keep: number): Compac
   let cut: number | undefined;
   let kept = 0;
   for (let i = c.length - 1; i >= start; i--) {
-    if ((kept += sM(c[i] ?? [])) < keep) continue;
+    // Durable's selectCut still uses Pi's native estimate for the retained range.
+    for (const message of c[i] ?? []) kept += estimateMessageTokens(message);
+    if (kept < keep) continue;
     for (let k = i; k < c.length; k++) if (isCut(c, k)) { cut = k; break; }
     if (cut == null) for (let k = i - 1; k >= start; k--) if (isCut(c, k)) { cut = k; break; }
     break;
@@ -229,9 +226,11 @@ export function analyzeCompactablePrefix(v: D.ContextView, keep: number): Compac
   return drop.length ? { canCompact: true, cutIndex: cut, droppedTokens: sM(drop) } : { canCompact: false, droppedTokens: 0 };
 }
 
-type AgentDoc = { model?: { provider?: string; modelId?: string }; compaction?: CC & { modelOverrides?: Record<string, CC> } };
+type AgentDoc = { model?: { provider?: string; modelId?: string }; compaction?: D.CompactionSettings };
+type ContextRoute = { key: string; model?: ReturnType<Models["getModel"]>; th: CF.ComputedContextThresholds };
 export interface HubContextGuardDeps {
   harness: D.Harness; models: Models; settingsStore: LiveSettingsStore;
+  projectTools?: ReturnType<typeof createOrchestratorToolOverflowExtension>["projectTools"];
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isHandoverBarrierActive"> & { isRecovering?: () => boolean };
   onContextUpdated?: (conversationId: number) => void; isArchivingRoot?: () => boolean;
   softTriggerCeiling?: () => number; hardCeilingTokens?: () => number; now?: () => number;
@@ -252,6 +251,9 @@ export class HubContextGuard {
     const sample = this.#ratios.get(cid);
     return sample?.model === model ? sample.value : 1;
   }
+  wireRatio(cid: number, model: { provider: string; id: string }) {
+    return this.#ratio(cid, model.provider + "/" + model.id);
+  }
   recordUsage(cid: number, estimate: number, message: AssistantMessage) {
     if (!okM(message)) return;
     const model = `${message.provider}/${message.model}`;
@@ -264,8 +266,16 @@ export class HubContextGuard {
     const last = this.#selected.get(cid);
     return !!last && last.first === first && last.kept === kept;
   }
+  async #afterReclaim(cid: number, active: D.ContextView, route: ContextRoute, x: Context, api?: D.HookApi) {
+    if (!this.d.projectTools) return;
+    const messages = await this.d.projectTools(cid as Cid, active, route.model, x, api);
+    // Usage on earlier replies may already include a previous fold. Reprice the
+    // projected request once rather than subtracting the same savings twice.
+    if (messages !== active.messages) return calibratedContextTokens(sM(messages), this.#ratio(cid, route.key));
+  }
   /** A selected range is not a committed baseline. Background submissions can also settle stale. */
-  async admitCompaction(input: Parameters<D.CompactionHooks["beforeCompact"]>[0], api: D.HookApi, x: Context) {
+  async admitCompaction(input: Parameters<D.CompactionHooks["beforeCompact"]>[0], api: D.HookApi, x: Context,
+    current?: { view: D.ContextView; agent: D.Agent }) {
     const cid = +api.conversationId, first = input.entries[0];
     if (first) this.observeInstalledHead(cid, first);
     if (input.reason === "threshold") {
@@ -273,6 +283,13 @@ export class HubContextGuard {
       const task = live?.compactions?.find(c => c.taskId === api.taskId);
       if (!task?.blocking && (this.#repeats(cid, first?.id, input.firstKept)
         || this.isEarlyCompactionCircuitOpen(cid, this.#tl.get(cid) ?? 0))) return false;
+      // Durable checks its stored messages before any request-only tool folds.
+      // Decline an early summary if the actual projection fits the same limit.
+      if (current && this.d.projectTools) {
+        const route = this.#th(current.agent);
+        const after = await this.#afterReclaim(cid, current.view, route, x, api);
+        if (after != null && after <= (task?.blocking ? route.th.blocking : route.th.softLimit)) return false;
+      }
     }
     this.#selected.set(cid, compact({
       task: +api.taskId, first: first?.id, kept: input.firstKept, tokens: sM(input.messages),
@@ -326,11 +343,11 @@ export class HubContextGuard {
     const k = `${cid}|${mk}|${hd}|${tl}|${ratio}|${v.before != null ? 1 : 0}`;
     let est = this.#c.get(cid)?.k === k ? this.#c.get(cid)!.est : undefined;
     if (!est) {
-      const f = eW(v, ratio);
+      const f = eW(v, ratio, mk);
       if (f) {
         est = f;
         this.#c.set(cid, { k, est });
-      } else if (cv && !this.d.runtimeGates.isClosed()) this.#sched(cid, cv, k, ratio);
+      } else if (cv && !this.d.runtimeGates.isClosed()) this.#sched(cid, cv, k, ratio, mk);
     }
     return compact({
       tokens: est?.tokens, source: est?.source, window: th.window, softLimit: th.softLimit, warnLimit: th.warnLimit,
@@ -340,25 +357,25 @@ export class HubContextGuard {
   async maybeTriggerEarlyCompaction(tid: string, cid: number, lc: P.LiveContextState | undefined, v: CV, x: Context = BG) {
     const g = this.d.runtimeGates;
     if (g.isClosed() || g.isHandoverBarrierActive() || g.isRecovering?.() || !this.d.settingsStore.getCompactionConfig().enabled) return;
-    const ceil = this.d.hardCeilingTokens?.() ?? (lc && lc.softLimit >= HARD_C ? Math.max(HARD_C, lc.warnLimit) : HARD_C);
     const lv = liveOf(v);
     const tl = +(v.entries.at(-1)?.id ?? 0);
     if (lv?.run != null || lv?.compactions?.length || this.#p.has(cid) || this.isEarlyCompactionCircuitOpen(cid, tl)) return;
-    const { key, th } = this.#th(v.docs["pi.agent"] as AgentDoc | undefined);
-    const hard = lc?.tokens != null && lc.tokens >= ceil;
-    if (!th.enabled || (!hard && th.backgroundTokens <= 0)) return;
-    // A watch may contain only 80 recent entries or include an obsolete prefix. Only use
-    // it to avoid the context read when we can prove there is no byte/usage pressure.
+    const route = this.#th(v.docs["pi.agent"] as AgentDoc | undefined);
+    const { key, th } = route;
+    const ceil = this.d.hardCeilingTokens?.() ?? (th.window > CF.DEFAULT_CONTEXT_WINDOW ? th.warnLimit : HARD_C);
+    const hard = lc?.tokens != null && lc.tokens > ceil;
+    if (!th.enabled || th.backgroundTokens <= 0) return;
+    // Tool bytes alone never justify a summary. The request hook separately
+    // folds old results with verified references, even well below the soft line.
     try {
-      if (!hard) {
-        const ratio = this.#ratio(cid, key);
-        if (ratio === 1 && v.before == null && !v.entries.some(e => e.edits?.length)
-          && activeToolResultTextBytes(v.entries.flatMap(e => e.model ?? [])) <= ACTIVE_TOOLS) return;
-        // Inspect before taking the manual-compaction lock. A clipped watch is common on long chats.
+      const ratio = this.#ratio(cid, key);
+      if (!hard && ratio === 1 && (lc?.tokens == null || lc.tokens <= th.softLimit)) return;
+      if (!hard || this.d.projectTools) {
         const cv = await this.d.harness.conversation(cid as Cid, x);
         const active = await cv?.context(x);
-        if (!active || (activeToolResultTextBytes(active.messages) <= ACTIVE_TOOLS
-          && (ratio === 1 || eAct(active, ratio).tokens < th.softLimit))) return;
+        if (!active) return;
+        const after = await this.#afterReclaim(cid, active, route, x);
+        if (after != null ? after <= th.softLimit : !hard && eAct(active, ratio, key).tokens <= th.softLimit) return;
       }
       return await this.compactTopic(tid, x, cid);
     } catch (e) {
@@ -399,7 +416,7 @@ export class HubContextGuard {
     if (lv?.run != null) guardErr(409, "topic_busy", "当前会话正在生成回复，请等待本轮结束后再整理。");
     if (lv?.compactions?.length) guardErr(409, "compaction_in_progress", "上下文正在整理中，请稍候。");
     const [ag, cx] = await Promise.all([cv.agent(x), cv.context(x)]);
-    const { th } = this.#th({ model: ag.model, compaction: ag.compaction as AgentDoc["compaction"] });
+    const { th } = this.#th(ag);
     const nothing = { compacted: false, reason: "nothing_to_compact" } as const;
     if (idle && !th.enabled) return nothing;
     const { cutIndex } = analyzeCompactablePrefix(cx, th.keepRecentTokens);
@@ -407,25 +424,22 @@ export class HubContextGuard {
     const taskId = await cv.compact(undefined, x);
     return { compacted: true, taskId: +taskId };
   }
-  #th(doc?: AgentDoc) {
+  #th(doc?: AgentDoc): ContextRoute {
     const lm = this.d.settingsStore.getModel();
     const b = this.d.settingsStore.getCompactionConfig();
     const p = doc?.model?.provider || lm.defaultProvider || "";
     const m = doc?.model?.modelId || lm.defaultModel || "";
-    const key = `${p}/${m}`;
-    const cw = p && m ? this.d.models.getModel(p, m)?.contextWindow : undefined;
-    const ov = doc?.compaction?.modelOverrides?.[key] ?? doc?.compaction;
-    const c: CC = {
-      enabled: ov?.enabled ?? b.enabled, reserveTokens: ov?.reserveTokens ?? b.reserveTokens,
-      keepRecentTokens: ov?.keepRecentTokens ?? b.keepRecentTokens, backgroundTokens: ov?.backgroundTokens ?? b.backgroundTokens,
-    };
-    return { key, th: CF.computeContextThresholds(c, cw && cw > 0 ? cw : lm.contextWindow || CF.DEFAULT_CONTEXT_WINDOW, this.d.softTriggerCeiling?.()) };
+    const model = p && m ? this.d.models.getModel(p, m) : undefined;
+    // Usage is reported for the physical model. Policy overrides use the stored alias.
+    const key = `${model?.provider ?? p}/${model?.id ?? m}`;
+    const limits = { ...model, provider: p, id: m, contextWindow: CF.tokenLimit(model?.contextWindow) ?? (lm.contextWindow || CF.DEFAULT_CONTEXT_WINDOW) };
+    return { key, model, th: CF.computeAgentContextThresholds(b, limits, doc?.compaction, this.d.softTriggerCeiling?.()) };
   }
-  #sched(cid: number, cv: D.Conversation, k: string, ratio: number) {
+  #sched(cid: number, cv: D.Conversation, k: string, ratio: number, route: string) {
     if (this.#f.get(cid)?.k === k) return;
     const p = cv.context(BG).then((v) => {
       if (this.d.runtimeGates.isClosed()) return;
-      this.#c.set(cid, { k, est: eAct(v, ratio) });
+      this.#c.set(cid, { k, est: eAct(v, ratio, route) });
       this.d.onContextUpdated?.(cid);
     }, () => {}).finally(() => {
       if (this.#f.get(cid)?.p === p) this.#f.delete(cid);

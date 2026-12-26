@@ -8,7 +8,7 @@ const SNIFF_LIMIT = 16 * 1024, DRAIN_MS = 15_000;
 export interface PublicIngressConnection { clientSocket: Socket; initialBuffer: Buffer; remoteKey: string; release: () => void }
 export type PublicIngressHandler = (connection: PublicIngressConnection) => void | Promise<void>;
 export interface PublicIngressListenOptions { maxConnections?: number; maxPerIpConnections?: number }
-export interface LocalHubTarget { port: number; expectedSpkiSHA256: string; listenPort?: number; skipVerify?: boolean }
+export interface LocalHubTarget { port: number; expectedSpkiSHA256: string; listenPort?: number; skipVerify?: boolean; onForward?: (socket: Socket) => void }
 export interface PublicIngressManagerOptions { stateDir?: string; firewall?: PublicFirewallController | false; onLog?: (message: string) => void }
 type Route = { mode: "local-hub" | "relay"; handler: PublicIngressHandler; onRetire?: () => void };
 
@@ -42,7 +42,7 @@ function sniff(conn: Omit<PublicIngressConnection, "initialBuffer">, handler: Pu
   s.on("readable", onRead).once("end", die).once("close", clean);
 }
 
-export async function connectPublicIngress({ clientSocket: cli, initialBuffer }: PublicIngressConnection, target: { host: string; port: number }): Promise<void> {
+export async function connectPublicIngress({ clientSocket: cli, initialBuffer }: PublicIngressConnection, target: { host: string; port: number; onForward?: (socket: Socket) => void }): Promise<void> {
   const err = (m: string) => new Error(`Ingress ${m}`);
   if (cli.destroyed) throw err("client closed");
   const up = net.connect({ host: target.host.replace(/^\[|\]$/gu, ""), port: target.port, allowHalfOpen: true });
@@ -62,6 +62,7 @@ export async function connectPublicIngress({ clientSocket: cli, initialBuffer }:
       if (st !== "dial") return;
       if (cli.destroyed || up.destroyed) return fail(err("closed"));
       st = "up"; manageSocket(up);
+      target.onForward?.(up);
       const go = () => { if (!cli.destroyed && !up.destroyed) cli.pipe(up); };
       if (up.write(initialBuffer)) go(); else up.once("drain", go);
       up.pipe(cli); resolve();
@@ -102,7 +103,7 @@ export class PublicIngressManager {
     this.#route.onRetire = onRetire; this.#owner = undefined;
   }
   setLocalHubTarget(t: LocalHubTarget) {
-    const local = { host: "127.0.0.1", port: t.port };
+    const local = { host: "127.0.0.1", port: t.port, onForward: t.onForward };
     return this.#configure(t.listenPort, {}, { mode: "local-hub", handler: (inc) => connectPublicIngress(inc, local) },
       t.skipVerify ? undefined : (sig) => verifyPinnedTarget(local, t.expectedSpkiSHA256, sig));
   }

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { SharedBrowserPool } from "@kulo/env";
 import * as P from "@kulo/protocol";
+import { canonicalFingerprint } from "./capability-helpers.js";
 import { compact, isRecord } from "./core/validation.js";
 import type { KuloSearch } from "./search.js";
 import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
@@ -19,6 +20,14 @@ const PRESENT_METHOD_MAP = {
 
 export type PresentAction = keyof typeof PRESENT_METHOD_MAP;
 
+// Only live runs retain intents. The device owns the durable receipt, including
+// uncertain outcomes. Never keep screen contents or user input after dispatch.
+interface AndroidIntent {
+  fingerprint: string; deadline: number; pending?: Promise<unknown>; uncertain?: boolean;
+  writeRequest?: string; running?: boolean;
+}
+export type AndroidCalls = Map<string, AndroidIntent>;
+
 export interface CapabilityCallContext {
   inputEntryId?: number;
   /** From the authenticated main turn only, never from presentation tool arguments. */
@@ -26,6 +35,7 @@ export interface CapabilityCallContext {
   scope?: "main" | "worker"; conversationId?: number; workerConversationId?: number; topicId?: string; ticketId?: string;
   taskId?: string; runId?: string; runEpoch?: number; envId?: string; projectId?: string;
   readOnly?: boolean; ownerId?: string; audience?: P.SkillAudience; androidDeviceIds?: readonly string[];
+  androidCalls?: AndroidCalls; assertScope?: () => Promise<void>;
   executionMode?: P.ExecutionTrustMode; signal?: AbortSignal; callId?: string; desktopSessionId?: string;
   browserSessionId?: string;
   skillRuntime?: {
@@ -46,16 +56,17 @@ export interface DesktopComputerUsePort {
 }
 export interface AndroidCapabilityPort {
   hubId(): string;
+  assertActive?(ctx: CapabilityCallContext, deviceId: string, allowPaused?: boolean): Promise<void>;
   execute(deviceId: string, request: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult>;
   listDevices?: (ctx: CapabilityCallContext) => Promise<unknown> | unknown;
-  grantedDeviceIds?: (ctx: CapabilityCallContext) => Promise<readonly string[]> | readonly string[];
+  grantedDeviceIds?: (ctx: CapabilityCallContext, allowPaused?: boolean) => Promise<readonly string[]> | readonly string[];
   resolveInput?: (
     scope: { ctx: CapabilityCallContext; deviceId: string },
     action: P.AndroidAction,
     args: Record<string, unknown>,
   ) => Promise<Record<string, unknown>>;
   resolveAssets?: (
-    scope: { ctx: CapabilityCallContext; deviceId: string; stageForUser?: boolean }, result: P.AndroidResult,
+    scope: { ctx: CapabilityCallContext; deviceId: string; stageForUser?: boolean; allowPaused: boolean }, result: P.AndroidResult,
   ) => Promise<{ stagedAssets?: Array<{ id: string; name: string; mimeType: string }> }>
     | { stagedAssets?: Array<{ id: string; name: string; mimeType: string }> };
 }
@@ -308,21 +319,23 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
     async android(ctx, rawArgs) {
       const port = reqPort(deps.android, "Android 设备控制未启用。");
       const args = assertSafeObject(rawArgs, "android args"), action = reqStr(args.action, "action");
-      const granted = [...new Set(ctx.androidDeviceIds ?? (await port.grantedDeviceIds?.(ctx)) ?? [])];
       if (action === "list_devices") {
-        return port.listDevices ? toJson(await port.listDevices(ctx)) : toJson({ devices: granted.map((id) => ({ id })) });
+        if (port.listDevices) return toJson(await port.listDevices(ctx));
+        const ids = ctx.androidDeviceIds ?? await port.grantedDeviceIds?.(ctx) ?? [];
+        return toJson({ devices: [...new Set(ids)].map((id) => ({ id })) });
       }
       if (!ANDROID_ACT_SET.has(action)) fail("invalid_arguments", `不支持的 Android 操作 '${action}'。`);
       const act = action as P.AndroidAction, requested = optStr(args.device_id ?? args.deviceId);
-      const restricted = Boolean(ctx.ticketId || ctx.androidDeviceIds !== undefined);
-      if (restricted && !granted.length) fail("android_grant_denied", "当前任务未获准访问任何 Android 设备。");
-      const deviceId = requested ?? (granted.length === 1 ? granted[0] : undefined);
-      if (!deviceId || ((restricted || granted.length > 0) && !granted.includes(deviceId))) {
-        fail("android_grant_denied", "只能操作已获准的 Android 设备；多设备场景请指定 device_id。");
-      }
       let actionArgs = mergeAndroidArgs(act, args);
       if (!P.isAndroidArgs(act, actionArgs)) fail("invalid_arguments", "Android 操作参数无效。");
-      if (ctx.readOnly && P.androidOperationPolicy(act, actionArgs).mutating) {
+      const { mutating, localStatus, cleanup } = P.androidOperationPolicy(act, actionArgs);
+      const allowPaused = localStatus || cleanup || act === "capabilities";
+      const granted = [...new Set(ctx.androidDeviceIds ?? await port.grantedDeviceIds?.(ctx, allowPaused) ?? [])];
+      const deviceId = requested ?? (granted.length === 1 ? granted[0] : undefined);
+      if (!deviceId || !granted.includes(deviceId)) {
+        fail("android_grant_denied", "只能操作已获准的 Android 设备；多设备场景请指定 device_id。");
+      }
+      if (ctx.readOnly && mutating) {
         fail("capability_readonly", "当前角色只读，不能执行此手机修改操作。");
       }
       if (act === "audio_transcribe" && (actionArgs.audioRef !== undefined || actionArgs.filePath !== undefined)) {
@@ -332,17 +345,61 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       }
       const cid = ctx.ticketId ? (ctx.workerConversationId ?? ctx.conversationId ?? 0) : (ctx.conversationId ?? 0);
       const tid = ctx.ticketId ?? `main:${cid}`, runEpoch = ctx.runEpoch ?? 1;
+      const stageForUser = act === "screen" && args.stage_for_user === true;
+      const check = async () => {
+        await port.assertActive?.(ctx, deviceId, allowPaused);
+        ctx.signal?.throwIfAborted();
+      };
+      await check();
+      const now = Date.now(), hubId = port.hubId();
+      const run = [hubId, tid, cid, runEpoch, ctx.envId, ctx.runId], callId = ctx.callId || randomUUID();
+      const key = sha([...run, callId]);
+      const fingerprint = canonicalFingerprint([...run, deviceId, act, actionArgs, stageForUser]);
+      const calls = ctx.androidCalls;
+      const prior = calls?.get(key);
+      if (prior && prior.fingerprint !== fingerprint) fail("android_intent_changed", "Android 操作意图已改变，不能复用旧调用。");
+      // A reconnect may change the session or retry with a new request number.
+      // Preserve unresolved effects across both changes, but let clients inspect
+      // the device and perform unrelated actions during the same run.
+      const writeRequest = mutating || stageForUser
+        ? sha([...run, deviceId, P.androidMcpRequestDigest(callId) ?? callId]) : undefined;
+      if (calls && writeRequest && !prior) for (const other of calls.values()) {
+        if (other.writeRequest && (other.uncertain || other.pending || other.running) &&
+            (other.writeRequest === writeRequest || other.fingerprint === fingerprint)) {
+          fail("android_outcome_unknown", "Android 操作结果不明，请先核对设备状态。");
+        }
+      }
+      const intent: AndroidIntent = prior ?? { fingerprint, writeRequest, deadline: now + 120_000 };
+      if (intent.deadline <= now) fail("android_intent_expired", "Android 操作已超过原始期限，请先核对设备状态。");
+      if (intent.uncertain) fail("android_outcome_unknown", "Android 操作结果不明，请先核对设备状态。");
+      if (intent.pending) return intent.pending;
       const req: P.AndroidRequest = {
-        version: 1, hubId: port.hubId(), deviceId, ticketId: tid, conversationId: cid, runEpoch,
-        operationId: `android-${sha([tid, cid, runEpoch, ctx.callId ?? randomUUID(), act, deviceId])}`,
-        action: act, args: actionArgs, deadline: Date.now() + 120_000,
+        version: 1, hubId, deviceId, ticketId: tid, conversationId: cid, runEpoch,
+        operationId: `android-${sha([key, deviceId, act, stageForUser])}`,
+        action: act, args: actionArgs, deadline: intent.deadline,
       };
       if (!P.isAndroidRequest(req)) fail("invalid_arguments", "Android 请求构建失败。");
-      const res = await port.execute(deviceId, req, ctx.signal);
-      const resolved = res.status === "completed" && port.resolveAssets
-        ? await port.resolveAssets({ ctx, deviceId, stageForUser: act === "screen" && args.stage_for_user === true }, res)
-        : undefined;
-      return toJson(compact({ deviceId, ...res, stagedAssets: resolved?.stagedAssets?.length ? resolved.stagedAssets : undefined }));
+      // Mirror the native receipt limit. Evicting a live intent could extend its deadline.
+      if (!prior && calls && calls.size >= 1024) fail("android_intent_limit", "本轮手机操作已达上限。");
+      calls?.set(key, intent);
+      let staging = false;
+      const send = async () => {
+        const res = await port.execute(deviceId, req, ctx.signal);
+        if (!P.isAndroidResult(res, req)) fail("android_receipt_mismatch", "Android 操作回执与当前任务不匹配。");
+        intent.running = res.status === "running";
+        if (res.status === "unknown") intent.uncertain = true;
+        await check();
+        staging = res.status === "completed" && stageForUser && Boolean(port.resolveAssets);
+        const resolved = res.status === "completed" && port.resolveAssets
+          ? await port.resolveAssets({ ctx, deviceId, stageForUser, allowPaused }, res) : undefined;
+        return toJson(compact({ deviceId, ...res, stagedAssets: resolved?.stagedAssets?.length ? resolved.stagedAssets : undefined }));
+      };
+      intent.pending = send();
+      try { return await intent.pending; }
+      catch (err) {
+        if (mutating || staging) intent.uncertain = true;
+        throw err;
+      } finally { delete intent.pending; }
     },
 
     async skill(ctx, rawArgs) {

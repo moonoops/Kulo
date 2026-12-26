@@ -33,6 +33,25 @@ it.each([
 });
 
 describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
+  it("lets paired phones resume tasks and update display and archive preferences without changing host trust", async () => {
+    const f = await openWatchTestHub();
+    registerCleanup(f.close);
+    const executor = () => f.hub.getSettingsView().blocks.executor;
+    const seed = { ...executor().value, paused: true, maxConcurrentWorkers: 7, watchdogMinutes: 11, executionTrustMode: "sandboxed" as const };
+    await f.hub.updateSettingsBlock("executor", executor().revision, seed);
+    const save = async (token: string, patch: Partial<typeof seed> | { executionTrustMode: "trusted" }) => {
+      const { revision, value } = executor();
+      return (await f.request("/api/settings/executor", "POST", { expectedRevision: revision, value: { ...value, ...patch } }, token)).status;
+    };
+    const phone = f.phone.clientToken, tablet = (await f.pairAndroid()).clientToken;
+    expect(await save(phone, { completedTaskDisplayHours: null })).toBe(200);
+    expect(executor().value.paused).toBe(true);
+    expect(await save(tablet, { autoArchiveDays: 12 })).toBe(200);
+    expect(await save(phone, { paused: false })).toBe(200);
+    for (const token of [phone, tablet]) expect(await save(token, { executionTrustMode: "trusted" })).toBe(403);
+    expect(executor().value).toMatchObject({ ...seed, completedTaskDisplayHours: null, autoArchiveDays: 12, paused: false });
+  });
+
   it("lets a Watch talk to a direct Agent and an existing group without picking a model or managing members", async () => {
     const f = await openWatchTestHub();
     registerCleanup(f.close);
@@ -84,9 +103,9 @@ describe.skipIf(!hasWatchTestConnector)("paired phone collaboration", () => {
       const roster = await f.request(members, "GET", undefined, token);
       expect(roster.status).toBe(200);
       expect(JSON.parse(roster.data)).toEqual([
-        expect.objectContaining({ id: "kulo" }),
-        { id: "orchestrator", name: "Orchestrator", avatar: "owl" },
-        { id: "evolver", name: "Evolver", avatar: "mini-astro" },
+        expect.objectContaining({ id: "kulo", systemRole: "kulo" }),
+        { id: "orchestrator", name: "Orchestrator", avatar: "owl", systemRole: "orchestrator" },
+        { id: "evolver", name: "Evolver", avatar: "mini-astro", systemRole: "evolver" },
         { id: a.id, name: "Coder", avatar: "gameboy-bot" },
       ]);
       expect(roster.data).not.toMatch(/instructions|memory|assistant|private|revision|topicId/);

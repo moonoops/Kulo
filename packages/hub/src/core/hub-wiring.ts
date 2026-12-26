@@ -10,6 +10,7 @@ import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-engine.js";
 import { AssistantDoc } from "../assistant-state.js";
 import type { CheckBackRuntime } from "../check-back-runtime.js";
+import { canonicalFingerprint } from "../capability-helpers.js";
 import { KuloCapabilities } from "../capabilities.js";
 import type { AcpMainBrainRelayDispatch } from "../chat-control.js";
 import { chatProjectScope } from "../chat-project-scope.js";
@@ -22,6 +23,8 @@ import { ExternalClientAdminService } from "../external-agent-quotas.js";
 import type { createHubAppleHealthService } from "../health-wiring.js";
 import { HubChatPipeline } from "../hub-chat-pipeline.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
+import { getTelegramStatus } from "../push-telegram-status.js";
+import { connectionPermitted, privateConnectionChat } from "../connection-access.js";
 import { HubConnectionsBridge } from "../hub-connections-bridge.js";
 import { HubDeliveryCoordinator } from "../hub-delivery-coordinator.js";
 import { HubMessageProjection } from "../hub-display-projection.js";
@@ -182,7 +185,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
 
   const runtimeGates: HubRuntimeGates = {
     isClosed: () => _rt.closed, isRecovering: () => _rt.recovering, isHandoverBarrierActive: () => _rt.handoverBarrierActive,
-    resumeIfNotRecovering: () => { if (!_rt.recovering && !_rt.closed) harness.resume(); },
+    resumeIfNotRecovering: () => { if (!_rt.recovering && _rt.bootCompleted && !_rt.closed) harness.resume(); },
     broadcastTickets: (ctx) => rt._broadcastTickets(ctx),
     recordTicketOutwardAction: (tid, ep, k, lbl, ctx) => rt._recordTicketOutwardAction(tid, ep, k, lbl, ctx),
   };
@@ -327,19 +330,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         }
       }
       const settings = live();
-      let connTimer: ReturnType<typeof setTimeout> | undefined;
-      const connectedApps = await Promise.race([
-        cm.snapshot().then(
-          (snap) => snap.connections
-            .filter((c) => ((c.kind === "app" && c.status === "verified")
-              || (c.kind === "mcp" && !c.mcpDisabled && c.status === "verified"
-                && !(c.mcpTransport === "http" && (c.mcpAuthMode ?? "oauth") === "oauth" && !c.mcpOAuthAuthorized)))
-              && Boolean(c.name.trim()))
-            .map((c) => c.name.trim()),
-          () => [] as string[],
-        ),
-        new Promise<string[]>((resolve) => { connTimer = setTimeout(() => resolve([]), 250); connTimer.unref?.(); }),
-      ]).finally(() => { if (connTimer) clearTimeout(connTimer); });
+      const privilegedVoice = privateConnectionChat(st, conversationId, true);
+      const connectedApps = cm.listConnectionRecords()
+        .filter(c => connectionPermitted(c, privilegedVoice) && !c.deviceStatus && c.status === "verified" && c.name.trim() &&
+          (c.kind === "app" || c.kind === "connector" || (c.kind === "mcp" && !c.mcpDisabled &&
+            !(c.mcpTransport === "http" && (c.mcpAuthMode ?? "oauth") === "oauth" && !c.mcpOAuthAuthorized))))
+        .map(c => c.name.trim());
       const vc = await createVoiceContext({
         conversation: cache.conversation, harness, state: st,
         agentName: settings.presentation.agentName, userName: settings.presentation.userName,
@@ -460,7 +456,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   };
   const rootId = () => Number(_rt.activeRootConversation.id);
   const contextGuard: HubContextGuard = new HubContextGuard({
-    ...core, models, isArchivingRoot: () => mainArchive?.isArchivingRoot() ?? false,
+    ...core, models, projectTools: ext.projectTools, isArchivingRoot: () => mainArchive?.isArchivingRoot() ?? false,
     onContextUpdated: (cid) => topics?.refreshByConversation(cid),
   });
   const topics: HubTopicManager = new HubTopicManager({
@@ -541,7 +537,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     pruneCompactionBaseline: (cid, ctx, f) => ext.contextCompaction.pruneCommittedBaseline(cid, ctx, f),
   });
-  const connectionsBridge = new HubConnectionsBridge({ ...core, mcpApps, settingsAssistant, steerTicket: steer });
+  const connectionsBridge = new HubConnectionsBridge({ ...core, mcpApps, settingsAssistant, steerTicket: steer,
+    telegramStatus: privileged => getTelegramStatus(harness, privileged) });
   const hostActions = new HubHostActions({ ...core, steerTicket: steer, onAcpMainBrainRelay: acpRelay });
   const stagedApply = new TicketStagedApplyService({ ...core, workerTicketTask: ext.workerTicketTask });
   const remoteAgents = createHubRemoteAgentsService({
@@ -569,8 +566,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const mediaDelivery: HubMediaDelivery = new HubMediaDelivery({
     ...core, getRootConversationId: rootId, mediaJobs: () => mediaJobs, capabilities, redact, settingsAssistant, topics,
     ticketWaitPort: {
-      queueWaitReconcile: () => ticketReconciler.queueWaitReconcile(),
-      resumeWaitingTicket: (tid, ctx) => ticketReconciler.resumeWaitingTicket(tid, ctx),
+      queueWaitReconcile: delivery => ticketReconciler.queueWaitReconcile(delivery),
     },
     onAcpMainBrainRelay: acpRelay,
   });
@@ -650,6 +646,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
+    memberConnectionScope: () => canonicalFingerprint([
+      cm.listConnectionRecords().filter(r => r.allAgentsAvailable === true).map(r => [r.id, r.revision, r.deviceStatus]),
+      getTelegramStatus(harness, false).map(c => [c.id, c.deviceId, c.accountLabel, c.remark]),
+    ]),
     archive: { stateDir: config.stateDir, nodeId: em.localEnvId, mcpAuthority: () => cm.mcpAuthority(),
       redact: text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }) },
     service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import type { Conversation, ConversationId, Extension, Harness } from "@earendil-works/pi-durable";
+import type { Conversation, Extension, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { workspaceToolConfig } from "../workspace-context.js";
@@ -12,6 +12,7 @@ import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc } from "../as
 import type { ChatVoiceTarget } from "../chat-attachment-deliveries.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
+import { HubDeviceConnections } from "../hub-device-connections.js";
 import { createDesktopCustomizationService } from "../customization.js";
 import type { KuloCustomizationService } from "../customization.js";
 import type { DeliveryIntent } from "../delivery-receipts.js";
@@ -71,12 +72,14 @@ export interface HubRuntime extends HubServiceRegistry {}
 export class HubRuntime {
   readonly appleHealth!: ReturnType<typeof createHubAppleHealthService>;
   readonly _rt!: HubInternals;
+  readonly deviceConnections: HubDeviceConnections;
   #services?: HubServices;
 
   readonly dataProtection?: HubRuntimeInit["dataProtection"];
   protected constructor(p: HubRuntimeInit) {
     this.dataProtection = p.dataProtection;
     Object.assign(this, wireHubServices(this, p));
+    this.deviceConnections = new HubDeviceConnections(this);
     this.identityFiles.setProactivePreferencesRevisionReader(async () =>
       (await this.harness.snapshot(WorkContinuityDoc, BG).catch(() => undefined))?.proactivePreferencesRevision ?? 0,
     );
@@ -255,9 +258,10 @@ export class HubRuntime {
     if (prior?.enabled && !fresh?.enabled) await this.ongoingTasks.revoke({ source: "macos-notifications" });
     if (prior?.spark?.enabled && !fresh?.spark?.enabled) await this.ongoingTasks.revoke({ source: "spark" });
     if (prior?.homeAssistant?.enabled && !fresh?.homeAssistant?.enabled) await this.ongoingTasks.revoke({ source: "home-assistant" });
-    if (prior?.lark?.enabled && (!fresh?.lark?.enabled ||
-      JSON.stringify([...prior.lark.selectedProfiles].sort()) !== JSON.stringify([...fresh.lark.selectedProfiles].sort()))) {
-      await this.ongoingTasks.revoke({ source: "lark" });
+    if (prior?.lark?.enabled) {
+      const removed = prior.lark.selectedProfiles.filter(id => !fresh?.lark?.selectedProfiles.includes(id));
+      if (!fresh?.lark?.enabled) await this.ongoingTasks.revoke({ source: "lark" });
+      else if (removed.length) await this.ongoingTasks.revoke({ source: "lark", profiles: removed });
     }
     for (const mutedApp of fresh?.mutedApps ?? []) {
       if (!prior?.mutedApps?.includes(mutedApp)) await this.ongoingTasks.revoke({ mutedApp });
@@ -303,6 +307,7 @@ export class HubRuntime {
             doc.providerEpochs[twin] = (doc.providerEpochs[twin] ?? 0) + 1;
           }
         };
+        if (typeof inp.enabled === "boolean") doc.notificationDevicesBound = true;
         if (typeof inp.enabled === "boolean" && doc.enabled !== inp.enabled) {
           doc.enabled = inp.enabled;
           bump("macos-notifications");
@@ -316,7 +321,7 @@ export class HubRuntime {
         doc.revision += 1;
         return { enabled: doc.enabled, mutedApps: [...doc.mutedApps], rev: doc.assistantRevision, items: cloneDurable(doc.items) };
       }, c);
-      this.envManager.setConnectorConfig({ driverId: "macos-notifications", enabled: next.enabled, mutedApps: next.mutedApps });
+      this.envManager.setConnectorConfig(this.deviceConnections.notificationConfig(next.enabled, next.mutedApps));
       this._emitAssistantItems(next.rev, next.items);
       return this.getAssistantWorkspace(c);
     });
@@ -608,13 +613,15 @@ export class HubRuntime {
       throw e;
     }
   }
-  async _ingestInternalAssistantEvents(driverId: "home-assistant" | "lark-cli", events: P.RawConnectorEvent[], suffix: string = driverId) {
+  async _ingestInternalAssistantEvents(driverId: "home-assistant" | "lark-cli", events: P.RawConnectorEvent[], suffix: string = driverId, envId = this.envManager.localEnvId) {
     if (!events.length) return { inserted: 0, deduplicated: 0 };
+    const shared = driverId === "lark-cli" && suffix.startsWith("lark-account:");
+    const epoch = driverId === "home-assistant" ? (await this.harness.snapshot(AssistantDoc, BG))?.providerEpochs?.[driverId] : undefined;
     const batch: P.ConnectorEventBatch = {
-      batchId: `${driverId}-${Date.now()}`, driverId, streamId: `${this._rt.androidHubId ?? "kulo-hub"}:local:${suffix}`,
-      sourceEpoch: "v1", cursorAfter: String(Date.now()), events,
+      batchId: `${driverId}-${Date.now()}`, driverId, streamId: `${this._rt.androidHubId ?? "kulo-hub"}:${shared ? "account" : envId}:${suffix}`,
+      sourceEpoch: epoch === undefined ? "v1" : "ha-" + epoch, cursorAfter: String(Date.now()), events,
     };
-    const { inserted, deduplicatedCount } = await this.#recordEvents(this.envManager.localEnvId, batch);
+    const { inserted, deduplicatedCount } = await this.#recordEvents(envId, batch);
     if (inserted.length) {
       if (inserted.some((ev) => ev.direction === "outgoing")) {
         await this.assistantCoordinator.resolvePassiveCardsForOutgoingReply(inserted).catch(() => {});
@@ -632,7 +639,7 @@ export class HubRuntime {
       return { ...base, status: "rejected", code: "invalid_source" };
     }
     const snap = await this.harness.snapshot(AssistantDoc, BG);
-    if (!snap?.enabled) return { ...base, status: "rejected", code: "source_disabled" };
+    if (!snap?.enabled || !this.deviceConnections.acceptsNotification(envId, batch)) return { ...base, status: "rejected", code: "source_disabled" };
     const muted = new Set(snap.mutedApps ?? []);
     const { inserted } = await this.#recordEvents(envId, { ...batch, events: batch.events.filter((ev) => !muted.has(ev.appId)) });
     if (inserted.length) {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { CompactionSettings } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
 
@@ -24,17 +25,49 @@ export function coerceCustomProviderApi(raw: unknown): P.CustomProviderApi | nul
 export const normalizeCustomProviderApi = (raw: unknown, fallback: P.CustomProviderApi = "openai-completions"): P.CustomProviderApi =>
   coerceCustomProviderApi(raw) ?? fallback;
 
-export function clampCompactionConfigForWindow(compaction: P.CompactionConfig, contextWindow: number, softTriggerCeiling?: number): P.CompactionConfig {
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return { ...compaction };
+type ContextModelLimits = { contextWindow?: number; maxInputTokens?: number; contextWindowCap?: number; maxTokens?: number };
+type ContextModel = ContextModelLimits & { provider: string; id: string };
+
+export function tokenLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 10_000_000 ? value : undefined;
+}
+
+/** A route's declared limits and the user's working window are independent upper bounds. */
+export function effectiveContextWindow(model: ContextModelLimits, fallback = DEFAULT_CONTEXT_WINDOW) {
+  const window = tokenLimit(model.contextWindow) ?? tokenLimit(model.maxInputTokens) ?? tokenLimit(fallback) ?? DEFAULT_CONTEXT_WINDOW;
+  return Math.min(window, tokenLimit(model.maxInputTokens) ?? window, tokenLimit(model.contextWindowCap) ?? window);
+}
+
+function largeWindowPolicy(compaction: P.CompactionConfig, window: number, maxTokens?: number): P.CompactionConfig {
+  // Thinking shares the output allowance. An unusually large advertised output
+  // maximum need not be spent every turn: pi-ai also fits it to the final request.
+  const output = tokenLimit(maxTokens) ?? 0;
+  const reserveTokens = Math.max(Math.ceil(window / 10),
+    Math.min(Math.floor(window / 4), Math.max(compaction.reserveTokens, output + 4_096)));
+  const blocking = window - reserveTokens;
+  const keep = compaction.keepRecentTokens === DEFAULT_COMPACTION_CONFIG.keepRecentTokens
+    ? Math.min(192_000, Math.max(64_000, Math.round(window / 5))) : compaction.keepRecentTokens;
+  const keepRecentTokens = Math.min(keep, Math.floor(blocking * 0.45));
+  // Leave space for two bursts of new messages or tool output. Durable expects
+  // the distance below its blocking line, not the absolute start threshold.
+  const lead = Math.min(32_768, Math.floor(blocking / 10));
+  const start = Math.min(Math.round(window * 0.7), blocking - 2 * lead);
+  const backgroundTokens = compaction.backgroundTokens === DEFAULT_COMPACTION_CONFIG.backgroundTokens
+    ? blocking - start : Math.max(0, Math.min(compaction.backgroundTokens, blocking - keepRecentTokens - 8_192));
+  return { enabled: compaction.enabled, reserveTokens, keepRecentTokens, backgroundTokens };
+}
+
+export function clampCompactionConfigForWindow(compaction: P.CompactionConfig, model: number | ContextModelLimits, softTriggerCeiling?: number): P.CompactionConfig {
+  if (typeof model === "number" && !tokenLimit(model)) return { ...compaction };
+  const contextWindow = typeof model === "number" ? model : effectiveContextWindow(model);
   const hasExplicit = softTriggerCeiling !== undefined;
-  const softCeiling = softTriggerCeiling ?? (contextWindow <= 256_000
-    ? DEFAULT_SOFT_BACKGROUND_TRIGGER_TOKENS
-    : Math.min(160_000, Math.max(DEFAULT_SOFT_BACKGROUND_TRIGGER_TOKENS, Math.floor(contextWindow * 0.3))));
+  if (!hasExplicit && contextWindow > DEFAULT_CONTEXT_WINDOW) {
+    return largeWindowPolicy(compaction, contextWindow, typeof model === "number" ? undefined : model.maxTokens);
+  }
+  const softCeiling = softTriggerCeiling ?? DEFAULT_SOFT_BACKGROUND_TRIGGER_TOKENS;
   const reserveTokens = Math.min(compaction.reserveTokens, Math.max(512, Math.floor(contextWindow * 0.25)));
   const blocking = Math.max(512, contextWindow - reserveTokens);
-  const scaledKeep = !hasExplicit && contextWindow >= 500_000 && compaction.keepRecentTokens === DEFAULT_COMPACTION_CONFIG.keepRecentTokens
-    ? 32_000 : compaction.keepRecentTokens;
-  const keepRecentTokens = Math.min(scaledKeep, Math.max(512, Math.floor(blocking * 0.45)));
+  const keepRecentTokens = Math.min(compaction.keepRecentTokens, Math.max(512, Math.floor(blocking * 0.45)));
   const baseBg = compaction.backgroundTokens <= 0 ? 0 : Math.min(compaction.backgroundTokens, Math.max(0, Math.floor((blocking - keepRecentTokens) * 0.5)));
   const softTrigger = Math.max(softCeiling, keepRecentTokens + 8_192);
   const adaptive = (hasExplicit || compaction.backgroundTokens === DEFAULT_COMPACTION_CONFIG.backgroundTokens) && baseBg > 0 && blocking > softTrigger
@@ -51,34 +84,58 @@ export interface ComputedContextThresholds {
   reserveTokens: number; keepRecentTokens: number; backgroundTokens: number;
 }
 
-export function computeContextThresholds(compaction: P.CompactionConfig, contextWindow: number, softTriggerCeiling?: number): ComputedContextThresholds {
-  const window = Number.isFinite(contextWindow) && contextWindow > 0 ? Math.floor(contextWindow) : DEFAULT_CONTEXT_WINDOW;
-  const clamped = clampCompactionConfigForWindow(compaction, window, softTriggerCeiling);
-  const blocking = Math.max(512, window - clamped.reserveTokens);
-  const softLimit = clamped.backgroundTokens > 0 ? Math.max(clamped.keepRecentTokens, blocking - clamped.backgroundTokens) : blocking;
-  const cap = Math.max(1, Math.min(blocking - 1, Math.floor(blocking * 0.9)));
-  const rawWarn = clamped.backgroundTokens > 0 ? Math.min(cap, Math.max(softLimit + 8_192, Math.floor(softLimit * 1.5))) : cap;
-  const warnLimit = softTriggerCeiling === undefined && window > 256_000 && softLimit < HARD_CONTEXT_GUARD_CEILING_TOKENS
-    ? Math.min(rawWarn, HARD_CONTEXT_GUARD_CEILING_TOKENS) : rawWarn;
-  return { window, blocking, softLimit, warnLimit, ...clamped };
+function thresholds(window: number, policy: P.CompactionConfig, softTriggerCeiling?: number): ComputedContextThresholds {
+  const blocking = Math.max(1, window - policy.reserveTokens);
+  const softLimit = policy.backgroundTokens > 0 ? Math.max(policy.keepRecentTokens, blocking - policy.backgroundTokens) : blocking;
+  const warn = window > DEFAULT_CONTEXT_WINDOW && softTriggerCeiling === undefined
+    ? Math.min(Math.round(window * 0.8), blocking - Math.min(32_768, Math.floor(blocking / 10)))
+    : Math.min(Math.floor(blocking * 0.9), Math.max(softLimit + 8_192, Math.floor(softLimit * 1.5)));
+  const warnLimit = Math.min(blocking - 1, policy.backgroundTokens ? Math.max(softLimit, warn) : warn);
+  return { window, blocking, softLimit, warnLimit, ...policy };
+}
+
+export function computeContextThresholds(compaction: P.CompactionConfig, model: number | ContextModelLimits, softTriggerCeiling?: number): ComputedContextThresholds {
+  const limits = typeof model === "number" ? { contextWindow: model } : model;
+  return thresholds(effectiveContextWindow(limits), clampCompactionConfigForWindow(compaction, limits, softTriggerCeiling), softTriggerCeiling);
+}
+
+function adaptiveOverride(global: P.CompactionConfig, model: ContextModel, softTriggerCeiling?: number) {
+  const nominal = tokenLimit(model.contextWindow);
+  if (!nominal) return;
+  const c = clampCompactionConfigForWindow(global, model, softTriggerCeiling);
+  // Durable subtracts reserve from the SDK's nominal window, even if a
+  // separate user or input ceiling further constrains this route.
+  c.reserveTokens += nominal - effectiveContextWindow(model);
+  if (c.reserveTokens !== global.reserveTokens || c.keepRecentTokens !== global.keepRecentTokens || c.backgroundTokens !== global.backgroundTokens) return c;
+}
+
+/** Match Durable's per-field precedence, including its conversation-level opt-out. */
+export function computeAgentContextThresholds(global: P.CompactionConfig, model: ContextModel, agent?: CompactionSettings, softTriggerCeiling?: number) {
+  const specific = agent?.modelOverrides?.[model.provider + "/" + model.id];
+  const adaptive = adaptiveOverride(global, model, softTriggerCeiling);
+  const window = effectiveContextWindow(model);
+  const reserve = specific?.reserveTokens ?? adaptive?.reserveTokens ?? agent?.reserveTokens ?? global.reserveTokens;
+  return thresholds(window, {
+    enabled: specific?.enabled ?? (agent?.enabled === false ? false : adaptive?.enabled ?? agent?.enabled ?? global.enabled),
+    reserveTokens: Math.max(0, reserve - ((tokenLimit(model.contextWindow) ?? window) - window)),
+    keepRecentTokens: specific?.keepRecentTokens ?? adaptive?.keepRecentTokens ?? agent?.keepRecentTokens ?? global.keepRecentTokens,
+    backgroundTokens: specific?.backgroundTokens ?? adaptive?.backgroundTokens ?? agent?.backgroundTokens ?? global.backgroundTokens,
+  }, softTriggerCeiling);
 }
 
 export function buildAdaptiveCompactionPolicy(
-  compaction: P.CompactionConfig, models: Iterable<{ provider: string; id: string; contextWindow?: number }>, softTriggerCeiling?: number,
+  compaction: P.CompactionConfig, models: Iterable<ContextModel>, softTriggerCeiling?: number,
 ): P.CompactionConfig & { modelOverrides?: Record<string, P.CompactionConfig> } {
   const overrides: Record<string, P.CompactionConfig> = {};
   for (const m of models) {
-    if (typeof m.contextWindow !== "number" || !Number.isFinite(m.contextWindow) || m.contextWindow <= 0) continue;
-    const c = clampCompactionConfigForWindow(compaction, m.contextWindow, softTriggerCeiling);
-    if (c.reserveTokens !== compaction.reserveTokens || c.keepRecentTokens !== compaction.keepRecentTokens || c.backgroundTokens !== compaction.backgroundTokens) {
-      overrides[`${m.provider}/${m.id}`] = c;
-    }
+    const c = adaptiveOverride(compaction, m, softTriggerCeiling);
+    if (c) overrides[m.provider + "/" + m.id] = c;
   }
   return compact({ ...compaction, modelOverrides: Object.keys(overrides).length ? overrides : undefined });
 }
 
 export const buildChatCompactionPolicy = (
-  compaction: P.CompactionConfig, models: Iterable<{ provider: string; id: string; contextWindow?: number }>,
+  compaction: P.CompactionConfig, models: Iterable<ContextModel>,
   options: { softTriggerCeiling?: number; keepRecentTokens?: number } = {},
 ) => buildAdaptiveCompactionPolicy(
   options.keepRecentTokens !== undefined ? { ...compaction, keepRecentTokens: options.keepRecentTokens } : compaction,

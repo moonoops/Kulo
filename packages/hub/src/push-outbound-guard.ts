@@ -112,7 +112,8 @@ function readRes(inc: IncomingMessage, limit: number, resolve: (r: PushOutboundH
 
 async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: PushOutboundGuardOptions, sig: AbortSignal, authorize?: PushAuthorization): Promise<PushOutboundHttpResult> {
   const { url } = t, host = stripBrackets(url.hostname), ca = opts.tlsOptions?.ca;
-  const proxy = t.direct ? undefined : (opts.resolveProxy ?? resolveHttpProxyUrlForTarget)(new URL(url.href));
+  // Proxy selection needs the origin only. Telegram embeds its bot token in the path.
+  const proxy = t.direct ? undefined : (opts.resolveProxy ?? resolveHttpProxyUrlForTarget)(new URL(url.origin));
   if (proxy && proxy.protocol !== "http:" && proxy.protocol !== "https:") return fail("transport_error");
   const auth = proxy ? proxyBasicAuth(proxy) : undefined;
   const agent = proxy

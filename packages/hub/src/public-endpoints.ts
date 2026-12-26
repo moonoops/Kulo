@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { collectDevicePublicIps, probePublicEndpoint, RelayMux, type EnvManager, type PublicIngressManager, type PublicProbeTransport, type RelayUpstream } from "@kulo/env";
 import * as P from "@kulo/protocol";
@@ -19,6 +19,7 @@ type Dev = P.InterconnectedDevice;
 type View = P.DeviceInterconnectionView;
 type ConnSt = MobileConnectorStatus;
 export interface PublicEndpointOptions extends PublicProbeTransport {
+  onPublicForward?: (socket: Socket) => void;
   devices: Pick<DeviceInterconnectionManager, "enabled" | "hubId" | "localNodeId" | "clusterEpoch" |
     "primaryNodeId" | "preferredPrimaryNodeId" | "recordLocalMobileSpkiSHA256" | "publishMobileEndpointRevision" | "isActivePairedPrincipal">;
   env: Pick<EnvManager, "listEnvs" | "sendRelayConfig" | "requestPublicProbe">;
@@ -33,6 +34,7 @@ export interface PublicEndpointOptions extends PublicProbeTransport {
 export interface PublicEndpointStatus extends P.PublicAccessRuntimeStatus { errorCode?: string }
 export type MobileEndpointMetadata = P.MobileConnectionMetadata & Required<Pick<P.MobilePublicProfile, "cluster" | "clusterHubs" | "endpointRevision">> & { version: 2; hubId: string };
 export interface RelayHubBridgeOptions {
+  onRelayForward?: (socket: Socket, relayNodeId: string) => void;
   devices: Pick<DeviceInterconnectionManager, "enabled" | "authenticateEnv" | "isRevoked">;
   isRelayAllowed(deviceId: string): boolean;
   getLocalConnectorPort(): number | undefined;
@@ -40,6 +42,7 @@ export interface RelayHubBridgeOptions {
 type Transport = Pick<ConnSt, "spkiSHA256" | "candidates">;
 interface PortSave { fallback: () => Promise<void>; restore(): Promise<void>; restoring?: Promise<void> }
 interface NodeRt {
+  directForwards?: P.RelayDirectForward[];
   id: string; key: string; rev: number; status: PublicEndpointStatus; origins: string[];
   listening: boolean; excluded: Set<string>; attempt: number; syncAttempt: number; nextProbe: number;
   fw?: P.PublicFirewallStatus; flight?: Promise<PublicEndpointStatus>; portSave?: PortSave;
@@ -241,6 +244,19 @@ export class PublicEndpointsService {
     for (const n of this.#n.values()) if (n.status.state !== DIS && n.origins.includes(origin)) return n.id === this.#o.devices.localNodeId ? "public" : "relay";
   }
 
+  relayForSocket(address: string, port: number): string | undefined {
+    let match: string | undefined;
+    for (const [id, dir] of this.#d) {
+      const n = this.#n.get(id);
+      if (!dir.enabled || dir.leaseExpiresAt <= this.#now() || !n?.listening || n.rev !== dir.configRevision ||
+          !n.directForwards?.some((f) => f.address === address && f.port === port)) continue;
+      if (!isRelayEnv(this.#o.env.listEnvs().find((e) => e.id === id))) continue;
+      if (match) return; // conflicting reports cannot establish a hop
+      match = id;
+    }
+    return match;
+  }
+
   buildMobileMetadata(status: Transport): MobileEndpointMetadata;
   buildMobileMetadata(): Promise<MobileEndpointMetadata>;
   buildMobileMetadata(status?: Transport): MobileEndpointMetadata | Promise<MobileEndpointMetadata> {
@@ -300,7 +316,7 @@ export class PublicEndpointsService {
       const listenPort = d.publicAccess!.port, key = JSON.stringify([listenPort, port, s.spkiSHA256]);
       if (key !== this.#lb?.key) {
         if (node.listening) { this.#reset(node, true); this.#update(node, START); }
-        this.#lb = { key, promise: ingress.setLocalHubTarget({ port, expectedSpkiSHA256: s.spkiSHA256, listenPort }) };
+        this.#lb = { key, promise: ingress.setLocalHubTarget({ port, expectedSpkiSHA256: s.spkiSHA256, listenPort, onForward: this.#o.onPublicForward }) };
       }
       await (bind = this.#lb).promise;
       if (!cur() || this.#lb !== bind || node.listening) return;
@@ -362,7 +378,7 @@ export class PublicEndpointsService {
     if (local?.status.state === UNVER && isRelayEnv(this.#o.env.listEnvs().find((e) => e.id === id))) this.#bgVerify(local, true);
     const remote = this.#n.get(id);
     if (id !== this.#o.devices.localNodeId && remote && remote.status.state !== DIS) {
-      remote.listening = false; remote.nextProbe = 0;
+      remote.listening = false; remote.directForwards = undefined; remote.nextProbe = 0;
       if (remote.status.state !== START) this.#update(remote, START);
     }
     return this.syncRelayNode(id);
@@ -379,6 +395,7 @@ export class PublicEndpointsService {
     const n = this.#n.get(id), dir = this.#d.get(id);
     if (this.#closed || !n || !dir?.enabled || rep.configRevision !== n.rev || rep.configRevision !== dir.configRevision || dir.leaseExpiresAt <= this.#now()) return;
     if (rep.state === "listening" && (rep.listenPort === undefined || rep.listenPort === dir.listenPort)) {
+      n.directForwards = rep.directForwards;
       if (rep.firewall) n.status.firewall = n.fw = rep.firewall;
       if (!n.listening) {
         n.listening = true; n.portSave = undefined;
@@ -441,6 +458,7 @@ export class RelayHubBridge {
       const port = this.o.getLocalConnectorPort();
       if (!isPort(port)) return { reason: 2 };
       const socket = connect({ host: "127.0.0.1", port, allowHalfOpen: true });
+      socket.once("connect", () => this.o.onRelayForward?.(socket, id));
       s.streams++; this.#streams++;
       return { socket, release: () => { s.streams--; this.#streams--; } };
     } catch { return { reason: 2 }; }

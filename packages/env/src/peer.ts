@@ -17,7 +17,7 @@ import type { LocalInstanceOwner } from "./local-instance.js";
 import { CLUSTER_STATUS_PATH, createPeerClusterController } from "./peer-cluster.js";
 import {
   authenticatedPeerHub, deviceHostUnreachable, fetchPeerHub, getPeerConfigPath,
-  invalidDeviceInvitation, normalizePeerHubUrl, peerScopeHubId, readPeerConfig,
+  invalidDeviceInvitation, normalizePeerHubUrl, peerScopeHubId,
   saveNewRegisteredPeerConfig, updatePeerConfig, validatePeerConfig,
 } from "./peer-config.js";
 export { getPeerConfigPath, readPeerConfig, savePeerConfig, removePeerConfig, installDevicePeer, normalizePeerHubUrl, updatePeerConfig } from "./peer-config.js";
@@ -675,9 +675,4 @@ async function listenDevicePeer(
   };
 }
 
-export async function runInstalledPeer(configPath = getPeerConfigPath()): Promise<DevicePeerRuntime> {
-  const cfg = readPeerConfig(configPath);
-  if (!cfg) throw new Error("尚未加入主脑，请先运行设备接入命令。");
-  return startDevicePeer(cfg, { configPath, onLog: console.log });
-}
 export { renderPeerInstaller } from "./peer-installer.js";

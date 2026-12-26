@@ -1,40 +1,44 @@
-import { useState } from "react";
-import { Button, Spinner } from "@heroui/react";
-import type { EnvNodeDescriptor, KuloSettingsView, ProjectView, SlotSummary, WorkspaceAgent } from "@kulo/protocol";
+import { useMemo, useState } from "react";
+import { Button, Spinner, Table } from "@heroui/react";
+import type { EnvNodeDescriptor, KuloSettingsView, WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { KuloApiError } from "../../kulo-api";
-import { FoldSection, StatusAlert } from "../../components/ui-primitives";
+import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { useDirtyEffect, useKeyedAction } from "../../lib/async-hooks";
+import { useKeyedAction } from "../../lib/async-hooks";
 import { useCollaboration } from "../collaboration/context";
 import { specialistClients, specialistRole } from "../collaboration/workspace-agents";
 import { PersonalBotsModule } from "../personal-bots/personal-bots-settings";
 import type { PersonalBotsController } from "../personal-bots/use-personal-bots";
-import { ConcurrencyModule } from "./concurrency-module";
 import { chatModelPicker } from "./main-brain-provider-options";
 import { buildProviderModelGroups } from "./settings-helpers";
-import { SettingsList, SettingsSection } from "./settings-layout";
+import { SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { srSwitch } from "./settings-shared-utils";
+import { cellCls, srSwitch, TableCols, td } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 import { WorkspaceAvatar } from "./workspace-avatar";
+import "./agents-module.css";
+
+function agentRank(agent: WorkspaceAgent) {
+  if (agent.id === "kulo") return 0;
+  if (agent.systemRole === "orchestrator") return 1;
+  return agent.systemRole === "evolver" ? 2 : 3;
+}
 
 export function AgentsModule({
-  settings, slots, envs, onSettingsUpdated, onDirtyChange,
-  personalBots, onOpenPersonalBot, connected = true, onShowIdentity,
+  settings, envs, personalBots, onOpenPersonalBot, connected = true,
 }: {
-  settings: KuloSettingsView; slots?: SlotSummary; envs?: EnvNodeDescriptor[];
-  projects?: Pick<ProjectView, "id" | "name">[];
-  onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
+  settings: KuloSettingsView; envs?: EnvNodeDescriptor[];
   connected?: boolean; personalBots?: PersonalBotsController;
-  onOpenPersonalBot?: (accountId: string) => void; onShowIdentity?: () => void;
+  onOpenPersonalBot?: (accountId: string) => void;
 }) {
-  const { t } = useI18n();
-  const [dirty, setRuntimeDirty] = useState(false);
-  const [advanced, setAdvanced] = useState(false);
-  useDirtyEffect(dirty, onDirtyChange);
-  const { agents, editAgent, openTopic, loading, error, reload } = useCollaboration();
+  const { t, locale } = useI18n();
+  const { agents, editAgent, loading, error, reload } = useCollaboration();
+  const orderedAgents = useMemo(() => {
+    const names = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
+    return [...agents].sort((a, b) => agentRank(a) - agentRank(b) || names.compare(a.name, b.name));
+  }, [agents, locale]);
   const { providers, loading: loadingModels } = useProviderCatalog(settings);
   const toggle = useKeyedAction(t("未能更改启用状态，请重试。", "Could not change the Agent status. Try again."));
   const [conflict, setConflict] = useState(false);
@@ -53,7 +57,6 @@ export function AgentsModule({
   }
   const base = settings.blocks.model.value;
   const groups = buildProviderModelGroups(base, providers);
-  const orchestrator = agents.find((a) => specialistRole(a) === "orchestrator");
 
   return (
     <>
@@ -68,37 +71,45 @@ export function AgentsModule({
           <Button variant="ghost" size="sm" isDisabled={loading || !connected} onPress={() => void reload()}>{t("重试", "Retry")}</Button>
         }>{error}</StatusAlert>}
         {agents.length > 0 && (
-          <SettingsList label="Agent">
-            {agents.map((a) => {
+          <SettingsTable ariaLabel="Agent" busy={loading || changing} contentClassName="kulo-agents-table" columns={<TableCols cols={[
+            ["name", t("名称", "Name"), "primary", true], ["model", t("模型", "Model"), "model"],
+            ["enabled", t("启用", "Enable"), "toggle"], ["actions", t("操作", "Actions"), "actions"],
+          ]} />}>
+            {orderedAgents.map((a) => {
               const role = specialistRole(a);
               const canToggle = role === "evolver";
+              const saving = changing && canToggle;
+              const edit = () => editAgent(a.id);
               const model = a.assistant ? { ...base, ...a.assistant, mainBrain: a.assistant.mainBrain, defaultProvider: a.assistant.defaultProvider } : base;
-              const picker = chatModelPicker(model, groups, role ? specialistClients(settings) : settings.externalClients, envs);
+              const picker = chatModelPicker(model, groups, role ? specialistClients(settings) : settings.externalClients, envs, a.id === "kulo" ? "kulo" : "member");
               const selected = picker.selected?.models.find((m) => m.id === picker.active.modelId);
               const source = selected ? picker.selected?.label : picker.missing ?? (loadingModels ? t("加载中…", "Loading…") : t("不可用", "Unavailable"));
               const label = a.assistant ? [source, selected?.name ?? picker.active.modelId].filter(Boolean).join(" · ")
                 : role ? t("跟随 Kulo", "Follow Kulo") : t("未选择", "Not selected");
               return (
-                <div key={a.id} className="flex min-w-0 items-center">
-                  <Button variant="ghost" className="kulo-settings-list-row min-w-0 flex-1 justify-start" isDisabled={changing && canToggle}
-                    aria-label={t(`设置 ${a.name}`, `Edit ${a.name}`)} aria-description={label} onPress={() => editAgent(a.id)}>
+                <Table.Row key={a.id} id={a.id} textValue={a.name} onAction={saving ? undefined : edit}>
+                  {td("primary", <div className="flex min-w-0 items-center gap-3 @max-[480px]:gap-2">
                     <WorkspaceAvatar agentId={a.id} name={a.name} avatar={a.avatar} size={32} />
-                    <span className="contents min-w-0 flex-1 flex-col text-start @max-[480px]:flex">
-                      <span className="min-w-0 flex-1 truncate text-start font-normal @max-[480px]:flex-none">{a.name}</span>
-                      <span className="max-w-[50%] truncate font-normal text-muted @max-[480px]:max-w-full @max-[480px]:text-xs" title={label}>{label}</span>
-                    </span>
-                    <KuloIcon name="chevron-right" size={16} />
-                  </Button>
-                  {canToggle && <div className="flex shrink-0 items-center gap-2 pe-4">
-                    {changing && <Spinner size="sm" aria-label={t("保存中", "Saving")} />}
-                    {srSwitch({ label: t(`启用 ${a.name}`, `Enable ${a.name}`), isSelected: a.enabled !== false,
-                      isDisabled: !connected || conflict || !!error, isReadOnly: changing || loading,
-                      onChange: enabled => setEnabled(a, enabled) })}
-                  </div>}
-                </div>
+                    <span className="kulo-item-title min-w-0">{a.name}</span>
+                  </div>)}
+                  {td("model", <span className="wrap-anywhere text-muted">{label}</span>)}
+                  <Table.Cell className={cellCls("toggle")} focusMode={canToggle ? "child" : "cell"} allowsArrowNavigation>
+                    {canToggle ? <div className="kulo-settings-table-toggle-group">
+                      {srSwitch({ label: t(`启用 ${a.name}`, `Enable ${a.name}`), isSelected: a.enabled !== false,
+                        isDisabled: !connected || conflict || !!error, isReadOnly: changing || loading,
+                        onChange: enabled => setEnabled(a, enabled) })}
+                    </div> : <span className="text-muted" aria-label={t("始终启用", "Always enabled")}>—</span>}
+                  </Table.Cell>
+                  <Table.Cell className={cellCls("actions")} focusMode="child" allowsArrowNavigation>
+                    <Button isIconOnly variant="ghost" size="sm" isDisabled={saving}
+                      aria-label={t(`设置 ${a.name}`, `Edit ${a.name}`)} aria-description={label} onPress={edit}>
+                      {saving ? <Spinner size="sm" aria-label={t("保存中", "Saving")} /> : <KuloIcon name="chevron-right" size={16} />}
+                    </Button>
+                  </Table.Cell>
+                </Table.Row>
               );
             })}
-          </SettingsList>
+          </SettingsTable>
         )}
         {toggle.error && <StatusAlert status="danger" action={conflict && (
           <Button variant="ghost" size="sm" isDisabled={!connected || loading} onPress={() => {
@@ -107,18 +118,6 @@ export function AgentsModule({
         )}>{toggle.error}</StatusAlert>}
       </SettingsSection>
       {personalBots && <PersonalBotsModule connected={connected} controller={personalBots} settings={settings} onOpenPersonalBot={onOpenPersonalBot} />}
-      <FoldSection title={t("运行设置", "Runtime")}
-        isExpanded={advanced || dirty} onExpandedChange={setAdvanced}>
-        {(onShowIdentity || orchestrator?.topicId) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {onShowIdentity && <Button variant="secondary" size="sm"
-              onPress={onShowIdentity}>{t("助理身份", "Assistant identity")}<KuloIcon name="chevron-right" size={16} /></Button>}
-            {orchestrator?.topicId && <Button variant="secondary" size="sm" isDisabled={!connected}
-              onPress={() => openTopic(orchestrator.topicId)}><KuloIcon name="forum" size={16} />{t(`打开 ${orchestrator.name} 原话题`, `Open ${orchestrator.name} conversation`)}</Button>}
-          </div>
-        )}
-        <ConcurrencyModule settings={settings} slots={slots} onSettingsUpdated={onSettingsUpdated} onDirtyChange={setRuntimeDirty} />
-      </FoldSection>
     </>
   );
 }

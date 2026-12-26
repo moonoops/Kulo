@@ -123,7 +123,7 @@ describe("independent subscription connections", () => {
     expect(pm.models.getModel(id, slug)).toBeUndefined();
     upstream.mockImplementationOnce(() => chatCatalog("gpt-personal")).mockImplementationOnce(() => Response.json({
       models: [
-        { slug, display_name: "New chat", visibility: "list", context_window: 182400, input_modalities: ["text"],
+        { slug, display_name: "New chat", visibility: "list", context_window: 1_000_000, max_input_tokens: 182400, input_modalities: ["text"],
           supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }] },
         { slug: "gpt-hidden", visibility: "hide" },
         { slug: "gpt-5.6-luna", display_name: "Luna", visibility: "list" },
@@ -139,10 +139,10 @@ describe("independent subscription connections", () => {
     const current = await pm.getProviderCatalogItem(work);
     expect(current).toMatchObject({
       authenticated: true, supportsModelDiscovery: true, modelCatalogSource: "remote", configuredModels: [],
-      models: [{ id: slug, name: "New chat", contextWindow: 182400, api }, { id: "gpt-5.6-luna", name: "Luna" }],
+      models: [{ id: slug, name: "New chat", contextWindow: 182400, maxInputTokens: 182400, api }, { id: "gpt-5.6-luna", name: "Luna" }],
     });
     const model = pm.models.getModel(work, slug)!;
-    expect(model).toMatchObject({ id: slug, provider: work, api, input: ["text"],
+    expect(model).toMatchObject({ id: slug, provider: work, api, input: ["text"], contextWindow: 182400,
       reasoning: true, thinkingLevelMap: { low: null, medium: "medium", high: "high" } });
     expect((await pm.models.getAuth(model))?.auth.apiKey).toBe(credential("2").access);
     expect(pm.models.getModel(id, slug)).toBeUndefined();

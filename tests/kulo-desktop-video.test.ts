@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { describe, expect, it, vi } from "vitest";
 import { createMainWindowCloseController } from "../packages/desktop/src/desktop-menu.js";
 import { configureDesktopMediaPermissions } from "../packages/desktop/src/media-permissions.js";

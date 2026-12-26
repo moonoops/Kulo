@@ -295,7 +295,7 @@ describe("KuloComposer + useConversationState + useChatSubmission wiring", () =>
     await h.pressEnter();
     expect(onSideQuestionSubmit).not.toHaveBeenCalled();
     expect(h.textarea().value).toBe("/btw 留在草稿");
-    await act(() => h.getConv().createTopic(project.id));
+    await act(() => { h.getConv().submissionSlice.topicDrafts.start(project.id); });
     await h.typeText("请核对项目状态");
     await h.pressEnter();
     expect(create).not.toHaveBeenCalled();

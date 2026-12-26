@@ -24,12 +24,12 @@ export const CLUSTER_SYNC_SQLITE_SET: ReadonlySet<string> = new Set(CLUSTER_SYNC
 export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = walShm(CLUSTER_SYNC_SQLITE_DBS);
 const replacedStateFiles = [
   ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE,
-  "kulo.sqlite.redaction-pending", "memory.sqlite.redaction-pending",
+  "kulo.sqlite.redaction-pending", "memory.sqlite.redaction-pending", "connections.json", E.DEVICE_CONNECTIONS_FILE,
   "conversation-history.sqlite", "authorized-history.sqlite", ...walShm(["conversation-history.sqlite", "authorized-history.sqlite"]), "backups",
 ];
 export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [...HUB_EPHEMERAL_FILES, ...replacedStateFiles];
 export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
-  ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, "devices.json", "connections.json", SYNC_META_FILE,
+  ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, "devices.json", "connections.json", E.DEVICE_CONNECTIONS_FILE, SYNC_META_FILE,
 ];
 export const CLUSTER_BUILTIN_MEMORY_CAPABILITY = "builtin-memory-v1";
 export const CLUSTER_APNS_HEALTH_CAPABILITY = "apns-health-v1";
@@ -42,9 +42,10 @@ export const APNS_HEALTH_MANIFEST_RESOURCE = `manifest:${CLUSTER_APNS_HEALTH_CAP
 export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
   CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
   CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_KULO_CLOUD_P2P_CAPABILITY, CLUSTER_ENCRYPTED_SQLITE_CAPABILITY,
+  P.DEVICE_CONNECTORS_CAPABILITY,
 ]);
 export const TIER3_FIXED_FILES = [
-  "devices.json", "connections.json", ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE, "state-version.json",
+  "devices.json", "connections.json", E.DEVICE_CONNECTIONS_FILE, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE, "state-version.json",
   "models-cache.json", "model-metadata-cache.json", "android-notification-decisions.json", "device-ssh-known-hosts", SYNC_META_FILE,
 ] as const;
 
@@ -165,6 +166,7 @@ export function verifyStagedManifestBuiltinMemory(
   const caps = [...(m.requiredCapabilities ?? [])];
   if (CLUSTER_PUSH_V2_FILES.some((n) => lstat(join(stageDir, n))) || readApnsDevicesVersion(join(stageDir, APNS_DEVS)) === 2) caps.push(CLUSTER_PUSH_V2_CAPABILITY);
   if (lstat(join(stageDir, CLUSTER_CLOUD_P2P_FILE))) caps.push(CLUSTER_KULO_CLOUD_P2P_CAPABILITY);
+  if (lstat(join(stageDir, E.DEVICE_CONNECTIONS_FILE))) caps.push(P.DEVICE_CONNECTORS_CAPABILITY);
   assertCaps(caps);
   const c = verifyReplicaBuiltinMemoryMeta(stageDir, m.builtinMemoryMeta);
   if (!c.ok) fail(`同步快照内置记忆校验失败（${c.reason ?? "unverified"}）。`);
@@ -460,6 +462,7 @@ export function requiredSnapshotCapabilities(
   const devVer = () => inv.apnsDevicesVersion ?? inv.readApnsDevicesVersion?.() ?? (inv.filesDir === undefined ? undefined : readApnsDevicesVersion(join(inv.filesDir, APNS_DEVS)));
   if (CLUSTER_PUSH_V2_FILES.some((f) => files.has(f)) || (files.has(APNS_DEVS) && devVer() === 2)) caps.push(CLUSTER_PUSH_V2_CAPABILITY);
   if (files.has(CLUSTER_CLOUD_P2P_FILE)) caps.push(CLUSTER_KULO_CLOUD_P2P_CAPABILITY);
+  if (files.has(E.DEVICE_CONNECTIONS_FILE)) caps.push(P.DEVICE_CONNECTORS_CAPABILITY);
   return caps;
 }
 export function parseHealthClusterMeta(value: unknown): HealthMeta & { sha256: string } {

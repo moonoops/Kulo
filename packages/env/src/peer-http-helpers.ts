@@ -193,6 +193,7 @@ export function offlineDeviceView(
     return {
       id: h.nodeId, name: h.name, kind: h.role === "primary" ? "local" : "reverse-ws",
       status: self || (seen && Date.now() - seen.observedAt < 30_000) ? "online" : "offline",
+      ...(!self && seen && { lastSeenAt: seen.observedAt }),
       rootDir: self ? cfg.rootDir : "", ...(self && { info }),
       clusterRole: h.role, isPreferredPrimary: h.nodeId === cl.preferredPrimaryNodeId, warmStandbyCapable: true, ...(ds && { syncStatus: ds }),
     };

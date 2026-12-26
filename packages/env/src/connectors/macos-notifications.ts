@@ -72,7 +72,7 @@ export class MacOsNotificationSensor {
   readonly #explicitPollMs?: number;
   readonly #pollIntervalMs: number;
   #s: {
-    hubId: string; enabled: boolean; mutedApps: Set<string>; permission: ConnectorPermissionState;
+    sourceId?: string; hubId: string; enabled: boolean; mutedApps: Set<string>; permission: ConnectorPermissionState;
     lastEventAt?: number; lastError?: string; cursors: Record<string, StoredCursor>;
     inFlight: { batchId: string; streamId: string; sourceEpoch: string; cursorAfter: number } | null;
     watcher: fs.FSWatcher | null; pollTimer: NodeJS.Timeout | null; debounceTimer: NodeJS.Timeout | null;
@@ -85,7 +85,7 @@ export class MacOsNotificationSensor {
   };
 
   constructor(options: MacOsNotificationSensorOptions) {
-    this.#options = options;
+    this.#options = { ...options };
     this.#platform = options.platform ?? process.platform;
     this.#connectorsDir = path.join(options.privateDir, "connectors");
     this.#cursorFilePath = path.join(this.#connectorsDir, "cursors.json");
@@ -93,7 +93,6 @@ export class MacOsNotificationSensor {
     this.#pollIntervalMs = this.#explicitPollMs ?? 4_000;
     const parsed = trySync(() => readPrivateJson<Partial<CursorFile>>(this.#cursorFilePath, { checkPermissions: false }));
     if (parsed?.version === 1 && parsed.cursors && typeof parsed.cursors === "object") this.#s.cursors = parsed.cursors;
-    if (this.#platform === "darwin") this.#s.permission = this.#probePermissionOnly();
   }
 
   get status(): ConnectorSourceStatus {
@@ -103,6 +102,13 @@ export class MacOsNotificationSensor {
       ...(this.#s.lastEventAt !== undefined && { lastEventAt: this.#s.lastEventAt }),
       ...(this.#s.lastError && { error: this.#s.lastError }),
     };
+  }
+  setEnvId(envId: string, config: ConnectorSourceConfig): void {
+    if (this.#s.closed || !envId || envId === this.#options.envId) return;
+    this.#options.envId = envId;
+    this.#s.inFlight = null;
+    this.#s.lastEventAt = undefined;
+    this.configure(config);
   }
   setHubIdentity(hubId: string): void {
     const norm = hubId.trim();
@@ -114,7 +120,8 @@ export class MacOsNotificationSensor {
   configure(config: ConnectorSourceConfig): void {
     if (this.#s.closed || config.driverId !== "macos-notifications") return;
     const s = this.#s;
-    const wasEnabled = s.enabled;
+    const wasEnabled = s.enabled && s.sourceId === config.sourceId;
+    s.sourceId = config.sourceId;
     s.mutedApps = new Set(config.mutedApps.map((x) => x.trim()).filter(Boolean));
     s.enabled = config.enabled && this.#platform === "darwin";
     s.backoffUntil = 0;
@@ -123,11 +130,12 @@ export class MacOsNotificationSensor {
       this.#stopLoop();
       s.inFlight = null;
       s.lastError = undefined;
-      if (this.#platform === "darwin") s.permission = this.#probePermissionOnly();
+      s.permission = "unavailable";
       return this.#options.onStatus(this.status);
     }
-    if (!wasEnabled) s.inFlight = null;
+    if (!wasEnabled) { s.inFlight = null; s.permission = this.#probePermissionOnly(); }
     this.#startLoop();
+    this.#options.onStatus(this.status);
     void this.scanNow();
   }
   handleAck(ack: ConnectorBatchAck): void {
@@ -232,6 +240,7 @@ export class MacOsNotificationSensor {
     const prevErr = s.lastError;
     const dbPath = this.#dbPath();
     const cursorKey = this.#cursorKey();
+    const sourceId = s.sourceId;
     let stamp: string | null = null;
     let scan: { sourceEpoch: string; maxRecId: number; rows: NotificationRow[]; resetBaseline: boolean; gapDetected: boolean };
     try {
@@ -245,9 +254,9 @@ export class MacOsNotificationSensor {
         const schema = this.#ensureSchema(db, stat);
         const bounds = db.prepare("SELECT COALESCE(MIN(rec_id), 0) AS minId, COALESCE(MAX(rec_id), 0) AS maxId FROM record").get() as { minId?: number; maxId?: number };
         const maxRecId = Number(bounds.maxId ?? 0);
-        const sourceEpoch = `${stat.dev}:${stat.ino}:${Number(bounds.minId ?? 0)}`;
+        const sourceEpoch = (sourceId ? sourceId + ":" : "") + `${stat.dev}:${stat.ino}:${Number(bounds.minId ?? 0)}`;
         const saved = s.cursors[cursorKey];
-        if (!saved) return { sourceEpoch, maxRecId, rows: [], resetBaseline: true, gapDetected: false };
+        if (!saved || (sourceId && !saved.sourceEpoch.startsWith(sourceId + ":"))) return { sourceEpoch, maxRecId, rows: [], resetBaseline: true, gapDetected: false };
         const rotated = saved.sourceEpoch !== sourceEpoch || maxRecId < saved.lastRecId;
         const afterRecId = rotated ? Math.max(0, maxRecId - 20) : saved.lastRecId;
         if (maxRecId <= afterRecId) return { sourceEpoch, maxRecId, rows: [], resetBaseline: false, gapDetected: false };
@@ -263,9 +272,11 @@ export class MacOsNotificationSensor {
         });
         return { sourceEpoch, maxRecId, rows, resetBaseline: false, gapDetected: rotated };
       });
+      if (!s.enabled || s.closed || s.sourceId !== sourceId || cursorKey !== this.#cursorKey()) return;
       s.permission = "granted";
       s.lastError = undefined;
     } catch (err) {
+      if (!s.enabled || s.closed || s.sourceId !== sourceId || cursorKey !== this.#cursorKey()) return;
       s.lastCleanStamp = null;
       s.permission = classifyPerm(err);
       s.lastError = err instanceof Error ? err.message.slice(0, 300) : "通知库读取失败";

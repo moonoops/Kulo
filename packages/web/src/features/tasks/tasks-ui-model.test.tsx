@@ -52,12 +52,38 @@ describe("delegation progress and plain-text previews", () => {
     handoff.actions.push("steer");
     expect(tm.taskComposerState(ticket).isSendDisabled).toBeFalsy();
     expect(tm.taskComposerState(ticket).placeholder).toContain("追加要求");
-    const changes = ssr(<StagedReview ticket={ticket} device="本机" project="甲" blocked={false} />);
+    const changes = ssr(<StagedReview ticket={ticket} device="本机" blocked={false} />);
     expect(changes).toContain("查看差异");
-    expect(changes).not.toContain("应用到项目");
+    expect(changes).not.toContain("应用到原目录");
     handoff.stagedDraft = true;
     expect(ssr(<HandoffStage ticket={ticket} />)).toContain("已拒绝，草稿已保留");
-    expect(ssr(<StagedReview ticket={ticket} device="本机" project="甲" blocked={false} />)).toContain("查看差异");
+    expect(ssr(<StagedReview ticket={ticket} device="本机" blocked={false} />)).toContain("查看差异");
+  });
+  it("shows the exact device and directory and requires confirmation before writing staged changes", async () => {
+    const dom = createDomHarness();
+    await dom.setup();
+    try {
+      const ticket = recOf("T-8", "核对", "worker", 1, { projectId: "private-id", workspaceDir: "/reports/2026" });
+      const requests = dom.mockHttp({
+        "POST /api/tickets/T-8/staged-diff": {
+          digest: "reviewed", hasChanges: true, added: [], modified: ["budget.txt"], deleted: [], conflictFiles: [],
+        },
+        "POST /api/tickets/T-8/staged-apply": { cleanedUp: true },
+      });
+      await dom.mount(<StagedReview ticket={ticket} device="工作站" blocked={false} />);
+      await dom.click("查看差异");
+      await dom.click("应用到原目录");
+      const dialog = dom.q('[role="alertdialog"]');
+      expect(dialog.textContent).toContain("工作站 · /reports/2026");
+      expect(dialog.textContent).not.toMatch(/项目|private-id/);
+      expect(requests).toHaveLength(1);
+      await dom.click("确认应用", "button", dialog);
+      expect(requests[1]?.body).toEqual({ expectedRunEpoch: ticket.runEpoch, expectedDigest: "reviewed", confirm: true });
+      expect(document.body.textContent).toContain("已应用到原目录");
+    } finally {
+      await dom.cleanup();
+      dom.teardown();
+    }
   });
   it("only offers follow-ups that a worker can receive", () => {
     const handoff: P.TicketHandoffView = { stage: "running", actions: ["inspect", "stop"], runEpoch: 1,

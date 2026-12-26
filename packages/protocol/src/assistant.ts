@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { DeviceConnectorCallSchema, type DeviceConnectorCall } from "./connector-device.js";
+export * from "./connector-device.js";
 import { isRecord } from "./zod-common.js";
 
 export const CONNECTORS_CAPABILITY = "connectors-v1" as const;
@@ -13,7 +15,8 @@ export const MAX_ASSISTANT_WATCH_RULES = 32;
 export const MAX_ASSISTANT_HISTORY_HOURS = 3650 * 24;
 
 export type ConnectorDriverId = "macos-notifications" | "spark-mail" | "home-assistant" | "lark-cli";
-export type ConnectorCallRequest = {
+export type ConnectorCallRequest = SparkCallRequest | (DeviceConnectorCall & { params?: Record<string, unknown> });
+export type SparkCallRequest = {
   driverId: "spark-mail";
   action: "status" | "list_emails" | "search" | "read_thread" | "list_events" | "create_draft";
   params?: Record<string, unknown>;
@@ -25,7 +28,10 @@ export interface ConnectorSourceStatus {
   driverId: ConnectorDriverId; envId: string; envName: string; platform: string;
   enabled: boolean; permission: ConnectorPermissionState; mutedApps: string[]; lastEventAt?: number; error?: string;
 }
-export interface ConnectorSourceConfig { driverId: ConnectorDriverId; enabled: boolean; mutedApps: string[] }
+export interface ConnectorSourceConfig {
+  driverId: ConnectorDriverId; enabled: boolean; mutedApps: string[];
+  deviceIds?: string[]; deviceEpochs?: Record<string, string>; sourceId?: string;
+}
 export type AssistantMessageDirection = "incoming" | "outgoing" | "unknown";
 export interface AssistantMessageMeta {
   chatId?: string; chatType?: "p2p" | "group" | "topic"; messageId?: string; threadId?: string;
@@ -56,6 +62,7 @@ export interface AssistantMatterIdentity {
   replyToMessageId?: string; matterKey?: string; sourceVersion?: string;
 }
 export interface AssistantPendingActionBinding {
+  connectionId?: string; connectionRevision?: number;
   driverId?: ConnectorDriverId; envId?: string; accountId?: string; profile?: string;
   chatId?: string; chatName?: string; threadId?: string; replyToMessageId?: string;
   replyTargetSender?: string; replyTargetPreview?: string;
@@ -135,6 +142,7 @@ export interface LarkChannelDiagnostics {
   pendingCount?: number; coverage?: "complete" | "partial"; missingScopes?: string[]; note?: string; error?: string;
 }
 export interface LarkProfileView {
+  deviceId?: string; accountLabel?: string; connectionRevision?: number;
   name: string; appId?: string; brand?: string; userName?: string; openId?: string; ready: boolean;
   authState?: "user_ready" | "bot_only" | "keychain_or_token_error" | "cli_error";
   organizationKind?: "personal" | "enterprise" | "unknown";
@@ -185,7 +193,7 @@ const safeInt = (min: number) => z.number().refine((n) => Number.isSafeInteger(n
 const DriverIdSchema = z.enum(["macos-notifications", "spark-mail", "home-assistant", "lark-cli"]);
 const MutedAppsSchema = z.array(safeIdSchema(255)).max(256);
 
-const ConnectorSourceConfigSchema = z.object({ driverId: DriverIdSchema, enabled: z.boolean(), mutedApps: MutedAppsSchema });
+const ConnectorSourceConfigSchema = z.object({ driverId: DriverIdSchema, enabled: z.boolean(), mutedApps: MutedAppsSchema, deviceIds: z.array(safeIdSchema(160)).max(256).optional(), sourceId: safeIdSchema(80).optional() });
 const ConnectorSourceStatusSchema = z.object({
   driverId: DriverIdSchema, envId: safeIdSchema(160), envName: safeTextSchema(200), platform: safeIdSchema(40),
   enabled: z.boolean(), permission: z.enum(["granted", "full_disk_access_required", "database_missing", "unsupported_schema", "unavailable", "error"]),
@@ -215,7 +223,7 @@ export function isConnectorEventBatch(v: unknown): v is ConnectorEventBatch {
   if (!ConnectorEventBatchSchema.safeParse(v).success) return false;
   try { return new TextEncoder().encode(JSON.stringify(v)).length <= CONNECTOR_MAX_BATCH_BYTES; } catch { return false; }
 }
-export const isConnectorCallRequest = (v: unknown): v is ConnectorCallRequest => ConnectorCallRequestSchema.safeParse(v).success;
+export const isConnectorCallRequest = (v: unknown): v is ConnectorCallRequest => ConnectorCallRequestSchema.safeParse(v).success || DeviceConnectorCallSchema.safeParse(v).success;
 export const isAssistantItemAction = (v: unknown): v is AssistantItemAction =>
   v === "acknowledge" || v === "mute_app" || v === "promote_to_topic" || v === "confirm_action";
 export const isAssistantDismissTarget = (v: unknown): v is AssistantDismissTarget => AssistantDismissTargetSchema.safeParse(v).success;

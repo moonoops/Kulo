@@ -1,11 +1,13 @@
+import { randomUUID } from "node:crypto";
 import type dns from "node:dns";
 import WebSocket from "ws";
 import type {
-  HomeAssistantAnnounceConfig, HomeAssistantEntityView, HomeAssistantMigrationAdvice,
+  AssistantPendingActionBinding, HomeAssistantAnnounceConfig, HomeAssistantEntityView, HomeAssistantMigrationAdvice,
   HomeAssistantSentinelConfig, HomeAssistantSnapshot, RawConnectorEvent,
 } from "@kulo/protocol";
 import type { AssistantLedger } from "../assistant-ledger.js";
 import type { LocalConnectionVault } from "../connection-vault.js";
+import { SerialQueue } from "../core/json-store.js";
 import { KuloHttpError } from "../core/errors.js";
 import { asRecord, compact, readNonEmptyString } from "../core/validation.js";
 import { isPrivateIpAddress, isPrivateIpv4, isPrivateIpv6 } from "../net-policy.js";
@@ -55,12 +57,15 @@ export function normalizeHaAnnounceConfig(raw?: Partial<HomeAssistantAnnounceCon
 }
 
 export interface HomeAssistantPersistedConfig {
-  enabled: boolean; baseUrl?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig;
+  enabled: boolean; baseUrl?: string; bindingId?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig;
 }
 export interface HomeAssistantServiceHost {
   vault?: LocalConnectionVault; ledger?: AssistantLedger; stateDir?: string; lanAudioRelay?: HaLanAudioRelay;
   persistedConfig(): Promise<HomeAssistantPersistedConfig>;
   saveConfig(next: HomeAssistantPersistedConfig): Promise<void>;
+  rememberToken?: (token: string) => void;
+  actionBinding?: () => Promise<AssistantPendingActionBinding | undefined>;
+  onStatusChanged?: () => Promise<void>;
   redact(text: string): string;
   onAlertEvent?: (event: RawConnectorEvent) => void;
   onSituationResolved?: (situationKey: string) => void;
@@ -95,6 +100,8 @@ interface PendingWs { resolve: (v: unknown) => void; reject: (err: Error) => voi
 
 export class HomeAssistantService {
   readonly #host: HomeAssistantServiceHost;
+  readonly #configQueue = new SerialQueue();
+  #generation = 0;
   readonly #sentinel: HomeAssistantSentinel | null;
   readonly #registry: HaRegistryMetadata = { areas: new Map(), devices: new Map(), entities: new Map() };
   readonly #wsPending = new Map<number, PendingWs>();
@@ -129,9 +136,19 @@ export class HomeAssistantService {
 
   get sentinel(): HomeAssistantSentinel | null { return this.#sentinel; }
   #now() { return this.#host.now?.() ?? Date.now(); }
-  async #readToken(): Promise<string | undefined> {
-    try { return readNonEmptyString((await this.#host.vault?.get(HA_VAULT_KEY))?.token); }
-    catch { return undefined; }
+  async #readToken(cfg: HomeAssistantPersistedConfig): Promise<string | undefined> {
+    if (!cfg.baseUrl) return;
+    try {
+      const saved = await this.#host.vault?.get(HA_VAULT_KEY);
+      if (saved?.origin && saved.origin !== URL.parse(cfg.baseUrl)?.origin) return;
+      if (cfg.bindingId && saved?.bindingId !== cfg.bindingId) return;
+      return readNonEmptyString(saved?.token);
+    } catch { return undefined; }
+  }
+  async #statusChanged() {
+    if (this.#closed) return;
+    try { await this.#host.onStatusChanged?.(); }
+    catch { console.warn("[HomeAssistant] Failed to refresh connection status."); }
   }
   async #lanReq(baseUrl: URL, reqPath: string, opts: Omit<HaLanRequestOptions, "dnsLookup"> = {}) {
     const res = await directLanRequestRaw(baseUrl, reqPath, { ...opts, dnsLookup: this.#host.dnsLookup });
@@ -162,30 +179,72 @@ export class HomeAssistantService {
     this.#wsDisconnectedAt = undefined;
   }
 
+  async actionBinding() {
+    const binding = await this.#host.actionBinding?.();
+    if (!binding?.connectionId || !binding.connectionRevision || !binding.envId || !binding.sourceVersion || this.#closed) {
+      throw preDispatchError("Home Assistant 连接不可用，请检查连接后重新确认。");
+    }
+    return binding;
+  }
+  // Serialize confirmed writes with reconfiguration so an authorization for
+  // one home can never resolve to a replacement during draft validation.
+  runConfirmed(expected: AssistantPendingActionBinding, run: () => Promise<unknown>) {
+    return this.#configQueue.run(async () => {
+      const current = await this.actionBinding();
+      if (expected.driverId !== "home-assistant" || expected.connectionId !== current.connectionId ||
+          expected.connectionRevision !== current.connectionRevision || expected.envId !== current.envId ||
+          expected.sourceVersion !== current.sourceVersion) throw preDispatchError("Home Assistant 连接已变更，请重新确认。");
+      return run();
+    });
+  }
+
   async configure(input: {
     enabled?: boolean; baseUrl?: string; token?: string; clearToken?: boolean;
     sentinel?: Partial<HomeAssistantSentinelConfig>; announce?: Partial<HomeAssistantAnnounceConfig>;
   }): Promise<HomeAssistantSnapshot> {
+    return this.#configQueue.run(() => this.#configure(input));
+  }
+  async #configure(input: Parameters<HomeAssistantService["configure"]>[0]): Promise<HomeAssistantSnapshot> {
+    if (this.#closed) throw preDispatchError("Home Assistant 服务已停止。");
     const prev = await this.#host.persistedConfig();
     const nextBaseUrl = input.baseUrl === undefined
       ? prev.baseUrl
       : input.baseUrl.trim() ? validateLanHaUrl(input.baseUrl.trim()).toString().replace(/\/$/, "") : undefined;
-    if (input.clearToken) await this.#host.vault?.delete(HA_VAULT_KEY).catch(() => {});
-    else if (typeof input.token === "string" && input.token.trim()) {
-      if (!this.#host.vault) throw new Error("本地凭据库不可用，无法保存令牌。");
-      await this.#host.vault.set(HA_VAULT_KEY, { token: input.token.trim() });
+    const vault = this.#host.vault;
+    const token = input.clearToken ? undefined : input.token?.trim();
+    const changedOrigin = URL.parse(prev.baseUrl ?? "")?.origin !== URL.parse(nextBaseUrl ?? "")?.origin;
+    const changing = Boolean(input.clearToken || token);
+    if (token && !nextBaseUrl) throw new KuloHttpError(400, "ha_invalid_url", "请先填写 Home Assistant 地址。");
+    if (changing && !vault) throw new KuloHttpError(503, "connection_vault_unavailable", "本地凭据库不可用。");
+    const before = changing || changedOrigin ? await vault?.get(HA_VAULT_KEY) : undefined;
+    if (changedOrigin && before?.token && !changing) {
+      throw new KuloHttpError(409, "ha_token_required", "更换 Home Assistant 地址时，请重新输入或清除令牌。");
     }
-    const nextEnabled = typeof input.enabled === "boolean" ? input.enabled : prev.enabled;
-    await this.#host.saveConfig(compact({
-      enabled: nextEnabled, baseUrl: nextBaseUrl,
-      sentinel: input.sentinel ? normalizeHaSentinelConfig({ ...normalizeHaSentinelConfig(prev.sentinel), ...input.sentinel }) : prev.sentinel,
-      announce: input.announce ? normalizeHaAnnounceConfig({ ...normalizeHaAnnounceConfig(prev.announce), ...input.announce }) : prev.announce,
-    }));
+    // Older records contained only the token. A new credential is scoped to
+    // its origin in the vault and has a non-secret generation in AssistantDoc.
+    const bindingId = changing ? randomUUID() : prev.bindingId;
+    const nextEnabled = input.enabled ?? prev.enabled;
+    if (input.clearToken) await vault!.delete(HA_VAULT_KEY);
+    else if (token) {
+      this.#host.rememberToken?.(token);
+      await vault!.set(HA_VAULT_KEY, { token, origin: new URL(nextBaseUrl!).origin, bindingId: bindingId! });
+    }
+    try {
+      await this.#host.saveConfig(compact({
+        enabled: nextEnabled, baseUrl: nextBaseUrl, bindingId,
+        sentinel: input.sentinel ? normalizeHaSentinelConfig({ ...normalizeHaSentinelConfig(prev.sentinel), ...input.sentinel }) : prev.sentinel,
+        announce: input.announce ? normalizeHaAnnounceConfig({ ...normalizeHaAnnounceConfig(prev.announce), ...input.announce }) : prev.announce,
+      }));
+    } catch (error) {
+      if (changing) await (before ? vault!.set(HA_VAULT_KEY, before) : vault!.delete(HA_VAULT_KEY));
+      throw error;
+    }
     if (input.enabled !== undefined || input.baseUrl !== undefined || input.token !== undefined || input.clearToken === true) {
+      this.#generation++;
       this.#disconnectShadowWs();
-      this.#sync.err = undefined;
+      this.#clearState();
       if (nextEnabled && nextBaseUrl) await this.#bootActive();
-      else this.#clearState();
+      else await this.#statusChanged();
     }
     return this.status();
   }
@@ -193,17 +252,22 @@ export class HomeAssistantService {
   async #requireConnection(): Promise<{ baseUrl: URL; token: string }> {
     const cfg = await this.#host.persistedConfig();
     if (!cfg.enabled || !cfg.baseUrl) throw preDispatchError("Home Assistant 未启用或未配置地址。");
-    const token = await this.#readToken();
+    const token = await this.#readToken(cfg);
     if (!token) throw preDispatchError("缺少 Home Assistant 访问令牌。");
     try { return { baseUrl: validateLanHaUrl(cfg.baseUrl), token }; }
     catch (err) { throw preDispatchError(err instanceof Error ? err.message : "Home Assistant 地址无效。"); }
   }
 
   async syncNow(): Promise<{ entities: HomeAssistantEntityView[]; totalCount: number; filteredNoiseCount: number }> {
+    const generation = this.#generation;
     const cfg = await this.#host.persistedConfig();
-    if (!cfg.baseUrl) throw new Error("尚未配置 Home Assistant 局域网地址");
-    const token = await this.#readToken();
-    if (!token) throw new Error("尚未配置 Home Assistant 长期访问令牌");
+    if (!cfg.enabled || !cfg.baseUrl) throw new Error("尚未启用 Home Assistant 或配置局域网地址");
+    const token = await this.#readToken(cfg);
+    if (!token) {
+      if (generation === this.#generation) await this.#statusChanged();
+      throw new Error("尚未配置 Home Assistant 长期访问令牌");
+    }
+    if (generation !== this.#generation || this.#closed) throw preDispatchError("Home Assistant 连接已变更。");
     const baseUrl = validateLanHaUrl(cfg.baseUrl);
     try {
       const res = await this.#lanReq(baseUrl, "/api/states", { token, timeoutMs: 10_000 });
@@ -211,13 +275,17 @@ export class HomeAssistantService {
       const rawStates = JSON.parse(res.body) as RawHaState[];
       if (!Array.isArray(rawStates)) throw new Error("Home Assistant 状态数据格式无效");
       const curated = curateHomeAssistantEntities(rawStates, this.#registry);
-      this.#entities = new Map(curated.entities.map((item) => [item.entityId, item]));
+      if (generation !== this.#generation || this.#closed) throw preDispatchError("Home Assistant 连接已变更。");
       const mcp = await this.#lanReq(baseUrl, "/api/mcp", { token, timeoutMs: 3_000 }).then((r) => r.status !== 404, () => false);
+      if (generation !== this.#generation || this.#closed) throw preDispatchError("Home Assistant 连接已变更。");
+      this.#entities = new Map(curated.entities.map((item) => [item.entityId, item]));
       this.#sync = { total: curated.totalCount, filtered: curated.filteredNoiseCount, mcp, at: this.#now(), err: undefined };
       return curated;
     } catch (error) {
-      this.#sync.err = this.#host.redact(error instanceof Error ? error.message : "无法连接 Home Assistant");
+      if (generation === this.#generation) this.#sync.err = this.#host.redact(error instanceof Error ? error.message : "无法连接 Home Assistant");
       throw error;
+    } finally {
+      if (generation === this.#generation) await this.#statusChanged();
     }
   }
   listEntities(filter?: { domain?: string; area?: string; query?: string; includeAttributes?: boolean }) {
@@ -242,6 +310,7 @@ export class HomeAssistantService {
     domain: string; service: string; entityId?: string; serviceData?: Record<string, unknown>;
     triggerSource: "user_direct" | "user_confirmed_l2" | "external_untrusted";
   }): Promise<{ ok: boolean; states?: unknown }> {
+    const generation = this.#generation;
     const cleanData = sanitizeServiceData(input.serviceData);
     await assertSafeHaServiceCallDeep({
       domain: input.domain, service: input.service, entityId: input.entityId,
@@ -250,6 +319,7 @@ export class HomeAssistantService {
       context: { entities: this.#entities, stale: this.#entities.size > 0 ? this.isStale() : false, fetchScriptConfig: (s) => this.#fetchScriptConfig(s) },
     });
     const { baseUrl, token } = await this.#requireConnection();
+    if (this.#closed || generation !== this.#generation) throw preDispatchError("Home Assistant 连接已变更。");
     const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
     if (!/^[a-z0-9_]{1,40}$/.test(domain) || !/^[a-z0-9_]{1,64}$/.test(service)) throw preDispatchError("Home Assistant 服务名格式无效。");
     const res = await this.#lanReq(baseUrl, `/api/services/${domain}/${service}`, {
@@ -462,7 +532,7 @@ export class HomeAssistantService {
   deployLocalContainer(input: { confirmed: boolean; configDir?: string; installXiaomiHome?: boolean }) { return deployHaLocalContainer(input, this.#host.commandRunner); }
 
   async status(options: { includeMigration?: boolean } = {}): Promise<HomeAssistantSnapshot> {
-    const [cfg, token] = await Promise.all([this.#host.persistedConfig(), this.#readToken()]);
+    const cfg = await this.#host.persistedConfig(), token = await this.#readToken(cfg);
     const stale = cfg.enabled && Boolean(cfg.baseUrl) && Boolean(token) ? this.isStale() : false;
     return compact({
       enabled: cfg.enabled,
@@ -499,6 +569,7 @@ export class HomeAssistantService {
   }
 
   async #refreshRegistriesAndResync(): Promise<void> {
+    const generation = this.#generation;
     const loadMap = <T>(raw: unknown, target: Map<string, T>, key: string, build: (r: Record<string, unknown>) => T | undefined) => {
       if (!Array.isArray(raw)) return;
       target.clear();
@@ -513,6 +584,7 @@ export class HomeAssistantService {
         ["config/area_registry/list", "config/device_registry/list", "config/entity_registry/list"]
           .map((t) => this.sendWsCommand(t, {}, 8_000).catch(() => null)),
       );
+      if (generation !== this.#generation || this.#closed) return;
       loadMap(areas, this.#registry.areas, "area_id", (r) => (typeof r.name === "string" ? r.name : undefined));
       loadMap(devices, this.#registry.devices, "id", (r) => compact({
         areaId: typeof r.area_id === "string" ? r.area_id : undefined,
@@ -534,7 +606,7 @@ export class HomeAssistantService {
     if (this.#closed) return;
     const gen = ++this.#wsGen;
     void (async () => {
-      const [cfg, token] = await Promise.all([this.#host.persistedConfig(), this.#readToken()]);
+      const cfg = await this.#host.persistedConfig(), token = await this.#readToken(cfg);
       if (!cfg.enabled || !cfg.baseUrl || !token || this.#closed || gen !== this.#wsGen) return;
       let baseUrl: URL, resolved: { address: string; family: number };
       try {
@@ -631,6 +703,7 @@ export class HomeAssistantService {
   }
   async close(): Promise<void> {
     this.#closed = true;
+    this.#generation++;
     this.#disconnectShadowWs();
     await this.#sentinel?.close();
   }

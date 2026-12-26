@@ -4,7 +4,6 @@ import { hubFetch, readBoundedResponseText, type HubFetchOptions } from "../core
 import { compact } from "../core/validation.js";
 import { validateTargetUrl, type HttpUrlPolicy } from "../net-policy.js";
 
-export const REMOTE_AGENT_VAULT_PREFIX = "remote-agent:" as const;
 export const REMOTE_BRIDGE_VAULT_PREFIX = "remote-bridge:" as const;
 export const MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_REMOTE_POLL_MS = 2_500;

@@ -17,7 +17,7 @@ import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManager, type WatchedTopicCache } from "./hub-topic-manager.js";
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
 import { apiAdmissionScope, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
-import { assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
+import { assertAssistantAllowed, assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
 import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, recordOrdinaryRelay, relayAssistantForRequest } from "./scheduler-relay.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
@@ -154,13 +154,14 @@ export class HubChatPipeline {
     const cfg = ss.get();
     return workspaceRoute(st, t, ss.getAgentName(), cfg.model, cfg.externalClients, cfg.presentation.avatar, readNames);
   }
-  async #validateModel(assistant: P.TopicAssistant, workspace: boolean) {
+  async #validateModel(assistant: P.TopicAssistant, memberId?: string) {
+    assertAssistantAllowed(assistant, memberId);
     const mb = this.#isMb(assistant);
     if (!assistant.defaultModel.trim() && !(mb && assistant.mainBrain?.modelId?.trim())) {
       throw codeErr("请先选择供应商和模型，再发送消息。", "model_not_selected");
     }
     const available = await checkAssistantModel(assistant, this.#d.checkAssistantModel);
-    if (available === false || (workspace && !isAssistantAvailable(assistant, this.#d.settingsStore.get(), this.#d.envManager.listEnvs(), available))) {
+    if (available === false || (memberId && !isAssistantAvailable(assistant, this.#d.settingsStore.get(), this.#d.envManager.listEnvs(), available))) {
       fail(409, "topic_assistant_unavailable", "所选成员的模型不可用，请检查 Agent 设置。");
     }
     return mb;
@@ -369,8 +370,8 @@ export class HubChatPipeline {
       !request.revoking && !request.changing && !request.memory;
     if (selection && !continuing) {
       if (selection.recipients.length > 1 && o.voiceDelegation) fail(409, "workspace_voice_multiple", "语音委托请一次选择一位成员。");
-      for (const recipient of selection.recipients) await this.#validateModel(recipient.assistant, true);
-    } else if (!continuing) await this.#validateModel(assistant, false);
+      for (const recipient of selection.recipients) await this.#validateModel(recipient.assistant, recipient.id);
+    } else if (!continuing) await this.#validateModel(assistant);
     const td = await this.#bindTarget(c.topicId, cid, o.targetDeviceId, reqId ? reqKey(c.topicId, reqId) : undefined, projectScope, ctx);
     const replyTo = o.replyTo ? compact({ ...canonicalReply(o.replyTo)!, text: this.#red(question?.question ?? o.replyTo.text), authorName: replyAuthor?.name }) : undefined;
     const state = await this.#snap(ctx);
@@ -557,13 +558,13 @@ export class HubChatPipeline {
     const preview = d.voiceDelegation ? undefined : S.summarizeTopicPreview([{ role: "user", text: this.#red(content), createdAt: d.receivedAt }]);
     const br = this.#brain();
     const assistant = d.assistant ?? await this.#tx(tx => resolveConversationAssistant(tx, cid), ctx);
+    assertAssistantAllowed(assistant, d.workspaceAuthor?.id);
     const mb = this.#isMb(assistant);
     const { all, hasTitle, subId } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       await CAD.assertChatDraft(tx, d);
       const queued = await this.#isBusyTx(tx, cid, mb || !!d.workspaceAuthor);
-      // A steer may join a generation admitted under an older grant. Never let
-      // it certify that generation, or carry an older quoted reply across scopes.
+      // A steer cannot certify an older generation or carry a quoted reply across grants.
       if (!mb && !queued && !d.voiceDelegation && !replyTo && !d.attachmentIds.length) {
         const scope = await apiAdmissionScope(tx);
         if (scope) entry.data.apiMemoryScope = scope;
@@ -683,7 +684,7 @@ export class HubChatPipeline {
         if (!current) throw assistantConflict();
         const member = workspaceAtEffort(current, active.remainingEfforts?.[0]);
         const author = workspaceAuthor(member);
-        const mb = await this.#validateModel(member.assistant, true);
+        const mb = await this.#validateModel(member.assistant, member.id);
         const project = await chatProjectScope(tx, t, undefined, typeof source.data.projectScope === "string" ? source.data.projectScope : null);
         if ((t.targetDeviceId ?? "") !== (source.data.targetDeviceId ?? "")) throw assistantConflict();
         const cursor = active.cursor + 1;
@@ -828,15 +829,15 @@ export class HubChatPipeline {
         if (!author || !current || !t.assistant || (active && active.revision !== (t.assistantRevision ?? 0))) throw assistantConflict();
         const agent = workspaceAtEffort(current, { ...author, thinkingLevel: t.assistant.thinkingLevel });
         if (!DR.sameDeliveryValue(t.assistant, agent.assistant)) throw assistantConflict();
-        await this.#validateModel(agent.assistant, true);
-      }
+        await this.#validateModel(agent.assistant, agent.id);
+      } else assertAssistantAllowed(await resolveConversationAssistant(tx, cid));
       for (let cursor: D.Cursor | undefined; ; ) {
         const page = await tx.scanEntries({ conversationId: conv.id, order: "descending" }, 32, cursor);
         const user = page.items.find(isRealUserEntry);
         const metadata = asRecord(user?.data);
         if (user && (metadata?.assistantRevision ?? 0) !== (t.assistantRevision ?? 0)) throw assistantConflict();
         const prior = metadata?.projectScope;
-        if (prior !== undefined && prior !== current) fail(409, "project_binding_changed", "项目授权已变更，请确认后重新发送。");
+        if (prior !== undefined && prior !== current) fail(409, "project_binding_changed", "目录授权已变更，请确认后重新发送。");
         if (user || !page.next || !page.items.length) break;
         cursor = page.next;
       }

@@ -7,7 +7,7 @@ import { resolveEffectiveMainBrainPosture } from "./main-brain-posture.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
 import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
 import { findConfiguredModel, KULO_GATEWAY_PROVIDER_ID } from "./provider-connections.js";
-import { configuredModel, isValidThinkingSelection, parseMainBrainConfig, validateMainBrainConfig, VALID_THINKING_KEYS } from "./settings-roles.js";
+import { configuredModel, isValidThinkingSelection, parseMainBrainConfig, RESELECT_KULO_MODEL, validateMainBrainConfig, VALID_THINKING_KEYS } from "./settings-roles.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { isSystemSpecialist } from "./workspace-system-agents.js";
@@ -85,9 +85,15 @@ export function followedAssistant(st: Readonly<KuloDurableState>, cfg: Assistant
   return defaultModel.trim() ? compact({ defaultModel, defaultProvider, thinkingLevel }) : undefined;
 }
 
+export function retainedAssistant(scope: P.TopicCollaboration | undefined, id: string) {
+  if (id === "kulo" && scope?.kind !== "direct" && scope?.members.length === 1 && scope.members[0] === id) return scope.legacyAssistant;
+}
+
 export function defaultMemberAssistant(
-  st: Readonly<KuloDurableState>, id: string, cfg: AssistantConfig,
+  st: Readonly<KuloDurableState>, id: string, cfg: AssistantConfig, scope?: P.TopicCollaboration,
 ): P.TopicAssistant {
+  const retained = retainedAssistant(scope, id);
+  if (retained) return assistantFromModel(retained);
   let choice = id === "kulo" ? primaryAssistant(st, cfg) : st.workspaceAgents?.[id]?.assistant;
   if (isSystemSpecialist(id)) {
     if (!choice) {
@@ -140,7 +146,7 @@ export function groupEffort(
     || !scope.members.includes(id) || !group.members.includes(id)) return;
   const level = group.thinkingLevels[id];
   if (!level) return;
-  const selected = choice ?? defaultMemberAssistant(st, id, cfg);
+  const selected = choice ?? defaultMemberAssistant(st, id, cfg, scope);
   if (selected.mainBrain) return assistantEfforts(cfg, selected).some(o => o.id === level) ? level : undefined;
   if (!selected.defaultModel) return;
   const model = findConfiguredModel(cfg.model, selected.defaultProvider, selected.defaultModel);
@@ -150,7 +156,7 @@ export function groupEffort(
 export function memberSelection(
   st: Readonly<KuloDurableState>, scope: P.TopicCollaboration, id: string, cfg: AssistantConfig,
 ) {
-  const choice = defaultMemberAssistant(st, id, cfg);
+  const choice = defaultMemberAssistant(st, id, cfg, scope);
   const level = groupEffort(st, scope, id, cfg, choice);
   return { assistant: level ? withEffort(choice, level) : choice, level };
 }
@@ -240,11 +246,17 @@ export function isAssistantAvailable(assistant: P.TopicAssistant, cfg: Settings,
     && env.capabilities?.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY))));
 }
 
-export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings, available?: boolean): P.TopicAssistant {
+export function assertAssistantAllowed(assistant: P.TopicAssistant, agentId = "kulo") {
+  if (agentId === "kulo" && assistant.mainBrain && !P.isKuloMainBrainProvider(assistant.mainBrain.provider)) {
+    throw new KuloHttpError(409, "topic_assistant_unavailable", RESELECT_KULO_MODEL);
+  }
+}
+
+export function validateTopicAssistant(raw: P.TopicAssistant, cfg: Settings, available?: boolean, agentId = "kulo"): P.TopicAssistant {
   if (raw?.mainBrain) {
     const mb = parseMainBrainConfig(raw.mainBrain, { preserveStoredPosture: true });
     if (!mb?.clientId) throw new KuloHttpError(400, "invalid_topic_assistant", "请选择要使用的 AI 和设备。");
-    validateMainBrainConfig(mb, cfg.externalClients);
+    validateMainBrainConfig(mb, cfg.externalClients, agentId);
     const global = cfg.model.mainBrain;
     const defaultPosture = resolveEffectiveMainBrainPosture(P.parseMainBrainProviderId(mb.provider)!);
     const configured = global?.provider === mb.provider && (!global.clientId || global.clientId === mb.clientId) ? global : undefined;

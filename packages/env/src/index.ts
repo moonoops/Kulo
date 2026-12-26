@@ -16,7 +16,7 @@ export {
   verifyAndDecryptClusterEnvelope,
 } from "./cluster-security.js";
 export { collectDeviceSystemInfo } from "./device-info.js";
-export { collectDevicePublicIps } from "./device-network.js";
+export { classifyDirectEnvSocket, collectDevicePublicIps } from "./device-network.js";
 export {
   DeviceRoleTransitions, type PreparedDeviceRoleChange,
   waitForPeerReady,
@@ -107,8 +107,10 @@ export {
 } from "./skill-projector.js";
 export {
   buildCoreStateProtectedPaths, buildSafeMcpDiscoveryEnv,
-  KULO_CORE_STATE_SENSITIVE_NAMES,
+  DEVICE_CONNECTIONS_FILE, KULO_CORE_STATE_SENSITIVE_NAMES,
 } from "./trusted-execution.js";
 export {
   createKuloCodingTools, createKuloShellTool, normalizeShellOutput, takeShellCapture, type ShellCapture,
 } from "./shell-output.js";
+
+export { BEFORE_DISPATCH, NATIVE_ERRORS, NativeApplicationFailure, executeNative, isNativeWrite, probeNative } from "./connectors/native-applications.js";

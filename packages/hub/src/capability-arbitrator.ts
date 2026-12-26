@@ -113,8 +113,8 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
   if (effectiveNativeWebSearch) suppress("kulo_web", "native_web_search");
   else enable("kulo_web");
 
-  if (isMain || input.promptCapabilities?.image === false) enable("kulo_present");
-  else suppress("kulo_present", "worker_with_vision");
+  if (isMain) enable("kulo_present");
+  else suppress("kulo_present", "main_only");
 
   if (input.httpMcp === false) {
     for (const tool of enabled) suppress(tool, "http_mcp_unavailable");

@@ -429,7 +429,7 @@ describe("Apple Health profile, Xunji training, imports, and M10 modals", () => 
     const dirty: Array<() => ReactNode> = [
       () => CredentialConfigModal({ open: true, mode: "create", initialKind: "ssh", connected: true, available: true, onSaved: noop, onClose: noop }),
       () => HomeAssistantConfigModal({ open: true, snapshot: { enabled: true, connected: false, hasToken: false, curatedEntities: 0 }, connected: true, localHost: true, onClose: noop }),
-      () => AddAppModal({ open: true, applications: [], presets: [], existingConnections: [], connected: true, vaultAvailable: true, localHost: true, onSelectApplication: noop, onSavedMcp: noop, onStartOAuth: noop, onClose: noop }),
+      () => AddAppModal({ open: true, applications: [], presets: [], existingConnections: [], connected: true, vaultAvailable: true, localHost: true, onSavedMcp: noop, onStartOAuth: noop, onClose: noop }),
       () => ComposioConfigModal({ open: true, connected: true, vaultAvailable: true, onSaved: noop, onClose: noop }),
     ];
     const trees = dirty.map(renderOne);

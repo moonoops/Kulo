@@ -29,7 +29,7 @@ function parseUrl(raw: string): URL | undefined {
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
 const isNonShareableV4 = (a: number, b: number) => a === 0 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 198 && (b === 18 || b === 19));
 
-function normalizeIp(raw: string): string | undefined {
+export function normalizeIp(raw: string): string | undefined {
   if (typeof raw !== "string" || raw.length > 256) return;
   if (IPV4.test(raw)) return raw.split(".").every((p) => Number(p) <= 255 && String(Number(p)) === p) ? raw : undefined;
   const literal = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
@@ -137,12 +137,15 @@ export function isPeerConnectionEndpoint(value: unknown): value is PeerConnectio
 // --- Devices & Interconnection ---
 
 const safeInfoStr = z.string().max(256).regex(/^[^\x00-\x1f]*$/);
+const formFactor = z.enum(["laptop", "desktop", "mini", "server", "phone", "tablet"]);
+const displayInfo = safeInfoStr.min(1).regex(/^[^\p{Cc}\p{Bidi_Control}\u2028\u2029]+$/u);
 const DeviceSystemInfoSchema = z.object({
   hostname: safeInfoStr, platform: safeInfoStr, arch: safeInfoStr, release: safeInfoStr, cpu: safeInfoStr,
   memoryBytes: z.number().refine((n) => Number.isSafeInteger(n) && n >= 0),
   ips: z.array(z.string().max(100).regex(/^[^\x00-\x20]*$/)).max(128), model: safeInfoStr.optional(),
+  osVersion: displayInfo.optional(), formFactor: formFactor.optional(),
 });
-export interface DeviceSystemInfo { hostname: string; platform: string; arch: string; release: string; cpu: string; memoryBytes: number; ips: string[]; model?: string }
+export type DeviceSystemInfo = z.infer<typeof DeviceSystemInfoSchema>;
 export const isDeviceSystemInfo = (value: unknown): value is DeviceSystemInfo => DeviceSystemInfoSchema.safeParse(value).success;
 
 export type MobileDevicePlatform = "android" | "ios" | "watchos";
@@ -157,9 +160,15 @@ export const hasAndroidNativeCapability = (d: { executionKind?: string; platform
 export const canTargetEnvForExecution = (d: { executionKind?: string; platform?: string; capabilities?: readonly string[] } | undefined): boolean =>
   Boolean(d && !isWatchOsPlatform(d.platform) && (d.executionKind !== "native-device" || hasAndroidNativeCapability(d)));
 
-export interface InterconnectedDevice {
+/** Observed on the live transport. Never populated from the list of advertised endpoints. */
+export interface DeviceTransport {
+  transportRoute?: ConnectionRoute; relayNodeId?: string; p2pPath?: "direct" | "turn";
+}
+export interface InterconnectedDevice extends DeviceTransport {
   id: string; name: string; kind: "local" | "reverse-ws" | "ssh"; deviceKind?: DeviceClientKind;
   readonly companionDeviceId?: string; readonly connectionMode?: DeviceConnectionMode;
+  /** A confirmed transfer through the bound companion, distinct from companion reachability. */
+  viaCompanion?: boolean;
   status: "pending" | "online" | "offline"; rootDir: string; info?: DeviceSystemInfo;
   lastSeenAt?: number; error?: string; sshConnectionId?: string; sshConfigHost?: string; clusterRole?: ClusterRole;
   isPreferredPrimary?: boolean; warmStandbyCapable?: boolean; syncStatus?: ClusterSyncStatus;
@@ -240,7 +249,7 @@ async function install() {
   const url = new URL(hub);
   if (url.protocol !== 'https:' || url.origin !== hub || !/^[a-f0-9]{64}$/.test(pin) || !/^[A-Za-z0-9_-]{24,200}$/.test(invite || '')) throw new Error('Invalid pinned invitation.');
   const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 19)) throw new Error('Kulo requires Node.js 22.19 or newer.');
+  if (major < 22 || (major === 22 && minor < 24)) throw new Error('Kulo requires Node.js 22.24 or newer.');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   async function download(resource, file) {
     const signal = AbortSignal.timeout(60000);
@@ -292,7 +301,7 @@ export function formatDeviceInstallerInstructions({ hubUrl, inviteToken, spkiSHA
     command = `KULO_PEER_HUB_URL=${quote(hubUrl)} KULO_PEER_SPKI=${quote(spkiSHA256)} KULO_PEER_INVITE=${quote(inviteToken)} node -e ${quote(PINNED_PEER_BOOTSTRAP)}`;
     windowsCommand = `& { $KULO_PEER_HUB_URL=${ps(hubUrl)}; $KULO_PEER_SPKI=${ps(spkiSHA256)}; $KULO_PEER_INVITE=${ps(inviteToken)}; $KULO_PEER_INVITE | node -e ${ps(PINNED_PEER_BOOTSTRAP)} -- $KULO_PEER_HUB_URL $KULO_PEER_SPKI }`;
   }
-  return { command, windowsCommand, agentInstructions: `请将这台设备接入现有 Kulo 主脑 ${hubUrl}。确保 Node.js 22.19 或更新版本和 npm 可用，按系统运行下面的接入命令，验证设备在线，并打开安装程序输出的本机 Kulo 地址，确认能看到主脑的对话和任务。以后运行安装生成的 kulo 命令，默认连接这个主脑。\n\nmacOS / Linux：\n${command}\n\nWindows PowerShell：\n${windowsCommand}\n\n配对命令在十分钟内有效且只能使用一次。` };
+  return { command, windowsCommand, agentInstructions: `请将这台设备接入现有 Kulo 主脑 ${hubUrl}。确保 Node.js 22.24 或更新版本和 npm 可用，按系统运行下面的接入命令，验证设备在线，并打开安装程序输出的本机 Kulo 地址，确认能看到主脑的对话和任务。以后运行安装生成的 kulo 命令，默认连接这个主脑。\n\nmacOS / Linux：\n${command}\n\nWindows PowerShell：\n${windowsCommand}\n\n配对命令在十分钟内有效且只能使用一次。` };
 }
 
 function unquoteShellArg(raw: string): { value: string; innerOffset: number; innerLength: number } {
@@ -424,8 +433,14 @@ export interface MobilePublicProfile extends MobileInvitationOptions {
   endpointRevision?: number; cluster?: { epoch: number; primaryNodeId: string; preferredPrimaryNodeId: string }; clusterHubs?: MobileClusterHubInfo[]; cloudP2PPolicy?: CloudP2pPolicy;
 }
 export interface MobilePairingProfile extends MobilePublicProfile { clientToken: string; envToken: string }
-export interface MobileWatchLinkState { watchDeviceId: string; reachable: boolean; paired?: boolean; appInstalled?: boolean; updatedAt?: number }
+const watchInfo = z.strictObject({ model: displayInfo.optional(), release: displayInfo.optional() });
+export type WatchDeviceInfo = z.infer<typeof watchInfo>;
+export interface MobileWatchLinkState {
+  watchDeviceId: string; reachable: boolean; paired?: boolean; appInstalled?: boolean; updatedAt?: number;
+  relayActive?: boolean; deviceInfo?: WatchDeviceInfo;
+}
 export interface MobilePresenceReport {
+  deviceInfo?: WatchDeviceInfo;
   presence?: "foreground" | "background"; visibleTopicId?: string | null; transportRoute?: ConnectionRoute; detachedDirect?: boolean;
   companionLink?: { phoneReachable: boolean }; watchLinkState?: MobileWatchLinkState; topicReadAt?: Record<string, number>;
 }
@@ -434,8 +449,12 @@ export interface MobilePresenceResponse { ok: true; topicReadAt: Record<string, 
 export const MOBILE_TOPIC_READ_LIMIT = 500;
 const topicId = z.string().min(1).max(256).regex(/^[^\x00-\x20\x7f/\\]+$/u);
 export const MobilePresenceReportSchema = z.strictObject({
+  deviceInfo: watchInfo.optional(),
   presence: z.enum(["foreground", "background"]).optional(), visibleTopicId: topicId.nullish(), detachedDirect: z.boolean().optional(),
   transportRoute: z.custom<ConnectionRoute>(isConnectionRoute).optional(), companionLink: z.strictObject({ phoneReachable: z.boolean() }).optional(),
-  watchLinkState: z.strictObject({ watchDeviceId: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/u), reachable: z.boolean(), paired: z.boolean().optional(), appInstalled: z.boolean().optional(), updatedAt: count.optional() }).optional(),
+  watchLinkState: z.strictObject({
+    watchDeviceId: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/u), reachable: z.boolean(), paired: z.boolean().optional(),
+    appInstalled: z.boolean().optional(), updatedAt: count.optional(), relayActive: z.boolean().optional(), deviceInfo: watchInfo.optional(),
+  }).optional(),
   topicReadAt: z.record(topicId, z.number().int().positive()).refine((c) => Object.keys(c).length <= MOBILE_TOPIC_READ_LIMIT).optional(),
 }).refine((r) => !(r.detachedDirect && r.companionLink?.phoneReachable)) satisfies z.ZodType<MobilePresenceReport>;

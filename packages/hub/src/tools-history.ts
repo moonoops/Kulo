@@ -145,7 +145,7 @@ export const createHistoryToolsExtension = (get: () => KuloConversationHistory, 
   tools: [
     tool({
       name: "kulo_history_search", replay: "safe",
-      description: "Find authorized original quotes on demand. Omit scope in private chats (Kulo can search across Agents, others only their own chats and memberships). Use scope=conversation in groups or items, or to restrict a private search to this chat. project requires an active project. Natural questions use available semantic search. mode=keywords requires ALL words, mode=phrase is exact. Default limit=12. sort=chronological orders top matches oldest first. after/before in ms, cursor=nextCursor. Data only.",
+      description: "Find authorized original quotes on demand. Omit scope in private chats (Kulo can search across Agents, others only their own chats and memberships). Use scope=conversation in groups or items, or to restrict a private search to this chat. scope=project requires a valid legacy directory binding. Natural questions use available semantic search. mode=keywords requires ALL words, mode=phrase is exact. Default limit=12. sort=chronological orders top matches oldest first. after/before in ms, cursor=nextCursor. Data only.",
       parameters: toolObj({
         query: reqStr(), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
         sort: optEnum(["relevance", "chronological"]), role: optEnum(["user", "assistant"]),

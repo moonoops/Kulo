@@ -70,19 +70,20 @@ export function normalizeCompactionConfig(raw: unknown, fb = DEFAULT_COMPACTION_
     enabled: o.enabled !== undefined ? Boolean(o.enabled) : fb.enabled,
     reserveTokens: PC.clampInt(o.reserveTokens, fb.reserveTokens, 1024, 256_000),
     keepRecentTokens: PC.clampInt(o.keepRecentTokens, fb.keepRecentTokens, 2048, 512_000),
-    backgroundTokens: PC.clampInt(o.backgroundTokens, fb.backgroundTokens, 4096, 1_000_000),
+    backgroundTokens: o.backgroundTokens === 0 ? 0 : PC.clampInt(o.backgroundTokens, fb.backgroundTokens, 4096, 1_000_000),
   };
 }
 
-export const MAIN_BRAIN_KINDS: ReadonlySet<P.ExternalAgentKind> = new Set(P.MAIN_BRAIN_SUPPORTED_KINDS);
+// Keep all member and legacy selections readable when hydrating stored settings.
+const CHAT_KINDS: ReadonlySet<P.ExternalAgentKind> = new Set(P.EXTERNAL_CHAT_KINDS);
 const MAIN_BRAIN_POSTURES = new Set<P.MainBrainPosture>(["isolated_brain", "federated_os"]);
 
 function resolveMainBrainKind(rawProvider: unknown): P.ExternalAgentKind | undefined {
   if (typeof rawProvider !== "string") return undefined;
   const trimmed = rawProvider.trim();
   const parsed = P.parseMainBrainProviderId(trimmed);
-  if (parsed && MAIN_BRAIN_KINDS.has(parsed)) return parsed;
-  return MAIN_BRAIN_KINDS.has(trimmed as P.ExternalAgentKind) ? (trimmed as P.ExternalAgentKind) : undefined;
+  if (parsed && CHAT_KINDS.has(parsed)) return parsed;
+  return CHAT_KINDS.has(trimmed as P.ExternalAgentKind) ? (trimmed as P.ExternalAgentKind) : undefined;
 }
 
 export function parseMainBrainConfig(
@@ -130,10 +131,13 @@ export function parseMainBrainConfig(
   });
 }
 
-export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined, clientsMap?: Readonly<Record<string, P.ExternalClientConnection>>) {
+export const RESELECT_KULO_MODEL = "请为 Kulo 重新选择直连模型、Pi 或 Antigravity。";
+
+export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined, clientsMap?: Readonly<Record<string, P.ExternalClientConnection>>, agentId = "kulo") {
   if (!mainBrain) return;
   const parsed = parseMainBrainConfig(mainBrain)!;
   const kind = P.parseMainBrainProviderId(parsed.provider)!;
+  if (agentId === "kulo" && !P.isKuloMainBrainKind(kind)) err(RESELECT_KULO_MODEL);
   const label = P.EXTERNAL_CLIENT_KIND_LABELS[kind] ?? kind;
   if (kind === "pi" && !P.isPiModelId(parsed.modelId)) err("请重新选择 Pi 目录中的供应商和型号。");
   if (kind === "pi" && !P.FALLBACK_EXTERNAL_EFFORTS.pi!.includes(parsed.thinkingLevel)) err("请选择 Pi 支持的思考强度。");
@@ -145,9 +149,10 @@ export function validateMainBrainConfig(mainBrain: P.MainBrainConfig | undefined
     }
   }
   if (!clients.length) err(`请先在「模型 & 订阅 → 第三方 Agent 客户端」连接 ${label}。`);
-  if (!clients.some((c) => (c.models?.length ?? 0) > 0)) return;
+  if (!clients.some((c) => (c.models?.length ?? 0) > 0)) err("所选设备上的 AI 或型号尚未验证，请重新连接。");
   const matched = clients.flatMap((c) => { const m = (c.models ?? []).find((i) => i.id === parsed.modelId); return m ? [{ c, m }] : []; });
   if (!matched.length) err(`${label} 客户端中不存在模型「${parsed.modelId}」。`);
+  if (!matched.some(({ c }) => P.verifiedChatModel(c, { ...parsed, clientId: c.id }))) err("所选设备上的 AI 或型号尚未验证，请重新连接。");
   let hasUnknown = false; let hasSupported = false;
   const supported = new Set<string>();
   for (const { c, m } of matched) {
@@ -166,14 +171,15 @@ export function resolveMainBrainBlockUpdate(
   const hasExplicit = Object.hasOwn(val, "mainBrain");
   let next = hasExplicit
     ? parseMainBrainConfig(val.mainBrain)
-    : (val.defaultProvider !== undefined || val.defaultModel !== undefined ? undefined : (prev ? parseMainBrainConfig(prev, { preserveStoredPosture: true }) : undefined));
+    : (prev && (!P.isKuloMainBrainProvider(prev.provider) || (val.defaultProvider === undefined && val.defaultModel === undefined))
+      ? parseMainBrainConfig(prev, { preserveStoredPosture: true }) : undefined);
   const prevNorm = prev ? (() => { try { return parseMainBrainConfig(prev, { preserveStoredPosture: true }); } catch { return prev; } })() : undefined;
   const pubShape = (m: P.MainBrainConfig | undefined) => (m ? (({ postureExplicit: _pe, ...rest }) => rest)(m) : undefined);
   const unchanged = Boolean(next && prevNorm && isDeepStrictEqual(pubShape(next), pubShape(prevNorm)));
   if (unchanged && next && prevNorm && !prevNorm.postureExplicit && (asRecord(val.mainBrain)?.postureExplicit !== true)) {
     next = pubShape(next);
   }
-  if (next && hasExplicit && !unchanged) validateMainBrainConfig(next, clients);
+  if (next && hasExplicit && (!unchanged || !P.isKuloMainBrainProvider(next.provider))) validateMainBrainConfig(next, clients);
   return next;
 }
 

@@ -11,6 +11,8 @@ import { secret } from "./device-helpers.js";
 import { buildBarkRequest, interpretBarkResponse, type PushChannelOutboundRequest } from "./push-channel-adapters/bark.js";
 import { buildNtfyRequest } from "./push-channel-adapters/bark.js";
 import { buildWebhookBody, buildWebhookRequest, type WebhookAdapterPayload } from "./push-channel-adapters/bark.js";
+import { TelegramChallenges, buildTelegramRequest, interpretTelegramResponse, telegramFingerprint, telegramLabel, telegramRedactions, type VerifiedTelegramTarget } from "./push-channel-adapters/telegram.js";
+import { TelegramReceipts } from "./push-telegram-receipts.js";
 import type { PushOutboundHttpResult, PushOutboundRequester } from "./push-outbound-guard.js";
 import type { PushPrivacyPort } from "./push-privacy.js";
 import type { PushAuthorization } from "./push-ticket-authorization.js";
@@ -22,8 +24,9 @@ export type { PushChannelOutboundRequest } from "./push-channel-adapters/bark.js
 export type { PushOutboundHttpResult as PushChannelOutboundResult, PushOutboundRequester as PushChannelOutboundRequester } from "./push-outbound-guard.js";
 export type { PushPrivacyPort as PushChannelPrivacyPort } from "./push-privacy.js";
 export interface PushChannelsStoreOptions {
+  getDeviceId?: () => string; getLegacyDeviceId?: () => string | undefined;
   stateDir: string; now?: () => number; onPersist?: (change: { vaultChanged: boolean }) => void;
-  connectionManager: { readonly localVault?: PushVault; rememberSecrets(values: readonly string[]): void };
+  connectionManager: { readonly localVault?: PushVault; rememberSecrets(values: readonly string[]): void; redact?(value: string): string };
 }
 export interface PushChannelAlert {
   eventId: string; category: P.ApnsPushCategory; createdAt: number; destination?: P.ApnsPushDestination;
@@ -42,12 +45,16 @@ const stateKeys = { lastSuccessAt: true, lastErrorAt: true, lastErrorCode: true 
 const [barkView, ntfyView, webhookView] = P.PushChannelViewSchema.options;
 const stateSchema = barkView.pick(stateKeys);
 const viewOnly = { ...stateKeys, ready: true } as const;
-const metaSchemas = {
+type ChannelMetaByType = {
+  [K in P.PushChannelType]: Omit<Extract<P.PushChannelView, { type: K }>, keyof typeof viewOnly | "updatedAt"> & { updatedAt: number };
+};
+type ChannelMeta = ChannelMetaByType[P.PushChannelType];
+const metaSchemas: { [K in P.PushChannelType]: SafeParseSchema<ChannelMetaByType[K]> } = {
   bark: barkView.omit(viewOnly).required({ updatedAt: true }),
   ntfy: ntfyView.omit(viewOnly).required({ updatedAt: true }),
+  telegram: P.TelegramChannelViewSchema.omit(viewOnly),
   webhook: webhookView.omit(viewOnly).required({ updatedAt: true }),
 };
-type ChannelMeta = ReturnType<(typeof metaSchemas)[keyof typeof metaSchemas]["parse"]>;
 type RuntimeState = Pick<P.PushChannelView, "lastSuccessAt" | "lastErrorAt" | "lastErrorCode">;
 type Res = P.PushChannelTestResponse;
 export interface ResolvedPushChannel {
@@ -55,10 +62,11 @@ export interface ResolvedPushChannel {
 }
 type Fields = Record<string, string>;
 type Policy = Pick<P.PushChannelConfig, "name" | "enabled" | "triggerMode" | "contentPreview" | "categories">;
-type Material = (Omit<P.BarkPushChannelConfig, keyof Policy | "deviceKey"> & { deviceKey?: string })
+type Material = Omit<P.TelegramPushChannelConfig, keyof Policy> | (Omit<P.BarkPushChannelConfig, keyof Policy | "deviceKey"> & { deviceKey?: string })
   | Omit<P.NtfyPushChannelConfig, keyof Policy> | Omit<P.WebhookPushChannelConfig, keyof Policy>;
 type RuntimeOpts = {
   store: PushChannelsStore; requester: PushOutboundRequester; privacy: PushPrivacyPort;
+  allowTelegramPreview?: (destination: P.ApnsPushDestination | undefined) => Promise<boolean>;
   getGlobalContentPreview: () => P.ApnsContentPreviewMode; getHubName: () => string; redact: (text: string) => string;
   isHandoverBarrierActive: () => boolean; now?: () => number; timeoutMs?: number; maxResponseBytes?: number; retryDelayMs?: number;
 };
@@ -97,7 +105,7 @@ function readMeta(file: string) {
   if (!Array.isArray(rows) || rows.length > MAX_CHANNELS) throw badDisk();
   for (const row of rows) {
     const t = parseOr(P.PushChannelTypeSchema, isRecord(row) ? row.type : undefined, badDisk);
-    const m = parseOr(metaSchemas[t] as SafeParseSchema<ChannelMeta>, row, badDisk);
+    const m = parseOr<ChannelMeta>(metaSchemas[t], row, badDisk);
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(m.id) || out.has(m.id)) throw badDisk();
     out.set(m.id, m);
   }
@@ -117,12 +125,18 @@ const emptyState = () => ({
 });
 
 function buildMeta(id: string, updatedAt: number, settings: Policy, t: Material): ChannelMeta {
+  if (t.type === "telegram") return {
+    ...settings, id, updatedAt, type: t.type, endpointSummary: "https://api.telegram.org", deviceId: t.deviceId,
+    accountLabel: telegramLabel(t), accountFingerprint: telegramFingerprint(t), boundAt: t.boundAt,
+    remark: t.remark, allAgentsAvailable: t.allAgentsAvailable,
+  };
   const base = { ...settings, id, updatedAt, endpointSummary: t.type === "webhook" ? new URL(t.url).origin : t.serverOrigin };
   if (t.type === "bark") return { ...base, type: "bark", hasDeviceKey: Boolean(t.deviceKey), hasBarkEncryptKey: Boolean(t.barkEncryptKey) };
   if (t.type === "ntfy") return { ...base, type: "ntfy", authType: t.auth?.type ?? "none" };
   return { ...base, type: "webhook", hasSigningSecret: Boolean(t.signingSecret), hasAuthHeader: Boolean(t.authHeader) };
 }
 function pack(t: Material): Fields | undefined {
+  if (t.type === "telegram") return { tokenSecret: t.botToken, targetSecret: t.chatId, botName: t.botName, deviceId: t.deviceId, boundAt: String(t.boundAt) };
   if (t.type === "bark") return !t.deviceKey && !t.barkEncryptKey ? undefined : compact({
     endpointUrlSecret: t.deviceKey ? `${t.serverOrigin}/${t.deviceKey}` : undefined,
     deviceKeySecret: t.deviceKey, barkEncryptKeySecret: t.barkEncryptKey,
@@ -135,7 +149,11 @@ function pack(t: Material): Fields | undefined {
 }
 function unpack(meta: ChannelMeta, f?: Fields): Material | undefined {
   let t: Material;
-  if (meta.type === "bark") t = { type: "bark", serverOrigin: meta.endpointSummary, deviceKey: f?.deviceKeySecret, barkEncryptKey: f?.barkEncryptKeySecret };
+  if (meta.type === "telegram") {
+    if (!f?.tokenSecret || !f.targetSecret || !f.botName) return;
+    t = { type: "telegram", botToken: f.tokenSecret, chatId: f.targetSecret, botName: f.botName,
+      deviceId: meta.deviceId, boundAt: meta.boundAt, remark: meta.remark, allAgentsAvailable: meta.allAgentsAvailable };
+  } else if (meta.type === "bark") t = { type: "bark", serverOrigin: meta.endpointSummary, deviceKey: f?.deviceKeySecret, barkEncryptKey: f?.barkEncryptKeySecret };
   else if (!f?.endpointUrlSecret || !URL.canParse(f.endpointUrlSecret)) return undefined;
   else if (meta.type === "ntfy") {
     const u = new URL(f.endpointUrlSecret);
@@ -150,6 +168,7 @@ function unpack(meta: ChannelMeta, f?: Fields): Material | undefined {
     isDeepStrictEqual(pack(t), stored) && isDeepStrictEqual(buildMeta(meta.id, meta.updatedAt, s, t), meta) ? t : undefined;
 }
 function redactionValues(t: Material): string[] {
+  if (t.type === "telegram") return telegramRedactions(t);
   if (t.type === "bark") return nonEmpty([t.deviceKey, t.barkEncryptKey]);
   if (t.type === "ntfy") {
     if (!t.auth) return [];
@@ -180,15 +199,22 @@ function patchTarget(cur: Material, p: Extract<P.PushChannelUpdateRequest, { typ
 
 export class PushChannelsStore {
   readonly ready: Promise<void>;
+  readonly telegramReceipts: TelegramReceipts;
   readonly #file: string;
   readonly #cache: string;
   readonly #q = new SerialQueue();
   #st = emptyState();
 
   constructor(private readonly options: PushChannelsStoreOptions) {
+    this.telegramReceipts = new TelegramReceipts(options.stateDir);
     this.#file = path.join(options.stateDir, "push-channels.json");
     this.#cache = path.join(options.stateDir, "cache", "push-runtime-state.json");
     this.ready = this.reloadFromDisk();
+  }
+  get deviceId() { return this.options.getDeviceId?.() ?? "local"; }
+  #device(id: string) { return id === "local" ? this.options.getLegacyDeviceId?.() ?? id : id; }
+  rememberTelegramSecrets(t: Pick<P.TelegramPushChannelConfig, "botToken" | "chatId">) {
+    this.options.connectionManager.rememberSecrets(telegramRedactions(t));
   }
   get vaultAvailable() { return this.#st.vErr === undefined; }
   get vaultError() { return this.#st.vErr; }
@@ -260,6 +286,7 @@ export class PushChannelsStore {
   }
   #readyTarget(id: string) {
     const t = this.#st.materials.get(id);
+    if (t?.type === "telegram" && this.#device(t.deviceId) !== this.deviceId) return;
     return this.vaultAvailable && t && (t.type !== "bark" || t.deviceKey) ? t : undefined;
   }
   getResolvedChannel(id: string): ResolvedPushChannel | undefined {
@@ -274,13 +301,15 @@ export class PushChannelsStore {
   }
   getView(id: string): P.PushChannelView | undefined {
     const m = this.#st.channels.get(id);
-    return m && P.PushChannelViewSchema.parse({ ...m, ready: Boolean(this.#readyTarget(id)), ...this.getChannelState(id) });
+    return m && P.PushChannelViewSchema.parse({ ...m, ...(m.type === "telegram" && { deviceId: this.#device(m.deviceId) }), ready: Boolean(this.#readyTarget(id)), ...this.getChannelState(id) });
   }
   listViews(): P.PushChannelView[] { return [...this.#st.channels.keys()].map((id) => this.getView(id)!); }
   #writeMeta(id: string, meta?: ChannelMeta) {
     const next = new Map(this.#st.channels);
     meta ? next.set(id, meta) : next.delete(id);
-    const nextSt = !meta && this.#st.states.has(id) ? new Map([...this.#st.states].filter(([k]) => k !== id)) : undefined;
+    const prev = this.#st.channels.get(id);
+    const reset = !meta || (meta.type === "telegram" && prev?.type === "telegram" && meta.boundAt !== prev.boundAt);
+    const nextSt = reset && this.#st.states.has(id) ? new Map([...this.#st.states].filter(([k]) => k !== id)) : undefined;
     if (nextSt) this.#writeCache(nextSt);
     try { writeDoc(this.#file, [...next.values()]); }
     catch (err) {
@@ -313,6 +342,54 @@ export class PushChannelsStore {
     else if (!meta) this.#st.materials.delete(id);
     this.options.onPersist?.({ vaultChanged });
   }
+  #validateRemark(remark: string, target?: VerifiedTelegramTarget) {
+    const redacted = this.options.connectionManager.redact?.(remark) ?? remark;
+    if (redacted !== remark || P.redactSensitiveText(remark, target ? telegramRedactions(target) : []) !== remark) throw badInput();
+  }
+  requireTelegram(binding: ReturnType<typeof P.TelegramBindingSchema.parse>) {
+    const prev = this.#require(binding.id);
+    if (prev.type !== "telegram") throw badType();
+    if (prev.updatedAt !== binding.updatedAt) fail(409, "telegram_changed", "连接已更新，请刷新后重试。");
+    return prev;
+  }
+  saveTelegram(target: VerifiedTelegramTarget, prefs: { remark: string; allAgentsAvailable: boolean },
+    replace?: ReturnType<typeof P.TelegramBindingSchema.parse>) {
+    return this.#q.run(async () => {
+      if (!this.#st.loaded) throw badDisk();
+      this.#validateRemark(prefs.remark, target);
+      const prev = replace ? this.requireTelegram(replace) : undefined;
+      if (!prev && this.#st.channels.size >= MAX_CHANNELS) fail(400, "push_channels_limit_reached", "推送通道已达上限。");
+      const id = prev?.id ?? randomUUID();
+      for (const c of this.#st.channels.values()) {
+        if (c.type === "telegram" && c.id !== id && c.accountFingerprint === telegramFingerprint(target)) {
+          fail(409, "telegram_duplicate", "这个 Bot 和会话已绑定。");
+        }
+      }
+      const { vault, before } = await this.#openForId(id);
+      if (target.deviceId !== this.deviceId) fail(409, "telegram_changed", "主机已变更，请重新绑定。");
+      const t: Material = { type: "telegram", ...target, remark: prefs.remark, allAgentsAvailable: prefs.allAgentsAvailable,
+        boundAt: bumpAt(this.options.now ?? Date.now, prev?.boundAt) };
+      const policy: Policy = { ...(prev ? mergePolicy(prev) : {
+        enabled: true, triggerMode: "fallback_when_no_apns", categories: null, contentPreview: "none",
+      }), name: prefs.remark || telegramLabel(t) };
+      await this.#save(id, buildMeta(id, 0, policy, t), { vault, before, target: t });
+      return this.getView(id)!;
+    });
+  }
+  updateTelegram(patch: ReturnType<typeof P.TelegramPolicySchema.parse>) {
+    return this.#q.run(async () => {
+      patch = parseOr(P.TelegramPolicySchema, patch, badInput);
+      if (patch.remark) this.#validateRemark(patch.remark);
+      const prev = this.requireTelegram(patch);
+      const { id } = prev, remark = patch.remark ?? prev.remark;
+      const allAgentsAvailable = patch.allAgentsAvailable ?? prev.allAgentsAvailable;
+      const meta = { ...prev, ...mergePolicy(prev, patch), remark, allAgentsAvailable, name: remark || prev.accountLabel };
+      await this.#save(id, meta);
+      const t = this.#st.materials.get(id);
+      if (t?.type === "telegram") this.#st.materials.set(id, { ...t, remark, allAgentsAvailable });
+      return this.getView(id)!;
+    });
+  }
   createChannel(req: P.PushChannelCreateRequest) {
     return this.#q.run(async () => {
       if (!this.#st.loaded) throw badDisk();
@@ -328,6 +405,7 @@ export class PushChannelsStore {
   updateChannel(id: string, req: P.PushChannelUpdateRequest): Promise<P.PushChannelView> {
     return this.#q.run(async () => {
       const meta = this.#require(id);
+      if (meta.type === "telegram") throw badType();
       const patch = parseOr(P.PushChannelUpdateRequestSchema, req, badInput);
       const s = mergePolicy(meta, patch);
       if ("type" in patch && patch.type !== meta.type) throw badType();
@@ -341,8 +419,12 @@ export class PushChannelsStore {
       return this.getView(id)!;
     });
   }
-  deleteChannel(id: string): Promise<void> {
-    return this.#q.run(async () => this.#save(this.#require(id).id, undefined, await this.#openForId(id)));
+  deleteChannel(id: string, telegramRevision?: number): Promise<void> {
+    return this.#q.run(async () => {
+      if (telegramRevision !== undefined) this.requireTelegram({ id, updatedAt: telegramRevision });
+      else if (this.#require(id).type === "telegram") throw badType();
+      return this.#save(id, undefined, await this.#openForId(id));
+    });
   }
   rotateWebhookSecret(id: string) {
     return this.#q.run(async () => {
@@ -364,15 +446,16 @@ const isRetryable = (r: Res) =>
 const subscribed = ({ meta }: ResolvedPushChannel, cat: P.ApnsPushCategory, modes: readonly P.PushChannelTriggerMode[]) =>
   meta.enabled && modes.includes(meta.triggerMode) && (meta.categories === null || meta.categories.includes(cat));
 const targetKey = (c: P.PushChannelConfig) =>
-  c.type === "bark" ? [c.type, c.serverOrigin, c.deviceKey, c.barkEncryptKey]
+  c.type === "telegram" ? [c.type, c.boundAt] : c.type === "bark" ? [c.type, c.serverOrigin, c.deviceKey, c.barkEncryptKey]
     : c.type === "ntfy" ? [c.type, c.serverOrigin, c.topic, c.auth] : [c.type, c.url, c.signingSecret, c.authHeader];
 const makeReq = (c: P.PushChannelConfig, p: Projection, now: number): PushChannelOutboundRequest =>
-  c.type === "bark" ? buildBarkRequest(c, p) : c.type === "ntfy" ? buildNtfyRequest(c, p)
+  c.type === "telegram" ? buildTelegramRequest(c, p) : c.type === "bark" ? buildBarkRequest(c, p) : c.type === "ntfy" ? buildNtfyRequest(c, p)
     : buildWebhookRequest(c, { category: p.category, deliveryId: randomUUID(), rawBody: buildWebhookBody(p), timestampSeconds: Math.floor(now / 1_000) });
 
 export class PushChannelsRuntime {
   readonly store: PushChannelsStore;
   readonly #opts: RuntimeOpts;
+  readonly #challenges: TelegramChallenges;
   readonly #now: () => number;
   readonly #recent = new RecentDedupeCache(TTL, 2_000, false);
   readonly #queues = new Map<string, Queue>();
@@ -383,11 +466,28 @@ export class PushChannelsRuntime {
     this.store = options.store;
     this.#opts = options;
     this.#now = options.now ?? Date.now;
+    this.#challenges = new TelegramChallenges(options.requester, this.#now,
+      () => !this.#closed && !options.isHandoverBarrierActive(), () => this.store.deviceId);
+  }
+  async beginTelegram(owner: string, input: ReturnType<typeof P.TelegramBeginSchema.parse>) {
+    const t = parseOr(P.TelegramBeginSchema, input, badInput);
+    if (t.replace) this.store.requireTelegram(t.replace);
+    if (!this.store.vaultAvailable) fail(503, "connection_vault_unavailable", "请先解锁凭据库。");
+    this.store.rememberTelegramSecrets(t);
+    return this.#challenges.begin(owner, t, () => !t.replace || this.store.getView(t.replace.id)?.updatedAt === t.replace.updatedAt);
+  }
+  async confirmTelegram(owner: string, input: ReturnType<typeof P.TelegramConfirmSchema.parse>) {
+    const v = parseOr(P.TelegramConfirmSchema, input, badInput);
+    const { target, replace } = this.#challenges.consume(owner, v);
+    const saved = await this.store.saveTelegram(target, v, replace);
+    if (replace) this.#cancel(replace.id);
+    return saved;
   }
   get ready() { return this.store.ready; }
   reloadFromDisk() { return this.store.reloadFromDisk(); }
   close() {
     this.#closed = true;
+    this.#challenges.close();
     for (const id of this.#queues.keys()) this.#cancel(id);
     for (const c of this.#previews) c.abort();
     this.#recent.clear();
@@ -409,7 +509,8 @@ export class PushChannelsRuntime {
     const dst = a.destination;
     const priv = a.privateContext || (dst?.kind === "topic" && privacy.isTopicPrivate(dst.topicId)) ||
       (dst?.kind === "task" && privacy.isTicketPrivate(dst.ticketId)) || privacy.mentionsHealth(a.title, a.subtitle, a.summary);
-    const cp = priv ? "none" : P.resolvePushChannelContentPreview(cfg, this.#opts.getGlobalContentPreview());
+    const sensitive = cfg.type === "telegram" && P.isSensitiveNotificationPayload({ appId: "kulo", title: a.title, subtitle: a.subtitle, body: a.summary });
+    const cp = priv || sensitive ? "none" : P.resolvePushChannelContentPreview(cfg, this.#opts.getGlobalContentPreview());
     const genericBody = a.locale === "en" ? "You have a new notification." : "你有一条新通知。";
     const out: Projection = { category: a.category, timestamp: a.createdAt, urgent: Boolean(a.urgent), contentPreview: cp, genericBody, title: "Kulo", body: genericBody };
     if (cp === "none") return out;
@@ -436,6 +537,7 @@ export class PushChannelsRuntime {
     finally { clearTimeout(timer); }
     if (!res.ok) return compact({ ok: false as const, code: res.code, status: res.status });
     if (res.status < 200 || res.status >= 300) return { ok: false, code: "http_error", status: res.status };
+    if (cfg.type === "telegram") return interpretTelegramResponse(cfg, res);
     return cfg.type === "bark" ? interpretBarkResponse(res) : { ok: true, status: res.status };
   }
   #record(id: string, res: Res) {
@@ -451,7 +553,8 @@ export class PushChannelsRuntime {
     return new Promise((resolve, reject) => {
       const finish = (r: Res) => {
         try {
-          if (r !== REVOKED && this.#queues.get(id) === q) this.#record(id, r);
+          if (r !== REVOKED && this.#queues.get(id) === q &&
+            (ch.meta.type !== "telegram" || ch.meta.updatedAt === this.store.getView(id)?.updatedAt)) this.#record(id, r);
           resolve(r);
         } catch (e) { reject(e); }
       };
@@ -484,14 +587,29 @@ export class PushChannelsRuntime {
     this.#recent.record(keys, now);
     return true;
   }
-  async #deliver(id: string, a: PushChannelAlert, modes: readonly P.PushChannelTriggerMode[], sig: AbortSignal): Promise<Res> {
+  async #deliver(original: ChannelMeta, a: PushChannelAlert, modes: readonly P.PushChannelTriggerMode[], sig: AbortSignal): Promise<Res> {
+    const { id } = original;
     const active = () => !sig.aborted && this.#canDispatch(a);
     if (a.authorize && !await a.authorize()) return REVOKED;
     const ch = this.store.getResolvedChannel(id);
     if (!ch || !active() || !subscribed(ch, a.category, modes)) return INTERRUPTED;
     if (!ch.config) return unavailable(ch);
-    const proj = this.#project(ch.config, a);
+    const previewAllowed = ch.config.type !== "telegram" || ch.config.contentPreview === "none" || !this.#opts.allowTelegramPreview ||
+      await this.#opts.allowTelegramPreview(a.destination);
+    const input = previewAllowed ? a : { ...a, privateContext: true };
+    const proj = this.#project(ch.config, input);
     const req = makeReq(ch.config, proj, this.#now());
+    if (ch.config.type === "telegram") {
+      if (original.updatedAt !== ch.meta.updatedAt) return REVOKED;
+      const authorize = async () => {
+        if (a.authorize && !await a.authorize()) return false;
+        if (proj.contentPreview !== "none" && this.#opts.allowTelegramPreview && !await this.#opts.allowTelegramPreview(a.destination)) return false;
+        const cur = this.store.getResolvedChannel(id);
+        return active() && cur?.config?.type === "telegram" && cur.meta.updatedAt === original.updatedAt &&
+          subscribed(cur, a.category, modes) && isDeepStrictEqual(this.#project(cur.config, input), proj);
+      };
+      return this.#attempt(ch.config, req, sig, authorize);
+    }
     const first = await this.#attempt(ch.config, req, sig, a.authorize);
     if (!isRetryable(first) || !active()) return first;
     const ms = this.#opts.retryDelayMs ?? 1_000;
@@ -505,17 +623,26 @@ export class PushChannelsRuntime {
         !isDeepStrictEqual(this.#project(cur.config, a), proj)) return first;
     return this.#attempt(cur.config, req, sig, a.authorize);
   }
-  async dispatchAlert(a: PushChannelAlert, opts: { triggerModes: readonly P.PushChannelTriggerMode[] }) {
+  async dispatchAlert(a: PushChannelAlert, opts: { triggerModes: readonly P.PushChannelTriggerMode[]; telegramOnly?: boolean }) {
     if (!this.#canDispatch(a) || !P.ApnsPushCategorySchema.safeParse(a.category).success) return [];
     await this.ready;
     if (!this.#canDispatch(a)) return [];
     const jobs: Promise<{ channelId: string } & Res>[] = [];
     for (const ch of this.store.listResolvedEnabledChannels()) {
-      if (!subscribed(ch, a.category, opts.triggerModes)) continue;
+      if (!subscribed(ch, a.category, opts.triggerModes) || (opts.telegramOnly && ch.meta.type !== "telegram")) continue;
+      if (ch.meta.type === "telegram" && a.createdAt < ch.meta.boundAt) continue;
       const id = ch.meta.id;
       const keys = a.dedupeKey && a.dedupeKey !== a.eventId ? [`${id}\0${a.eventId}`, `${id}\0${a.dedupeKey}`] : [`${id}\0${a.eventId}`];
       if (!this.#reserve(id, keys)) continue;
-      jobs.push(this.#enqueue(ch, keys, (s) => this.#deliver(id, a, opts.triggerModes, s)).then((r) => ({ channelId: id, ...r })));
+      if (ch.meta.type === "telegram") {
+        try { if (!this.store.telegramReceipts.reserve(keys, this.#now(), TTL)) continue; }
+        catch {
+          console.warn("Could not reserve Telegram delivery. Skipping this notification.");
+          jobs.push(Promise.resolve({ channelId: id, ...REVOKED }));
+          continue;
+        }
+      }
+      jobs.push(this.#enqueue(ch, keys, (s) => this.#deliver(ch.meta, a, opts.triggerModes, s)).then((r) => ({ channelId: id, ...r })));
     }
     return Promise.all(jobs);
   }
@@ -523,12 +650,22 @@ export class PushChannelsRuntime {
     const now = this.#now();
     return this.#attempt(cfg, makeReq(cfg, this.#project(cfg, { eventId: randomUUID(), category: "assistant_alert", createdAt: now, title: "Kulo 测试通知", summary: "这是一条推送通道测试消息。" }), now), sig);
   }
-  async sendTest(id: string): Promise<Res> {
+  async sendTest(id: string, telegramRevision?: number): Promise<Res> {
     await this.ready;
     const ch = this.store.getResolvedChannel(id);
     if (!ch) fail(404, "push_channel_not_found", "推送通道不存在。");
+    if (telegramRevision !== undefined) this.store.requireTelegram({ id, updatedAt: telegramRevision });
+    else if (ch.meta.type === "telegram") throw badType();
     return P.PushChannelTestResponseSchema.parse(await this.#enqueue(ch, [], async (sig) => {
       const cur = this.store.getResolvedChannel(id);
+      if (cur?.config?.type === "telegram") {
+        const current = async () => !this.#closed && !this.#opts.isHandoverBarrierActive() &&
+          this.store.getView(id)?.updatedAt === telegramRevision && Boolean(this.store.getResolvedChannel(id)?.config);
+        if (!await current()) return REVOKED;
+        const req = buildTelegramRequest(cur.config, { category: "assistant_alert", timestamp: this.#now(), contentPreview: "none",
+          title: "Kulo", body: "测试通知 · " + randomUUID().slice(0, 8), genericBody: "你有一条新通知。" });
+        return this.#attempt(cur.config, req, sig, current);
+      }
       return cur?.config ? this.#test(cur.config, sig) : unavailable(cur);
     }));
   }

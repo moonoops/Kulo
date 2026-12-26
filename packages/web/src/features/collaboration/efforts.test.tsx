@@ -41,7 +41,7 @@ const snapshot = (topic: TopicSummary, revision = "rev-1", effort?: string): Wor
 };
 
 function View({ topic, scope, connected }: { topic: TopicSummary; scope: string; connected: boolean }) {
-  const { value } = workspace.useWorkspaceCollaboration({ topics: [topic], connected, scope,
+  const { value } = workspace.useWorkspaceCollaboration({ changeAssistant: vi.fn(), topics: [topic], connected, scope,
     activeTopicId: topic.id, projects: [], envs: [], settings: null,
     onProjectsChange: noop, onTopicsChange: noop, onSettingsUpdated: noop, openTopic: noop });
   return <CollaborationContext.Provider value={value}>

@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import type { ConnectorCallRequest, ConnectorCallResult } from "@kulo/protocol";
+import type { SparkCallRequest, ConnectorCallRequest, ConnectorCallResult } from "@kulo/protocol";
 import { augmentedNativePath } from "../external-agent-drivers.js";
 import { isExecutableFile, tryJson } from "../platform-fs.js";
 
@@ -22,10 +22,10 @@ export function findSparkExecutable(explicit?: string): string | undefined {
   ].find(isExecutableFile);
 }
 
-function defaultExecRunner(exe: string, args: string[], timeoutMs: number): Promise<SparkExecResult> {
+function defaultExecRunner(exe: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<SparkExecResult> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = { PATH: augmentedNativePath(process.env.PATH ?? ""), HOME: os.homedir(), TMPDIR: os.tmpdir(), LANG: "en_US.UTF-8" };
-    execFile(exe, args, { env, timeout: timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true }, (error, stdout, stderr) => {
+    execFile(exe, args, { env, signal, cwd: os.tmpdir(), timeout: timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true }, (error, stdout, stderr) => {
       const out = String(stdout ?? "").slice(0, MAX_OUTPUT_BYTES);
       const errText = String(stderr ?? error?.message ?? "").slice(0, 2_000);
       if (!error) return resolve({ ok: true, stdout: out, stderr: errText });
@@ -227,7 +227,7 @@ export function verifySparkThreadOwnership(
     : { ok: false, code: "thread_binding_mismatch", error: `待回复邮件线索不属于已确认的 Spark 账号（${cleanAccount}），已拒绝创建草稿。` };
 }
 
-export function buildSparkCliArgs(request: ConnectorCallRequest): string[] {
+export function buildSparkCliArgs(request: SparkCallRequest): string[] {
   const p = request.params ?? {};
   switch (request.action) {
     case "status": return ["accounts", "--json"];
@@ -278,11 +278,14 @@ export class SparkMailConnector {
     this.#timeoutMs = options.timeoutMs ?? 15_000;
   }
 
-  async invoke(request: ConnectorCallRequest): Promise<ConnectorCallResult> {
+  async invoke(request: ConnectorCallRequest, signal?: AbortSignal): Promise<ConnectorCallResult> {
     if (request.driverId !== "spark-mail") return { ok: false, code: "unsupported_driver", error: "Unsupported connector driver" };
     const exe = this.#options.runner ? (this.#options.executablePath ?? "spark") : findSparkExecutable(this.#options.executablePath);
     if (!exe) return { ok: false, code: "spark_cli_not_installed", error: "未检测到 Spark CLI，请在 Spark Desktop「设置 → AI Agents → Setup CLI」中启用。" };
-    const runner = this.#options.runner ?? defaultExecRunner;
+    const runner: SparkExecRunner = (file, args, timeout) => {
+      signal?.throwIfAborted();
+      return this.#options.runner ? this.#options.runner(file, args, timeout) : defaultExecRunner(file, args, timeout, signal);
+    };
     if (request.action === "create_draft") {
       const p = request.params ?? {};
       if (typeof p.expectedBody === "string" && normalizeSparkDraftBody(p.body) !== normalizeSparkDraftBody(p.expectedBody)) {
@@ -334,15 +337,24 @@ export class SparkMailConnector {
     } catch (err) {
       return { ok: false, code: "invalid_params", error: err instanceof Error ? err.message : "Spark 请求参数无效" };
     }
-    const res = await runner(exe, args, this.#timeoutMs);
+    const expected = request.action !== "status" && request.action !== "create_draft" && request.params?.expectedAccountFingerprint;
+    const sameAccount = async () => {
+      const status = await runner(exe, ["accounts", "--json"], this.#timeoutMs);
+      const data = status.ok && tryJson(status.stdout);
+      const ids = extractSparkAccountIds(data);
+      return ids.length && ids.length === countSparkRawAccounts(data, ids.length) &&
+        createHash("sha256").update(JSON.stringify(ids)).digest("hex") === expected;
+    };
+    const mismatch = { ok: false, code: "binding_mismatch", error: "Spark Mail 登录账号已变更，请重新连接。" };
+    if (expected && !await sameAccount()) return mismatch;
+    const res = await runner(exe, args, request.action === "status" ? Math.min(4_500, this.#timeoutMs) : this.#timeoutMs);
+    if (expected && !await sameAccount()) return mismatch;
     if (!res.ok) {
-      return { ok: false, code: res.code ?? "spark_cli_error", error: (res.stderr || res.stdout || "Spark CLI 调用失败，请确认 Spark Desktop 正在运行且已授权访问。").trim().slice(0, 500) };
+      return { ok: false, code: res.code ?? "spark_cli_error", error: "Spark CLI 调用失败，请确认 Spark Desktop 正在运行且已授权访问。" };
     }
     const raw = res.stdout.trim();
     const data: unknown = raw.startsWith("{") || raw.startsWith("[") ? (tryJson(raw) ?? raw) : raw;
     if (request.action === "status") {
-      const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
-      const accounts = Array.isArray(obj.accounts) ? obj.accounts : Array.isArray(data) ? data : [];
       const accountIds = extractSparkAccountIds(data);
       const accountCount = countSparkRawAccounts(data, accountIds.length);
       return {
@@ -351,7 +363,6 @@ export class SparkMailConnector {
           available: true,
           accessTier: inferSparkAccessTier(data),
           accountCount,
-          accounts,
           ...(accountIds.length ? { accountIds } : {}),
           ...(accountCount === 1 && accountIds.length === 1 ? { primaryAccountId: accountIds[0] } : {}),
         },

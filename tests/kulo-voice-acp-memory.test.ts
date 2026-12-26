@@ -441,7 +441,7 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
     const cid = Number(conv.id);
     const local = makeEnvDescriptor({ id: "local", name: "Mac", kind: "local", rootDir: "/tmp/kulo-test", capabilities: [] });
     const client: P.ExternalClientConnection = {
-      id: "hermes:local", envId: "local", kind: "hermes", models: [{ id: "test", name: "Test" }], updatedAt: 1,
+      id: "antigravity:local", envId: "local", kind: "antigravity", models: [{ id: "test", name: "Test" }], updatedAt: 1, verifiedAt: 1,
     };
     const runs: Extract<P.ExternalAgentRequest, { operation: "run" }>[] = [];
     const getPreferences = vi.fn(async () => undefined);
@@ -479,7 +479,7 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
           return {
             type: "run",
             run: {
-              id: req.requestId, kind: "hermes", taskId: req.taskId, runEpoch: req.runEpoch,
+              id: req.requestId, kind: "antigravity", taskId: req.taskId, runEpoch: req.runEpoch,
               state: "completed", sessionId: req.sessionId ?? "sess-1",
               text: `reply-${runs.length}`, permissions: [], events: [], nextSequence: 1,
             },
@@ -489,7 +489,7 @@ describe("MainBrainAcpRunner voice transcript sync, delegation retry, and living
       getSettings: () => ({
         model: {
           defaultProvider: "test-api", defaultModel: "test-model",
-          mainBrain: { provider: "acp:hermes", modelId: "test", thinkingLevel: "medium" },
+          mainBrain: { provider: "acp:antigravity", modelId: "test", thinkingLevel: "medium" },
         },
         externalClients: { [client.id]: client },
       }),

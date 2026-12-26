@@ -8,7 +8,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Duplex } from "node:stream";
 import tls, { TLSSocket } from "node:tls";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, EnvManager, createClusterAuthHeader } from "@kulo/env";

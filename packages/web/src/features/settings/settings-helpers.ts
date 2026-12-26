@@ -19,7 +19,7 @@ export const SETTINGS_MODULES = [
   { id: "workers", icon: "team" as KuloIconName, title: "智能体", en: "Agents" },
   { id: "capabilities", icon: "tools" as KuloIconName, title: "工具技能", en: "Tools & skills" },
   { id: "identity", icon: "memory" as KuloIconName, title: "记忆", en: "Memory" },
-  { id: "connections", icon: "key" as KuloIconName, title: "授权凭据", en: "Credentials" },
+  { id: "connections", icon: "key" as KuloIconName, title: "连接与凭据", en: "Connections & credentials" },
   { id: "permissions", icon: "shield" as KuloIconName, title: "系统权限", en: "System permissions" },
   { id: "machines", icon: "devices" as KuloIconName, title: "设备互联", en: "Devices" },
   { id: "schedules", icon: "schedule" as KuloIconName, title: "定时任务", en: "Scheduled tasks" },
@@ -37,7 +37,6 @@ export const EFFORT_OPTIONS: Array<{ value: ThinkingEffort; label: string }> = [
   { value: "off", label: "关闭" }, { value: "minimal", label: "极低" }, { value: "low", label: "低" },
   { value: "medium", label: "中" }, { value: "high", label: "高" }, { value: "xhigh", label: "超高" }, { value: "max", label: "极限" },
 ];
-export const ROLE_EFFORT_OPTIONS: Array<{ value: RoleThinkingEffort; label: string }> = [{ value: "auto", label: "自动" }, ...EFFORT_OPTIONS];
 const BUILTIN_LABEL_EN: Record<string, string> = {
   "关闭": "Off", "极低": "Minimal", "低": "Low", "中": "Medium", "高": "High",
   "超高": "Extra high", "极限": "Maximum", "自动": "Auto", "文本": "Text", "图片": "Image", "音频": "Audio", "视频": "Video",
@@ -200,6 +199,7 @@ export function toProviderModelItem(m: CustomModelConfig, fallbackWindow = 256_0
   return {
     id: m.id, name: m.name || catalog?.name || m.id, reasoning, vision: modalities.includes("image"), modalities,
     contextWindow: pick("contextWindow") ?? (nonChat ? 0 : fallbackWindow),
+    ...(!nonChat && pick("maxInputTokens") !== undefined && { maxInputTokens: pick("maxInputTokens") }),
     maxTokens: pick("maxTokens") ?? (nonChat ? 0 : 64_000),
     supportedThinkingLevels: nonChat || !reasoning || thinkingEnabled === false
       ? ["off"] : thinkingLevels?.map((lvl) => lvl.id) ?? catalog?.supportedThinkingLevels ?? ["off", "low", "medium", "high"],
@@ -354,4 +354,9 @@ export function effortLabel(effort: RoleThinkingEffort | undefined, model?: Prov
   if (!effort || effort === "auto") return translate("自动", "Auto");
   const custom = model?.thinkingLevels?.find((lvl) => lvl.id === effort);
   return custom ? custom.label : settingsBuiltinLabel(EFFORT_OPTIONS.find((item) => item.value === effort)?.label ?? effort);
+}
+export function externalEffortLabel(effort: string) {
+  if (effort === "adaptive") return translate("自适应", "Adaptive");
+  if (effort === "none" || effort === "disabled") return translate("关闭", "Off");
+  return effortLabel(effort);
 }

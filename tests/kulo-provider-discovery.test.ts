@@ -270,6 +270,20 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
 });
 
 describe("Catalog provenance, subscriptions, and preset truth", () => {
+  it("keeps a Radius catalog and OAuth credential bound to the issuing gateway", async () => {
+    stubEnv({ PI_RADIUS_GATEWAY: undefined, RADIUS_API_KEY: undefined });
+    const mgr = mkMgr(), other = "https://another-gateway.invalid";
+    const request = stubJ({}, 503);
+    const original = mgr.models.getProvider(RAD)!.getModels()[0]!;
+    const foreign = { ...original, id: "foreign-only", provider: RAD, baseUrl: other + "/v1" };
+    await mgr.modelsStore.write(RAD, { models: [foreign], source: other });
+    await mgr.credentials.modify(RAD, async () => oa({ gateway: other }));
+    await mgr.restoreOfflineCache();
+    expect(mgr.models.getModel(RAD, foreign.id)).toBeUndefined();
+    await expect(mgr.refreshProvider(RAD)).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("handles OAuth subscriptions, filters, custom/radius refresh, and locks presets to pi-ai", async () => {
     const mgr = mkMgr();
     const cat = (id: string) => mgr.getProviderCatalogItem(id);

@@ -1,7 +1,7 @@
 /** Kulo Settings Board & Right Settings Assistant Rail (HeroUI v3). */
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Button, Spinner } from "@heroui/react";
-import type { CapabilitiesWorkspaceSnapshot, ClusterFailoverCandidate, ClusterLocalStatusView, ConnectionWorkspaceSnapshot, EnvNodeDescriptor, KuloSettingsView, ProjectView, SlotSummary, TicketCardView, TopicSummary } from "@kulo/protocol";
+import type { CapabilitiesWorkspaceSnapshot, ClusterFailoverCandidate, ClusterLocalStatusView, ConnectionWorkspaceSnapshot, EnvNodeDescriptor, KuloSettingsView, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { StatusAlert } from "./components/ui-primitives";
 import { ArchivedConversationsModule } from "./features/settings/archived-conversations-module";
 import type { CapabilityAssistantRequest, CapabilityTarget } from "./features/settings/capabilities-module";
@@ -20,6 +20,7 @@ import { translate as t, useI18n } from "./kulo-i18n";
 export { KuloSettingsRail } from "./features/settings/settings-rail";
 export { SETTINGS_MODULES, type SettingsModuleId };
 
+const ExecutorPreferences = lazy(() => import("./features/settings/executor-preferences").then(m => ({ default: m.ExecutorPreferences })));
 const AppearanceModule = lazy(() => import("./features/settings/appearance-module").then((m) => ({ default: m.AppearanceModule })));
 const AgentsModule = lazy(() => import("./features/settings/agents-module").then((m) => ({ default: m.AgentsModule })));
 const IdentityModule = lazy(() => import("./features/settings/identity-module").then((m) => ({ default: m.IdentityModule })));
@@ -34,7 +35,7 @@ const DataProtectionSection = lazy(() => import("./features/settings/data-protec
 
 export interface KuloSettingsBoardProps {
   page?: SettingsPage; onSelectSettingsPage?: (page: SettingsPage) => void;
-  module: SettingsModuleId; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[]; slots?: SlotSummary;
+  module: SettingsModuleId; settings: KuloSettingsView | null; envs: EnvNodeDescriptor[];
   tickets?: TicketCardView[]; ticketsLoaded?: boolean; scheduledTaskActions?: ScheduledTaskActions;
   topics?: TopicSummary[]; projects?: Pick<ProjectView, "id" | "name">[]; topicsLoaded?: boolean;
   snapshotError?: string | null; onSnapshotRefresh?: () => Promise<void> | void; onTopicRestored?: (topic: TopicSummary) => void;
@@ -91,7 +92,7 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
     schedules: () => <ScheduledTasksModule {...snapCommon} tickets={p.tickets ?? []} loaded={Boolean(p.ticketsLoaded)} actions={p.scheduledTaskActions} />,
     archives: () => <ArchivedConversationsModule {...snapCommon} topics={p.topics ?? []} projects={projects} loaded={Boolean(p.topicsLoaded)} onRestored={p.onTopicRestored} />,
     connections: () => (
-      <ConnectionsModule {...intent} clientId={p.clientId} snapshot={p.connections ?? null} loading={Boolean(p.connectionsLoading)} error={p.connectionsError ?? null} connected={connected}
+      <ConnectionsModule {...intent} envs={envs} clientId={p.clientId} snapshot={p.connections ?? null} loading={Boolean(p.connectionsLoading)} error={p.connectionsError ?? null} connected={connected}
         localEnvId={localEnvId} preparing={Boolean(p.connectionPreparing)} onPrepare={p.onConnectionPrepare ?? ASYNC_NOOP} onRefresh={p.onConnectionsRefresh ?? NOOP}
         assistant={p.assistantWorkspace} onAssistantUpdated={p.onAssistantWorkspaceUpdated} onRequestAssistantPrompt={p.onRequestAssistantPrompt} />
     ),
@@ -106,16 +107,19 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
       <ModelsModule {...hubCommon} {...intent} settings={settings} envs={envs} />
     ),
     workers: () => settings && (
-      <AgentsModule {...hubCommon} settings={settings} slots={p.slots} envs={envs} projects={projects}
-        personalBots={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot}
-        onShowIdentity={p.onSelectSettingsPage && (() => p.onSelectSettingsPage!("assistantProfile"))} />
+      <AgentsModule connected={connected} settings={settings} envs={envs}
+        personalBots={p.personalBots} onOpenPersonalBot={p.onOpenPersonalBot} />
     ),
     identity: () => {
       if (!settings) return null;
       if (page === "profile") return <UserPreferencesModule {...hubCommon} settings={settings} />;
       if (page === "memory") return <>
         <DataProtectionSection connected={connected} />
-        <BuiltinMemorySection connected={connected} settings={settings} onOpenModels={openModels} />
+        <ExecutorPreferences page="memory" settings={settings} {...hubCommon} />
+        <BuiltinMemorySection connected={connected} settings={settings} topics={p.topics} onOpenModels={openModels} />
+        <ConnectionsModule {...intent} informationOnly clientId={p.clientId} snapshot={p.connections ?? null} loading={Boolean(p.connectionsLoading)}
+          error={p.connectionsError ?? null} connected={connected} preparing={Boolean(p.connectionPreparing)}
+          onPrepare={p.onConnectionPrepare ?? ASYNC_NOOP} onRefresh={p.onConnectionsRefresh ?? NOOP} />
       </>;
       return <IdentityModule {...hubCommon} {...intent} profileOnly={page === "assistantProfile"} settings={settings} topicId={p.topicId} recentWorkSource={p.recentWorkSource} />;
     },
@@ -124,8 +128,14 @@ export function KuloSettingsBoard(p: KuloSettingsBoardProps) {
         onPromoteCandidate={p.onPromoteCandidate} onRequestHandover={p.onRequestHandover} connections={p.connections ?? null}
         connectionsLoading={Boolean(p.connectionsLoading)} onOpenSshCredentials={openSshCredentials} />
     ),
-    permissions: () => <SystemPermissionsModule envs={envs} connected={connected} entry={p.permissionEntry} onEntryHandled={p.onPermissionEntryHandled} />,
-    appearance: () => <AppearanceModule settings={settings} connected={connected} onSettingsUpdated={p.onSettingsUpdated} onDirtyChange={p.onDirtyChange} />,
+    permissions: () => <>
+      <SystemPermissionsModule envs={envs} connected={connected} entry={p.permissionEntry} onEntryHandled={p.onPermissionEntryHandled} />
+      {settings && <ExecutorPreferences page="permissions" settings={settings} {...hubCommon} />}
+    </>,
+    appearance: () => <>
+      <AppearanceModule settings={settings} {...hubCommon} />
+      {settings && <ExecutorPreferences page="appearance" settings={settings} {...hubCommon} />}
+    </>,
   };
 
   const content = renderers[module]();

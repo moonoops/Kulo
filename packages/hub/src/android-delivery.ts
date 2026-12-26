@@ -7,8 +7,13 @@ import type {
 import { cloneJson } from "./core/json-store.js";
 import { asRecord, compact, isRecord } from "./core/validation.js";
 import type { KuloDurableState } from "./state.js";
-import type { AndroidResolvedAssets, AndroidToolScope, StagedAndroidAssetSummary } from "./tools-android.js";
 import type { KuloUploadStore } from "./uploads.js";
+
+interface AndroidToolScope {
+  ticketId: string; conversationId: number; runEpoch: number; deviceIds: readonly string[]; readOnly: boolean; assertActive(): Promise<void>;
+}
+interface StagedAndroidAssetSummary { id: string; name: string; mimeType: string }
+interface AndroidResolvedAssets { images: ImageContent[]; stagedAssets: StagedAndroidAssetSummary[] }
 
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 

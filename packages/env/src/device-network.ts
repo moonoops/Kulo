@@ -1,4 +1,5 @@
 import os from "node:os";
+import { BlockList, type Socket } from "node:net";
 import { execFileSync } from "node:child_process";
 import { classifyIpAddress, normalizeDeviceIp, validatePublicHost } from "@kulo/protocol";
 
@@ -130,6 +131,34 @@ export function fallbackNetworkInterfaces(platform: string, snap: NodeJS.Dict<os
     name, active: true, lan: re.test(name),
     addresses: (addrs ?? []).filter((e) => !e.internal).map((e) => ({ address: e.address, prefixLength: Number(e.cidr?.split("/")[1] ?? (e.family === "IPv6" ? 64 : 32)) })),
   }));
+}
+
+/** Only for non-proxied Env sockets. A reverse SSH tunnel terminates on loopback. */
+export function classifyDirectEnvSocket(
+  socket: Pick<Socket, "localAddress" | "remoteAddress">,
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>, platform = os.platform(),
+): "lan" | "tailscale" | undefined {
+  const local = socket.localAddress?.replace(/^::ffff:/i, ""), remote = socket.remoteAddress?.replace(/^::ffff:/i, "");
+  if (!local || !remote || local === remote) return;
+  const lan = classifyIpAddress(local) === "lan" && classifyIpAddress(remote) === "lan";
+  if (!lan && !(isTsIp(local) && isTsIp(remote))) return;
+  // Avoid CLI probes during a WebSocket upgrade. An unconfirmed CGNAT address is not a tailnet.
+  try { interfaces ??= os.networkInterfaces(); }
+  catch (error) {
+    console.warn("Env socket interface lookup failed", (error as NodeJS.ErrnoException).code);
+    return;
+  }
+  for (const nic of fallbackNetworkInterfaces(platform, interfaces)) {
+    const bound = interfaces[nic.name]?.find((i) => !i.internal && i.address === local);
+    if (!bound) continue;
+    if (isTs(nic)) return lan ? undefined : "tailscale";
+    if (!lan || !nic.lan || !bound.cidr) return;
+    const prefix = Number(bound.cidr.split("/")[1]);
+    if (!Number.isInteger(prefix) || prefix <= 0 || prefix > (bound.family === "IPv4" ? 32 : 128)) return;
+    const net = new BlockList(), family = bound.family === "IPv4" ? "ipv4" : "ipv6";
+    net.addSubnet(local, prefix, family);
+    if (net.check(remote, family)) return "lan";
+  }
 }
 
 const runCmd = (f: string, a: string[]) => execFileSync(f, a, { encoding: "utf8", timeout: 2_000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

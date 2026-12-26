@@ -6,7 +6,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage as fam, fauxProvider as fp, fauxText as ft,
   type TranscriptContext } from "@earendil-works/pi-ai";
 import { transformMessages as xform } from "@earendil-works/pi-ai/api/transform-messages";
-import { AgentDoc, AssistantEntry, Harness, MemoryStorage, ToolResultEntry, createRegistry,
+import { AgentDoc, Harness, MemoryStorage, ToolResultEntry, createRegistry,
   defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
@@ -30,9 +30,7 @@ import { ActionConfirmationsDoc as ConfDoc, buildTicketDecisionCard as buildDec,
 import { resolveHubConfig as resCfg } from "../packages/hub/src/config.js";
 import { DeliveryReceiptDoc as RcptDoc,
   clientDeliveryIntent as delIntent } from "../packages/hub/src/delivery-receipts.js";
-import { MAX_EVIDENCE_PATHS as MAX_EV, collectCoordinatorEvidencePaths as collectEv,
-  extractAbsolutePaths as extPaths, formatEvidenceManifest as fmtEv, inferDispatchWorkspace as inferWs,
-  isDedicatedRemoteRoot as isDedRoot, scheduleNextRepeatInTx } from "../packages/hub/src/ticket-dispatch.js";
+import { bindWorkspaceDirToProject, extractAbsolutePaths, scheduleNextRepeatInTx } from "../packages/hub/src/ticket-dispatch.js";
 import { extractDisplayMessages as extDisp,
   extractLiveState as extLive } from "../packages/hub/src/hub.js";
 import { prepareNativeReplay as prepReplay,
@@ -452,7 +450,7 @@ describe("Hub Quota Pause, Override, Cap & Stuck", () => {
           hostActions: { relayRequest: anoop },
             connectionsBridge: { resumeConnectionDecision: anoop },
           stagedApply: { discardTicketStagedWorkspace: async () => false },
-        mediaJobs: () => hub.mediaJobs, workerTicketTask: {} as never,
+        workerTicketTask: {} as never,
           notifyInlineWaiters: noop, ensureTopicWatchedByConversation: anoop, broadcastProjects: anoop,
         steerTicket: async () => { steers += 1;
           throw new Error("must not auto-wake"); },},});
@@ -892,7 +890,7 @@ describe("Failure Recovery Lineage & Durable Recovery", () => {
     const fx = await openRec({ fallback: () => ((notifs += 1), reply) });
     for (const [i, [status, reason, detail, label, until]] of ([["queued", undefined, undefined, "排队"],
       ["waiting", "env", "设备离线", "等待设备"], ["waiting", "time", "未到时间", "等待约定时间", Date.now() + 3_600_000],
-      ["waiting", "external", "外部未返回", "等待外部结果"], ["waiting", "project", "项目不可用", "等待项目可用"],
+      ["waiting", "external", "外部未返回", "等待外部结果"], ["waiting", "project", "项目不可用", "等待目录可用"],
       ["waiting", "connection", "授权未完成", "等待连接授权"],] as const).entries()) {
       const waiting = reason ? { reason, since: 1, detail,
         ...(until ? { until } : {}) } : undefined;
@@ -983,6 +981,28 @@ describe("Failure Recovery Lineage & Durable Recovery", () => {
     mo(rs.IC, { status: "closed", closure: { replacementTicketId: "ID" } });});});
 
 describe("Timing, Transcript, Display & Workspace", () => {
+  it("binds only explicit directories under a matching grant, never paths in the prompt", () => {
+    const task = { commandId: "dispatch", title: "Read", goal: "Check /app/data/file.txt", scope: "review" };
+    const grant = { id: "project", deviceId: "local", workspaceDir: "/app", name: "Project", directoryId: "dir",
+      revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1 };
+    const nested = { ...grant, id: "child", workspaceDir: "/app/data" };
+    const input = { ...task, workspaceDir: "/app/data/csv" };
+    expect(bindWorkspaceDirToProject(task, [grant])).toBe(task);
+    expect(bindWorkspaceDirToProject(input, [grant, nested])).toMatchObject({
+      projectId: "child", workspaceDir: "/app/data", envId: "local", scope: "review (subdir: csv)",
+    });
+    expect(bindWorkspaceDirToProject(input, [{ ...grant, deletedAt: 1 }])).toBe(input);
+    expect(bindWorkspaceDirToProject({ ...input, envId: "other" }, [grant])).not.toHaveProperty("projectId");
+    expect(bindWorkspaceDirToProject({ ...task, workspaceDir: "/application" }, [grant])).not.toHaveProperty("projectId");
+    for (const workspaceDir of ["/app/../etc", "/app/.kulo-state", "/app/.ssh", "/", "relative"]) {
+      expect(() => bindWorkspaceDirToProject({ ...task, workspaceDir }, [grant])).toThrow();
+    }
+    expect(bindWorkspaceDirToProject({ ...task, workspaceDir: "D:\\work\\test" }, [{ ...grant, workspaceDir: "D:\\work" }]))
+      .toMatchObject({ projectId: "project", workspaceDir: "D:\\work" });
+    eq(extractAbsolutePaths("See https://example.com/docs/page and 1/2 cup; use /srv/app/config.yaml."), ["/srv/app/config.yaml"]);
+    eq(extractAbsolutePaths("D:\\work\\notes.txt", path.win32), ["D:\\work\\notes.txt"]);
+  });
+
   it("timing, transcript projection, display settings & workspaces", async () => {
     const [mk, call, tres, ans, dispE] = [(ex: Partial<TicketRecord> = {}) => failT("T1",
         { status: "queued", createdAt: 100, updatedAt: 100, queuedAt: 100,
@@ -1130,48 +1150,6 @@ describe("Timing, Transcript, Display & Workspace", () => {
     eq((await mkHub({ enableLocalEnv: false,
       config: { stateDir: fxD.stateDir } })).hub.getSettingsView().blocks.executor.value[HK],
         null);
-
-    const mkAsst = (id: number,
-      calls: Array<[string, Record<string, unknown>]>) => ent(id, AssistantEntry.kind,
-        { role: "assistant", content: calls.map(([name, args],
-        i) => ({ type: "toolCall", id: `c-${id}-${i}`, name, arguments: args })) }, id * 1000);
-    const rd = (p: string): [string, Record<string, unknown>] => ["read", { path: p }];
-    eq(collectEv([ent(1, "pi.user", { role: "user", content: "/app/data" }, 1),
-      mkAsst(2, [rd("/app/data/a.csv"), ["bash", { command: "cat /app/secret" }]]),
-      mkAsst(3, [rd("/app/data/a.csv"), ["edit", { path: "/app/output/note.md" }]]),
-      mkAsst(4, [rd("relative/file.txt"), ["write", { path: "/app/output/new.md" }]]),
-      mkAsst(5, [rd("C:\\work\\data\\sheet.xlsx")]),
-    ]), ["/app/data/a.csv", "/app/output/note.md", "C:\\work\\data\\sheet.xlsx"]);
-    const sens = ["/app/.kulo-env/token", "/app/.kulo-state/kulo-state.sqlite",
-      "/app/data/\u0007bell", "/app/keys/sk-live-SECRET.txt", "/app/data/ok.txt"];
-    eq(collectEv([mkAsst(2, sens.map(rd))],
-      { redact: (t) => t.replace(/sk-live-[A-Z]+/g, "[REDACTED]") }), ["/app/data/ok.txt"]);
-    const cap = collectEv([mkAsst(2,
-      Array.from({ length: 60 }, (_, i) => rd(`/app/data/file-${i}.txt`)))]);
-    eq([cap.length, fmtEv(cap).length <= 2_010, fmtEv([])], [MAX_EV, true, ""]);
-
-    ([[["Audit `/app/data/packet/manifest.csv` and /app/data/packet/notes.md."],
-        { kind: "inferred", dir: "/app/data/packet" }],
-          [["Compare"], { kind: "inferred", dir: "/app" },
-        { coordinatorReadPaths: ["/app/mail/a.eml", "/app/data/rates.json"] }],
-      [["Read /etc/passwd and /app/../etc/shadow"], { kind: "default" },
-        { isRemoteDedicatedRoot: false }],
-      [["Find packet"], { kind: "env_root_readonly", dir: "/app" },
-        { isRemoteDedicatedRoot: true }],
-      [["Write /app/out.md"], { kind: "default" },
-        { isReadOnly: false, coordinatorReadPaths: ["/app/in.csv"],
-        isRemoteDedicatedRoot: true }], [["C:\\kulo\\work\\data\\a.xlsx C:\\kulo\\work\\data\\b.txt"],
-        { kind: "inferred", dir: "C:\\kulo\\work\\data" }, { envRootDir: "C:\\kulo\\work" }],
-    ] as Array<[string[], Record<string, unknown>, Record<string, unknown>?]>)
-      .forEach(([texts, exp, ex]) => eq(
-        inferWs({ envRootDir: "/app", isReadOnly: true, texts, ...ex } as any), exp));
-    eq(extPaths("See https://example.com/docs/page and 1/2 cup; use /srv/app/config.yaml."),
-      ["/srv/app/config.yaml"]);
-    eq([isDedRoot({ isLocal: false, rootDir: "/app" }),
-      isDedRoot({ isLocal: true, rootDir: "/app" }),
-      isDedRoot({ isLocal: false, rootDir: "D:\\kulo" })], [true, false, true]);
-    ["/", "/home/dev", "/Users/dev", "/root", "/etc", "/tmp/x", "C:\\Users\\dev",
-      undefined].forEach((rootDir) => eq(isDedRoot({ isLocal: false, rootDir }), false));
 
     vi.restoreAllMocks();
     const roRoot = tmpDir();

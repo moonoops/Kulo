@@ -37,7 +37,8 @@ export function ArchivedConversationsModule({ topics, projects, loaded, connecte
   useI18n();
   const archived = topics.filter((x) => x.archived && !x.deletedAt && !x.master && x.id !== "root")
     .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-  const names = new Map(projects.map((p) => [p.id, p.name]));
+  const parentTitles = new Map(topics.filter(x => !x.deletedAt).map(x => [x.id, x.title]));
+  const directoryNames = new Map(projects.map((p) => [p.id, p.name]));
   const act = useKeyedAction(t("还原失败，请重试。", "Could not restore conversation."));
   const listRef = useRef<HTMLElement>(null);
   const btns = useRef(new Map<string, HTMLButtonElement>());
@@ -74,8 +75,12 @@ export function ArchivedConversationsModule({ topics, projects, loaded, connecte
       },
     });
   };
-  const location = (x: TopicSummary) => x.archivedFromRoot ? t("主对话归档", "Main chat archive")
-    : x.projectId ? (names.get(x.projectId) ?? t("项目话题", "Project topic")) : t("话题", "Topic");
+  const location = (x: TopicSummary) => {
+    if (x.archivedFromRoot) return t("主对话归档", "Main chat archive");
+    if (x.collaboration?.kind === "item") return parentTitles.get(x.collaboration.parentId ?? "") || t("事项", "Item");
+    if (!x.collaboration && x.projectId) return directoryNames.get(x.projectId) || t("话题", "Topic");
+    return t("话题", "Topic");
+  };
   const restoreButton = (x: TopicSummary) => actionBtn(t("还原", "Restore"), () => restore(x), {
     btnRef: bindMapRef(btns, x.id), variant: "secondary", ariaLabel: t(`还原“${x.title}”`, `Restore “${x.title}”`),
     isDisabled: !connected || !!del.busy || (act.busy !== undefined && act.busy !== x.id), isPending: act.busy === x.id,

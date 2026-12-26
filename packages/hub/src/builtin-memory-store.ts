@@ -18,7 +18,7 @@ import { runSqliteTransaction, SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
 import {
   blobToFloat32, buildSafeFtsMatchQuery, computeMemoryContentHash, dotProduct, extractMemoryIdentifiers,
-  float32ToBlob, isChitchatRecallQuery, isTemporalMemoryToken, l2Normalize, normalizeMemoryText,
+  float32ToBlob, l2Normalize, normalizeMemoryText,
   stripStructuredQueryPrefixes, tokenizeForMemoryFts,
 } from "./memory-text-tokens.js";
 import { matchesForgottenTerm } from "./personality.js";
@@ -325,10 +325,10 @@ export class BuiltinMemoryStore {
 
   async retain(input: BuiltinMemoryRetainInput, permit?: SleepPermit): Promise<BuiltinMemoryRetainResult> {
     if (input.callerRole === "worker" && input.bank !== "shared") fail("FORBIDDEN", "Worker 禁止写入个人私有记忆库。");
-    if (input.callerRole === "router" && input.bank !== "private") fail("FORBIDDEN", "主脑禁止向项目共享记忆库写入内容。");
+    if (input.callerRole === "router" && input.bank !== "private") fail("FORBIDDEN", "主脑不能写入工作目录的共享记忆库。");
     const projectId = input.projectId?.trim() || undefined, topicId = input.topicId?.trim() || undefined;
-    if (input.bank === "shared" && (!projectId || input.scopeKind !== "project")) fail("FORBIDDEN", "项目共享记忆必须绑定具体项目。");
-    if (input.scopeKind === "project" && !projectId) fail("INVALID_ARGUMENT", "项目级记忆缺少 projectId。");
+    if (input.bank === "shared" && (!projectId || input.scopeKind !== "project")) fail("FORBIDDEN", "共享记忆必须关联具体的工作目录。");
+    if (input.scopeKind === "project" && !projectId) fail("INVALID_ARGUMENT", "目录记忆缺少工作目录编号（projectId）。");
     if (input.scopeKind === "topic" && !topicId) fail("INVALID_ARGUMENT", "话题级记忆缺少 topicId。");
     const content = normalizeMemoryText(input.content), sourceId = input.sourceId.trim();
     if (!content) fail("INVALID_ARGUMENT", "记忆内容不能为空。");
@@ -494,8 +494,8 @@ export class BuiltinMemoryStore {
 
   async recall(query: string, scope: BuiltinMemoryRecallScope): Promise<BuiltinMemoryRecallHit[]> {
     if (scope.callerRole === "worker" && scope.bank !== "shared") fail("FORBIDDEN", "Worker 禁止读取个人私有记忆库。");
-    if (scope.callerRole === "worker" && !scope.projectId) fail("FORBIDDEN", "非项目独立任务禁止访问共享项目记忆库。");
-    if (scope.bank === "shared" && scope.scopeFilter === "project" && !scope.projectId) fail("INVALID_ARGUMENT", "未绑定项目时不能按 project 作用域检索共享记忆。");
+    if (scope.callerRole === "worker" && !scope.projectId) fail("FORBIDDEN", "未关联工作目录的任务不能访问共享记忆库。");
+    if (scope.bank === "shared" && scope.scopeFilter === "project" && !scope.projectId) fail("INVALID_ARGUMENT", "未关联工作目录，不能按目录检索共享记忆。");
     const hasDateBounds = scope.afterMs !== undefined || scope.beforeMs !== undefined;
     if (scope.afterMs !== undefined && !Number.isFinite(scope.afterMs)) fail("INVALID_ARGUMENT", "afterMs 必须为有效时间戳。");
     if (scope.beforeMs !== undefined && !Number.isFinite(scope.beforeMs)) fail("INVALID_ARGUMENT", "beforeMs 必须为有效时间戳。");

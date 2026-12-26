@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 const variantOwners = new Set(["Select", "SearchField", "NumberField", "ComboBox", "InputGroup"]);
 const inputLeaves = new Set(["Input", "TextArea"]);

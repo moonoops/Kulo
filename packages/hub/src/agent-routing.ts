@@ -192,7 +192,7 @@ export function normalizeAgentDispatchPolicy(value: unknown): P.AgentDispatchPol
         typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id) ||
         ["constructor", "prototype", "__proto__"].includes(id) || P.redactSensitiveText(id) !== id,
       )
-    ) fail("invalid_agent_dispatch_policy", "智能体的项目范围只能包含有效的公开项目编号。", 400);
+    ) fail("invalid_agent_dispatch_policy", "智能体的目录范围只能包含有效的公开目录编号。", 400);
     if (value.projectIds.length) projectIds = [...new Set(value.projectIds as string[])].sort();
   }
   return defaultFor.length ? compact({ defaultFor, projectIds }) : undefined;
@@ -217,7 +217,7 @@ export function assertAgentDefaultScopes(roles: Roles): void {
       const overlap = a.policy.defaultFor.filter((k) => b.policy.defaultFor.includes(k));
       if (!overlap.length || Boolean(a.policy.projectIds) !== Boolean(b.policy.projectIds)) continue;
       if (a.policy.projectIds && !a.policy.projectIds.some((id) => b.policy.projectIds!.includes(id))) continue;
-      fail("agent_default_scope_conflict", `${display(a.role)} 与 ${display(b.role)} 的默认承接范围重叠（${overlap.join("、")}），请保留一个或调整项目范围。`);
+      fail("agent_default_scope_conflict", `${display(a.role)} 与 ${display(b.role)} 的默认承接范围重叠（${overlap.join("、")}），请保留一个或调整目录范围。`);
     }
   }
 }
@@ -530,7 +530,7 @@ function resolveIsolatedMainBrainClient(
 ): P.ExternalClientConnection | undefined {
   if (!mainBrain || mainBrain.enabled === false || !clients) return undefined;
   const kind = P.parseMainBrainProviderId(mainBrain.provider);
-  if (!kind) return undefined;
+  if (!P.isKuloMainBrainKind(kind)) return undefined;
   if ((mainBrain.posture ?? P.mainBrainPostureForKind(kind)) !== "isolated_brain") return undefined;
   const targetEnv = envId ?? mainBrain.envId;
   const candidates = Object.values(clients).filter((c) =>

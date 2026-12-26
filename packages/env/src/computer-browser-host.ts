@@ -8,7 +8,6 @@ import { hasForbiddenPosixPermissions, isOwnerMismatch } from "./platform-fs.js"
 export type MacosChromeBackgroundTaskState = "allowed" | "disallowed" | "unknown";
 export interface ManagedBrowserExecutable { executablePath?: string; source?: "env" | "chrome-for-testing" }
 
-export const FLOW_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 export const SUPPORTED_PLATFORMS = new Set<NodeJS.Platform>(["darwin", "linux", "win32"]);
 const ENV_KEYS = (
   "PATH HOME USER LOGNAME LANG LC_ALL LC_CTYPE TMPDIR TMP TEMP DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR"
@@ -17,7 +16,6 @@ const ENV_KEYS = (
   + " http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS"
   + " KULO_AGENT_BROWSER_PATH KULO_AGENT_DESKTOP_PATH"
 ).split(" ");
-const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const CFT = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 const CHROMIUM = "Chromium.app/Contents/MacOS/Chromium";
 
@@ -33,14 +31,6 @@ export const defined = <T extends Record<string, unknown>>(obj: T): Partial<T> =
   Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 export const allSettledOk = async (tasks: Promise<unknown>[]): Promise<boolean> =>
   !(await Promise.allSettled(tasks)).some((r) => r.status === "rejected");
-
-export function parseHttpsUrl(value: unknown, maxLen = 4096): URL | null {
-  if (typeof value !== "string" || value.length > maxLen) return null;
-  try {
-    const u = new URL(value);
-    return u.protocol === "https:" && !u.username && !u.password && (!u.port || u.port === "443") ? u : null;
-  } catch { return null; }
-}
 
 export function singleFlight<T>(get: () => Promise<T> | undefined, set: (p: Promise<T> | undefined) => void, run: () => Promise<T>): Promise<T> {
   const cur = get();
@@ -104,12 +94,6 @@ export function extractNativeError(env: Record<string, unknown>): { code: string
   const code = typeof d?.code === "string" ? d.code : typeof env.code === "string" ? env.code : "NATIVE_OPERATION_FAILED";
   const message = typeof d?.message === "string" ? d.message : typeof env.error === "string" ? env.error : "Native operation failed";
   return { code: code.slice(0, 128), message };
-}
-
-export function decodeBase64Chunk(data: unknown, maxBytes: number): Buffer | null {
-  if (typeof data !== "string" || data.length > Math.ceil(maxBytes / 3) * 4 || !BASE64_RE.test(data)) return null;
-  const bytes = Buffer.from(data, "base64");
-  return bytes.length > maxBytes ? null : bytes;
 }
 
 const isExec = (p: string) => { try { return fs.statSync(p).isFile() && (fs.accessSync(p, fs.constants.X_OK), true); } catch { return false; } };

@@ -286,14 +286,14 @@ export async function detectReactWorkspace(maybeEnv: ExecutionEnv | undefined, c
     const target = await join([root, ...parts]), names = new Set<string>(), res: string[] = [];
     await readEnvDirPages(env, target, ctx, {
       pageSize: () => Math.min(64, 512 - entryCount),
-      onInvalidPage: () => rtErr("skill_workspace_listing_invalid", "执行设备返回的项目目录列表无效。"),
+      onInvalidPage: () => rtErr("skill_workspace_listing_invalid", "执行设备返回的目录列表无效。"),
       onEntry: async (entry) => {
-        if (names.has(entry.name)) rtErr("skill_workspace_listing_invalid", "执行设备返回了重复的项目目录。");
+        if (names.has(entry.name)) rtErr("skill_workspace_listing_invalid", "执行设备返回了重复的目录。");
         entryCount++;
         names.add(entry.name);
         if (!safeName(entry.name) || entry.kind !== "directory") return;
         const childParts = [...parts, entry.name];
-        if (!eq(entry.path, await join([target, entry.name]))) rtErr("skill_workspace_listing_invalid", "执行设备返回了越界的项目目录。");
+        if (!eq(entry.path, await join([target, entry.name]))) rtErr("skill_workspace_listing_invalid", "执行设备返回的目录超出了授权范围。");
         if (!excluded(childParts) && await isDir(childParts)) res.push(entry.name);
       },
     });
@@ -345,13 +345,13 @@ const sameBinding = (a: ProjectRecord, b: ProjectRecord) =>
   && a.revision === b.revision && a.grantRevision === b.grantRevision && a.scratchRoot === b.scratchRoot;
 
 export async function stageProjectSkillSource(options: StageProjectSkillOptions, source: string): Promise<{ directory: string; dispose(): Promise<void> }> {
-  if (typeof source !== "string" || source.length > 4096 || /[\x00-\x1f\x7f\\?#]/.test(source)) refuse("项目 Skill 来源地址无效。", "invalid_skill_source", 400);
-  const m = /^project:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(.+)$/.exec(source) ?? refuse("请使用 project://项目ID/相对Skill目录。", "invalid_skill_source", 400);
+  if (typeof source !== "string" || source.length > 4096 || /[\x00-\x1f\x7f\\?#]/.test(source)) refuse("工作目录中的 Skill 来源地址无效。", "invalid_skill_source", 400);
+  const m = /^project:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(.+)$/.exec(source) ?? refuse("请使用 project://目录授权ID/Skill相对路径。", "invalid_skill_source", 400);
   const parts = m[2]!.replace(/\/+$/, "").split("/").map((p) => {
     try {
       return decodeURIComponent(p);
     } catch {
-      refuse("项目 Skill 来源编码无效。", "invalid_skill_source", 400);
+      refuse("工作目录中的 Skill 来源编码无效。", "invalid_skill_source", 400);
     }
   });
   const std = (parts[0] === ".agents" || parts[0] === ".pi") && parts[1] === "skills";
@@ -359,12 +359,12 @@ export async function stageProjectSkillSource(options: StageProjectSkillOptions,
   if (std && parts.length < 3) refuse("请指定一个 Skill 目录。", "invalid_skill_source", 400);
   const projectId = m[1]!, ctx = BACKGROUND_CONTEXT, project = await options.projects.ensureAuthorized(projectId, ctx);
   const desc = options.envManager.getEnvDescriptor(project.deviceId);
-  if (!desc?.online) refuse("项目所在设备离线。", "skill_source_offline", 409);
+  if (!desc?.online) refuse("目录所在设备离线。", "skill_source_offline", 409);
   const isWin = (project.platform ?? desc.platform) === "win32", { paths, eq, within } = makePathPolicy(isWin), scratchRoot = project.scratchRoot;
   if (!scratchRoot || !paths.isAbsolute(scratchRoot) || !paths.isAbsolute(project.workspaceDir) || within(scratchRoot, project.workspaceDir) || within(project.workspaceDir, scratchRoot))
-    refuse("项目尚未提供独立的受管暂存目录。", "skill_source_scratch_unavailable", 409);
+    refuse("尚未为此工作目录提供独立的受管暂存目录。", "skill_source_scratch_unavailable", 409);
   const scratchDir = paths.join(scratchRoot, `skill-import-${randomUUID()}`);
-  if (!within(scratchDir, scratchRoot) || eq(scratchDir, scratchRoot)) refuse("项目暂存授权无效。");
+  if (!within(scratchDir, scratchRoot) || eq(scratchDir, scratchRoot)) refuse("暂存目录授权无效。");
   const env: ExecutionEnv = options.envManager.createWorkerExecutionEnv(project.deviceId, project.workspaceDir, {
     projectId: project.id, grantRevision: project.grantRevision, scratchDir, readOnly: true,
   });
@@ -382,10 +382,10 @@ export async function stageProjectSkillSource(options: StageProjectSkillOptions,
     await fsp.chmod(stagingRoot, 0o700);
     directory = await createTempDir(stagingRoot, "project-");
     const { root, canonRoot, canonValid, join, info } = await openEnvTree(env, project.workspaceDir, ctx, isWin);
-    if (!paths.isAbsolute(canonRoot) || !canonValid) refuse("项目目录边界无效。");
-    if ((await info(root, false))?.kind !== "directory") refuse("项目目录不可用。");
+    if (!paths.isAbsolute(canonRoot) || !canonValid) refuse("工作目录边界无效。");
+    if ((await info(root, false))?.kind !== "directory") refuse("工作目录不可用。");
     const inspect = async (target: string, expected: string, expectedKind?: "directory" | "file") => {
-      if (!within(target, root)) refuse("Skill 来源超出项目目录。");
+      if (!within(target, root)) refuse("Skill 来源超出已授权的工作目录。");
       const fi = (await info(target, false))!;
       if (fi.kind !== "directory" && fi.kind !== "file") refuse("Skill 不能包含符号链接或特殊文件。");
       if (expectedKind && fi.kind !== expectedKind) srcChanged("Skill 来源文件类型发生变化。");
@@ -393,7 +393,7 @@ export async function stageProjectSkillSource(options: StageProjectSkillOptions,
       if (!within(canonical, canonRoot) || !eq(canonical, expected)) srcChanged("Skill 来源实际位置已变化。");
       return fi;
     };
-    const assertBinding = async () => void (!sameBinding(project, await options.projects.get(projectId, ctx)) && srcChanged("项目或授权已变化，请重新导入 Skill。"));
+    const assertBinding = async () => void (!sameBinding(project, await options.projects.get(projectId, ctx)) && srcChanged("目录或授权已变化，请重新导入 Skill。"));
     let pkgRoot = root, canonPkg = canonRoot;
     for (let i = 0; i < parts.length; i++) {
       pkgRoot = await join([root, ...parts.slice(0, i + 1)]);
@@ -441,14 +441,14 @@ export async function stageProjectSkillSource(options: StageProjectSkillOptions,
         srcChanged("Skill 来源在导入期间发生变化。");
     }
     await assertBinding();
-    if (!options.envManager.getEnvDescriptor(project.deviceId)?.online) refuse("项目所在设备已离线。", "skill_source_offline", 409);
+    if (!options.envManager.getEnvDescriptor(project.deviceId)?.online) refuse("目录所在设备已离线。", "skill_source_offline", 409);
     ok = true;
     return { directory, dispose: () => rmSafe(directory!) };
   } finally {
     try {
       if ((await options.envManager.releaseWorkerExecutionEnv(project.deviceId, project.workspaceDir, { scratchDir })).cleanupPending)
-        refuse("项目读取环境尚未完成清理，请稍后重试。", "skill_source_cleanup_pending", 409);
-      if (ok && !sameBinding(project, await options.projects.get(projectId, ctx))) srcChanged("项目或授权已变化，请重新导入 Skill。");
+        refuse("工作目录读取环境尚未完成清理，请稍后重试。", "skill_source_cleanup_pending", 409);
+      if (ok && !sameBinding(project, await options.projects.get(projectId, ctx))) srcChanged("目录或授权已变化，请重新导入 Skill。");
     } catch (err) {
       ok = false;
       throw err;

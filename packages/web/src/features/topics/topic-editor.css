@@ -2,6 +2,11 @@
   height: min(656px, calc(100dvh - 40px));
   max-height: calc(100dvh - 40px);
 }
+.kulo-topic-editor .kulo-topic-avatar-stack + .kulo-cat-picker-check {
+  top: 0;
+  right: 0;
+  bottom: auto;
+}
 .kulo-topic-editor .tabs__panel > .kulo-form-field,
 .kulo-topic-editor .kulo-topic-document {
   height: 100%;

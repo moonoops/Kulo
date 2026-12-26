@@ -294,7 +294,7 @@ export class KuloMediaJobs {
         await this.#o.validateSource(source);
       } else {
         await this.#o.validateSource?.(source);
-        check(!job.source.ticketId || job.submitted || job.outputs, 403, "media_worker_resume_required", "请由所属工单的当前 Worker 继续此未提交作业。");
+        check(!job.source.ticketId || job.submitted || job.outputs, 403, "media_worker_resume_required", "请由原任务的当前执行成员继续此未提交作业。");
       }
     }
     await this.#change(id, (v) => {

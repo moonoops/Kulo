@@ -222,12 +222,16 @@ export function decodeRelayUint32(bytes: Uint8Array): number {
 }
 
 export interface RelayDirectTarget { host: string; port: number; transport: "tailscale" | "lan" }
+export const RELAY_MAX_DIRECT_FORWARDS = 64;
+export interface RelayDirectForward { address: string; port: number }
 export interface HubRelayConfigDirective {
   configRevision: number; enabled: boolean; listenPort: number; hubId: string; expectedSpkiSHA256: string;
   leaseExpiresAt: number; directTargets: RelayDirectTarget[]; wsRelayPath: "/ws/relay"; maxConnections: number; maxPerIpConnections: number;
 }
 export interface EnvRelayStatusReport {
   configRevision: number; state: "stopped" | "listening" | "error"; listenPort?: number; backhaulMode?: "direct-tcp" | "ws-relay";
+  /** Current source endpoints of open relay-to-Hub sockets. For display only, never authorization. */
+  directForwards?: RelayDirectForward[];
   activeConnections: number; firewall?: PublicFirewallStatus; error?: string; errorCode?: "public_port_in_use" | "backhaul_unavailable" | "relay_error";
 }
 export interface HubPublicProbeRequest { requestId: string; configRevision: number; origin: string; expectedSpkiSHA256: string; hubId: string; probeNonce: string; timeoutMs: number }

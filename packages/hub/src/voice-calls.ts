@@ -194,7 +194,7 @@ export class KuloVoiceCalls {
         if ((resumeCallId && resumeCallId !== c.id) || (offerCallGroupId && offerCallGroupId !== c.callGroupId)) {
           const ctx = await this.#opts.context(c.scope.topicId, c.scope.principalId, effResume, effGroup);
           if (ctx.conversationId !== c.conversationId || ctx.projectScope !== c.ctx.projectScope) {
-            fail(409, "voice_topic_changed", "通话所属会话或项目授权已变更。");
+            fail(409, "voice_topic_changed", "通话所属会话或目录授权已变更。");
           }
           c.ctx = ctx;
           const nextGroup = ctx.callGroupId ?? recentHint;
@@ -353,7 +353,7 @@ export class KuloVoiceCalls {
       return !c.revoked && !c.sealed;
     } catch {
       c.revoked = true;
-      void this.#fail(c, "通话所属会话或项目权限已变更，请重新发起。", "voice_topic_changed");
+      void this.#fail(c, "通话所属会话或目录权限已变更，请重新发起。", "voice_topic_changed");
       return false;
     }
   }

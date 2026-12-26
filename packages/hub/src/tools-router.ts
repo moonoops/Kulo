@@ -253,7 +253,7 @@ export function createOrchestratorToolsExtension(
     execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
     source_request_id: optStr("Source requestId."),
     android_device_ids: opt(arr(str(), { maxItems: 8, description: "Android device IDs." })),
-    project_id: optStr("Project ID."), connection_ids: optStrArr("Connection IDs."),
+    project_id: optStr("Directory grant ID."), connection_ids: optStrArr("Connection IDs."),
     inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Inline wait ms (0-30000)." })),
     supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }), { description: "Replaced tickets." })),
     board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
@@ -295,7 +295,7 @@ export function createOrchestratorToolsExtension(
         browser_session_inherit_reason: out.browserSessionInheritReason,
         blocked_by_pending_merge: out.blockedByPendingMerge ? {
           ticket_id: out.blockedByPendingMerge.ticketId, title: out.blockedByPendingMerge.title,
-          hint: "An earlier ticket on this project still has unmerged staged changes holding the project write lock. "
+          hint: "An earlier task has unmerged staged changes and holds the write lock on this directory. "
             + "Inspect and apply it via kulo_inspect_staged_diff / kulo_apply_staged_changes, steer it in place, "
             + "or close/discard it via kulo_close before this queued write ticket can run.",
         } : undefined,
@@ -467,7 +467,7 @@ export function createOrchestratorToolsExtension(
   const inspectStagedDiffTool = defMain(
     "kulo_inspect_staged_diff",
     "Inspect the isolated staged workspace diff produced by a task before merging "
-    + "back into the project directory. Omit file_path for summary, or specify file_path for full unified diff. "
+    + "back into the original directory. Omit file_path for summary, or specify file_path for full unified diff. "
     + "关键词：查看暂存改动 代码差异 diff 审查补丁",
     { ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") },
     ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.",
@@ -477,7 +477,7 @@ export function createOrchestratorToolsExtension(
 
   const applyStagedChangesTool = defMain(
     "kulo_apply_staged_changes",
-    "Merge reviewed staged workspace changes back into the authorized project directory "
+    "Merge reviewed staged workspace changes back into the authorized working directory "
     + "only after the user confirms the exact reviewed version. Always leave edits staged when requested. "
     + "关键词：合并暂存改动 应用代码补丁 落地工作区修改",
     {
@@ -693,7 +693,7 @@ export function createOrchestratorToolsExtension(
       status: optEnum(["active", "archived"] as const, { description: "Board status." }),
       goal_id: optStr("Goal ID."),
       check_back_id: optStr("CheckBack ID for schedule_check_back or control_check_back."),
-      topic_id: optStr("Optional authorized Topic ID."), project_id: optStr("Optional Project ID."),
+      topic_id: optStr("Optional authorized Topic ID."), project_id: optStr("Optional directory grant ID."),
       owner: optStr("Goal owner ID (default current caller)."), supervisors: optStrArr("Supervisor member IDs."),
       user_words: optStr("Original user words."), stop_condition: optStr("Explicit stop condition."),
       delivery_target: optStr("Delivery target (e.g. 'chat')."),

@@ -166,12 +166,12 @@ export function createDeviceSshRuntime(deps: {
 
   const inspectSshCredential = (id: string) => {
     const connection = connections.getConnectionRecord(id);
-    if (!connection) return { eligible: false, reason: "找不到所选的 SSH 凭据，请先在「授权凭据」中添加并验证。" };
+    if (!connection) return { eligible: false, reason: "找不到所选的 SSH 凭据，请先在「连接与凭据」中添加并验证。" };
     if (connection.kind !== "ssh") return { connection, eligible: false, reason: "所选凭据不是 SSH 服务器类型。" };
     const boundDevice = devices.findSshDevicesByConnectionId(id)[0];
     if (boundDevice) return { connection, boundDevice, eligible: false, reason: `该 SSH 凭据已关联设备「${boundDevice.name}」，无需重复添加。` };
-    if (!connection.hasCredential || !connection.host || !connection.username) return { connection, eligible: false, reason: "该 SSH 凭据信息不完整，请先在「授权凭据」补全并验证。" };
-    if (connection.status !== "verified" || !connection.hostFingerprint) return { connection, eligible: false, reason: "该 SSH 凭据尚未验证通过，请先在「授权凭据」完成指纹确认与连接测试。" };
+    if (!connection.hasCredential || !connection.host || !connection.username) return { connection, eligible: false, reason: "该 SSH 凭据信息不完整，请先在「连接与凭据」补全并验证。" };
+    if (connection.status !== "verified" || !connection.hostFingerprint) return { connection, eligible: false, reason: "该 SSH 凭据尚未验证通过，请先在「连接与凭据」完成指纹确认与连接测试。" };
     return { connection, eligible: true };
   };
   const inspectLocalSshHost = (alias: string) => {

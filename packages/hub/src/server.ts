@@ -232,7 +232,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
         };
         if (await handleWatchClientRoutes(routeCtx, {
           devices, clientEvents: wsHub.clientEvents, writeTopicReads: wsHub.writeTopicReads, apnsRuntime: pushWiring.apnsRuntime,
-          publishClientSnapshot: wsHub.publishClientSnapshot, transportRoute: cluster.transportRoute,
+          publishClientSnapshot: wsHub.publishClientSnapshot, transportEvidence: cluster.transportEvidence,
         })) return;
         if (!authority.principalId) {
           const forbidden = cluster.isMobileConnector(req) && parsedUrl.searchParams.has("token") &&

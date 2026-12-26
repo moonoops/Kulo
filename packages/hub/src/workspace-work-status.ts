@@ -35,7 +35,8 @@ function collectValidKuloSharedProjects(scope: TicketReviewScope): string[] {
     const pid = tp?.projectId;
     if (!pid || tp.deletedAt !== undefined || tp.archived) continue;
     const proj = projects[pid];
-    if (!proj || proj.deletedAt !== undefined || proj.dataPolicy !== undefined) continue;
+    if (!proj || proj.deletedAt !== undefined || proj.dataPolicy !== undefined || proj.requiresAuthorization
+      || !P.matchesTopicDirectory(tp, pid, proj.grantRevision)) continue;
     if (scope.projects?.needsAuthorization?.[pid] || scope.projects?.bindings?.[pid]) continue;
     const hasKulo = tp.id === "root" || !tp.collaboration
       || (tp.collaboration.kind === "direct"

@@ -4,6 +4,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-http-proxy";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import * as P from "@kulo/protocol";
+import { tokenLimit } from "./config.js";
 import { asRecord, compact, readNonEmptyString } from "./core/validation.js";
 import { fetchFishAudioModels, isFishAudioBaseUrl } from "./fish-audio-catalog.js";
 import { getDirectDispatcher } from "./http-transport.js";
@@ -14,7 +15,7 @@ import { fetchVertexPublicModels } from "./vertex-public-catalog.js";
 export interface RawDiscoveredModel {
   id: string; purpose?: P.ModelPurpose; protocolAdapter?: P.ModelProtocolAdapter; voices?: string[];
   inputModalities?: P.ModelModality[]; outputModalities?: P.ModelModality[];
-  reasoning?: boolean; name?: string; contextWindow?: number; maxTokens?: number;
+  reasoning?: boolean; name?: string; contextWindow?: number; maxInputTokens?: number; maxTokens?: number;
 }
 
 const MAX_PAGES = 100;
@@ -171,12 +172,17 @@ export function parseModelListPage(json: unknown, api: P.CustomProviderApi): { m
       : methods?.includes("bidiGenerateContent") && inferred === "chat" ? "live"
       : methods?.some((m) => m === "embedContent" || m === "batchEmbedContents") && inferred === "chat" ? "embedding"
       : inferred !== "chat" ? inferred : undefined;
-    const cw = item.context_window ?? item.context_length ?? item.inputTokenLimit ?? top?.context_length;
-    const mt = item.max_tokens ?? item.max_output_tokens ?? item.outputTokenLimit ?? top?.max_completion_tokens;
+    // Some APIs publish a model-wide window and a smaller limit for the route.
+    // Do not infer the available input from the maximum completion length.
+    const contextWindow = tokenLimit(item.context_window) ?? tokenLimit(item.context_length) ?? tokenLimit(item.contextWindow);
+    const limits = [item.max_input_tokens, item.inputTokenLimit, item.input_token_limit,
+      item.maxInputTokens, top?.context_length, top?.max_input_tokens].map(tokenLimit).filter((v): v is number => v !== undefined);
+    const maxInputTokens = limits.length ? Math.min(...limits, contextWindow ?? Infinity) : undefined;
+    const maxTokens = tokenLimit(item.max_output_tokens) ?? tokenLimit(item.outputTokenLimit)
+      ?? tokenLimit(top?.max_completion_tokens) ?? tokenLimit(item.max_tokens);
     return [compact({
       id, purpose, inputModalities, outputModalities, reasoning, name,
-      contextWindow: typeof cw === "number" && Number.isFinite(cw) && cw > 0 ? Math.round(cw) : undefined,
-      maxTokens: typeof mt === "number" && Number.isFinite(mt) && mt > 0 ? Math.round(mt) : undefined,
+      contextWindow: contextWindow ?? maxInputTokens, maxInputTokens, maxTokens,
     })];
   });
   return { models, body };

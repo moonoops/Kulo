@@ -276,9 +276,9 @@ export const PushE2eeVectorsSchema = z.strictObject({
 });
 export type PushE2eeVectors = z.infer<typeof PushE2eeVectorsSchema>;
 
-// --- External Push Channels (Bark / ntfy / Webhook) ---
+// --- External Push Channels (Bark / ntfy / Webhook / Telegram) ---
 
-export const PushChannelTypeSchema = z.enum(["bark", "ntfy", "webhook"]);
+export const PushChannelTypeSchema = z.enum(["bark", "ntfy", "webhook", "telegram"]);
 export type PushChannelType = z.infer<typeof PushChannelTypeSchema>;
 export const PushChannelTriggerModeSchema = z.enum(["fallback_when_no_apns", "always_offline"]);
 export type PushChannelTriggerMode = z.infer<typeof PushChannelTriggerModeSchema>;
@@ -304,7 +304,7 @@ export type PushChannelTargetParseResult =
   | { ok: true; target: PushChannelTarget; defaultName: string; endpointSummary: string }
   | { ok: false; error: "invalid_input" | "empty_input" | "invalid_type" | "invalid_url" | "invalid_bark_key" | "invalid_ntfy_topic" };
 
-function detectTargetType(url: URL, path: string, firstSegment: string): PushChannelType {
+function detectTargetType(url: URL, path: string, firstSegment: string): PushChannelTarget["type"] {
   const host = url.hostname.replace(/\.$/, "");
   if (host === "api.day.app") return "bark";
   if (host === "ntfy.sh") return "ntfy";
@@ -315,7 +315,7 @@ function detectTargetType(url: URL, path: string, firstSegment: string): PushCha
 
 export function parsePushChannelTargetInput(raw: string, explicitType?: PushChannelType): PushChannelTargetParseResult {
   if (typeof raw !== "string") return { ok: false, error: "invalid_input" };
-  if (explicitType !== undefined && !PushChannelTypeSchema.safeParse(explicitType).success) return { ok: false, error: "invalid_type" };
+  if (explicitType === "telegram" || (explicitType !== undefined && !PushChannelTypeSchema.safeParse(explicitType).success)) return { ok: false, error: "invalid_type" };
   const value = raw.trim();
   if (!value) return { ok: false, error: "empty_input" };
   const address = bareBarkKey.test(value) && (explicitType === undefined || explicitType === "bark") ? `https://api.day.app/${value}` : value;
@@ -348,10 +348,35 @@ export const NtfyPushChannelConfigSchema = ntfyTarget.extend({ ...policy, auth: 
 export type NtfyPushChannelConfig = z.infer<typeof NtfyPushChannelConfigSchema>;
 export const WebhookPushChannelConfigSchema = webhookTarget.extend({ ...policy, signingSecret: nonempty, authHeader: authHeader.optional() });
 export type WebhookPushChannelConfig = z.infer<typeof WebhookPushChannelConfigSchema>;
-export const PushChannelConfigSchema = z.discriminatedUnion("type", [BarkPushChannelConfigSchema, NtfyPushChannelConfigSchema, WebhookPushChannelConfigSchema]);
+// Telegram is never created by parsing a URL. The Hub verifies a private chat
+// before admitting a target to the existing push policy and delivery queue.
+const tgRemark = z.string().trim().max(80).refine(v => !/[\x00-\x1f\x7f]|\d+(:|%3a)[\w-]{20,}|:\/\//i.test(v));
+const tgTarget = {
+  botToken: z.string().regex(/^[1-9]\d{0,15}:[A-Za-z0-9_-]{30,80}$/),
+  chatId: z.string().regex(/^[1-9]\d{0,15}$/).refine(v => Number.isSafeInteger(Number(v))),
+};
+const tgBinding = { id: z.uuidv4(), updatedAt: timestampMs };
+const tgPreferences = { remark: tgRemark, allAgentsAvailable: z.boolean() };
+export const TelegramBeginSchema = z.strictObject({ ...tgTarget, replace: z.strictObject(tgBinding).optional() });
+export const TelegramChallengeSchema = z.strictObject({ challengeId: z.uuidv4(), accountLabel: nonempty, expiresAt: timestampMs });
+export const TelegramConfirmSchema = z.strictObject({
+  challengeId: z.uuidv4(), code: z.string().regex(/^\d{6}$/), remark: tgRemark.default(""), allAgentsAvailable: z.boolean().default(false),
+});
+export const TelegramPolicySchema = z.strictObject({
+  ...z.strictObject({ ...tgPreferences, enabled: policy.enabled, contentPreview: policy.contentPreview,
+    triggerMode: policy.triggerMode, categories: policy.categories }).partial().shape,
+  ...tgBinding,
+});
+export const TelegramBindingSchema = z.strictObject(tgBinding);
+export const TelegramPushChannelConfigSchema = z.strictObject({
+  type: z.literal("telegram"), ...policy, ...tgTarget, botName: z.string().regex(/^[a-zA-Z0-9_]{1,64}$/),
+  deviceId: nonempty, boundAt: timestampMs, ...tgPreferences,
+});
+export type TelegramPushChannelConfig = z.infer<typeof TelegramPushChannelConfigSchema>;
+export const PushChannelConfigSchema = z.discriminatedUnion("type", [BarkPushChannelConfigSchema, NtfyPushChannelConfigSchema, WebhookPushChannelConfigSchema, TelegramPushChannelConfigSchema]);
 export type PushChannelConfig = z.infer<typeof PushChannelConfigSchema>;
 
-type ChannelPreviewSettings = Pick<PushChannelConfig, "contentPreview"> & (Pick<NtfyPushChannelConfig, "type" | "serverOrigin"> | { type: "bark" | "webhook" });
+type ChannelPreviewSettings = Pick<PushChannelConfig, "contentPreview"> & (Pick<NtfyPushChannelConfig, "type" | "serverOrigin"> | { type: "bark" | "webhook" | "telegram" });
 export function resolvePushChannelContentPreview(channel: ChannelPreviewSettings, global: ApnsContentPreviewMode): ApnsContentPreviewMode {
   if (global === "none" || channel.contentPreview === "none") return "none";
   if (global === "title" || channel.contentPreview === "title") return "title";
@@ -376,10 +401,16 @@ export type PushChannelUpdateRequest = z.infer<typeof PushChannelUpdateRequestSc
 
 const failureCode = z.enum(["invalid_target", "outbound_blocked", "vault_unavailable", "transport_error", "timeout", "http_error", "provider_error"]);
 const viewFields = { ...policy, id: nonempty, endpointSummary: endpointOrigin, ready: z.boolean(), updatedAt: timestampMs.optional(), lastSuccessAt: timestampMs.optional(), lastErrorAt: timestampMs.optional(), lastErrorCode: failureCode.optional() };
+export const TelegramChannelViewSchema = z.strictObject({
+  ...viewFields, type: z.literal("telegram"), endpointSummary: z.literal("https://api.telegram.org"), updatedAt: timestampMs,
+  deviceId: nonempty, boundAt: timestampMs, accountLabel: nonempty, accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/), ...tgPreferences,
+});
+export type TelegramChannelView = z.infer<typeof TelegramChannelViewSchema>;
 export const PushChannelViewSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...viewFields, type: barkTarget.shape.type, hasDeviceKey: z.boolean(), hasBarkEncryptKey: z.boolean() }),
   z.strictObject({ ...viewFields, type: ntfyTarget.shape.type, authType: z.enum(["none", "bearer", "basic"]) }),
   z.strictObject({ ...viewFields, type: webhookTarget.shape.type, hasSigningSecret: z.boolean(), hasAuthHeader: z.boolean() }),
+  TelegramChannelViewSchema,
 ]);
 export type PushChannelView = z.infer<typeof PushChannelViewSchema>;
 export const PushChannelTestResponseSchema = z.discriminatedUnion("ok", [

@@ -1,0 +1,20 @@
+.kulo-model-browser { container: model-browser / inline-size; min-width: 0; }
+.kulo-model-split {
+  display: grid; grid-template-rows: minmax(0, 1fr); grid-template-columns: minmax(244px, 38%) minmax(0, 1fr);
+  height: min(376px, 66dvh); min-height: 260px;
+  border: 1px solid var(--kulo-list-edge); border-radius: var(--kulo-list-radius); overflow: clip;
+}
+.kulo-model-sources, .kulo-model-results {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+.kulo-model-sources {
+  background: var(--kulo-list-background); border-inline-end: 1px solid var(--separator);
+}
+.kulo-model-results > .alert { flex-shrink: 0; width: auto; margin: var(--kulo-space-3); overflow-wrap: anywhere; }
+@container model-browser (max-width: 540px) {
+  .kulo-model-split {
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, auto) minmax(200px, 1fr);
+    height: min(668px, 100dvh - 124px); min-height: 404px;
+  }
+  .kulo-model-sources { max-height: min(324px, 39dvh); border-inline-end: 0; border-bottom: 1px solid var(--separator); }
+}

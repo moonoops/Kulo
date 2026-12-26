@@ -3,11 +3,14 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
-import { CompactionEntry, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
+import { estimateBudgetMessageTokens as estimateMessageTokens } from "../packages/hub/src/context-token-estimate.js";
+import { CompactionEntry, Harness, ToolResultEntry, UsageDoc, UserEntry, createRegistry, defineExtension, type EntryRecord } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { describe, expect, it, vi } from "vitest";
 import { createKuloShellTool, normalizeShellOutput, takeShellCapture } from "../packages/env/src/shell-output.js";
 import { CLUSTER_SYNC_SQLITE_DBS, CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS } from "../packages/hub/src/cluster-sync-extras.js";
 import { checkpointFacts, compactionCandidate, completeCheckpoint } from "../packages/hub/src/compaction-policy.js";
+import { createRedactedCompactionController, sanitizeCompactionHistory, withKuloCompactionModels } from "../packages/hub/src/compaction-redaction.js";
 import { calibratedContextTokens, calibrateWireRatio, SoftCompactionState } from "../packages/hub/src/context-compaction.js";
 import {
   backupDatabase, clearEphemeralDatabases, HUB_DATABASES, HUB_EPHEMERAL_FILES,
@@ -16,10 +19,11 @@ import {
 import { createArchive, unpackArchive } from "../packages/hub/src/data-archive.js";
 import { exportKey } from "../packages/hub/src/data-key.js";
 import { TOOL_OVERFLOW_MARKER_RE } from "../packages/hub/src/report-overflow.js";
+import { normalizeCompactionConfig } from "../packages/hub/src/settings-roles.js";
 import { toolOutputArchive } from "../packages/hub/src/tool-output-archive.js";
 import { TurnContextDoc } from "../packages/hub/src/turn-context.js";
 import { MemoryKeyStore } from "./helpers/domain-fixtures.js";
-import { allToolResults, createHubFixture, respond, sendAndWait, textTurn, toolResultText, toolTurn, transportFixture } from "./helpers/hub-harness.js";
+import { allToolResults, createHubFixture, createScriptedModels, respond, sendAndWait, textTurn, toolResultText, toolTurn, transportFixture } from "./helpers/hub-harness.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
 const name = "tool-archive.sqlite";
@@ -107,9 +111,9 @@ describe("local disposable archive", () => {
 });
 
 type Hub = Awaited<ReturnType<typeof createHubFixture>>["hub"];
-async function cut(hub: Hub) {
+async function cut(hub: Hub, overrides: { reserveTokens?: number } = {}) {
   const cv = hub.rootConversation, model = (await cv.agent(BG)).model!;
-  await cv.configure({ compaction: { modelOverrides: { [model.provider + "/" + model.modelId]: { keepRecentTokens: 128 } } } }, BG);
+  await cv.configure({ compaction: { modelOverrides: { [model.provider + "/" + model.modelId]: { keepRecentTokens: 128, ...overrides } } } }, BG);
   const done = await hub.harness.waitForTask(await cv.compact(undefined, BG), BG);
   if (done.state.outcome.status === "completed" && done.state.outcome.result.submissionId) {
     await (await hub.harness.submission(done.state.outcome.result.submissionId, BG))!.wait(BG);
@@ -123,6 +127,33 @@ async function history(hub: Hub) {
 }
 
 describe("wire prefix and durable baseline", () => {
+  it("starts a fresh reasoning chain after compaction while preserving the summary, recent tool round and later signatures", async () => {
+    const { hub, captures } = await transportFixture(i => respond(i, i === 4 ? "kulo_status" : undefined,
+      i === 6 ? undefined : { type: "reasoning", id: "rs_" + i, summary: [], encrypted_content: "ReasoningFixture" + i }));
+    await history(hub);
+    expect(captures).toHaveLength(5);
+    expect(captures.at(-1)?.requestJson).toContain("ReasoningFixture4");
+    const head = await cut(hub);
+    expect(head?.kind).toBe(CompactionEntry.kind);
+    expect(captures).toHaveLength(6);
+    for (const msg of ["Continue after summary", "After the new signature"]) {
+      expect((await sendAndWait(hub, msg)).status).toBe("done");
+      const wire = captures.at(-1)!.requestJson!;
+      expect(wire).toContain("<summary>");
+      expect(wire).toContain("QUESTION-4");
+      expect(wire).toContain("Done 5");
+      expect(wire).not.toMatch(/ReasoningFixture[1-5]|rs_[1-5]|fc_4/);
+      expect(JSON.parse(wire).input.filter((m: { call_id?: string }) => m.call_id === "call_4")
+        .map((m: { type: string }) => m.type)).toEqual(["function_call", "function_call_output"]);
+      expect((await hub.rootConversation.context(BG)).head?.id).toBe(head?.id);
+    }
+    expect(captures.at(-1)?.requestJson).toContain("ReasoningFixture7");
+    expect(JSON.stringify((await hub.rootConversation.context(BG)).messages)).toContain("ReasoningFixture4");
+    await hub.personality.addForgottenTerm("QUESTION-4");
+    await sendAndWait(hub, "Fresh start");
+    expect(captures.at(-1)?.requestJson).not.toMatch(/ReasoningFixture|QUESTION-4|<summary>/);
+  });
+
   it.each(["previous_response_id", "server_tool", "history_edit"])("isolates unsafe provider payloads (%s)", async change => {
     let mutate = false;
     const { hub, captures } = await transportFixture(i => respond(i), async payload => {
@@ -148,12 +179,15 @@ describe("wire prefix and durable baseline", () => {
   });
 
   it.each([false, true])("shares exactly the proved prefix, discards tool calls and isolates once (tool=%s)", async tool => {
-    const { hub, captures } = await transportFixture(i => respond(i, i === 5 && tool ? "kulo_status" : undefined));
+    const { hub, captures, model } = await transportFixture(i => respond(i, i === 5 && tool ? "kulo_status" : undefined));
     await history(hub);
     const head = await cut(hub);
     expect(head?.kind).toBe(CompactionEntry.kind);
     const bodies = captures.map(c => JSON.parse(c.requestJson!));
     const prior = bodies[3], shared = bodies[4];
+    // The fixture has plenty of context. Both summary paths can use the
+    // full model output window, including reasoning, just like normal turns.
+    expect(shared.max_output_tokens).toBe(model.maxTokens);
     expect(shared.tools).toEqual(prior.tools);
     expect(shared.prompt_cache_key).toBe(prior.prompt_cache_key);
     expect(shared.input.slice(0, -1)).toEqual(prior.input.slice(0, shared.input.length - 1));
@@ -161,7 +195,10 @@ describe("wire prefix and durable baseline", () => {
     expect(JSON.stringify(shared.input)).not.toContain("QUESTION-4");
     expect(JSON.stringify(shared.input.at(-1))).toContain("Never call tools");
     expect(bodies).toHaveLength(tool ? 6 : 5);
+    const usage = await hub.harness.snapshot(UsageDoc, hub.rootConversation.id, BG);
+    expect(usage?.models[model.provider + "/" + model.id]?.totalTokens).toBe(bodies.length * 3);
     if (tool) {
+      expect(bodies[5].max_output_tokens).toBe(model.maxTokens);
       expect(bodies[5].tools?.length ?? 0).toBe(0);
       expect(bodies[5].prompt_cache_key).toBeUndefined();
       expect(JSON.stringify(head?.model)).toContain("Done 6");
@@ -306,6 +343,106 @@ it("binary-searches cuts among complete old rounds, retaining intent and the rec
   expect(JSON.stringify(messages)).toBe(source);
 });
 
+it("preserves a disabled background threshold across settings updates and restart", async () => {
+  const { hub, reopen } = await transportFixture(i => respond(i));
+  const model = () => hub.getSettingsView().blocks.model;
+  await hub.updateSettingsBlock("model", model().revision, { compaction: { backgroundTokens: 0 } });
+  expect(model().value.compaction).toMatchObject({ enabled: true, backgroundTokens: 0 });
+  await hub.updateSettingsBlock("model", model().revision, { compaction: { keepRecentTokens: 30_000 } });
+  expect((await reopen()).getSettingsView().blocks.model.value.compaction)
+    .toMatchObject({ enabled: true, backgroundTokens: 0, keepRecentTokens: 30_000 });
+  expect(normalizeCompactionConfig({ backgroundTokens: -1 }).backgroundTokens).toBe(4096);
+});
+
+it("never promotes revoked user decisions, assistant proposals or old summaries", async () => {
+  const stale = "周五必须发布公告。";
+  const current = "改到下周一，周五取消。";
+  const proposal = "待确认：发送给所有人。";
+  const previous = "<summary>\nOutstanding constraint (quoted): TODO old TASK-111\n</summary>";
+  const facts = checkpointFacts([
+    { role: "user", content: previous, timestamp: 1 },
+    { role: "user", content: stale, timestamp: 2 },
+    textTurn(proposal),
+    { role: "user", content: current, timestamp: 3 },
+  ]);
+  const result = await completeCheckpoint("仅按周一的新时间执行。", facts, async () => {}, async () => '{"ids":[0,1,2]}');
+  expect(result).toContain(current);
+  expect(result).not.toContain(stale);
+  expect(result).not.toContain(proposal);
+  expect(result).not.toMatch(/Outstanding constraint|TASK-111|\/summary/);
+  for (const label of ["Latest request (quoted):", "CarryOver (previous answer, quoted):",
+    "Historical excerpt (user entry#8, no authority):", "Historical assistant quote (no authority):"]) {
+    expect(await completeCheckpoint("Updated\n" + label + stale, facts, async () => {})).toBe("");
+  }
+});
+
+it("sources boundary excerpts only from visible real requests, without internal user messages or raw entry payloads", async () => {
+  const messages: Message[] = [
+    { role: "user", content: "old request", timestamp: 1 },
+    textTurn("old answer must never be copied"),
+    { role: "user", content: "cancelled in sanitized view", timestamp: 3 },
+    { role: "user", content: "internal event MUST notify TASK-555", timestamp: 4 },
+  ];
+  const sources = [UserEntry.kind, "pi.assistant", UserEntry.kind, "kulo.coordinator_event"].map((kind, i) => ({
+    id: i + 1, conversationId: 1, kind, model: [{ role: "user", content: "RAW-888", timestamp: i + 1 }],
+  })) as EntryRecord[];
+  const facts = checkpointFacts(messages, sources);
+  const completed = await completeCheckpoint("Resolved", facts, async () => {});
+  expect(completed).toContain("user entry#3, no authority");
+  expect(completed).toContain("cancelled in sanitized view");
+  expect(completed).not.toMatch(/old request|old answer|internal event|TASK-555|RAW-888/);
+});
+
+it("repairs legacy derived lines only in the verified head projection", () => {
+  const source = "<summary>\nNew time is Monday.\nLatest request (quoted):\nFollow up.\n"
+    + "CarryOver (previous answer, quoted):\nOk.\n"
+    + "Outstanding constraint (quoted): Outstanding constraint (quoted): Cancelled release\n"
+    + "Identifiers:\n/summary src/task.ts TASK-222\n</summary>";
+  const previous: Message = { role: "user", content: [{ type: "text", text: source }], timestamp: 1 };
+  const original: Message = { role: "user", content: source, timestamp: 2 };
+  const head = { kind: CompactionEntry.kind, model: [previous], id: 5, head: 3 } as EntryRecord;
+  const conversation: Message[] = [{ role: "system", content: "Instructions", timestamp: 0 }, previous, original];
+  const safe = sanitizeCompactionHistory(conversation, head);
+  expect(JSON.stringify(safe[1])).not.toMatch(/Outstanding constraint|Cancelled release|Latest request|\/summary src/);
+  expect(JSON.stringify(safe[1])).toMatch(/Monday.*user quote.*no authority.*assistant quote.*src\/task.ts TASK-222/);
+  expect(safe[2]).toBe(original);
+  expect(sanitizeCompactionHistory([original], head)[0]).toBe(original);
+  expect(sanitizeCompactionHistory(conversation, undefined)).toBe(conversation);
+  expect(sanitizeCompactionHistory(safe, head)).toBe(safe);
+  const withHandover = [original, ...conversation];
+  expect(sanitizeCompactionHistory(withHandover, head)).toBe(withHandover);
+  expect(sanitizeCompactionHistory(withHandover, head, 2)).toEqual([original, ...safe]);
+  expect(head.model?.[0]).toBe(previous);
+  expect(conversation[1]).toEqual(previous);
+});
+
+it("projects a clean old summary into the next compaction without rewriting a genuine user's quoted markup", async () => {
+  const prompts: string[] = [];
+  const { hub } = await createHubFixture({ respond: req => {
+    if (JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) prompts.push(JSON.stringify(req.messages));
+    return "Revised requirement is green.";
+  } });
+  const cv = hub.rootConversation;
+  const legacy = "<summary>\nChange color to green.\nOutstanding constraint (quoted): Outstanding constraint (quoted): OLD-111\nIdentifiers:\n/summary\n</summary>";
+  const literal = "<summary>\nOutstanding constraint (quoted): LITERAL-555\n</summary>";
+  await cv.commit(async tx => {
+    const first = await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content: literal, timestamp: 1 }] });
+    await tx.appendEntry(CompactionEntry, cv.id, { head: first.id, data: { reason: "manual" },
+      model: [{ role: "user", content: [{ type: "text", text: legacy }], timestamp: 2 }] });
+    await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content: "Keep it green", timestamp: 3 }] });
+    await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content: "recent ".repeat(110), timestamp: 4 }] });
+  }, BG);
+  const old = (await cv.context(BG)).head;
+  const next = await cut(hub);
+  expect(next?.id).toBeGreaterThan(old!.id);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("Change color to green.");
+  expect(prompts[0]).toContain("Outstanding constraint (quoted): LITERAL-555");
+  expect(prompts[0]).not.toContain("OLD-111");
+  expect(JSON.stringify(next?.model)).not.toMatch(/Outstanding constraint|OLD-111|LITERAL-555/);
+  expect(JSON.stringify(old?.model)).toContain("OLD-111");
+});
+
 it("bounds carry, identifiers and the local audit, and never accepts invented content", async () => {
   const facts = checkpointFacts([
     { role: "user", content: [
@@ -331,11 +468,13 @@ it("bounds carry, identifiers and the local audit, and never accepts invented co
   expect(result).toContain("2. Beta");
   expect(result).not.toContain("invented");
   const partial = await completeCheckpoint("summary", facts, async () => {}, undefined, undefined, 300);
-  expect(partial).toContain("Emergency checkpoint");
+  expect(partial).toContain("summary");
+  expect(partial).not.toContain("Emergency checkpoint");
+  expect(await completeCheckpoint("very long summary ".repeat(100), facts, async () => {}, undefined, undefined, 30)).toBe("");
   expect(partial.length).toBeLessThan(result.length);
 });
 
-it("stops an unresponsive audit at its 4-second deadline, preserving deterministic gaps", async () => {
+it("stops an unresponsive audit at its deadline without assuming suggestions are active", async () => {
   const controller = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
   const audit = vi.fn(async () => {
@@ -347,7 +486,7 @@ it("stops an unresponsive audit at its 4-second deadline, preserving determinist
     const result = await completeCheckpoint("summary", facts, async () => {}, audit);
     expect(timeout).toHaveBeenCalledWith(4000);
     expect(audit).toHaveBeenCalledTimes(1);
-    expect(result).toContain("TODO investigate");
+    expect(result).not.toContain("TODO investigate");
     expect(result).toContain("2. Beta");
   } finally { timeout.mockRestore(); }
 });
@@ -367,13 +506,13 @@ it("rejects a stale summary before it can be installed", async () => {
 });
 
 it("forces both health and credential rewrites through a cacheless, tool-free summary", async () => {
-  const tasks: string[] = [], prompts: string[] = [], policies: Array<{cache?: string; session?: string}> = [];
+  const tasks: string[] = [], prompts: string[] = [], policies: Array<{cache?: string; session?: string; maxTokens?: number}> = [];
   const { hub } = await createHubFixture({
     respond: async (req, call) => {
       if (JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) {
         tasks.push(...(await hub.harness.inspect(BG)).tasks.map(t => t.record.kind));
         prompts.push(JSON.stringify(req.messages));
-        policies.push({ cache: call.options?.cacheRetention, session: call.options?.sessionId });
+        policies.push({ cache: call.options?.cacheRetention, session: call.options?.sessionId, maxTokens: call.options?.maxTokens });
       }
       return "safe reply";
     },
@@ -390,11 +529,59 @@ it("forces both health and credential rewrites through a cacheless, tool-free su
   }, BG);
   const head = await cut(hub);
   expect(head?.kind).toBe(CompactionEntry.kind);
-  expect(policies).toEqual([{ cache: "none", session: undefined }]);
+  expect(policies).toEqual([{ cache: "none", session: undefined, maxTokens: undefined }]);
   expect(prompts[0]).toContain("SAFE_371");
   expect(JSON.stringify([prompts, head?.model])).not.toMatch(/HEALTH_CANARY|HEALTH_RESULT|simulated_value_763/);
   expect(prompts[0]).not.toContain("toolsAdded");
   expect(tasks).toContain("kulo.redacted-compaction-summary");
+});
+
+it("resumes a persisted v1 summary without reusing its old output cap or stale authority", async () => {
+  const db = path.join(useTempDir(), "summary.sqlite");
+  const attempts: unknown[] = [];
+  const scripted = createScriptedModels({ models: [
+    { id: "physical", contextWindow: 16_384, maxTokens: 2_048 }, { id: "retired" },
+  ], respond: (req, { options }) => {
+    attempts.push({ prompt: JSON.stringify(req.messages), reasoning: options?.reasoning, maxTokens: options?.maxTokens });
+    return "finished";
+  } });
+  const redact = (s: string) => s.replaceAll("CANARY", "[removed]");
+  const { task } = createRedactedCompactionController({
+    getHarness: () => harness, authority: async () => "current", redact, wireRatio: () => 2,
+  });
+  const registry = createRegistry();
+  const ext = defineExtension({ name: "summary-fixture", tasks: [task] });
+  registry.install(ext);
+  const open = async () => Harness.open(await openNodeSqliteStorage(db), {
+    models: withKuloCompactionModels(scripted.models, redact, true), registry,
+  }, BG);
+  let harness = await open();
+  const model = { provider: scripted.providerId, modelId: scripted.modelId };
+  const cv = await harness.root(BG, { agent: { model, extensions: [ext] } });
+  const ids = await harness.commit(async tx => {
+    const ids = [];
+    for (const [epoch, ref, promptText] of [
+      ["current", model, "current CANARY"], ["revoked", model, "revoked CANARY"],
+      ["current", { ...model, modelId: "retired" }, "retired"], ["current", model, "notes ".repeat(4_000)],
+      ["current", model, "[消息过长，敏感内容已隐藏]"],
+      ["current", model, ["continued CANARY", "second block CANARY"]],
+    ] as const) {
+      const legacy = { binding: "proof", epoch, model: ref, promptText, maxTokens: 256, thinkingLevel: "high" as const };
+      ids.push(await tx.createTask(task, legacy, { ownership: { kind: "conversation" }, conversationId: cv.id }));
+    }
+    return ids;
+  }, BG);
+  await harness.close(BG);
+  expect(attempts).toHaveLength(0);
+  harness = await open();
+  registerCleanup(() => harness.close(BG));
+  harness.resume();
+  const results = await Promise.all(ids.map(id => harness.waitForTask(id, BG)));
+  expect(results.map(r => r.state.outcome.status)).toEqual(["completed", "aborted", "aborted", "failed", "aborted", "completed"]);
+  expect(attempts).toHaveLength(2);
+  expect(attempts).toContainEqual({ prompt: expect.stringContaining("current [removed]"), reasoning: "high", maxTokens: undefined });
+  expect(attempts).toContainEqual({ prompt: expect.stringMatching(/continued \[removed\].*second block \[removed\]/), reasoning: "high", maxTokens: undefined });
+  expect(JSON.stringify(attempts)).not.toContain("CANARY");
 });
 
 it.each(["context length exceeded", "429 quota exhausted"])("limits classified failures and never retries quota (%s)", async reason => {
@@ -428,9 +615,120 @@ it.each(["context length exceeded", "429 quota exhausted"])("limits classified f
   } else {
     expect(requests).toHaveLength(2);
     expect(requests[1]!.length).toBeLessThan(requests[0]!.length);
-    expect(JSON.stringify(head?.model)).toContain("Emergency checkpoint");
-    expect(JSON.stringify(head?.model)).toContain("TASK-4242");
+    expect(head).toBeUndefined();
+    expect(JSON.stringify((await cv.context(BG)).messages)).toContain("TASK-4242");
   }
+});
+
+it("honors the conversation's thinking alias and refuses an unsplittable prefix above its own input limit", async () => {
+  const calls: string[] = [];
+  const { hub } = await createHubFixture({ scripted: {
+    models: [{ id: "physical", contextWindow: 65_536, maxTokens: 2048 }],
+    respond: (req, { model }) => {
+      if (JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) calls.push(model.id);
+      return "summary";
+    },
+  } });
+  const cv = hub.rootConversation;
+  const alias = "kulo-thinking:" + Buffer.from(JSON.stringify(["physical", "off"])).toString("base64url");
+  await cv.configure({ model: { provider: "openai", modelId: alias } }, BG);
+  await cv.commit(async tx => {
+    for (const [i, content] of ["notes ".repeat(20_000), "recent ".repeat(110)].entries()) {
+      await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content, timestamp: i + 1 }] });
+    }
+  }, BG);
+  const before = await cv.context(BG);
+  expect(await cut(hub, { reserveTokens: 45_000 })).toBeUndefined();
+  const calibration = vi.spyOn(hub._rt.contextGuard, "wireRatio").mockReturnValue(2);
+  try {
+    expect(await cut(hub, { reserveTokens: 4096 })).toBeUndefined();
+    expect(calibration).toHaveBeenCalledWith(+cv.id, expect.objectContaining({ id: "physical" }));
+  } finally { calibration.mockRestore(); }
+  expect(calls).toHaveLength(0);
+  expect((await cv.context(BG)).messages).toEqual(before.messages);
+  expect((await cut(hub, { reserveTokens: 4096 }))?.kind).toBe(CompactionEntry.kind);
+  expect(calls).toEqual(["physical"]);
+});
+
+it.each([true, false])("splits an oversized text prefix at a user boundary, committing only the final merge (success=%s)", async success => {
+  const calls: string[] = [];
+  const budgets: { input: number; output?: number }[] = [];
+  const stale = "周五必须发布公告。", replacement = "改到下周一，周五取消。", first = "暂定周五发布。";
+  const { hub } = await createHubFixture({ scripted: {
+    models: [{ id: "small", contextWindow: 16_384, maxTokens: 12_288 }],
+    respond: (req, { options }) => {
+      if (!JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) return "ok";
+      calls.push(JSON.stringify(req.messages));
+      budgets.push({ input: req.messages.reduce((n, m) => n + estimateMessageTokens(m), 0), output: options?.maxTokens });
+      if (calls.length === 1) return first;
+      return success ? "按新要求改到周一。" : textTurn("incomplete", { stopReason: "length" });
+    },
+  } });
+  const cv = hub.rootConversation;
+  let changedAt = 0;
+  await cv.commit(async tx => {
+    for (const [i, text] of [stale, "old text", "next", replacement, "recent"].entries()) {
+      const entry = await tx.appendEntry(UserEntry, cv.id, { model: [{
+        role: "user", content: "notes ".repeat(i === 4 ? 155 : 2210) + text, timestamp: i + 1,
+      }] });
+      if (i === 3) changedAt = +entry.id;
+    }
+  }, BG);
+  const head = await cut(hub);
+  expect(calls).toHaveLength(2);
+  for (const { input, output } of budgets) {
+    expect(input).toBeLessThan(12_288);
+    expect(output).toBe(16_384 - input - 2_048);
+  }
+  expect(calls[0]).toContain(stale);
+  expect(calls[0]).not.toContain(replacement);
+  expect(calls[1]!.indexOf(first)).toBeGreaterThan(-1);
+  expect(calls[1]!.indexOf(replacement)).toBeGreaterThan(calls[1]!.indexOf(first));
+  const visible = JSON.stringify((await cv.context(BG)).messages);
+  const proofs = (await hub.harness.snapshot(TurnContextDoc, cv.id, BG))?.summaries ?? [];
+  expect(proofs).toHaveLength(success ? 1 : 0);
+  if (success) {
+    expect(head?.kind).toBe(CompactionEntry.kind);
+    expect(visible).toContain("按新要求改到周一。");
+    expect(visible).toContain("user entry#" + changedAt);
+    expect(visible).not.toContain(stale);
+  } else {
+    expect(head).toBeUndefined();
+    expect(visible).toContain(stale);
+  }
+  expect(visible).toContain(replacement);
+  expect(visible).not.toContain(first);
+});
+
+it.each(["context length exceeded", "429 quota exhausted", "nested", "empty", "oversized", "blocked"])("retains a healthy checkpoint and its suffix on %s", async failure => {
+  let calls = 0;
+  const { hub } = await createHubFixture({ scripted: {
+    models: [{ id: "small", contextWindow: 16_384, maxTokens: 2048 }],
+    respond: req => {
+      if (!JSON.stringify(req.messages[0]).includes("You are a context summarization assistant.")) return "ok";
+      if (++calls === 1) return "Current color is blue";
+      if (failure === "nested") return "<summary>\nPrevious summary duplicated\n</summary>";
+      if (failure === "oversized") return "bad ".repeat(15_000);
+      if (failure === "blocked") return "[消息过长，敏感内容已隐藏]";
+      if (failure === "empty") return "";
+      return textTurn("", { stopReason: "error", errorMessage: failure });
+    },
+  } });
+  const cv = hub.rootConversation;
+  const append = (content: string) => cv.commit(async tx => {
+    await tx.appendEntry(UserEntry, cv.id, { model: [{ role: "user", content, timestamp: Date.now() }] });
+  }, BG);
+  await append("Current color is blue");
+  await append("kept ".repeat(150));
+  const healthy = await cut(hub);
+  expect(healthy?.kind).toBe(CompactionEntry.kind);
+  await append("Now choose green");
+  await append("newer ".repeat(140));
+  const before = await cv.context(BG);
+  expect(await cut(hub)).toEqual(healthy);
+  expect(calls).toBe(2);
+  expect((await cv.context(BG)).messages).toEqual(before.messages);
+  expect((await hub.harness.snapshot(TurnContextDoc, cv.id, BG))?.summaries).toHaveLength(1);
 });
 
 it("retires an installed old baseline on revocation without reusing its answer", async () => {

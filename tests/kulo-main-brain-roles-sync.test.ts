@@ -125,7 +125,7 @@ describe("Workspace member selection and native session isolation", () => {
     };
     const agyClient: ExternalClientConnection = {
       id: "antigravity:local", kind: "antigravity", envId: "local",
-      models: [{ id: "gemini-4-neon", name: "Neon" }], updatedAt: 1,
+      models: [{ id: "gemini-4-neon", name: "Neon" }], updatedAt: 1, verifiedAt: 1,
     };
     const extraOpenCode: ExternalClientConnection = {
       id: "opencode:local", kind: "opencode", envId: "local",

@@ -563,11 +563,6 @@ export function useConversationState(
       focusComposerIfUnblocked(composerRef);
     });
   }, [ws.runGuarded, dirty, ws.bumpEpoch, leaveToChat, selectTopic, composerRef]);
-  const createTopic = async (projectId?: string) => {
-    topicDrafts.start(projectId, t("新对话", "New conversation"));
-    leaveToChat();
-    focusRef(composerRef, true);
-  };
   const changeAssistant = async (id: string, change: TopicAssistantChange) => {
     const draft = topicDrafts.isLocal(id) ? await topicDrafts.ensure(id, { draft: true }) : undefined;
     const tid = draft?.id ?? id;
@@ -643,7 +638,7 @@ export function useConversationState(
     localTopics, convId, mainTitle, activeTitle, canLoadHistory, winLoading: nav.loading, locating: nav.locating,
     messages, turns, orphanSub, setCurrentDraft, scopedKey, targetDevice, sideQuestion, showToBottom,
     chatNavRef, scrollLatestRef, runFailure, dismissFailure, retryingTurn, topError, onScroll, toLatest,
-    loadEarlier, recoverSub, openTopic, navigate, openFromNotify, createTopic, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
+    loadEarlier, recoverSub, openTopic, navigate, openFromNotify, changeAssistant, patchTopic, deleteTopic, retryTurn, abort, voiceTarget,
     submissionSlice: {
       connected, outboxReady: hub.outboxReady, deliveryScope: scope, activeTopicId: activeId, activeTopic, topics, checkTarget,
       rootConversationId: rootConvId, workspaceTurnId: live.workspaceTurnId, topicDrafts, currentDraftKey: draftKey, currentConversationDraftKey: convDraftKey,

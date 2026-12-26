@@ -5,7 +5,7 @@ import type { PreferenceState } from "./memory-preferences-state.js";
 import { findMatchingForgottenTerm } from "./personality.js";
 import type { ForgottenTermEntry } from "./personality-doc.js";
 import type { KuloDurableState } from "./state.js";
-import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
+import { usesMemberMemory, workspaceTopic } from "./workspace-context.js";
 
 const plain = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{Cf}]+/gu, "");
 
@@ -14,12 +14,12 @@ const plain = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[\
 export function oldPreferenceValues(p: Readonly<PreferenceState> | undefined,
   state: Readonly<KuloDurableState> | undefined, cid: number) {
   const target = workspaceTopic(state, cid);
-  if (!target || isScopedWorkspace(state, cid)) return [];
+  if (!target || usesMemberMemory(state, cid)) return [];
   const values = new Set<string>();
   for (const item of p?.entries ?? []) {
     if (!item.previous.length || !item.sources.some(s => {
       const t = workspaceTopic(state, s.cid);
-      return t && t.deletedAt == null && !isScopedWorkspace(state, s.cid)
+      return t && t.deletedAt == null && !usesMemberMemory(state, s.cid)
         && (t.projectId ?? null) === (target.projectId ?? null) && !!t.projectId === !!s.grant;
     })) continue;
     const current = plain(item.text);

@@ -371,6 +371,40 @@ class ToolOutputArchive {
     finally { this.discard(turnKey); }
   }
 
+  // One read-only lookup per pressured request. Only rows bound to the exact
+  // Durable result can replace text. Never trust a tool's own marker,
+  // refresh its TTL, or affect LRU order merely because it is still in history.
+  references(scope: ToolArchiveScope, staged?: { turnKey: string; results: ReadonlyMap<string, number> }) {
+    const tag = scopeId(scope);
+    const refs = new Map<number, { archive_id: string; line_count: number; bytes: number; tool_call_id: string; tool_name: string }>();
+    if (!tag || !this.#ready()) return refs;
+    try {
+      const epoch = this.#generation(), node = digest(scope.nodeId ?? epoch), now = Date.now();
+      if (staged) for (const row of this.#pending.get(staged.turnKey) ?? []) {
+        const entry = staged.results.get(row.archive_id);
+        if (entry && row.scope_id === tag && row.node_id === node && row.cache_epoch === epoch && row.expires_at > now) {
+          refs.set(entry, { ...reference(row), tool_call_id: row.tool_call_id, tool_name: row.input.toolName });
+        }
+      }
+      if (!existsSync(this.#file)) return refs;
+      this.#withDb(false, db => {
+        const rows = db.prepare(`SELECT result_entry_id, archive_id, line_count, bytes, tool_call_id, tool_name
+          FROM tool_outputs WHERE conversation_id=? AND scope_id=? AND node_id=? AND cache_epoch=?
+          AND expires_at>? AND result_entry_id IS NOT NULL`).iterate(scope.conversationId, tag, node, epoch, now);
+        for (const row of rows) {
+          if (typeof row.result_entry_id === "number" && positive(row.result_entry_id)) refs.set(row.result_entry_id, {
+            archive_id: String(row.archive_id), line_count: Number(row.line_count), bytes: Number(row.bytes),
+            tool_call_id: String(row.tool_call_id), tool_name: String(row.tool_name),
+          });
+        }
+      });
+    } catch {
+      refs.clear();
+      console.warn("Tool output reference lookup failed.");
+    }
+    return refs;
+  }
+
   read(scope: ToolArchiveScope, args: ToolOutputReadArgs, turnKey?: string): ReadResult {
     const tag = scopeId(scope);
     if (!tag) return revoked;
@@ -427,7 +461,7 @@ function currentStore(dir: string) {
   return store;
 }
 
-type Archive = Pick<ToolOutputArchive, "stage" | "discard" | "finish" | "read">;
+type Archive = Pick<ToolOutputArchive, "stage" | "discard" | "finish" | "read" | "references">;
 export function toolOutputArchive(stateDir: string): Archive {
   const dir = resolve(stateDir);
   // Extensions may be constructed before unlock. Bind once when the key
@@ -438,6 +472,7 @@ export function toolOutputArchive(stateDir: string): Archive {
     stage: (...args) => bind()?.stage(...args),
     discard: (...args) => bind()?.discard(...args),
     finish: (...args) => bind()?.finish(...args) ?? 0,
+    references: (...args) => bind()?.references(...args) ?? new Map(),
     read: (...args) => (bind() ?? new ToolOutputArchive(dir)).read(...args),
   };
 }

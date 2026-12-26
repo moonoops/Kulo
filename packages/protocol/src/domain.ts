@@ -1,4 +1,5 @@
 import type { TicketStatus, WorkerReportRecord } from "./tickets.js";
+import type { DeviceTransport } from "./devices.js";
 import type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
 export type { MainBrainPosture, MainBrainProviderId } from "./external-agents.js";
 export {
@@ -42,7 +43,7 @@ export interface RolePreset {
 }
 
 export type LiveContextSource = "usage" | "estimate";
-export type CompactionDeclineReason = "unredacted_in_memory_secret";
+export type CompactionDeclineReason = "unredacted_in_memory_secret" | "summary_unavailable";
 export interface LiveContextState {
   tokens?: number; source?: LiveContextSource; window: number;
   softLimit: number; warnLimit: number; compacting?: boolean; compactionError?: string;
@@ -86,7 +87,7 @@ export interface UsageStatsView {
 }
 export interface SlotSummary { used: number; max: number; queuedCount: number }
 
-export interface EnvNodeDescriptor {
+export interface EnvNodeDescriptor extends DeviceTransport {
   id: string; name: string; kind: "local" | "reverse-ws" | "ssh"; online: boolean;
   platform: string; arch: string; rootDir: string;
   executionKind?: "pi-env" | "native-device";
@@ -295,6 +296,8 @@ export interface CustomModelConfig {
   imageDefaults?: import("./capabilities.js").ImageGenerationParameters;
   customImageAdapter?: import("./capabilities.js").CustomImageAdapter;
   outputModalities?: ModelModality[]; name?: string; contextWindow?: number; maxTokens?: number;
+  /** Provider input ceiling, independent of the user's selected contextWindow. */
+  maxInputTokens?: number;
   reasoning?: boolean; thinkingEnabled?: boolean; vision?: boolean; modalities?: ModelModality[];
   thinkingLevelMap?: ThinkingLevelMapConfig; thinkingLevels?: ThinkingLevelOption[]; nativeTools?: ModelNativeTools;
 }
@@ -350,7 +353,7 @@ export interface ProviderModelItem {
   customImageAdapter?: import("./capabilities.js").CustomImageAdapter;
   outputModalities?: ModelModality[]; name: string; api?: string;
   reasoning: boolean; thinkingEnabled?: boolean; vision: boolean; modalities: ModelModality[];
-  contextWindow: number; maxTokens: number; supportedThinkingLevels: ThinkingEffort[];
+  contextWindow: number; maxInputTokens?: number; maxTokens: number; supportedThinkingLevels: ThinkingEffort[];
   thinkingLevelMap?: ThinkingLevelMapConfig; thinkingLevels?: ThinkingLevelOption[];
   nativeTools?: ModelNativeTools; metadataSource?: ModelMetadataSource;
 }

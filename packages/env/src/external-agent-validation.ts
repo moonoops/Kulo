@@ -77,8 +77,8 @@ export function isValidExternalContextUsage(v: unknown): v is P.ExternalAgentCon
 }
 export function isValidExternalToolRequestMessage(msg: unknown, rawBytes?: number): boolean {
   if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000) || !okToolBase(msg)) return false;
-  if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken)
-    && O(C(256))(msg.callId);
+  if (!O(C(256))(msg.callId)) return false;
+  if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken);
   return (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
     msg.conversationId === undefined && msg.turnToken === undefined && E(P.EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
 }

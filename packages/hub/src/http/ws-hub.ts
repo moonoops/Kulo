@@ -2,6 +2,7 @@ import type http from "node:http";
 import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
+import { classifyDirectEnvSocket } from "@kulo/env";
 import type * as P from "@kulo/protocol";
 import type { createPushWiring, LiveTaskDelivery } from "../push-wiring.js";
 import { issueApprovalRef } from "../push-ticket-authorization.js";
@@ -41,7 +42,7 @@ export async function createHubWsHub(
   hub: KuloHub, cluster: ReturnType<typeof createClusterServerRuntime>, state: HubServerState,
   getPush: () => Pick<ReturnType<typeof createPushWiring>, "apnsRuntime" | "liveTasks">,
 ) {
-  const { devices, relayBridge, isMobileConnector, requestOrigin, transportRoute, requestAuthority } = cluster;
+  const { devices, relayBridge, isMobileConnector, requestOrigin, transportEvidence, requestAuthority } = cluster;
   const clients = new Map<WebSocket, ClientMeta>();
   const lastActivities = new Map<string, string>();
   const voiceClients = new Map<WebSocket, { id: string; principal: string }>();
@@ -104,7 +105,10 @@ export async function createHubWsHub(
     onCapabilities: (snapshot) => bc({ type: "hub.capabilities", snapshot: { ...snapshot, inputs: [] } }),
     onBuiltinMemory: (s) => bc({ type: "hub.builtin_memory", state: s }),
     onProjects: (projects) => bc({ type: "hub.projects", projects }),
-    onEnvs: (envs) => bc({ type: "hub.envs", envs }),
+    onEnvs: (envs) => {
+      devices.observeEnvChanges(envs);
+      bc({ type: "hub.envs", envs });
+    },
     onExpression: (expression) => bc({ type: "hub.expression", expression }),
     onSettings: (settings) => bc({ type: "hub.settings", settings }),
     onPersonalBotsUpdated: (accountId) => bc(compact({ type: "hub.personal_bots_updated" as const, accountId, updatedAt: Date.now() })),
@@ -172,7 +176,12 @@ export async function createHubWsHub(
       else ws.send(bytes.toString());
     }).once("close", () => clearTimeout(timer));
   });
-  envWss.on("connection", (ws) => hub.envManager.handleEnvWebSocket(ws));
+  envWss.on("connection", (ws, req) => {
+    const via = isMobileConnector(req);
+    const transport = hasProxyForwardingHeaders(req, via) ? undefined
+      : via ? transportEvidence(req) : { transportRoute: classifyDirectEnvSocket(req.socket) };
+    hub.envManager.handleEnvWebSocket(ws, transport);
+  });
 
   clientWss.on("connection", (ws, req) => {
     const parsedUrl = URL.parse(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -189,7 +198,7 @@ export async function createHubWsHub(
     let initialized = false;
     const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalHttpRequest(req);
     const initPresence = parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background";
-    const mobileConn = wsAuth.isMobilePrincipal ? devices.mobilePresence.openConnection(principal, initPresence, initTopic, transportRoute(req)) : undefined;
+    const mobileConn = wsAuth.isMobilePrincipal ? devices.mobilePresence.openConnection(principal, initPresence, initTopic, transportEvidence(req)) : undefined;
     const { apnsRuntime: apns, liveTasks } = getPush();
     if (wsAuth.isTrustedMobilePeer && wsAuth.authSource === "bearer" && !parsedUrl.searchParams.has("token") &&
       devices.mobileIdentity(principal)?.platform === "android") {
@@ -443,6 +452,7 @@ export async function createHubWsHub(
     revokeDevice: (id: string) => closeMatching((p) => p === id, 4001, "Device removed"),
     closeStreams() {
       unsubscribeHub();
+      devices.flushObservations();
       sseClosed = true;
       for (const res of assistantSse.keys()) {
         dropSse(res);

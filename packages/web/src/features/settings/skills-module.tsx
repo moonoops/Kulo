@@ -18,7 +18,7 @@ import {
 const BUILTIN_DESC: Readonly<Record<string, readonly [string, string]>> = {
   "genui-cards": ["使用 HeroUI v3 规范构建交互式结构化卡片（表单、表格、图表、标签页）。", "Layout rules for interactive structured HeroUI v3 cards (forms, tables, charts, tabs)."],
   "interactive-html": ["交付自包含离线交互式 HTML 作品，适配 Kulo 沙盒预览。", "Deliver self-contained offline interactive HTML deliverables for Kulo's preview."],
-  "image-generation": ["使用图像能力生成或编辑图片、素材与 GIF，支持导出。", "Generate or edit images, assets, and GIFs with configured image capabilities."],
+  "image-generation": ["使用图像能力生成或编辑图片、素材与 GIF。", "Generate or edit images, assets, and GIFs with configured image capabilities."],
   "browser-automation": ["在绑定设备上执行网页导航、读取、填表与快照核验。", "Automate web navigation, reading, form filling, and snapshot verification."],
   "desktop-automation": ["检查原生应用辅助功能树并执行点击、输入与核验。", "Inspect native accessibility trees, click, type, and verify across OSes."],
   "android-automation": ["通过类型化工具操作已绑定 Android 手机并核验权限。", "Operate bound Android phones via typed tools with verification."],

@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
+  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText, androidMcpCallId, androidMcpRequestDigest,
   type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView,
@@ -11,6 +11,7 @@ import {
 import { McpOutputTurn } from "./external-agent-tools.js";
 import { privateMetadata, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
+import { privateConnectionChat } from "./connection-access.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { resolveScheduleCallerFromState, type WorkAuthorityGrant, type WorkTransferMode } from "./schedule-authority.js";
 import {
@@ -64,6 +65,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export interface MainBrainMcpDispatchDeps {
   evolve?: (cid: number, sourceEntryId: number, input: EvolverInput) => Promise<unknown>;
   service?: (cid: number, sourceEntryId: number, raw: unknown) => Promise<unknown>;
+  privateConnectionChat?(cid: number): Promise<boolean>;
   authorizeToolCall(scope: MainBrainToolScope): MainBrainAuthorizedTurn | undefined | Promise<MainBrainAuthorizedTurn | undefined>;
   dispatchTicketForModel(params: DispatchTicketInput, ctx?: Context): Promise<DispatchTicketModelOutcome>;
   stopTicket(id: string, reason: string | undefined, ctx?: Context, origin?: StopTicketOrigin): Promise<TicketCardView>;
@@ -155,7 +157,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       fail("main_brain_scope_invalid", "授权无效或过期。");
     }
     await turn.assertScope?.();
+    if ((inv.name === "kulo_messages" || inv.name === "kulo_life" || inv.name === "kulo_schedule") &&
+      deps.privateConnectionChat && !await deps.privateConnectionChat(turn.conversationId)) {
+      fail("workspace_scope_denied", "当前会话未授权该工具。");
+    }
     if (turn.scopedTools && (!turn.scopedTools.includes(inv.name) ||
+      (inv.name === "kulo_connections" && (!isRecord(inv.args) || ![undefined, "list", "use"].includes(inv.args.action as string))) ||
       (inv.name === "kulo_tasks" && isRecord(inv.args) && inv.args.action === "environment") ||
       (inv.name === "kulo_memory" && (!isRecord(inv.args) ||
         (inv.args.action !== "history_search" && inv.args.action !== "history_read"))))) {
@@ -173,6 +180,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           && turn.relayRequestId === `kulo:host-action-request:${args.request_id}`);
       if (inv.name !== "kulo_tasks" || !allowed) fail("review_scope_denied", "本次验收只能处理原委托。");
     }
+    if (inv.name === "kulo_connections" || inv.name === "kulo_messages" || inv.name === "kulo_life") turn.markPrivateHealth();
     if (inv.name === "kulo_batch_read") return clean(await runMainBrainBatch(inv.args, turn, async () => deps.authorizeToolCall(inv), redact));
     if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args) ?? { status: "unavailable" };
     const { output, ...authorized } = turn;
@@ -237,7 +245,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           goal, scope: scope ? redact(scope) : goal, acceptance: acc ? redact(acc) : undefined,
           envId: optText(a.target_device, "设备", 120),
           targetScope: targetScopeRaw as DispatchTargetScope | undefined,
-          projectId: optText(a.project_id, "项目", 120),
+          projectId: optText(a.project_id, "目录编号", 120),
           memberId, assignmentVersions, taskKind, workspaceMode, inlineWaitMs,
           attachmentIds: atts?.length ? atts : undefined, executeAt, repeatEverySeconds,
           preferenceIds: optStrArr(a.preference_ids, "preference_ids", 16, 128),
@@ -413,6 +421,9 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         return await dispatchMainBrainCapability(
           deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, turn, ARG_HELPERS,
           (name) => fail("main_brain_tool_unavailable", `能力工具 ${name} 暂不可用。`),
+          inv.name === "kulo_android" && inv.callId ? androidMcpCallId(
+            canonicalFingerprint([inv.runId, inv.runEpoch, inv.callId]), androidMcpRequestDigest(inv.callId) ?? canonicalFingerprint(inv.callId),
+          ) : undefined,
         );
       }
     }
@@ -424,6 +435,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
 
 export function createMainBrainWiring(d: {
+  memberConnectionScope?: () => string;
   archive?: ArchiveRuntime & { redact(text: string): string };
   service?: MainBrainMcpDispatchDeps["service"];
   evolve?: MainBrainMcpDispatchDeps["evolve"];
@@ -537,6 +549,7 @@ export function createMainBrainWiring(d: {
 
   d.envManager.setMainBrainToolHandler(createMainBrainMcpDispatcher({
     authorizeToolCall: (s) => runner.authorizeToolCall(s),
+    privateConnectionChat: async cid => privateConnectionChat(await d.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), cid),
     dispatchTicketForModel: (p, ctx) => d.tickets.dispatch.dispatchTicketForModel(p, ctx),
     stopTicket: (id, r, ctx, o) => d.tickets.stop.stopTicket(id, r, ctx, o),
     steerTicket: d.tickets.steer,

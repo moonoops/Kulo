@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button, Spinner, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
@@ -6,9 +6,10 @@ import { AppModal, FoldSection, FormField, SelectField, StatusAlert, SwitchRow, 
 import { errMsg } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
+import { useKeyedAction } from "../../lib/async-hooks";
 import { ActionMenu } from "../settings/model-selection-fields";
 import { useSettingsPending } from "../settings/settings-save-activity";
-import { SettingsList, SettingsSection } from "../settings/settings-layout";
+import { SettingsList, SettingsSaveBar, SettingsSection } from "../settings/settings-layout";
 import { PersonalBotAvatar } from "./personal-bot-avatar";
 import { PersonalBotIconPicker } from "./personal-bot-identity-editor";
 import {
@@ -31,6 +32,19 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function connectionGuide(bot: P.PersonalBridgeAccountView): P.PersonalBotConnectGuide {
+  const item = personalBotCatalogItem(bot.agentKind);
+  const name = personalBotDisplayName(bot);
+  const { accountId, agentKind, mcpUrl } = bot;
+  return {
+    accountId, agentKind, mcpUrl, oauthReady: Boolean(mcpUrl),
+    setupPrompt: mcpUrl && item.usesPromptSetup ? buildMuseSetupPrompt(mcpUrl, name) : undefined,
+    wakeupPrompt: mcpUrl ? buildPersonalBotWakeupPrompt(agentKind, name) : undefined,
+    platformSettingsUrl: item.platformUrl,
+    transport: bot.transport ?? "remote_bridge",
+  };
 }
 
 export function PersonalBotsModule({
@@ -56,11 +70,7 @@ export function PersonalBotsModule({
   const [addBio, setAddBio] = useState("");
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
-  const [activeGuide, setActiveGuide] = useState<{
-    accountId: string;
-    agentKind: P.PersonalExternalAgentKind;
-    guide: P.PersonalBotConnectGuide;
-  } | null>(null);
+  const [activeGuide, setActiveGuide] = useState<P.PersonalBotConnectGuide | null>(null);
 
   const [editingBot, setEditingBot] = useState<P.PersonalBridgeAccountView | null>(null);
   const [editName, setEditName] = useState("");
@@ -76,22 +86,34 @@ export function PersonalBotsModule({
   const [removingBot, setRemovingBot] = useState<P.PersonalBridgeAccountView | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
 
-  const [customUrl, setCustomUrl] = useState("");
-  const [netBusy, setNetBusy] = useState(false);
-  const [netError, setNetError] = useState<string | null>(null);
+  const savedUrl = ingress?.mode === "custom_https" || ingress?.mode === "cloudflare_tunnel" ? ingress.publicBaseUrl ?? "" : "";
+  const [urlDraft, setUrlDraft] = useState<string>();
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const network = useKeyedAction(t("网络配置保存失败", "Could not save network settings"));
+  const netDirty = urlDraft !== undefined && urlDraft.trim() !== savedUrl;
+  const netBusy = Boolean(network.busy);
+  const busy = connectBusy || netBusy;
+  const networkReady = connected && !!ingress && !error && !busy;
+  const canConnect = networkReady && !netDirty && !!addName.trim();
 
-  useSettingsPending(netBusy || connectBusy || editBusy || removeBusy);
+  useSettingsPending(busy || editBusy || removeBusy);
   const editDirty = Boolean(editingBot && (
     editName.trim() !== personalBotDisplayName(editingBot) || editAvatar !== (editingBot.avatarUrl ?? "") ||
     editBio.trim() !== (editingBot.bio ?? "") || editEnabled !== editingBot.enabled ||
     editClearWebhook || editWebhookUrl.trim() !== (editingBot.webhookUrl ?? "") || editWebhookSecret.trim()
   ));
 
-  useEffect(() => {
-    if (ingress?.mode === "custom_https" || ingress?.mode === "cloudflare_tunnel") {
-      setCustomUrl(ingress.publicBaseUrl ?? "");
-    }
-  }, [ingress?.mode, ingress?.publicBaseUrl]);
+  const discardNetwork = () => {
+    setUrlDraft(undefined);
+    network.setError(undefined);
+  };
+  const closeConnection = () => {
+    if (busy) return;
+    discardNetwork();
+    setNetworkOpen(false);
+    setAddOpen(false);
+    setActiveGuide(null);
+  };
 
   const defaultNameForKind = (kind: P.PersonalExternalAgentKind) => {
     const item = personalBotCatalogItem(kind);
@@ -110,6 +132,7 @@ export function PersonalBotsModule({
   );
 
   const liveGuideBot = activeGuide ? bots.find((b) => b.accountId === activeGuide.accountId) : undefined;
+  const guide = liveGuideBot && liveGuideBot.mcpUrl !== activeGuide?.mcpUrl ? connectionGuide(liveGuideBot) : activeGuide;
   const guideConnected = Boolean(liveGuideBot?.connected || liveGuideBot?.lastSeenAt);
   const guideNeedsWakeup = Boolean(
     guideConnected && !liveGuideBot?.hasEventSubscription && !liveGuideBot?.hasWebhook,
@@ -134,7 +157,7 @@ export function PersonalBotsModule({
   };
 
   const startConnect = async () => {
-    if (!connected || connectBusy || !addName.trim()) return;
+    if (!canConnect) return;
     setConnectBusy(true);
     setConnectError(null);
     try {
@@ -145,8 +168,10 @@ export function PersonalBotsModule({
         ...(addAvatar.trim() ? { avatarUrl: addAvatar.trim() } : {}),
         ...(addBio.trim() ? { bio: addBio.trim() } : {}),
       });
+      discardNetwork();
+      setNetworkOpen(false);
       setAddOpen(false);
-      setActiveGuide({ accountId: res.bot.accountId, agentKind: addKind, guide: res.guide });
+      setActiveGuide(res.guide);
     } catch (e) {
       setConnectError(errMsg(e, "添加失败，请稍后重试", "Could not add this Personal Agent"));
     } finally {
@@ -154,25 +179,7 @@ export function PersonalBotsModule({
     }
   };
 
-  const openGuideForBot = (bot: P.PersonalBridgeAccountView) => {
-    const item = personalBotCatalogItem(bot.agentKind);
-    const name = personalBotDisplayName(bot);
-    const mcpUrl = bot.mcpUrl;
-    setActiveGuide({
-      accountId: bot.accountId,
-      agentKind: bot.agentKind,
-      guide: {
-        accountId: bot.accountId,
-        agentKind: bot.agentKind,
-        mcpUrl,
-        oauthReady: Boolean(mcpUrl),
-        setupPrompt: mcpUrl && item.usesPromptSetup ? buildMuseSetupPrompt(mcpUrl, name) : undefined,
-        wakeupPrompt: mcpUrl ? buildPersonalBotWakeupPrompt(bot.agentKind, name) : undefined,
-        platformSettingsUrl: item.platformUrl,
-        transport: bot.transport ?? "remote_bridge",
-      },
-    });
-  };
+  const openGuideForBot = (bot: P.PersonalBridgeAccountView) => setActiveGuide(connectionGuide(bot));
 
   const openEdit = (bot: P.PersonalBridgeAccountView) => {
     setEditingBot(bot);
@@ -230,29 +237,22 @@ export function PersonalBotsModule({
     }
   };
 
-  const saveCustomDomain = async () => {
-    const clean = customUrl.trim();
-    setNetBusy(true);
-    setNetError(null);
-    try {
-      if (!clean) {
-        await configureIngress({ mode: "official_relay", officialRelayOptIn: true });
-        toast.success(t("已切回自动安全中继", "Switched back to automatic secure relay"));
-      } else {
-        await configureIngress({ mode: "custom_https", publicBaseUrl: clean });
-        toast.success(t("已保存自定义公网地址", "Saved custom HTTPS address"));
-      }
-    } catch (e) {
-      setNetError(errMsg(e, "网络配置保存失败", "Could not save network settings"));
-    } finally {
-      setNetBusy(false);
-    }
+  const saveCustomDomain = () => {
+    if (!networkReady || !netDirty) return;
+    const clean = urlDraft.trim();
+    void network.run("ingress", () => configureIngress(clean
+      ? { mode: "custom_https", publicBaseUrl: clean }
+      : { mode: "official_relay", officialRelayOptIn: true }), {
+      onSuccess: () => {
+        discardNetwork();
+        toast.success(clean ? t("已保存自定义公网地址", "Saved custom HTTPS address")
+          : t("已切回自动安全中继", "Switched back to automatic secure relay"));
+      },
+    });
   };
 
   const guideItem = activeGuide ? personalBotCatalogItem(activeGuide.agentKind) : null;
-  const copyPayload = activeGuide
-    ? (activeGuide.guide.setupPrompt || activeGuide.guide.mcpUrl || "")
-    : "";
+  const copyPayload = guide?.setupPrompt || guide?.mcpUrl || "";
 
   const handlePrimaryGuideAction = async () => {
     if (!activeGuide || !guideItem) return;
@@ -264,20 +264,36 @@ export function PersonalBotsModule({
           : t("已复制连接地址", "Copied connection link"));
       }
     }
-    const targetUrl = activeGuide.guide.platformSettingsUrl || guideItem.platformUrl;
+    const targetUrl = activeGuide.platformSettingsUrl || guideItem.platformUrl;
     if (targetUrl) window.open(targetUrl, "_blank", "noopener,noreferrer");
   };
 
+  const loadError = error && (
+    <StatusAlert status="danger" action={
+      <Button size="sm" variant="tertiary" isDisabled={!connected} onPress={() => void refresh()}>{t("重试", "Retry")}</Button>
+    }>{error}</StatusAlert>
+  );
+  const networkOptions = (
+    <FoldSection title={t("高级网络选项", "Advanced network options")} isExpanded={networkOpen || netDirty} onExpandedChange={setNetworkOpen}>
+      <FormField
+        label={t("自定义公网 HTTPS 地址（可选）", "Custom public HTTPS URL (optional)")}
+        value={urlDraft ?? savedUrl}
+        onChange={(value) => { setUrlDraft(value === savedUrl ? undefined : value); network.setError(undefined); }}
+        type="url"
+        code
+        placeholder="https://kulo.example.com"
+        description={t("所有第三方 Agent 共用此配置。留空保存可切回自动安全中继。", "Shared by all third-party Agents. Clear and save to use the automatic secure relay.")}
+        errorMessage={network.error}
+        isDisabled={!networkReady}
+      />
+      <SettingsSaveBar dirty={netDirty || netBusy} busy={netBusy} disabled={!networkReady}
+        saveLabel={t("保存网络配置", "Save network")} onDiscard={discardNetwork} onSave={saveCustomDomain} />
+    </FoldSection>
+  );
+
   return (
     <>
-      {error && (
-        <StatusAlert
-          status="danger"
-          action={<Button size="sm" variant="tertiary" onPress={() => void refresh()}>{t("重试", "Retry")}</Button>}
-        >
-          {error}
-        </StatusAlert>
-      )}
+      {!addOpen && !activeGuide && loadError}
 
       <SettingsSection
         title={t("第三方 Agent", "Third-party Agents")}
@@ -287,7 +303,7 @@ export function PersonalBotsModule({
             ref={addBtnRef}
             size="sm"
             variant="secondary"
-            isDisabled={!connected || connectBusy}
+            isDisabled={!networkReady}
             onPress={openAddModal}
           >
             <KuloIcon name="add" size={16} />
@@ -340,49 +356,23 @@ export function PersonalBotsModule({
         )}
       </SettingsSection>
 
-      <FoldSection title={t("高级网络选项", "Advanced network options")}>
-        <p className="kulo-item-description m-0">
-          {ingress?.mode === "official_relay"
-            ? t("当前使用 Kulo 自动安全中继，免配置公网 IP。", "Using automatic Kulo secure relay with zero port setup.")
-            : ingress?.mode === "custom_https" || ingress?.mode === "cloudflare_tunnel"
-              ? t("当前使用自定义 HTTPS 公网地址。", "Using a custom HTTPS public address.")
-              : t("首次添加时会自动开启加密安全中继。", "The secure relay starts automatically when you add your first Personal Agent.")}
-        </p>
-        <FormField
-          label={t("自定义公网 HTTPS 地址（可选）", "Custom public HTTPS URL (optional)")}
-          value={customUrl}
-          onChange={setCustomUrl}
-          type="url"
-          code
-          placeholder="https://kulo.example.com"
-          description={t("留空保存可切回自动安全中继。", "Leave empty and save to use the automatic secure relay.")}
-          errorMessage={netError ?? undefined}
-          isDisabled={!connected || netBusy}
-        />
-        <div className="flex justify-end">
-          <Button size="sm" variant="secondary" isPending={netBusy} isDisabled={!connected} onPress={() => void saveCustomDomain()}>
-            {t("保存网络配置", "Save network")}
-          </Button>
-        </div>
-      </FoldSection>
-
       <AppModal
         open={addOpen}
-        onClose={() => { if (!connectBusy) setAddOpen(false); }}
+        onClose={closeConnection}
         returnFocusTo={addBtnRef}
         title={t("连接第三方 Agent", "Connect third-party Agent")}
-        isDirty={Boolean(addNameTouched || addAvatar || addBio)} confirmDiscardWhenDirty
-        busy={connectBusy}
+        isDirty={Boolean(addNameTouched || addAvatar || addBio || netDirty)} confirmDiscardWhenDirty
+        busy={busy}
         size="sm"
         footer={(
           <>
-            <Button variant="tertiary" isDisabled={connectBusy} onPress={() => setAddOpen(false)}>
+            <Button variant="tertiary" isDisabled={busy} slot="close">
               {t("取消", "Cancel")}
             </Button>
             <Button
               variant="primary"
               isPending={connectBusy}
-              isDisabled={!connected || connectBusy || !addName.trim()}
+              isDisabled={!canConnect}
               onPress={() => void startConnect()}
             >
               {!ingress || ingress.mode === "none" ? t("开启并继续", "Enable & continue") : t("添加并连接", "Add & link")}
@@ -432,26 +422,30 @@ export function PersonalBotsModule({
               )}
             </p>
           )}
+          {networkOptions}
+          {loadError}
           {connectError && <StatusAlert status="danger">{connectError}</StatusAlert>}
         </div>
       </AppModal>
 
       <AppModal
         open={Boolean(activeGuide)}
-        onClose={() => setActiveGuide(null)}
+        onClose={closeConnection}
+        busy={netBusy} isDirty={netDirty} confirmDiscardWhenDirty
         title={guideItem ? t(`${guideItem.name} 连接配置`, `${guideItem.name} setup`) : ""}
         size="md"
         footer={(
           <>
-            <Button variant="tertiary" onPress={() => setActiveGuide(null)}>
+            <Button variant="tertiary" slot="close" isDisabled={netBusy}>
               {t("完成", "Done")}
             </Button>
             {activeGuide && onOpenPersonalBot && (
               <Button
                 variant="primary"
+                isDisabled={netBusy || netDirty}
                 onPress={() => {
                   const id = activeGuide.accountId;
-                  setActiveGuide(null);
+                  closeConnection();
                   onOpenPersonalBot(id);
                 }}
               >
@@ -481,16 +475,17 @@ export function PersonalBotsModule({
                 )}
             </StatusAlert>
 
-            {copyPayload ? (
+            {loadError || (copyPayload ? (
               <>
                 <div className="kulo-personal-bot-codebox">{copyPayload}</div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button variant="primary" onPress={() => void handlePrimaryGuideAction()}>
+                  <Button variant="primary" isDisabled={netBusy || netDirty} onPress={() => void handlePrimaryGuideAction()}>
                     <KuloIcon name="copy" size={16} />
                     {language === "en" ? guideItem.enPrimaryCta : guideItem.zhPrimaryCta}
                   </Button>
                   <Button
                     variant="secondary"
+                    isDisabled={netBusy || netDirty}
                     onPress={async () => {
                       if (await copyText(copyPayload)) toast.success(t("已复制", "Copied"));
                     }}
@@ -506,21 +501,21 @@ export function PersonalBotsModule({
                   "The secure relay is still connecting. Wait a moment or set a custom HTTPS URL under Advanced network options.",
                 )}
               </StatusAlert>
-            )}
+            ))}
 
-            {activeGuide.guide.wakeupPrompt && (
+            {guide?.wakeupPrompt && (
               <FoldSection
                 key={`${activeGuide.accountId}:${guideNeedsWakeup ? "open" : "closed"}`}
                 defaultExpanded={guideNeedsWakeup}
                 title={t("让对方自动查收并回复 Kulo 消息", "Let this agent auto-receive & reply to Kulo messages")}
               >
-                <div className="kulo-personal-bot-codebox">{activeGuide.guide.wakeupPrompt}</div>
+                <div className="kulo-personal-bot-codebox">{guide.wakeupPrompt}</div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="sm"
                     variant="secondary"
                     onPress={async () => {
-                      if (await copyText(activeGuide.guide.wakeupPrompt!)) {
+                      if (await copyText(guide.wakeupPrompt!)) {
                         toast.success(t("已复制配置指令，请发送给对方 Agent", "Copied trigger instruction"));
                       }
                     }}
@@ -532,11 +527,12 @@ export function PersonalBotsModule({
               </FoldSection>
             )}
 
-            {activeGuide.guide.bearerToken && (
+            {activeGuide.bearerToken && (
               <FoldSection title={t("备用静态令牌（通常无需使用）", "Fallback static token (rarely needed)")}>
-                <div className="kulo-personal-bot-codebox">{activeGuide.guide.bearerToken}</div>
+                <div className="kulo-personal-bot-codebox">{activeGuide.bearerToken}</div>
               </FoldSection>
             )}
+            {activeGuide.transport !== "local_cdp" && networkOptions}
           </div>
         )}
       </AppModal>

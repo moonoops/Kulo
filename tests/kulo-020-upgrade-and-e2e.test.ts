@@ -230,10 +230,12 @@ rl.on("line", (line) => {
       },
     });
   } else if ((method === "session/new" || method === "session/load" || method === "session/resume") && id !== undefined) {
-    const sid = typeof params?.sessionId === "string" && params.sessionId ? params.sessionId : ("mock-acp-sess-" + (++sessionSeq));
+    const sid = typeof params?.sessionId === "string" && params.sessionId ? params.sessionId : ("mock-acp-sess-" + process.pid + "-" + (++sessionSeq));
     const mcp = Array.isArray(params?.mcpServers) ? params.mcpServers[0] : sessions.get(sid)?.mcp;
     const systemAppend = params?.systemPrompt?.text ?? params?._meta?.antigravity?.systemPrompt?.append ?? sessions.get(sid)?.systemAppend;
     sessions.set(sid, { mcp, systemAppend });
+    emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid,
+      update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } } });
     emit({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: [],
       models: { currentModelId: "e2e-model", availableModels: [{ modelId: "e2e-model", name: "E2E Model" }] },
     } });
@@ -431,7 +433,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     const failedLegacy = await waitForTicketStatus(hub, "T-0001", "failed");
     expect(failedLegacy.latestReport?.summary).toContain("旧任务没有可核对的执行者");
 
-    // Verify user can immediately update mainBrain (Hermes label fix check) and save an API key + send new chat message.
+    // Legacy Hermes connections remain visible, but cannot replace Kulo. A failed choice leaves the model revision intact.
     const rev1 = settingsRes.data.blocks.model.revision;
     const extMbRes = await api.post<{ summary: string; settings: P.KuloSettingsView }>("/api/settings/model", {
       expectedRevision: rev1,
@@ -440,15 +442,16 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
         mainBrain: { provider: P.mainBrainProviderId("hermes"), modelId: "hermes-1", posture: "federated_os" },
       },
     });
-    expect(extMbRes.status).toBe(200);
-    expect(extMbRes.data.summary).toContain("Hermes Agent/hermes-1");
+    expect(extMbRes.status).toBe(400);
+    expect(extMbRes.data).toMatchObject({ error: expect.stringContaining("重新选择") });
 
     // Switch back to API model + configure API key immediately after upgrade and verify live WS chat works.
-    const rev2 = extMbRes.data.settings.blocks.model.revision;
+    const rev2 = hub.getSettingsView().blocks.model.revision;
+    expect(rev2).toBe(rev1);
     const clearMbRes = await api.post<{ settings: P.KuloSettingsView }>("/api/settings/model", {
       expectedRevision: rev2,
       value: {
-        ...extMbRes.data.settings.blocks.model.value,
+        ...settingsRes.data.blocks.model.value,
         mainBrain: null,
         baseUrl: "",
         apiKey: "sk-test-post-upgrade-020",
@@ -564,8 +567,8 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     }, { headers: sameOrigin });
     expect(peerConnect.status, JSON.stringify(peerConnect.data)).toBe(200);
     const mbConnect = await api.post<P.ExternalAgentQuickConnectResult>("/api/external-clients/connect", {
-      clientId: "e2e-win", commandId: "conn-opencode-mb", kind: "opencode", envId: "env-e2e",
-      executable: mockAcpExe, label: "E2E OpenCode MainBrain", runTest: true,
+      clientId: "e2e-win", commandId: "conn-agy-mb", kind: "antigravity", envId: "env-e2e",
+      executable: mockAcpExe, label: "E2E Antigravity MainBrain", runTest: true,
     }, { headers: sameOrigin });
     expect(mbConnect.status, JSON.stringify(mbConnect.data)).toBe(200);
     sView = mbConnect.data.settings;
@@ -598,7 +601,7 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       expectedRevision: sView.blocks.model.revision,
       value: {
         ...sView.blocks.model.value,
-        mainBrain: { provider: P.mainBrainProviderId("opencode"), clientId: mbConnect.data.clientId, modelId: "e2e-model", posture: "isolated_brain" },
+        mainBrain: { provider: P.mainBrainProviderId("antigravity"), clientId: mbConnect.data.clientId, modelId: "e2e-model", posture: "isolated_brain" },
       },
     });
     expect(mbRes.status).toBe(200);
@@ -663,7 +666,10 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     const turn3 = await waitForTopicSettled(
       hub,
       freshTopic.id,
-      (v) => v.messages.some((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|")),
+      (v) => {
+        if (v.live.runFailure) throw new Error(JSON.stringify(v.live.runFailure));
+        return v.messages.some((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|"));
+      },
       20_000,
     );
     const ack3 = turn3.messages.find((m) => m.role === "assistant" && m.text.includes("TURN3_ACK|"));
@@ -685,6 +691,8 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
     expect(verRes.stdout.trim()).toBe(`kulo v${P.KULO_VERSION}`);
     expect(helpRes.stdout).toContain("kulo");
     expect(helpRes.stdout).toContain("host");
+    expect(helpRes.stdout).toContain("--standalone");
+    expect(helpRes.stdout).not.toContain("--channel");
 
     const dir = useTempDir("kulo-020-live-agents-");
     const projects = new ProjectDirectoryRegistry({

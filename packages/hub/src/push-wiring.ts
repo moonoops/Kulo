@@ -6,6 +6,7 @@ import type { LiveTaskProjection, PushChannelCreateRequest, PushChannelUpdateReq
 import { ApnsPushRuntime, type ApnsRuntimeOptions, type NativeDispatchSummary, type PushAlertInput } from "./apns-runtime.js";
 import { ApnsRelayStore, type ApnsRelayStoreOptions } from "./apns-store.js";
 import { CloudP2pCoordinator, type CloudP2pCoordinatorOptions } from "./cloud-p2p-coordinator.js";
+import { privateConnectionChat } from "./connection-access.js";
 import { DeviceConnectionError } from "./device-helpers.js";
 import { assertDesktopOrHostOwner, handleApnsRoutes } from "./http/push-routes.js";
 import { handleCloudP2pRoutes } from "./http/push-routes.js";
@@ -14,6 +15,7 @@ import { PushChannelsRuntime, type PushChannelAlert } from "./push-channels-runt
 import { PushChannelStoreError, PushChannelsStore, type PushChannelsStoreOptions } from "./push-channels-runtime.js";
 import { createPushOutboundRequester, validatePushOutboundTarget, type PushOutboundGuardOptions } from "./push-outbound-guard.js";
 import { bindPushPrivacy, LIVE_TASK_MIN_MS, liveTaskPrivacy, PushPrivacyTracker } from "./push-privacy.js";
+import { bindTelegramStatus } from "./push-telegram-status.js";
 import { bindTicketPushAuthorization, type BindTicketPush } from "./push-ticket-authorization.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
 import { KuloStateDoc } from "./state.js";
@@ -26,13 +28,14 @@ type TargetEdit = Extract<PushChannelUpdateRequest, { type: string }>;
 export interface PushConfigUpdate { updatedAt: number; pushRelayEnabled: boolean; directReady: boolean }
 export interface PushCoordinatorOptions {
   apnsRuntime: ApnsPushRuntime; channelsRuntime: PushChannelsRuntime; privacyTracker: PushPrivacyTracker;
-  bindTicketPush?: BindTicketPush;
+  hubId?: string; bindTicketPush?: BindTicketPush;
   onLiveTaskChange?(): void;
   subscribe: NonNullable<ApnsRuntimeOptions["subscribe"]>; isHandoverBarrierActive(): boolean;
   broadcastPushConfigUpdated(update: PushConfigUpdate): void; now?: () => number; fallbackSoftTimeoutMs?: number;
 }
 interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   "stateDir" | "hubId" | "devices" | "getCurrentTicketBoard" | "listTopics" | "getSettings" | "isHandoverBarrierActive"> {
+  devices: ApnsRuntimeOptions["devices"] & { readonly localNodeId?: string; readonly legacyLocalNodeId?: string };
   harness: Pick<Harness, "commit">;
   liveTaskDelivery: LiveTaskDelivery;
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
@@ -66,6 +69,19 @@ export class PushCoordinator {
         for (const t of d.upsert) priv.observeTicket(t);
         apns.handleTicketDelta(d, pub, options.bindTicketPush);
         for (const { id } of d.upsert) if (!priv.isTicketPrivate(id) && apns.hasPrivateTicketProvenance(id)) priv.markTicketPrivate(id);
+        // APNs handles failure and attention only. A committed task result can
+        // notify Telegram without adding a second native or personal Bot push.
+        for (const t of d.upsert) {
+          if (!options.bindTicketPush || t.status !== "ready" || t.resultDelivery !== "submitted" || !t.completedAt ||
+              apns.isAnyMobileForeground() || !options.channelsRuntime.store.listViews().some(c => c.type === "telegram" && c.enabled)) continue;
+          const authorize = options.bindTicketPush(t);
+          void options.channelsRuntime.dispatchAlert({
+            eventId: "completed." + t.id + "." + t.completedAt, category: "reply_completed", createdAt: t.completedAt,
+            title: "任务完成", summary: t.title, privateContext: apns.isTicketPrivate(t.id),
+            destination: { kind: "task", ticketId: t.id, hubId: options.hubId ?? "local" },
+            authorize: async () => await authorize() && !apns.isAnyMobileForeground(),
+          }, { telegramOnly: true, triggerModes: ["always_offline", "fallback_when_no_apns"] }).catch(logErr);
+        }
         options.onLiveTaskChange?.();
       },
       onTopics: (topics) => {
@@ -183,12 +199,28 @@ export function createPushWiring(o: PushWiringOptions) {
   });
   const guard = { getForbiddenSelfPorts: () => listenerPorts(o.getInternalListeners()) };
   const channelsRuntime = new PushChannelsRuntime({
-    store: new GuardedPushChannelsStore(shared, guard), requester: createPushOutboundRequester(guard), privacy: privacyTracker,
+    store: new GuardedPushChannelsStore({ ...shared, getDeviceId: () => o.devices.localNodeId ?? "local",
+      getLegacyDeviceId: () => o.devices.legacyLocalNodeId }, guard), requester: createPushOutboundRequester(guard), privacy: privacyTracker,
+    // System notifications still reach the owner. Independent members and
+    // groups cannot inject arbitrary message text into an external chat.
+    allowTelegramPreview: async dst => {
+      if (!dst || dst.hubId !== o.hubId) return false;
+      return o.harness.commit(async tx => {
+        const st = await tx.doc(KuloStateDoc);
+        const task = dst.kind === "task" ? st.tickets[dst.ticketId] : undefined;
+        const id = dst.kind === "topic" ? dst.topicId : task?.originTopicId;
+        const topic = id && st.topics?.[id];
+        if (!topic || (task && task.originConversationId !== topic.conversationId)) return false;
+        if (task?.memberExecution && task.memberExecution.memberId !== "kulo" && task.memberExecution.memberId !== "orchestrator") return false;
+        return privateConnectionChat(st, topic.conversationId);
+      }, BACKGROUND_CONTEXT);
+    },
     getGlobalContentPreview: () => apnsRuntime.store.getContentPreview(), getHubName: o.getHubName,
     redact: (t) => o.connectionManager.redact(t), isHandoverBarrierActive: o.isHandoverBarrierActive,
   });
+  const unbindTelegram = bindTelegramStatus(o.harness, () => channelsRuntime.store.listViews().filter(c => c.type === "telegram"));
   const coordinator = new PushCoordinator({
-    apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe, onLiveTaskChange: liveTasks.refresh,
+    hubId: o.hubId, apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe, onLiveTaskChange: liveTasks.refresh,
     bindTicketPush: bindTicketPushAuthorization(o.harness, (s) => o.connectionManager.redact(s)),
     isHandoverBarrierActive: o.isHandoverBarrierActive, broadcastPushConfigUpdated: o.broadcastPushConfigUpdated,
   });
@@ -222,7 +254,7 @@ export function createPushWiring(o: PushWiringOptions) {
       await Promise.all([apnsRuntime.onDeviceRemoved(id), cloudP2p.onDeviceRemoved(id)]);
     },
     close() {
-      unbindPrivacy(); liveTasks.close(); coordinator.close(); cloudP2p.close(); apnsRuntime.close(); channelsRuntime.close(); mobileTestRequests.clear();
+      unbindTelegram(); unbindPrivacy(); liveTasks.close(); coordinator.close(); cloudP2p.close(); apnsRuntime.close(); channelsRuntime.close(); mobileTestRequests.clear();
     },
   };
 }

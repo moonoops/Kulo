@@ -60,6 +60,19 @@ async function setup(held?: Promise<void>) {
 afterEach(() => vi.useRealTimers());
 
 describe("ongoing tasks", () => {
+  it("revokes only watches pinned to the disconnected Lark connection", async () => {
+    const { hub, topic, row, watch, daily } = await setup();
+    await hub.harness.commit(async tx => { (await tx.doc(AssistantDoc)).lark!.selectedProfiles = ["work", "home"]; }, BG);
+    const add = (id: string) => hub.assistantWatchRules.create({
+      label: id, mode: "continuous", apps: ["lark:" + id], keywords: ["发布"], targetTopicId: topic.id,
+    });
+    const work = await add("work"), home = await add("home"), generic = await watch(), report = await daily();
+    expect(await hub.ongoingTasks.revoke({ source: "lark", profiles: [] })).toBe(0);
+    expect(await hub.ongoingTasks.revoke({ source: "lark", profiles: ["work"] })).toBe(1);
+    expect((await row(work.id)).status).toBe("paused");
+    for (const item of [home, generic, report]) expect((await row(item.id)).status).toBe("active");
+  });
+
   it("lets Orchestrator create both kinds of reminder in direct chat, then asks the owner before pausing the selected set", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(at(2, 8));

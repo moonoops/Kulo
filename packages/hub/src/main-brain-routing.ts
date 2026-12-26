@@ -10,7 +10,8 @@ import { getMainBrainBinding, getMainBrainWatermarks, isDetachedOwner } from "./
 import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspacePrompt } from "./workspace-context.js";
-import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
+import { RESELECT_KULO_MODEL } from "./settings-roles.js";
+import { isSystemSpecialist, workspaceSpeakerEnabled } from "./workspace-system-agents.js";
 import { contextAuthorityStampInTx, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
@@ -25,6 +26,17 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     const owner = requestId ? await relayAssistantForRequest(tx, cid, requestId) : undefined;
     const current = assigned ?? (fallback && { mainBrain: fallback, thinkingLevel: fallback.thinkingLevel, defaultModel: "" });
     const route = owner ?? current;
+    // A restored native session, queued relay or missing topic can bypass the editor.
+    // Only an explicitly bound independent member may use the wider chat catalog.
+    if (route?.mainBrain && !P.isKuloMainBrainProvider(route.mainBrain.provider)) {
+      const scope = topic?.collaboration;
+      const id = scope?.kind === "direct" ? scope.members[0] : st.workspaceReplies?.[String(cid)]?.author.id;
+      const member = id && scope?.members.includes(id) && st.workspaceAgents?.[id];
+      if (!topic || topic.id === "root" || topic.master || topic.archivedFromRoot || !assigned || !member || member.id !== id
+        || id === "kulo" || isSystemSpecialist(id) || (scope?.kind === "direct" && (scope.members.length !== 1 || member.topicId !== topic.id))
+        || member.assistant?.mainBrain?.provider !== route.mainBrain.provider || !route.mainBrain.clientId
+        || member.assistant.mainBrain.clientId !== route.mainBrain.clientId) throw new MainBrainScopeError(RESELECT_KULO_MODEL);
+    }
     const detached = isDetachedOwner(cid, current, owner);
     const prev = route && await getMainBrainBinding(tx, cid, route);
     const watermarks = !detached ? await getMainBrainWatermarks(tx, cid) : undefined;
@@ -97,29 +109,27 @@ export function selectMainClient(
   boundId?: string,
   requiredEnvId?: string,
 ): P.ExternalClientConnection | undefined {
-  const online = Object.values(settings.externalClients ?? {}).filter(
-    (c) => c.kind === kind && P.canUseExternalChat(c) && Boolean(deps.envManager.getEnvDescriptor(c.envId)?.online) && (!requiredEnvId || c.envId === requiredEnvId),
-  );
   const chosen = settings.model.mainBrain;
-  if (kind === "codex") return chosen?.clientId ? online.find(c => P.verifiedChatModel(c, chosen)
-    && P.isExternalAccountRef(c.accountRef) && deps.envManager.getEnvDescriptor(c.envId)?.capabilities.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY)) : undefined;
-  if (chosen?.clientId) return online.find(c => P.verifiedChatModel(c, chosen));
-  if (boundId) return online.find((c) => c.id === boundId);
-  return online.find((c) => c.envId === deps.envManager.localEnvId)
-    ?? online[0];
+  if (!chosen) return;
+  const clients = Object.values(settings.externalClients ?? {}).filter(c => c.kind === kind && settings.externalClients?.[c.id] === c
+    && P.verifiedChatModel(c, { ...chosen, clientId: chosen.clientId ?? c.id }));
+  // An unpinned legacy selection must not move to another computer when a device goes offline.
+  if (!chosen.clientId && !boundId && clients.length !== 1) return;
+  const online = clients.filter(c => deps.envManager.getEnvDescriptor(c.envId)?.online && (!requiredEnvId || c.envId === requiredEnvId));
+  if (kind === "codex") return chosen.clientId ? online.find(c =>
+    deps.envManager.getEnvDescriptor(c.envId)?.capabilities.includes(P.EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY)) : undefined;
+  return !chosen.clientId && boundId ? online.find(c => c.id === boundId) : online[0];
 }
 
 export async function prewarmMainClient(deps: MainBrainRunnerDeps, envId?: string, binding?: P.ExternalAgentBinding): Promise<P.ExternalAgentDetection | undefined> {
   const settings = deps.getSettings();
   const mb = settings.model.mainBrain;
-  const targetKind = binding?.kind ?? P.parseMainBrainProviderId(mb?.provider);
-  if (!targetKind) return undefined;
-  const resolvedBinding = binding ?? (() => {
-    const c = selectMainClient(deps, settings, targetKind, undefined, envId);
-    return c ? DS.clientToExternalBinding(c) : undefined;
-  })();
-  if (!resolvedBinding) return undefined;
-  const targetEnvId = envId ?? resolvedBinding.envId;
+  const targetKind = P.parseMainBrainProviderId(mb?.provider);
+  if (!P.isKuloMainBrainKind(targetKind) || (binding && binding.kind !== targetKind)) return;
+  const client = selectMainClient(deps, settings, targetKind, undefined, envId);
+  if (!client || (binding && binding.envId !== client.envId)) return;
+  const resolvedBinding = DS.clientToExternalBinding(client);
+  const targetEnvId = client.envId;
   const posture = resolveEffectiveMainBrainPosture(resolvedBinding.kind, mb?.posture, mb?.postureExplicit === true);
   const safeSkillBundles = await mainSkillBundles(deps, settings, targetKind);
   const envDesc = deps.envManager.getEnvDescriptor(targetEnvId);

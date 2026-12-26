@@ -30,7 +30,7 @@ export function effortView(st: State, cfg: Settings, topicId: string, supported:
   for (const id of ids) {
     const agent = own(st.workspaceAgents, id);
     if (!agent || !isWorkspaceAgentEnabled(st, id) || (group && !group.collaboration!.members.includes(id))) continue;
-    const choice = defaultMemberAssistant(st, id, cfg);
+    const choice = defaultMemberAssistant(st, id, cfg, scope);
     const mb = choice.mainBrain;
     const key = JSON.stringify(mb ? [mb.provider, mb.clientId, mb.modelId] : [choice.defaultProvider, choice.defaultModel]);
     let options = modelOptions.get(key);
@@ -75,7 +75,7 @@ export function refreshEffortViews(st: State, cfg: Settings, supported: Supporte
     if (scope?.kind === "topic" && scope.thinkingLevels) {
       for (const [id, level] of Object.entries(scope.thinkingLevels)) {
         if (changed && !changed.includes(id)) continue;
-        const choice = defaultMemberAssistant(st, id, cfg);
+        const choice = defaultMemberAssistant(st, id, cfg, scope);
         if (groupEffort(st, scope, id, cfg, choice) && (choice.mainBrain || supported(withEffort(choice, level)))) continue;
         delete scope.thinkingLevels[id];
         notify = true;

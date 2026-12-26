@@ -183,6 +183,16 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     expect(disc.models[0]?.nativeTools).toBeUndefined();
   });
 
+  it("preserves exact input ceilings separately from total context and output capacity", () => {
+    const catalog = buildNormalizedCatalog({ openai: { models: {
+      sample: { limit: { context: 1_000_000, input: 512_000, output: 64_000 } },
+      invalid: { limit: { context: 512_000, input: 1.5 } },
+    } } }, { "second": { litellm_provider: "openai", mode: "chat", max_input_tokens: 524_288, max_output_tokens: 4096 } });
+    match(catalog.providers.openai?.sample, { contextWindow: 1_000_000, maxInputTokens: 512_000, maxTokens: 64_000 });
+    expect(catalog.models.invalid?.maxInputTokens).toBeUndefined();
+    match(catalog.models.second, { maxInputTokens: 524_288, maxTokens: 4096 });
+  });
+
   it("unions modalities, protects canonical models from resellers, and preserves LiteLLM on 304 partial refresh", async () => {
     const cat = buildNormalizedCatalog({
       xai: { models: { "grok-9": { id: "grok-9", canonical_model_id: "xai/grok-9", reasoning: true,

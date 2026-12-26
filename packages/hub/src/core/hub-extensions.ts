@@ -13,6 +13,7 @@ import { createAssetPublisher } from "../asset-publication.js";
 import { chatRoutingData } from "../chat-submissions.js";
 import { createCompactionPolicy } from "../compaction-policy.js";
 import { DEFAULT_COMPACTION_CONFIG, DEFAULT_CONTEXT_WINDOW, type KuloHubConfig, type KuloHubConfigOverrides, type KuloModelConfig } from "../config.js";
+import { liveTicketConnections } from "../connection-access.js";
 import type { LocalConnectionVault } from "../connection-vault.js";
 import type { KuloConnections } from "../connections.js";
 import { createContextCompactionController } from "../context-compaction.js";
@@ -228,7 +229,7 @@ export async function assertHubChatReadTarget(
   if (pre.status === "error") throw new ProjectError(409, pre.code, pre.message);
   if (pre.status === "project") {
     if (pre.explicitTarget && (await rt.projects.get(pre.projectId, ctx)).deviceId !== pre.explicitTarget) {
-      throw new ProjectError(409, "target_device_conflict", "所选设备与项目所在设备不同，请确认要读取哪个设备上的文件。");
+      throw new ProjectError(409, "target_device_conflict", "所选设备与目录所在设备不同，请确认要读取哪个设备上的文件。");
     }
     return;
   }
@@ -272,7 +273,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const deviceJoinStaging = new DeviceJoinStaging();
   const archive = { stateDir: config.stateDir, nodeId: em.localEnvId, mcpAuthority: () => cm.mcpAuthority() };
-  const overflow = createOrchestratorToolOverflowExtension({ ...archive, redact, isKnownSecret,
+  const overflow = createOrchestratorToolOverflowExtension({ ...archive, redact, isKnownSecret, getHarness: () => h().harness,
     redactArchive: text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }) });
   const toolOverflowExt = defineExtension({ ...overflow, tools: [toolOutputReadTool(archive)] });
   const runHealth = createRunHealthController({ getHarness: () => gh()?.harness });
@@ -351,7 +352,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const servicesExt = createSpecialistExtension(() => hr().specialists.requests);
   const memberExecutionExt = createMemberExecutionExtension({
-    uploads, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
+    uploads, connections, envManager: em, projects: pr, ticketAgentBlock: tk => h()._ticketAgentBlock(tk),
+    connectionScopeCurrent: tk => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,
     harness: () => h().harness, publishAsset: contentExt.publishAsset, redact, notifyTickets,
   });
   const workerTicketTask = createWorkerTicketTask({
@@ -379,7 +381,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     retainExternalMemory: (tk, rep, ctx) => memoryLifecycleExt.retainExternalTicketReport(tk, rep, ctx),
     outputBoundary: (tk, phase) => hr().externalRuntime.outputBoundary(tk, phase),
     consumeExternalPendingReports: (tk, reps, ctx) => gh()?._rt.externalRuntime.consumePendingReports(tk, reps, ctx) ?? Promise.resolve([]),
-    hasTicketConnections: (tk) => Boolean(tk.connectionIds?.length),
+    hasTicketConnections: (tk) => liveTicketConnections(cm, tk).length > 0,
+    connectionScopeCurrent: (tk) => !tk.connectionIds?.length || liveTicketConnections(cm, tk).length === tk.connectionIds.length,
     isExternalMemoryEnabled: () => bm().getExternalMemoryMode() !== "none",
     getExternalMemoryMode: () => bm().getExternalMemoryMode(),
     prepareWorkerCollaborationContext: (tk, ctx) => C.prepareWorkerCollaborationContext(h(), tk, ctx),
@@ -392,7 +395,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       return cap.getSkillBundlePathsForAgent(tk.externalExecution.binding.kind);
     },
     resolveEnabledMcpTools: async (tk) => gh()?._rt.capAssembly?.resolveExternalWorkerMcpTools(tk) ?? [],
-    getCapabilityFlags: async () => gh()?._rt.capAssembly?.getCapabilityFlags() ?? {},
+    getCapabilityFlags: async (tk) => gh()?._rt.capAssembly?.getCapabilityFlags(tk) ?? {},
     commitProposedFacts: async (tk, facts, ctx) => void (await gh()?._rt.capAssembly?.commitProposedFacts(tk, facts, ctx)),
     onTicketsChanged: notifyTickets,
     onTicketRunning: (tid, cid, ep) => gh()?._onTicketRunning(tid, cid, ep),
@@ -487,6 +490,9 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
 
   const turns = createTurnContext({
     harness: () => h().harness, redact, mcpAuthority: () => cm.mcpAuthority(),
+    getCompactionConfig: () => ss.getCompactionConfig(),
+    wireRatio: (cid, model) => gh()?._rt.contextGuard?.wireRatio(cid, model) ?? 1,
+    memoryActive: () => bm().isEffectiveActive(), sharedMemoryActive: () => bm().isSharedEffectiveActive(),
     receipt: (cid, state) => workspacePrompt(state, cid, ss.getAgentName(), "chat", bm().isEffectiveActive())
       .docs.find(doc => doc.file === "Member memory receipt")?.text,
   });
@@ -635,6 +641,8 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const healthWiring = createHubHealthExtensions({
     recurring: {
       grant: (tx, plan, id) => hr().specialists.recurring.grant(tx, plan, id),
+      handoffGrant: tx => hr().specialists.recurring.handoffGrant!(tx),
+      handoff: input => hr().specialists.recurring.handoff!(input),
       execute: input => hr().specialists.recurring.execute(input),
       get lark() { return h().larkConnector; },
       onPublished: tid => hr().topics.refreshTopic(tid),
@@ -666,10 +674,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const settingsTierExt = createSettingsTierExtension();
   const policy = createCompactionPolicy({
     getHarness: () => h().harness, redact, isKnownSecret, mcpAuthority: archive.mcpAuthority,
-    getReserveTokens: () => ss.getCompactionConfig().reserveTokens, baselines: turns.baselines,
-    admit: (input, api, ctx) => hr().contextGuard.admitCompaction(input, api, ctx),
+    getCompactionConfig: () => ss.getCompactionConfig(), baselines: turns.baselines,
+    wireRatio: (cid, model) => gh()?._rt.contextGuard?.wireRatio(cid, model) ?? 1,
+    admit: (...args) => hr().contextGuard.admitCompaction(...args),
     audit: input => h().ambientModel.completeDedicatedBackgroundJson(input),
-    onDeclined: cid => gh()?._rt.contextGuard.recordCompactionDeclined(cid, "unredacted_in_memory_secret"),
+    onDeclined: cid => gh()?._rt.contextGuard.recordCompactionDeclined(cid, "summary_unavailable"),
   });
   const contextCompaction = createContextCompactionController({
     getHarness: () => h().harness,
@@ -685,9 +694,10 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     isKnownSecret, getRedactionRevision: () => cm.redactionRevision, guardBaseline: policy.guardBaseline,
     redactedCompactionTask: policy.task, beforeCompact: policy.beforeCompact,
   });
-  const mediaScope = createNativeMediaScopeExtension(), handover = createTopicHandoverExtension(redact);
+  const mediaScope = createNativeMediaScopeExtension();
+  const handover = createTopicHandoverExtension(redact, () => h().harness, policy.summaryHandoverId);
   const nativeMediaScopeExt = defineExtension({ ...mediaScope, hooks: [turns.finish, ...mediaScope.hooks ?? []] });
-  const handoverExt = defineExtension({ ...handover, sections: [turns.marker], hooks: [turns.begin, turns.dispatch, ...handover.hooks ?? []] });
+  const handoverExt = defineExtension({ ...handover, sections: [turns.marker], hooks: [...handover.hooks ?? [], turns.begin, turns.dispatch] });
   // Retain the persisted extension names for conversations created before the unified projection.
   const proactiveDeliveryExt = defineExtension({ name: "kulo-proactive-delivery-continuity" });
   const workHandoffExt = defineExtension({ name: "kulo-work-handoff-mailbox" });
@@ -724,7 +734,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   ])];
   return {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
-    contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt,
+    contextCompaction, projectTools: overflow.projectTools, workerTicketTask, failureRecoveryTask, redactionExt,
     orchestratorParts, settingsParts, allExtensions, turns,
     revalidateArchives(harness: Harness) {
       overflow.revalidate(harness);

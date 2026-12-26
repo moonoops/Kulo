@@ -363,7 +363,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
     checkScope(!ticket?.memberExecution?.previewOnly, "本次只允许预览，不能发送附件。");
     const projectId = ticket?.projectId ?? (!caller.ticket ? state?.topics?.[caller.source.topicId!]?.projectId : undefined);
     const project = projectId ? await opts.projects().get(projectId, ctx) : undefined;
-    checkScope(!(ticket && project && !sameGrant(project, ticket)), "原任务的项目授权已变化，无法发送旧任务文件。");
+    checkScope(!(ticket && project && !sameGrant(project, ticket)), "原任务的目录授权已变化，无法发送旧任务文件。");
     const allowedRoot = ticket ? ticketRoot(ticket, input) : project?.workspaceDir ?? opts.mainWorkspaceDir;
     const activeStaged = ticket ? getActiveStagedCwd(ticket) : undefined;
     const env = caller.ticket || (project && !ticket)
@@ -440,7 +440,7 @@ export function createAssetPublisher(opts: AssetPublisherOptions) {
             "文件发送期间任务归属或执行资格已变化。",
           );
           if (init.project) {
-            checkScope(sameGrant(assertProjectBinding(await tx.doc(KuloProjectsDoc), init.project.id), init.project), "文件发送期间项目授权已变化。");
+            checkScope(sameGrant(assertProjectBinding(await tx.doc(KuloProjectsDoc), init.project.id), init.project), "文件发送期间目录授权已变化。");
           }
           finalizeCommit(doc, asset, init.source.conversationId, actor, ticket, init.worker, reviewOnly, input);
         },

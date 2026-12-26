@@ -1,7 +1,7 @@
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  ANDROID_ACTIONS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
+  ANDROID_ACTIONS, androidMcpCallId, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { CTRL_RE, errMsg, FORBIDDEN, isObj, RunawayTrajectory } from "./external-agent-rpc.js";
@@ -85,6 +85,13 @@ async function startLoopbackMcp<N extends string>(cfg: {
   // Each loopback listener belongs to one execution epoch. Native driver
   // notifications may describe the same call, so never count them here too.
   const trajectory = new RunawayTrajectory();
+  // A run can host multiple MCP clients, each using its own HTTP socket pool.
+  const sessions = new Set<string>();
+  // Clients that do not echo headers can only use a single unambiguous run.
+  // Closing or multiplexing it never maps late requests to another session.
+  let anonymous: string | undefined = randomBytes(16).toString("hex");
+  let usedAnonymously = false;
+  const hasAndroid = allowed.has("kulo_android");
   let nativeReminder: string | undefined;
   let closed = false;
   let port = 0;
@@ -105,12 +112,22 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const badFetchSite = req.headers["sec-fetch-site"] === "cross-site";
     if (req.headers.host !== host || req.url !== "/mcp" || badOrigin || badFetchSite) return send(res, 403);
     if (!safeTokenEqual(req.headers.authorization, bearer)) return send(res, 401);
+    const session = req.headers["mcp-session-id"];
+    if (hasAndroid && session !== undefined && (typeof session !== "string" || !sessions.has(session))) return send(res, 404);
     if (req.method === "HEAD") return send(res, 200);
     if (req.method === "OPTIONS") {
       res.setHeader("Allow", "HEAD, OPTIONS, POST, DELETE");
       return send(res, 204);
     }
-    if (req.method === "DELETE") return send(res, 204);
+    if (req.method === "DELETE") {
+      if (hasAndroid) {
+        if (typeof session === "string") sessions.delete(session);
+        else if (anonymous && usedAnonymously) sessions.delete(anonymous);
+        else if (sessions.size) return send(res, 400);
+        anonymous = undefined;
+      }
+      return send(res, 204);
+    }
     if (req.method !== "POST") {
       res.setHeader("Allow", "HEAD, OPTIONS, POST, DELETE");
       return send(res, 405);
@@ -145,6 +162,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const reply = (result: unknown) => send(res, 200, { jsonrpc: "2.0", id, result });
     const fail = (code: number, message: string) => send(res, 200, { jsonrpc: "2.0", id, error: { code, message } });
     if (msg.method === "initialize") {
+      if (hasAndroid) {
+        if (sessions.size >= 64) return send(res, 429);
+        const issued = randomBytes(32).toString("hex");
+        sessions.add(issued);
+        res.setHeader("Mcp-Session-Id", issued);
+        anonymous = sessions.size === 1 ? issued : undefined;
+        usedAnonymously = false;
+      }
       const ver = isObj(msg.params) ? msg.params.protocolVersion : undefined;
       return reply({
         protocolVersion: ver === "2025-06-18" ? "2025-06-18" : "2025-03-26",
@@ -167,6 +192,14 @@ async function startLoopbackMcp<N extends string>(cfg: {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
     const name = params.name;
+    if (name === "kulo_android") {
+      if (typeof session === "string" && !sessions.has(session)) return send(res, 404);
+      if (!session && !anonymous) {
+        return fail(-32600, "无法确认手机操作所属的会话。请携带初始化返回的 Mcp-Session-Id，或重新启动独立的单客户端运行。");
+      }
+      if (session) anonymous = undefined;
+      else usedAnonymously = true;
+    }
     const guardBlock = (message: string, code?: string) => ({
       type: "text", text: JSON.stringify({ source: "runaway_guard", code, message }),
     });
@@ -183,7 +216,9 @@ async function startLoopbackMcp<N extends string>(cfg: {
       reply({ ...(isError && { isError }), content: [{ type: "text", text }, ...(reminder ? [guardBlock(reminder)] : [])] });
     };
     try {
-      const callId = id == null ? undefined : createHash("sha256").update(JSON.stringify([typeof id, id])).digest("hex");
+      const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+      const rpc = digest([typeof id, id]);
+      const callId = id == null ? undefined : name === "kulo_android" ? androidMcpCallId(digest([session ?? anonymous, rpc]), rpc) : rpc;
       const result = await cfg.invoke(name, args, callId);
       const serialized = JSON.stringify(result);
       if (serialized === undefined || Buffer.byteLength(serialized) > RESULT_LIMIT) {
@@ -378,7 +413,7 @@ const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpTo
   kulo_request_collaboration: retired("kulo_request_collaboration"),
   kulo_child_task: ["children", T("kulo_child_task", "Read an existing child task's state and result.", O({ task_id: S(120) }, ["task_id"]), true)],
   kulo_collab_call: retired("kulo_collab_call"),
-  kulo_memory_recall: ["bmem", T("kulo_memory_recall", "Recall shared project memory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
+  kulo_memory_recall: ["bmem", T("kulo_memory_recall", "Recall shared memory for this working directory.", O({ query: S(3000), budget: E(["low", "mid", "high"]), max_tokens: I(100, 4000) }, ["query"]), true)],
   kulo_memory_ingest: retired("kulo_memory_ingest"),
   kulo_connections: ["conn", T("kulo_connections", "List authorized connections.", O({}), true)],
   kulo_connection_use: ["conn", T("kulo_connection_use", "Run authorized connection action.", O({
@@ -421,7 +456,7 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
   const instructions = [
     hasAny("kulo_task_context", "kulo_task_report") ? "Use kulo_task_context and kulo_task_report for task metadata and reports." : "",
     hasAny("kulo_child_task") ? "Only inspect previously linked children via kulo_child_task. No delegation." : "",
-    hasAny("kulo_memory_recall") ? "Read shared project memory with kulo_memory_recall." : "",
+    hasAny("kulo_memory_recall") ? "Read shared memory for this working directory with kulo_memory_recall." : "",
     hasAny("kulo_connections", "kulo_connection_use") ? "Use kulo_connections/kulo_connection_use for external connections." : "",
     hasAny("kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary")
       ? `Additional enabled tools: ${tools.filter((t) => ["kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"].includes(t.name)).map((t) => t.name).join(", ")}.` : "",
@@ -664,7 +699,7 @@ function mainBrainInvalidInputHint(name: string, args: unknown): string | undefi
     return "No action taken. This operation requires the exact task_id from the current event, dispatch receipt or kulo_tasks(action='status').";
   }
   if (isObj(args) && name === "kulo_dispatch" && Object.hasOwn(args, "workspace_dir")) {
-    return "No action taken. Use project_id for an authorized project. Never pass a raw path.";
+    return "No action taken. Use project_id for an authorized directory. Never pass a raw path.";
   }
   if (isObj(args) && name === "kulo_dispatch" && ["agent", "role", "model_id", "model_override", "provider_override"].some(k => Object.hasOwn(args, k))) {
     return "No action taken. Use your own configured model. Only Kulo may select a member_id from kulo_tasks(action='members'). If unavailable, explain why and stop.";

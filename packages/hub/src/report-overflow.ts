@@ -5,7 +5,6 @@ import type { KuloUploadStore } from "./uploads.js";
 
 export const REPORT_DELIVERABLE_OVERFLOW_CHARS = 8_000;
 export const REPORT_DELIVERABLE_PREVIEW_CHARS = 2_000;
-export const SUBAGENT_INLINE_MAX_CHARS = 8_000;
 export const INSPECT_RESULT_MAX_UTF8_BYTES = 8_192;
 export const ORCHESTRATOR_TOOL_OVERFLOW_ALLOWLIST = new Set<string>(["read", "bash", "powershell", "web_fetch"]);
 export const ORCHESTRATOR_TOOL_OVERFLOW_THRESHOLD_CHARS = 24_000;

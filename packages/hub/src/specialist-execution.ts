@@ -39,6 +39,7 @@ async function selection(tx: Pick<Tx, "doc">, id: string) {
   const settings = await tx.doc(KuloSettingsDoc);
   const agent = state.workspaceAgents?.[id];
   const assistant = agentSelection(state, settings, id);
+  if (id === "kulo" && assistant?.mainBrain && !P.isKuloMainBrainProvider(assistant.mainBrain.provider)) return;
   const key = assistant && memberGrantKey(assistant, settings.externalClients, settings.model);
   if (!assistant || !key || !agent) return;
   const mb = assistant.mainBrain;
@@ -50,6 +51,8 @@ async function selection(tx: Pick<Tx, "doc">, id: string) {
   const grant = canonicalFingerprint([id, key, instructions, agent.bindingRevision, epoch]);
   return { assistant, instructions, grant, client };
 }
+
+export const recurringHandoffGrant = async (tx: Pick<Tx, "doc">) => (await selection(tx, "kulo"))?.grant;
 
 export const recurringGrant: RecurringHost["grant"] = async (tx, p, memberId) => {
   if (p.evolverId ? p.requestId !== p.evolverId || memberId !== "evolver" : isSystemSpecialist(memberId)) return;
@@ -100,6 +103,7 @@ export async function reviewExpansion(hub: HubRuntime, plan: P.ApprovedRecurring
 
 async function verifyStep(hub: HubRuntime, input: Step) {
   input.signal.throwIfAborted();
+  await input.assertSource?.();
   const current = await hub.harness.commit(async tx => {
     const r = (await tx.doc(KuloMainCheckinsDoc)).checkins[approvedCheckinId(input.requestId)];
     const w = r?.work, p = w?.request;
@@ -112,6 +116,7 @@ async function verifyStep(hub: HubRuntime, input: Step) {
     const scope = topic?.collaboration;
     if (!topic || scope && scope.kind !== "direct" && !scope.members.includes(step.memberId)) return;
     const sel = await selection(tx, step.memberId);
+    if (p.source && input.memberId !== "kulo" && !input.assertSource) return;
     if (sel?.grant === input.grant) return cloneDurable(compact(sel));
   }, BG);
   input.signal.throwIfAborted();

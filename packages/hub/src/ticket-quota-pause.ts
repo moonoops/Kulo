@@ -180,7 +180,7 @@ export class TicketQuotaResumeService {
       fail(409, "ticket_not_resumable", "当前任务未处于额度暂停或停滞告警状态，不能执行换模型恢复。");
     }
     await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
-    await TD.assertTicketProjectAuthorized(d.projects, d.envManager, t, ctx, { checkRevision: true, bindingMsg: "项目位置或授权已变更，请创建新任务。" });
+    await TD.assertTicketProjectAuthorized(d.projects, d.envManager, t, ctx, { checkRevision: true, bindingMsg: "目录位置或授权已变更，请创建新任务。" });
 
     const member = t.memberExecution?.assistant;
     const rolePreset = member ? undefined : cfg.roles[t.role];
@@ -280,10 +280,10 @@ export class TicketQuotaResumeService {
       if (live.projectId) {
         const proj = assertProjectBinding(await tx.doc(KuloProjectsDoc), live.projectId);
         if (!TD.matchesTicketProjectBinding(proj, live)) {
-          fail(409, "project_binding_changed", "项目位置或授权已变更，请创建新任务。");
+          fail(409, "project_binding_changed", "目录位置或授权已变更，请创建新任务。");
         }
         if (live.projectRevision !== undefined && proj.revision !== live.projectRevision) {
-          fail(409, "project_revision_changed", "项目基线版本已变更，为避免盲目覆写请先核对差异或创建新任务。");
+          fail(409, "project_revision_changed", "工作目录的基线版本已变更，为避免盲目覆写请先核对差异或创建新任务。");
         }
       }
       if (!isResumable(live)) {
@@ -382,10 +382,10 @@ export class TicketStagedApplyService {
   #redact = (v: string) => this.d.connectionManager.redact(v);
 
   async prepareBuiltInStagedWorkspace(t: Readonly<P.TicketRecord>, ctx: Context) {
-    if (!t.projectId) throw new Error("Staged workspace requires a bound project");
+    if (!t.projectId) throw new Error("Staged workspace requires an authorized directory");
     const proj = await this.d.projects.ensureAuthorized(t.projectId, ctx);
     if (!TD.matchesTicketProjectBinding(proj, t)) {
-      fail(409, "project_binding_changed", "项目目录或授权版本已变化，请创建新任务。");
+      fail(409, "project_binding_changed", "工作目录或授权版本已变化，请创建新任务。");
     }
     const fresh = Boolean(t.workspaceStaging?.appliedAt || t.workspaceStaging?.discardedAt);
     const prepared = await this.d.envManager.prepareStagedWorkspace(t.envId, compact({
@@ -397,7 +397,7 @@ export class TicketStagedApplyService {
     const path = TD.pathApiForPlatform(proj.platform);
     if (!proj.scratchRoot || !path.isAbsolute(proj.scratchRoot)
       || prepared.stagedCwd !== path.join(proj.scratchRoot, "staged", t.id)) {
-      fail(409, "staged_workspace_changed", "暂存目录与本次项目授权不符，未写入文件。");
+      fail(409, "staged_workspace_changed", "暂存目录与本次目录授权不符，未写入文件。");
     }
     return prepared;
   }
@@ -648,7 +648,7 @@ export class TicketStagedApplyService {
 
   async inspectStagedDiff(ticketId: string, filePath?: string, ctx: Context = BG): Promise<P.StagedWorkspaceDiffDetail> {
     const d = this.d, { t, info } = await this.#loadStaged(ticketId, ctx);
-    if (info.appliedAt) fail(409, "staged_already_applied", "该任务的隔离副本变更已经合并回项目目录。");
+    if (info.appliedAt) fail(409, "staged_already_applied", "该任务的隔离副本变更已经合并回原目录。");
     if (info.discardedAt) fail(409, "staged_already_discarded", "该任务的隔离副本已被清理或丢弃。");
     await d.harness.commit((tx) => assertTicketOperationInTx(tx, t), ctx);
     if (!d.envManager.getEnvDescriptor(t.envId)?.online) {
@@ -714,18 +714,18 @@ export class TicketStagedApplyService {
       if (P.isEffectiveExternalReadOnly(t)) fail(403, "staged_read_only", "只读任务不能应用暂存变更。");
       if (S.isTicketUnfinished(t) || t.cleanupPending) fail(409, "ticket_still_running", "请等待任务结束当前轮执行后再合并变更。");
       if (isTicketClosed(t)) fail(409, "ticket_stopped", "已停止或关闭的任务不能再合并隔离副本。");
-      if (!t.projectId) fail(400, "project_required", "隔离副本合并需要绑定的项目。");
+      if (!t.projectId) fail(400, "project_required", "合并隔离副本需要已授权的工作目录。");
       if (!d.envManager.getEnvDescriptor(t.envId)?.online) {
         fail(503, "device_offline", "执行设备离线，请待设备重连后再合并。");
       }
       const proj = await d.projects.ensureAuthorized(t.projectId, ctx);
       if (!TD.matchesTicketProjectBinding(proj, t)) {
-        fail(409, "project_binding_changed", "项目目录或授权版本已变化，不能将旧副本覆盖到新目录。");
+        fail(409, "project_binding_changed", "工作目录或授权版本已变化，不能将旧副本覆盖到新目录。");
       }
       if (params.originConversationId !== undefined && params.expectedDigest) {
         const current = await this.inspectStagedDiff(t.id, undefined, ctx);
         if (!current.hasChanges || current.digest !== params.expectedDigest) {
-          fail(409, "staged_review_changed", "暂存内容或原项目已变化，请重新查看差异后确认。");
+          fail(409, "staged_review_changed", "暂存内容或原目录已变化，请重新查看差异后确认。");
         }
       }
       await d.harness.commit((tx) => assertTicketOperationInTx(tx, t, params.originConversationId), ctx);

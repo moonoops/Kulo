@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ExternalAgentRequest, UiCardSnapshot } from "@kulo/protocol";
+import { DEVICE_CONNECTORS_CAPABILITY } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
@@ -13,7 +14,7 @@ import { ServiceFeedbackDoc } from "../packages/hub/src/specialist-execution.js"
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { isExternalAgentRequest } from "../packages/env/src/external-agents.js";
 import { createCodexHubFixture } from "./helpers/acp-harness.js";
-import { makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
+import { makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { allToolResultsText, collectContextTools, createHubFixture, extractSystemText, lastUserText, toolTurn, type HubFixture } from "./helpers/hub-harness.js";
 import { waitFor } from "./helpers/temp-env.js";
 
@@ -323,7 +324,12 @@ describe("background access and intake", () => {
     }
     expect(ingest).not.toHaveBeenCalled();
     await hub.harness.commit(async tx => { (await tx.doc(AssistantDoc)).enabled = true; }, BG);
-    await expect(hub._ingestConnectorBatch("env", makeConnectorBatch())).rejects.toBe(full);
+    expect(await hub._ingestConnectorBatch("env", makeConnectorBatch())).toMatchObject({ status: "rejected", code: "source_disabled" });
+    expect(ingest).not.toHaveBeenCalled();
+    vi.spyOn(hub.envManager, "getEnvDescriptor").mockReturnValue(makeEnvDescriptor({ id: "env", platform: "darwin", capabilities: [DEVICE_CONNECTORS_CAPABILITY] }));
+    const source = await hub.connectionManager.registerDevice({ driverId: "macos-notifications", deviceId: "env", profile: "default", accountFingerprint: "a".repeat(64) });
+    const batch = makeConnectorBatch({ streamId: "macos-notifications:env", sourceEpoch: source.id + ":1" });
+    await expect(hub._ingestConnectorBatch("env", batch)).rejects.toBe(full);
     await expect(hub._ingestInternalAssistantEvents("lark-cli", [makeConnectorEvent({ appId: "lark:test" })])).rejects.toBe(full);
     expect(ingest).toHaveBeenCalledTimes(2);
     expect(onNotification).toHaveBeenCalledTimes(1);

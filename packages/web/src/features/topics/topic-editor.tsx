@@ -14,7 +14,7 @@ import { TopicAvatar } from "./topic-avatar";
 import { authorizeDirectories, currentDirectory, linkedDirectory, type TopicDirectory } from "./topic-directories";
 import { TopicDirectoryList } from "./topic-directory-picker";
 import { icon } from "./topic-row";
-import { mergeSavedTopic } from "./topic-tree";
+import { isChatParticipant, mergeSavedTopic } from "./topic-tree";
 import "./topic-editor.css";
 
 type TopicEditorProps = Pick<SidebarSharedProps, "topics" | "projects" | "envs" | "connected" | "onProjectsChange" | "onTopicsChange"> & {
@@ -83,35 +83,45 @@ export function TopicEditor(p: TopicEditorProps) {
   const parentId = p.parentId ?? base?.collaboration?.parentId;
   const parent = topics.find((topic) => topic.id === parentId);
   const item = !!parentId;
+  const parentMembers = item ? parent?.collaboration?.members ?? ["kulo"] : undefined;
+  const byId = new Map(agents.map(agent => [agent.id, agent]));
+  const enabled = parentMembers?.filter(id => byId.get(id)?.enabled !== false);
+  // A legacy group may have just one active member. Its items must stay within that group.
+  const inherited = enabled && enabled.length > 1 ? enabled.filter(id => byId.get(id)?.systemRole !== "orchestrator") : enabled;
+  const candidates = agents.filter(a => inherited ? inherited.includes(a.id) : isChatParticipant(a));
   const title = item ? id ? t("事项设置", "Item settings") : t("新建事项", "New item")
     : id ? t("话题设置", "Topic settings") : t("新建话题", "New topic");
   const [initial] = useState<TopicDraft>(() => {
     const original = base?.collaboration;
-    const current = agents.find((agent) => agent.enabled !== false && agent.topicId === p.activeTopicId);
-    const defaults = item ? parent?.collaboration?.members ?? ["kulo"] : [base ? "kulo" : current?.id ?? "kulo"];
+    const grants = [...original?.directories ?? []];
+    if (!item && base?.projectId && !grants.some(d => d.projectId === base.projectId)) {
+      const folder = projects.find(d => d.id === base.projectId && !d.dataPolicy && d.deletedAt == null);
+      grants.unshift({ projectId: base.projectId, grantRevision: folder?.grantRevision ?? 0 });
+    }
+    const current = candidates.find((agent) => agent.topicId === p.activeTopicId);
+    const defaults = inherited ?? [base ? "kulo" : current?.id ?? "kulo"];
     return {
-      title: base?.title ?? "", avatar: original?.avatar, members: original?.members ?? defaults.filter(key => !agents.some(a => a.id === key && a.enabled === false)),
+      title: base?.title ?? "", avatar: original?.avatar, members: original?.members ?? defaults,
       adminId: original?.adminId, note: original?.note ?? "",
-      directories: (original?.directories ?? []).map((grant) => linkedDirectory(grant, projects)),
+      directories: grants.map((grant) => linkedDirectory(grant, projects)),
     };
   });
   const [draft, setDraft] = useState(initial);
   const [tab, setTab] = useState<"basic" | "note">("basic");
   const [conflict, setConflict] = useState(false);
-  const allowed = item ? parent?.collaboration?.members ?? ["kulo"] : agents.map((a) => a.id);
-  const available = agents.filter((a) => a.enabled !== false && allowed.includes(a.id) && !draft.members.includes(a.id));
-  const inactiveAdmin = agents.find(a => a.id === draft.adminId && a.enabled === false);
+  const available = candidates.filter((a) => !draft.members.includes(a.id));
+  const retainedAdmin = agents.find(a => a.id === draft.adminId && !isChatParticipant(a));
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
   const label = draft.title.trim();
   const duplicate = label && label !== initial.title && topics.some((topic) => topic.id !== id && !topic.master && !topic.archived &&
-    !topic.deletedAt && topic.collaboration?.kind !== "direct" && (topic.projectId ?? null) === (base?.projectId ?? null) &&
+    !topic.deletedAt && topic.collaboration?.kind !== "direct" &&
     topic.collaboration?.parentId === parentId && topic.title === label);
   const missing = (id && (!base || !live || live.archived || live.deletedAt || live.master || live.collaboration?.kind === "direct")) ||
     (item && (!parent || parent.deletedAt || parent.archived || parent.draft));
   const stale = conflict || (!!base && (base.collaboration?.revision !== live?.collaboration?.revision || base.title !== live?.title));
-  const missingAgent = (inactiveAdmin && inactiveAdmin.id !== base?.collaboration?.adminId)
-    || draft.members.some((key) => !allowed.includes(key) || !agents.some((a) => a.id === key &&
-      (a.enabled !== false || base?.collaboration?.members.includes(key))));
+  const missingAgent = (retainedAdmin && retainedAdmin.id !== base?.collaboration?.adminId)
+    || draft.members.some(key => !byId.has(key) || (parentMembers && !parentMembers.includes(key)) ||
+      (!base?.collaboration?.members.includes(key) && !candidates.some(a => a.id === key)));
   const stranded = id && !item && topics.find((topic) => !topic.deletedAt && topic.collaboration?.parentId === id &&
     !topic.collaboration.members.some((member) => draft.members.includes(member)));
   const unavailable = !item && draft.directories.some((row) => row.grant && !currentDirectory(row, projects));
@@ -179,15 +189,15 @@ export function TopicEditor(p: TopicEditorProps) {
     <MemberPicker members={draft.members} agents={agents} available={available} disabled={save.busy}
       onToggle={(member) => update(changeMembership(draft, member))} />
     {!item && <>
-      <SelectField label={t("管理员", "Admin")} value={inactiveAdmin ? null : draft.adminId ?? "none"} isDisabled={save.busy}
-        placeholder={inactiveAdmin && t(`${inactiveAdmin.name}（已关闭）`, `${inactiveAdmin.name} (disabled)`)}
+      <SelectField label={t("管理员", "Admin")} value={retainedAdmin ? null : draft.adminId ?? "none"} isDisabled={save.busy}
+        placeholder={retainedAdmin?.enabled === false ? t(`${retainedAdmin.name}（已关闭）`, `${retainedAdmin.name} (disabled)`) : retainedAdmin?.name}
         onChange={(value) => update({ adminId: value === "none" ? undefined : value })}
         options={[{ value: "none", label: t("无", "None") }, ...draft.members.filter(id =>
-          !agents.some(a => a.id === id && a.enabled === false)).map((value) => ({
-          value, label: agents.find((a) => a.id === value)?.name ?? t("成员不可用", "Member unavailable"),
+          candidates.some(a => a.id === id)).map((value) => ({
+          value, label: byId.get(value)?.name ?? t("成员不可用", "Member unavailable"),
         }))]} />
-      {!base?.projectId && <TopicDirectoryList rows={draft.directories} projects={projects} onProjectsChange={p.onProjectsChange} envs={p.envs}
-        connected={connected} disabled={save.busy} onChange={(directories) => update({ directories })} />}
+      <TopicDirectoryList fixedDirectory={base?.projectId ?? undefined} rows={draft.directories} projects={projects} onProjectsChange={p.onProjectsChange} envs={p.envs}
+        connected={connected} disabled={save.busy} onChange={(directories) => update({ directories })} />
     </>}
   </div>;
   return <AppModal open title={title} onClose={onClose} size={item ? "md" : "lg"} busy={save.busy}

@@ -3,15 +3,17 @@ import { Button, Card, Link } from "@heroui/react";
 import { isValidMcpEnvKey, redactSensitiveText } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { FoldSection, FormField, SecretField, SelectField, StatusAlert, SwitchRow, type FormFieldProps, type SecretFieldProps } from "../../components/ui-primitives";
-import { kuloRest } from "../../kulo-api";
+import { KuloApiError, kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId, useKeyedAction } from "../../lib/async-hooks";
 import { openNativeAppPermissionSettings } from "../system-permissions/system-permissions";
+import { ConnectionAccessFields, initialAccess } from "./connection-access";
+import { guardImeEnter } from "./device-api";
 import { isLoopbackHostname } from "./mcp-paste-parser";
 import { biOpts, focusLater, Note, onSubmitForm } from "./settings-shared-utils";
 
 const KINDS: Record<P.ConnectionKind, readonly [string, string]> = {
-  ssh: ["SSH 服务器", "SSH server"], account: ["账号", "Account"], "api-key": ["API Key", "API Key"],
+  connector: ["连接器", "Connector"], ssh: ["SSH 服务器", "SSH server"], account: ["账号", "Account"], "api-key": ["API Key", "API Key"],
   custom: ["自定义凭据", "Custom credentials"], app: ["预置应用", "Built-in app"], mcp: ["MCP 应用", "MCP app"],
 };
 const CRED_KINDS: readonly P.ConnectionKind[] = ["account", "ssh", "api-key", "custom"];
@@ -69,7 +71,7 @@ export function isAggregatorMcpDraft(d: Pick<ConnectionDraft, "mcpPresetId" | "u
 
 export function createConnectionDraft(input: P.ConnectionSetupInput, ex?: P.ConnectionRecordView): ConnectionDraft {
   const kind = input.kind ?? ex?.kind ?? "ssh";
-  const category = input.category ?? ex?.category ?? (kind === "app" || kind === "mcp" ? "app" : "credential");
+  const category = input.category ?? ex?.category ?? (kind === "app" || kind === "mcp" || kind === "connector" ? "app" : "credential");
   const mcpTransport: P.McpTransportKind = input.mcpTransport ?? ex?.mcpTransport ?? (input.mcpCommand || ex?.mcpCommand ? "stdio" : "http");
   const fromSec = ex?.secretFields.length ? ex.secretFields.map((key) => ({ key, label: key })) : null;
   const schema = input.credentialFields ?? ex?.credentialFields ?? (
@@ -102,7 +104,8 @@ export const clearConnectionDraftSecrets = (d: ConnectionDraft): ConnectionDraft
   credentialFields: d.credentialFields.map((f) => ({ ...f, value: "" })),
 });
 
-const need = (ok: unknown, zh: string, en: string) => { if (!ok) throw new Error(t(zh, en)); };
+class ConnectionFormError extends Error {}
+const need = (ok: unknown, zh: string, en: string) => { if (!ok) throw new ConnectionFormError(t(zh, en)); };
 
 function checkUrl(raw: string, mcp: boolean): URL {
   const u = URL.parse(raw);
@@ -239,10 +242,18 @@ export function buildCheckedSaveRequest(d: ConnectionDraft, input: P.ConnectionS
   return payload;
 }
 
-export const safeConnectionInputError = (err: unknown, d?: ConnectionDraft): string => redactSensitiveText(
-  err instanceof Error ? err.message : t("保存失败，请重试。", "Failed to save."),
-  d ? [d.password, d.privateKey, d.passphrase, d.apiKey, d.clientSecret, ...d.credentialFields.map((f) => f.value)].filter(Boolean) : [],
-);
+export function safeConnectionInputError(err: unknown, d?: ConnectionDraft): string {
+  if (err instanceof ConnectionFormError) return redactSensitiveText(err.message,
+    d ? [d.password, d.privateKey, d.passphrase, d.apiKey, d.clientSecret, ...d.credentialFields.map((f) => f.value)].filter(Boolean) : []);
+  if (err instanceof KuloApiError) {
+    if (err.code === "connection_conflict" || err.code === "connection_input_expired") return t("连接已变更，请重新打开。", "The connection changed. Reopen it and try again.");
+    if (err.code === "connection_information_sensitive") return t("内容含敏感信息，请存为凭据。", "Save sensitive information as credentials.");
+    if (err.code === "connection_vault_unavailable") return t("请先解锁主机凭据库。", "Unlock the host vault first.");
+    if (err.status === 403) return t("请在有管理权限的电脑上操作。", "Use an authorized computer.");
+    if (err.status === 400) return t("请检查填写内容。", "Check the form values.");
+  }
+  return t("操作失败，请检查连接后重试。", "Check the connection and try again.");
+}
 
 export interface NativePermissionPrompt { kind: P.NativeAppPermissionKind; opened: boolean; remote: boolean; message: string }
 
@@ -270,12 +281,11 @@ export async function resolveNativePermissionPrompt(
 ): Promise<NativePermissionPrompt | null> {
   const kind = nativePermissionKindForError(error);
   if (!kind) return null;
-  const fb = safeConnectionInputError(error);
   try {
     const out = await (opts.openSettings ?? openNativeAppPermissionSettings)(kind, { localHost: opts.localHost });
-    return { kind, opened: out === "opened", remote: out === "remote", message: nativePermissionPromptMessage(kind, out, opts.appName, fb) };
-  } catch (c) {
-    return { kind, opened: false, remote: false, message: nativePermissionPromptMessage(kind, "manual", opts.appName, fb || (c instanceof Error ? c.message : undefined)) };
+    return { kind, opened: out === "opened", remote: out === "remote", message: nativePermissionPromptMessage(kind, out, opts.appName) };
+  } catch {
+    return { kind, opened: false, remote: false, message: nativePermissionPromptMessage(kind, "manual", opts.appName) };
   }
 }
 
@@ -464,6 +474,8 @@ export function ConnectionSetupForm(p: {
 }) {
   useI18n();
   const [draft, setDraft] = useState(() => createConnectionDraft(p.input, p.existing));
+  const [access, setAccess] = useState(() => initialAccess(p.existing));
+  const allowAccessChange = Boolean(p.canManageHub ?? p.localHost) && draft.category !== "information";
   const [prompt, setPrompt] = useState<NativePermissionPrompt | null>(p.initialPermissionPrompt ?? null);
   const [done, setDone] = useState(false);
   const act = useKeyedAction();
@@ -488,7 +500,7 @@ export function ConnectionSetupForm(p: {
     void act.run("perm", async () => {
       const out = await openNativeAppPermissionSettings(kind, { localHost: p.localHost });
       if (act.mounted.current) setPrompt({ kind, opened: out === "opened", remote: out === "remote", message: nativePermissionPromptMessage(kind, out, appName) });
-    }, { onError: (_, c) => act.setError(safeConnectionInputError(c)) });
+    }, { onError: () => act.setError(nativePermissionPromptMessage(kind, "manual", appName)) });
   };
 
   const submit = (cancel = false) => {
@@ -505,6 +517,10 @@ export function ConnectionSetupForm(p: {
       } else {
         need(maySave, "本地凭据库暂不可用。", "The local credential vault is unavailable.");
         const payload = buildCheckedSaveRequest(draft, p.input, p.existing);
+        if (allowAccessChange) {
+          payload.allAgentsAvailable = access.allAgentsAvailable;
+          if (draft.category === "app") payload.remark = access.remark.trim();
+        }
         p.onCompleted?.((await kuloRest.submitConnectionInput(p.input.id, { ...payload, clientId: p.clientId })).connection);
       }
       if (!act.mounted.current) return;
@@ -535,7 +551,7 @@ export function ConnectionSetupForm(p: {
   const { fld, sec, sel } = makeBinders(draft, "primary", off, ops);
   const title = isApp ? t(`连接${appName}`, `Connect ${appName}`)
     : isMcp ? (edit ? t("编辑 MCP 应用", "Edit MCP app") : t("连接 MCP 应用", "Connect MCP app"))
-      : draft.category === "information" ? (edit ? t("编辑信息", "Edit information") : t("记住其他信息", "Save other information"))
+      : draft.category === "information" ? (edit ? t("编辑信息", "Edit information") : t("添加参考信息", "Add reference information"))
         : (edit ? t("编辑登录凭据", "Edit login credentials") : t("添加登录凭据", "Add login credentials"));
   const submitLabel = nativeApp ? (prompt ? t("重新检查", "Check again") : t("授权并连接", "Authorize and connect"))
     : isApp ? t("连接应用", "Connect app")
@@ -551,7 +567,7 @@ export function ConnectionSetupForm(p: {
   return (
     <Card variant="secondary" className="min-w-0 gap-3 rounded-2xl p-3" aria-label={edit ? t("编辑连接授权", "Edit credentials & access") : t("添加连接授权", "Add credentials & access")}>
       <Card.Header><Card.Title ref={headingRef} tabIndex={nativeApp ? -1 : undefined} className="rounded-sm text-sm outline-offset-4">{title}</Card.Title></Card.Header>
-      <form ref={ops.formRef} autoComplete="off" onSubmit={onSubmitForm(() => submit())}>
+      <form onKeyDown={guardImeEnter} ref={ops.formRef} autoComplete="off" onSubmit={onSubmitForm(() => submit())}>
         <Card.Content className="kulo-form-stack">
           {isApp ? (
             <>
@@ -571,7 +587,7 @@ export function ConnectionSetupForm(p: {
               )}
               {draft.kind === "custom" && (
                 <>
-                  {edit && sel<P.ConnectionCategory>(t("保存到", "Save to"), draft.category, biOpts([["credential", "登录凭据", "Login credentials"], ["information", "其他信息", "Other information"]] as const), (cat) => ops.change("category", cat))}
+                  {edit && sel<P.ConnectionCategory>(t("保存到", "Save to"), draft.category, biOpts([["credential", "登录凭据", "Login credentials"], ["information", "参考信息", "Reference information"]] as const), (cat) => ops.change("category", cat))}
                   {draft.category !== "information" && fld(t("凭据类型", "Credential type"), "typeLabel", { maxLength: 120, isRequired: true, spellCheck: undefined })}
                 </>
               )}
@@ -581,6 +597,7 @@ export function ConnectionSetupForm(p: {
               ) : <CredentialFormFields draft={draft} existing={p.existing} disabled={off} fieldVariant="primary" ops={ops} />}
             </>
           )}
+          {allowAccessChange && <ConnectionAccessFields value={access} onChange={setAccess} disabled={off} sharingOnly={draft.category !== "app"} />}
           {prompt && <StatusAlert status="warning" role="status" title={permTitle}><span className="break-words">{prompt.message}</span></StatusAlert>}
           {act.error && <Note tone="danger" alert>{act.error}</Note>}
         </Card.Content>

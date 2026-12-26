@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { WorkspaceAgent, WorkspaceEffortView } from "@kulo/protocol";
+import type { TopicSummary, WorkspaceAgent, WorkspaceEffortView } from "@kulo/protocol";
 
 export interface ChatEfforts {
   view?: WorkspaceEffortView;
@@ -16,6 +16,7 @@ export interface CollaborationContextValue {
   reload: () => Promise<void>;
   editAgent: (id?: string) => void;
   editTopic: (id?: string, parentId?: string) => void;
+  editLegacyModel?: (topic: TopicSummary) => void;
   openTopic: (id: string) => void;
 }
 

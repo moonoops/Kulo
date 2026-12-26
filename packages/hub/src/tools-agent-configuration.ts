@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { defineExtension, section } from "@earendil-works/pi-durable";
-import { arr, bool, num, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, opt, str } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import type { KuloAgentConfiguration } from "./agent-configuration.js";
 import {

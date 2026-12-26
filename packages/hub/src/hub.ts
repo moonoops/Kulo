@@ -70,7 +70,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   subscribeComputerPreview(id: string, tid: string, l: (u: P.ComputerPreviewUpdate) => void) { return this._rt.computer.subscribeComputerPreview(id, tid, l); }
   sendComputerPreviewInput(id: string, tid: string, ev: P.ComputerPreviewInputEvent) { return this._rt.computer.sendComputerPreviewInput(id, tid, ev); }
   configureComputerUse(inp: P.ComputerUseConfigurationInput) { return this._rt.computer.configureComputerUse(inp); }
-  removeConnection(id: string) { return this._rt.connectionsBridge.removeConnection(id); }
+  removeConnection(id: string, expectedRevision?: number) { return this._rt.connectionsBridge.removeConnection(id, expectedRevision); }
   setMediaRelayTimingForTest(o: { batchCoalesceMaxMs?: number; busyRecheckMs?: number }) { this._rt.mediaDelivery.setRelayTimingForTest(o); }
 
   async testImageCapability(id: string, inp: { clientId: string; commandId: string; prompt?: string }) {

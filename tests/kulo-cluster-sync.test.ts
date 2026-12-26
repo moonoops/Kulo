@@ -17,6 +17,7 @@ import {
 import { KuloHub, createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition as recoverProm, resolveClusterPaths, runPreStartFence, startKuloHubServer, type KuloHubServer } from "@kulo/hub";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { KuloConnections } from "../packages/hub/src/connections.js";
 import { applyReplicaForPromotion as applyProm } from "../packages/hub/src/cluster-lifecycle.js";
 import { migrateLegacyLocalReferences as migrateLocal } from "../packages/hub/src/cluster-migration.js";
 import { CLUSTER_APNS_FILES as APNS_F, CLUSTER_APNS_HEALTH_CAPABILITY as APNS_CAP, SUPPORTED_STANDBY_SYNC_CAPABILITIES as CAPS } from "../packages/hub/src/cluster-sync-extras.js";
@@ -823,6 +824,41 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
       effIdDir({ identity: { directory: "/nonexistent/other-host/custom", directoryRevision: 2 } } as never, defId),
       effIdDir({ identity: { directory: custom, directoryRevision: 2 } } as never, defId),
     ], [defId, custom]);
+  });
+
+  it("syncs device connections, requires support on the standby and prunes disconnected bindings on promotion", async () => {
+    const c = await setupPair({ sql: WAL_T });
+    const vault = vaultOf(c.p.dir, c.p.keyStore);
+    const manager = new KuloConnections({ stateDir: c.p.dir, vault });
+    registerCleanup(() => manager.closeAsync());
+    const entry = await manager.registerDevice({ deviceId: c.p.id, driverId: "gh", profile: "default",
+      accountFingerprint: "7".repeat(64), remark: "Office", allAgentsAvailable: true });
+    const file = "device-connections.json";
+    expect(isSafeRel(file)).toBe(true);
+    const { svc, peer } = await c.startMock({ vault, skipManifest: true });
+    const first = await svc.flushNow();
+    expect(first.requiredCapabilities).toContain("connectors-v2");
+    const supported = new Set([...CAPS].filter(cap => cap !== "connectors-v2"));
+    const missing = vi.spyOn(CAPS, "has").mockImplementation(cap => supported.has(cap));
+    try {
+      eq([await peer.triggerSync(), ex(j(c.s.sbDir, "staging")), ex(peer.replicaDir)], [null, false, false]);
+      mo(peer.status, { state: "error", syncedGeneration: 0, error: sc("connectors-v2") });
+    }
+    finally { missing.mockRestore(); }
+    await peer.syncForHandover(first.generation);
+    const replica = new KuloConnections({ stateDir: peer.replicaDir, vault });
+    expect(replica.listDeviceConnections()).toMatchObject([{ id: entry.id, deviceId: c.p.id, remark: "Office", allAgentsAvailable: true }]);
+    await replica.closeAsync();
+    const stale = rd(j(peer.replicaDir, file));
+    await manager.remove(entry.id, entry.revision);
+    svc.markDirty("files");
+    const next = await svc.flushNow();
+    expect(next.requiredCapabilities ?? []).not.toContain("connectors-v2");
+    await peer.syncForHandover(next.generation);
+    expect(ex(j(peer.replicaDir, file))).toBe(false);
+    writeFile(j(c.s.dir, file), stale);
+    await c.promote("handover");
+    expect(ex(j(c.s.dir, file))).toBe(false);
   });
 
   it("syncs allowlisted trusted SSH known-hosts across failover, blocks unsafe files, and prunes removals", async () => {

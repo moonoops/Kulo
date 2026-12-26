@@ -262,16 +262,29 @@ export async function executeApproved(
       });
       if (run.steps.at(-1)?.status === "skipped") continue;
       let deliverable: string | undefined, cost: number | undefined, error: string | undefined, conflict = false;
+      let restricted = false;
       try {
-        const result = await bounded(signal, () => recurring!.execute({
-          requestId: p.requestId, version: p.version, evolverId: p.evolverId, runId: run.id, stepIndex: index,
-          memberId, grant, instruction, material, signal,
-        }));
+        const input = { requestId: p.requestId, version: p.version, evolverId: p.evolverId, runId: run.id, stepIndex: index,
+          memberId, grant, instruction, material, signal };
+        // Never place an unreviewed source or earlier draft in an ordinary
+        // member's request, including when a resumed plan skips a step.
+        const handoff = p.source && memberId !== "kulo" ? await bounded(signal, async () => {
+          if (!recurring?.handoff) throw planError("Kulo 无法安全交接这次的材料。");
+          return recurring.handoff(input);
+        }) : undefined;
+        if (handoff) {
+          if (!handoff.material.trim()) throw planError("Kulo 无法安全交接这次的材料。");
+          restricted = handoff.restricted;
+          await handoff.assertCurrent();
+        }
+        const result = await bounded(signal, () => recurring!.execute(handoff ?
+          { ...input, material: handoff.material, assertSource: handoff.assertCurrent } : input));
+        await handoff?.assertCurrent();
         if (!result?.deliverable?.trim() || result.deliverable.length > 16_000 ||
             result.cost !== undefined && (!Number.isFinite(result.cost) || result.cost < 0)) throw Error("Invalid member result");
         deliverable = host.redact(result.deliverable).trim();
         if (!deliverable) throw Error("Empty member result");
-        cost = result.cost;
+        cost = handoff?.cost === undefined ? result.cost : (result.cost ?? 0) + handoff.cost;
       } catch (err) {
         ctx.abortSignal?.throwIfAborted();
         conflict = err instanceof KuloHttpError;
@@ -282,7 +295,7 @@ export async function executeApproved(
         const receipt = active.steps.at(-1);
         if (!receipt || receipt.index !== index || receipt.status !== "started") throw planError("成员执行记录已改变。");
         Object.assign(receipt, compact({
-          status: error ? optional ? "skipped" : "failed" : "ready", endedAt: rt.now(), error, deliverable, cost,
+          status: error ? optional ? "skipped" : "failed" : "ready", endedAt: rt.now(), error, deliverable, cost, restricted: restricted || undefined,
         }));
         if (active.source) delete active.source.material;
       });

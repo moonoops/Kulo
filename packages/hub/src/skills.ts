@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject } from "@earendil-works/pi-durable";
 import type { ExternalAgentKind, SkillAudience, SkillRecord, SkillSnapshot } from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
@@ -480,7 +479,7 @@ export class KuloSkills {
     const stored = own((await this.#state())?.skills, id);
     if (!stored || stored.removed) notFound();
     if (!stored.record.enabled || !stored.record.audiences.includes(audience)) fail(403, "skill_scope_denied", "当前 Agent 不能读取这个 Skill。");
-    if (!isSkillApplicable(stored.record, this.#presets, runtime)) fail(403, "skill_context_denied", "该预置 Skill 不适用于当前执行设备或项目。");
+    if (!isSkillApplicable(stored.record, this.#presets, runtime)) fail(403, "skill_context_denied", "该预置 Skill 不适用于当前执行设备或工作目录。");
     const value = own(stored.versions, version ?? stored.record.version) ?? fail(404, "skill_version_not_found", "Skill 版本不存在。");
     return { record: clone(stored.record), value: clone(value) };
   }

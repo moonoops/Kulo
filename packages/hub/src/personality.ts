@@ -8,7 +8,7 @@ import type {
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./memory-helpers.js";
+import { plainJson, type MemoryCallerContext } from "./memory-helpers.js";
 import { IDENTITY_AGREEMENT_FILE, isUneditedIdentityPlaceholder, PROACTIVE_PREFERENCES_FILE, type KuloIdentityFiles } from "./identity-files.js";
 import { PersonalityDoc, forgottenForScope, type PersonalityState, type ForgottenTermEntry } from "./personality-doc.js";
 import { KuloStateDoc } from "./state.js";
@@ -18,7 +18,6 @@ export { PersonalityDoc, defaultPersonalitySettings, type PersonalityState, type
 const BG = BACKGROUND_CONTEXT;
 const ASCII_WORD_RE = /^[a-z0-9][a-z0-9 _.-]*[a-z0-9]$|^[a-z0-9]{2,}$/i;
 
-export interface RelationshipReviewDecision { content: string | null; summary?: string; defer?: boolean; skipReason?: string }
 export interface MemoryForgetHost {
   addForgottenTerm: (term: string, reason?: string) => Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }>;
   forgetFromRelationship: (term: string, reason?: string) => Promise<{ removedLines: number }>;
@@ -84,21 +83,6 @@ export function checkRelationshipAntiWipe(previous: string, next: string): { blo
     return !toks.length || Math.max(0, ...newLines.map((c) => toks.filter((t) => c.includes(t)).length)) / toks.length < 0.6;
   }).length;
   return missing / oldLines.length > 0.5 ? { blocked: true, reason: "检测到协作关系大幅删减，已自动保留原文档" } : { blocked: false };
-}
-
-export function validateRelationshipReviewDecision(
-  rawText: string, currentContent: string, forgottenTerms: readonly ForgottenTermEntry[],
-): RelationshipReviewDecision {
-  const d: unknown = JSON.parse(stripJsonFence(rawText));
-  if (!isRecord(d) || !("content" in d) || (d.content !== null && typeof d.content !== "string")) throw new Error("主模型返回的协作关系格式无效。");
-  if ("defer" in d && (typeof d.defer !== "boolean" || (d.defer && d.content !== null))) throw new Error("主模型返回的协作关系推迟决定无效。");
-  const summary = typeof d.summary === "string" ? d.summary.slice(0, 500) : "整理协作关系";
-  if (d.defer === true) return { content: null, summary, defer: true };
-  if (d.content === null) return { content: null, summary };
-  if (!isSafeMemoryText(d.content)) throw new Error("协作关系结果包含不适合保存的敏感内容。");
-  const stripped = forgottenTerms.length ? stripAllForgottenTermsFromMarkdown(d.content, forgottenTerms).content : d.content;
-  const antiWipe = checkRelationshipAntiWipe(currentContent, stripped);
-  return antiWipe.blocked ? { content: null, summary, skipReason: antiWipe.reason } : { content: stripped, summary };
 }
 
 export async function executeMemoryForget(o: {

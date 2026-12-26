@@ -8,9 +8,10 @@ import { EMPTY_SETTINGS_ASSISTANT, KuloApiError } from "../../kulo-api";
 import { composerPlaceholder, KuloComposer } from "../../kulo-composer";
 import { setLanguage } from "../../kulo-i18n";
 import { WorkbenchShell } from "../shell/workbench-shell";
+import { AgentsModule } from "./agents-module";
 import { AppearanceModule } from "./appearance-module";
 import * as cv from "./capability-views";
-import { ConcurrencyModule } from "./concurrency-module";
+import { ExecutorPreferences } from "./executor-preferences";
 import { normalizeDesktopPreferences, type DesktopPreferencesBridge } from "./desktop-preferences";
 import { ExternalClientsModule } from "./external-agents-list";
 import { IdentityModule } from "./identity-module";
@@ -21,8 +22,6 @@ import { SETTINGS_MODULES, acceptSettingsSnapshot } from "./settings-helpers";
 import { SettingsNumberField, SettingsSaveBar, SettingsSection } from "./settings-layout";
 import { KuloSettingsRail } from "./settings-rail";
 import { SkillsModule, localizedSkillDescription } from "./skills-module";
-import { roleMutationValue } from "./worker-role-settings";
-import { WorkersModule } from "./workers-module";
 
 afterEach(() => {
   setLanguage("zh-CN");
@@ -72,7 +71,7 @@ describe("settings layout, save activity, and snapshot acknowledgements", () => 
 describe("settings controls and layout accessibility", () => {
   const settings = makeSettings({ blocks: { roles: { revision: 1, value: P.defaultRolePresets() } } });
 
-  it("renders appearance, named sections, role switches, runtime/identity, shell", () => {
+  it("renders appearance, named sections, Agents, runtime/identity, shell", () => {
     const app = ssr(<AppearanceModule />);
     cnt(app, /aria-haspopup="listbox"/g, 4);
     cnt(app, /class="[^"]*\bkulo-settings-row\b/g, 12);
@@ -85,7 +84,7 @@ describe("settings controls and layout accessibility", () => {
     const sections = ssr(
       <>
         <SettingsSection title="模型连接"><span>a</span></SettingsSection>
-        <SettingsSection title="运行策略"><span>b</span></SettingsSection>
+        <SettingsSection title="话题归档"><span>b</span></SettingsSection>
       </>,
     );
     const ids = [...sections.matchAll(/<section\b[^>]*aria-labelledby="([^"]+)"/g)].map((m) => m[1]);
@@ -109,25 +108,21 @@ describe("settings controls and layout accessibility", () => {
         },
       },
     };
-    const wHtml = ssr(<WorkersModule settings={withExt} onSettingsUpdated={noop} />);
-    cnt(wHtml, /aria-label="启用/g, Object.keys(settings.blocks.roles.value).length + 1);
-    expect(wHtml).toContain("Codex @ local");
-    expect(ssr(<ExternalClientsModule settings={withExt} onSettingsUpdated={noop} />)).toContain("连接客户端");
+    has(ssr(<AgentsModule settings={withExt} />), ["新建 Agent"], ["本机 Codex", "Codex @ local", "智能体配置"]);
+    has(ssr(<ExternalClientsModule settings={withExt} onSettingsUpdated={noop} />), ["连接客户端", "Codex @ local"], ["本机 Codex"]);
 
-    const conc = ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />);
-    cnt(conc, /<input\b[^>]*inputMode="numeric"[^>]*>/gi, 3);
-    cnt(conc, /<button\b/g, 4);
-    has(
-      conc,
-      ["接收新任务", "执行权限", "执行权限说明", "并发智能体上限", "超时检查说明", "已完成任务显示时长"],
-      ['aria-invalid="true"', "协作并发上限", "并发子智能体上限"],
-    );
+    const section = (page: "permissions" | "memory" | "appearance", value = settings) =>
+      ssr(<ExecutorPreferences page={page} settings={value} onSettingsUpdated={noop} />);
+    const internal = ["运行状态", "运行策略", "接收新任务", "并发智能体上限", "超时检查", "并发子智能体上限"];
+    has(section("permissions"), ["执行权限", "执行权限说明"], [...internal, "已完成任务显示时长", "自动归档"]);
+    has(section("memory"), ["自动归档非活跃话题", "未活动超过"], [...internal, "执行权限", "已完成任务显示时长"]);
+    has(section("appearance"), ["已完成任务显示时长"], [...internal, "执行权限", "自动归档"]);
+    const paused = makeSettings({ blocks: { executor: { value: { ...settings.blocks.executor.value, paused: true } } } });
+    has(section("appearance", paused), ["恢复接收新任务"], ["并发智能体上限", "超时检查"]);
     setLanguage("en");
-    has(
-      ssr(<ConcurrencyModule settings={settings} onSettingsUpdated={noop} />),
-      ["Accept new tasks", "Execution permission", "About execution permissions", "Concurrent agent limit"],
-      ["Collaboration concurrency limit", "Concurrent subagent limit"],
-    );
+    has(section("permissions"), ["Execution permission", "About execution permissions"], ["Concurrent agent limit"]);
+    has(section("appearance", paused), ["Resume accepting new tasks", "Show completed tasks for"]);
+    has(section("memory"), ["Auto-archive inactive topics", "Inactive for more than"]);
     setLanguage("zh-CN");
 
     const identity = ssr(<IdentityModule settings={settings} onSettingsUpdated={noop} />);
@@ -135,11 +130,11 @@ describe("settings controls and layout accessibility", () => {
     expect(identity).toContain("主动提醒偏好");
     cnt(identity, /data-inert="true"/g, 4);
 
-    for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 3], [true, 14, 3], [false, 30, 2]] as const) {
+    for (const [autoArchiveEnabled, autoArchiveDays, count] of [[undefined, undefined, 1], [true, 14, 1], [false, 30, 0]] as const) {
       const s = makeSettings({
         blocks: { executor: { value: { ...settings.blocks.executor.value, autoArchiveEnabled, autoArchiveDays } } },
       });
-      cnt(ssr(<ConcurrencyModule settings={s} onSettingsUpdated={noop} />), /<input\b[^>]*inputMode="numeric"[^>]*>/gi, count);
+      cnt(section("memory", s), /<input\b[^>]*inputMode="numeric"[^>]*>/gi, count);
     }
 
     for (const [hours, mode, wantHours, wantMode] of [
@@ -158,7 +153,7 @@ describe("settings controls and layout accessibility", () => {
           },
         },
       });
-      const concHtml = ssr(<ConcurrencyModule settings={s} onSettingsUpdated={noop} />);
+      const concHtml = section("permissions", s) + section("appearance", s);
       const triggers = [...concHtml.matchAll(/<button\b[^>]*aria-haspopup="listbox"[^>]*>([\s\S]*?)<\/button>/g)];
       expect(triggers[0]?.[1]).toContain(wantMode);
       expect(triggers[1]?.[1]).toContain(wantHours);
@@ -177,11 +172,11 @@ describe("settings controls and layout accessibility", () => {
 });
 
 describe("built-in localization and desktop locale sync", () => {
-  const settingsFor = (language?: "zh-CN" | "en", roles = P.defaultRolePresets("en")) => makeSettings({
-    blocks: { presentation: { revision: 1, value: { agentName: "Kulo", workbenchName: "Kulo's table", ...(language ? { language } : {}) } }, roles: { revision: 1, value: roles } },
+  const settingsFor = (language?: "zh-CN" | "en") => makeSettings({
+    blocks: { presentation: { revision: 1, value: { agentName: "Kulo", workbenchName: "Kulo's table", ...(language ? { language } : {}) } }, roles: { revision: 1, value: P.defaultRolePresets("en") } },
   });
 
-  it("localizes skills, roles, and capability prompts across zh-CN/en", () => {
+  it("localizes skills, Agents, and capability prompts across zh-CN/en", () => {
     const genui: P.SkillRecord = {
       id: "genui-cards", name: "genui-cards", description: "raw", source: "builtin", version: "v1",
       enabled: true, audiences: ["chat", "settings"], dependencies: [], diagnostics: [], createdAt: 1, updatedAt: 1,
@@ -191,21 +186,12 @@ describe("built-in localization and desktop locale sync", () => {
     setLanguage("en");
     expect(ssr(<SkillsModule snapshot={{ revision: 1, skills: [genui, custom] }} connected onRefresh={vi.fn()} />)).toContain("interactive structured HeroUI v3 cards");
     expect(localizedSkillDescription(custom, "zh-CN")).toBe("Custom desc.");
+    expect(localizedSkillDescription({ ...genui, id: "image-generation" }, "zh-CN")).toBe("使用图像能力生成或编辑图片、素材与 GIF。");
 
-    const s = settingsFor(undefined, {
-      ...P.defaultRolePresets("en"),
-      coder: { ...P.defaultRolePresets("en").coder!, label: "My Coder", prompt: "Custom lint." },
-    });
+    const settings = settingsFor();
+    has(ssr(<AgentsModule settings={settings} />), ["New Agent"], ["Scout", "Worker"]);
     setLanguage("zh-CN");
-    expect(ssr(<WorkersModule settings={s} onSettingsUpdated={vi.fn()} />)).toContain("侦察员");
-    setLanguage("en");
-    expect(ssr(<WorkersModule settings={s} onSettingsUpdated={vi.fn()} />)).toContain("Scout");
-    eq([
-      roleMutationValue(s.blocks.roles.value, { kind: "restore", language: "zh-CN" }).scout?.label,
-      roleMutationValue(s.blocks.roles.value, { kind: "restore", language: "en" }).scout?.label,
-    ], ["侦察员", "Scout"]);
-
-    setLanguage("zh-CN");
+    has(ssr(<AgentsModule settings={settings} />), ["新建 Agent"], ["侦察员", "Worker"]);
     eq([cv.getAddImagePrompt(), cv.getImageRoutingPrompt()], [cv.ADD_IMAGE_PROMPT, cv.IMAGE_ROUTING_PROMPT]);
 
     setLanguage("en");
@@ -277,7 +263,7 @@ describe("settings assistant boundaries and visible states", () => {
     const mainBrain: P.MainBrainConfig = { provider: "acp:antigravity", modelId: "neon", thinkingLevel: "medium" };
     const direct = makeSettings({ blocks: { model: { value: { ...settings.blocks.model.value, mainBrain, defaultProvider: "" } } } });
     const fresh = { settings: direct, controls: mc({ draft: "" }) };
-    const noChat = ["先连接一个模型", "连接模型", "新建设置对话", "创建我的配色", "推荐本机模型"];
+    const noChat = ["先连接一个模型", "选择 AI", "新建设置对话", "创建我的配色", "推荐本机模型"];
     has(renderPanel("appearance", fresh), ["切换为浅色", "管理授权"], [...noChat, "<textarea", "设置对话历史"]);
     has(renderPanel("connections", fresh), ["切换为浅色"], [...noChat, "管理授权"]);
     has(renderPanel("workers", fresh), ["连接 Agent 客户端"], noChat);

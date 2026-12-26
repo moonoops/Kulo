@@ -215,7 +215,7 @@ describe("P0 chat admission checks", () => {
         if (change === "project") ps.projects.alpha!.grantRevision++;
         else {
           t.assistantRevision = 3;
-          t.assistant!.mainBrain = { clientId: "codex:local", provider: "acp:codex", modelId: "astra", thinkingLevel: "medium" };
+          t.assistant!.mainBrain = { clientId: "pi:local", provider: "acp:pi", modelId: "test/astra", thinkingLevel: "medium" };
         }
       });
     } });

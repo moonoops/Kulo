@@ -24,7 +24,7 @@ import type { ComputerUseService } from "../packages/env/src/computer-use.js";
 import { parseMacHardwareModelOutput as parseMac } from "../packages/env/src/device-info.js";
 import { managedNativeProcess } from "../packages/env/src/external-agent-drivers.js";
 import type { ExternalAgentService } from "../packages/env/src/external-agents.js";
-import { AgentConfigurationDoc, KuloAgentConfiguration } from "../packages/hub/src/agent-configuration.js";
+import { AgentConfigurationDoc, KuloAgentConfiguration, type AgentConfigurationOptions } from "../packages/hub/src/agent-configuration.js";
 import {
   AgentRoutingError, assertAgentDefaultScopes as assertScopes, assertAgentDispatchAvailable as avail,
   extractAgentDispatchIntent as ext, inferAgentTaskKind, normalizeAgentDispatchPolicy as normPol,
@@ -638,13 +638,14 @@ describe("Agent Routing Intent, Resolution & Config", () => {
       { role: "checker", source: "default", taskKind: "review", readOnly: true },
     );
 
-    // 9. Paused dispatch error reflects current UI path (角色与运行 -> 运行设置)
+    // 9. Previously paused installations can still resume from General.
     const pausedErr = catchErr(() => checkDispatchAdmission({
       state: undefined, paused: true,
       params: { commandId: "cmd-paused", title: "t", goal: "g", scope: "s" },
       originConversationId: 1, dispatchSource: {}, activeRoles: sixRoles,
     }));
-    has(String(pausedErr), "角色与运行 -> 运行设置");
+    has(String(pausedErr), "设置 → 通用");
+    noHas(String(pausedErr), "运行设置");
     noHas(String(pausedErr), "设置 -> 并发与运行");
   });
 
@@ -679,30 +680,22 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     registerCleanup(() => harness.close(ctx));
     const settings = { blocks: { roles: { revision: 1, value: {} } } } as KuloSettingsView;
     const detInfo = { kind: "antigravity" as const, installed: true, executable: "/tmp/agy", authenticated: null, models: [], capabilities: CAPS_ALL };
-    const cOnce = async (bucket: "commits" | "clientCommits" | "removals", key: string, rec: unknown, fn: () => void) => {
+    const verifyRoundtrip = vi.fn(async () => ({ sessionId: "native-s" }));
+    const saveClient = vi.fn<NonNullable<AgentConfigurationOptions["saveClient"]>>(async ({ operationKey, client, commit }) => {
       await harness.commit(async (tx) => {
-        const map = ((await tx.doc(AgentConfigurationDoc))[bucket] ??= {}) as Record<string, unknown>;
-        if (map[key]) return;
-        fn();
+        const doc = await tx.doc(AgentConfigurationDoc);
+        doc.clientCommits ??= {};
+        if (doc.clientCommits[operationKey]) return;
+        settings.externalClients = { ...settings.externalClients, [client.id]: structuredClone(client) };
         settings.blocks.roles.revision += 1;
-        map[key] = rec;
+        doc.clientCommits[operationKey] = structuredClone(commit);
       }, ctx);
       return structuredClone(settings);
-    };
-    const verifyRoundtrip = vi.fn(async () => ({ sessionId: "native-s" }));
-    const saveRole = vi.fn((i: any) => cOnce("commits", i.operationKey, i.commit, () => {
-      settings.blocks.roles.value[i.role.id] = structuredClone(i.role);
-    }));
-    const saveClient = vi.fn((i: any) => cOnce("clientCommits", i.operationKey, i.commit, () => {
-      settings.externalClients = { ...(settings.externalClients ?? {}), [i.client.id]: structuredClone(i.client) };
-    }));
-    const removeRole = vi.fn((i: any) => cOnce("removals", i.operationKey, i.commit, () => {
-      delete settings.blocks.roles.value[i.agentId];
-    }));
+    });
     const service = new KuloAgentConfiguration({
       harness, settings: () => settings, envs: () => [makeEnvDescriptor()],
       request: async () => ({ type: "detection", detection: detInfo }),
-      verifyRoundtrip, saveRole, saveClient, removeRole, assertContext: async () => {},
+      verifyRoundtrip, saveClient, assertContext: async () => {},
     });
     const inv = wrap(service);
     const replay = async (m: string, a: Record<string, unknown>, id: string) => {
@@ -713,13 +706,15 @@ describe("Agent Routing Intent, Resolution & Config", () => {
 
     const conn = await replay("connect", { client_kind: "antigravity", env_id: "local", run_test: true }, "call_c|1");
     mo(conn, { clientId: "antigravity:local", enabled: true, verificationLevel: "roundtrip" });
-    eq([verifyRoundtrip.mock.calls.length, saveClient.mock.calls.length, saveRole.mock.calls.length, removeRole.mock.calls.length], [1, 1, 0, 0]);
+    eq([verifyRoundtrip.mock.calls.length, saveClient.mock.calls.length, settings.blocks.roles.value], [1, 1, {}]);
+    mo(await harness.snapshot(AgentConfigurationDoc, ctx), { drafts: {}, commits: {}, removals: {} });
     const scanCand = (await inv("scan", {}, "call_sc|2")).candidates.find((i: any) => i.kind === "antigravity");
     mo(scanCand, { alreadyConnected: true, connectedVerified: true });
 
     const invCode = { code: "invalid_agent_configuration_id" };
-    await rej(service.prepare({ clientId: "win|op", kind: "antigravity", envId: "local", commandId: "safe" }), invCode);
+    await rej(service.quickConnect({ clientId: "win|op", kind: "antigravity", envId: "local", commandId: "safe" }), invCode);
     await rej(inv("connect", { client_kind: "antigravity", env_id: "local|dev", run_test: true }, "call_p|9"), invCode);
+    await rej(service.quickConnect({ clientId: "win-a", kind: "antigravity", envId: "local", commandId: "bad|cmd" }), invCode);
     await rej(service.remove({ clientId: "win-a", agentId: "ext|agent", expectedRevision: 1, commandId: "safe" }), invCode);
   });
 });

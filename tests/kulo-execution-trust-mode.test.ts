@@ -527,7 +527,7 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
       "/Users/alice/kulo/.secure/vault", "/Users/alice/kulo/.kulo-state/kulo.sqlite",
     ]) is(isCorePath(p), true);
     is(isCorePath("/Users/alice/projects/app/devices.json"), false);
-    for (const f of ["credentials.json", "connection-vault.json"]) is(isProtAcp(`/tmp/kulo-state/${f}`, false, "codex", TR), true);
+    for (const f of ["credentials.json", "connection-vault.json", "device-connections.json"]) is(isProtAcp(`/tmp/kulo-state/${f}`, false, "codex", TR), true);
     const execBase = freshExec(EXEC_CFG);
     const model = { baseUrl: "http://127.0.0.1/v1", apiMode: "openai-completions", defaultModel: "m", thinkingLevel: "off", customProviders: [] };
     const prev = (executionTrustMode: TrustMode) => ({

@@ -1,5 +1,5 @@
 export const PEER_RUNTIME_DEPS = [
-  "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.353", "@earendil-works/pi-env@1.10.0",
+  "undici@8.14.1", "@anthropic-ai/claude-agent-sdk@0.3.358", "@earendil-works/pi-env@1.12.0",
   "ws@8.23.4", "agent-browser@0.45.1", "agent-desktop@1.4.1",
 ] as const;
 
@@ -158,8 +158,8 @@ for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => {
 }
 
 export function renderPeerInstaller(platform: "posix" | "powershell", options?: PeerInstallerRenderOptions): string {
-  const depsJs = buildDepsScript(options), nodeReq = "Kulo requires Node.js 22.19 or newer.";
-  const nodeCheck = `const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<19))process.exit(1)`;
+  const depsJs = buildDepsScript(options), nodeReq = "Kulo requires Node.js 22.24 or newer.";
+  const nodeCheck = `const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<24))process.exit(1)`;
   if (platform === "powershell") {
     return [
       "param([Parameter(Mandatory=$true)][string]$HubUrl,[string]$InviteToken=$env:KULO_PEER_INVITE)",

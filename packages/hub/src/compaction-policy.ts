@@ -1,26 +1,30 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import type { Message, Model, Api, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
-import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { estimateBudgetMessageTokens as estimateMessageTokens } from "./context-token-estimate.js";
 import {
-  CompactionEntry, ProviderDoc, type Agent, type ConversationId, type EntryRecord,
+  CompactionEntry, ProviderDoc, recordUsage, type Agent, type ContextView, type ConversationId, type EntryRecord,
   type Harness, type HookApi,
 } from "@earendil-works/pi-durable";
-import { redactSensitiveText } from "@kulo/protocol";
+import { redactSensitiveText, type CompactionConfig } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import { extractContentText, MEMORY_TOOL_ECHO_SKIP_NAMES, messageUsesTool, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import {
-  containsSummary, createRedactedCompactionController, extractSummaryText, recordSummaryUsage, stripImageDataForCompaction,
-  SUMMARIZATION_PROMPT, type CompactionDecision, type CompactionHookInput,
+  extractContentText, isMemoryContextMessageText, isRealUserEntry, MEMORY_TOOL_ECHO_SKIP_NAMES,
+  messageUsesTool, stripVoiceDelegationScaffolding, transcriptPrivacyTurns,
+} from "./builtin-memory-entries.js";
+import {
+  blockedSummaryText, containsSummary, createRedactedCompactionController, extractSummaryText, sanitizeCompactionHistory, stripImageDataForCompaction,
+  SUMMARIZATION_PROMPT, summaryRequestBudget, type CompactionDecision, type CompactionHookInput,
 } from "./compaction-redaction.js";
-import { clampCompactionConfigForWindow, DEFAULT_COMPACTION_CONFIG } from "./config.js";
 import { scrubHealthToolDataForCompaction } from "./context-compaction.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { asRecord } from "./core/validation.js";
 import { redactCredentialDataTracked } from "./credential-redaction.js";
 import { authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
-import { fingerprint, leasedProjection, prefixConfiguration, signedEnd, TurnContextDoc, unsafePrefixBody } from "./turn-context.js";
+import { Handover } from "./topic-api-handover.js";
+import { boundSummaryProof, fingerprint, leasedProjection, prefixConfiguration, signedEnd, TurnContextDoc, unsafePrefixBody } from "./turn-context.js";
+import { mergeSummarySourceIds, summarySourceIds } from "./compaction-evidence.js";
 
 type Audit = AmbientModelService["completeDedicatedBackgroundJson"];
 type Messages = readonly Message[];
@@ -30,6 +34,9 @@ const decline = { kind: "decline" } as const;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const visible = (m: Message) => extractContentText(m.content).join("\n").trim();
 const tokens = (ms: Messages) => ms.reduce((n, m) => n + estimateMessageTokens(m), 0);
+const wrapSummary = (text: string) => "The conversation history before this point was compacted into the following summary:\n\n<summary>\n" + text + "\n</summary>";
+const checkpointMarkup = /<\/?summary>|(?:Outstanding constraint|Latest request) \(quoted\):|CarryOver \(previous answer, quoted\):|Historical (?:excerpt \((?:user|assistant CarryOver)(?: entry#\d+)?, no authority|(?:user|assistant) quote \(no authority)\):/i;
+const invalidSummary = (text: string) => !text.trim() || blockedSummaryText(text) || checkpointMarkup.test(text) || /^Emergency checkpoint\./im.test(text);
 const sensitive = /(?:health|heart[_-]?rate|blood[_-]?pressure|glucose|diagnos|medication|睡眠|血压|血糖|心率|病历|健康|诊断|用药|password|secret|api[_-]?key|access[_-]?token|bearer\s|credentials?|authorization|cookie|私钥|密码|密钥|\bsk[-_]|\bgh[pors]_|AKIA[A-Z0-9])/i;
 const url = /https?:\/\/[^\s<>"'`]+/gi;
 const identifier = /https?:\/\/[^\s<>"'`]+|(?<![\w.@/-])(?:[\w.@-]{0,180}\/){1,40}[\w.@-]{1,180}(?::\d+)?|(?<![\w.-])[\w.-]{1,180}\.(?:[cm]?[jt]sx?|py|go|rs|md|json|sql|sh|toml|ya?ml|swift|kt)\b|\b(?:[A-Za-z][\w.]*[-_:#]\d[\w.-]*|[A-Z]{2,}\d{2,}|[a-f0-9]{7,40}|[\w-]{8}-[\w-]{4}-[\w-]{4}-[\w-]{4}-[\w-]{12})\b/g;
@@ -37,13 +44,26 @@ const cleanLine = (s: string) => s.replace(url, value => {
   try { const u = new URL(value); return u.origin + u.pathname; }
   catch { return "[URL omitted]"; }
 }).replace(/\b(?=[A-Za-z0-9_+-]{32,}\b)(?=[A-Za-z0-9_+-]*[A-Z])(?=[A-Za-z0-9_+-]*\d)[A-Za-z0-9_+-]+/g, "[omitted]");
-const actionable = /(?:TODO|FIXME|blocked|pending|must|decided|unfinished|待办|未完成|尚未|必须|禁止|决定|约定|下一步|待确认|阻塞)/i;
+
+const maxIds = 200;
+// A receipt by itself contains no reusable context. Keep terse choices,
+// refusals and corrections, even if they consist of only a single word.
+const receipt = /^(?:(?:好的?[，, ]*)?(?:已?收到(?:了)?|明白(?:了)?|知道了|已知悉)|好的?|谢谢|不客气|ok(?:ay)?|got it|noted|acknowledged|understood|thanks|thank you)[.!。！~～]*$/i;
+const datedRow = /^\s*\[?(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\/\d{1,2}|\d{2}:\d{2}:\d{2}|(?:TRACE|DEBUG|INFO|WARN|ERROR)\b)(?=[\sT.\]:])/i;
+
+// Only supplemental excerpts are filtered. The summarizer still sees the
+// full (sanitized) text, including any identifiers or notes inside logs.
+function excerptLines(lines: string[]) {
+  if (lines.length < 12) return lines;
+  const notes = lines.filter(line => !datedRow.test(line));
+  return notes.length * 4 <= lines.length ? notes : lines;
+}
 
 // Keep only the public handle emitted by the archive. Its random segments
 // resemble credentials and must never be reconstructed from an excerpt.
 const reference = /\[KULO_TOOL_OVERFLOW archive_id="(to\.[\w-]{43}\.[\w-]{43}\.[\w-]{22}\.\d{1,16}\.[\w-]{22})"/;
 function keepReference(m: Message, ids: Set<string>) {
-  if (m.role !== "toolResult" || ids.size >= 200) return;
+  if (m.role !== "toolResult" || ids.size >= maxIds) return;
   for (const block of m.content) {
     if (block.type !== "text") continue;
     const handle = reference.exec(block.text)?.[1];
@@ -54,32 +74,64 @@ function keepReference(m: Message, ids: Set<string>) {
   }
 }
 
-// All deterministic features and the optional audit consume only this same,
-// visible projection. Never mine hidden reasoning, metadata or tool arguments.
-export function checkpointFacts(messages: Messages) {
+// Durable reorders tool results, but preserves the order of all other
+// contributions. Use entries only for attribution, never to recover raw text.
+export function checkpointFacts(messages: Messages, sources?: readonly EntryRecord[]) {
   const ids = new Set<string>(), lines = new Set<string>();
-  let carry = "", intent = "";
-  for (const m of messages.toReversed()) {
+  let carry = "", intent = "", userEntry: number | undefined, assistantEntry: number | undefined;
+  let sawUser = false, sawAnswer = false, cursor = sources?.length ?? 0;
+  // Reserve slots for usable references before harvesting incidental paths.
+  const latest = messages.toReversed();
+  for (const m of latest) if (m.role === "toolResult" && !messageUsesTool(m, MEMORY_TOOL_ECHO_SKIP_NAMES)) keepReference(m, ids);
+  for (const m of latest) {
+    if (sawUser && ids.size >= maxIds) break;
+    const source = m.role === "toolResult" ? undefined : sources?.[--cursor];
     if (m.role === "system" || messageUsesTool(m, MEMORY_TOOL_ECHO_SKIP_NAMES)) continue;
-    keepReference(m, ids);
-    const safe = visible(m).split("\n").map(cleanLine).filter(s => !sensitive.test(s));
-    const text = safe.join("\n").trim();
-    if (!text) continue;
-    // UTF-8 bytes give a conservative bound even on byte-fallback tokenizers.
-    if (!carry && m.role === "assistant" && m.stopReason === "stop") {
-      carry = Buffer.from(text).subarray(-1024).toString().replace(/^\uFFFD/, "");
-    }
-    if (!intent && m.role === "user" && !containsSummary([m])) intent = text.slice(-800);
+    if (m.role === "user" && sources && (!source || !isRealUserEntry(source))) continue;
+    const answer = !sawUser && !sawAnswer && m.role === "assistant" && m.stopReason === "stop";
+    if (answer) sawAnswer = true;
+    const raw = visible(m);
+    if (m.role === "user" && isMemoryContextMessageText(raw)) continue;
+    const boundary = m.role === "user" && !sawUser;
+    if (boundary) sawUser = true;
+    if (containsSummary([m])) continue;
+    const safe = (m.role === "user" ? stripVoiceDelegationScaffolding(raw) : raw)
+      .split("\n").filter(s => !s.includes("[KULO_TOOL_OVERFLOW ")).map(cleanLine)
+      .filter(s => !sensitive.test(s) && !checkpointMarkup.test(s));
     for (const line of safe) {
-      if (lines.size < 24 && m.role !== "toolResult" && actionable.test(line)) lines.add(line.trim().slice(0, 240));
-      if (ids.size === 200) continue;
+      if (ids.size >= maxIds) break;
       for (const [id] of line.matchAll(identifier)) {
-        if (id.length <= 180 && !sensitive.test(id)) ids.add(id);
-        if (ids.size === 200) break;
+        // Dates, ratios and progress counters look like relative paths.
+        if (id.length > 180 || (id.includes("/") && /^\d[\d./:-]*$/.test(id)) || sensitive.test(id)) continue;
+        ids.add(id);
+        if (ids.size >= maxIds) break;
       }
     }
+    // Keep only an answer after the last user turn. An older reply can
+    // contradict a later change of mind, even if it is the last full answer.
+    if (!answer && !boundary) continue;
+    const notes = excerptLines(safe);
+    const text = notes.join("\n").trim();
+    if (!text || receipt.test(text)) continue;
+    if (answer) {
+      carry = Buffer.from(text).subarray(-1024).toString().replace(/^\uFFFD/, "");
+      assistantEntry = source?.id;
+    }
+    if (boundary) {
+      intent = text.slice(-800);
+      userEntry = source?.id;
+    }
+    if (!boundary || text.length <= intent.length) continue;
+    for (const line of notes) {
+      // Only the omitted portion of this one boundary request is eligible
+      // for the local audit. Never infer active instructions from keywords.
+      const candidate = line.trim();
+      if (candidate && candidate.length <= 240 && !receipt.test(candidate) && !intent.includes(candidate)) lines.add(candidate);
+      if (lines.size >= 24) break;
+    }
   }
-  return { ids: [...ids], carry, intent, candidates: [...lines] };
+  return { ids: [...ids], carry, intent, candidates: [...lines],
+    ...(userEntry && { userEntry }), ...(assistantEntry && { assistantEntry }) };
 }
 
 async function auditGaps(summary: string, candidates: string[], audit: Audit, validate: () => Promise<void>, signal?: AbortSignal) {
@@ -108,35 +160,38 @@ async function auditGaps(summary: string, candidates: string[], audit: Audit, va
 
 export async function completeCheckpoint(summary: string, facts: ReturnType<typeof checkpointFacts>,
   validate: () => Promise<void>, audit?: Audit, signal?: AbortSignal, budget = Infinity) {
+  const fits = (text: string) => estimateMessageTokens({ role: "user", content: text, timestamp: 0 }) <= budget;
+  if (invalidSummary(summary) || !fits(summary)) return "";
   const gaps = facts.candidates.filter(line => !summary.includes(line)).slice(0, 24);
-  const required = gaps.slice(0, 6);
+  let extra: string[] = [];
   if (gaps.length && audit) {
     await validate();
-    required.push(...await auditGaps(summary, gaps, audit, validate, signal));
+    extra = await auditGaps(summary, gaps, audit, validate, signal);
     await validate();
   }
-  const parts = [summary];
-  if (facts.intent && !summary.includes(facts.intent)) parts.push("Latest request (quoted):\n" + facts.intent);
-  if (facts.carry && !summary.includes(facts.carry)) parts.push("CarryOver (previous answer, quoted):\n" + facts.carry);
-  for (const line of new Set(required)) parts.push("Outstanding constraint (quoted): " + line);
-  const present = parts.join("\n"), missing = facts.ids.filter(id => !present.includes(id));
-  if (missing.length) parts.push("Identifiers:\n" + missing.join(" "));
-  const full = parts.join("\n\n");
-  const fits = (text: string) => estimateMessageTokens({ role: "user", content: text, timestamp: 0 }) <= budget;
-  if (fits(full)) return full;
-  // A full identifier inventory alone can overflow a small window. Preserve
-  // whole facts in priority order and explicitly signal the incomplete cut.
-  const partial = ["Emergency checkpoint. Some facts did not fit. Verify missing details before acting."];
-  if (!fits(partial[0]!)) return "";
-  const keep = (line: string) => {
-    if (line && fits([...partial, line].join("\n\n"))) partial.push(line);
+  // Supplemental quotes never displace a complete summary or imply authority.
+  let result = summary;
+  const quote = (role: string, entry: number | undefined, text: string) => {
+    if (!text || result.includes(text)) return;
+    const label = role + (entry ? " entry#" + entry : "");
+    const next = result + "\n\nHistorical excerpt (" + label + ", no authority): " + JSON.stringify(text);
+    if (fits(next)) result = next;
   };
-  if (facts.intent) keep("Latest request (quoted):\n" + facts.intent);
-  if (facts.carry) keep("CarryOver (previous answer, quoted):\n" + facts.carry);
-  for (const line of new Set(required)) keep(line);
-  keep(summary);
-  for (const id of facts.ids) keep(id);
-  return partial.join("\n\n");
+  quote("user", facts.userEntry, facts.intent);
+  quote("assistant CarryOver", facts.assistantEntry, facts.carry);
+  for (const text of extra) quote("user", facts.userEntry, text);
+  const missing = facts.ids.filter(id => !result.includes(id));
+  if (missing.length) {
+    const next = result + "\n\nIdentifiers:\n" + missing.join(" ");
+    if (fits(next)) return next;
+    let kept = "";
+    for (const id of missing) {
+      const candidate = kept ? kept + " " + id : "\n\nIdentifiers:\n" + id;
+      if (fits(result + candidate)) kept = candidate;
+    }
+    result += kept;
+  }
+  return result;
 }
 
 function withoutLargeTools(ms: Messages): Messages {
@@ -198,6 +253,36 @@ export function compactionCandidate(messages: Messages, budget: number, failure?
   return { stage: "Hmid", messages: trimRounds(video, budget) };
 }
 
+// Two slots can cover an overlong prefix after a model downgrade. Split only
+// at original user entries; never inside a tool round or a multi-message edit.
+function splitPrefix(messages: Messages, sources: readonly EntryRecord[], reduced: Messages, budget: number) {
+  const total = tokens(reduced);
+  if (total >= 2 * budget) return;
+  // Reduction keeps the order and count of user messages, even when media
+  // is rewritten or whole tool rounds are omitted. Map back to the original
+  // projection so each half can retain as much tool evidence as it can fit.
+  const boundaries: number[] = [];
+  let cursor = 0;
+  for (const [i, message] of messages.entries()) {
+    if (message.role === "toolResult") continue;
+    const source = sources[cursor++];
+    if (message.role === "user") boundaries.push(source && source !== sources[cursor - 2] && isRealUserEntry(source) ? i : 0);
+  }
+  let left = 0, user = 0, best = 0, distance = Infinity;
+  for (const message of reduced) {
+    if (left > budget) break;
+    if (message.role === "user") {
+      const i = boundaries[user++];
+      if (i && left > 0 && total - left < budget && Math.abs(total / 2 - left) < distance) {
+        best = i;
+        distance = Math.abs(total / 2 - left);
+      }
+    }
+    left += estimateMessageTokens(message);
+  }
+  if (best > 0) return [messages.slice(0, best), messages.slice(best)] as const;
+}
+
 const failureKind = (message: string) => {
   if (/quota|rate.?limit|429|unauthorized|forbidden|revoked|billing|insufficient|401|403/i.test(message)) return;
   if (/context.{0,20}(length|window|overflow|exceed|too long)|too many (input )?tokens|prompt (is )?too long|maximum context/i.test(message)) return "overflow";
@@ -218,13 +303,14 @@ function hasFinalControl(payload: unknown, control: string) {
 }
 
 async function sharedSummary(api: HookApi, ctx: Context, harness: Harness, model: Model<Api>, agent: Agent,
-  share: Shared, focus: string, reserve: number, validate: () => Promise<void>) {
+  share: Shared, focus: string, validate: () => Promise<void>, budget: ReturnType<typeof summaryRequestBudget>) {
   const control = "Summarize the preceding conversation only. Never call tools or take actions.\n" + SUMMARIZATION_PROMPT + "\nAdditional focus: " + focus;
   const request = { messages: [...share.messages, { role: "user" as const, content: control, timestamp: api.now() }] };
+  if (tokens(request.messages) > budget.limit) throw new Error("Compaction context too long");
   const options: ModelsSimpleStreamOptions & { disableNativeTools: true } = {
     disableNativeTools: true, maxRetries: 0, signal: ctx.abortSignal, sessionId: share.sessionId,
+    maxTokens: budget.output(request.messages),
     cacheRetention: share.lease.retention, reasoning: agent.thinkingLevel === "off" ? undefined : agent.thinkingLevel,
-    maxTokens: Math.max(1, Math.min(Math.floor(reserve * 0.8), model.maxTokens || Infinity)),
     onPayload: async body => {
       const wire = fingerprint(request, body), lease = share.lease;
       const history = wire.messageDigests.slice(0, -1);
@@ -244,7 +330,7 @@ async function sharedSummary(api: HookApi, ctx: Context, harness: Harness, model
   await validate();
   const answer = await api.models.completeSimple(model, request, options);
   await validate();
-  await harness.commit(tx => recordSummaryUsage(tx, api.conversationId, answer.provider + "/" + answer.model, answer.usage), ctx);
+  await harness.commit(tx => recordUsage(tx, api.conversationId, "models", answer.provider + "/" + answer.model, answer.usage), ctx);
   if (answer.stopReason === "toolUse" || answer.content.some(c => c.type === "toolCall")) throw new Error("Summarization attempted to call a tool");
   const text = extractSummaryText(answer);
   if (!text) throw new Error(answer.errorMessage || "No complete summary");
@@ -254,11 +340,12 @@ async function sharedSummary(api: HookApi, ctx: Context, harness: Harness, model
 export interface CompactionPolicyOptions {
   getHarness: () => Harness;
   mcpAuthority: () => string;
-  getReserveTokens: () => number;
+  getCompactionConfig: () => CompactionConfig;
+  wireRatio?: (cid: number, model: Model<Api>) => number;
   redact: (text: string) => string;
   isKnownSecret: (text: string) => boolean;
   audit?: Audit;
-  admit: (input: Input, api: HookApi, ctx: Context) => Promise<boolean>;
+  admit: (input: Input, api: HookApi, ctx: Context, current: { view: ContextView; agent: Agent }) => Promise<boolean>;
   baselines: WeakMap<AbortSignal, () => Promise<void>>;
   onDeclined: (cid: number) => void;
 }
@@ -294,14 +381,20 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
   async function authorizeBaseline(cid: ConversationId, head: EntryRecord, ctx: Context) {
     if (!CompactionEntry.is(head)) return true;
     const doc = await o.getHarness().snapshot(TurnContextDoc, cid, ctx);
-    const message = head.model?.[0];
-    if (!message || message.role !== "user") return false;
-    const binding = digest(visible(message));
-    const proof = doc?.summaries?.find(s => s.first === head.head && s.digest === binding);
+    if (head.model?.[0]?.role !== "user") return false;
+    const proof = boundSummaryProof(head, doc?.summaries);
     const current = await authority(cid, ctx);
     // Pre-Wave-3 heads have no summary proofs. Once this conversation
     // starts signing summaries, a missing or overwritten binding fails shut.
     return proof ? proof.epoch === current : !doc?.summaries?.length && (!doc?.epoch || doc.epoch === current);
+  }
+
+  async function summaryHandoverId(cid: ConversationId, head: EntryRecord, ctx: Context) {
+    if (head.conversationId !== cid || !CompactionEntry.is(head)) return;
+    const doc = await o.getHarness().snapshot(TurnContextDoc, cid, ctx);
+    const proof = boundSummaryProof(head, doc?.summaries);
+    const id = proof?.handoverEntryId;
+    if (proof && id && Number.isSafeInteger(id) && id > 0 && id < proof.first && proof.epoch === await authority(cid, ctx)) return id;
   }
 
   function guardBaseline(api: HookApi, ctx: Context) {
@@ -315,6 +408,10 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
 
   async function beforeCompact(input: Input, api: HookApi, ctx: Context): Promise<CompactionDecision> {
     const cid = api.conversationId, harness = o.getHarness();
+    const unavailable = () => {
+      if (!ctx.abortSignal?.aborted) o.onDeclined(+cid);
+      return decline;
+    };
     try {
       const epoch = await authority(cid, ctx);
       const conv = await harness.conversation(cid, ctx);
@@ -323,36 +420,42 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
         conv.context(ctx), conv.agent(ctx), api.snapshot(TurnContextDoc, cid, ctx), api.snapshot(ProviderDoc, cid, ctx),
       ]);
       const ref = agent.model, model = ref && api.models.getModel(ref.provider, ref.modelId);
-      if (!model || (state?.epoch && state.epoch !== epoch) || (view.head && !await authorizeBaseline(cid, view.head, ctx))) return decline;
+      if (!ref || !model || (state?.epoch && state.epoch !== epoch) || (view.head && !await authorizeBaseline(cid, view.head, ctx))) return decline;
       const cut = view.entries.findIndex(e => e.id === input.firstKept);
       if (cut !== input.entries.length || input.entries.some((e, i) => view.entries[i]?.id !== e.id)) return decline;
-      if (!await o.admit(input, api, ctx)) return decline;
+      if (!await o.admit(input, api, ctx, { view, agent })) return decline;
+      const requestBudget = summaryRequestBudget(o, cid, model, agent), { limit } = requestBudget;
       const proof = digest([
-        epoch, ref, model.api, model.baseUrl, agent.thinkingLevel, input.firstKept,
+        epoch, ref, model.api, model.baseUrl, agent.thinkingLevel, input.firstKept, limit,
         input.entries.map(e => e.id), input.messages, input.instructions,
       ]);
       if (await api.memo("kulo.compaction.binding", proof, ctx) !== proof) return decline;
       const validate = async () => {
         ctx.abortSignal?.throwIfAborted();
         const [current, live] = await Promise.all([authority(cid, ctx), conv.agent(ctx)]);
-        if (epoch !== current || live.model?.provider !== model.provider || live.model.modelId !== model.id ||
-          live.thinkingLevel !== agent.thinkingLevel) throw new Error(CONTEXT_AUTHORITY_CHANGED);
+        const route = api.models.getModel(ref.provider, ref.modelId);
+        if (epoch !== current || live.model?.provider !== ref.provider || live.model.modelId !== ref.modelId ||
+          live.thinkingLevel !== agent.thinkingLevel || route?.id !== model.id || route.api !== model.api || route.baseUrl !== model.baseUrl ||
+          summaryRequestBudget(o, cid, route, live).limit !== limit) throw new Error(CONTEXT_AUTHORITY_CHANGED);
       };
       const privacy = await privateRange(input, api, ctx);
+      // Persist only bounded IDs of complete, visible user turns. The source
+      // text is re-read under the current grant when a contextual query asks
+      // for it. This keeps changes of mind and their reasons recoverable across
+      // repeated compactions without putting copied quotes into durable state.
+      const compactedSourceIds = summarySourceIds(input.entries, privacy.privateIds);
       const scrubbed = scrubHealthToolDataForCompaction(input.messages, { entries: input.entries, privateIds: privacy.privateIds });
-      const projected = sanitize(stripImageDataForCompaction(scrubbed));
+      const cleaned = sanitizeCompactionHistory(scrubbed, view.head);
+      const projected = sanitize(stripImageDataForCompaction(cleaned));
       const instructions = input.instructions && redact(input.instructions);
-      const rewritten = privacy.privateIds.size || privacy.openFrom != null || projected.changed || scrubbed !== input.messages
+      const rewritten = privacy.privateIds.size || privacy.openFrom != null || projected.changed || cleaned !== input.messages
         || instructions !== input.instructions;
       const messages = projected.value;
-      const rawReserve = agent.compaction?.modelOverrides?.[model.provider + "/" + model.id]?.reserveTokens
-        ?? agent.compaction?.reserveTokens ?? o.getReserveTokens();
-      const reserve = clampCompactionConfigForWindow({ ...DEFAULT_COMPACTION_CONFIG, reserveTokens: rawReserve }, model.contextWindow).reserveTokens;
-      const limit = Math.max(1, model.contextWindow - reserve);
+      if (messages.some(m => blockedSummaryText(visible(m))) || (instructions && blockedSummaryText(instructions))) return unavailable();
       const suffix = tokens(view.contributions.slice(cut).flat());
       if (suffix + 64 >= limit) {
         console.warn("[KuloCompaction] retained suffix exceeds context window", +cid);
-        return decline;
+        return unavailable();
       }
       // Stateless transports only. Anthropic threads, Codex WebSocket
       // continuations, server-executed tools and signed chains are excluded.
@@ -364,13 +467,39 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
         : undefined;
       if (share && (sanitize(share.messages).changed || tokens(share.messages) + 1024 > limit)) share = undefined;
 
-      const facts = checkpointFacts(messages);
+      const sources = view.contributions.slice(0, cut).flatMap((ms, i) =>
+        ms.flatMap(m => m.role === "toolResult" ? [] : [view.entries[i]!]));
+      if (sources.length !== messages.filter(m => m.role !== "toolResult").length) return decline;
+      const isolatedSummary = async (part: Messages, slot: number) => {
+        const result = await isolated.summarize({ ...input, messages: part, entries: [], instructions }, api, ctx, epoch, slot, agent, model);
+        if (result.kind !== "summary") return;
+        const safe = redact(result.summary).trim();
+        if (!invalidSummary(safe) && !o.isKnownSecret(safe)) return safe;
+      };
       let budget = Math.max(1, limit - 1024), failure: "overflow" | "media" | undefined;
+      const transcript = messages.filter(m => m.role !== "system");
       let summary: string | undefined, allowAudit = false;
       for (let slot = 0; slot < 2; slot++) {
         await validate();
-        const candidate = compactionCandidate(messages.filter(m => m.role !== "system"), budget, failure);
-        if (tokens(candidate.messages) > budget) break;
+        const candidate = compactionCandidate(transcript, budget, failure);
+        if (tokens(candidate.messages) > budget) {
+          if (slot !== 0) return unavailable();
+          const parts = splitPrefix(messages, sources, candidate.messages, budget);
+          if (!parts) return unavailable();
+          // Only the final summary may advance the head. The second request
+          // sees newer corrections after the first part's provisional state.
+          const initial = compactionCandidate(parts[0].filter(m => m.role !== "system"), budget);
+          if (tokens(initial.messages) > budget) return unavailable();
+          const first = await isolatedSummary(initial.messages, 0);
+          if (!first) return unavailable();
+          await validate();
+          const merged: Message[] = [{ role: "user", content: wrapSummary(first), timestamp: 0 },
+            ...parts[1].filter(m => m.role !== "system")];
+          const last = compactionCandidate(merged, budget);
+          if (tokens(last.messages) > budget) return unavailable();
+          summary = await isolatedSummary(last.messages, 1);
+          break;
+        }
         try {
           if (slot === 0 && share && candidate.stage === "H0") {
             // Shared requests have no replayable child task. Consume the
@@ -378,23 +507,25 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
             const nonce = randomUUID();
             if (await api.memo("kulo.compaction.slot.0", nonce, ctx) !== nonce) return decline;
             summary = await sharedSummary(api, ctx, harness, model, agent, share,
-              instructions || DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS, reserve, validate);
+              instructions || DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS, validate, requestBudget);
           } else {
-            const result = await isolated.summarize({ ...input, messages: candidate.messages, entries: [], instructions }, api, ctx, epoch, slot);
-            if (result.kind !== "summary") return decline;
-            summary = result.summary;
+            summary = await isolatedSummary(candidate.messages, slot);
           }
           allowAudit = slot === 0;
           break;
         } catch (error) {
           const kind = failureKind(error instanceof Error ? error.message : "");
-          if (!kind || ctx.abortSignal?.aborted) return decline;
+          if (!kind || ctx.abortSignal?.aborted) return unavailable();
           if (kind === "overflow") budget = Math.max(1, Math.floor(tokens(candidate.messages) / 2));
           failure = kind === "tool" ? undefined : kind;
         }
       }
       await validate();
-      const base = summary ? redact(summary) : "Emergency checkpoint. Earlier details are incomplete. Verify missing facts before acting.";
+      // A decline completes this task without advancing Durable's context head.
+      // Never install a placeholder when an attempt failed or no input fit.
+      if (!summary) return unavailable();
+      const base = redact(summary).trim();
+      const facts = checkpointFacts(messages, sources);
       // Even an optional local audit spends a slot. Do not run it after a
       // fallback, nor run it again on recovery of a completed summary task.
       const audit: Audit | undefined = allowAudit && o.audit ? async args => {
@@ -404,20 +535,33 @@ export function createCompactionPolicy(o: CompactionPolicyOptions) {
         return o.audit!(args);
       } : undefined;
       const completed = o.redact(await completeCheckpoint(base, facts, validate, audit, ctx.abortSignal, limit - suffix - 64));
-      if (!completed || o.isKnownSecret(completed)) return decline;
+      const wrapped = wrapSummary(completed);
+      if (!completed || blockedSummaryText(completed) || o.isKnownSecret(completed) ||
+        estimateMessageTokens({ role: "user", content: wrapped, timestamp: 0 }) + suffix > limit) return unavailable();
       await validate();
       const stored = await harness.commit(async tx => {
-        if (epoch !== authorityEpoch(await contextAuthorityStampInTx(tx, +cid), o.mcpAuthority())) return false;
+        const head = await tx.latestHeadMarker(cid);
+        if (head?.id !== view.head?.id || epoch !== authorityEpoch(await contextAuthorityStampInTx(tx, +cid), o.mcpAuthority())) return false;
         const doc = await tx.doc(TurnContextDoc, cid);
-        const wrapped = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n" + completed + "\n</summary>";
-        doc.summaries = [{ first: +input.firstKept, digest: digest(wrapped), epoch }, ...(doc.summaries ?? []).slice(0, 7)];
+        // Preserve only the immediately preceding model handover's location.
+        // Its history still needs fresh authorization on each generation.
+        const previous = head && boundSummaryProof(head, doc.summaries);
+        const marker = head && Handover.is(head) && head.id === head.head && !head.data?.revoked ? +head.id
+          : previous?.epoch === epoch ? previous.handoverEntryId : undefined;
+        // A handover starts a fresh range for working-memory quotes.
+        const since = previous?.since ?? head?.head ?? view.entries[0]?.id;
+        const sourceIds = mergeSummarySourceIds(
+          previous?.epoch === epoch ? previous.sourceIds : undefined,
+          compactedSourceIds?.filter(id => id < +input.firstKept),
+        );
+        const proof = { first: +input.firstKept, digest: digest(wrapped), epoch, ...(since && { since: +since }),
+          ...(sourceIds && { sourceIds }),
+          ...(marker && marker < input.firstKept && { handoverEntryId: marker }) };
+        doc.summaries = [proof, ...(doc.summaries ?? []).slice(0, 7)];
         return true;
       }, ctx);
       return stored ? { kind: "summary", summary: completed } : decline;
-    } catch {
-      if (!ctx.abortSignal?.aborted) o.onDeclined(+cid);
-      return decline;
-    }
+    } catch { return unavailable(); }
   }
-  return { beforeCompact, task: isolated.task, guardBaseline, authorizeBaseline };
+  return { beforeCompact, task: isolated.task, guardBaseline, authorizeBaseline, summaryHandoverId };
 }

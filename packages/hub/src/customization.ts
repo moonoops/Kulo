@@ -1,7 +1,7 @@
 import syncFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createPublicKey, randomUUID } from "node:crypto";
+import { createPublicKey } from "node:crypto";
 import {
   RecoveryManager, acquireCustomizationOperationLock, createReleaseManifest, readReleaseManifest, verifyRelease,
   type RecoveryReleaseManifest, type RecoveryReleaseRecord,

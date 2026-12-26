@@ -9,6 +9,7 @@ import { buildWorkerSandboxProfile, createMacSandboxCleanupCommand, defaultProte
 import { hasDisallowedHiddenPathSegment, isBenignProjectDotfile, redactSecrets } from "@kulo/protocol";
 import { recoverCustomizationExecutions, type RecoveryReleaseManifest } from "@kulo/recovery";
 import { KuloHttpError } from "./core/errors.js";
+import { bundledPnpm, checkPnpmPin } from "./pnpm-toolchain.js";
 import { compact, isRecord } from "./core/validation.js";
 import { buildIsolatedToolEnv, excerptUtf8, fileMapDigest, runManagedCommand } from "./archive-source-installer.js";
 import {
@@ -88,7 +89,6 @@ export function customizationEditablePath(v: string): string {
   ) err("customization_path_protected", "当前定制仅支持 Web 界面；后端和执行控制层需在后续阶段或独立源码分支修改。", 403);
   return rel;
 }
-export const customizationContained = isContained;
 export const customizationPrivateDirectory = (dir: string): Promise<string> =>
   ensurePrivateDir(dir, () => err("customization_directory_invalid", "定制目录不可用。"));
 
@@ -170,6 +170,8 @@ export function customizationEnvironment(workRoot: string, parent: NodeJS.Proces
     keys: PROXY_KEYS,
     extra: {
       PATH: parent.PATH || "/usr/bin:/bin:/usr/sbin:/sbin", USERPROFILE: undefined, TMPDIR: tmp, LANG: "en_US.UTF-8", CI: "1",
+      // pnpm 12 uses XDG_RUNTIME_DIR for store and module locks independently of TMPDIR.
+      XDG_RUNTIME_DIR: tmp,
       GIT_CONFIG_SYSTEM: path.join(home, "gitconfig"), GIT_ATTR_NOSYSTEM: "1",
       npm_config_userconfig: path.join(home, "npmrc"), npm_config_ignore_scripts: "true",
     },
@@ -416,51 +418,18 @@ export async function customizationChanges(sourceRoot: string, originalRoot: str
   return changes;
 }
 
-function findExecutable(name: string): string {
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    const file = path.join(dir, process.platform === "win32" ? `${name}.cmd` : name);
-    try {
-      fs.accessSync(file, fs.constants.X_OK);
-      return fs.realpathSync(file);
-    } catch (e) {
-      if (!isErrCode(e, "ENOENT", "EACCES", "ENOTDIR")) throw e;
-    }
-  }
-  tcErr("当前尚未准备源码构建工具，已保留修改，原版本可继续使用。");
-}
-
-function packagedPnpmEntry(trustedRoot: string): string | undefined {
-  const root = fs.realpathSync(trustedRoot), hubEntry = hubEntryOf(root);
-  if (!isContained(root, hubEntry)) tcErr("安装包内的构建工具依赖不完整。");
-  const req = createRequire(hubEntry);
-  let meta: string;
+function packagedPnpm(trustedRoot: string, sourceRoot: string, node: string) {
   try {
-    try {
-      meta = req.resolve("pnpm/package.json");
-    } catch (e) {
-      if (!isErrCode(e, "ERR_PACKAGE_PATH_NOT_EXPORTED")) throw e;
-      meta = req.resolve("pnpm");
-    }
-  } catch (e) {
-    if (isErrCode(e, "MODULE_NOT_FOUND")) return undefined;
-    throw e;
+    const hub = path.dirname(path.dirname(hubEntryOf(trustedRoot)));
+    const pm = bundledPnpm(trustedRoot, hub, node);
+    checkPnpmPin(sourceRoot, pm.version);
+    return { ...pm, readOnlyPaths: [] };
+  } catch {
+    tcErr("内置 pnpm 与候选源码不匹配或工具链缺失，请检查安装包。");
   }
-  meta = fs.realpathSync(meta);
-  const st = fs.lstatSync(meta), pkgRoot = path.dirname(meta);
-  if (path.basename(meta) !== "package.json" || !isContained(root, pkgRoot) || !st.isFile() || st.size > 64 * 1024) tcErr("安装包内的 pnpm 元信息无效。");
-  const val = JSON.parse(fs.readFileSync(meta, "utf8")) as { name?: unknown; bin?: unknown };
-  const bin = typeof val.bin === "string" ? val.bin : isRecord(val.bin) ? val.bin.pnpm : undefined;
-  if (val.name !== "pnpm" || typeof bin !== "string" || !bin || path.isAbsolute(bin) || bin.includes("\\") || bin.split("/").includes("..")) {
-    tcErr("安装包内的 pnpm 入口无效。");
-  }
-  const entry = fs.realpathSync(path.join(pkgRoot, bin));
-  if (!isContained(root, entry) || !isContained(pkgRoot, entry) || !fs.lstatSync(entry).isFile() || !/\.(?:mjs|cjs|js)$/.test(entry)) {
-    tcErr("安装包内的 pnpm 入口超出受信工具链。");
-  }
-  return entry;
 }
 
-function pnpmToolchain(executable: string) {
+function explicitPnpm(executable: string, node: string) {
   let entry = executable;
   if (!/\.(?:cjs|mjs|js)$/.test(entry)) {
     const script = fs.readFileSync(executable, "utf8");
@@ -484,7 +453,7 @@ function pnpmToolchain(executable: string) {
     if (parent === dir) break;
     dir = parent;
   }
-  return { entry, readOnlyPaths: [...new Set([path.dirname(executable), pkgRoot ?? path.dirname(entry)])] };
+  return { command: node, prefixArgs: [entry], readOnlyPaths: [...new Set([path.dirname(executable), pkgRoot ?? path.dirname(entry)])] };
 }
 
 function resolveTrustedHelper(trustedRoot: string, file: string, code: string, msg: string, explicit?: string, rejectTs = false): string {
@@ -511,7 +480,9 @@ export function createLocalCustomizationRunner(opts: {
       err("customization_isolation_unavailable", "当前设备尚未提供源码定制验证所需的系统隔离。");
     }
     const root = await customizationPrivateDirectory(req.workRoot), env = customizationEnvironment(root);
-    env.npm_config_workspace_concurrency = "2";
+    env.pnpm_config_workspace_concurrency = env.npm_config_workspace_concurrency = "2";
+    env.pnpm_config_pm_on_fail = "error";
+    if (net !== "install") env.pnpm_config_offline = "true";
     env.PATH = [path.join(root, ".toolchain"), path.dirname(node), path.dirname(exe), env.PATH ?? ""].join(path.delimiter);
     const control = await customizationPrivateDirectory(path.join(await customizationPrivateDirectory(path.join(opts.dataDir, "customizations", "executions")), randomUUID()));
     const identity = { marker: `kulo.customization.${randomBytes(24).toString("hex")}`, negative: `kulo.unowned.${randomBytes(24).toString("hex")}` };
@@ -553,17 +524,19 @@ export function createLocalCustomizationRunner(opts: {
       if (!req.basePayloadRoot || !req.baseReleaseId || !opts.trustedRoot) err("customization_base_missing", "界面定制需要匹配的已安装基线制品和受信打包程序。");
       const basePayloadRoot = await fsp.realpath(req.basePayloadRoot);
       if (isContained(basePayloadRoot, req.workRoot) || isContained(req.workRoot, basePayloadRoot)) err("customization_base_invalid", "基线运行制品不能与候选目录重叠。");
-      const tc = pnpmToolchain(opts.pnpmPath ? fs.realpathSync(opts.pnpmPath) : packagedPnpmEntry(opts.trustedRoot) ?? findExecutable("pnpm"));
+      const tc = opts.pnpmPath ? explicitPnpm(fs.realpathSync(opts.pnpmPath), node) : packagedPnpm(opts.trustedRoot, req.sourceRoot, node);
       const helper = resolveTrustedHelper(opts.trustedRoot, "customization-payload.js", "customization_packager_unavailable", "界面打包程序不属于稳定安装包。");
       const q = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
-      const runNode = (args: string[], net: "offline" | "install" = "offline", payload?: string) => run(req, req.sourceRoot, node, args, net, payload, tc.readOnlyPaths);
-      writeControlFile(path.join(controlDir(workRoot, ".toolchain"), "pnpm"), `#!/bin/sh\nexec ${q(node)} ${q(tc.entry)} "$@"\n`, 0o700);
-      await runNode([tc.entry, "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", path.join(req.workRoot, ".store")], "install");
+      const runPnpm = (args: string[], net: "offline" | "install" = "offline") =>
+        run(req, req.sourceRoot, tc.command, [...tc.prefixArgs, ...args], net, undefined, tc.readOnlyPaths);
+      const command = [tc.command, ...tc.prefixArgs].map(q).join(" ");
+      writeControlFile(path.join(controlDir(workRoot, ".toolchain"), "pnpm"), `#!/bin/sh\nexec ${command} "$@"\n`, 0o700);
+      await runPnpm(["install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", path.join(req.workRoot, ".store")], "install");
       for (const cmdArgs of [["typecheck"], ["--filter", "@kulo/protocol", "build"], ["--filter", "@kulo/web", "build"], ["test", ...WEB_TESTS, "--maxWorkers=4"]]) {
-        await runNode([tc.entry, ...cmdArgs]);
+        await runPnpm(cmdArgs);
       }
       const script = `const m=await import(${JSON.stringify(pathToFileURL(helper).href)});await m.prepareWebCustomizationPayload(${JSON.stringify(req.outputRoot)},${JSON.stringify({ workRoot, sourceRoot: req.sourceRoot, basePayloadRoot, baseReleaseId: req.baseReleaseId })});`;
-      await runNode(["--input-type=module", "-e", script], "offline", basePayloadRoot);
+      await run(req, req.sourceRoot, node, ["--input-type=module", "-e", script], "offline", basePayloadRoot);
       return { checks: ["typecheck", "build", "build:web", "runtime:base-reused", "test", "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun"] };
     },
     probe: async (req) => {

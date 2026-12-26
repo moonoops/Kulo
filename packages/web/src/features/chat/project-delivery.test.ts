@@ -32,6 +32,40 @@ const routes: ChatRoutes = { topics: [topic], projects: [project], tickets: [], 
 const target = { topicId: topic.id };
 const message = { type: "chat.send", topicId: topic.id, content: "draft" } as const;
 
+it("explains legacy directory failures without asking the user to manage a project", () => {
+  for (const [patch, code] of [
+    [{ availability: "offline" }, "project_device_offline"],
+    [{ requiresAuthorization: true }, "project_directory_unavailable"],
+  ] as const) {
+    expect(() => chatProjectBinding({ ...routes, projects: [{ ...project, ...patch }] }, target))
+      .toThrow(expect.objectContaining({ code, message: expect.stringMatching(/目录/) }));
+  }
+});
+
+it("rejects stale migrated grants even when queued messages match the newly authorized folder", () => {
+  const item = makeTopic({ ...topic, collaboration: {
+    kind: "item", parentId: "group", revision: 1, members: ["kulo"],
+    directories: [{ projectId: "another", grantRevision: 8 }, { projectId: project.id, grantRevision: 1 }],
+  } });
+  const ticket = makeTicket({ id: "t", projectId: project.id, originTopicId: topic.id, envId: project.deviceId });
+  const original = { ...routes, topics: [item], tickets: [ticket] };
+  const next = { ...original, projects: [{ ...project, grantRevision: 2 }] };
+  const mismatch = expect.objectContaining({ code: "project_binding_changed" });
+  expect(chatProjectBinding(original, target)).toBe(chatProjectBinding(routes, target));
+  expect(() => chatProjectBinding(next, target)).toThrow(mismatch);
+  expect(() => chatProjectBinding(next, { ticketId: ticket.id })).toThrow(mismatch);
+  const latest = chatProjectBinding({ ...next, topics: [topic] }, target);
+  expect(() => checkQueuedProjectBinding(next, message, latest)).toThrow(mismatch);
+  expect(() => checkQueuedProjectBinding(next, { type: "chat.retry", ...target }, latest)).toThrow(mismatch);
+  expect(() => checkQueuedProjectBinding(next, { type: "ticket.stop", ticketId: ticket.id })).not.toThrow();
+  const unlinked = { ...original, topics: [{ ...item, collaboration: { ...item.collaboration!, legacyGrantRevision: 1, directories: [] } }] };
+  expect(() => chatProjectBinding(unlinked, target)).toThrow(mismatch);
+  expect(() => checkQueuedProjectBinding(unlinked, message, chatProjectBinding(original, target))).toThrow(mismatch);
+  const ordinary = { ...next, topics: [{ ...item, projectId: null }] };
+  expect(chatProjectBinding(ordinary, target)).toBeNull();
+  expect(chatProjectBinding(ordinary, { ticketId: ticket.id })).toBe(latest);
+});
+
 it("checks the latest project before the upload request, sending only project and topic identifiers", async () => {
   let current = routes;
   const sent: string[] = [];

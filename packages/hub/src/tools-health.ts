@@ -7,6 +7,7 @@ import type { AppleHealthProfileReadOptions } from "./connectors/apple-health-pr
 import type { AppleHealthQueryAction, AppleHealthQueryOptions } from "./connectors/apple-health-store.js";
 import { defineJsonTool, optBool, optEnum, rawToolResult, toolObj } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
+import { privateConnectionChat } from "./connection-access.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 
 const TOOL_NAME = "kulo_apple_health";
@@ -70,8 +71,8 @@ export const healthDataCleared = () =>
 export const healthToolTurnStart = (messages: readonly Message[]): number =>
   messages.findLastIndex((m) => m.role === "user" || (m.role === "assistant" && !m.content.some((b) => b.type === "toolCall"))) + 1;
 export const isMainHealthChat = async (api: Parameters<typeof isMainOrchestratorApi>[0], context: Context) => {
-  const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
-  return allowed && !isSettings;
+  const { allowed, isSettings, state } = await isMainOrchestratorApi(api, context);
+  return allowed && !isSettings && privateConnectionChat(state, Number(api.conversationId));
 };
 export function healthAfterToolBase(
   reply: { isError?: boolean; details?: unknown; diagnostics?: ReadonlyArray<{ code?: string }> },

@@ -83,9 +83,12 @@ describe("Agent settings", () => {
   });
 
   it("imports the text only, rejects a matching name, and requires a fresh model choice", async () => {
-    const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["POST " + agents]: { ...agent, id: "new-agent" } });
+    const calls = mockHttp({ "GET /api/providers": { providers: [] }, ["POST " + agents]: { ...agent, id: "new-agent" },
+      "POST /api/external-clients/scan": { scannedAt: 1, devices: [{ id: "local", name: "Computer", online: true }], candidates: [] } });
     const assistant = { defaultProvider: "api-b", defaultModel: "test-b", thinkingLevel: "off" } satisfies P.TopicAssistant;
-    await openEditor(undefined, { settings: legacySettings(), primaryAssistant: assistant });
+    const settings = legacySettings();
+    const original = structuredClone(settings);
+    await openEditor(undefined, { settings, primaryAssistant: assistant });
     expect(named("从旧角色导入").getAttribute("aria-expanded")).toBe("false");
     await importRole();
     expect(field("名称").value).toBe(agent.name);
@@ -94,15 +97,16 @@ describe("Agent settings", () => {
     await fill("名称", "开发协助");
     expect(named("创建").hasAttribute("disabled")).toBe(true);
     expect(document.body.textContent).toContain("请重新选择模型");
-    await press(qa('button[aria-haspopup="listbox"]')[0]!);
+    await click("选择模型");
     await click("Current model", '[role="option"]');
     await click("AGENT.md", '[role="tab"]');
     expect(textarea().value).toBe(old.prompt);
     await click("MEMORY.md", '[role="tab"]');
     expect(textarea().value).toBe("");
     await click("创建");
-    const writes = calls.filter(c => c.key.startsWith("POST "));
-    expect(writes).toHaveLength(1);
+    expect(settings).toStrictEqual(original);
+    const writes = calls.filter(c => c.method !== "GET" && c.path !== "/api/external-clients/scan");
+    expect(writes.map(c => c.key)).toEqual(["POST " + agents]);
     expect(writes[0]!.body).toEqual({
       name: "开发协助", instructions: old.prompt, memory: "", avatar: expect.any(String),
       assistant: expect.objectContaining({ mainBrain: expect.objectContaining({ clientId: "chosen", modelId: "G4" }) }),
@@ -305,6 +309,22 @@ describe("Agent settings", () => {
       });
     }
     expect(agentModelSelection(picker, JSON.stringify(["client:a", "gone"]), "medium")).toBeUndefined();
+  });
+
+  it("drops unsupported effort and old provider settings when switching an Agent's model", async () => {
+    const { agentModelSelection } = await import("./agent-model-field");
+    const client: P.ExternalClientConnection = {
+      id: "chosen", envId: "local", kind: "antigravity", verifiedAt: 1, updatedAt: 1,
+      models: [{ id: "fast", name: "Fast", efforts: ["low", "medium"] },
+        { id: "fixed", name: "Fixed", effortCapability: "unsupported" }],
+    };
+    const picker = chatModelPicker(makeSettings().blocks.model.value, [], { chosen: client }, [], "member");
+    for (const [modelId, thinkingLevel] of [["fast", "medium"], ["fixed", "off"]]) {
+      expect(agentModelSelection(picker, JSON.stringify(["client:chosen", modelId]), "xhigh")).toEqual({
+        defaultModel: "", thinkingLevel,
+        mainBrain: { provider: "acp:antigravity", clientId: "chosen", modelId, thinkingLevel },
+      });
+    }
   });
 
   it("roundtrips third-party avatars without losing legacy choices", async () => {

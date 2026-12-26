@@ -21,7 +21,7 @@ import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveActiveRootConversationId } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
-import { isScopedWorkspace } from "./workspace-context.js";
+import { usesMemberMemory } from "./workspace-context.js";
 
 export { preferenceInstruction };
 
@@ -54,7 +54,7 @@ async function context(tx: Pick<Tx, "doc">) {
     tx.doc(BuiltinMemoryDoc), tx.doc(KuloStateDoc), tx.doc(KuloProjectsDoc), tx.doc(PersonalityDoc),
   ]);
   const topic = (cid: number) => {
-    if (isScopedWorkspace(state, cid)) return;
+    if (usesMemberMemory(state, cid)) return;
     const id = state.conversationToTopic?.[String(cid)];
     const t = id && state.topics?.[id];
     if (!t || t.conversationId !== cid || t.deletedAt != null || t.draft || t.origin === "proactive" || !isOrchestratorConversation(cid, state)) return;
@@ -75,7 +75,7 @@ async function context(tx: Pick<Tx, "doc">) {
   const revision = () => hash(doc.revision, doc.engineEpoch, doc.clearTargetEpoch, doc.preferences?.revision, personality.forgottenTerms?.length);
   // Old native turns could create defaults from another Agent's private chat.
   // Exclude these before comparing keys, without deleting any stored history.
-  const hasOwnerSource = (v: PreferenceVersion) => v.sources.some(s => !isScopedWorkspace(state, s.cid));
+  const hasOwnerSource = (v: PreferenceVersion) => v.sources.some(s => !usesMemberMemory(state, s.cid));
   return { doc, topic, valid, forgotten, personality, revision, hasOwnerSource };
 }
 type Current = Awaited<ReturnType<typeof context>>;

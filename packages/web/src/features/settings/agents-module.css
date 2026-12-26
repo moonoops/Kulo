@@ -1,0 +1,17 @@
+.kulo-settings-table-content.kulo-agents-table {
+  min-width: 340px;
+  table-layout: fixed;
+}
+.kulo-agents-table .kulo-settings-table-primary { width: 38%; }
+.kulo-agents-table .kulo-settings-table-actions { width: 88px; }
+.kulo-agents-table .switch__content { min-width: var(--kulo-control-height); justify-content: center; }
+
+@container kulo-settings (max-width: 480px) {
+  .kulo-agents-table { --kulo-list-padding-inline: var(--kulo-space-2); }
+  .kulo-agents-table .kulo-settings-table-primary { width: 144px; min-width: 0; }
+  .kulo-agents-table :is(.kulo-settings-table-toggle, .kulo-settings-table-actions) {
+    --kulo-list-padding-inline: var(--kulo-space-1);
+    width: 60px;
+    min-width: 0;
+  }
+}

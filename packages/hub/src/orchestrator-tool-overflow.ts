@@ -1,5 +1,7 @@
 import { isPreviewRun } from "./orchestrator-preview.js";
-import { GenerationTask, LiveDoc, ToolTask, type Harness, type HookApi, type EntryId, type Cursor, defineExtension, hook, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+import { GenerationTask, LiveDoc, ToolTask, type ContextView, type ConversationId, type Harness, type HookApi, type EntryId, type Cursor, defineExtension, hook, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { redactSensitiveText } from "@kulo/protocol";
 import * as RO from "./report-overflow.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
@@ -14,6 +16,7 @@ import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { projectScope } from "./chat-project-scope.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { memberTicketInScope } from "./workspace-binding.js";
+import { prefixDigest, signedEnd } from "./model-native-tools.js";
 import { toolOutputArchive, type ToolArchiveScope } from "./tool-output-archive.js";
 
 export {
@@ -28,6 +31,7 @@ export interface OrchestratorToolOverflowEvent {
 }
 export type ArchiveRuntime = { stateDir: string; nodeId?: string; mcpAuthority: () => string };
 export interface OrchestratorToolOverflowOptions extends ArchiveRuntime {
+  getHarness?: () => Harness;
   redact: (text: string) => string; redactArchive?: (text: string) => string; isKnownSecret?: (text: string) => boolean;
   thresholdChars?: number; headChars?: number; tailChars?: number; onEvent?: (event: OrchestratorToolOverflowEvent) => void;
 }
@@ -36,13 +40,18 @@ const key = (cid: number, first: number) => `durable:${cid}:${first}`;
 type Turn = { turnKey: string; scope: ToolArchiveScope; first: EntryId };
 type Reader = Pick<HookApi, "snapshot" | "conversationId">;
 export async function activeArchiveTurn(o: ArchiveRuntime, api: Reader, ctx: Context): Promise<Turn | undefined> {
+  const [live, scope] = await Promise.all([api.snapshot(LiveDoc, api.conversationId, ctx), archiveScope(o, api, ctx)]);
+  const first = live?.run?.first;
+  if (scope && first) return { first, turnKey: key(+api.conversationId, first), scope };
+}
+
+async function archiveScope(o: ArchiveRuntime, api: Reader, ctx: Context): Promise<ToolArchiveScope | undefined> {
   const cid = api.conversationId;
-  const [live, st, settings, stamp] = await Promise.all([
-    api.snapshot(LiveDoc, cid, ctx), api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx),
+  const [st, settings, stamp] = await Promise.all([
+    api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx),
     contextAuthorityStamp(api, ctx, +cid),
   ]);
-  const first = live?.run?.first;
-  if (!first || !st || isActiveSettingsConversation(cid, settings) || ctx.abortSignal?.aborted) return;
+  if (!st || isActiveSettingsConversation(cid, settings) || ctx.abortSignal?.aborted) return;
   const ticket = resolveTicketExecutionScope(st, cid)?.ticket;
   const topic = st.topics?.[st.conversationToTopic?.[cid] ?? ""];
   if (ticket ? ticket.status !== "running" || ticket.memberExecution?.previewOnly
@@ -54,11 +63,30 @@ export async function activeArchiveTurn(o: ArchiveRuntime, api: Reader, ctx: Con
     try { if (!ticket && topic) projectScope(topic, projects); }
     catch (error) { if (error instanceof ProjectError) return; throw error; }
   }
-  return { first, turnKey: key(+cid, first), scope: {
+  return {
     conversationId: +cid, nodeId: o.nodeId, ticketId: ticket?.id, projectId: ticket?.projectId ?? topic?.projectId ?? undefined,
     runEpoch: ticket?.runEpoch ?? 0, authorityStamp: authorityEpoch(stamp, o.mcpAuthority()), clearEpoch: stamp.clearTargetEpoch,
-  } };
+  };
 }
+
+export const ACTIVE_TOOL_BYTES = 256 * 1024;
+const CACHEABLE_TEXT_BYTES = 8 * 1024;
+const PROTECTED_ROUNDS = 3;
+
+export function activeToolResultTextBytes(messages: readonly Message[]) {
+  let bytes = 0;
+  for (const m of messages) if (m.role === "toolResult") {
+    for (const part of m.content) if (part.type === "text") bytes += Buffer.byteLength(part.text);
+  }
+  return bytes;
+}
+
+type Route = Pick<Model<Api>, "api" | "reasoning">;
+// Some providers sign a chain only when a later assistant uses reasoning.
+// Restrict projection to stateless, unsigned chat and keep the stored transcript untouched.
+const canProject = (model?: Route) => model?.reasoning === false
+  && (model.api === "openai-completions" || model.api === "openai-responses" || model.api === "azure-openai-responses");
+type Inline = Map<string, { id: string; tool: string; digest: string }>;
 
 const blocked = new Set(["blocked", "tool_unavailable", "invalid_arguments", "aborted", "abandoned", "interrupted"]);
 // Internal Kulo tools return presentation text and details. Only the MCP
@@ -98,7 +126,7 @@ export function privateCall(call: { name: string; arguments: Readonly<Record<str
 
 // Durable may resume after a crash or stop before afterRun. Never infer a
 // closed, public turn from a single tool's permission at execution time.
-async function publicRange(api: HookApi, ctx: Context, minEntryId: EntryId, maxEntryId?: EntryId, results?: Map<string, number>) {
+async function publicRange(api: HookApi, ctx: Context, minEntryId: EntryId, maxEntryId?: EntryId, results?: Map<string, number>, inline?: Inline) {
   let cursor: Cursor | undefined;
   do {
     const page = await api.entries({ minEntryId, maxEntryId }, 100, cursor, ctx);
@@ -107,6 +135,11 @@ async function publicRange(api: HookApi, ctx: Context, minEntryId: EntryId, maxE
     if (results) for (const entry of page.items) {
       for (const m of entry.model ?? []) {
         if (m.role !== "toolResult" || m.toolName === "kulo_tool_output_read") continue;
+        const stored = inline?.get(m.toolCallId), first = m.content[0];
+        if (stored && m.toolName === stored.tool && first?.type === "text" && prefixDigest(first.text) === stored.digest) {
+          results.set(stored.id, +entry.id);
+          continue;
+        }
         for (const block of m.content) {
           if (block.type !== "text") continue;
           const id = RO.TOOL_OVERFLOW_MARKER_RE.exec(block.text)?.[1];
@@ -121,8 +154,10 @@ async function publicRange(api: HookApi, ctx: Context, minEntryId: EntryId, maxE
 
 export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverflowOptions) {
   const archive = toolOutputArchive(o.stateDir), pending = new Map<number, Turn>(), tainted = new Map<number, string>();
+  const inline = new Map<string, Inline>();
   const redact = o.redactArchive ?? ((t: string) => o.redact(redactSensitiveText(t, [], { toolArchive: true })));
   const discard = (turn: Turn) => {
+    inline.delete(turn.turnKey);
     archive.discard(turn.turnKey);
     if (pending.get(turn.scope.conversationId) === turn) pending.delete(turn.scope.conversationId);
   };
@@ -131,6 +166,65 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
     tainted.set(cid, turnKey);
     const turn = pending.get(cid);
     if (turn?.turnKey === turnKey) discard(turn);
+  }
+
+  // Keep the three newest tool rounds (including all parallel calls). A
+  // same-turn reference is readable in memory and never published by this hook.
+  async function projectTools(cid: ConversationId, view: ContextView, model: Route | undefined, ctx: Context,
+    api?: HookApi, messages: readonly Message[] = view.messages): Promise<readonly Message[]> {
+    if (!o.getHarness || !canProject(model) || activeToolResultTextBytes(messages) <= ACTIVE_TOOL_BYTES
+      || signedEnd(messages) >= 0 || messages.some(m => "kuloNativeContent" in m)
+      || !getCurrentTools(messages).some(t => t.name === "kulo_tool_output_read")) return messages;
+    let rounds = 0, until = 0;
+    for (let i = messages.length - 1; i >= 0; --i) {
+      const m = messages[i]!;
+      if (m.role === "assistant" && m.content.some(part => part.type === "toolCall") && ++rounds === PROTECTED_ROUNDS) {
+        until = i;
+        break;
+      }
+    }
+    if (!until) return messages;
+    const h = o.getHarness();
+    const pendingTurn = pending.get(+cid);
+    let current: Turn | undefined, staged: Parameters<typeof archive.references>[1];
+    if (api && pendingTurn && api.conversationId === cid && tainted.get(+cid) !== pendingTurn.turnKey) {
+      const results = new Map<string, number>();
+      if (await isPreviewRun(api, ctx, await api.snapshot(KuloStateDoc, ctx))
+        || !await publicRange(api, ctx, pendingTurn.first, undefined, results, inline.get(pendingTurn.turnKey))) return messages;
+      current = await activeArchiveTurn(o, api, ctx);
+      if (current?.turnKey !== pendingTurn.turnKey || pending.get(+cid) !== pendingTurn) return messages;
+      staged = { turnKey: pendingTurn.turnKey, results };
+    }
+    const scope = current?.scope ?? await archiveScope(o, { conversationId: cid, snapshot: h.snapshot.bind(h) }, ctx);
+    if (!scope) return messages;
+    const refs = archive.references(scope, staged);
+    if (!refs.size) return messages;
+    // A generation reads a historical cutoff and can receive separate object
+    // instances. Exact content and an unambiguous call are required after edits.
+    const byCall = new Map<string, { id: number; text: string; time: number } | null>();
+    for (const entry of view.entries) {
+      const m = entry.model?.[0];
+      if (m?.role !== "toolResult") continue;
+      const first = m.content[0];
+      byCall.set(m.toolCallId, !byCall.has(m.toolCallId) && entry.conversationId === cid && first?.type === "text"
+        ? { id: +entry.id, text: first.text, time: m.timestamp } : null);
+    }
+    let projected: Message[] | undefined;
+    for (let i = 0; i < until; ++i) {
+      const m = messages[i]!;
+      if (m.role !== "toolResult" || m.isError) continue;
+      const entry = byCall.get(m.toolCallId), first = m.content[0];
+      if (!entry || entry.time !== m.timestamp || first?.type !== "text" || first.text.length < 1_024 || first.text !== entry.text) continue;
+      const ref = refs.get(entry.id);
+      if (!ref || ref.tool_call_id !== m.toolCallId || ref.tool_name !== m.toolName) continue;
+      const { head, tail } = RO.sliceHeadTail(first.text, 384, 256);
+      const marker = `${RO.TOOL_OVERFLOW_MARKER_PREFIX}archive_id="${ref.archive_id}" lines=${ref.line_count} bytes=${ref.bytes}] Partial output. Use kulo_tool_output_read for specific lines.`;
+      const text = [head, marker, tail].join("\n\n");
+      if (text.length >= first.text.length) continue;
+      projected ??= [...messages];
+      projected[i] = { ...m, content: [{ type: "text", text }, ...m.content.slice(1)] };
+    }
+    return projected ?? messages;
   }
   // A generation abort does not run afterRun. Recheck pending buffers when
   // Durable commits cancellation or a grant change, outside the commit lock.
@@ -178,8 +272,17 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
         if (!plain && !mcp && !structured) return;
         const displayed = (res.output ?? []).flatMap(p => p.type === "text" ? [p.text] : []).join("\n");
         const raw = capture?.raw ?? (structured ? JSON.stringify(res.structuredOutput) : displayed);
-        if (!raw || !(plain ? RO.shouldSpillText(raw, o.thresholdChars ?? RO.ORCHESTRATOR_TOOL_OVERFLOW_THRESHOLD_CHARS)
-          : Math.max(Buffer.byteLength(raw), Buffer.byteLength(displayed)) > 32 * 1024)) return;
+        if (!raw) return;
+        const spill = plain ? RO.shouldSpillText(raw, o.thresholdChars ?? RO.ORCHESTRATOR_TOOL_OVERFLOW_THRESHOLD_CHARS)
+          : Math.max(Buffer.byteLength(raw), Buffer.byteLength(displayed)) > 32 * 1024;
+        // A succession of medium reads can dominate a long context. Cache them
+        // under the same publication rules, without changing their recent text.
+        if (!spill) {
+          if (!o.getHarness || !plain || res.isError || res.output?.length !== 1 || res.output[0]?.type !== "text"
+            || Buffer.byteLength(displayed) < CACHEABLE_TEXT_BYTES || RO.containsToolOverflowMarker(displayed)) return;
+          const model = (await api.agent(ctx)).model;
+          if (!model || !canProject(api.models.getModel(model.provider, model.modelId))) return;
+        }
         const event = (kind: OrchestratorToolOverflowEvent["kind"]) =>
           o.onEvent?.({ kind, conversationId: cid, toolName: call.name, callId: call.id });
         const replace = (text: string): ToolExecutionResult => ({
@@ -195,9 +298,11 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
           preview = capture ? (clean === raw ? redact(displayed)
             : normalizeShellOutput(String(call.arguments.command ?? ""), clean, capture.exitCode).output) : clean;
         } catch {
+          if (!spill) return;
           event("degraded_redaction");
           return replace(`[KULO_TOOL_OVERFLOW_DEGRADED tool="${call.name}" reason="redaction_verification_failed"] Output omitted.`);
         }
+        if (!spill && clean !== displayed) return;
         const { head, tail } = RO.sliceHeadTail(preview, o.headChars ?? RO.ORCHESTRATOR_TOOL_OVERFLOW_HEAD_CHARS,
           o.tailChars ?? RO.ORCHESTRATOR_TOOL_OVERFLOW_TAIL_CHARS);
         let reason = "storage_unavailable";
@@ -220,22 +325,40 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
             });
             if (saved) {
               pending.set(cid, turn);
+              if (!spill) {
+                const refs = inline.get(turn.turnKey) ?? new Map();
+                refs.set(call.id, { id: saved.archive_id, tool: call.name, digest: prefixDigest(displayed) });
+                inline.set(turn.turnKey, refs);
+                return;
+              }
               event("spilled");
               return result(`${RO.TOOL_OVERFLOW_MARKER_PREFIX}archive_id="${saved.archive_id}" tool="${call.name}" lines=${saved.line_count} bytes=${saved.bytes}] Partial output. Use kulo_tool_output_read for specific lines.`);
             }
           }
         } catch { reason = "storage_unavailable"; }
+        if (!spill) return;
         event("degraded_io");
         return result(`[KULO_TOOL_OVERFLOW_DEGRADED tool="${call.name}" reason="${reason}"] Partial output only.`);
       },
     }), hook(GenerationTask, {
+      beforeRequest: async (request, api, ctx) => {
+        if (!o.getHarness || activeToolResultTextBytes(request.messages) <= ACTIVE_TOOL_BYTES) return;
+        const ref = (await api.agent(ctx)).model;
+        const model = ref && api.models.getModel(ref.provider, ref.modelId);
+        if (!canProject(model)) return;
+        const conv = await o.getHarness().conversation(api.conversationId, ctx), view = await conv?.context(ctx);
+        if (!view) return;
+        const messages = await projectTools(api.conversationId, view, model, ctx, api, request.messages);
+        if (messages !== request.messages) return { messages };
+        return;
+      },
       afterRun: async (run, api, ctx) => {
         const cid = +api.conversationId, turn = pending.get(cid);
         tainted.delete(cid);
         if (!turn) return;
         try {
           const results = new Map<string, number>();
-          if (run.reason !== "answer" || run.first !== turn.first || !(await publicRange(api, ctx, run.first, run.last, results))) return;
+          if (run.reason !== "answer" || run.first !== turn.first || !(await publicRange(api, ctx, run.first, run.last, results, inline.get(turn.turnKey)))) return;
           const current = await activeArchiveTurn(o, api, ctx);
           if (current?.turnKey === turn.turnKey && !ctx.abortSignal?.aborted) archive.finish(current.scope, turn.turnKey, results);
         } finally { discard(turn); }
@@ -243,5 +366,5 @@ export function createOrchestratorToolOverflowExtension(o: OrchestratorToolOverf
       },
     })],
   });
-  return { ...extension, revalidate };
+  return { ...extension, revalidate, projectTools };
 }

@@ -74,7 +74,7 @@
     --tw-shadow: 0 1px 4px color-mix(in oklab, var(--foreground) 14%, transparent);
     box-shadow: var(--tw-inset-shadow, 0 0 transparent), var(--tw-inset-ring-shadow, 0 0 transparent), var(--tw-ring-offset-shadow, 0 0 transparent), var(--tw-ring-shadow, 0 0 transparent), var(--tw-shadow);
   }
-  .kulo-ui :is(.kulo-topic-select, .kulo-personal-bot-select, .kulo-project-action, .kulo-agent-profile-overview, .kulo-cat-picker-trigger, .kulo-task-card-button) {
+  .kulo-ui :is(.kulo-topic-select, .kulo-personal-bot-select, .kulo-agent-profile-overview, .kulo-cat-picker-trigger, .kulo-task-card-button) {
     --button-bg: transparent; --button-bg-hover: transparent; --button-bg-pressed: transparent; --button-fg: currentColor; color: inherit;
   }
   .kulo-ui .kulo-personal-bot-icon-choice[aria-pressed="true"] {
@@ -87,7 +87,6 @@
   }
   .kulo-ui .kulo-topic-action:is(:hover, [data-hovered="true"], [data-focus-visible="true"], [aria-expanded="true"], [aria-pressed="true"]) { --button-fg: var(--foreground); }
   .kulo-ui .kulo-topic-action[aria-pressed="true"] { --button-bg: var(--kulo-control-hover); --button-bg-hover: var(--kulo-control-pressed); }
-  .kulo-ui .kulo-navigation-surface { --button-bg: var(--surface); }
   .kulo-ui :is(.kulo-message-action, .kulo-task-archive-button, .kulo-task-clear-all) { --button-fg: var(--muted); }
   .kulo-ui :is(.kulo-voice-call-mute, .kulo-voice-call-media)[aria-pressed="true"] {
     --button-bg: var(--foreground); --button-bg-hover: color-mix(in oklab, var(--foreground) 88%, var(--background));

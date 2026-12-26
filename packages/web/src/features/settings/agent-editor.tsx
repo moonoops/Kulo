@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { isFactoryRoleText } from "@kulo/protocol";
+import { isFactoryRoleText, isKuloMainBrainProvider } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { isCatAppearance } from "../../components/cat-catalog";
 import { saveCatPreferences, useCatPreferences } from "../../components/cat-preferences";
@@ -28,6 +28,7 @@ interface AgentEditorProps {
   connected: boolean;
   onSettingsUpdated: (settings: P.KuloSettingsView) => void;
   onCreated?: (topicId: string) => void;
+  onShowIdentity?: () => void;
   onClose: () => void;
 }
 
@@ -53,15 +54,15 @@ function agentDraft(agent?: P.WorkspaceAgent, existing: P.WorkspaceAgent[] = [])
   };
 }
 
-export function AgentEditor({ id, settings, envs, topics, connected, onSettingsUpdated, onCreated, onClose }: AgentEditorProps) {
+export function AgentEditor({ id, settings, envs, topics, connected, onSettingsUpdated, onCreated, onShowIdentity, onClose }: AgentEditorProps) {
   const { t } = useI18n();
-  const { agents, editTopic } = useCollaboration();
+  const { agents, editTopic, openTopic } = useCollaboration();
   const cat = useCatPreferences();
   const current = agents.find(agent => agent.id === id);
   const [role, setRole] = useState(() => specialistRole(current));
   const [base, setBase] = useState(() => agentDraft(current, agents));
   const [draft, setDraft] = useState(base);
-  const [confirm, setConfirm] = useState<"delete" | "reload" | "model" | "grant" | "revoke">();
+  const [confirm, setConfirm] = useState<"delete" | "reload" | "model" | "grant" | "revoke" | "navigate">();
   const [imported, setImported] = useState<string>();
   const [replacement, setReplacement] = useState<LegacyDraft>();
   const [blocked, setBlocked] = useState<P.TopicSummary>();
@@ -79,12 +80,19 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
   const reserved = normalized.startsWith("@") || ["all", "所有人", "全体成员", "全员"].includes(normalized);
   const missing = Boolean(id && !base.id);
   const isKulo = id === "kulo";
+  const destination = isKulo ? onShowIdentity : role === "orchestrator" && current?.topicId ? () => openTopic(current.topicId) : undefined;
+  function navigate() {
+    if (busy || !connected || !destination) return;
+    onClose();
+    destination();
+  }
   const title = role === "orchestrator" ? t("Orchestrator · 调度", "Orchestrator · Scheduling")
     : role === "evolver" ? t("Evolver · 复盘", "Evolver · Review")
     : id ? t("Agent 设置", "Agent settings") : t("新建 Agent", "New Agent");
   const choices = id ? [] : customRoles(settings);
   const labels = distinctLabels(choices, role => role.label, role => role.id);
-  const needsModel = Boolean(imported && !draft.assistant);
+  const needsModel = Boolean((imported && !draft.assistant)
+    || (isKulo && draft.assistant?.mainBrain && !isKuloMainBrainProvider(draft.assistant.mainBrain.provider)));
   const editingPermission = confirm === "grant" || confirm === "revoke";
   const brain = draft.assistant?.mainBrain;
   const previousBrain = base.assistant?.mainBrain;
@@ -200,7 +208,8 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
         errorMessage={duplicate ? t("名称已使用", "This name is already in use")
           : reserved ? t("请更换 Agent 名称", "Choose a different Agent name") : undefined}
         autoFocus={!id} onChange={(name) => update({ name })} />
-      <AgentModelField settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy} specialist={!!role}
+      <AgentModelField primary={isKulo} settings={settings} envs={envs} value={role ? selected : draft.assistant} disabled={busy || !connected} specialist={!!role}
+        onSettingsUpdated={onSettingsUpdated}
         following={!!role && !draft.assistant} override={draft.thinkingLevelOverride}
         initialChoice={!id && draft.assistant === base.assistant}
         onChange={(assistant, thinkingLevelOverride) => update({ assistant, thinkingLevelOverride })} />
@@ -233,6 +242,10 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
       <AppModal open title={title} onClose={onClose} busy={busy} size={role ? "md" : "lg"} dialogClassName={role ? undefined : "kulo-agent-editor"}
         bodyClassName="flex min-h-0 flex-1 flex-col gap-3" isDirty={dirty} confirmDiscardWhenDirty
         footer={<>
+          {destination && !missing && <Button variant="ghost" className="me-auto" isDisabled={busy || !connected}
+            onPress={() => dirty ? setConfirm("navigate") : navigate()}>
+            {isKulo ? t("助理身份", "Assistant identity") : t("打开原话题", "Open original chat")}
+          </Button>}
           {id && !isKulo && !role && !missing && (
             <Button variant="ghost" className="me-auto" onPress={confirmRemove}
               isDisabled={busy || !connected || stale}>{t("删除", "Delete")}</Button>
@@ -282,6 +295,9 @@ export function AgentEditor({ id, settings, envs, topics, connected, onSettingsU
       <ConfirmDialog open={confirm === "reload"} status="warning" isPending={busy} isConfirmDisabled={!connected}
         title={t("放弃草稿并加载最新设置？", "Discard your draft and reload the latest settings?")}
         confirmLabel={t("重新加载", "Reload")} onConfirm={reload} onCancel={() => setConfirm(undefined)} />
+      <ConfirmDialog open={confirm === "navigate"} status="warning" isConfirmDisabled={busy || !connected || !destination}
+        title={t("放弃未保存的修改？", "Discard unsaved changes?")} confirmLabel={t("放弃并继续", "Discard and continue")}
+        onConfirm={navigate} onCancel={() => setConfirm(undefined)} />
       {blocked && <ConfirmDialog open status="warning" title={t("请先添加其他成员", "Add another member first")}
         description={t(`「${blocked.title}」只有 ${base.name} 一位成员。`, `${base.name} is the only member of “${blocked.title}”.`)}
         confirmLabel={dirty ? t("放弃草稿并查看", "Discard draft and view") : t("去查看", "View")}

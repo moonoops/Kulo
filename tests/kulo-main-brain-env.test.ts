@@ -1,5 +1,3 @@
-import { EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY } from "@kulo/protocol";
-import { saveFixtureMember } from "./helpers/fixture-member.js";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -680,7 +678,7 @@ describe("mainBrain settings backend & Web provider options", () => {
     thr(() => validateMainBrainConfig(valid, undefined), AG_ERR);
     thr(() => validateMainBrainConfig(valid, { "codex:local": codexCli() }), AG_ERR);
     expect(() => validateMainBrainConfig(valid,
-      { "antigravity:local": agCli("local", []) })).not.toThrow();
+      { "antigravity:local": agCli("local", []) })).toThrow("尚未验证");
     for (const ok of [valid, mb(CARB, "high"), mb(FAST, "off")]) {
       expect(() => validateMainBrainConfig(ok as typeof valid, multiCli)).not.toThrow();}
     for (const [bad, msg] of [[mb("missing-model"), "Antigravity 客户端中不存在模型"],
@@ -896,10 +894,8 @@ async function createHubCtx(opts: {
   const ticketDispatch = new DispSvc.TicketDispatchService({
     ...baseDeps, getRootConversation: () => hub.rootConversation,
       inlineDispatchWaitMs: 0, inlineWaiters: new InlineDispatchWaiters(), turnContext,
-    workerOps: { workerTicketTask, resolveWorkerAgent: () => ({
-      model: { provider: "mbp-test", modelId: "mbp-model" }, thinkingLevel: "off" }),
-      workerTools: () => ({ extensions: [], tools: [] }),
-        discardTicketStagedWorkspace: anoop },});
+    workerOps: { workerTicketTask, discardTicketStagedWorkspace: anoop },
+  });
   const makeControl = (hostActions: TicketControlPorts["hostActions"] = { execDeps: () => ({}) as never }) =>
     new TicketControlService({...baseDeps, actionConfirmations: hub.actionConfirmations,
       uiCards: hub.uiCards,
@@ -1234,7 +1230,7 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
 
     const captured: string[] = [];
     const localEnv = compEnv("local", "MacMini", "/tmp", "local");
-    const agyCli = mkCli("antigravity");
+    const agyCli = { ...mkCli("antigravity"), models: [{ id: NEON, name: "Neon" }] };
     const runner = reg(new MainBrainAcpRunner({harness: fxAcp.harness, envManager: {
         localEnvId: "local", listEnvs: () => [localEnv],
           getEnvDescriptor: (id) => (id === "local" ? localEnv : undefined),
@@ -1300,7 +1296,7 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
 
   it("writes context-only entries in ACP mode for host/control/reconciler", async () => {
     const fx = await createHubCtx({ mockEnvs: false, mainBrain: true });
-    const { hub, localEnvRoot, liveSettings, runtimeGates, turnContext,
+    const { hub, localEnvRoot, runtimeGates, turnContext,
       workerTicketTask } = fx;
     const [conv, workerConv] = [hub.rootConversation,
       await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx)];
@@ -1348,13 +1344,16 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
     await fx.makeControl({ execDeps: () => hostActions.execDeps() }).steerTicket(
       { ticketId, commandId: "cmd-b6-manual-detail", text: "先检查配置文件再重启" }, ctx);
 
-    const connReqSpy = vi.spyOn(hub.connectionManager,
-      "getRequest").mockResolvedValue({ id: "conn-req-b6", ticketId,
-      connectionId: "conn-ssh-1", reason: "Need SSH", status: "pending" } as never);
+    const connection = await hub.connectionManager.registerDevice({ driverId: "gh", deviceId: hub.envManager.localEnvId,
+      profile: "fixture", accountFingerprint: "a".repeat(64), allAgentsAvailable: true });
+    const ticket = (await hub.harness.snapshot(KuloStateDoc, ctx))!.tickets[ticketId]!;
+    const request = hub.connectionManager.requestAccess({ ticketId, conversationId: ticket.workerConversationId,
+      runEpoch: ticket.runEpoch, connectionId: connection.id, reason: "Read issue", requestId: "conn-req-b6" });
+    const connReqSpy = vi.spyOn(hub.connectionManager, "getRequest");
     const reconciler = new TicketReconciler({
       harness: hub.harness, envManager: hub.envManager, projects: hub.projects,
-      connectionManager: hub.connectionManager, liveSettings,
-        runtimeGates, ports: {
+      connectionManager: hub.connectionManager, runtimeGates,
+      ports: {
         watchdog: { untrack: noop },
           computer: { buildTicketSessionCleanupTasks: () => [] },
         hostActions: { relayRequest: anoop },
@@ -1365,7 +1364,7 @@ describe("B6: Async Wake Gate for ACP Main Brain", () => {
           ensureTopicWatchedByConversation: anoop, broadcastProjects: anoop,
           steerTicket: async () => ({} as never),},});
     await setT({ status: "waiting", waiting: { reason: "connection", since: Date.now(),
-      waitToken: "conn-req-b6" } });
+      waitToken: request.id } });
     await reconciler.relayConnectionRequest(ticketId);
     expect(connReqSpy).toHaveBeenCalled();
 

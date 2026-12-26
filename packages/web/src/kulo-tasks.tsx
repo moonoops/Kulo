@@ -27,7 +27,7 @@ import { useAbortableResource as useRes, useAsyncAction } from "./lib/async-hook
 import "./features/tasks/task-detail.css";
 
 export { relativeTime, TaskDispatchCard, TaskStatus } from "./features/tasks/task-rail";
-export { scopeTickets, ticketStatusLabel, ticketTone, ticketWaitLabel, type TaskTone } from "./features/tasks/task-model";
+export { ticketStatusLabel, ticketTone, ticketWaitLabel, type TaskTone } from "./features/tasks/task-model";
 export { KuloTaskRail, TaskRailClearAllAction, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 
 const STOPPABLE = new Set(["running", "queued", "pausing", "waiting", "blocked"]);
@@ -245,8 +245,8 @@ export interface KuloTaskProjectionProps extends ResumeModelScope {
   roleLabel: string; onAnswerBlocker: (ticketId: string, answer: string, commandId: string, decisionOptionId?: string) => Promise<void>;
   onStop: (ticketId: string, reason?: string) => Promise<void> | void; onRetry: TicketAction;
   onResumeOverride?: TicketResumeOverrideAction;
-  onArchiveClose: TicketAction; onDefer: () => void; onOpenOrigin?: () => void; onOpenProject?: () => void;
-  projectName?: string; deviceName?: string; onPreviewImage?: (image: PreviewableImage) => void;
+  onArchiveClose: TicketAction; onDefer: () => void; onOpenOrigin?: () => void;
+  deviceName?: string; onPreviewImage?: (image: PreviewableImage) => void;
   onReply?: (reply: ChatReplyReference) => void;
 }
 
@@ -370,10 +370,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
           <HandoffStage ticket={ticket} deviceName={p.deviceName} />
           <dl className="kulo-task-detail-metrics">{metrics.map(([l, v]) => <div key={l}><dt className="sr-only">{l}</dt><dd>{v}</dd></div>)}</dl>
           <div className="kulo-task-detail-controls">
-            <div className="kulo-task-detail-links">
-              {p.onOpenOrigin && <Button size="sm" variant="ghost" onPress={p.onOpenOrigin}><KuloIcon name="forum" size={15} />{t("原会话", "Original conversation")}</Button>}
-              {p.onOpenProject && <Button size="sm" variant="ghost" onPress={p.onOpenProject}><KuloIcon name="folder" size={15} /><span className="truncate">{p.projectName || t("目标项目", "Target project")}</span></Button>}
-            </div>
+            {p.onOpenOrigin && <Button size="sm" variant="ghost" onPress={p.onOpenOrigin}><KuloIcon name="forum" size={15} />{t("原会话", "Original conversation")}</Button>}
             {failed && !checking ? (
               <TaskFailureActions
                 key={ticket.id} ticket={ticket} connected={connected} canQueueActions={canQueueActions} onIgnore={p.onArchiveClose}
@@ -513,7 +510,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
 
         {pendingApply && connected && !detailLoading && !detailError && ticket.status === "ready" && !checking && (
           <StagedReview key={ticket.id + ":" + ticket.runEpoch + ":" + ticket.updatedAt} ticket={ticket}
-            project={p.projectName ?? ticket.workspaceDir} device={p.deviceName ?? ticket.envId} blocked={disabled} refresh={p.onRetryInspect} />
+            device={p.deviceName?.trim() || ticket.envId} blocked={disabled} refresh={p.onRetryInspect} />
         )}
         <TaskResult ticket={ticket} summary={summary} connected={connected} />
 
@@ -545,7 +542,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
           confirmLabel={isStopDialog ? t("停止任务", "Stop task") : t("丢弃并关闭", "Discard & close")}
           description={isStopDialog
             ? t(`停止「${ticket.title}」，并取消后续执行。${stopSuffix}`, `Stop “${ticket.title}” and cancel subsequent execution.${stopSuffix}`)
-            : t(`关闭「${ticket.title}」将丢弃隔离副本中尚未合入的改动并释放项目写锁。`, `Closing “${ticket.title}” will discard unmerged staged changes and release the project write lock.`)}
+            : t(`关闭「${ticket.title}」将丢弃隔离副本中尚未合入的改动并释放目录写锁。`, `Closing “${ticket.title}” will discard unmerged staged changes and release the folder write lock.`)}
           onConfirm={() => {
             if (disabled || rt.current.flights.has(ticket.id)) return;
             patchUi({ confirmDialog: null });

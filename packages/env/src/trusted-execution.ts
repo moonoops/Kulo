@@ -13,13 +13,14 @@ import { cleanSupervisedExecution, processFingerprint, supervisedCommand, type S
 export const KULO_INTERNAL_SECRET_ENV_RE =
   /^(?:KULO_APNS_PROXY_URL$|KULO_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG))/i;
 
+export const DEVICE_CONNECTIONS_FILE = "device-connections.json";
 export const KULO_CORE_STATE_SENSITIVE_NAMES: readonly string[] = [
   ...["kulo", "memory", "assistant", "health", "conversation-history", "authorized-history", "tool-archive"]
     .flatMap((n) => [`${n}.sqlite`, `${n}.sqlite-wal`, `${n}.sqlite-shm`, `${n}.sqlite-journal`]),
   "memory.sqlite.failover-paused", "memory.sqlite.redaction-pending", "health.sqlite.failover-paused", "health.sqlite.redaction-pending", "apns-config.json", "apns-devices.json",
   "push-relay.json", "push-channels.json", "push-privacy-state.json", "apns-runtime-state.json",
   "cache/apns-runtime-state.json", "cache/push-runtime-state.json", "cache/health-import",
-  "credentials.json", "connection-vault.json", "devices.json", "connections.json", "runtime-token", "vault-envelope.enc", ".secure",
+  "credentials.json", "connection-vault.json", "devices.json", "connections.json", DEVICE_CONNECTIONS_FILE, "runtime-token", "vault-envelope.enc", ".secure",
 ];
 
 const SENTINEL_START = "__KULO_PATH_START__", SENTINEL_END = "__KULO_PATH_END__";

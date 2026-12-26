@@ -51,7 +51,7 @@ async function resolveCaller(api: ToolExecApi, context: ToolExecCtx, write: bool
   return memoryCallerFromState(state, api.conversationId, api.callId, settings);
 }
 
-const SHARED_UNBOUND_MSG = "当前为未分组对话，未绑定项目；如需跨项目检索共享记忆，请传入 scope='global'。";
+const SHARED_UNBOUND_MSG = "当前会话没有固定的工作目录。如需在授权范围内跨目录检索共享记忆，请传入 scope='global'。";
 const bankParamFor = (b: MemoryBank) => optEnum(b === "shared" ? (["shared"] as const) : (["private", "shared"] as const));
 const catchErr = (fb: string) => (e: unknown) => toolErrorResult(e instanceof Error ? e.message : fb);
 
@@ -90,9 +90,9 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
     const caller = await resolveCaller(api, ctx, write);
     const bank: MemoryBank = caller.role === "worker" ? "shared" : (reqBank ?? options.defaultBank);
     if (caller.role === "worker" && bank !== "shared") throw new Error(write ? "Worker 禁止写入个人私有记忆库。" : "Worker 禁止读取个人私有记忆库。");
-    if (write && caller.role === "router" && bank !== "private") throw new Error("主脑禁止写入项目共享记忆库。");
-    if (bank === "shared" && !options.port.isSharedEffectiveActive()) throw new Error(write ? "当前任务未获授权写入共享项目记忆库。" : "共享项目记忆当前未启用。");
-    if (caller.role === "worker" && !caller.projectId) throw new Error(write ? "当前任务未获授权写入共享项目记忆库。" : "非项目独立任务不访问共享项目记忆库。");
+    if (write && caller.role === "router" && bank !== "private") throw new Error("主脑不能写入工作目录的共享记忆库。");
+    if (bank === "shared" && !options.port.isSharedEffectiveActive()) throw new Error(write ? "当前任务未获授权写入工作目录的共享记忆库。" : "当前未启用工作目录的共享记忆。");
+    if (caller.role === "worker" && !caller.projectId) throw new Error(write ? "当前任务未获授权写入工作目录的共享记忆库。" : "未关联工作目录的任务不能访问共享记忆库。");
     return { caller, bank };
   };
   return [

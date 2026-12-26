@@ -45,6 +45,8 @@ export interface ProjectEnvManager {
 interface CreateOp { projectId: string; input: P.CreateProjectInput }
 interface BindOp { operationId: string; deviceId: string; workspaceDir: string; revision: number; grantRevision: number }
 export interface KuloProjectsState {
+  /** Durable identity of each migrated group, or null for directory-only grants. */
+  projectTopics?: Record<string, { topicId: string; grantRevision: number } | null>;
   checkpointRestores?: Record<string, P.CheckpointScope & { checkpointId: string }>;
   projects: Record<string, P.ProjectRecord>; commands: Record<string, CreateOp>; bindings: Record<string, BindOp>;
   needsAuthorization: Record<string, boolean>; cleanup: Record<string, { projectId: string; deviceId: string; since: number }>;
@@ -73,9 +75,9 @@ function err(status: number, code: string, msg: string, details?: ProjectErrDeta
   throw new ProjectError(status, code, msg, details);
 }
 function revErr(): never {
-  err(409, "project_revision_conflict", "项目已更新，请刷新后重试。");
+  err(409, "project_revision_conflict", "目录授权已更新，请刷新后重试。");
 }
-function notFound(msg = "项目不存在。"): never {
+function notFound(msg = "目录授权不存在。"): never {
   err(404, "project_not_found", msg);
 }
 // A local Env cannot certify Hub storage, inference, replicas, indexing, logs and notifications.
@@ -104,9 +106,9 @@ function reqPatchable(s: KuloProjectsState, id: string, expected: number): P.Pro
 
 export function assertProjectBinding(state: Readonly<KuloProjectsState> | undefined, id: string, expectedRevision?: number): P.ProjectRecord {
   const project = own(state?.projects, id);
-  if (!project || project.deletedAt !== undefined) notFound("项目不存在或已删除。");
+  if (!project || project.deletedAt !== undefined) notFound("目录授权不存在或已移除。");
   assertProjectDataPolicy(project.dataPolicy);
-  if (state?.bindings[id]) err(409, "project_binding_pending", "项目目录正在重新关联，请稍后重试。");
+  if (state?.bindings[id]) err(409, "project_binding_pending", "目录正在重新关联，请稍后重试。");
   if (expectedRevision !== undefined && project.revision !== expectedRevision) revErr();
   return clone(project);
 }
@@ -135,16 +137,16 @@ export class KuloProjects {
     if (project.dataPolicy !== undefined) {
       return {
         id: project.id, dataPolicy: "device_only", availability: "unavailable", error: "当前无法保证资料只留在这台设备，已暂停。",
-        name: "已暂停的项目", deviceId: "", deviceName: "", workspaceDir: "", directoryId: "", notes: "",
+        name: "已暂停的目录", deviceId: "", deviceName: "", workspaceDir: "", directoryId: "", notes: "",
         grantRevision: 0, revision: 0, createdAt: 0, updatedAt: 0,
       };
     }
     const trust = this.#d.envManager.getExecutionTrustMode?.() ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
     const dev = this.#d.envManager.getEnvDescriptor(project.deviceId);
     const devReady = !dev || P.isWorkerEnvReady(dev, trust, { isLocal: Boolean(this.#d.envManager.isLocalEnv?.(dev.id)) });
-    const error = project.deletedAt !== undefined ? "项目已删除。"
-      : state?.bindings[project.id] ? "项目目录正在重新关联。"
-      : state?.errors[project.id] ?? (state?.needsAuthorization[project.id] ? "项目目录需要重新授权。" : undefined)
+    const error = project.deletedAt !== undefined ? "目录授权已移除。"
+      : state?.bindings[project.id] ? "目录正在重新关联。"
+      : state?.errors[project.id] ?? (project.requiresAuthorization || state?.needsAuthorization[project.id] ? "目录需要重新授权。" : undefined)
         ?? (!devReady ? "设备执行隔离尚未就绪。" : undefined)
         ?? (trust === "sandboxed" && dev?.capabilities.includes("worker-network-unavailable") ? "设备执行网络尚未就绪。" : undefined);
     return compact({
@@ -154,7 +156,7 @@ export class KuloProjects {
   }
   #assertUnique(state: Readonly<KuloProjectsState>, id: string, deviceId: string, directoryId: string) {
     const dup = vals(state.projects).find((p) => p.id !== id && p.deletedAt === undefined && p.deviceId === deviceId && p.directoryId === directoryId);
-    if (dup) err(409, "project_directory_duplicate", "该目录已关联项目。", { projectId: dup.id });
+    if (dup) err(409, "project_directory_duplicate", "该目录已授权。", { projectId: dup.id });
   }
   #assertNoTickets(tickets: readonly P.TicketRecord[], match: (t: P.TicketRecord) => boolean) {
     const active = tickets.filter((t) => match(t) && isActiveTicket(t));
@@ -184,14 +186,14 @@ export class KuloProjects {
     return this.#q.run(async () => {
       assertProjectDataPolicy(input.dataPolicy);
       const req: P.CreateProjectInput = compact({
-        commandId: clean(input.commandId, "操作编号", 256), name: clean(input.name, "项目名称", 120),
-        deviceId: clean(input.deviceId, "设备", 100), workspaceDir: clean(input.workspaceDir, "项目目录", 4096),
+        commandId: clean(input.commandId, "操作编号", 256), name: clean(input.name, "目录名称", 120),
+        deviceId: clean(input.deviceId, "设备", 100), workspaceDir: clean(input.workspaceDir, "目录", 4096),
         createDirectory: input.createDirectory ? true : undefined,
       });
       const op = await this.#commit(ctx, (s) => {
         const prev = own(s.commands, req.commandId);
         if (prev) {
-          if (JSON.stringify(prev.input) !== JSON.stringify(req)) err(409, "project_command_conflict", "同一操作编号不能用于不同的项目请求。");
+          if (JSON.stringify(prev.input) !== JSON.stringify(req)) err(409, "project_command_conflict", "同一操作编号不能用于不同的目录授权请求。");
           return clone(prev);
         }
         if (PROTO_KEYS.has(req.commandId)) err(400, "invalid_project", "操作编号无效。");
@@ -199,10 +201,11 @@ export class KuloProjects {
         s.commands[req.commandId] = next;
         return clone(next);
       });
-      const existing = (await this.#snap(ctx))?.projects[op.projectId];
+      const state = await this.#snap(ctx);
+      const existing = state?.projects[op.projectId];
       if (existing) {
-        if (existing.deletedAt !== undefined) err(409, "project_deleted", "原项目已删除，请通过 Kulo 恢复。");
-        return this.#view(existing);
+        if (existing.deletedAt !== undefined) err(409, "project_deleted", "原目录授权已移除，请通过 Kulo 恢复。");
+        return this.#view(existing, state);
       }
       const grant = await this.#d.envManager.authorizeProjectDirectory(req.deviceId, {
         projectId: op.projectId, path: req.workspaceDir, create: req.createDirectory, operationId: req.commandId, revision: 1,
@@ -217,6 +220,7 @@ export class KuloProjects {
             createdAt: now, updatedAt: now, scratchRoot: grant.scratchRoot, platform: grant.platform,
           });
           s.projects[rec.id] = rec;
+          (s.projectTopics ??= {})[rec.id] = null;
           return clone(rec);
         });
         await this.#changed();
@@ -232,14 +236,14 @@ export class KuloProjects {
     return this.#q.run(async () => {
       assertProjectDataPolicy(patch.dataPolicy);
       const project = await this.get(id, ctx, true);
-      if (project.deletedAt !== undefined) notFound("项目不存在或已删除。");
+      if (project.deletedAt !== undefined) notFound("目录授权不存在或已移除。");
       const prevBind = (await this.#snap(ctx))?.bindings[id];
-      const name = patch.name === undefined ? project.name : clean(patch.name, "项目名称", 120);
+      const name = patch.name === undefined ? project.name : clean(patch.name, "目录名称", 120);
       if (patch.notes !== undefined && (typeof patch.notes !== "string" || patch.notes.length > 32_000 || patch.notes.includes("\0"))) {
-        err(400, "invalid_project_notes", "项目说明过长或包含无效字符。");
+        err(400, "invalid_project_notes", "目录说明过长或包含无效字符。");
       }
       const deviceId = patch.deviceId === undefined ? project.deviceId : clean(patch.deviceId, "设备", 100);
-      const workspaceDir = patch.workspaceDir === undefined ? project.workspaceDir : clean(patch.workspaceDir, "项目目录", 4096);
+      const workspaceDir = patch.workspaceDir === undefined ? project.workspaceDir : clean(patch.workspaceDir, "目录", 4096);
       const rebind = deviceId !== project.deviceId || patch.workspaceDir !== undefined || prevBind !== undefined;
       const expected = patch.expectedRevision ?? project.revision;
       if (expected !== project.revision) revErr();
@@ -251,7 +255,7 @@ export class KuloProjects {
       if (rebind) {
         await this.#commit(ctx, async (s, tx) => {
           reqPatchable(s, id, expected);
-          if (s.checkpointRestores?.[id]) err(409, "checkpoint_busy", "请等待项目恢复完成。");
+          if (s.checkpointRestores?.[id]) err(409, "checkpoint_busy", "请等待目录恢复完成。");
           await checkTickets(tx);
           // Unbound chats can quote the old directory without a project scope.
           // Retire their handover history as soon as the old grant is suspended.
@@ -346,7 +350,7 @@ export class KuloProjects {
       const tickets = vals(rt.tickets).filter((t) =>
         (t.projectId === id || topicIds.has(t.originTopicId ?? "") || convIds.has(t.originConversationId ?? -1)) && isActiveTicket(t));
       if (tickets.length && !opts.stopTasks) {
-        err(409, "project_tasks_running", "项目仍有进行中或待合入的任务，是否停止相关任务并删除？", { ticketIds: tickets.map((t) => t.id) });
+        err(409, "project_tasks_running", "目录仍有进行中或待合入的任务，是否停止任务并移除授权及相关会话？", { ticketIds: tickets.map((t) => t.id) });
       }
       const now = Date.now();
       if (project.deletedAt === undefined) {
@@ -365,9 +369,9 @@ export class KuloProjects {
       addCleanup(s, project.deviceId, id, now);
       for (const t of tickets) {
         transitionTicketStatus(t, "stopped", now);
-        Object.assign(t, { stoppedReason: "项目已删除", updatedAt: now, cleanupPending: true });
+        Object.assign(t, { stoppedReason: "目录授权已移除", updatedAt: now, cleanupPending: true });
         if (!s.cancellations) s.cancellations = {};
-        s.cancellations[t.id] = { projectId: id, reason: "项目已删除", requestedAt: now, cancellationId: randomUUID() };
+        s.cancellations[t.id] = { projectId: id, reason: "目录授权已移除", requestedAt: now, cancellationId: randomUUID() };
       }
       return {
         cleanupDevices: [...new Set(vals(s.cleanup).filter((x) => x.projectId === id).map((x) => x.deviceId))],
@@ -421,10 +425,10 @@ export class KuloProjects {
       if (approval && (!project.requiresAuthorization || project.revision !== approval.revision ||
         project.deviceId !== approval.deviceId || project.workspaceDir !== approval.workspaceDir)) revErr();
       if (project.requiresAuthorization && !approval) {
-        err(409, "project_restore_approval_required", "请在话题设置或项目中重新授权目录。");
+        err(409, "project_restore_approval_required", "请在话题设置中重新授权目录。");
       }
-      if (!this.#online(project.deviceId)) err(409, "project_device_offline", "项目设备离线。");
-      if ((await this.#snap(ctx))?.cleanup[ckey(project.deviceId, id)]) err(409, "project_cleanup_pending", "项目旧执行仍待清理，请等待设备确认后重试。");
+      if (!this.#online(project.deviceId)) err(409, "project_device_offline", "目录所在设备离线。");
+      if ((await this.#snap(ctx))?.cleanup[ckey(project.deviceId, id)]) err(409, "project_cleanup_pending", "目录中上次执行的内容仍待清理，请等待设备确认后重试。");
       const markError = (msg: string, lostAccess: boolean) => this.#commit(ctx, async (s, tx) => {
         if (lostAccess) markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
         s.needsAuthorization[id] = true;
@@ -438,19 +442,19 @@ export class KuloProjects {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         const code = isRecord(e) && typeof e.code === "string" ? e.code : undefined;
-        await markError(`项目目录不可用，请检查路径、权限或重新关联。${msg}`, !!code && UNAVAIL.has(code));
+        await markError(`目录不可用，请检查路径、权限或重新关联。${msg}`, !!code && UNAVAIL.has(code));
         await this.#changed();
         if (code && UNAVAIL.has(code)) {
-          const w = new ProjectError(409, "project_directory_unavailable", `项目目录不可用，请检查路径、权限或通过 Kulo 重新关联。${msg}`);
+          const w = new ProjectError(409, "project_directory_unavailable", `目录不可用，请检查路径、权限或通过 Kulo 重新关联。${msg}`);
           w.cause = e;
           throw w;
         }
         throw e;
       }
       if (grant.directoryId !== project.directoryId) {
-        await markError("项目目录身份已变化，请通过 Kulo 重新关联。", true);
+        await markError("目录身份已变化，请通过 Kulo 重新关联。", true);
         await this.#revoke(project.deviceId, id, ctx);
-        err(409, "project_directory_changed", "项目目录身份已变化，请通过 Kulo 重新关联。");
+        err(409, "project_directory_changed", "目录身份已变化，请通过 Kulo 重新关联。");
       }
       await this.#commit(ctx, (s) => {
         assertProjectBinding(s, id, project.revision);
@@ -496,7 +500,7 @@ export class KuloProjects {
         const cur = own(st.topics, topicId);
         if (!cur || cur.deletedAt !== undefined) err(404, "topic_not_found", "会话不存在或已删除。");
         if (cur.projectId) assertProjectDataPolicy(own(projects.projects, cur.projectId)?.dataPolicy);
-        if (cur.master) err(409, "master_topic_immutable", "默认主会话不能移入项目。");
+        if (cur.master) err(409, "master_topic_immutable", "主会话不能绑定固定目录。");
         if ((cur.projectId ?? null) === projectId) return clone(cur);
         if (cur.collaboration || vals(st.topics).some(t => !t.deletedAt && t.collaboration?.parentId === topicId)) {
           err(409, "workspace_topic_managed", "请在话题设置中管理关联目录。");
@@ -521,7 +525,11 @@ export class KuloProjects {
       if (cur.deletedAt != null && cur.collaboration) {
         const parentId = cur.collaboration.parentId;
         const parent = parentId ? own(st.topics, parentId) : undefined;
-        if (parentId && (!parent || parent.archived || parent.deletedAt != null || parent.projectId !== cur.projectId)) {
+        const mapping = cur.projectId && projects.projectTopics?.[cur.projectId];
+        const original = mapping && mapping.topicId === parentId && mapping.grantRevision === cur.collaboration.legacyGrantRevision
+          && projects.projects[cur.projectId!]!.grantRevision === mapping.grantRevision
+          && parent?.collaboration?.directories?.some(d => d.projectId === cur.projectId && d.grantRevision === mapping.grantRevision);
+        if (parentId && (!parent || parent.archived || parent.deletedAt != null || (parent.projectId !== cur.projectId && !original))) {
           err(409, "parent_unavailable", "请先还原所属话题。");
         }
         if (cur.collaboration.members.some(id => (id !== "kulo" && !own(st.workspaceAgents, id))

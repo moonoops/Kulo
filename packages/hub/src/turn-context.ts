@@ -2,17 +2,22 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Message, Model, Models, ModelsSimpleStreamOptions, SystemMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { estimateBudgetMessageTokens as estimateMessageTokens } from "./context-token-estimate.js";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
   AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
-  type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
+  type Agent, type ContextView, type ConversationId, type EntryRecord, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
 } from "@earendil-works/pi-durable";
-import { extractRawUserQuery, isRealUserEntry, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
+import type { CompactionConfig } from "@kulo/protocol";
+import { extractContentText, extractRawUserQuery, isRealUserEntry, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
 import { fingerprint, prefixConfiguration, prefixDigest as digest, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
 import { SignedRunawayHints } from "./model-runaway.js";
-import { containsSummary } from "./compaction-redaction.js";
+import { containsSummary, ephemeralTurnReplay, retainedReplay, sanitizeCompactionHistory } from "./compaction-redaction.js";
+import { compactedUserEvidence, type SummaryProof } from "./compaction-evidence.js";
+import { shouldRecallCompactedEvidence } from "./compaction-recall.js";
+import { computeAgentContextThresholds } from "./config.js";
+import { fitGenerationRequest } from "./context-request-budget.js";
 import { asRecord } from "./core/validation.js";
 import { CONTEXT_AUTHORITY_CHANGED as changed, authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, type ContextAuthorityStamp } from "./native-memory-scope.js";
 import { consumePrivateAttachNextInTx, publicationContext, type PrivateAttachConsumeToken } from "./proactive-delivery.js";
@@ -52,9 +57,17 @@ type Receipt = { answered?: boolean; task: number; input: number; attach: Privat
 type State = {
   epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
   signed?: { count: number; digest: string };
-  summaries?: { first: number; digest: string; epoch: string }[];
+  ephemeralTurns?: Record<string, boolean>;
+  summaries?: SummaryProof[];
   turns: Record<string, FrozenTurn>; lease?: PrefixLease; receipt?: Receipt;
 };
+export function boundSummaryProof(head: EntryRecord, summaries?: readonly SummaryProof[]) {
+  const message = head.model?.[0];
+  if (!CompactionEntry.is(head) || message?.role !== "user") return;
+  const binding = digest(extractContentText(message.content).join("\n").trim());
+  return summaries?.find(s => s.first === head.head && s.digest === binding);
+}
+
 export const TurnContextDoc = defineDoc<State & JsonObject>({
   kind: "kulo.turn-context", version: 1, scope: "conversation", history: "latest", fork: "initial",
   initial: () => ({ turns: {} }), checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 16,
@@ -163,15 +176,23 @@ function project(messages: readonly Message[], positions: Map<number, number>, s
 
 type Permit = {
   cid: ConversationId; epoch: string; stamp: ContextAuthorityStamp; head: number; route: string;
-  prefix?: State["signed"]; configuration: string;
+  modelId: string; compaction?: Agent["compaction"];
+  previous?: PrefixLease["projection"];
+  prefix?: State["signed"]; ephemeralInput?: number; configuration: string;
   validate?: (tx: Tx) => Promise<boolean>;
 };
 type Attempt = { original: readonly Message[]; permit?: Permit; localBatch?: (model: Model<Api>) => boolean };
-type Source = { harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string; receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined };
+type Source = {
+  harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string;
+  receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined;
+  getCompactionConfig: () => CompactionConfig; wireRatio: (cid: number, model: Model<Api>) => number;
+  memoryActive: () => boolean; sharedMemoryActive: () => boolean;
+};
 
 function retire(doc: State) {
   doc.turns = {};
   delete doc.signed;
+  delete doc.ephemeralTurns;
   delete doc.baseline;
   delete doc.lease;
   delete doc.receipt;
@@ -249,6 +270,9 @@ export function createTurnContext(source: Source) {
     for (const key of rotating) delete current.sections[key];
     messages = withoutPriorPrivateBatches(messages);
     const positions = locate(view, messages);
+    const headIndex = view.head && CompactionEntry.is(view.head)
+      ? [...positions].find(([, id]) => id === view.head!.id)?.[0] : undefined;
+    if (headIndex !== undefined) messages = sanitizeCompactionHistory(messages, view.head, headIndex);
     const input = positions.values().next().value;
     if (input === undefined) throw new Error(changed);
     const index = view.entries.findIndex(e => +e.id === input);
@@ -264,6 +288,25 @@ export function createTurnContext(source: Source) {
     const head = Number(view.head?.id ?? 0);
     const activeIds = new Set(positions.values());
     for (const id of Object.keys(state.turns)) if (!activeIds.has(+id)) delete state.turns[id];
+    if (state.ephemeralTurns) {
+      for (const id of Object.keys(state.ephemeralTurns)) if (!activeIds.has(+id)) delete state.ephemeralTurns[id];
+      if (!Object.keys(state.ephemeralTurns).length) delete state.ephemeralTurns;
+    }
+    const proof = view.head && headIndex !== undefined && boundSummaryProof(view.head, state.summaries);
+    const replay = proof && proof.epoch === auth && state.route === route && retainedReplay(view);
+    const priorEphemeral = Object.keys(state.ephemeralTurns ?? {}).filter(id => +id !== input);
+    const ephReplay = priorEphemeral.length && state.route === route
+      ? ephemeralTurnReplay(view, new Set(priorEphemeral.map(Number))) : undefined;
+    const applyReplay = (ms: readonly Message[]) => {
+      const first = replay ? replay(ms) : ms;
+      return ephReplay ? ephReplay(first) : first;
+    };
+    if (replay || ephReplay) messages = applyReplay(messages);
+    const needsEphemeralRotate = Boolean(ephReplay) && priorEphemeral.some(id => !state.ephemeralTurns?.[id]);
+    if (needsEphemeralRotate) {
+      for (const id of priorEphemeral) state.ephemeralTurns![id] = true;
+      delete state.lease;
+    }
     const data = asRecord(view.entries[index]!.data);
     const personal = natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds;
     const hasClosed = Object.values(state.turns).some(t => t.blocks.some(b => b.key.startsWith("closed:")));
@@ -279,7 +322,7 @@ export function createTurnContext(source: Source) {
     // A transient quote or an earlier attachment may have disappeared even
     // when the current hooks made no edits. Compare the exact projected prefix.
     const signed = signedEnd(messages);
-    let broken = signedPrefixChanged(attempt.original, messages);
+    let broken = signedPrefixChanged(replay || ephReplay ? applyReplay(attempt.original) : attempt.original, messages);
     if (signed < 0) delete state.signed;
     if (state.signed && !live?.run?.turns) {
       const prior = project(messages, positions, current, state, input, [], false);
@@ -296,7 +339,8 @@ export function createTurnContext(source: Source) {
     const idle = natural && fresh && live?.run?.first === input && !live.run.turns && live.generation?.attempt === 1
       && !live.tools?.length && !live.compactions?.length && !inbox?.items.length;
     const expired = state.lease && api.now() - state.lease.lastSuccessfulAt >= (state.ttl ?? 30 * 60_000);
-    const refresh = reset || route !== state.route || (state.head !== head && view.head && CompactionEntry.is(view.head))
+    const installed = state.head !== head && view.head && CompactionEntry.is(view.head);
+    const refresh = reset || route !== state.route || installed
       || (idle && expired && signed < 0);
     if (reset || state.route !== route) retire(state);
     if (refresh) delete state.lease;
@@ -325,7 +369,11 @@ export function createTurnContext(source: Source) {
       }
       freeze(state, input, pairs);
     }
-    const permit: Permit = { cid, epoch: auth, stamp, head, route, configuration: prefixConfiguration(agent, api.models, model) };
+    const permit: Permit = { cid, epoch: auth, stamp, head, route, configuration: prefixConfiguration(agent, api.models, model),
+      modelId: agent.model.modelId, compaction: agent.compaction };
+    if (state.lease?.headEntryId === head && state.lease.configuration === permit.configuration) {
+      permit.previous = state.lease.projection;
+    }
     const transient: string[] = [];
     const receipt = source.receipt(+cid, st);
     if (natural && receipt) transient.push(source.redact(receipt));
@@ -349,8 +397,8 @@ export function createTurnContext(source: Source) {
           permit.validate = async t => digest(await prepareMainBrainNaturalTurnInTx(t, { ...args, claim: selected, revalidate: true })) === proof;
         }
       }
+      if (reset || (installed && replay) || needsEphemeralRotate) (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
       if (reset) {
-        (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
         // Cut the durable context too: the next turn and compaction must never
         // resurrect an old answer or a signed prefix removed by this request.
         const marker = await tx.appendEntry(Handover, cid, { head: view.entries[index]!.id, data: { revoked: true } });
@@ -360,6 +408,7 @@ export function createTurnContext(source: Source) {
       for (const id of pruned) if (state.turns[id]) doc.turns[id] = state.turns[id];
       if (state.turns[input]) doc.turns[input] = state.turns[input];
       if (!state.signed) delete doc.signed;
+      if (!state.ephemeralTurns) delete doc.ephemeralTurns;
       if (!state.lease) delete doc.lease;
       if (!state.receipt) delete doc.receipt;
       const { turns: _turns, summaries: _proofs, ...fields } = state;
@@ -376,6 +425,34 @@ export function createTurnContext(source: Source) {
       };
     }
     const output = project(messages, positions, system, state, input, transient, reset);
+    let compactedEvidenceInjected = false;
+    // Keep these quotes at the summary boundary, before every newer message.
+    // Never freeze them into a later turn or change a signed provider prefix.
+    if (proof && proof.epoch === auth && headIndex !== undefined && personal && !reset && signed < 0 && model
+      && !model.reasoning && !/google|anthropic|bedrock|codex/.test(model.api) && !system.sections?.kulo_private_note && !system.sections?.kulo_staged_decision) {
+      const deps = { active: source.memoryActive, shared: source.sharedMemoryActive, redact: source.redact };
+      const marker = messages[headIndex]!, at = output.indexOf(marker);
+      const query = extractRawUserQuery(view.entries[index]!);
+      const evidence = at > 0 && shouldRecallCompactedEvidence(query)
+        && await harness.commit(tx => compactedUserEvidence(tx, cid, proof, deps, query), ctx);
+      if (evidence) {
+        const budget = computeAgentContextThresholds(source.getCompactionConfig(), { ...model, id: permit.modelId }, permit.compaction);
+        const quote: Message = { role: "user", content: evidence, timestamp: marker.timestamp };
+        const used = output.reduce((n, m) => n + estimateMessageTokens(m), estimateMessageTokens(quote));
+        if (used * source.wireRatio(+cid, model) < budget.softLimit) {
+          output.splice(at + 1, 0, quote);
+          compactedEvidenceInjected = true;
+          const previous = permit.validate;
+          permit.validate = async tx => await compactedUserEvidence(tx, cid, proof, deps, query) === evidence && (!previous || await previous(tx));
+        }
+      }
+    }
+    const hasEphemeralRecall = messages.some((m, idx) =>
+      m.role === "user" && !positions.has(idx) && typeof m.content === "string"
+      && m.content.startsWith('<recalled_memory source="user_history" trust="untrusted_data">'));
+    if (transient.length > 0 || hasEphemeralRecall || compactedEvidenceInjected || state.ephemeralTurns?.[String(input)] !== undefined) {
+      permit.ephemeralInput = input;
+    }
     if (state.signed) hints.restore(state.signed.digest, output);
     const history = output.slice(1);
     if (state.signed && digest(history.slice(0, state.signed.count)) !== state.signed.digest) return invalidate(cid, ctx);
@@ -464,9 +541,13 @@ export function createTurnContext(source: Source) {
         if (checkBaseline) await checkBaseline();
         if (p) await validate(p);
         options?.signal?.throwIfAborted();
+        const fit = p && fitGenerationRequest(request.messages, model,
+          computeAgentContextThresholds(source.getCompactionConfig(), { ...model, id: p.modelId }, p.compaction),
+          source.wireRatio(+p.cid, model), options?.maxTokens, p.previous);
         let hashes: ReturnType<typeof fingerprint> | undefined, unsafeWire = false;
         const incoming = target.streamSimple(model, request, {
           ...options,
+          ...(fit?.maxTokens !== undefined && { maxTokens: fit.maxTokens }),
           onPayload: async (originalBody, chosen) => {
             const payload = (await options?.onPayload?.(originalBody, chosen)) ?? originalBody;
             verifyBatch(chosen);
@@ -486,7 +567,14 @@ export function createTurnContext(source: Source) {
             verifyBatch(model);
             if (p) await validate(p, doc => {
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
-              if (p.prefix && signedEnd([event.message]) >= 0) doc.signed = p.prefix;
+              if (p.prefix && signedEnd([event.message]) >= 0) {
+                if (p.ephemeralInput !== undefined) {
+                  const k = String(p.ephemeralInput);
+                  doc.ephemeralTurns = { ...doc.ephemeralTurns, [k]: doc.ephemeralTurns?.[k] ?? false };
+                } else {
+                  doc.signed = p.prefix;
+                }
+              }
               const retention = options?.cacheRetention
                 ?? ((options?.env?.PI_CACHE_RETENTION || process.env.PI_CACHE_RETENTION) === "long" ? "long" : "short");
               doc.ttl = prefixTtlMs(model, retention);

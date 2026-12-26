@@ -463,18 +463,6 @@ function extractSpanWindow(
   };
 }
 
-export function extractChangedDocWindow(file: string, prevBody: string | undefined, nextBody: string, maxChars: number): { excerpt: string; complete: boolean } {
-  if (maxChars <= 0) return { excerpt: "", complete: false };
-  if (nextBody.length <= maxChars) return { excerpt: nextBody, complete: true };
-  if (prevBody === undefined && file === "identity-agreement.md") {
-    const prio = prioritizeIdentityAgreementBody(nextBody, maxChars);
-    return { excerpt: prio, complete: prio === nextBody };
-  }
-  const { p, endNext } = diffSpanBounds(prevBody ?? "", nextBody);
-  const res = extractSpanWindow(nextBody, p, endNext, maxChars);
-  return { excerpt: res.excerpt, complete: res.complete };
-}
-
 function renderIdentityDocWithTracking(opts: {
   file: string; header: string; body: string; cap: number; reanchor: boolean;
   docDiff?: IdentityDocDiffInfo; cursorRange?: [number, number];

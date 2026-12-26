@@ -48,14 +48,14 @@ function decodeVal(v: string, msg = "Skill 来源参数编码无效。"): string
 export function parseSkillSource(input: string): SkillSourceSpec {
   const raw = readSafeText(input, 4096, () => invalid("Skill 来源无效。")).replace(/^git:/, "");
   if (raw.startsWith("project://")) {
-    const m = /^project:\/\/([^/?#]+)(\/[^?#]*)?$/.exec(raw) ?? invalid("项目 Skill 来源无效。");
-    const rel = decodeVal((m[2] ?? "").replace(/^\//, ""), "项目 Skill 来源无效。");
+    const m = /^project:\/\/([^/?#]+)(\/[^?#]*)?$/.exec(raw) ?? invalid("工作目录中的 Skill 来源无效。");
+    const rel = decodeVal((m[2] ?? "").replace(/^\//, ""), "工作目录中的 Skill 来源无效。");
     if (rel) {
       const std = /^(?:\.agents|\.pi)\/skills\/(.+)$/.exec(rel);
       sourcePath(std ? `skills/${std[1]}` : rel);
     }
     const u = new URL(raw);
-    if (!u.hostname || u.username || u.password || u.search || u.hash) invalid("项目 Skill 来源无效。");
+    if (!u.hostname || u.username || u.password || u.search || u.hash) invalid("工作目录中的 Skill 来源无效。");
     return { kind: "local", locator: u.toString(), input: u.toString() };
   }
   const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw);
@@ -355,7 +355,7 @@ export async function installSkillSource(
   try {
     let resolved = spec;
     if (spec.kind === "local" && spec.locator.startsWith("project://")) {
-      if (!opts.resolveLocalSource) throw fail(400, "skill_project_source_unavailable", "当前没有可用的项目 Skill 导入通道。");
+      if (!opts.resolveLocalSource) throw fail(400, "skill_project_source_unavailable", "当前无法从工作目录导入 Skill。");
       project = await opts.resolveLocalSource(spec.locator);
       resolved = { ...spec, input: project.directory };
     }

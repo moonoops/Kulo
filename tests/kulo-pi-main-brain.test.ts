@@ -134,7 +134,7 @@ describe("Pi Main Brain protocol, isolation, capability arbitration, and RPC dri
       kind: "pi",
       envId: "local",
       executable: "/usr/local/bin/pi",
-      version: "1.10.0",
+      version: "1.12.0",
       verifiedAt: Date.now(),
       updatedAt: Date.now(),
       capabilityHints: PI_CAPABILITY_HINTS,

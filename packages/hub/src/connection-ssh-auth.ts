@@ -230,7 +230,7 @@ export async function prepareSshAuthSession(options: PrepareSshAuthOptions): Pro
       || (options.reverseForward && validPort(options.reverseForward.remotePort) && validPort(options.reverseForward.hubPort)),
     "SSH 转发端口无效。",
   );
-  check(fs.existsSync(options.knownHostsPath) && !fs.lstatSync(options.knownHostsPath).isSymbolicLink(), "请先在「授权凭据」中确认服务器指纹。", "connection_host_untrusted", 409);
+  check(fs.existsSync(options.knownHostsPath) && !fs.lstatSync(options.knownHostsPath).isSymbolicLink(), "请先在「连接与凭据」中确认服务器指纹。", "connection_host_untrusted", 409);
   const knownHostsOption = sshConfigPath("SSH 已知主机路径", options.knownHostsPath);
   const control = fs.mkdtempSync(path.join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "kulo-connection-"));
   fs.chmodSync(control, 0o700);

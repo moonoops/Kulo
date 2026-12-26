@@ -77,7 +77,7 @@ export async function ensureLlamaRuntime(opts = {}) {
   if (!opts.force && existsSync(exePath) && existsSync(stampPath)) {
     try {
       const stamp = JSON.parse(await fs.readFile(stampPath, "utf8"));
-      if (stamp.tag === manifest.tag && stamp.sha256 === spec.sha256) {
+      if (stamp.tag === manifest.tag && stamp.target === targetKey && stamp.sha256 === spec.sha256) {
         return { destDir, exePath, tag: manifest.tag, cached: true };
       }
     } catch { /* re-provision */ }

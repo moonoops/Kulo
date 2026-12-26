@@ -19,7 +19,6 @@ import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketT
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
-import { extractAssistantText } from "./ticket-subagent-compat.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
 import { applyQuotaPauseInTx, isTicketClosed } from "./ticket-card-view.js";
 import { assertExternalRunMatch, evaluateInScopeWorkerPermission, isLegacyCodexQuestion } from "./ticket-dispatch.js";
@@ -54,7 +53,7 @@ const stripExp = (exp: NonNullable<NonNullable<P.TicketRecord["externalExecution
   const { runEpoch: _re, version: _ver, ...rest } = exp;
   return rest;
 };
-function blockedWorker(cur: P.TicketRecord, now: number, summary = "执行设备或项目访问权限已变更，请确认授权后重新派单。") {
+function blockedWorker(cur: P.TicketRecord, now: number, summary = "执行设备或目录访问权限已变更，请确认授权后重新派单。") {
   cur.latestReport = { state: "blocked", summary, question: summary, at: now };
   cur.waiting = { reason: "user", since: now, detail: summary };
   return runPhase({ phase: "deliver_report" });
@@ -167,9 +166,6 @@ export class ExternalTelemetryCache {
 
 const isHeartbeat = (ev: P.ExternalAgentRuntimeEvent) =>
   ev.type === "state" && /^(?:Thinking|Reasoning|Executing|Working|Running tool)\.\.\.$/.test(ev.text);
-
-export const extractFallbackAssistantText = (entries: readonly EntryRecord[]): string | undefined =>
-  extractAssistantText(entries, { reverse: true }) || undefined;
 
 export function collectSearchEvidence(entries: readonly EntryRecord[]) {
   const evidence = entries.flatMap((entry) => {
@@ -408,7 +404,7 @@ export async function startExternalWorkerRun(
   const consumedPrompt = input.promptOverride == null ? t.resumePrompt : undefined;
   const consumedAtts = [...(t.resumeAttachmentIds ?? [])];
   const followUp = input.promptOverride ?? t.resumePrompt;
-  const isResuming = Boolean(input.runEpoch > 1 && ext.memoryScope === memoryScope && ext.sessionScope === scope && ext.sessionId
+  const isResuming = Boolean(input.runEpoch > 1 && deps.connectionScopeCurrent?.(t) !== false && ext.memoryScope === memoryScope && ext.sessionScope === scope && ext.sessionId
     && (ext.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && ext.binding.capabilities?.resume !== false && P.isSupportedExternalAgentKind(ext.binding.kind) && followUp?.trim());
   const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
@@ -520,6 +516,14 @@ export async function startExternalWorkerRun(
   try {
     if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") return;
     if (!recalled && enabledMcpTools?.includes("kulo_tool_output_read")) await deps.outputBoundary?.(launched, "begin");
+    if (isResuming && deps.connectionScopeCurrent?.(launched) === false) {
+      await deps.outputBoundary?.(launched, "discard");
+      return commitLive(rt, ctx, launched, async cur => {
+        delete cur.externalExecution!.sessionId;
+        cur.latestReport = { state: "failed", summary: "连接授权已更改，未恢复原执行会话。", at: rt.now() };
+        return runPhase({ phase: "deliver_report" });
+      });
+    }
     const res = await reqExt(deps, launched, runReq, ctx);
     if (res.type === "run" && !matchesWorkerReceiptEpoch(launched, res.run)) return;
     const run = assertExternalRunMatch(res, runId, launched, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);

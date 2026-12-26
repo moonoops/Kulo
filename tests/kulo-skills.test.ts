@@ -337,12 +337,14 @@ describe("managed skills, presets & direct HTTP", () => {
 
     const andRt = rtOf({ executionDomain: "android", androidAvailable: true });
     const gates: Array<["chat" | "worker" | "settings", Rt, string, string]> = [
-      ["chat", rtOf({ mediaKinds: ["image"] }), "image-generation", ""],
-      ["worker", andRt, "android-automation", "android_screen"],
+      ["chat", rtOf({ mediaKinds: ["image"] }), "image-generation", "kulo_generate_image"],
+      ["worker", andRt, "android-automation", 'kulo_android(action="screen"'],
       ["settings", rtOf({ customizationEnabled: true }), "kulo-ui-customization", "HeroUI v3"],];
     for (const [aud, rt, id, txt] of gates) {
       expect(await cat(aud === "settings" ? "chat" : aud, rt)).toContain(id);
-      if (txt) expect(await rd(id, SK, aud, undefined, rt)).toContain(txt);
+      const body = await rd(id, SK, aud, undefined, rt);
+      expect(body).toContain(txt);
+      expect(body).not.toMatch(/\b(kulo_wait|kulo_media_export|android_screen|android_handoff)\b/);
     }
     for (const id of [IH, "diagram-design"]) await rejC(rd(id, SK, "worker", undefined, andRt), "skill_context_denied");
 

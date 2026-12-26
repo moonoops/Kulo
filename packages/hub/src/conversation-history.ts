@@ -20,7 +20,7 @@ import { parseUserEntryContent } from "./uploads.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 const LEGACY_POLICY = "device-invitation-redaction-v1";
-const INDEX_POLICY = "invitation-and-private-health-turns-v2";
+const INDEX_POLICY = "invitation-and-private-health-connection-turns-v3";
 const STOPS = kset("aborted error deferred");
 const HT = ME.HEALTH_PRIVATE_TOOL_NAMES;
 const SCHEMA_SQL = `
@@ -214,7 +214,7 @@ export class KuloConversationHistory {
     if (!ST.isOrchestratorConversation(cId(cid), st)) {
       const ss = await this.#h.snapshot(SD.SettingsAssistantDoc, x);
       if (!SD.isActiveSettingsConversation(cid, ss)) forb("只有主脑可以检索对话历史。");
-      if (req === "project") err(403, "history_project_required", "当前会话没有关联项目。");
+      if (req === "project") err(403, "history_project_required", "当前会话不支持按目录检索历史。");
       const v = ss?.conversations?.[k]?.view;
       const summary: P.TopicSummary = { id: SD.settingsTopicId(cid), conversationId: cid, title: v?.title || "设置对话", createdAt: v?.createdAt ?? 0, updatedAt: v?.updatedAt ?? 0 };
       return { ts: new Map<number, P.TopicSummary>([[cid, summary]]), mask: undefined, sig: digest([cid, req, null, [cid]]) };
@@ -226,10 +226,10 @@ export class KuloConversationHistory {
     const cur = tid ? own(st?.topics, tid) : undefined;
     if (!cur || cur.deletedAt != null || cur.conversationId !== cid) forb("当前会话不可用。");
     const ps = await this.#h.snapshot(KuloProjectsDoc, x);
-    if (cur.projectId && (!ps?.projects[cur.projectId] || ps.projects[cur.projectId]!.deletedAt != null)) forb("当前会话所属项目不可用。");
+    if (cur.projectId && (!ps?.projects[cur.projectId] || ps.projects[cur.projectId]!.deletedAt != null)) forb("当前会话的关联目录不可用。");
     const ts = new Map<number, P.TopicSummary>();
     if (req === "project") {
-      if (!cur.projectId) err(403, "history_project_required", "当前会话没有关联项目。");
+      if (!cur.projectId) err(403, "history_project_required", "当前会话不支持按目录检索历史。");
       for (const t of vals(st?.topics)) {
         // A shared directory does not grant an agent membership in another conversation.
         if (t.conversationId !== cid && (cur.collaboration || t.collaboration)) continue;
@@ -385,7 +385,7 @@ export class KuloConversationHistory {
     return this.#ser(async () => {
       const sc: HistoryScope = tid === me ? "conversation" : "project";
       const vw = await this.#scope(me, sc, x);
-      const t = vw.ts.get(tid) ?? forb("不能读取当前会话及所属项目以外的历史。");
+      const t = vw.ts.get(tid) ?? forb("不能读取当前会话授权范围以外的历史。");
       const cv = await this.#conv(tid, x);
       await this.#sync(tid, cv, x, vw.mask);
       const exists = this.#p("SELECT 1 FROM history_entries WHERE conversation_id=? AND entry_id=?").get(tid, eid);

@@ -81,7 +81,7 @@ export class StagedWorkspaceService {
   prepare(input: { taskId: string; projectId: string; sourceDir: string; directoryId?: string; grantRevision?: number; fresh?: boolean }): StagedWorkspacePrepareResult {
     const prior = this.#lookup(input.taskId);
     const grant = this.#reg.validate(input.projectId, input.sourceDir, input.grantRevision);
-    if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Project directory identity changed before staged workspace preparation");
+    if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Working directory identity changed before staged workspace preparation");
     if (!input.fresh && prior && !prior.appliedAt && !prior.discardedAt &&
         prior.projectId === input.projectId && prior.sourceDir === grant.workspaceDir && fs.existsSync(prior.stagedDir)) {
       this.#reg.validateScratch(prior.stagedDir);
@@ -108,7 +108,7 @@ export class StagedWorkspaceService {
     const r = this.#lookup(taskId);
     if (!r || r.projectId !== projectId || r.appliedAt || r.discardedAt) throw new Error("Staged workspace for this task is missing, applied, or discarded");
     const grant = this.#reg.validate(projectId, r.sourceDir, grantRevision);
-    if (grant.workspaceDir !== r.sourceDir) throw new Error("Project workspace binding changed; staged copy is stale");
+    if (grant.workspaceDir !== r.sourceDir) throw new Error("The working directory changed. The staged copy is stale.");
     this.#reg.validateScratch(r.stagedDir);
     if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available on disk");
     const stagedDir = canonicalExecutionPath(r.stagedDir);
@@ -132,7 +132,7 @@ export class StagedWorkspaceService {
     const r = this.#requireActive(input.taskId, input.projectId, true);
     if (r.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
     const grant = this.#reg.validate(input.projectId, r.sourceDir, input.grantRevision);
-    if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Project directory identity changed before staged merge");
+    if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Working directory identity changed before staged merge");
     if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available");
     const applied = applyStagedChanges({ sourceDir: r.sourceDir, stagedDir: r.stagedDir, baseline: r.baseline, paths: input.paths, allowConflicts: input.allowConflicts, expectedDigest: input.expectedDigest });
     if (applied.cleanedUp) r.appliedAt = Date.now();
@@ -143,7 +143,7 @@ export class StagedWorkspaceService {
   discard(taskId: string, projectId?: string): { discarded: boolean } {
     const r = this.#lookup(taskId);
     if (!r) return { discarded: false };
-    if (projectId && r.projectId !== projectId) throw new Error("Staged workspace belongs to another project");
+    if (projectId && r.projectId !== projectId) throw new Error("Staged workspace belongs to another directory grant");
     this.#markDiscarded(r);
     return { discarded: true };
   }
@@ -184,7 +184,7 @@ export function applyExternalWorkspace(
   if (s.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
   if ([...runs].some((i) => i.run.taskId === req.taskId && i.run.quiescent !== true)) throw new Error("Wait for run to finish");
   const g = reg.validate(req.projectId, s.sourceDir, req.grantRevision);
-  if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Project directory changed");
+  if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Working directory changed");
   if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
   const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts, expectedDigest: req.expectedDigest });
   if (res.cleanedUp) s.appliedAt = Date.now();

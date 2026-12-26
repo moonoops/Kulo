@@ -4,10 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
-import { BACKGROUND_CONTEXT as BG, withAbortSignal } from "@earendil-works/chord/context";
-import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
-import type { ConversationId, ToolExecutionApi } from "@earendil-works/pi-durable";
-import { createToolSearchTool } from "@earendil-works/pi-durable/tool-search";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { EnvManager } from "@kulo/env";
 import {
   ANDROID_ACTIONS, ANDROID_CATALOG_VERSION, ANDROID_INITIAL_ACTION_TOOLS,
@@ -27,10 +24,15 @@ import {
   parseAndroidNotificationDecision as parseDec,
 } from "../packages/hub/src/android-notifications.js";
 import { KuloStateDoc, ticketsShareWriteScope, toTicketCardView } from "../packages/hub/src/state.js";
-import { androidOperationId, createAndroidTools, foldAndroidScreenMessages, type AndroidToolScope } from "../packages/hub/src/tools-android.js";
+import { startExternalAgentMcp } from "../packages/env/src/loopback-mcp-server.js";
+import { createCapabilityKernel, type CapabilityCallContext } from "../packages/hub/src/capability-kernel.js";
+import { McpOutputTurn } from "../packages/hub/src/external-agent-tools.js";
+import { registerDataKey } from "../packages/hub/src/core/protected-sqlite.js";
+import { isValidExternalToolRequestMessage } from "../packages/env/src/external-agent-validation.js";
+import { callMcpJsonRpc } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import {
-  allToolResults, collectContextTools, createHubFixture, reportTurn,
+  createHubFixture,
   sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn, waitForTicketStatus,
 } from "./helpers/hub-harness.js";
 import {
@@ -43,7 +45,7 @@ import { registerCleanup, stubEnv, TINY_PNG, useTempDir, waitFor, writeFile } fr
 
 const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]);
 const SIG = () => new AbortController().signal;
-const [js, jp] = [JSON.stringify, JSON.parse];
+const js = JSON.stringify;
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
 const is = (a: unknown, b: unknown, msg?: string) => expect(a, msg).toBe(b);
@@ -54,14 +56,13 @@ const thr = (fn: () => unknown, m?: string | RegExp) => expect(fn).toThrow(m);
 const rej = (p: unknown, m?: string | RegExp) => expect(p).rejects.toThrow(m);
 const rejCode = (p: unknown, code: string) => expect(p).rejects.toMatchObject({ code });
 const oc = (o: object) => expect.objectContaining(o);
-const sc = (s: string) => expect.stringContaining(s);
 const calls = (m: { mock: { calls: unknown[][] } }) => m.mock.calls.length;
 const each = async <T>(xs: readonly T[], fn: (x: T) => Promise<unknown> | unknown) => {
   for (const x of xs) await fn(x);
 };
-const [COL, SCR, NR, PA, PB, PH, SI, AT, KR] = [
-  "android_collect", "android_screen", "notification_rules", "phone-a", "phone-b",
-  "phone", "system_info", "audio_transcribe", "kulo_report",
+const [SCR, NR, PA, PB, PH, SI, AT] = [
+  "android_screen", "notification_rules", "phone-a", "phone-b",
+  "phone", "system_info", "audio_transcribe",
 ];
 
 afterEach(() => vi.restoreAllMocks());
@@ -96,9 +97,6 @@ const notifRes = (v: NotifReq): NotifRes => {
   const { notification: _n, ruleText: _r, defaultRule: _d, ...id } = v;
   return { ...id, decisionId: androidNotificationDecisionId(v), decision: { action: "retain" } };
 };
-
-const searchOrCall = (tools: Set<string>, name: string, args: Record<string, unknown>) =>
-  tools.has(name) ? toolTurn(name, args) : toolTurn("tool_search", { query: name, limit: 1 });
 
 function makeWav() {
   const b = Buffer.alloc(46);
@@ -177,41 +175,13 @@ async function openAndroidHub(textOnly = false) {
   const upload = (name: string, mimeType: string, bytes: Buffer, ownerId = PA) =>
     f.hub.uploads.saveUpload({ name, mimeType, bytes, ownerId });
   const scopes = (id: string) => f.hub.uploads.getUpload(id)!.record.referenceScopes;
-  const convTools = async (id: number, hub = f.hub) =>
-    (await (await hub.harness.conversation(id as ConversationId, BG))!.agent(BG)).tools.map((t) => t.name);
   const setData = (d: unknown) => native.mockImplementation(async (_i, r) => okReceipt(r, d));
   const onWorker = (fn: (x: MockExternalRunHelpers) => Promise<void>) => { workerHandler = fn; };
   return {
     ...f, coder, phones, envs, native, cancel, fsCreate, fsRelease, initial, snap, done, dispatch, runT,
-    upload, scopes, convTools, setData, onWorker, installWorker, quiet: (v: boolean) => (quiescent = v),
+    upload, scopes, setData, onWorker, installWorker, quiet: (v: boolean) => (quiescent = v),
     actions: () => native.mock.calls.map(([, r]) => r.action),
   };
-}
-
-function mkToolFx(textOnly = false) {
-  let now = Date.now();
-  const scope: AndroidToolScope = {
-    ticketId: "T-1", conversationId: 7, runEpoch: 2, deviceIds: [PH],
-    readOnly: false, assertActive: vi.fn(async () => {}),
-  };
-  const memo = new Map<string, unknown>();
-  const execute = vi.fn(async (_i, r): Promise<AndroidResult> => okReceipt(r, { ok: true }));
-  const assets = vi.fn(async () => [{ type: "image" as const, mimeType: "image/jpeg", data: "img" }]);
-  const tools = createAndroidTools({ hubId: () => "hub-a", scope: async () => scope, execute, resolveAssets: assets });
-  const api = {
-    taskId: 20, callId: "c1", conversationId: 7, now: () => now,
-    memo: async (k: string, cand: unknown) => {
-      if (!memo.has(k)) memo.set(k, structuredClone(cand));
-      return structuredClone(memo.get(k));
-    },
-    agent: async () => ({ model: { provider: "t", modelId: "v" }, deferred: tools.filter((t) => t.deferred) }),
-    models: { getModel: () => ({ input: textOnly ? ["text"] : ["text", "image"] }) },
-  } as unknown as ToolExecutionApi;
-  const tool = (a: string) => tools.find((t) => t.name === `android_${a}`)!;
-  const exec = (a: string, args: Record<string, unknown> = {}, ctx = BG) => tool(a).execute(args, api, ctx);
-  const onceRec = (data?: unknown, patch?: Partial<AndroidResult>) =>
-    execute.mockImplementationOnce(async (_i, r) => okReceipt(r, data, patch));
-  return { scope, memo, execute, assets, tools, api, tool, exec, onceRec, advance: (ms: number) => (now += ms) };
 }
 
 function mkClassifier(output = '{"action":"retain"}', bg?: ReturnType<typeof vi.fn>) {
@@ -290,7 +260,7 @@ async function openEnvFx(grants: AndroidEnvStatus["grants"] = ["device"]) {
 }
 
 describe("Hub-hosted Android member tasks", () => {
-  it("discovers deferred tools, persists across reload, and skips computer fs", async () => {
+  it("discovers member tools, persists across reload, and skips computer fs", async () => {
     const f = await openAndroidHub();
     const card = await f.dispatch("and-1");
     const ticket = await f.done(card.id);
@@ -533,11 +503,27 @@ describe("Hub-hosted Android member tasks", () => {
     const staged = f.upload("shop.jpg", "image/jpeg", JPG);
     f.native.mockClear();
     f.setData({ screen: "s2", packageName: "com.shop", text: "home", attachment: staged, ephemeralObservation: true });
-    let stagedResult: unknown;
+    const results: unknown[] = [];
     f.onWorker(async (x) => {
-      stagedResult = await x.callHubTool(f.hub, "kulo_android", {
-        action: "screen", image: true, marks: false, stage_for_user: true,
+      const handle = f.hub._rt.externalRuntime.createToolHandler();
+      const mcp = await startExternalAgentMcp({
+        runId: x.run.id, taskId: x.run.taskId, runEpoch: x.run.runEpoch, cwd: f.dir, allowSubagents: false,
+        enabledTools: x.req.enabledMcpTools, androidAvailable: x.req.androidAvailable,
+        handler: (inv) => handle({ ...inv, envId: x.req.binding.envId }),
       });
+      const rpc = async (id: number, method: string, args?: Record<string, unknown>) => {
+        const { body } = await callMcpJsonRpc(mcp.server.url, mcp.server.headers[0]!.value, {
+          jsonrpc: "2.0", id, method, params: args && { name: "kulo_android", arguments: args },
+        });
+        return body.result as { isError?: boolean; content: Array<{ text: string }> };
+      };
+      try {
+        const args = { action: "screen", stage_for_user: true };
+        for (const id of [1, 1]) results.push(JSON.parse((await rpc(id, "tools/call", args)).content[0]!.text));
+        results.push((await rpc(1, "tools/call", { action: "screen", marks: false, image: true })).isError);
+        await rpc(0, "initialize");
+        results.push((await rpc(1, "tools/call", { action: "screen" })).isError);
+      } finally { await mcp.close(); }
       await x.callHubTool(f.hub, "kulo_task_report", { state: "ready", summary: "done" });
       x.finish("completed");
     });
@@ -546,7 +532,12 @@ describe("Hub-hosted Android member tasks", () => {
       envId: PA, executionDomain: "android", originToolTaskId: 1, inlineWaitMs: 10_000,
     });
     const doneT = await f.done(out.ticket.id);
-    mo(stagedResult, { stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
+    mo(results[0], { stagedAssets: [{ id: staged.id, name: "shop.jpg", mimeType: "image/jpeg" }] });
+    eq(results, [results[0], results[0], true, undefined]);
+    const requests = f.native.mock.calls.map(([, req]) => req);
+    len(requests, 3);
+    eq(requests[1], requests[0]);
+    expect(requests[2]!.operationId).not.toBe(requests[0]!.operationId);
     eq((await f.snap())?.workerArtifacts?.[doneT.id], [oc({ id: staged.id })]);
     const sent = f.native.mock.calls[0]![1].args;
     eq(["stage_for_user" in sent, sent], [false, { image: true, marks: false }]);
@@ -555,123 +546,117 @@ describe("Hub-hosted Android member tasks", () => {
   });
 });
 
-describe("native Android model tools (v3) & notification classifier", () => {
-  it("exposes Catalog v3 schemas, deferred discovery, memoized deadlines, and guards", async () => {
-    const f = mkToolFx();
-    eq([f.tools.length, f.tools.filter((t) => !t.deferred).map((t) => t.name)], [66, INIT]);
-    CAT.forEach((def) => {
-      const t = f.tools.find((i) => i.name === def.name)!;
-      mo(t.parameters, { additionalProperties: false, properties: def.parameters.properties });
-      is(t.replay, def.mutating ? "unsafe" : "safe");
-    });
-    const search = createToolSearchTool();
-    await each([
-      "tap_xy", "collect", "handoff", "gesture", "sensor", "bluetooth", "nfc", AT,
-      "browser_open", "compute_run", "virtual_screen", NR, "notification_channels", "notify",
-    ], async (a) => {
-      is(f.tool(a).deferred, true);
-      eq((await search.execute({ query: `android_${a}`, limit: 1 }, f.api, BG)).control?.addTools, [`android_${a}`]);
-    });
-    expect(f.execute).not.toHaveBeenCalled();
-    await f.exec(SI);
+describe("kulo_android replay and scope", () => {
+  function fixture() {
+    const execute = vi.fn(async (_d: string, r: AndroidRequest) => okReceipt(r, { ok: true }));
+    const resolveAssets = vi.fn(async () => ({ stagedAssets: [] }));
+    const assertActive = vi.fn(async () => {});
+    const kernel = createCapabilityKernel({ android: { hubId: () => "hub-a", execute, resolveAssets, assertActive } });
+    const scope: CapabilityCallContext = {
+      ticketId: "T-1", workerConversationId: 7, runEpoch: 2, envId: "local", runId: "r1", callId: "c1",
+      androidDeviceIds: [PH], androidCalls: new Map(),
+    };
+    const call = (action: string, args = {}) => kernel.android(scope, { action, args_json: js(args) });
+    return { scope, kernel, execute, resolveAssets, assertActive, call };
+  }
+
+  it("checks replay scope, arguments, original deadline, concurrency and independent operations", async () => {
+    const f = fixture();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    await Promise.all([f.call(SI), f.call(SI)]);
+    expect(f.execute).toHaveBeenCalledOnce();
     const first = f.execute.mock.calls[0]![1];
-    f.advance(1_000);
-    await f.exec(SI);
-    eq([f.execute.mock.calls[1]![1], first.operationId], [first, androidOperationId(f.scope, f.api, SI, PH)]);
     mo(first, { hubId: "hub-a", deviceId: PH, ticketId: "T-1", conversationId: 7, runEpoch: 2, action: SI });
-    await rej(f.exec(SI, { sections: ["battery"] }), "意图已改变");
-    await rej(f.exec(SI, { device_id: "other" }), "获准");
-    f.advance(120_000);
-    await rej(f.exec(SI), "原始期限");
-    const g = mkToolFx();
-    g.scope.deviceIds = [PH, "phone-2"];
-    await rej(g.exec(SI), "多目标");
-    g.scope.deviceIds = [PH];
-    g.scope.readOnly = true;
+    clock.mockReturnValue(now + 1000);
+    await f.call(SI);
+    eq(f.execute.mock.calls[1]![1], first);
+    await rejCode(f.call(SI, { sections: ["battery"] }), "android_intent_changed");
+    await rejCode(f.call("screen"), "android_intent_changed");
+    f.scope.androidDeviceIds = [PH, PB];
+    await rejCode(f.kernel.android(f.scope, { action: SI, device_id: PB }), "android_intent_changed");
+    f.scope.androidDeviceIds = [PH];
+    clock.mockReturnValue(first.deadline);
+    await rejCode(f.call(SI), "android_intent_expired");
+    for (const patch of [{ callId: "c2" }, { callId: "c1", runEpoch: 3 }, { runId: "r2" }, { callId: undefined }, { callId: undefined }]) {
+      Object.assign(f.scope, patch);
+      await f.call(SI);
+    }
+    is(new Set(f.execute.mock.calls.map(([, req]) => req.operationId)).size, 6);
+  });
+
+  it("rechecks device grants, read-only rules, resources, expiry and abort signals", async () => {
+    const f = fixture();
+    f.scope.androidDeviceIds = [PH, PB];
+    await rej(f.call(SI), "多设备");
+    await rejCode(f.kernel.android(f.scope, { action: SI, device_id: PA }), "android_grant_denied");
+    f.scope.androidDeviceIds = [PH];
+    f.scope.readOnly = true;
     await each([
-      ["tap", { screen: "s1", id: 2 }, "只读"], [SI, { shell: "whoami" }, "参数无效"],
+      ["tap", { screen: "s1", id: 2 }, "只读"], [SI, { shell: "x" }, "参数无效"],
       [NR, { operation: "configure", enabled: true }, "只读"], ["nfc", { operation: "format" }, "只读"],
       ["process_memory", { operation: "open", mode: "read_write", packageName: "io.k.f" }, "只读"],
       [NR, { operation: "apply", decision: { action: "clear" } }, "参数无效"],
-    ] as const, ([act, args, err]) => rej(g.exec(act, args), err));
-    noc(g.tools.map((t) => t.name), "android_notification_apply");
-    g.scope.readOnly = false;
-    await each([{ audioRef: { id: "att_1" } }, { filePath: "/data/a.wav" }], (args) => rej(g.exec(AT, args), "资源归属"));
-    vi.mocked(g.scope.assertActive).mockRejectedValueOnce(new Error("stale epoch"));
-    await rej(g.exec(SI), "stale epoch");
-    const ac = new AbortController();
-    ac.abort();
-    await rej(g.exec(SI, {}, withAbortSignal(ac.signal, BG)));
-    expect(g.execute).not.toHaveBeenCalled();
+    ] as const, ([act, args, err]) => rej(f.call(act, args), err));
+    f.scope.readOnly = false;
+    await each([{ audioRef: { id: "att_1" } }, { filePath: "/data/a.wav" }], args => rej(f.call(AT, args), "资源归属"));
+    f.assertActive.mockRejectedValueOnce(new Error("stale epoch"));
+    await rej(f.call(SI), "stale epoch");
+    f.scope.signal = AbortSignal.abort();
+    await rej(f.call(SI));
+    expect(f.execute).not.toHaveBeenCalled();
     await each([
       [NR, { operation: "archive", limit: 20 }], ["nfc", { operation: "status" }],
       ["process_memory", { operation: "open", mode: "read_only", packageName: "io.k.f" }],
     ] as const, async ([act, args]) => {
-      const r = mkToolFx();
-      r.scope.readOnly = true;
-      await r.exec(act, args);
-      expect(r.execute).toHaveBeenCalledOnce();
+      const g = fixture();
+      g.scope.readOnly = true;
+      await g.call(act, args);
+      expect(g.execute).toHaveBeenCalledOnce();
     });
   });
 
-  it("handles text-only models, ownership, receipts, unknown status, truncation, and folding", async () => {
-    const expAssets = (fx: ReturnType<typeof mkToolFx>, first: object, second: unknown = oc({ status: "completed" })) =>
-      expect(fx.assets).toHaveBeenCalledWith(oc(first), second);
-    const t = mkToolFx(true);
-    await rej(t.exec("screen", { image: true }), "不支持图片");
-    eq([calls(t.execute), t.memo.size, (await t.exec("screen")).isError, calls(t.execute)], [0, 0, undefined, 1]);
-    const comp = mkToolFx(true);
-    const compRes = await comp.exec("compute_artifact", { jobId: "j1", name: "p.json" });
-    expAssets(comp, { supportsImages: false, deviceId: PH }, expect.anything());
-    is(compRes.output?.some((p) => p.type === "image"), false);
-    const staged = mkToolFx(true);
-    const stagedAssets = [{ id: "att-1", name: "s.jpg", mimeType: "image/jpeg" }];
-    staged.assets.mockResolvedValueOnce({ images: [], stagedAssets } as never);
-    const stagedRes = await staged.exec("screen", { stage_for_user: true });
-    const sentArgs = staged.execute.mock.calls[0]![1].args;
-    const stTxt = stagedRes.output?.find((p) => p.type === "text" && p.text.includes('"stagedForUser":true'));
-    expAssets(staged, { stageForUser: true, supportsImages: false });
-    eq(["stage_for_user" in sentArgs, sentArgs, stTxt?.type === "text" ? jp(stTxt.text) : null],
-      [false, { image: true, marks: false }, { stagedForUser: true, stagedAssets }]);
-    const multi = mkToolFx();
-    multi.scope.deviceIds = [PH, "phone-2"];
-    mo((await multi.exec("screen", { device_id: "phone-2", image: true })).output?.[1], { type: "image", mimeType: "image/jpeg" });
-    expAssets(multi, { deviceId: "phone-2", deviceIds: [PH, "phone-2"] });
-    const bad = mkToolFx();
-    bad.onceRec(undefined, { ticketId: "wrong" });
-    await rej(bad.exec(SI), "回执");
-    expect(bad.assets).not.toHaveBeenCalled();
-    const unk = mkToolFx();
-    unk.onceRec(undefined, { status: "unknown", error: { code: "outcome_unknown", message: "retry" } });
-    const unkRes = await unk.exec(SI);
-    eq([unkRes.isError, calls(unk.assets), unkRes.output?.[0]], [true, 0, oc({ type: "text", text: sc('"status":"unknown"') })]);
-    const stopped = mkToolFx();
-    stopped.assets.mockImplementationOnce(async () => {
-      vi.mocked(stopped.scope.assertActive).mockRejectedValueOnce(new Error("task stopped"));
-      return [];
+  it("rejects foreign receipts, uncertain writes and stale delivery, archives long text with a scoped read handle", async () => {
+    const bad = fixture();
+    bad.execute.mockImplementationOnce(async (_d, r) => okReceipt(r, {}, { ticketId: "other" }));
+    await rejCode(bad.call(SI), "android_receipt_mismatch");
+    expect(bad.resolveAssets).not.toHaveBeenCalled();
+    const unk = fixture();
+    unk.execute.mockImplementationOnce(async (_d, r) => okReceipt(r, {}, { status: "unknown", error: { code: "outcome_unknown", message: "verify" } }));
+    const tap = () => unk.call("tap", { screen: "s1", id: 2 });
+    mo(await tap(), { status: "unknown" });
+    await rejCode(tap(), "android_outcome_unknown");
+    expect(unk.execute).toHaveBeenCalledOnce();
+    expect(unk.resolveAssets).not.toHaveBeenCalled();
+    const stopped = fixture();
+    stopped.execute.mockImplementationOnce(async (_d, r) => {
+      stopped.assertActive.mockRejectedValueOnce(new Error("task stopped"));
+      return okReceipt(r);
     });
-    await rej(stopped.exec("screen", { image: true }), "task stopped");
-    const trunc = mkToolFx();
-    const meta = { screen: "s9", packageName: "com.shop", foregroundVerified: true, possibleSecureScreen: true, attachment: { id: "att-keep", name: "a.jpg" } };
-    trunc.onceRec({ ...meta, text: "A".repeat(70_000) });
-    const truncOut = await trunc.exec("screen");
-    mo(jp(truncOut.output?.[0]?.type === "text" ? truncOut.output[0].text : ""), { truncated: true, data: meta });
-    const longBody = "X".repeat(300);
-    const mkScreen = (id: string, img: boolean) => ({
-      role: "toolResult", toolCallId: `c_${id}`, toolName: SCR, isError: false, timestamp: Date.now(),
-      content: [
-        { type: "text", text: js({ status: "completed", data: { screen: id, packageName: "a.b", text: longBody } }) },
-        ...(img ? [{ type: "image", mimeType: "image/jpeg", data: "B64" }] : []),
-      ],
-    }) as unknown as Message;
-    const msgs = [mkScreen("s1", true), mkScreen("s2", true), mkScreen("s3", true), mkScreen("s4", false)];
-    const folded = foldAndroidScreenMessages(msgs)!;
-    const cOf = (m: Message) => (m as unknown as { content: Array<{ type: string; text?: string }> }).content;
-    [0, 1].forEach((i) => eq([cOf(folded[i]!).some((b) => b.type === "image"), cOf(folded[i]!)[0]?.text], [false, sc(`[folded screen s${i + 1}`)]));
-    eq([cOf(folded[2]!).some((b) => b.type === "image"), cOf(msgs[0]!).some((b) => b.type === "image"), cOf(folded[2]!)[0]?.text, cOf(folded[3]!)[0]?.text],
-      [true, true, sc(longBody), sc(longBody)]);
+    await rej(stopped.call("screen"), "task stopped");
+    expect(stopped.resolveAssets).not.toHaveBeenCalled();
+    const long = fixture();
+    long.execute.mockImplementationOnce(async (_d, r) => okReceipt(r, { screen: "s9", text: "A".repeat(70_000) }));
+    const dir = useTempDir("kulo-and-archive-");
+    registerCleanup(registerDataKey(dir, Buffer.alloc(32, 13)));
+    const output = new McpOutputTurn(dir, "run", {
+      conversationId: 7, ticketId: "T-1", runEpoch: 2, clearEpoch: 0, authorityStamp: "test", nodeId: "node",
+    }, async () => true, s => s, 1);
+    try {
+      const archived = await output.invoke({ name: "kulo_android", callId: "c1", args: { action: "screen" } }, () => long.call("screen"));
+      mo(archived, { truncated: true, read_with: "kulo_tool_output_read", head: expect.stringContaining('"screen":"s9"') });
+      mo(await output.read({ tool_call_id: "c1" }), { status: "ok" });
+    } finally { output.discard(); }
   });
 
+  it("accepts legacy Env messages, rejects malformed call identities", () => {
+    const msg = { requestId: "a".repeat(32), runId: "r1", taskId: "T-1", runEpoch: 1, cwd: "/", allowSubagents: false, name: "kulo_android", args: { action: SI } };
+    eq([undefined, "a".repeat(64), "a\ninvalid", "a".repeat(257), 42].map(callId => isValidExternalToolRequestMessage({ ...msg, callId })),
+      [true, true, false, false, false]);
+  });
+});
+
+describe("Android notification classifier", () => {
   it("validates notification contracts, OTP protection, no model fallback, and aborts", async () => {
     const [RET, CLR] = ['{"action":"retain"}', '{"action":"clear","advertisement":true}'];
     const sample = notifReq();

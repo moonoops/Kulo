@@ -162,7 +162,7 @@ export function resolveOrchestratorTargetEnv(i: {
   let envId: string;
   if (i.projectDeviceId) {
     if (i.explicitTarget && i.explicitTarget !== i.projectDeviceId) {
-      return err("target_device_conflict", "所选设备与当前项目绑定设备不同，请确认目标设备或使用 kulo_dispatch。");
+      return err("target_device_conflict", "所选设备与当前目录所在设备不同，请确认目标设备或使用 kulo_dispatch。");
     }
     envId = i.projectDeviceId;
   } else if (i.explicitTarget) envId = i.explicitTarget;
@@ -256,7 +256,7 @@ export function resolveHostActionTargetEnv(i: {
   let routed = false;
   if (i.requestedEnvId?.trim()) envId = i.requestedEnvId.trim();
   else if (i.projectDeviceId) {
-    if (single && single !== i.projectDeviceId) return { ok: false, message: "消息中指定的设备与当前项目绑定设备不同，请显式传入 env_id。" };
+    if (single && single !== i.projectDeviceId) return { ok: false, message: "消息中指定的设备与当前目录所在设备不同，请显式传入 env_id。" };
     envId = i.projectDeviceId;
   } else if (i.messageTargetDeviceId || i.topicTargetDeviceId) envId = i.messageTargetDeviceId || i.topicTargetDeviceId;
   else if (single && !hasExplicitSenderReference(i.currentText)) envId = single;

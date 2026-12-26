@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import type { MemoryHistoryOptions } from "@kulo/protocol";
+import type { MemoryHistoryOptions, TopicSummary } from "@kulo/protocol";
 import { AppModal, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
@@ -8,7 +8,7 @@ import { Note, actionBtn, checkItem, is409 } from "./settings-shared-utils";
 
 const path = "/api/builtin-memory/history";
 
-export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
+export function MemoryHistoryRow({ disabled, topics: currentTopics }: { disabled: boolean; topics?: readonly TopicSummary[] }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("all");
@@ -24,9 +24,14 @@ export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
   const topics = data?.topics ?? [];
   const selected = draft ?? new Set(topics.filter(s => s.included).map(s => s.topicId));
   const dirty = topics.some(s => s.included !== selected.has(s.topicId));
-  const projects = new Map(topics.filter(s => s.projectId).map(s => [s.projectId!, s.projectName!]));
+  // The current tree supplies parent titles only. The history response owns eligibility and directory scope.
+  const tree = new Map(open ? currentTopics?.filter(x => !x.deletedAt).map(x => [x.id, x]) : []);
+  const folders = new Map<string, string>();
+  for (const { projectId, projectName } of topics) {
+    if (projectId) folders.set(projectId, projectName ? t("目录 " + projectName, "Folder " + projectName) : t("已授权目录", "Authorized folder"));
+  }
   const visible = topics.filter(s => filter === "all" || (filter === "personal" && !s.projectId)
-    || (filter === "archived" && s.archived) || (!!s.projectId && filter === "project-" + s.projectId));
+    || (filter === "archived" && s.archived) || (s.projectId && filter === "folder-" + s.projectId));
   const mark = (ids: string[], on: boolean) => {
     const next = new Set(selected);
     for (const id of ids) if (on) next.add(id); else next.delete(id);
@@ -119,14 +124,17 @@ export function MemoryHistoryRow({ disabled }: { disabled: boolean }) {
                     { value: "all", label: t("全部", "All") },
                     { value: "personal", label: t("个人话题", "Personal") },
                     { value: "archived", label: archived },
-                    ...Array.from(projects, ([id, label]) => ({ value: "project-" + id, label })),
-                  ]} description={t("项目对话仅在该项目内使用。", "Project chats stay in their project.")} />
+                    ...Array.from(folders, ([id, label]) => ({ value: "folder-" + id, label })),
+                  ]} description={t("检索时仍会检查原对话的访问权限。", "Search still checks access to each conversation.")} />
                 {!visible.length ? <Note>{t("没有符合条件的对话", "No matching chats")}</Note>
                   : <>
                     {checkItem({ isSelected: allVisible, isDisabled: locked, onChange: on => mark(visible.map(s => s.topicId), on),
                       children: filter === "all" ? t("全选", "Select all") : t("全选筛选结果", "Select all shown") })}
                     {visible.map(s => {
-                      const label = [s.title, s.projectName, s.archived && archived].filter(Boolean).join(" · ");
+                      const parentId = tree.get(s.topicId)?.collaboration?.parentId;
+                      const parent = parentId && tree.get(parentId)?.title;
+                      const label = [parent ? parent + " › " + s.title : s.title, s.projectId && folders.get(s.projectId),
+                        s.archived && archived].filter(Boolean).join(" · ");
                       return checkItem({
                         key: s.topicId, ariaLabel: label, isSelected: selected.has(s.topicId), isDisabled: locked,
                         onChange: on => mark([s.topicId], on), children: <span className="min-w-0 break-words">{label}</span>,

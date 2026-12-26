@@ -298,9 +298,6 @@ export async function settleQuietHoursMatchedWatchRulesInTx(
   return out;
 }
 
-export const bumpProactivePreferencesRevisionInTx = async (tx: Tx, snapshotText?: string): Promise<number> =>
-  bumpProactivePreferencesRevisionInDoc(await tx.doc(WorkContinuityDoc), snapshotText);
-
 async function resolveCurrentUserTurnEntry(harness: Harness, cid: number, explicitEntryId: number | undefined, ctx: Context): Promise<EntryRecord> {
   const conv = await harness.conversation(cid as ConversationId, ctx).catch(() => undefined);
   const page = conv ? await conv.entries({ order: "descending" }, 40, undefined, ctx).catch(() => undefined) : undefined;
@@ -376,8 +373,6 @@ export async function commitProactivePreferencesOperationInTx(
   }
   return { rev, receipt: clone(receipt), deduplicated: false };
 }
-
-export const recordProactivePreferencesCommandInTx = commitProactivePreferencesOperationInTx;
 
 export const reconcileProactivePreferencesPendingRecord = async (harness: Harness, pending: ProactivePreferencesPendingRecord & { content: string }, ctx: Context = BG): Promise<number> => {
   const opDigest = pending.opDigest ?? computeProactivePreferencesOpDigest(pending.operation === "rollback" ? "rollback" : "write", {
@@ -737,8 +732,6 @@ export async function drainDeferredQuietHoursObligationsInTx(
   const defaultQuietNow = qh?.allowWatchRules !== true && evaluateEffectiveQuietWindow({ nowMs: input.now, quietHours: qh, timezone: qh?.timezone }).quiet;
   return { stillQuiet: (deferredByQuiet || defaultQuietNow) && !drained.length && !cancelledIds.length, drained, cancelledIds };
 }
-
-export const resumeDeferredProactiveDeliveriesInTx = drainDeferredQuietHoursObligationsInTx;
 
 export async function scheduleCheckBackInTx(tx: Tx, input: ScheduleCheckBackInput): Promise<CheckBackRecord> {
   const [cont, st, asst, handoff] = await Promise.all([

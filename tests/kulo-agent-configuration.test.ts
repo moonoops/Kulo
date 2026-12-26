@@ -14,9 +14,9 @@ import { compile, obj } from "@earendil-works/pi-schema";
 import { EnvManager } from "@kulo/env";
 import type { ExternalAgentToolHandler } from "../packages/env/src/external-agents.js";
 import {
-  ANDROID_TOOL_CATALOG, inspectSensitiveText, redactSensitiveText,
+  ANDROID_ACTIONS, ANDROID_TOOL_CATALOG, inspectSensitiveText, redactSensitiveText,
   EXTERNAL_AGENT_CODEX_CHAT_CAPABILITY, EXTERNAL_AGENT_EXACT_MODEL_CAPABILITY,
-  type AgentTaskKind, type AndroidEnvStatus, type ExternalAgentDetection,
+  type AgentConfigurationDraft, type AgentTaskKind, type AndroidEnvStatus, type ExternalAgentDetection,
   type ExternalAgentKind, type ExternalAgentQuickConnectResult, type ExternalAgentRequest,
   type ExternalAgentResponse, type ExternalAgentRun, type ExternalAgentScanResult,
   type KuloSettingsView, type RolePreset, type SettingsAssistantContext, type TicketRecord,
@@ -39,7 +39,8 @@ import {
   extractSafeHostname, finalizeToolActionMeta as finMeta, normalizeToolActionName,
   resolveSettingsPreloadedTools, resolveSurfaceTools, type ToolSurfaceRuntimeState,
 } from "../packages/hub/src/tool-surface.js";
-import { createAndroidTools } from "../packages/hub/src/tools-android.js";
+import { sha256Json } from "../packages/hub/src/provider-connections.js";
+import { EXTERNAL_AGENT_MCP_TOOLS, MAIN_BRAIN_MCP_TOOLS, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { createWebFetchTool } from "../packages/hub/src/web-fetch-tool.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
@@ -120,56 +121,29 @@ async function cfgFixture() {
     detRes(i.operation === "detect" ? i.kind : i.operation === "probe" ? i.binding.kind : CX, { executable: "/usr/local/bin/codex", version: "1.0.0" }),
   );
   const verifyRoundtrip = vi.fn<NonNullable<AgentConfigurationOptions["verifyRoundtrip"]>>(async () => ({ sessionId: "s1", version: "1.0.0" }));
-  const mut = async (key: string, rev: number, field: "commits" | "removals", rec: unknown, fn: () => void, err: string) => {
-    await harness.commit(async (tx) => {
-      const map = ((await tx.doc(AgentConfigurationDoc))[field] ??= {});
-      if (map[key]) {
-        return;
-      }
-      if (st.settings.blocks.roles.revision !== rev) {
-        throw new Error("stale roles");
-      }
-      fn();
-      st.settings.blocks.roles.revision += 1;
-      map[key] = rec as never;
-    }, BG);
-    if (st.failAfter) {
-      st.failAfter = false;
-      throw new Error(err);
-    }
-    return clone(st.settings);
-  };
   const options: AgentConfigurationOptions = {
     harness, settings: () => st.settings, envs: () => [env], projects: listProjects, request, verifyRoundtrip,
-    saveRole: vi.fn((i) => mut(i.operationKey, i.expectedRevision, "commits", i.commit, () => {
-      st.settings.blocks.roles.value[i.role.id] = clone(i.role);
-      st.committed += 1;
-    }, "apply failed")),
-    removeRole: vi.fn((i) => mut(i.operationKey, i.expectedRevision, "removals", i.commit, () => {
-      delete st.settings.blocks.roles.value[i.agentId];
-    }, "remove apply failed")),
-    assertContext: async () => {
-      if (!st.active) {
-        throw new Error("inactive page");
-      }
+    saveClient: async ({ operationKey, expectedRevision, commit, client }) => {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(AgentConfigurationDoc);
+        doc.clientCommits ??= {};
+        if (doc.clientCommits[operationKey]) return;
+        if (st.settings.blocks.roles.revision !== expectedRevision) throw new Error("stale roles");
+        st.settings.externalClients = { ...st.settings.externalClients, [client.id]: clone(client) };
+        st.settings.blocks.roles.revision += 1;
+        st.committed += 1;
+        doc.clientCommits[operationKey] = clone(commit);
+      }, BG);
+      if (st.failAfter) { st.failAfter = false; throw new Error("apply failed"); }
+      return clone(st.settings);
     },
+    assertContext: async () => { if (!st.active) throw new Error("inactive page"); },
     redact: (v) => v.split(SECRET).join("[hidden]"),
   };
-  const service = new KuloAgentConfiguration(options);
-  type DraftRef = { clientId: string; revision: number };
-  const prepare = (kind: ExternalAgentKind = CX, clientId = "win-a", agentId?: string) => service.prepare({ clientId, agentId, kind, envId: "local" });
-  const probe = (d: DraftRef) => service.probe(d.clientId, d.revision);
-  return {
-    harness, st, roles: st.settings.blocks.roles.value, options, service, env, projects, listProjects, request, verifyRoundtrip,
-    prepare, probe,
-    detect: (d: DraftRef) => service.detect(d.clientId, d.revision),
-    probed: async (kind: ExternalAgentKind = CX, clientId = "win-a") => probe(await prepare(kind, clientId)),
-    upd: (d: DraftRef, patch: unknown) => service.updateDraft({ clientId: d.clientId, expectedRevision: d.revision, patch: patch as never }),
-    save: (d: DraftRef, commandId: string) => service.save({ clientId: d.clientId, expectedRevision: d.revision, commandId }),
-    verify: (d: DraftRef, commandId: string, runTest = true) =>
-      service.verify({ clientId: d.clientId, expectedRevision: d.revision, commandId, runTest: runTest as true }),
-    fresh: () => new KuloAgentConfiguration(options),
-  };
+  const fresh = () => new KuloAgentConfiguration(options);
+  const service = fresh();
+  const base = { clientId: "win-a", kind: CX, envId: "local", commandId: "connect", runTest: true };
+  return { harness, st, service, env, projects, listProjects, request, verifyRoundtrip, fresh, base };
 }
 
 async function hubFixture(opts: {
@@ -306,129 +280,154 @@ async function hubFixture(opts: {
 }
 
 describe("agent configuration & direct HTTP", () => {
-  it("manages drafts, defaults, metadata/policy & validation", async () => {
-    const f = await cfgFixture();
-    const { service: s, roles, upd, save, verify } = f;
-    let d = await f.prepare();
-    mo(d, { label: "Codex", allowSubagents: false, binding: { kind: CX, envId: "local" } });
-    eq([d.modelId, d.thinkingLevel, d.dispatchPolicy, (await s.workspace("win-b")).draft], [undefined, undefined, undefined, undefined]);
-    mo(await f.fresh().workspace("win-a"), { draft: d, projects: f.projects });
-    await rej(f.prepare(CC), { code: "agent_draft_exists" });
-
-    d = await f.probe(d);
-    is(d.verification?.level, "protocol");
-    d = await upd(d, { modelId: '["deepseek","native"]', allowSubagents: true });
-    eq([d.modelId, d.verification, d.detection], ['["deepseek","native"]', undefined, undefined]);
-    await rej(s.updateDraft({ clientId: d.clientId, expectedRevision: d.revision - 1, patch: { label: "s" } }), { code: "agent_configuration_conflict" });
-
-    await runSeq([
-      ...[null, false, "high --unsafe", "../high", "high\nother", "a".repeat(65)].map((thinkingLevel): [unknown, object] => [{ thinkingLevel }, { status: 400 }]),
-      ...[null, [], { defaultFor: ["unsupported"] }, { defaultFor: ["coding"], hidden: "x" }].map((dispatchPolicy): [unknown, object] => [{ dispatchPolicy }, { status: 400 }]),
-      [{ apiKey: SECRET }, { code: "invalid_agent_configuration_field" }],
-      [{ prompt: `cred ${SECRET}` }, { code: "agent_configuration_contains_secret" }],
-      [{ executable: "codex --bad" }, { code: "invalid_agent_executable" }],
-      [{ allowSubagents: "yes" }, { code: "invalid_agent_configuration" }],
-      [pol(["coding"], ["missing"]), { code: "agent_default_project_not_found" }],
-      [pol(["coding"], ["project-remote"]), { code: "agent_default_project_device_mismatch" }],
-    ], ([patch, m]) => rej(upd(d, patch), m));
-    noJs(await f.harness.snapshot(AgentConfigurationDoc, BG), SECRET);
-
-    d = await upd(d, { modelId: "", thinkingLevel: " auto " });
-    const sDef = await save(await f.probe(d), "def-save");
-    const rDef = roles[sDef.agentId]!;
-    no(Object.hasOwn(rDef, "modelId"), Object.hasOwn(rDef, "thinkingLevel"), sDef.enabled);
-
-    let d2 = await f.probe(await upd(await f.prepare(CX, "wt"), { thinkingLevel: "native.high:2" }));
-    await rej(verify(d2, "no-c", false), { code: "agent_test_consent_required" });
-    const vIn = { clientId: d2.clientId, expectedRevision: d2.revision, commandId: "t-once", runTest: true as const };
-    d2 = await s.verify(vIn);
-    eq([await s.verify(vIn), f.verifyRoundtrip.mock.calls[0]?.[0].thinkingLevel], [d2, "native.high:2"]);
-    expect(f.verifyRoundtrip.mock.calls[0]?.[1]).toMatch(/^KULO_AGENT_VERIFY_[a-f0-9]{24}$/);
-
-    const verBefore = clone(d2.verification);
-    d2 = await upd(d2, { whenToUse: "proj", prompt: "inspect", readOnly: true, allowSubagents: true, ...pol(["coding", "review"], [PL]) });
-    eq(d2.verification, verBefore);
-    const sIn = { clientId: d2.clientId, expectedRevision: d2.revision, commandId: "save-once" };
-    const saved = await s.save(sIn);
-    eq([await s.save(sIn), roles[saved.agentId]?.thinkingLevel], [saved, "native.high:2"]);
-    ok(saved.enabled);
-
-    let d3 = await f.prepare(CX, "wt", saved.agentId);
-    eq([d3.thinkingLevel, d3.dispatchPolicy?.projectIds], ["native.high:2", [PL]]);
-    d3 = await upd(await f.detect(d3), { label: "Reviewer", dispatchPolicy: { projectIds: [] } });
-    eq(d3.dispatchPolicy, { defaultFor: ["coding", "review"] });
-    const edited = await save(await upd(d3, { dispatchPolicy: { defaultFor: [] } }), "clear-pol");
-    ok(edited.enabled);
-    eq([roles[saved.agentId]?.dispatchPolicy, f.verifyRoundtrip.mock.calls.length], [undefined, 1]);
-
-    const d4 = await upd(await f.prepare(CX, "wt", saved.agentId), { thinkingLevel: "auto" });
-    eq([d4.thinkingLevel, d4.verification], [undefined, undefined]);
+  it("keeps legacy presets and drafts read-only and replays matching v1 receipts without another write or probe", async () => {
+    const { service: s, st, base, harness, projects, request, verifyRoundtrip, fresh } = await cfgFixture();
+    const { clientId, envId, kind } = base;
+    const role = cx({ external: { kind, envId }, ...pol(["coding"], [PL]) });
+    st.settings.blocks.roles.value[role.id] = role;
+    const draft: AgentConfigurationDraft = {
+      id: "archived", revision: 2, clientId, settingsRevision: 1, binding: { kind, envId }, label: "Codex",
+      prompt: "existing", whenToUse: "old", readOnly: true, allowSubagents: false, updatedAt: 42,
+      detection: { kind, installed: true, authenticated: true, version: "1", models: [], capabilities: CAPS, accountRef: "a".repeat(64) },
+    };
+    const save = { clientId, expectedRevision: draft.revision, commandId: "saved" };
+    const remove = { ...save, agentId: role.id, commandId: "removed" };
+    const verify = { ...save, runTest: true as const, commandId: "verified" };
+    const key = (op: string, cmd: string) => op + ":" + sha256Json([clientId, cmd]);
+    const saved = { agentId: role.id, enabled: true, settings: clone(st.settings) };
+    const removed = { agentId: role.id, removed: true as const, settings: clone(st.settings) };
+    const priorClient = { id: "codex:local", kind, envId, models: [], updatedAt: 1 };
+    saved.settings.externalClients = { [priorClient.id]: priorClient };
+    const historicalSave = clone(saved);
+    historicalSave.settings.externalClients![priorClient.id]!.accountRef = draft.detection!.accountRef;
+    await harness.commit(async tx => {
+      const doc = await tx.doc(AgentConfigurationDoc);
+      doc.drafts[clientId] = draft;
+      doc.receipts[key("save", save.commandId)] = { fingerprint: sha256Json(save), state: "complete", result: historicalSave };
+      doc.receipts[key("remove", remove.commandId)] = { fingerprint: sha256Json(remove), state: "complete", result: removed };
+      doc.receipts[key("verify", verify.commandId)] = { fingerprint: sha256Json(verify), state: "complete", result: draft };
+      doc.commits.legacy = { fingerprint: "save", clientId, expectedRevision: 1, draftId: draft.id, draftRevision: 2, role };
+      doc.removals.legacy = { fingerprint: "remove", clientId, agentId: role.id, expectedRevision: 1 };
+    }, BG);
+    const snapshot = async () => clone(await harness.snapshot(AgentConfigurationDoc, BG));
+    const before = await snapshot();
+    const workspace = await fresh().workspace(clientId);
+    mo(workspace, { draft: { id: draft.id, prompt: draft.prompt }, projects, agents: [{ id: role.id, dispatchPolicy: role.dispatchPolicy }] });
+    noJs(workspace, "accountRef");
+    is((await s.workspace("win-b")).draft, undefined);
+    eq(await s.save(save), saved);
+    eq(await s.remove(remove), removed);
+    const replay = await s.verify(verify);
+    is(replay.id, draft.id);
+    noJs(replay, "accountRef");
+    await rej(s.save({ ...save, expectedRevision: 3 }), { code: "agent_configuration_command_conflict" });
+    await rej(s.verify({ ...verify, runTest: false as never }), { code: "agent_test_consent_required" });
+    const retired = { status: 409, code: "agent_preset_retired" };
+    await rej(s.prepare({ clientId, envId, kind }), retired);
+    await rej(s.updateDraft({ clientId, expectedRevision: 2, patch: { label: "changed" } }), retired);
+    await rej(s.detect(clientId, 2), retired);
+    await rej(s.probe(clientId, 2), retired);
+    await rej(s.authenticate(clientId), retired);
+    await rej(s.verify({ ...verify, commandId: "new" }), retired);
+    await rej(s.save({ ...save, commandId: "new" }), retired);
+    await rej(s.remove({ ...remove, commandId: "new" }), retired);
+    await rej(s.discard(clientId, 2), retired);
+    eq(await snapshot(), before);
+    st.active = false;
+    await rej(s.save(save), "inactive page");
+    st.active = true;
+    st.settings.blocks.roles.revision += 1;
+    await rej(s.save(save), { code: "agent_settings_changed" });
+    eq([request.mock.calls.length, verifyRoundtrip.mock.calls.length, st.committed], [0, 0, 0]);
+    await s.quickConnect(base);
+    const after = await snapshot();
+    mo(after, { drafts: before!.drafts, commits: before!.commits, removals: before!.removals, receipts: before!.receipts });
+    eq(st.settings.blocks.roles.value, { [role.id]: role });
   });
 
-  it("enforces conflicts, recovery, adapters, manuals, page authority & HTTP", async () => {
-    const f = await cfgFixture();
-    f.roles["ext-dis"] = extRole("ext-dis", CC, { enabled: false, external: { kind: CC, envId: "local" }, ...pol(["coding"]) });
-    let d = await f.probed();
-    await rej(f.upd(d, pol(["coding"])), { status: 409 });
-    d = await f.upd(d, pol(["coding"], [PL]));
-    f.projects.splice(0, 1);
-    await rej(f.save(d, "del-proj"), { code: "agent_default_project_not_found" });
-    f.projects.push({ id: PL, name: "Local", envId: "local" });
+  it("validates client connection inputs and uses a transient verification draft without activating an old preset", async () => {
+    const { service: s, base, request, verifyRoundtrip, st, harness, fresh } = await cfgFixture();
+    await runSeq([
+      ...[null, false, "high --unsafe", "../high", "high\nother", "a".repeat(65)].map((thinkingLevel): [unknown, object] => [{ thinkingLevel }, { status: 400 }]),
+      ...[null, []].map((dispatchPolicy): [unknown, object] => [{ dispatchPolicy }, { status: 400 }]),
+      [{ apiKey: SECRET }, { code: "invalid_agent_configuration_field" }],
+      [{ prompt: 'cred ' + SECRET }, { code: "agent_configuration_contains_secret" }],
+      [{ executable: "codex --bad" }, { code: "invalid_agent_executable" }],
+      [{ allowSubagents: "yes" }, { code: "invalid_agent_configuration" }],
+      [{ runTest: "yes" }, { code: "invalid_agent_configuration" }],
+    ], ([patch, m]) => rej(s.quickConnect({ ...base, ...patch as Rec }), m));
+    expect(request).not.toHaveBeenCalled();
+    const disabled = await s.quickConnect({ ...base, commandId: "no-test", runTest: false });
+    mo(disabled, { enabled: false, verificationLevel: "protocol" });
+    expect(verifyRoundtrip).not.toHaveBeenCalled();
+    const req = { ...base, thinkingLevel: "native.high:2", modelId: '["deepseek","native"]', prompt: "inspect", allowSubagents: true };
+    const active = await s.quickConnect(req);
+    mo(active, { enabled: true, verificationLevel: "roundtrip" });
+    eq(await fresh().quickConnect(req), active);
+    mo(verifyRoundtrip.mock.calls[0]?.[0], { label: "Codex", prompt: "inspect", thinkingLevel: req.thinkingLevel, modelId: req.modelId, allowSubagents: true });
+    expect(verifyRoundtrip.mock.calls[0]?.[1]).toMatch(/^KULO_AGENT_VERIFY_[a-f0-9]{24}$/);
+    await rej(s.quickConnect({ ...req, modelId: "changed" }), { code: "agent_configuration_command_conflict" });
+    eq([verifyRoundtrip.mock.calls.length, st.committed, st.settings.blocks.roles.value], [1, 2, {}]);
+    const doc = await harness.snapshot(AgentConfigurationDoc, BG);
+    eq(doc?.drafts, {});
+    noJs(doc, SECRET);
+    await s.quickConnect({ ...base, commandId: "default", thinkingLevel: " auto " });
+    const defaults = verifyRoundtrip.mock.calls.at(-1)![0];
+    eq([defaults.modelId, defaults.thinkingLevel, defaults.allowSubagents], [undefined, undefined, false]);
+  });
 
-    f.listProjects.mockClear();
+  it("recovers committed client connections after a lost response, never resends an uncertain test", async () => {
+    const { service: s, base, request, verifyRoundtrip, st, fresh, harness } = await cfgFixture();
+    const pending = { ...base, commandId: "pending" };
+    await harness.commit(async tx => {
+      const key = "quickConnect:" + sha256Json([pending.clientId, pending.commandId]);
+      (await tx.doc(AgentConfigurationDoc)).receipts[key] = { fingerprint: sha256Json(pending), state: "pending" };
+    }, BG);
+    await rej(s.quickConnect(pending), { code: "agent_test_unconfirmed" });
+    verifyRoundtrip.mockRejectedValueOnce(new Error("conn lost"));
+    const unknown = { ...base, commandId: "ambig" };
+    await rej(s.quickConnect(unknown), "conn lost");
+    await rej(fresh().quickConnect(unknown), { code: "agent_test_unconfirmed" });
+    st.failAfter = true;
+    await rej(s.quickConnect(base), "apply failed");
+    await rej(fresh().quickConnect({ ...base, label: "changed" }), { code: "agent_configuration_command_conflict" });
+    const restored = await fresh().quickConnect(base);
+    mo(restored, { enabled: true, verificationLevel: "roundtrip" });
+    eq(await fresh().quickConnect(base), restored);
+    eq([st.committed, request.mock.calls.length, verifyRoundtrip.mock.calls.length], [1, 2, 2]);
+    st.settings.blocks.roles.revision += 1;
+    await rej(s.quickConnect(base), { code: "agent_settings_changed" });
+  });
+
+  it("enforces connection conflicts, adapters, manuals, page authority & HTTP", async () => {
+    const f = await cfgFixture();
+    const { service: s, base } = f;
     const waitP = Promise.withResolvers<typeof f.projects>();
     f.listProjects.mockImplementationOnce(() => waitP.promise);
-    const pUpd = f.upd(d, pol(["research"], [PL]));
+    const pending = s.workspace(base.clientId);
     await waitFor(() => f.listProjects.mock.calls.length === 1);
     f.st.active = false;
     waitP.resolve(f.projects);
-    await rej(pUpd, "inactive page");
+    await rej(pending, "inactive page");
     f.st.active = true;
-
-    await runSeq(["dots", "muse", "grok-bot"] as const, async (kind) =>
-      rej(f.probe(await f.prepare(kind, `w-${kind}`)), { code: kind === "grok-bot" ? "agent_experimental_opt_in" : "agent_adapter_reserved" }),
+    await runSeq(["dots", "muse", "grok-bot"] as const, kind =>
+      rej(s.quickConnect({ ...base, kind }), { code: kind === "grok-bot" ? "agent_experimental_opt_in" : "agent_adapter_reserved" }),
     );
-    let dg = await f.prepare("grok-bot", "w-grok");
+    const grok = { ...base, commandId: "grok", kind: "grok-bot" as const, experimental: true, cdpUrl: "http://127.0.0.1:9333", agentRef: "kulo-bot" };
     await runSeq([
       "http://remote.example:9333", "http://127.0.0.1:9333?m=1", "http://localhost:9333",
       "ws://127.0.0.1:9333", "https://127.0.0.1:9333", "http://127.0.0.1:9333/p",
-    ], (cdpUrl) => rej(f.upd(dg, { cdpUrl }), { code: "invalid_agent_debug_endpoint" }));
-    dg = await f.probe(await f.upd(dg, { experimental: true, cdpUrl: "http://127.0.0.1:9333", agentRef: "kulo-bot" }));
-    await rej(f.verify(dg, "g-test"), { code: "agent_roundtrip_unsupported" });
-    const sg = await f.save(dg, "g-save");
+    ], (cdpUrl) => rej(s.quickConnect({ ...grok, cdpUrl }), { code: "invalid_agent_debug_endpoint" }));
+    await rej(s.quickConnect(grok), { code: "agent_roundtrip_unsupported" });
+    const sg = await s.quickConnect({ ...grok, runTest: false });
     no(sg.enabled);
-    ok(f.roles[sg.agentId]?.external?.experimental);
-    f.roles[sg.agentId]!.external!.verifiedAt = 1;
-    is((await f.prepare("grok-bot", "w-grok", sg.agentId)).binding.verifiedAt, undefined);
-
-    const d0 = await f.prepare(CX, "w-rec");
-    await rej(f.save(d0, "unverified"), { code: "agent_connection_not_verified" });
-    f.request.mockImplementationOnce(async () => ((f.st.active = false), detRes(CX, { executable: "/usr/local/bin/codex", version: "1.0.0" })));
-    await rej(f.probe(d0), "inactive page");
+    const gClient = sg.settings.externalClients?.[sg.clientId];
+    eq([gClient?.experimental, gClient?.verifiedAt], [true, undefined]);
+    f.request.mockImplementationOnce(async () => ((f.st.active = false), detRes(CX)));
+    await rej(s.quickConnect(base), "inactive page");
     f.st.active = true;
-
-    const dp = await f.probe(d0);
-    f.verifyRoundtrip.mockRejectedValueOnce(new Error("conn lost"));
-    await rej(f.verify(dp, "ambig"), "conn lost");
-    await rej(f.fresh().verify({ clientId: dp.clientId, expectedRevision: dp.revision, commandId: "ambig", runTest: true }), { code: "agent_test_unconfirmed" });
-
-    const prevCommitted = f.st.committed;
-    f.st.failAfter = true;
-    await rej(f.save(dp, "rec-save"), "apply failed");
-    const resSave = await f.fresh().save({ clientId: dp.clientId, expectedRevision: dp.revision, commandId: "rec-save" });
-    is(f.st.committed, prevCommitted + 1);
-
-    f.st.failAfter = true;
-    const rmIn = { clientId: dp.clientId, agentId: resSave.agentId, expectedRevision: f.st.settings.blocks.roles.revision, commandId: "rm-1" };
-    await rej(f.service.remove(rmIn), "remove apply failed");
-    const resumed = f.fresh();
-    ok((await resumed.remove(rmIn)).removed, (await resumed.remove(rmIn)).removed);
-
-    const ds = await f.probed(CX, "w-stale");
-    f.st.settings.blocks.roles.revision += 1;
-    await rej(f.save(ds, "stale-set"), { code: "agent_settings_changed" });
     f.env.online = false;
-    await rej(f.detect(ds), { code: "agent_device_offline" });
+    await rej(s.quickConnect(base), { code: "agent_device_offline" });
 
     await runSeq([
       [undefined, "Connect a model source on an authorized computer"],
@@ -758,7 +757,7 @@ const ORCH_BENCH = parseBench("kulo_", `
 给运行中的工单分配授权连接权限=connection_grant
 读取身份协议和协作关系身份文档=identity_read
 提交一份新的人设身份协议修改提案=identity_propose
-记住我的沟通偏好，更新协作关系=relationship_update
+读取当前的工作协作关系文档=identity_read
 把侧边栏猫咪头像表情切成开心状态=expression
 生成设备配对码邀请另一台电脑接入互联=device_invite
 查看后台工单的实时运行进度和子任务详情=inspect
@@ -768,34 +767,6 @@ const ORCH_BENCH = parseBench("kulo_", `
 把工作区里的报告文件作为附件发送发布到聊天=publish_asset
 打开浏览器访问动态渲染网页获取快照=browser
 忘掉之前保存过的旧个人记忆=memory_forget
-`);
-
-const AND_BENCH = parseBench("android_", `
-翻页滚动自动采集收集手机长列表里的多页内容=collect
-在后台虚拟屏幕创建管理虚拟屏运行手机应用不打扰主屏=virtual_screen
-查询手机里某个安装软件应用的包名版本和详细信息=app_info
-查看手机通知栏里的最新消息提醒=notifications_query
-查询手机日历里的今天会议日程安排=calendar_query
-在手机通讯录里查找联系人的电话号码=contacts_query
-查看手机短信和通话记录以及剪贴板=device_data
-获取手机当前的 GPS 定位经纬度位置=location
-扫描附近的 WiFi 无线网络热点=wifi
-蓝牙扫描并连接蓝牙耳机设备=bluetooth
-在手机屏幕上执行双指缩放或多点手势滑动操作=gesture
-按精确像素坐标点击手机屏幕上的指定坐标位置=tap_xy
-遇到验证码或密码登录页面请求人工接管操作手机=handoff
-向手机推送发送一条本地通知消息提醒=notify
-调节手机媒体音量和屏幕亮度勿扰模式=settings_set|settings_get
-浏览列出手机授权文件夹里的文件列表=file_list|file_grants
-把手机里的照片文档导出提取出来=file_export
-用手机浏览器打开指定网址网页=browser_open
-开启手机麦克风开始录音=audio_start
-把录音音频语音转文字听写出来=audio_transcribe
-统计今天手机屏幕使用时间和应用前台时长=usage_query
-查看手机电池耗电排行情况=battery_usage
-测试手机网络 ping 和 DNS 延迟连通性=network_probe
-打开手机手电筒快捷开关=device_shortcut
-用手机红外遥控器控制空调电视=infrared
 `);
 
 describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
@@ -827,7 +798,12 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
     hasNone(sNames("computer-worker", { readOnly: true, ttsEnabled: true }), ["kulo_media_export", "kulo_synthesize_speech", "kulo_ui_show", "kulo_inspect_asset"]);
     const subT = sNames("computer-subagent", { readOnly: false, allowSubagents: true });
     hasNone(subT, ["kulo_report", "kulo_wait", "kulo_subagent"]);
-    ok(subT.includes("kulo_media_export"));
+    for (const audience of ["computer-worker", "computer-subagent"] as const) {
+      for (const readOnly of [false, true]) {
+        const names = sNames(audience, { ...allOn, readOnly });
+        no(names.includes("kulo_media_export"), names.includes("kulo_wait"));
+      }
+    }
 
     const baseGrants = ["device", "observe", "control", "apps"];
     const hr = Object.keys(ANDROID_HIGH_RISK_PERMISSIONS);
@@ -948,7 +924,23 @@ describe("Declarative Tool Surface, WebFetch SSRF Guard & Live Sync", () => {
 });
 
 describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", () => {
-  it("achieves >=90% Top-3 bilingual recall across Orchestrator and Android pools", async () => {
+  it("advertises every Android action on the main and delegated MCP tools", () => {
+    const actions = ANDROID_TOOL_CATALOG.map(({ action }) => action);
+    eq([...actions].sort(), [...ANDROID_ACTIONS].sort());
+    for (const pool of [EXTERNAL_AGENT_MCP_TOOLS, MAIN_BRAIN_MCP_TOOLS]) {
+      const tools = pool.filter(t => t.name === "kulo_android");
+      is(tools.length, 1);
+      const schema = tools[0]!.inputSchema;
+      has(schema.required, "action");
+      eq([...(schema.properties?.action?.enum ?? [])].sort(), ["list_devices", ...actions].sort());
+      eq(schema.properties?.args_json?.type, "string");
+    }
+    for (const action of ["list_devices", ...actions]) ok(validateMainBrainToolArguments("kulo_android", { action, args_json: "{}" }));
+    no(validateMainBrainToolArguments("kulo_android", { action: "android_screen" }),
+      validateMainBrainToolArguments("kulo_android", { action: "screen", args_json: "[]" }));
+  });
+
+  it("achieves >=90% Top-3 bilingual recall in the Orchestrator and dispatches Android to a member", async () => {
     const disc = buildPhilosophyPrompt("Kulo").split("\n").find((l) => l.includes("Tool Discovery"));
     ok(Boolean(disc) && disc!.length <= 400 && /tool_search[\s\S]*<= 3|<= 3[\s\S]*tool_search/.test(disc!));
 
@@ -1009,12 +1001,6 @@ describe("Tool Search Bilingual Recall, Event Injection & Compaction Pruning", (
     vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => [...oList(), phone]);
     vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === "phone-recall" ? phone : oGet(id)));
 
-    const androidPool = createAndroidTools({
-      hubId: () => hub.hubId,
-      scope: async () => ({ ticketId: "T-AND", conversationId: 1, runEpoch: 1, deviceIds: ["phone-recall"], readOnly: false, assertActive: async () => {} }),
-      execute: async () => ({ version: 1, controlId: "c1", ticketId: "T-AND", runEpoch: 1, quiescent: true }),
-    }).filter((t) => t.deferred);
-    await score("and", androidPool as typeof orchPool, AND_BENCH);
     const tk = await hub.dispatchTicket({
       commandId: "and-pool", title: "A", goal: "g", scope: "s", memberId: member.id, envId: "phone-recall", executionDomain: "android",
     });

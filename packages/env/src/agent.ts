@@ -14,6 +14,7 @@ import {
   notifyHubRegistration, probePublicEndpoint, type AgentHubRegistrationCallbacks,
   type AgentRegistrationOptions, type AgentTransportSelector, type AgentTransportTarget,
 } from "./agent-transport.js";
+import { invokeDeviceConnector } from "./connectors/device-connectors.js";
 import type { ComputerUseService } from "./computer-use.js";
 import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
 import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
@@ -52,7 +53,7 @@ export class KuloEnvAgent {
   readonly #m = new WsStreamMux<AgentStreamMeta>();
   readonly #cl = new Map<number, Promise<boolean>>();
   readonly #extTools = new PendingRpcChannel<unknown, ExternalAgentToolPayload>();
-  readonly #t = { computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap(), inference: new AbortableTaskMap() };
+  readonly #t = { connector: new AbortableTaskMap(), computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap(), inference: new AbortableTaskMap() };
   readonly #w: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   readonly #s = {
     ws: null as WebSocket | null, life: undefined as AbortController | undefined, hubId: undefined as string | undefined,
@@ -152,6 +153,7 @@ export class KuloEnvAgent {
     const { ws: prev, reg: wasReg } = this.#s;
     Object.assign(this.#s, { ws: null, reg: false, connOn: false, ...(resetTrust ? { trustMode: LEGACY_MODE } : {}) });
     this.#lv.clear();
+    this.#v.notificationSensor?.configure({ driverId: "macos-notifications", enabled: false, mutedApps: [] });
     if (abortLife) this.#s.life?.abort();
     return { prev, wasReg };
   }
@@ -317,15 +319,15 @@ export class KuloEnvAgent {
         });
       case "hub.connector_config": return void (this.#s.connOn && P.isConnectorSourceConfig(msg.config) && svc.notificationSensor?.configure(msg.config));
       case "hub.connector_ack": return void (this.#s.connOn && msg.ack && svc.notificationSensor?.handleAck(msg.ack));
-      case "hub.connector_call":
-        if (!this.#s.connOn || typeof msg.requestId !== "string" || !P.isConnectorCallRequest(msg.request)) return;
-        return void svc.sparkConnector.invoke(msg.request).then(
-          (result) => ws === this.#s.ws && sendWsJson(ws, { type: "env.connector_call_result", requestId: msg.requestId, result }),
-          (e: unknown) => ws === this.#s.ws && sendWsJson(ws, {
-            type: "env.connector_call_result", requestId: msg.requestId,
-            result: { ok: false, code: "internal_error", error: errMsg(e, "连接器执行失败") },
-          }),
-        );
+      case "hub.connector_cancel": return void this.#t.connector.abort(msg.requestId, ws);
+      case "hub.connector_call": {
+        const { requestId, request } = msg, tasks = this.#t.connector;
+        if (!this.#s.connOn || typeof requestId !== "string" || requestId.length > 160 || tasks.has(requestId) || !P.isConnectorCallRequest(request)) return;
+        const ctrl = tasks.start(requestId, ws, undefined);
+        return void invokeDeviceConnector(svc, request, ctrl.signal).then((result) => {
+          if (!ctrl.signal.aborted && this.#isLive(ws)) this.#send(ws, { type: "env.connector_call_result", requestId, result });
+        }).finally(() => tasks.release(requestId, ctrl));
+      }
       case "hub.cluster_topology":
         if (!this.#s.reg || !P.isClusterTopology(msg.topology)) return;
         this.#o.onClusterTopology?.(msg.topology);
@@ -475,7 +477,10 @@ export class KuloEnvAgent {
     return this.#extTools.open({
       envId: this.#o.envId, ws, meta: scope, timeoutMs, limit: 32,
       limitError: "External task tool request limit reached", timeoutError: "Hub task tool request timed out; inspect task state before retrying",
-      dispatch: (e) => this.#send(ws, { type: "env.external_agent_tool_request", requestId: e.id, ...mainScopeMeta(scope), runId, taskId, runEpoch, cwd, allowSubagents, name, args }),
+      dispatch: (e) => this.#send(ws, {
+        type: "env.external_agent_tool_request", requestId: e.id, ...mainScopeMeta(scope), runId, taskId, runEpoch, cwd, allowSubagents, name, args,
+        ...(name === "kulo_android" && scope.callId && { callId: scope.callId }),
+      }),
     });
   }
   #stopStream(streamId: number, notifyClosed = false): Promise<boolean> {

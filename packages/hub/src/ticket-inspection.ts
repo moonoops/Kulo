@@ -58,7 +58,7 @@ export async function collectReviewPackAssets(options: {
     "", "## Upstream Report Summary", t.latestReport?.summary ?? "(No report summary)",
     ...(t.latestReport?.deliverable ? ["", "## Upstream Deliverable Preview", t.latestReport.deliverable.slice(0, 4000)] : []),
     ...(staged ? [
-      "", `## Staged Changes (${appliedAt ? "already merged into project" : "unmerged isolated snapshot"})`,
+      "", `## Staged Changes (${appliedAt ? "already merged into the original directory" : "unmerged isolated snapshot"})`,
       `- Added (${staged.added.length}): ${staged.added.slice(0, 40).join(", ") || "(none)"}`,
       `- Modified (${staged.modified.length}): ${staged.modified.slice(0, 40).join(", ") || "(none)"}`,
       `- Deleted (${staged.deleted.length}): ${staged.deleted.slice(0, 40).join(", ") || "(none)"}`,
@@ -74,7 +74,7 @@ export async function collectReviewPackAssets(options: {
   const assets: ReviewAsset[] = [{ name: "summary.md", mimeType: "text/markdown", bytes: Buffer.from(clean(lines.join("\n")), "utf8") }];
   let totalBytes = assets[0]!.bytes.length, hasFullPatch = false;
   let snapshotNote = appliedAt
-    ? "Upstream changes are already merged into the live project directory."
+    ? "Upstream changes are already merged into the original directory."
     : "No active unmerged staged clone available; review is based on persisted report and diff summary.";
   if (!appliedAt && S.getActiveStagedCwd(t) && inspectStagedDiff && changedPaths.length) {
     const chunks: string[] = [];
@@ -174,7 +174,7 @@ export class TicketBoardProjection {
     const projects = await harness.observeDoc(KuloProjectsDoc, {
       advance: (c) => { if (c.kind === "value") { this.#projects = c.value; invalidate(); } }, end: fail,
     }, ctx);
-    if (!projects) throw new Error("Ticket project state is missing");
+    if (!projects) throw new Error("The task's directory binding is missing");
     this.#observations.push(projects);
     this.#projects ??= projects.value;
     const settings = await harness.observeDoc(SettingsAssistantDoc, {

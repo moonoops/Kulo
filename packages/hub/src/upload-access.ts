@@ -98,10 +98,10 @@ export async function assertMediaTarget(h: Harness, target: MediaTargetScope, ct
   if (topicId !== undefined && (!topic || topic.deletedAt != null)) throw new ProjectError(404, "topic_deleted", "会话已删除。");
   if (topic?.archived) throw new ProjectError(409, "topic_archived", "会话已归档，请还原后再继续发送。");
   if (projectId !== undefined && topic?.projectId != null && topic.projectId !== projectId) {
-    throw new ProjectError(409, "project_binding_changed", "会话或项目已变更，请确认后重试。");
+    throw new ProjectError(409, "project_binding_changed", "会话或关联目录已变更，请确认后重试。");
   }
   const actual = projectId ?? topic?.projectId ?? undefined;
-  projectScope({ projectId: actual, targetDeviceId: topic?.targetDeviceId }, projects);
+  projectScope({ projectId: actual, targetDeviceId: topic?.targetDeviceId, collaboration: topic?.collaboration }, projects);
   return actual;
 }
 

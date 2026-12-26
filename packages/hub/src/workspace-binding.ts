@@ -35,6 +35,7 @@ export function memberBindingBlock(t: Ticket, clients: Clients, model?: ModelSou
   if (!m) return t.executionVersion !== undefined ? "成员绑定丢失，请核对后重新安排。" : undefined;
   if (!m.assistant || (t.executionVersion !== undefined && t.executionVersion !== "member-v1")) return "无法识别成员绑定。";
   const mb = m.assistant.mainBrain, ext = t.externalExecution, d = t.delegation;
+  if (m.memberId === "kulo" && mb && !P.isKuloMainBrainProvider(mb.provider)) return "请为 Kulo 重新选择模型后再安排任务。";
   if (m.version !== 1 || !m.memberId || m.memberId !== t.role || m.memberId !== t.agentAssignment?.agentId ||
       !m.grantKey || m.grantKey !== memberGrantKey(m.assistant, clients, model) || !d || d.mode !== "standard" ||
       d.executor.bindingKey !== executorGrantKey(t) || d.executor.role !== m.memberId || !!mb !== !!ext ||
@@ -69,6 +70,6 @@ export function memberTicketInScope(st: State, t: Ticket) {
   if (!cid || st.conversationToTopic?.[String(cid)] !== t.originTopicId || !memberInScope(st, cid, m.authorId, m.memberId)) return false;
   const topic = st.topics?.[t.originTopicId!];
   const c = topic?.collaboration;
-  return !t.projectId || !c || c.kind === "direct" || topic?.id === "root" || topic?.projectId === t.projectId ||
-    !!c.directories?.some(ref => ref.projectId === t.projectId && ref.grantRevision === t.grantRevision);
+  return !t.projectId || !c || c.kind === "direct" || topic?.id === "root" ||
+    !!topic && P.matchesTopicDirectory(topic, t.projectId, t.grantRevision);
 }

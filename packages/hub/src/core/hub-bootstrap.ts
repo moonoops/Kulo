@@ -1,3 +1,4 @@
+import { loadOrInitDeviceState } from "../device-cluster-state.js";
 import { DataProtection } from "../data-protection.js";
 import { pauseRestoredAutomation, restorationScope } from "../data-restore-policy.js";
 import { syncContinuityHighwaterAfterCommit } from "../goal-convergence.js";
@@ -18,7 +19,7 @@ import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/
 import { openDurableStorage } from "./durable-sqlite.js";
 import { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
-import { AgentConfigurationDoc, KuloAgentConfiguration } from "../agent-configuration.js";
+import { AgentConfigurationDoc, AgentConfigurationError, KuloAgentConfiguration, minimizeClientCommits } from "../agent-configuration.js";
 import { AssistantDoc } from "../assistant-state.js";
 import { migrateBackground } from "../specialist-models.js";
 import type { SyncedProviderImageSource } from "../capabilities.js";
@@ -27,6 +28,7 @@ import { withKuloCompactionModels } from "../compaction-redaction.js";
 import { buildAdaptiveCompactionPolicy, resolveHubConfig } from "../config.js";
 import { LocalConnectionVault } from "../connection-vault.js";
 import { KuloConnections } from "../connections.js";
+import { syncAssistantDeviceConnections } from "../assistant-device-connections.js";
 import { retireLegacyCompactionTasks } from "../context-compaction.js";
 import { scrubStoredConversationSecrets, wrapRedactedStorage } from "../credential-redaction.js";
 import type { ExternalClientAdminService } from "../external-agent-quotas.js";
@@ -38,7 +40,7 @@ import { KuloModelConfiguration, ModelConfigurationDoc } from "../model-configur
 import { resolveModelInputModalities, withNativeMediaModels } from "../model-native-media.js";
 import { withRunawayGuardModels } from "../model-runaway.js";
 import { withNativeToolsModels } from "../model-native-tools.js";
-import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, probeOpenAICompatibleGateway, withThinkingLevelModels } from "../models.js";
+import { KULO_GATEWAY_PROVIDER_ID, KULO_PROVIDER_ID, modelsForCompaction, probeOpenAICompatibleGateway, withThinkingLevelModels } from "../models.js";
 import { selectOrchestratorDefaultEnv } from "../env-routing-policy.js";
 import { lazyProjectEnvironment } from "../projects.js";
 import { assertProjectDataPolicy, KuloProjectsDoc, ProjectError, type KuloProjects } from "../projects.js";
@@ -77,7 +79,11 @@ function buildHarnessEnvResolver(params: {
       if (topic?.projectId) {
         const project = await getProjects().get(topic.projectId, ctx);
         return lazyProjectEnvironment(`kulo-project:${project.id}`, project.workspaceDir, async () => {
+          if (!P.matchesTopicDirectory(topic, project.id, project.grantRevision)) {
+            throw new ProjectError(409, "project_binding_changed", "目录授权已变更，请在话题设置中核对关联目录。");
+          }
           const auth = await getProjects().ensureAuthorized(project.id, ctx);
+          if (auth.grantRevision !== project.grantRevision) throw new ProjectError(409, "project_binding_changed", "目录授权已变更。");
           const envInfo = em.getEnvDescriptor(auth.deviceId), impl = auth.platform === "win32" ? path.win32 : path.posix;
           const baseScratch = auth.scratchRoot ?? impl.join(envInfo?.rootDir ?? impl.dirname(auth.workspaceDir), "scratch");
           return em.createWorkerExecutionEnv(auth.deviceId, auth.workspaceDir, {
@@ -121,22 +127,6 @@ export function createConfigServices(d: {
 }) {
   const { rt, harness, envManager: em, providerManager: pm, redact } = d;
   const settings = () => rt.getSettingsView(), providers = () => rt.listProviders(), bcastCaps = () => rt._broadcastCapabilities();
-  const commitAgentOp = async <T extends object>(
-    bucket: "clientCommits", opKey: string, fp: string, commit: T, conflictMsg: string,
-    apply: (doc: Settings.KuloDurableSettings, tx: Parameters<Parameters<typeof harness.commit>[0]>[0]) => Promise<void> | void,
-  ) => rt._applyAndEmitSettings(await harness.commit(async (tx) => {
-    const doc = await tx.doc(Settings.KuloSettingsDoc), ops = await tx.doc(AgentConfigurationDoc);
-    const prior = (ops[bucket] as Record<string, { fingerprint: string }> | undefined)?.[opKey];
-    if (prior) {
-      if (prior.fingerprint !== fp) throw new Settings.SettingsUpdateError(409, conflictMsg);
-      return cloneDurable(doc) as Settings.KuloDurableSettings;
-    }
-    await apply(doc, tx);
-    if (!ops[bucket]) ops[bucket] = {};
-    (ops[bucket] as Record<string, unknown>)[opKey] = cloneDurable(commit);
-    return cloneDurable(doc) as Settings.KuloDurableSettings;
-  }, BG), BG);
-
   const modelConfiguration = new KuloModelConfiguration({
     harness, settings, providers, redact, rememberSecrets: d.rememberSecrets,
     discover: (r) => rt.discoverProviderModels(r), probe: (r, s) => rt.probeModel(r, s),
@@ -180,14 +170,32 @@ export function createConfigServices(d: {
 
   const agentConfiguration = new KuloAgentConfiguration({
     harness, settings, envs: () => em.listEnvs(), redact,
-    connectedAccount: (id) => rt._rt.settingsStore.get().externalClients?.[id]?.accountRef,
     projects: async () => (await d.projects.list(BG)).map((pr) => ({ id: pr.id, name: pr.name, envId: pr.deviceId })),
     request: (id, req) => id === P.HUB_REMOTE_ENV_ID ? rt.remoteAgents.request(req) : em.requestExternalAgent(id, req),
     verifyRoundtrip: (draft, nonce, guard) => d.getExternalClientAdmin().verifyRoundtrip(draft, nonce, guard),
-    saveClient: ({ client, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("clientCommits", operationKey, fingerprint, commit, "此保存标识已用于另一份客户端连接配置。", (doc) => {
-        Settings.applyExternalClientUpdate(doc, expectedRevision, client.id, client, "连接外部客户端（" + client.kind + "）");
-      }),
+    syncClientSettings: async () => {
+      const doc = await harness.snapshot(Settings.KuloSettingsDoc, BG);
+      if (doc && doc.revisions.roles !== rt._rt.settingsStore.get().revisions.roles) {
+        await rt._applyAndEmitSettings(cloneDurable(doc) as Settings.KuloDurableSettings, BG);
+      }
+    },
+    saveClient: async ({ client, expectedRevision, operationKey, fingerprint, commit, intent }) =>
+      rt._applyAndEmitSettings(await harness.commit(async (tx) => {
+        const doc = await tx.doc(Settings.KuloSettingsDoc), ops = await tx.doc(AgentConfigurationDoc);
+        const prior = ops.clientCommits?.[operationKey];
+        if (prior) {
+          if (prior.fingerprint !== fingerprint) throw new Settings.SettingsUpdateError(409, "此保存标识已用于另一份客户端连接配置。");
+          if (doc.revisions.roles !== prior.expectedRevision + 1) throw new AgentConfigurationError(409, "agent_settings_changed", "原连接验证记录已过期，请读取最新配置。");
+        } else {
+          Settings.applyExternalClientUpdate(doc, expectedRevision, client.id, client, "连接外部客户端（" + client.kind + "）");
+          // Old v1 documents lack this bucket. Write through the document after initializing it.
+          ops.clientCommits ??= {};
+          ops.clientCommits[operationKey] = cloneDurable(commit);
+          // Only the last committed revision can be recovered by a fresh command.
+          ops.pendingClient = { key: operationKey, intent };
+        }
+        return cloneDurable(doc) as Settings.KuloDurableSettings;
+      }, BG), BG),
   });
   return { modelConfiguration, agentConfiguration };
 }
@@ -238,6 +246,7 @@ export async function migrateHubNativeSearchPlan(rt: HubRuntime, plan: { provide
       }
       sel = compact({
         id: reg.id, name: reg.name, reasoning: reg.reasoning, contextWindow: reg.contextWindow,
+        maxInputTokens: (reg as { maxInputTokens?: number }).maxInputTokens,
         maxTokens: reg.maxTokens, thinkingLevelMap: reg.thinkingLevelMap ? { ...reg.thinkingLevelMap } : undefined,
       });
       if (!list) {
@@ -316,9 +325,10 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
   ]);
   rt.assistantActive = Boolean(asst?.enabled || asst?.spark?.enabled || asst?.homeAssistant?.enabled || asst?.lark?.enabled || hasLedger);
   await rt.specialists.start();
-  [hub.ambientModel.start(), hub.homeAssistant.start(), hub.larkConnector.start(), hub.remoteAgents.start(), hub.assistantSorter.recoverUndigested(), hub.assistantLedger.pruneExpiredBodies()]
+  await hub.larkConnector.start();
+  [hub.ambientModel.start(), hub.homeAssistant.start(), hub.remoteAgents.start(), hub.assistantSorter.recoverUndigested(), hub.assistantLedger.pruneExpiredBodies()]
     .forEach((bg) => void bg.catch(() => {}));
-  if (asst?.enabled) hub.envManager.setConnectorConfig({ driverId: "macos-notifications", enabled: true, mutedApps: asst.mutedApps ?? [] });
+  await hub.deviceConnections.migrateNotifications(Boolean(asst?.enabled), asst?.mutedApps ?? [], asst?.notificationDevicesBound);
   await rt.topics.ensureTopicWatched("root", o.rootConversation, ctx);
   await rt.mainArchive.finalizeMainArchive(ctx).catch((e: unknown) => console.warn("[KuloMainArchive] Startup finalize deferred", e));
 
@@ -361,10 +371,15 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     await hub.sideQuestions.interruptActiveOnFailover(ctx);
   }
   await Promise.all([
-    hub.projects.reconcileCancellations(ctx).then(() => rt.ticketReconciler.queueWaitReconcile()).then(() => rt.ticketReconciler.queueEnvReconcile()),
+    hub.projects.reconcileCancellations(ctx).then(() => rt.ticketReconciler.queueWaitReconcile()),
     retireLegacyCompactionTasks(hub.harness, ctx), rt.chat.recoverChatAttachments(ctx), hub.assistantCoordinator.start(ctx),
   ]);
   rt.recovering = false;
+  // Recovery fence is lifted while the harness is still paused: wake pending
+  // media and Env waits now so run epochs advance before boot returns without
+  // racing callers that attach Env handlers immediately after openHubRuntime.
+  await rt.ticketReconciler.queueWaitReconcile();
+  await rt.ticketReconciler.queueEnvReconcile();
   await rt.superagent.reconcileStartup({ unverifiedReplica: o.unverifiedRestore }, ctx);
   // `appleHealth.start` runs after `rt.recovering = false` (`canWrite()`) and its `onReady` hook reconciles pending health reminders once ready.
   await Promise.all([
@@ -373,9 +388,8 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     reconcileDispatchedConfirmations(hub, ctx), rt.failureRecovery.startLegacyRecovery(ctx),
     hub.mediaJobs.start(), hub.personality.start(),
   ]);
+  await syncAssistantDeviceConnections(hub);
   await rt.capAssembly?.livingSummary.migrateLegacy();
-  rt.watchdog.start();
-  hub.harness.resume();
   const memDigest = await o.computeMemScrubDigest();
   rt.memScrubDigest = memDigest;
   await Promise.all([
@@ -390,7 +404,9 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     }, 60 * 60_000);
     rt.uploadCleanupTimer.unref?.();
   }
+  rt.watchdog.start();
   rt.bootCompleted = true;
+  hub.harness.resume();
 }
 
 export async function closeHubRuntime(hub: HubRuntime, ctx: Context): Promise<void> {
@@ -617,7 +633,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       models: withKuloCompactionModels(models, redact, true), registry, identity: { attribution: null },
       settings: () => ({
         toolExecution: "parallel", steeringMode: "all", followUpMode: "all",
-        compaction: buildAdaptiveCompactionPolicy(ss.getCompactionConfig(), models.getModels()),
+        compaction: buildAdaptiveCompactionPolicy(ss.getCompactionConfig(), modelsForCompaction(models, ss.getModel())),
         progress: { partialIntervalMs: 80, outputIntervalMs: 120, persistWithinMs: 1_000 },
       }),
       env: buildHarnessEnvResolver({ envManager: em, mainWorkspaceDir, settingsStore: ss, getProjects: () => hostRef!.projects }),
@@ -661,6 +677,7 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
           topic.assistant = prior ? cloneDurable(prior) : { defaultModel: "", thinkingLevel: "off" };
         }
       }
+      if (existing) minimizeClientCommits(await tx.doc(AgentConfigurationDoc));
       migrateWorkspaceModels(stateDoc, doc, existing);
       legacySorter = await migrateBackground(tx, doc, unverifiedRestore || failover);
       const paused = await quarantineReplicaMemory(tx, unverifiedRestore || fs.existsSync(path.join(config.stateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)));
@@ -706,7 +723,22 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       kuloScrubDigest: scrubDigest, hasCustomStorage: Boolean(init.storage),
     });
     hostRef = runtime;
+    // Background sources start before the HTTP server constructs the device
+    // manager. Resolve the existing, validated cluster identity before any
+    // loopback credential can be used on a promoted standby.
+    if (bootGate.localNodeId !== "local") {
+      const deviceFile = path.join(config.stateDir, "devices.json");
+      if (fs.existsSync(deviceFile)) {
+        const { localNodeId, legacyLocalNodeId } = loadOrInitDeviceState(deviceFile, false);
+        if (localNodeId) {
+          em.setLocalEnvId(localNodeId);
+          runtime._rt.clusterHostContext = { localNodeId, legacyLocalNodeId };
+          cm.setClusterHostContext(runtime._rt.clusterHostContext);
+        }
+      }
+    }
     await runtime._rt.topics.collaboration.ensureSystemAgents(ctx, legacySorter);
+    await runtime._rt.topics.collaboration.migrateLegacyProjects(ctx);
     runtime._rt.specialists.bind();
     if (failover || dataProtection?.restored) {
       await runtime._rt.specialists.evolver.invalidateGrants();

@@ -18,7 +18,7 @@ import { MAX_SORTER_PROMPT_EVENTS } from "../packages/hub/src/assistant-engine.j
 import type { ConnectionExecutor } from "../packages/hub/src/connections.js";
 import {
   checkRelationshipAntiWipe, findMatchingForgottenTerm, matchesForgottenTerm,
-  stripForgottenLinesFromMarkdown, validateRelationshipReviewDecision,
+  stripForgottenLinesFromMarkdown, stripAllForgottenTermsFromMarkdown,
 } from "../packages/hub/src/personality.js";
 import { formatHostActionRequestMessage, formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { appendTicketOutwardAction, epochOutwardActions, formatOutwardActionsSummary } from "../packages/hub/src/task-recovery.js";
@@ -340,16 +340,11 @@ describe("Echo Suppression, Sorter Cap, TTS Sanitizer, Memory Forget & Usage Cap
     is(checkRelationshipAntiWipe("- zh\n- brief\n- fri\n- pnpm", "- brief zh, pnpm").blocked, false);
     const rich = ["# Rel", ...Array.from({ length: 9 }, (_, i) => `- Rule ${i + 1}: keep engineering quality and clear docs`)].join("\n");
     const wiped = "# Rel\n- zh\n";
-    is(checkRelationshipAntiWipe(rich, wiped).blocked, true);
-    const rDec = validateRelationshipReviewDecision(JSON.stringify({ content: wiped, summary: "r" }), rich, []);
-    mo(rDec, { content: null, skipReason: strC("大幅删减") });
-    is(rDec.defer, undefined);
+    mo(checkRelationshipAntiWipe(rich, wiped), { blocked: true, reason: strC("大幅删减") });
 
     const terms = [{ term: "前公司", normalized: "前公司", addedAt: Date.now() }];
-    const cDec = validateRelationshipReviewDecision(
-      JSON.stringify({ content: "# Rel\n- zh\n- 曾在前公司\n", summary: "u" }), "# Rel\n- zh\n", terms,
-    );
-    noHas(cDec.content, "前公司");
+    eq(stripAllForgottenTermsFromMarkdown("# Rel\n- zh\n- 曾在前公司\n- 前**公司**\n", terms),
+      { removedLines: 2, content: "# Rel\n- zh\n" });
     is(findMatchingForgottenTerm("提到前公司", terms)?.term, "前公司");
 
     for (const [u, exp] of [

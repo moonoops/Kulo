@@ -8,7 +8,7 @@ import { KuloIcon } from "../../kulo-icon";
 import type { KuloIconName } from "../../kulo-icons";
 import { KuloThinkingIndicator } from "../chat/thinking-indicator";
 import { localizeNeutralHealthSummary } from "../notifications/session-notification-format";
-import { focusEl, raf, type TopicActivityState, type TopicNotificationCounts } from "./use-topic-activity";
+import { focusEl, raf, type TopicActivityState } from "./use-topic-activity";
 
 export { focusEl, raf };
 export const localizeTopicPreview = localizeNeutralHealthSummary;
@@ -23,11 +23,6 @@ export function ErrAlert(p: { msg?: ReactNode; title?: ReactNode; cls?: string; 
   const act = p.retry && <Button size="sm" variant={p.v ?? "ghost"} onPress={p.retry}>{t("重试", "Retry")}</Button>;
   return <StatusAlert status="danger" title={p.title} className={p.cls} action={act}>{p.msg}</StatusAlert>;
 }
-export function ModalActions(p: { busy: boolean; pending?: boolean; ok: boolean; label: string; onCancel: () => void; onSubmit: () => void }) {
-  const { t } = useI18n();
-  return <><Button variant="tertiary" isDisabled={p.busy} onPress={p.onCancel}>{t("取消", "Cancel")}</Button>
-    <Button isPending={p.pending ?? p.busy} isDisabled={!p.ok} onPress={p.onSubmit}>{p.label}</Button></>;
-}
 export function DeleteConfirmDialog(p: {
   open: boolean; title: string; body: string; stop: boolean; confirmLabel: string;
   busy: boolean; error?: string | null; onCancel: () => void; onConfirm: () => void; onCloseComplete?: () => void;
@@ -36,7 +31,7 @@ export function DeleteConfirmDialog(p: {
   const extra = p.stop ? t("关联的未结束任务将取消。", "Unfinished tasks will be cancelled.") : "";
   const desc = p.open ? <div className="flex flex-col gap-2"><span>{p.body}{extra}</span>{p.error && <span role="alert" className="text-danger">{p.error}</span>}</div> : undefined;
   return (
-    <ConfirmDialog open={p.open} title={p.title} status="danger" isPending={p.busy} description={desc}
+    <ConfirmDialog open={p.open} title={p.title} status="danger" isPending={p.busy} isKeyboardDismissDisabled={false} description={desc}
       confirmLabel={p.stop ? t("停止任务并删除", "Stop tasks and delete") : p.confirmLabel} onCancel={p.onCancel} onConfirm={p.onConfirm} onCloseComplete={p.onCloseComplete} />
   );
 }
@@ -45,16 +40,9 @@ export type TopicPatch = { title?: string; pinned?: boolean; archived?: boolean 
 export interface TopicRowProps {
   topic: TopicSummary; selected: boolean; attentionCount: number; failureCount?: number;
   onSelect: (topicId: string) => void; onPatch: (patch: TopicPatch, topic: TopicSummary) => void;
-  onRequestDelete: (topic: TopicSummary) => void; layout?: "topic" | "project"; activity?: TopicRowActivity;
+  onRequestDelete: (topic: TopicSummary) => void; activity?: TopicRowActivity;
   control?: ReactNode; portrait?: ReactNode; onEdit?: () => void; onAddItem?: () => void;
 }
-export const topicRows = (
-  items: readonly TopicSummary[], notices: ReadonlyMap<string, TopicNotificationCounts>, act: Readonly<Record<string, TopicRowActivity>>,
-  selId: string, cbs: Pick<TopicRowProps, "onSelect" | "onPatch" | "onRequestDelete">, layout?: "topic" | "project",
-) => items.map((tp) => (
-  <TopicRow key={tp.id} layout={layout} topic={tp} selected={tp.id === selId} activity={act[tp.id]}
-    attentionCount={notices.get(tp.id)?.attentionCount ?? 0} failureCount={notices.get(tp.id)?.failureCount ?? 0} {...cbs} />
-));
 const QuickBtn = (p: { l: string; tip: string; ic: KuloIconName; pr?: boolean; off: boolean; on: () => void }) => (
   <Tooltip delay={350} closeDelay={0} isDisabled={p.off}>
     <Button isIconOnly size="sm" variant="ghost" className="kulo-topic-action kulo-topic-quick-action" aria-label={p.l} aria-pressed={p.pr} onPress={p.on}>{icon(p.ic)}</Button>
@@ -64,11 +52,11 @@ const QuickBtn = (p: { l: string; tip: string; ic: KuloIconName; pr?: boolean; o
 const areTopicRowPropsEqual = (a: TopicRowProps, b: TopicRowProps) =>
   a.control === b.control && a.portrait === b.portrait && a.onEdit === b.onEdit && a.onAddItem === b.onAddItem &&
   a.topic === b.topic && a.selected === b.selected && a.attentionCount === b.attentionCount && (a.failureCount ?? 0) === (b.failureCount ?? 0)
-  && (a.layout ?? "topic") === (b.layout ?? "topic") && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
+  && a.onSelect === b.onSelect && a.onPatch === b.onPatch && a.onRequestDelete === b.onRequestDelete
   && (a.activity === b.activity || (!!a.activity?.running === !!b.activity?.running && !!a.activity?.queued === !!b.activity?.queued && !!a.activity?.unread === !!b.activity?.unread));
 
 export const TopicRow = memo(function TopicRow({
-  topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, layout = "topic", activity: a,
+  topic, selected, attentionCount: attn, failureCount: fail = 0, onSelect, onPatch, onRequestDelete, activity: a,
   control, portrait, onEdit, onAddItem,
 }: TopicRowProps) {
   const { t } = useI18n();
@@ -141,7 +129,7 @@ export const TopicRow = memo(function TopicRow({
   const body = ren ? (
     <div className="flex min-w-0 flex-1 items-center px-1">
       <Input variant="primary" ref={inRef} value={txt} maxLength={120} className="kulo-topic-rename min-w-0 flex-1"
-        aria-label={layout === "project" ? t("重命名会话", "Rename conversation") : t("重命名话题", "Rename topic")}
+        aria-label={topic.collaboration?.kind === "item" ? t("重命名事项", "Rename item") : t("重命名话题", "Rename topic")}
         onChange={(e) => setTxt(e.target.value)} onClick={(e) => e.stopPropagation()} onBlur={() => done(true)}
         onCompositionStart={() => { comp.current = true; }} onCompositionEnd={() => { comp.current = false; }}
         onKeyDown={(e) => {
@@ -173,7 +161,7 @@ export const TopicRow = memo(function TopicRow({
     </>
   );
   return (
-    <div data-topic-layout={layout} data-topic-id={topic.id} data-selected={selected || undefined} data-renaming={ren || undefined}
+    <div data-topic-id={topic.id} data-selected={selected || undefined} data-renaming={ren || undefined}
       data-tree={control ? topic.collaboration?.kind ?? "topic" : undefined} data-done={topic.collaboration?.done || undefined}
       data-menu-open={open || undefined} data-pinned={topic.pinned || undefined} data-action-count={topic.master ? 2 : 3}
       className="kulo-navigation-row kulo-topic-row"

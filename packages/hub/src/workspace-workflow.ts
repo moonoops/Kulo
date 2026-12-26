@@ -159,35 +159,6 @@ export function sequentialStageCommandId(
   return lineageKey ? `${base}${epochPart}:${lineageKey}` : `${base}${epochPart}`;
 }
 
-export async function inspectNextSequentialStageInTx(
-  tx: Tx,
-  current: Ticket,
-): Promise<{ kind: "none" } | { kind: "blocked"; reason: string } | { kind: "next"; memberId: string; memberName: string }> {
-  const m = current.memberExecution;
-  const cid = current.originConversationId;
-  if (!m || m.mode !== "delegated" || m.authorId !== "kulo" || !m.sourceEntryId || current.schedule || current.parentTicketId || !cid) {
-    return { kind: "none" };
-  }
-  const sourceEntry = await tx.entry(m.sourceEntryId as EntryId);
-  if (!sourceEntry || Number(sourceEntry.conversationId) !== cid) return { kind: "none" };
-  const entryData = asRecord(sourceEntry.data);
-  const intent = capturedAgentIntent(entryData?.agentDispatchIntent);
-  if (!intent?.sequential || intent.targets.length < 2) return { kind: "none" };
-  const stepIds = intent.targets.map((t) => t.agentId).filter((id): id is string => Boolean(id));
-  const idx = stepIds.indexOf(m.memberId);
-  if (idx < 0 || idx + 1 >= stepIds.length) return { kind: "none" };
-  if (
-    sourceEntry.kind !== "kulo.user"
-    || String(entryData?.requestId ?? "").startsWith("kulo:")
-    || (typeof entryData?.text === "string" && entryData.text.startsWith('{"type":"kulo.ui.action"'))
-  ) {
-    return { kind: "blocked", reason: "原始请求非本人直接授权消息，禁止自动推进下一阶段。" };
-  }
-  const nextMemberId = stepIds[idx + 1]!;
-  const nextName = intent.targets[idx + 1]?.name ?? nextMemberId;
-  return { kind: "next", memberId: nextMemberId, memberName: nextName };
-}
-
 export async function prepareSequentialAssignmentAdvanceInTx(
   tx: Tx,
   st: KuloDurableState,
@@ -347,7 +318,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       !proj || proj.deletedAt !== undefined || projectsDoc.needsAuthorization?.[proj.id] || projectsDoc.checkpointRestores?.[proj.id]
       || !memberProjectAllowed(liveTopic, proj.id, proj)
     )) {
-      throw new KuloHttpError(403, "project_not_linked", "项目目录授权已变更，未启动下一阶段。");
+      throw new KuloHttpError(403, "project_not_linked", "目录授权已变更，未启动下一阶段。");
     }
 
     const extBind = resolved.externalBinding;

@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 type Slot = "ListContainer" | "List" | "Tab";
@@ -7,13 +7,6 @@ const required: Record<Slot, string[]> = {
   List: ["w-max"],
   Tab: ["w-auto", "shrink-0", "whitespace-nowrap"],
 };
-const sidebarFile = "packages/web/src/features/topics/topics-sidebar.tsx";
-const sidebarRequired: Record<Slot, string[]> = {
-  ListContainer: ["kulo-navigation-tabs-container", "w-full", "max-w-full", "min-w-0", "shrink-0"],
-  List: ["kulo-navigation-tabs", "w-full"],
-  Tab: ["kulo-navigation-tab", "w-0", "min-w-0", "flex-1", "whitespace-nowrap", "gap-2"],
-};
-
 function attribute(node: Opening, name: string): ts.JsxAttribute | undefined {
   return node.attributes.properties.find((prop): prop is ts.JsxAttribute => ts.isJsxAttribute(prop) && prop.name.getText() === name);
 }
@@ -82,39 +75,20 @@ export function auditJsxTabLayout(source: string, fileName: string): { violation
     const [head, ...members] = node.tagName.getText(file).split(".");
     return head && namespaces.has(head) ? members : [head && imports.get(head), ...members];
   }
-  function sidebarSlot(node: Opening): boolean {
-    if (fileName.replaceAll("\\", "/") !== sidebarFile) return false;
-    // The nearest Tabs root owns the contract; nested usage tabs stay intrinsic.
-    for (let parent = node.parent; parent; parent = parent.parent) {
-      if (!ts.isJsxElement(parent) || parent.openingElement === node) continue;
-      const tag = canonicalTag(parent.openingElement);
-      if (tag.length !== 1 || tag[0] !== "Tabs") continue;
-      const marker = attribute(parent.openingElement, "data-kulo-sidebar-tabs");
-      return Boolean(marker && !marker.initializer);
-    }
-    return false;
-  }
   function visit(node: ts.Node) {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
       const canonical = canonicalTag(node);
       if (canonical?.length === 2 && canonical[0] === "Tabs" && canonical[1] && canonical[1] in required) {
         const slot = canonical[1] as Slot;
-        const equalSidebar = sidebarSlot(node);
-        const expected = equalSidebar ? sidebarRequired[slot] : required[slot];
+        const expected = required[slot];
         slotCount++;
         for (const option of classes(node)) {
           const tokens = option.trim().split(/\s+/).filter(Boolean);
           tokens.forEach((token) => slotClasses.add(token));
           const missing = expected.filter((token) => !tokens.includes(token));
-          if (missing.length) report(node, equalSidebar
-            ? `must include ${missing.join(" ")} so the sidebar navigation fills two equal columns.`
-            : `must include ${missing.join(" ")} so tabs size to their content and overflow locally.`);
-          const forced = tokens.filter((token) => equalSidebar
-            ? (forcedUtility(token) || /^(?:w-|min-w-|max-w-|flex-(?:none|initial)$|shrink(?:-|$))/.test(utility(token))) && !expected.includes(token)
-            : forcedUtility(token));
-          if (forced.length) report(node, equalSidebar
-            ? `must not override the equal sidebar sizing: ${forced.join(" ")}.`
-            : `must not stretch or distribute tab widths: ${forced.join(" ")}.`);
+          if (missing.length) report(node, `must include ${missing.join(" ")} so tabs size to their content and overflow locally.`);
+          const forced = tokens.filter(forcedUtility);
+          if (forced.length) report(node, `must not stretch or distribute tab widths: ${forced.join(" ")}.`);
         }
         const style = attribute(node, "style")?.initializer;
         if (style && ts.isJsxExpression(style) && style.expression && ts.isObjectLiteralExpression(style.expression)) {

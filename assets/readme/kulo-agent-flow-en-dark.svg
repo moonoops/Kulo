@@ -49,10 +49,10 @@
       <text x="1068" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Private / Redlines</text>
     </g><g>
       <circle cx="965" cy="38" r="5" fill="#34D399"/>
-      <text x="976" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Workers</text>
+      <text x="976" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Agents</text>
     </g><g>
       <circle cx="851" cy="38" r="5" fill="#FBBF24"/>
-      <text x="862" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Small Model</text>
+      <text x="862" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Background</text>
     </g><g>
       <circle cx="747" cy="38" r="5" fill="#60A5FA"/>
       <text x="758" y="43" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="13" font-weight="500" fill="#C9D1D9" text-anchor="start">Main Brain</text>
@@ -108,12 +108,12 @@
     <text x="58" y="282" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14.5" font-weight="700" fill="#F8FAFC" text-anchor="start">Dialogue &amp; Planning</text>
     <text x="58" y="310" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.8" font-weight="400" fill="#CBD5E1" text-anchor="start">Interrupt &amp; steer anytime</text>
     <text x="58" y="334" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Direct reply when simple</text>
-    <text x="58" y="354" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Dispatch heavy tasks</text>
+    <text x="58" y="354" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Delegate to Agents</text>
 
     <rect x="268" y="254" width="212" height="112" rx="10" fill="#1E293B" stroke="#3B82F6" stroke-width="1"/>
     <text x="284" y="282" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14.5" font-weight="700" fill="#F8FAFC" text-anchor="start">Handoff &amp; Review</text>
-    <text x="284" y="310" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.8" font-weight="400" fill="#CBD5E1" text-anchor="start">Pass constraints &amp; files</text>
-    <text x="284" y="334" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Runs in isolated copy</text>
+    <text x="284" y="310" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.8" font-weight="400" fill="#CBD5E1" text-anchor="start">Goals, rules and files</text>
+    <text x="284" y="334" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Scoped tools and files</text>
     <text x="284" y="354" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="400" fill="#94A3B8" text-anchor="start">Verify diffs before merge</text>
 
     <rect x="494" y="254" width="212" height="112" rx="10" fill="#1E293B" stroke="#3B82F6" stroke-width="1"/>
@@ -132,7 +132,7 @@
     <rect x="782" y="198" width="394" height="186" rx="14" fill="#2A1F0D" stroke="#92400E" stroke-width="1.25" filter="url(#flow-en-dark-shadow)"/>
     <g>
     <rect x="798" y="214" width="204" height="26" rx="6" fill="#151B23" stroke="#92400E" stroke-width="1.1"/>
-    <text x="900" y="231.248" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="700" fill="#FCD34D" text-anchor="middle">LOCAL SMALL MODEL BACKEND</text>
+    <text x="900" y="231.248" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="700" fill="#FCD34D" text-anchor="middle">BACKGROUND MODEL</text>
   </g>
     <text x="1160" y="232" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="12" font-weight="400" fill="#FCD34D" text-anchor="end">oMLX / Ollama</text>
 
@@ -158,7 +158,7 @@
     <rect x="24" y="436" width="550" height="248" rx="14" fill="#151B23" stroke="#065F46" stroke-width="1.25" filter="url(#flow-en-dark-shadow)"/>
     <g>
     <rect x="42" y="452" width="178" height="26" rx="6" fill="#0F2922" stroke="#065F46" stroke-width="1.1"/>
-    <text x="131" y="469.32" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="700" fill="#6EE7B7" text-anchor="middle">N · PARALLEL WORKERS</text>
+    <text x="131" y="469.32" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="700" fill="#6EE7B7" text-anchor="middle">N · PARALLEL AGENTS</text>
   </g>
     <text x="556" y="470" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="400" fill="#8B949E" text-anchor="end">Isolated parallel runs</text>
 
@@ -166,10 +166,10 @@
     <rect x="42" y="490" width="514" height="62" rx="10" fill="#1B222C" stroke="#2B3442" stroke-width="1.25"/>
     <g>
     <rect x="54" y="507" width="108" height="28" rx="6" fill="#132238" stroke="#1E40AF" stroke-width="1.1"/>
-    <text x="108" y="525.392" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="700" fill="#93C5FD" text-anchor="middle">6 Built-In</text>
+    <text x="108" y="525.392" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="700" fill="#93C5FD" text-anchor="middle">Agents</text>
   </g>
-    <text x="174" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.8" font-weight="600" fill="#F0F6FC" text-anchor="start">Scout · Architect · Coder · Checker · Designer · Writer</text>
-    <text x="174" y="538" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="400" fill="#8B949E" text-anchor="start">Per-role model &amp; effort overrides · Auto-escalation</text>
+    <text x="174" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.8" font-weight="600" fill="#F0F6FC" text-anchor="start">Choose members or ask Kulo to coordinate</text>
+    <text x="174" y="538" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="400" fill="#8B949E" text-anchor="start">Set each Agent’s model, effort and instructions</text>
 
     <!-- 10+ External ACP -->
     <rect x="42" y="562" width="514" height="62" rx="10" fill="#1B222C" stroke="#5B21B6" stroke-width="1.25"/>
@@ -183,15 +183,15 @@
     <!-- Sandbox strip -->
     <g>
     <rect x="42" y="636" width="514" height="34" rx="7" fill="#0F2922" stroke="#065F46" stroke-width="1.1"/>
-    <text x="299" y="657.32" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#6EE7B7" text-anchor="middle">Sandbox: Seatbelt / Bubblewrap isolation · Edits stay inside staged copy</text>
+    <text x="299" y="657.32" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#6EE7B7" text-anchor="middle">Review changes from a staged copy before applying them</text>
   </g>
   
     <rect x="630" y="436" width="546" height="248" rx="14" fill="#151B23" stroke="#991B1B" stroke-width="1.25" filter="url(#flow-en-dark-shadow)"/>
     <g>
     <rect x="648" y="452" width="230" height="26" rx="6" fill="#2C1418" stroke="#991B1B" stroke-width="1.1"/>
-    <text x="763" y="469.248" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="700" fill="#FCA5A5" text-anchor="middle">BUILT-IN DUAL-BANK &amp; REDLINES</text>
+    <text x="763" y="469.248" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="700" fill="#FCA5A5" text-anchor="middle">MEMORY AND PERMISSIONS</text>
   </g>
-    <text x="1158" y="470" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#8B949E" text-anchor="end">Shared engine, strict bank split</text>
+    <text x="1158" y="470" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#8B949E" text-anchor="end">Scoped to Agent and task</text>
 
     <!-- Bank 1: kulo-core (Private) -->
     <rect x="648" y="490" width="250" height="134" rx="10" fill="#2C1418" stroke="#991B1B" stroke-width="1.25"/>
@@ -199,16 +199,16 @@
     <rect x="3.5" y="8" width="11" height="8" rx="1.8"/>
     <path d="M 6 8 L 6 5.5 A 3 3 0 0 1 12 5.5 L 12 8"/>
   </g>
-    <text x="684" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#FCA5A5" text-anchor="start">Private: kulo-core</text>
-    <text x="660" y="542" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">Stores: Personal preferences,</text>
-    <text x="660" y="560" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">identity docs &amp; private history</text>
+    <text x="684" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#FCA5A5" text-anchor="start">Private notes</text>
+    <text x="660" y="542" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">Individual preferences</text>
+    <text x="660" y="560" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">and personal context</text>
     <g>
     <rect x="660" y="572" width="224" height="20" rx="4" fill="#151B23" stroke="#1E40AF" stroke-width="1.1"/>
-    <text x="772" y="586.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#93C5FD" text-anchor="middle">Main Brain: Read / Write</text>
+    <text x="772" y="586.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#93C5FD" text-anchor="middle">Scoped by Agent</text>
   </g>
     <g>
     <rect x="660" y="596" width="224" height="20" rx="4" fill="#151B23" stroke="#991B1B" stroke-width="1.1"/>
-    <text x="772" y="610.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#FCA5A5" text-anchor="middle">Workers: ✕ No Access</text>
+    <text x="772" y="610.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#FCA5A5" text-anchor="middle">Kept out of handoffs</text>
   </g>
 
     <!-- Bank 2: kulo-shared -->
@@ -218,16 +218,16 @@
     <path d="M 2.8 4.5 L 2.8 13.5 C 2.8 14.9 5.6 16 9 16 C 12.4 16 15.2 14.9 15.2 13.5 L 15.2 4.5"/>
     <path d="M 2.8 9 C 2.8 10.4 5.6 11.5 9 11.5 C 12.4 11.5 15.2 10.4 15.2 9"/>
   </g>
-    <text x="946" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#6EE7B7" text-anchor="start">Shared: kulo-shared</text>
-    <text x="922" y="542" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">Stores: Project architecture,</text>
-    <text x="922" y="560" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">conventions &amp; task knowledge</text>
+    <text x="946" y="517" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#6EE7B7" text-anchor="start">Work context</text>
+    <text x="922" y="542" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">Relevant work rules</text>
+    <text x="922" y="560" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="400" fill="#C9D1D9" text-anchor="start">and shared preferences</text>
     <g>
     <rect x="922" y="572" width="224" height="20" rx="4" fill="#151B23" stroke="#1E40AF" stroke-width="1.1"/>
-    <text x="1034" y="586.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#93C5FD" text-anchor="middle">Main Brain: Read-Only</text>
+    <text x="1034" y="586.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#93C5FD" text-anchor="middle">Relevant items only</text>
   </g>
     <g>
     <rect x="922" y="596" width="224" height="20" rx="4" fill="#151B23" stroke="#065F46" stroke-width="1.1"/>
-    <text x="1034" y="610.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#6EE7B7" text-anchor="middle">Workers: Task-Scoped R/W</text>
+    <text x="1034" y="610.032" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.2" font-weight="700" fill="#6EE7B7" text-anchor="middle">Access rechecked</text>
   </g>
 
     <!-- 3 Hard Redlines -->
@@ -240,25 +240,25 @@
     <line x1="374" y1="162" x2="374" y2="194" stroke="#60A5FA" stroke-width="2.2" marker-start="url(#flow-en-dark-arrs-blue)" marker-end="url(#flow-en-dark-arr-blue)"/>
     <text x="388" y="184" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="600" fill="#93C5FD" text-anchor="start">Single persistent brain (interrupt &amp; steer anytime)</text>
 
-    <!-- Main Brain -> Workers (Dispatch) -->
+    <!-- Main Brain -> Agents (Dispatch) -->
     <line x1="176" y1="384" x2="176" y2="432" stroke="#60A5FA" stroke-width="2.2" marker-end="url(#flow-en-dark-arr-blue)"/>
     <text x="188" y="405" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="700" fill="#93C5FD" text-anchor="start">Dispatch</text>
-    <text x="188" y="422" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.5" font-weight="400" fill="#8B949E" text-anchor="start">Goal · Rules · File list</text>
+    <text x="188" y="422" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.5" font-weight="400" fill="#8B949E" text-anchor="start">Goal · Rules · Files</text>
 
-    <!-- Workers -> Main Brain (Return & Wake) -->
+    <!-- Agents -> Main Brain (Return & Wake) -->
     <line x1="422" y1="436" x2="422" y2="388" stroke="#34D399" stroke-width="2.2" marker-end="url(#flow-en-dark-arr-green)"/>
     <text x="434" y="405" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.5" font-weight="700" fill="#6EE7B7" text-anchor="start">Return &amp; Wake Brain</text>
-    <text x="434" y="422" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.5" font-weight="400" fill="#8B949E" text-anchor="start">Staged Diff &amp; summary</text>
+    <text x="434" y="422" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.5" font-weight="400" fill="#8B949E" text-anchor="start">Results and summary</text>
 
     <!-- Main Brain -> kulo-core (Private R/W) -->
     <path d="M 664 384 L 664 410 L 760 410 L 760 432" fill="none" stroke="#F87171" stroke-width="2" marker-start="url(#flow-en-dark-arrs-red)" marker-end="url(#flow-en-dark-arr-red)"/>
-    <text x="772" y="415" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#FCA5A5" text-anchor="start">Brain: R/W private · R shared</text>
+    <text x="772" y="415" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#FCA5A5" text-anchor="start">Check scope for each task</text>
 
-    <!-- Workers <-> kulo-shared (Scoped R/W) -->
+    <!-- Agents and work context -->
     <line x1="574" y1="560" x2="626" y2="560" stroke="#34D399" stroke-width="2" marker-start="url(#flow-en-dark-arrs-green)" marker-end="url(#flow-en-dark-arr-green)"/>
     <g>
     <rect x="576" y="530" width="52" height="22" rx="5" fill="#0F2922" stroke="#065F46" stroke-width="1.1"/>
-    <text x="602" y="544.78" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="10.5" font-weight="700" fill="#6EE7B7" text-anchor="middle">Shared</text>
+    <text x="602" y="544.78" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="10.5" font-weight="700" fill="#6EE7B7" text-anchor="middle">Work</text>
   </g>
   
 </svg>

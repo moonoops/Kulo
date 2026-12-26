@@ -31,7 +31,7 @@ const MODULE_RULES: Readonly<Record<SettingsAssistantModule, string>> = {
     "- Scheduled Tasks page: inspect scheduled/recurring tickets accurately; only create `repeat_every_seconds` schedules when explicitly requested by the user.",
   ].join("\n"),
   archives: [
-    "- Archives page: inspect or restore archived/deleted project and conversation records through controlled project/settings tools; restoring a record never restarts old tasks.",
+    "- Archives page: inspect or restore conversations through authorized tools. Restoration never restarts old tasks. Manage linked folders in Topic settings. Unlinking a folder must preserve conversations.",
   ].join("\n"),
 };
 

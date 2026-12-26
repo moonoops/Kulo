@@ -14,7 +14,7 @@
   <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=blue" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3%20%7C%20Edge%20Apache--2.0-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111827" alt="Platforms">
-  <img src="https://img.shields.io/badge/node-%E2%89%A522.20-059669" alt="Node.js >= 22.20">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669" alt="Node.js >= 22.24">
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@
 
 ---
 
-**Kulo** unifies AI tools across your computers, mobile devices, and local coding CLIs under a single always-on brain. You talk to one continuous assistant from any device; it delegates work in parallel to built-in specialist roles and external ACP agents across your machines, covering coding, device automation, inline document previews, live voice, and proactive daily briefings.
+**Kulo** connects your computers, mobile devices and AI tools in one workspace. Chat with an Agent directly or invite several Agents into a topic. Kulo can assign coding, document and device tasks to the members you choose and bring the results back to the conversation.
 
 ---
 
@@ -58,27 +58,27 @@
 - **Active-Standby Failover**: Pair a Standby Hub for live incremental state sync and automatic failover if the primary host goes offline, with split-brain protection and lossless failback on recovery.
 - **All Clients + Android Env Control**: Desktop, Web, terminal CLI, iPhone, standalone Apple Watch, and Android all connect seamlessly. iOS and watchOS handle chat, encrypted notifications, and Apple Health sync; **Android can also operate as a Hub-controlled Execution Environment (Env)** under granular permission groups. Routing automatically prefers **LAN → Public → Official Cloudflare Workers P2P/Relay → Tailscale**.
 - **P2P & Private Push Services**: Official and self-hostable [`@kulo/p2p-signal`](packages/p2p-signal/README.md) assists only with P2P connection setup and never forwards payloads. [`@kulo/push-relay`](packages/push-relay/README.md) delivers end-to-end encrypted alerts without reading plaintext content, alongside direct APNs and Bark / ntfy / Webhook.
-- **Memory & Integrations**: Built-in SQLite memory (`pi-durable` + `memory.sqlite`) provides cross-chat continuity and dual-bank isolation between private personal memory and shared project memory. Connects to 10+ external ACP agents, standard MCP servers, and personal apps (Lark/Feishu, Spark Mail, Home Assistant, Apple Health).
+- **Memory and integrations** keep conversations on the Hub and limit recall to authorized members and tasks. Agents can use connected ACP clients, MCP tools and personal apps.
 
 ---
 
 <a id="collaboration"></a>
-## 1-to-1-to-N Collaboration, Model Tiering & Memory Isolation
+## Agent Collaboration, Background Models and Memory Access
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-en-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-en-light.svg">
-    <img src="assets/readme/kulo-agent-flow-en-light.svg" alt="Kulo 1-to-1-to-N Agents, Model Tiering and Memory Split: multi-channel user input, Main Brain with Local Small Model backend, parallel Workers, dual-bank memory permissions and sandbox">
+    <img src="assets/readme/kulo-agent-flow-en-light.svg" alt="The main brain and other Agents share tasks. The Hub supplies work context according to each member’s access.">
   </picture>
 </p>
 
-- **1-to-1-to-N Model**: One user (**1**) connects across desktop, mobile, voice, or alerts to a single persistent Main Brain (**1**)—driven either by a frontier model or an external ACP agent acting as Main Brain. Complex goals fan out in parallel to **N** background workers across 6 built-in roles and 10+ external ACP tools.
-- **Frontier Brain + Local Small Model**: Frontier models handle planning, complex implementation, and verification. A local or lightweight model (oMLX / Ollama) runs silently in the background to triage notifications and Feishu messages, build proactive briefings, polish topic titles, extract memories, and patrol running tasks for loops—without blocking the main chat or wasting cloud tokens.
-- **Clean Task Handoff & Review**: Outbound tasks pass clear objectives, constraints, and already-read file lists to avoid redundant reads, injecting only task-scoped tools. Workers run inside OS sandboxes on isolated workspace copies and return staged diffs and summaries, automatically waking the main brain to review before merging.
-- **Built-In Dual-Bank Memory**: The Main Brain and Workers share Kulo's local SQLite memory engine (`memory.sqlite`) split into two host-enforced banks:
-  - **Private Bank (`private` + identity docs)**: Stores personal preferences, agreements, and private history. **Main Brain: Read/Write · Workers & external agents: No access.**
-  - **Shared Bank (`shared` + working memory)**: Stores project architecture, conventions, and reusable task context. **Main Brain: Read-only · Workers: Task-scoped Read (proposed facts reviewed by the host).**
+- **Choose an Agent** in Manage Agents and set its model, reasoning effort and instructions. Name a member in a conversation or ask Kulo to coordinate several members. Each assignment records the selected member. Kulo checks the model connection and permissions again before resuming work.
+- **Background models** can sort notifications, prepare briefings, extract memories and monitor tasks while you keep chatting.
+- **Review the results** in the original conversation. Each Agent receives the task goal, constraints and available tools. For tasks that use a staged copy, inspect the diff before applying changes.
+- The Hub checks **memory permissions** for each member, topic and assignment.
+  - Private notes belong to individual Agents. Delegation does not forward those notes to another member.
+  - An Agent receives relevant work memories and shared preferences within its approved scope. You can review and adjust them in settings.
 
 ---
 
@@ -95,12 +95,12 @@
 
 1. **Always-On Multi-Device Execution**: The agent loop runs centrally on the Hub while Execution Environments (Envs) are selected on demand across machines—keeping long-running tasks alive even when a laptop sleeps. Supports LAN, public TLS, official Cloudflare Workers P2P/relay, and Tailscale, plus active-standby Hub failover.
 2. **Super Agent Non-Blocking Orchestration**: One responsive main brain plans and delegates work to multiple agents simultaneously, freeing your attention from babysitting tabs. Coordinates Codex, Claude Code, Gemini CLI, and Antigravity in one workflow; interrupt or steer active tasks anytime, or open `/btw` side drawers without cluttering main history.
-3. **Reuse Existing AI Subscriptions & Multimodal Tools**: Connect Google Antigravity, Codex, Claude Code, and other logged-in tools via ACP/CLI as workers or the main brain, alongside TTS, full-duplex Live voice, and image generation—maximizing existing Gemini, ChatGPT, and Claude subscriptions and API credits.
+3. **Reuse existing subscriptions** by selecting Antigravity or Pi as an external main brain or connecting other Agents to clients such as Codex and Claude Code. The workspace also supports voice conversations, speech and image generation.
 4. **All Clients + Controlled Android Execution**: Access Kulo from macOS, Linux, Windows, Web, iPhone, standalone Apple Watch, and Android with encrypted offline push alerts. **Android also doubles as a Hub-controlled Execution Environment (Env)** with granular permissions for screen actions, apps, files, notifications, and device state.
-5. **Layered Persistent & Split Memory**: Built-in SQLite persistence (`pi-durable` + `memory.sqlite`) maintains continuity across topics and devices while strictly isolating private personal-assistant memory from shared project memory at the host boundary.
+5. **Cross-chat memory** lets Agents continue earlier work. The Hub checks each member’s access before providing memories or history search results.
 6. **Generative UI & Inline Document Workflows**: 20 interactive Generative UI components and inline SVG diagrams replace dense Markdown walls. HTML, Word, multi-sheet Excel, PowerPoint, and PDF files render directly inside chat—no download-and-switch loops—with in-modal follow-up chat and one-click computer takeover.
 7. **Local Small-Model 24/7 Assistant**: Local or lightweight models (oMLX / Ollama) run quietly in the background to triage macOS notifications, Feishu messages, Spark Mail, Home Assistant states, and Apple Health data into concise actionable cards.
-8. **OS Sandboxes & Long-Run Resilience**: Workers execute inside Seatbelt/Bubblewrap sandboxes and isolated workspace copies. Routine actions run silently while three redlines (sensitive merges, external agent permissions, UI self-customization / physical smart-home actions) always require confirmation. Includes loop guards, in-place model swap on quota exhaustion, and standalone `kulo-rescue` rollback.
+8. **Sandboxed execution and recovery** include support for Seatbelt, Bubblewrap and staged workspaces. Review changes before applying them. The standalone `kulo-rescue` tool supports rollback.
 
 ---
 
@@ -123,8 +123,8 @@
   <tr>
     <td width="50%" valign="top">
       <img src="assets/readme/ui-task-detail-en.png" alt="Isolated Parallel Tasks and Teammate Audit View">
-      <br><strong>Isolated Copies &amp; Cross-Role Review</strong><br>
-      <sub>Track Scout and Checker teammate progress, shared handoff notes, and task durations; inspect diffs before merging into the repository.</sub>
+      <br><strong>Staged Changes and Agent Review</strong><br>
+      <sub>Track progress, handoffs and task duration. Review diffs before applying changes.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="assets/readme/ui-voice-call-en.png" alt="Full-Duplex Live Voice Calls Alongside Workbench">
@@ -194,7 +194,7 @@ Download packages from [GitHub Releases](https://github.com/moonoops/Kulo/releas
 
 ### 2. Build from Source
 
-Requires **Node.js ≥ 22.20.0** and **pnpm 11.25.0**:
+Requires **Node.js ≥ 22.24.0** and **pnpm 12.31.0**:
 
 ```sh
 git clone https://github.com/moonoops/Kulo.git
@@ -245,7 +245,7 @@ pnpm --filter @kulo/env exec agent-browser install
 | **Desktop** | macOS 14+ (arm64 `.dmg`), Linux (x64/arm64 `.deb` & `AppImage`), Windows (experimental NSIS installer) |
 | **Web & CLI** | Modern desktop and mobile browsers; cross-platform terminal TUI |
 | **Mobile & Watch** | iOS, standalone watchOS, Android (chat & encrypted push; Android also acts as a Hub-controlled Env) |
-| **Hub & Env Runtime** | Node.js ≥ 22.20 (macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation) |
+| **Hub & Env Runtime** | Node.js ≥ 22.24 (macOS Seatbelt, Linux Bubblewrap, Windows restricted isolation) |
 
 </details>
 

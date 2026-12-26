@@ -138,9 +138,15 @@ export type MainBrainPosture = "isolated_brain" | "federated_os";
 export const mainBrainPostureForKind = (kind: ExternalAgentKind): MainBrainPosture =>
   kind === "hermes" || kind === "openclaw" ? "federated_os" : "isolated_brain";
 
-export const MAIN_BRAIN_SUPPORTED_KINDS = [
+// The ACP transport is shared by Kulo and independent workspace members.
+export const EXTERNAL_CHAT_KINDS = [
   "antigravity", "claude-code", "dsh", "hermes", "openclaw", "opencode", "pi", "acp", "codex",
 ] as const satisfies readonly ExternalAgentKind[];
+
+export const MAIN_BRAIN_SUPPORTED_KINDS = ["antigravity", "pi"] as const satisfies readonly typeof EXTERNAL_CHAT_KINDS[number][];
+export const isKuloMainBrainKind = (kind: unknown): kind is typeof MAIN_BRAIN_SUPPORTED_KINDS[number] =>
+  MAIN_BRAIN_SUPPORTED_KINDS.some(k => k === kind);
+export const isKuloMainBrainProvider = (provider: unknown) => isKuloMainBrainKind(parseMainBrainProviderId(provider));
 
 export const MAIN_BRAIN_PROVIDER_PREFIX = "acp:" as const;
 export type MainBrainProviderId = `acp:${ExternalAgentKind}`;
@@ -333,7 +339,7 @@ export interface ExternalClientConnection extends ExternalAgentBinding {
 }
 
 export function canUseExternalChat(client: Pick<ExternalClientConnection, "kind" | "capabilities" | "verifiedAt" | "version">): boolean {
-  if (!MAIN_BRAIN_SUPPORTED_KINDS.some(k => k === client.kind)) return false;
+  if (!EXTERNAL_CHAT_KINDS.some(k => k === client.kind)) return false;
   return client.kind !== "codex" || Boolean(client.capabilities?.mainBrain && client.version?.trim()
     && Number.isFinite(client.verifiedAt) && (client.verifiedAt ?? 0) > 0);
 }

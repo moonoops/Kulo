@@ -9,7 +9,7 @@ import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { memberBindingBlock, memberTicketInScope } from "./workspace-binding.js";
-import { assistantFromModel, memberAssistant, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
+import { assertAssistantAllowed, assistantFromModel, memberAssistant, resolveConversationAssistant, withEffort } from "./topic-assistant.js";
 import { executorGrantKey } from "./worker-model.js";
 
 type ReadTx = Pick<Tx, "doc">;
@@ -37,6 +37,7 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
   const owner = selected ?? current;
   const a = assistantFromModel(relayEffort ? withEffort(owner, relayEffort) : owner, cfg.externalClients);
   const mb = a.mainBrain;
+  assertAssistantAllowed(a, t.memberExecution?.authorId);
   if (selected && (!mb || mb.provider !== current.mainBrain?.provider || mb.modelId !== current.mainBrain.modelId
     || (current.mainBrain.clientId && mb.clientId !== current.mainBrain.clientId))) {
     throw new KuloHttpError(409, "topic_assistant_changed", "原话题的负责人已改变，无法继续派单。");
@@ -91,6 +92,7 @@ export async function currentDelegationOwner(tx: ReadTx, t: Ticket) {
     if (!binding || sessionProof(binding) !== owner.sessionKey) return;
   }
   const mb = a.mainBrain;
+  if (mb && !P.isKuloMainBrainProvider(mb.provider) && (!t.memberExecution || t.memberExecution.authorId === "kulo")) return;
   if (mb && owner.clientKey && owner.clientId) {
     const c = cfg.externalClients?.[owner.clientId];
     if (!c || !P.verifiedChatModel(c, mb) || clientProof(c) !== owner.clientKey) return;

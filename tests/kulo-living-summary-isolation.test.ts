@@ -108,19 +108,19 @@ describe("LivingSummary isolation", () => {
       if (req.operation !== "run" || !req.mainBrain) throw new Error("Unexpected ACP request");
       seeds.push(req.mainBrain.sessionSeed ?? "");
       return { type: "run", run: {
-        id: req.requestId, kind: "hermes", taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
+        id: req.requestId, kind: "antigravity", taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
         sessionId: `new-${seeds.length}`, text: "Done", permissions: [], events: [], nextSequence: 1,
       } };
     });
     await hub.harness.commit(async tx => {
       const settings = await tx.doc(KuloSettingsDoc);
       settings.externalClients = {
-        "hermes:local": {
-          id: "hermes:local", kind: "hermes", envId: "local", executable: process.execPath,
+        "antigravity:local": {
+          id: "antigravity:local", kind: "antigravity", envId: "local", executable: process.execPath,
           models: [{ id: "test", name: "Test", isDefault: true }], verifiedAt: 1, updatedAt: 1,
         },
       };
-      settings.model.mainBrain = { provider: "acp:hermes", modelId: "test", thinkingLevel: "medium", posture: "federated_os", postureExplicit: true };
+      settings.model.mainBrain = { provider: "acp:antigravity", clientId: "antigravity:local", modelId: "test", thinkingLevel: "medium", posture: "federated_os", postureExplicit: true };
     }, BG);
     await hub._applyLiveSettings((await hub.harness.snapshot(KuloSettingsDoc, BG))!, BG);
     const memory = hub.memoryRuntime.builtinMemory;

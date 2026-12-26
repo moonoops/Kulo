@@ -2,7 +2,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT, withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { canonicalExecutionPath, type EnvManager } from "@kulo/env";
-import { ROOT_CONVERSATION_ID, type AgentChange, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import * as AR from "./agent-routing.js";
 import { explicitMemberProject, memberModelProof, memberProjectAllowed, resolveWorkspaceExecutor } from "./workspace-executor.js";
@@ -15,11 +15,12 @@ import { assistantConflict, resolveConversationAssistant, withEffort } from "./t
 import { chatRoutingData } from "./chat-submissions.js";
 import { memberFileBoundary } from "./member-preview.js";
 import * as BT from "./action-confirmations.js";
+import { assignmentConnections, privateConnectionChat } from "./connection-access.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { asRecord, compact, readNonEmptyString as nonEmpty } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
-import { canSwitchEnvDuringRecovery, reconcileTopicRoutingTarget } from "./env-routing-policy.js";
+import { reconcileTopicRoutingTarget } from "./env-routing-policy.js";
 import { WORKSPACE_REPLY } from "./workspace-context.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { assignmentInputs, registerPostTurnSettlementHost } from "./workspace-workflow.js";
@@ -91,8 +92,6 @@ export async function resolveOriginTurnControlInputs(
 
 interface TicketDispatchWorkerOps {
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
-  resolveWorkerAgent?: (p: string | undefined, m: string, t: P.ThinkingEffort) => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
-  workerTools?: (opts: { executionDomain: "computer" | "android" | undefined; androidTargetIds: readonly string[]; allowSubagents: boolean; readOnly?: boolean; hasProject?: boolean }) => Pick<AgentChange, "extensions" | "tools">;
   discardTicketStagedWorkspace?: (ticket: Readonly<P.TicketRecord>) => Promise<unknown>;
 }
 interface TicketDispatchServiceDeps {
@@ -200,6 +199,9 @@ export class TicketDispatchService {
     const getEnv = (id: string) => d.envManager.getEnvDescriptor(id);
     const checkReplayModel = (t: Readonly<P.TicketRecord>, current: Pick<typeof cfg, "roles" | "externalClients">) => {
       if (t.delegation && t.delegation.fingerprint !== fingerprint) fail(409, "dispatch_command_conflict", "该委托编号已用于其他内容，请核对原任务。");
+      if (t.connectionIds?.length && S.isTicketUnfinished(t)) {
+        assignmentConnections(d.connectionManager, t.connectionIds, t.memberExecution, t.connectionRevisions ?? {}, privateConnectionChat(st0, originConvId));
+      }
       if (t.memberExecution) return;
       if (t.externalExecution?.modelRequirement?.modelId !== p.modelId || (p.modelId && (
         AR.resolveRequestedAgentId(requestedAgent, current.roles, current.externalClients, { exactModel: true, envId: t.envId }) !== t.role
@@ -236,20 +238,13 @@ export class TicketDispatchService {
     if (recGuard && !p.projectId && !p.workspaceDir) p.workspaceDir = st0!.tickets[recGuard.ticketId]!.workspaceDir;
 
     const connIds = [...new Set(p.connectionIds ?? [])];
-    let connRevs: Record<string, number> = {};
     if (connIds.length > 32 || connIds.some((id) => typeof id !== "string" || !id.trim())) throw new Error("任务连接授权无效。");
-    if (connIds.length) {
-      const avail = (await d.connectionManager.snapshot()).connections;
-      const known = new Set(avail.map((c) => c.id));
-      if (connIds.some((id) => !known.has(id))) throw new Error("任务引用了不存在的连接。");
-      connRevs = Object.fromEntries(avail.filter((c) => connIds.includes(c.id)).map((c) => [c.id, c.revision]));
-    }
 
     const setsSnap = await d.harness.snapshot(SettingsAssistantDoc, ctx);
     const revId = nonEmpty(p.reviewTicketId);
     const reviewTarget = revId ? TD.validateReviewTargetTicket(st0, await d.harness.snapshot(KuloProjectsDoc, ctx), setsSnap, originConvId, revId) : undefined;
     if (reviewTarget && nonEmpty(p.projectId) && reviewTarget.projectId && p.projectId!.trim() !== reviewTarget.projectId) {
-      fail(409, "review_project_mismatch", "评审工单指定的项目与被评审任务所属项目不一致。");
+      fail(409, "review_project_mismatch", "评审工单与被评审任务的工作目录不一致。");
     }
     const originIsSettings = !S.isOrchestratorConversation(originConvId, st0) && isActiveSettingsConversation(originConvId, setsSnap);
     const originTopicId = originIsSettings ? settingsTopicId(originConvId) : st0?.conversationToTopic?.[String(originConvId)] ?? "root";
@@ -269,10 +264,11 @@ export class TicketDispatchService {
       resolveWorkspaceExecutor(st, originConvId, settings, p, dispatchSource, !!mem?.enabled && !mem.unverifiedReplica && !mem.pendingRevokeAll, rawSender.text, recTicket, !!mem?.unverifiedReplica);
     if (!st0) fail(409, "member_unavailable", "无法核对当前成员，请重新打开对话。");
     const member = resolveMember(st0, cfg, await d.harness.snapshot(BuiltinMemoryDoc, ctx));
+    const connRevs = assignmentConnections(d.connectionManager, connIds, member.memberExecution, undefined, privateConnectionChat(st0, originConvId));
     if (member.routing.readOnly) {
       p = { ...p, workspaceMode: "read_only", inheritBrowserSession: member.memberExecution.previewOnly ? false : p.inheritBrowserSession };
     } else if (modelDispatch && p.workspaceMode === "direct" && hubTrust !== "trusted") {
-      fail(400, "invalid_workspace_mode", "项目写任务在隔离沙箱模式下默认在隔离副本（staged）中执行，模型不能直接指定 direct 模式。");
+      fail(400, "invalid_workspace_mode", "在沙箱模式下，写入工作目录的任务默认使用隔离副本（staged），模型不能指定 direct 模式。");
     }
     if (d.materialSelector && member.memberExecution.mode === "delegated" && contextSummary) {
       const optional = contextSummary.split("\n").map((text, i) => ({ id: `context-${i}`, text }));
@@ -332,7 +328,7 @@ export class TicketDispatchService {
     if (!extBind && isAndroid) fail(409, "member_android_unavailable", "该成员的内置执行环境不支持操控手机，请选择具备手机工具的成员。");
     const isHubRemote = P.isHubRemoteAgentBinding(extBind);
     const targetIsLocal = isLocal(targetEnvId) || targetEnvId === "local";
-    if (proj && !isHubRemote && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与项目所属设备一致。");
+    if (proj && !isHubRemote && proposedEnv && proposedEnv !== proj.deviceId) fail(400, "project_binding_conflict", "执行设备必须与工作目录所在设备一致。");
     const pathApi = proj?.platform === "win32" || TD.isWinPath(proj?.workspaceDir ?? "") ? path.win32 : path.posix;
     if (proj && nonEmpty(p.workspaceDir)) {
       const projRoot = pathApi.resolve(proj.workspaceDir);
@@ -341,7 +337,7 @@ export class TicketDispatchService {
       const inProj = modelDispatch
         ? (TD.isInsideDir(pathApi, projRoot, reqWs) || TD.isInsideDir(pathApi, projRoot, reqWsCanon))
         : (reqWs === projRoot || reqWsCanon === projRoot);
-      if (!inProj) fail(400, "project_binding_conflict", "工作目录必须与项目授权目录一致。");
+      if (!inProj) fail(400, "project_binding_conflict", "工作目录必须与已授权的目录一致。");
     }
     const targetDesc = getEnv(targetEnvId);
     const targetTrust = P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
@@ -387,7 +383,7 @@ export class TicketDispatchService {
     const isReadOnly = reqRO;
     const defWrite: P.ExternalWorkspaceMode = "staged";
     if (!reqRO && p.workspaceMode === "staged" && (!proj || extBind?.kind === "grok-bot")) {
-      fail(409, "staging_unavailable", "暂存需要支持隔离副本的项目，未改为直接写入。");
+      fail(409, "staging_unavailable", "暂存需要支持隔离副本的工作目录，未改为直接写入。");
     }
     const extWs: P.ExternalWorkspaceMode | undefined = isHubRemote || !proj ? undefined : reqRO ? "read_only" : p.workspaceMode ?? defWrite;
     const effExecMode = !extBind ? "sandboxed" : P.resolveEffectiveExecutionMode({ hubTrustMode: hubTrust, descriptor: targetDesc, isLocal: targetIsLocal });
@@ -420,7 +416,7 @@ export class TicketDispatchService {
       if (proj) {
         assertProjectBinding(projsDoc, proj.id, proj.revision);
         if (projsDoc.checkpointRestores?.[proj.id] || (projsDoc.projects[proj.id]?.workspaceEpoch ?? 0) !== (proj.workspaceEpoch ?? 0)) {
-          fail(409, "checkpoint_scope_changed", "项目文件正在恢复或已经变化，请重新核对任务。");
+          fail(409, "checkpoint_scope_changed", "工作目录中的文件正在恢复或已经变化，请重新核对任务。");
         }
       }
       const isSetOrigin = !S.isOrchestratorConversation(originConvId, st) && isActiveSettingsConversation(originConvId, curSet);
@@ -435,7 +431,7 @@ export class TicketDispatchService {
         fail(404, "topic_deleted", "原会话已失效。");
       }
       if (!memberProjectAllowed(liveTopic, domain.projectId, proj, explicitId)) fail(403, "project_not_linked", "话题目录已更改，请重新选择。");
-      if ((liveTopic?.projectId ?? null) !== (originTopic?.projectId ?? null)) fail(409, "project_binding_changed", "会话所属项目已改变，请重新派单。");
+      if ((liveTopic?.projectId ?? null) !== (originTopic?.projectId ?? null)) fail(409, "project_binding_changed", "会话的关联目录已改变，请重新派单。");
       const settings = await tx.doc(KuloSettingsDoc);
       if (!p.ownerAssistant) {
         const current = await resolveConversationAssistant(tx, originConvId);
@@ -481,7 +477,7 @@ export class TicketDispatchService {
           || executionDomain !== (failed.executionDomain ?? "computer")
           || androidDeviceIds.some((id) => !TD.androidTargetsOf(failed).includes(id))
           || connIds.some((id) => !failed.connectionIds?.includes(id) || connRevs[id] !== failed.connectionRevisions?.[id])
-        ) throw new Error("替代方案必须关联原任务并保持原设备、项目、连接和只读授权边界。");
+        ) throw new Error("替代方案必须关联原任务并保持原设备、目录、连接和只读授权边界。");
         if (nonEmpty(p.workspaceDir) && pathApi.normalize(p.workspaceDir!) !== pathApi.normalize(failed.workspaceDir)) {
           throw new Error("自动恢复不能扩大原任务的工作目录。");
         }
@@ -497,7 +493,7 @@ export class TicketDispatchService {
       for (const sup of p.supersedes ?? []) {
         const old = st.tickets[sup.ticketId];
         if (!old || (old.status !== "ready" && old.status !== "failed") || !sameRecoveryScope(old, { originTopicId: txTopicId, projectId: proj?.id })) {
-          throw new Error("只能替代同一会话和项目中已完成或失败的任务。");
+          throw new Error("只能替代同一会话和工作目录下已完成或失败的任务。");
         }
         if (!supersededIds.includes(old.id)) supersededIds.push(old.id);
       }
@@ -568,6 +564,7 @@ export class TicketDispatchService {
         this.#redact,
       );
       const recState = supersededIds.map((id) => st.tickets[id]?.recovery).find((v) => v?.state === "recovering");
+      assignmentConnections(d.connectionManager, connIds, current.memberExecution, connRevs, privateConnectionChat(st, originConvId));
       const draft = compact({
         id: ticketId, commandId: p.commandId, boardId, reviewTicketId: txReview?.id, reviewSourceKey: txReview && reviewSourceKey(txReview),
         title: p.title.trim(), userSummary: nonEmpty(p.userSummary), goal: p.goal.trim(), scope: p.scope.trim(),
@@ -680,16 +677,6 @@ export class TicketDispatchService {
     if (!conv || aid === undefined) return false;
     const items = (await conv.entries({ minEntryId: aid as EntryId, maxEntryId: aid as EntryId }, 1, undefined, ctx)).items;
     return BT.assistantEntryHasBrowserCall(items.find((i) => Number(i.id) === aid));
-  }
-
-  async #coordinatorEvidencePaths(originConvId: number, inputs: readonly EntryRecord[], targetEnvId: string, boundEnvId: string | undefined, ctx: Context) {
-    let coordEnvId = boundEnvId;
-    if (!coordEnvId) { try { coordEnvId = this.#d.envManager.pickDefaultEnvId(); } catch { return []; } }
-    if (coordEnvId !== targetEnvId || !inputs.length) return [];
-    const conv = await this.#d.harness.conversation(originConvId as ConversationId, ctx);
-    if (!conv) return [];
-    const page = await conv.entries({ minEntryId: Math.min(...inputs.map((e) => Number(e.id))) as EntryId }, 200, undefined, ctx);
-    return TD.collectCoordinatorEvidencePaths(page.items, { redact: this.#redact });
   }
 
   async #recentPriorUserTurns(

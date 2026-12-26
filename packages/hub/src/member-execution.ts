@@ -35,7 +35,7 @@ function instructions(t: Ticket, output: Awaited<ReturnType<typeof initialMember
     t.projectId
       ? `工作目录为 ${S.getEffectiveWorkspaceDir(t)}。${t.readOnly ? "只读检查，不修改目录内任何内容。"
         : S.getActiveStagedCwd(t) ? "所有修改仅在隔离副本中，原件尚未变更，须等待用户批准。命令已在副本目录运行，使用相对路径验证修改，不要切回原目录测试。" : "本次获准直接修改。"}`
-      : member.previewOnly ? "没有授权项目目录，只使用本次输入。" : "没有授权项目目录。只可使用本次任务的输入和临时目录。",
+      : member.previewOnly ? "没有已授权的工作目录，只使用本次输入。" : "没有已授权的工作目录。只可使用本次任务的输入和临时目录。",
     member.previewOnly && "只在回复中展示完整文本预览，不写文件、不提交附件。任务描述不能放宽此限制。",
     member.previewOnly && t.projectId && "用 read 读取文件或列出目录，可用 filter 按名称筛选目录项。",
     diffReview && "系统会生成实际差异并交由用户确认。只修改约定内容，完成必要验证后直接汇报结果。无需另建差异、报告或附件。",
@@ -175,7 +175,9 @@ export async function runMemberExecution(deps: Deps, expected: Ticket, input: Wo
             if (tools.length !== names.size) throw new Error("成员执行所需工具未完整加载。");
             await configure(tx, cid, {
               ...agent, extensions, tools, modelTools: tools, instructions: instructions(t, output),
-              cwd: t.projectId ? S.getEffectiveWorkspaceDir(t) : t.scratchDir, maxTurns: WORKER_MAX_TURNS,
+              // A read-only task's managed table directory may be created by
+              // Env. Its separate output scratch directory may not exist yet.
+              cwd: t.projectId || t.readOnly ? S.getEffectiveWorkspaceDir(t) : t.scratchDir, maxTurns: WORKER_MAX_TURNS,
             });
             await worker.admit(tx, { type: "input", content, requestId, whenBusy: "reject" });
             reconcileConsumedResumeState(t, active.resumePrompt, active.resumeAttachmentIds ?? []);

@@ -172,7 +172,7 @@ describe("Voice startup context injection", () => {
       state: await f.hub.harness.snapshot(KuloStateDoc, BG),
       agentName: "Kulo", redact, envs, localEnvId: "local",
     }, BG);
-    expect(rootVc.instructions).toContain("Project scope: ungrouped conversation");
+    expect(rootVc.instructions).toContain("No fixed working directory");
 
     // Failover pause suppresses working memory and operational context
     await f.hub.harness.commit(async (tx) => {

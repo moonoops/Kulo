@@ -15,7 +15,7 @@ describe("settings entry points", () => {
     expect(SETTINGS_GROUPS.map((g) => g.zh)).toEqual(["常规", "AI 与能力", "连接与系统"]);
     for (const label of [
       "常规", "AI 与能力", "连接与系统",
-      "通用", "用户偏好", "数据与记忆", "模型 &amp; 订阅", "Agents 管理", "工具技能", "服务与凭据", "设备互联", "系统权限",
+      "通用", "用户偏好", "数据与记忆", "模型 &amp; 订阅", "Agents 管理", "工具技能", "连接与凭据", "设备互联", "系统权限",
       "搜索设置",
     ]) expect(html).toContain(label);
     for (const label of ["定时任务", "已归档会话", "历史范围与清空", "项目范围", "已连接工具", "工具参数"]) {
@@ -25,8 +25,19 @@ describe("settings entry points", () => {
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(findSettingsPages()).toHaveLength(9);
     expect(html).not.toContain("第三方 Personal Agent");
+    for (const word of ["服务与凭据", "连接器", "飞书", "Telegram"]) expect(findSettingsPages(word)).toContain("connections");
+    for (const word of ["其他信息", "参考信息"]) expect(findSettingsPages(word)).toContain("memory");
+    for (const path of ["?settings=connections&tab=information", "#/settings/connections/information", "#settings:connections?tab=information", "#/settings/information"]) {
+      expect(settingsLink(new URL("https://kulo.invalid/" + path))).toBe("memory");
+    }
     expect(findSettingsPages("USER.md")).toEqual(["profile"]);
     expect(findSettingsPages("助理身份")).toEqual(["assistantProfile"]);
+    expect(findSettingsPages("执行权限")).toEqual(["permissions"]);
+    expect(findSettingsPages("沙箱")).toEqual(["permissions"]);
+    expect(findSettingsPages("自动归档")).toEqual(["memory"]);
+    expect(findSettingsPages("已完成任务显示时长")).toEqual(["appearance"]);
+    expect(findSettingsPages("高级网络选项")).toEqual(["roles"]);
+    expect(findSettingsPages("运行设置")).toEqual([]);
     expect(findSettingsPages("Personal Bots")).toEqual(["roles"]);
     expect(findSettingsPages()).not.toContain("schedules");
     expect(findSettingsPages()).not.toContain("archives");
@@ -51,14 +62,14 @@ describe("settings entry points", () => {
     }
     for (const [legacy, target] of [
       ["defaultAI", "models"], ["apps", "models"], ["api", "models"], ["background", "models"],
-      ["personalBots", "roles"], ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"], ["projects", "permissions"],
+      ["personalBots", "roles"], ["history", "memory"], ["service", "memory"], ["toolOptions", "capabilities"], ["skills", "capabilities"],
     ] as const) {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + legacy))).toBe(target);
     }
     expect(findSettingsPages("智能体")[0]).toBe("roles");
     expect(findSettingsPages("定时任务")).toEqual(["schedules"]);
     expect(findSettingsPages("不存在的设置")).toEqual([]);
-    for (const key of ["toString", "__proto__", "../permissions", "schedules?cancel=1"]) {
+    for (const key of ["projects", "toString", "__proto__", "../permissions", "schedules?cancel=1"]) {
       expect(settingsLink(new URL("https://kulo.invalid/#settings/" + key))).toBeUndefined();
     }
     expect(modulePage("identity", "configure-memory")).toBe("memory");
@@ -89,9 +100,10 @@ describe("settings entry points", () => {
     expect(modelsHtml).not.toContain("新话题默认 AI");
     expect(modelsHtml).not.toContain("模型与订阅视图");
 
-    const rolesHtml = renderToStaticMarkup(<AgentsModule settings={makeSettings()} onSettingsUpdated={noop} />);
-    expect(rolesHtml).not.toContain("角色预设");
-    expect(rolesHtml).toContain("运行设置");
+    const rolesHtml = renderToStaticMarkup(<AgentsModule settings={makeSettings()} />);
+    for (const label of ["角色预设", "运行设置", "运行状态", "运行策略", "助理身份", "并发智能体上限", "超时检查"]) {
+      expect(rolesHtml).not.toContain(label);
+    }
     expect(rolesHtml).not.toContain("第三方 Agent");
 
     const tools = renderToStaticMarkup(

@@ -1,4 +1,4 @@
-import type { ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
+import { matchesTopicDirectory, type ProjectView, type TicketCardView, type TopicSummary } from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
 import type { ReliableEnvelopeInput } from "./reliable-outbox";
 
@@ -14,7 +14,7 @@ function reject(code: string, message: string): never {
   throw Object.assign(new Error(message), { code });
 }
 function changed(): never {
-  return reject("project_binding_changed", t("项目或授权已变更，请核对后重新编辑发送。", "The project or its access changed. Check the destination and edit your message before sending again."));
+  return reject("project_binding_changed", t("目录或授权已变更，请核对后重新编辑发送。", "The folder or its permissions changed. Check the destination and edit your message before sending again."));
 }
 
 // The directory id and its grant version identify a location without persisting a path or project notes.
@@ -37,16 +37,20 @@ export function chatProjectBinding(routes: ChatRoutes, target: { topicId?: strin
   if (projectId == null) return null;
   const p = routes.projects.find((x) => x.id === projectId);
   if (p?.dataPolicy !== undefined) {
-    reject("project_data_policy_unsupported", t("当前无法保证资料只留在这台设备，项目已暂停。", "This project is paused because its data cannot be kept on this device."));
+    reject("project_data_policy_unsupported", t("当前无法保证资料只留在这台设备，已暂停发送。", "Sending is paused because the data cannot be kept on this device."));
   }
-  if (!p || !p.id || p.deletedAt != null || p.error || !p.deviceId || !p.directoryId || !Number.isSafeInteger(p.grantRevision)
+  if (!p || !p.id || p.deletedAt != null || p.error || p.requiresAuthorization || !p.deviceId || !p.directoryId || !Number.isSafeInteger(p.grantRevision)
     || p.grantRevision < 1 || (p.availability !== "ready" && p.availability !== "offline")) {
-    reject("project_directory_unavailable", t("项目访问权限已变更，请检查项目授权后重试。", "Project access changed. Check the project permissions and try again."));
+    reject("project_directory_unavailable", t("目录不可用，请检查目录授权后重试。", "The folder is unavailable. Check its permissions and try again."));
+  }
+  // A migrated conversation keeps its original grant even after the same folder is authorized again.
+  if (topic?.projectId && !matchesTopicDirectory(topic, projectId, p.grantRevision)) {
+    reject("project_binding_changed", t("目录授权已变更，请在话题设置中核对关联目录。", "Folder access changed. Check linked folders in topic settings."));
   }
   if ([target.targetDeviceId, topic?.targetDeviceId, ticket?.envId].some((id) => id && id !== p.deviceId)) {
-    reject("project_topic_device_locked", t("指定设备与项目所在设备不一致，请重新确认。", "The selected device does not match the project device. Check the destination."));
+    reject("project_topic_device_locked", t("指定设备与目录所在设备不一致，请重新确认。", "The folder is on a different device. Check the destination."));
   }
-  if (p.availability === "offline") reject("project_device_offline", t("项目设备离线，请等它上线后再试。", "The project device is offline. Try again when it reconnects."));
+  if (p.availability === "offline") reject("project_device_offline", t("目录所在设备已离线，请等它上线后再试。", "The device hosting this folder is offline. Try again when it reconnects."));
   return binding(p.id, p);
 }
 

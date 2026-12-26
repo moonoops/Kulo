@@ -41,6 +41,18 @@ export const privateBatchCall = (name: string, args: unknown) =>
   name === "kulo_batch_read" && isRecord(args) && Array.isArray(args.sources)
     && args.sources.some(source => source !== "kulo_tool_output_read");
 
+// Connection visibility can be reduced between two turns. Preserve the
+// verbatim transcript locally, but never copy raw tool data or its answer
+// into a subsequent model request, memory or the searchable history index.
+const connectionTools = new Set([
+  "kulo_connections", "kulo_connection_use", "kulo_connection_describe", "kulo_connection_request", "kulo_connection_grant", "kulo_connection_decide",
+  "kulo_lark_bridge", "kulo_spark_mail", "kulo_home_assistant", "kulo_assistant_digests", "kulo_assistant_event_read", "kulo_assistant_read",
+]);
+function connectionMessage(msg: Message) {
+  if (msg.role === "assistant") return msg.content.some(p => p.type === "toolCall" && connectionTools.has(p.name));
+  return msg.role === "toolResult" && (connectionTools.has(msg.toolName) || msg.nestedCalls?.calls.some(c => connectionTools.has(c.name)));
+}
+
 function privateBatchMessage(msg: Message) {
   if (msg.role === "assistant") return msg.content.some(p => p.type === "toolCall" && privateBatchCall(p.name, p.arguments));
   return msg.role === "toolResult" && msg.toolName === "kulo_batch_read" && isRecord(msg.details) && msg.details.privateContext === true;
@@ -58,13 +70,14 @@ export function withoutPriorPrivateBatches(messages: readonly Message[]): readon
       if (restricted) for (let j = start; j < i; ++j) hidden.add(j);
       start = i;
       restricted = false;
-    } else if (privateBatchMessage(m)) restricted = true;
+    } else if (privateBatchMessage(m) || connectionMessage(m)) restricted = true;
   }
   return hidden.size ? messages.filter((m, i) => m.role === "system" || !hidden.has(i)) : messages;
 }
 
 export const messageUsesTool = (msg: Message, names: ReadonlySet<string>): boolean =>
   ((names === HEALTH_PRIVATE_TOOL_NAMES || names === MEMORY_TOOL_ECHO_SKIP_NAMES) && privateBatchMessage(msg))
+  || (names === HEALTH_PRIVATE_TOOL_NAMES && connectionMessage(msg))
   || (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isMemberWorkResult(msg))
   || (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((c) => names.has(c.name))))
   || (Array.isArray(msg.content) && msg.content.some((p) => p.type === "toolCall" && names.has(p.name)));

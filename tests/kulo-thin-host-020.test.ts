@@ -22,6 +22,7 @@ import {
   type ExternalClientConnection, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
+import { isExternalAgentRequest } from "../packages/env/src/external-agent-validation.js";
 import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { startExternalAgentMcp, startMainBrainMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
@@ -31,6 +32,7 @@ import { createHubCapabilityAssembly } from "../packages/hub/src/core/hub-capabi
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
 import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
 import { createOrchestratorCodingGuardExtension } from "../packages/hub/src/orchestrator-coding-guard.js";
+import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc, WorkerRelayEntry, type KuloDurableState } from "../packages/hub/src/state.js";
@@ -261,7 +263,9 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     expect(arb({ kind: "claude-code", scope: "worker_project", nativeWebSearch: true }).suppressedReasons.kulo_web).toBe("native_web_search");
 
     const dshWorker = arb({ kind: "dsh", scope: "worker_project", promptCapabilities: { image: false }, nativeWebSearch: false });
-    expect(dshWorker.enabledMcpTools).toEqual(expect.arrayContaining(["kulo_present", "kulo_web"]));
+    expect(dshWorker.enabledMcpTools).toContain("kulo_web");
+    expect(dshWorker.enabledMcpTools).not.toContain("kulo_present");
+    expect(dshWorker.suppressedReasons.kulo_present).toBe("main_only");
 
     const hermesMain = arb({ kind: "hermes", posture: "federated_os", nativeWebSearch: true, nativeBrowser: true });
     expect(hermesMain.suppressedReasons.kulo_web).toBe("native_web_search");
@@ -272,7 +276,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
     const hermesWorker = arb({ kind: "hermes", posture: "federated_os", scope: "worker_project", nativeBrowser: true });
     expect(hermesWorker.suppressedReasons.kulo_browser).toBe("native_browser");
-    expect(hermesWorker.suppressedReasons.kulo_present).toBe("worker_with_vision");
+    expect(hermesWorker.suppressedReasons.kulo_present).toBe("main_only");
 
     expect(arb({ kind: "antigravity", nativeWebSearch: true }).suppressedReasons.kulo_web).toBe("native_web_search");
     const opencodeWorker = arb({ kind: "opencode", scope: "worker_project", nativeWebSearch: true });
@@ -878,6 +882,11 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
       mainBrain: { enabled: true, provider: "acp:antigravity", posture: "isolated_brain", clientId: agyClient.id, envId: "local" },
     })).toEqual({ role: `client:${agyClient.id}`, source: "default", taskKind: "coding", readOnly: false });
 
+    const dshClient = makeExtClient("dsh", "local");
+    expect(() => resolveAgentDispatch({
+      roles: defaultRolePresets(), externalClients: { [dshClient.id]: dshClient }, envId: "local", onlineEnvIds: new Set(["local"]),
+      mainBrain: { enabled: true, provider: "acp:dsh", posture: "isolated_brain", clientId: dshClient.id, envId: "local" },
+    })).toThrow(expect.objectContaining({ code: "no_external_worker_available" }));
     const hermesClient = makeExtClient("hermes", "local");
     expect(() => resolveAgentDispatch({
       roles: defaultRolePresets(), externalClients: { [hermesClient.id]: hermesClient }, envId: "local", onlineEnvIds: new Set(["local"]),
@@ -1178,5 +1187,41 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     }));
     expect(ocWorkerTools).not.toContain("kulo_web");
     expect(cursorWorkerTools).toContain("kulo_web");
+
+    // Check the final wire request and the Env's registered tools, including clients without vision.
+    for (const kind of ["dsh", "cursor"] as const) for (const projectId of ["proj-1", undefined]) {
+      const withPhone = kind === "cursor" && !!projectId;
+      const ticket = makeTicket({
+        projectId, workspaceDir: root, readOnly: true, executionVersion: "member-v1",
+        androidDeviceIds: withPhone ? ["phone-1"] : undefined,
+        memberExecution: { version: 1, memberId: "coder", name: "Coder", authorId: "kulo", mode: "delegated",
+          instructions: "Review", scope: "topic", grantKey: "test", sourceEntryId: 1, assistant: { defaultModel: "m1", thinkingLevel: "off" } },
+        externalExecution: { runId: "r-review", binding: { kind, envId: "local", verifiedAt: 1 }, allowSubagents: false, children: {}, workspaceMode: "read_only" },
+      });
+      const selected = capW.resolveExternalWorkerMcpTools(ticket);
+      const request = buildExternalAgentRunRequest({
+        ticket, runId: "r-review", runEpoch: 1, isResumingNativeSession: false, materialized: [], localEnvId: "local",
+        memoryEnabled: false, hasConnections: false, enabledMcpTools: selected, ...capW.getCapabilityFlags(ticket),
+      });
+      expect(isExternalAgentRequest(request)).toBe(true);
+      expect(request.enabledMcpTools).toEqual(selected);
+      expect(request.androidAvailable).toBe(withPhone);
+      expect(selected.includes("kulo_android")).toBe(withPhone);
+      const reached: string[] = [];
+      const server = await startExternalAgentMcp({
+        runId: request.requestId, taskId: request.taskId, runEpoch: request.runEpoch, cwd: request.cwd,
+        allowSubagents: request.allowSubagents, enabledTools: request.enabledMcpTools,
+        memoryEnabled: request.memoryEnabled, hasConnections: request.hasConnections,
+        browserPoolEnabled: request.browserPoolEnabled, desktopEnabled: request.desktopEnabled, androidAvailable: request.androidAvailable,
+        handler: async (inv) => { reached.push(inv.name); return { ok: true }; },
+      });
+      try {
+        const cli = mcpClient(server.server.url, server.server.headers[0]!.value);
+        expect((await cli.list()).sort()).toEqual([...selected].sort());
+        await cli.call("kulo_task_context");
+        expect((await cli.call("kulo_present", { action: "inspect_asset", asset_id: "test" })).body.error).toMatchObject({ code: -32602 });
+        expect(reached).toEqual(["kulo_task_context"]);
+      } finally { await server.close(); }
+    }
   });
 });

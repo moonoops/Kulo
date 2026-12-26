@@ -775,7 +775,7 @@ export class ExternalAgentService {
     return Q.isValidQuotaProbeResult(res) ? res : Q.quotaStatus(val.kind, "unavailable", "Quota snapshot failed validation");
   }
 
-  stopProject(projectId: string): Promise<boolean> { return this.#stopMatching((s) => s.projectId === projectId, "Project grant revoked"); }
+  stopProject(projectId: string): Promise<boolean> { return this.#stopMatching((s) => s.projectId === projectId, "Directory grant revoked"); }
   stopWorkspace(cwd: string): Promise<boolean> {
     const actual = canon(cwd);
     return this.#stopMatching((s) => within(s.cwd, actual) || within(actual, s.cwd), "Workspace cleanup requested");

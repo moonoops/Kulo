@@ -1,5 +1,5 @@
 import { Chip } from "@heroui/react";
-import { isWatchOsPlatform, type DeviceClientKind, type DeviceConnectionMode, type EnvNodeDescriptor, type InterconnectedDevice } from "@kulo/protocol";
+import { isWatchOsPlatform, type DeviceClientKind, type DeviceSystemInfo, type EnvNodeDescriptor, type InterconnectedDevice } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../kulo-i18n";
 import { KuloIcon } from "../kulo-icon";
 import type { KuloIconName } from "../kulo-icons";
@@ -18,14 +18,18 @@ export function watchDeviceIds(paired: readonly Pick<InterconnectedDevice, "id" 
   return ids;
 }
 
-const DEVICE_ICONS: Record<DeviceClientKind, KuloIconName> = { computer: "devices", android: "smartphone", ios: "smartphone", watchos: "watch" };
-export const DeviceTypeIcon = ({ kind, size }: { kind: DeviceClientKind; size: number }) => <KuloIcon name={DEVICE_ICONS[kind]} size={size} />;
-
-export function WatchConnectionBadge({ mode }: { mode?: DeviceConnectionMode }) {
-  const { t } = useI18n();
-  const label = mode === "companion-relay" ? t("经 iPhone 中继", "Via iPhone")
-    : mode === "direct-lan" || mode === "direct-public" || mode === "direct-relay" ? t("直连", "Direct") : null;
-  return label ? <Chip size="sm" variant="soft"><Chip.Label>{label}</Chip.Label></Chip> : null;
+type FormFactor = DeviceSystemInfo["formFactor"];
+const computers = { server: "server", desktop: "desktop", laptop: "laptop", mini: "mini" } as const;
+function deviceIcon(kind: DeviceClientKind, shape?: FormFactor): KuloIconName {
+  if (kind === "watchos") return "watch";
+  if (kind === "ios" || kind === "android") {
+    if (shape === "tablet") return "tablet";
+    return kind === "ios" ? "smartphone" : "android-phone";
+  }
+  return shape && shape !== "tablet" && shape !== "phone" ? computers[shape] : "devices";
+}
+export function DeviceTypeIcon({ kind, size, formFactor }: { kind: DeviceClientKind; size: number; formFactor?: FormFactor }) {
+  return <KuloIcon name={deviceIcon(kind, formFactor)} size={size} />;
 }
 
 export function WatchMessageSourceBadge() {

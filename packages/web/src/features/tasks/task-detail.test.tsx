@@ -52,6 +52,17 @@ afterEach(() => {
 });
 
 describe("task detail projection", () => {
+  it("links directory-bound tasks only to the original conversation and keeps the exact target visible", () => {
+    const html = render({ status: "waiting", originTopicId: "item", projectId: "internal-id",
+      waiting: { reason: "project", since: 1 } }, { onOpenOrigin: vi.fn(), deviceName: "工作站" });
+    expect(html).toContain("原会话");
+    expect(html).toContain("等待目录可用");
+    expect(html).toContain("工作站");
+    expect(html).toContain(ticket.workspaceDir);
+    expect(html).not.toMatch(/项目|internal-id/);
+    expect(render({ projectId: "internal-id" })).not.toContain("原会话");
+  });
+
   it("prioritizes completed results, compacts paths, and surfaces failure/recovery once", () => {
     const ready = render({ status: "ready", latestReport: { state: "ready", summary: "页面已保存", deliverable: "已生成 index.html", at: 2 } });
     expect(ready).toContain("交付结果");

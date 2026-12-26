@@ -10,14 +10,20 @@ import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
 
 export type { ApprovedRecurringPlan };
-export interface ApprovedBindings { grants: readonly string[]; account?: string }
+export interface ApprovedBindings { grants: readonly string[]; account?: string; handoffGrant?: string }
+export interface RecurringStepInput {
+  requestId: string; version: number; runId: string; stepIndex: number;
+  memberId: string; grant: string; instruction: string; material?: string; signal: AbortSignal; evolverId?: string;
+}
+export interface RecurringHandoff {
+  material: string; restricted: boolean; cost?: number; assertCurrent(): Promise<void>;
+}
 export interface RecurringHost {
   /** Scope, executor and destination must all still match the approval. */
   grant(tx: Pick<Tx, "doc">, plan: ApprovedRecurringPlan, memberId: string): Promise<string | undefined>;
-  execute(input: {
-    requestId: string; version: number; runId: string; stepIndex: number;
-    memberId: string; grant: string; instruction: string; material?: string; signal: AbortSignal; evolverId?: string;
-  }): Promise<{ deliverable: string; cost?: number }>;
+  handoffGrant?(tx: Pick<Tx, "doc">): Promise<string | undefined>;
+  handoff?(input: RecurringStepInput): Promise<RecurringHandoff>;
+  execute(input: RecurringStepInput & { assertSource?: () => Promise<void> }): Promise<{ deliverable: string; cost?: number }>;
   lark?: Pick<LarkConnectorService, "recurringAccount" | "recurringAccess">;
   onPublished?(topicId: string): void;
 }
@@ -25,7 +31,7 @@ export interface RecurringHost {
 export interface ApprovedWork {
   request: ApprovedRecurringPlan;
   grants: string[];
-  account?: RecurringLarkAccount;
+  account?: RecurringLarkAccount; handoffGrant?: string;
   firstAt: number;
   through?: number;
   running?: string;
@@ -38,7 +44,7 @@ export interface ApprovedWork {
 export interface RecurringStepReceipt {
   runId: string; index: number; memberId: string; grant: string;
   status: "started" | "ready" | "failed" | "skipped";
-  startedAt: number; endedAt?: number; deliverable?: string; cost?: number; error?: string;
+  startedAt: number; endedAt?: number; deliverable?: string; cost?: number; error?: string; restricted?: boolean;
 }
 export interface RecurringRun {
   id: string; checkinId: string; version: number; requestVersion: number;

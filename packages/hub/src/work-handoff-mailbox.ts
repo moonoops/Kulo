@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import {
-  defineDoc, UserEntry, type EntryId, type EntryRecord, type Harness, type JsonObject, type Tx,
+  defineDoc, UserEntry, type EntryId, type Harness, type JsonObject, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";

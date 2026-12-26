@@ -319,7 +319,7 @@ export class AssistantCoordinator {
           : (recheckOut ? origEvents : activeBatchEvents);
         const pCardMatter = pCardEvents !== origEvents ? (S.buildAssistantMatterIdentity(pCardEvents) ?? origMatter) : origMatter;
         const pCardIncomingIds = pCardEvents !== origEvents ? S.collectIncomingMessageIds(pCardEvents) : incomingMsgIds;
-        const card = S.upsertAssistantCardInDoc(doc, compact({
+        S.upsertAssistantCardInDoc(doc, compact({
           situationId: sitId, situationKey: cleanKey, kind: "alert" as const, sourceApp: d.appId,
           matterIdentity: pCardMatter, incomingMessageIds: pCardIncomingIds,
           linkedTopicId: keys && target !== "root" ? target : undefined,

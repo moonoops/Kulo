@@ -16,6 +16,7 @@ import { APPEARANCE_COLOR_TOKENS, DEFAULT_APPEARANCE_CUSTOMIZATION, appearanceCo
   appearanceCustomizationVariables as appVars, appearanceFontStack,
   validateAppearanceCustomization as valApp } from "../packages/protocol/src/appearance";
 import { KuloCustomizationService } from "../packages/hub/src/customization.js";
+import { bundledPnpm } from "../packages/hub/src/pnpm-toolchain.js";
 import { prepareWebCustomizationPayload as prepPay } from "../packages/hub/src/customization-payload.js";
 import { probeCustomizationPayload } from "../packages/hub/src/customization-probe.js";
 import { cleanupLocalCustomizationExecutions, createCustomizationSourceArchive as makeArchive,
@@ -714,7 +715,9 @@ async function runnerFx(opts: RunnerFxOpts = {}) {
   });
   let bundledPnpmEntry: string | undefined;
   if (opts.bundledPnpm) {
-    const pkgDir = j(trustedRoot, "node_modules/@kulo/hub/node_modules/pnpm");
+    const hub = j(trustedRoot, "node_modules/@kulo/hub"), pkgDir = j(hub, "node_modules/pnpm");
+    writeJson(j(hub, "package.json"), { name: "@kulo/hub", main: "dist/index.js", dependencies: { pnpm: "11.25.0" } });
+    writeJson(j(sourceRoot, "package.json"), { name: "kulo-monorepo", type: "module", packageManager: "pnpm@11.25.0" });
     writeTree(pkgDir, { "package.json": S({ name: "pnpm", version: "11.25.0", exports: { ".": "./package.json" },
       bin: { pnpm: "bin/pnpm.cjs" } }), "bin/pnpm.cjs": script });
     bundledPnpmEntry = j(pkgDir, "bin/pnpm.cjs");
@@ -733,6 +736,44 @@ describe.skipIf(process.platform !== "darwin")("native customization runner isol
       { checks: PROBE_CHECKS });
     noExec(f.dataDir);
   };
+
+  it("runs the locked native pnpm offline in the build sandbox, including recursive scripts", async () => {
+    const f = await runnerFx({ bundledPnpm: true });
+    const pm = bundledPnpm(process.cwd(), path.resolve("packages/hub"), process.execPath);
+    const hub = j(f.trustedRoot, "node_modules/@kulo/hub"), modules = j(hub, "node_modules");
+    const platform = "@pnpm/exe.darwin-" + process.arch, native = j(modules, platform, "pnpm");
+    const manager = "pnpm@" + pm.version;
+    writeJson(j(hub, "package.json"), { name: "@kulo/hub", main: "dist/index.js", dependencies: { pnpm: pm.version } });
+    writeJson(j(modules, "pnpm/package.json"), { name: "pnpm", version: pm.version, bin: { pnpm: "pnpm" },
+      optionalDependencies: { [platform]: pm.version } });
+    writeFile(j(modules, "pnpm/pnpm"), "#!/bin/sh\nexit 88\n", 0o755);
+    writeJson(j(modules, platform, "package.json"), { name: platform, version: pm.version });
+    fs.copyFileSync(pm.command, native, fs.constants.COPYFILE_FICLONE);
+    writeTree(f.sourceRoot, {
+      "package.json": S({ name: "kulo-monorepo", packageManager: manager, private: true,
+        scripts: { typecheck: "pnpm -r typecheck", test: "node proof.cjs" } }),
+      "pnpm-workspace.yaml": 'packages: ["packages/*"]\n',
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\nsettings: { autoInstallPeers: true, excludeLinksFromLockfile: false }\nimporters: { .: {}, packages/protocol: {}, packages/web: {} }\n",
+      "proof.cjs": 'if (process.env.pnpm_config_offline !== "true") process.exit(96);require("node:fs").appendFileSync(' +
+        S(j(f.sourceRoot, "runs")) + ', process.env.npm_lifecycle_event + " " + process.env.npm_execpath + "\\n");',
+      ...Object.fromEntries(["protocol", "web"].map(name => ["packages/" + name + "/package.json", S({
+        name: "@kulo/" + name, version: "0.0.0", scripts: { typecheck: "node ../../proof.cjs", build: "node ../../proof.cjs" },
+      })])),
+    });
+    vi.stubEnv("PATH", "/usr/bin:/bin");
+    eq(await f.runner.build(f), { checks: WEB_CHECKS });
+    eq(rd(j(f.sourceRoot, "runs")).trim().split("\n"), ["typecheck", "typecheck", "build", "build", "test"].map(c => c + " " + native));
+    noExec(f.dataDir);
+    writeJson(j(f.sourceRoot, "package.json"), { packageManager: "pnpm@12.0.0" });
+    await failCode(f.runner.build(f), "customization_toolchain_unavailable");
+    writeJson(j(f.sourceRoot, "package.json"), { packageManager: manager });
+    fs.unlinkSync(native);
+    fs.symlinkSync(pm.command, native);
+    await failCode(f.runner.build(f), "customization_toolchain_unavailable");
+    fs.unlinkSync(native);
+    writeFile(native, "#!/bin/sh\nexit 88\n", 0o755);
+    await failCode(f.runner.build(f), "customization_toolchain_unavailable");
+  });
 
   it("uses bundled pnpm, refuses symlinks, enforces phases & inheritance", async () => {
     const f = await runnerFx({ bundledPnpm: true });

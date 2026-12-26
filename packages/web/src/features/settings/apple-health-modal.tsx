@@ -5,7 +5,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, SelectField, SettingsTable, StatusAlert, SwitchRow, FoldSection } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, useAbortSlot, usePolling } from "../../lib/async-hooks";
+import { useAbortSlot, usePolling } from "../../lib/async-hooks";
 import { AppleHealthProfileSection, AppleHealthTrainingSection } from "./apple-health-profile-section";
 import * as api from "./health-api";
 import { SettingsList } from "./settings-layout";
@@ -78,7 +78,7 @@ function errText(c: unknown): string {
     }
     if ((c.code ?? c.message) === "health_source_disabled") return t("请先启用 Apple 健康数据源。", "Enable Apple Health before importing.");
   }
-  return formatRedactedError(c, t("无法访问 Apple 健康", "Apple Health is unavailable"));
+  return t("暂时无法访问 Apple 健康，请稍后重试。", "Apple Health is unavailable. Try again later.");
 }
 function summaryLine(s: api.AppleHealthSummaryPreview, date: string, locale: string): string | null {
   const fmt = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
@@ -293,7 +293,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
           </div>
           <Chip size="sm" variant="soft" color={badge.color}>{badge.label}</Chip>
         </div>
-        {status.degraded && status.degradedReason && <StatusAlert status="warning"><span className="break-words">{P.redactSensitiveText(status.degradedReason)}</span></StatusAlert>}
+        {status.degraded && <StatusAlert status="warning">{t("健康同步失败，请稍后重试。", "Sync failed. Try again later.")}</StatusAlert>}
         {sw(t("启用 Apple 健康数据源", "Enable Apple Health"), cfg.enabled && ext?.sourceState !== "owner_paused", (enabled) => void save({ enabled }), blocked || ext === undefined)}
         {sw(t("允许 Kulo 对话读取健康数据", "Allow Kulo chat to read health data"), cfg.aiAccessEnabled, (aiAccessEnabled) => void save({ aiAccessEnabled }))}
       </SettingsList>
@@ -301,9 +301,9 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
         {t("开启对话访问后，Kulo 会将你查询的健康摘要发送给已配置的 AI 模型提供商。开启集群同步后，中枢会将 health.sqlite 加密复制到配对的备用中枢。",
           "When chat access is on, Kulo sends the health summaries you request to your configured AI model provider. With cluster sync enabled, health.sqlite is replicated over an encrypted connection to paired standby Hubs.")}
       </p>
-      <FoldSection title={t("指标覆盖诊断", "Metrics coverage")}>
+      <FoldSection title={t("健康数据覆盖", "Metrics coverage")}>
         <SettingsTable
-          ariaLabel={t("指标覆盖诊断", "Metrics coverage")}
+          ariaLabel={t("健康数据覆盖", "Metrics coverage")}
           columns={(
             <TableCols cols={[
               ["metric", t("指标", "Metric"), "primary", true],
@@ -420,7 +420,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
             <span>
               {trMap(JOB_LABEL, job.status)}
               {job.status === "running" && job.progressRecords !== undefined && t(` · 已读取 ${job.progressRecords} 条`, ` · ${job.progressRecords} records read`)}
-              {job.status === "failed" && job.error && ` · ${P.redactSensitiveText(job.error)}`}
+              {job.status === "failed" && t(" · 请检查导入文件后重试。", " · Check the import file and try again.")}
             </span>
           </div>
         )}

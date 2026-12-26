@@ -249,6 +249,6 @@ export function decideMainBrainPermission(r: MainBrainPermissionRequest): MainBr
   const roots = [r.cwd, os.tmpdir()].map(safeResolve);
   const outside = abs.find((p) => !roots.some((root) => within(p, root)));
   return outside
-    ? decide(false, "edit", `sandboxed execution mode: ${outside} is outside the main-brain workspace (${roots[0]}). Only work in authorized projects.`)
+    ? decide(false, "edit", `sandboxed execution mode: ${outside} is outside the main-brain workspace (${roots[0]}). Only work in authorized directories.`)
     : decide(true, "edit", "inside the main-brain workspace");
 }

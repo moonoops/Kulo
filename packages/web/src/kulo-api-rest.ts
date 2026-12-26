@@ -3,6 +3,7 @@ import { normalizeKuloLanguage } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { getLanguage, translate as t, type KuloLanguage } from "./kulo-i18n";
 import { ProviderCatalogCache } from "./features/settings/provider-catalog";
+import { uniqueTopicSummaries } from "./features/topics/topic-tree";
 
 export type AssistantWorkspaceView = P.AssistantWorkspaceSnapshot;
 export interface ChatHistoryPage extends P.ThreadProjectionFields { conversationId?: number; messages: P.ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
@@ -247,11 +248,14 @@ export async function getAvatarCatalog(etag?: string, signal?: AbortSignal): Pro
 export const kuloRest = {
   ensureMediaSession, uploadFile, getAvatarCatalog,
   getConnectionsWorkspace: qCli<P.ConnectionWorkspaceSnapshot>(API.c),
+  discoverConnections: g<{ candidates: P.ConnectionCandidate[] }>(`${API.c}/discover`),
+  bindConnection: pB<P.ConnectionBindRequest, ConnRes>(`${API.c}/bind`),
+  updateConnectionAccess: idB<P.ConnectionAccessUpdate, ConnRes>(API.c, "", "patch"),
   saveConnection: pB<P.ConnectionSaveRequest, ConnRes>(API.c),
   prepareConnection: pB<P.ConnectionPrepareRequest, P.ConnectionSetupInput>(`${API.c}/prepare`),
   submitConnectionInput: idB<P.ConnectionSaveRequest & { clientId: string }, ConnRes>(`${API.c}/inputs`, "/submit"),
   cancelConnectionInput: idCli<void>(`${API.c}/inputs`, "/cancel"),
-  deleteConnection: idR<void>(API.c, "", "del"),
+  deleteConnection: (id: string, expectedRevision?: number) => rest.del<void>(`${API.c}/${enc(id)}${qs({ expectedRevision })}`),
   testConnection: (id: string, body?: { rescan?: boolean }) =>
     rest.post<P.ConnectionTestResult>(`${API.c}/${enc(id)}/test`, body),
   trustConnection: (id: string, fingerprint: string) =>
@@ -324,12 +328,13 @@ export const kuloRest = {
     rest.get<P.ConversationMessageWindow>(`${API.top}/${enc(id)}/messages/${messageId}`, { signal }),
   listTopicFiles: (id: string, i: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
     rest.get<P.ConversationFilesPage>(`${API.top}/${enc(id)}/files${qs({ cursor: i.cursor || undefined, limit: i.limit })}`, { signal }),
-  listTopics: g<{ items: TopS[] }>(API.top),
+  listTopics: async (signal?: AbortSignal) => {
+    const result = await rest.get<{ items: TopS[] }>(API.top, signal ? { signal } : undefined);
+    return { ...result, items: uniqueTopicSummaries(result.items) };
+  },
   listProjects: g<{ projects: PrjV[] }>(API.prj),
   createProject: pB<P.CreateProjectInput, { project: PrjV }>(API.prj),
   reauthorizeProject: idB<Pick<PrjV, "revision" | "deviceId" | "workspaceDir">, { projects: PrjV[] }>(API.prj, "/reauthorize"),
-  patchProject: idB<{ name?: string; notes?: string; expectedRevision?: number }, { project: PrjV }>(API.prj, "", "patch"),
-  deleteProject: delStop<{ deleted: string; projects: PrjV[]; topics: TopS[] }>(API.prj),
   listProjectDirectories: (deviceId: string, path?: string, signal?: AbortSignal) =>
     rest.get<P.ProjectDirectoryListing>(`${API.prj}/directories${qs({ deviceId, path: path || undefined })}`, { signal }),
   createTopic: (title?: string, projectId?: string, opts?: { draft?: boolean }) =>

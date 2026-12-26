@@ -10,13 +10,6 @@ const container = "w-fit max-w-full min-w-0 shrink-0";
 const list = "w-max";
 const tab = "w-auto shrink-0 whitespace-nowrap";
 const jsx = (view: string) => auditJsxTabLayout(`import { Tabs } from "@heroui/react";\n${view}`, "view.tsx");
-const sidebarFile = "packages/web/src/features/topics/topics-sidebar.tsx";
-const sidebarContainer = "kulo-navigation-tabs-container w-full max-w-full min-w-0 shrink-0";
-const sidebarList = "kulo-navigation-tabs w-full";
-const sidebarTab = "kulo-navigation-tab w-0 min-w-0 flex-1 whitespace-nowrap gap-2";
-const sidebarBar = `<Tabs data-kulo-sidebar-tabs><Tabs.ListContainer className="${sidebarContainer}"><Tabs.List className="${sidebarList}"><Tabs.Tab id="topics" className="${sidebarTab}"/><Tabs.Tab id="projects" className="${sidebarTab}"/></Tabs.List></Tabs.ListContainer></Tabs>`;
-const sidebarJsx = (view = sidebarBar, file = sidebarFile) => auditJsxTabLayout(`import { Tabs } from "@heroui/react";\n${view}`, file);
-
 function sourceFiles(directory: string): string[] {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const file = path.join(directory, entry.name);
@@ -26,7 +19,7 @@ function sourceFiles(directory: string): string[] {
 }
 
 describe("HeroUI tab width contracts", () => {
-  it("keeps production tabs intrinsic except the explicitly equal sidebar navigation", () => {
+  it("keeps all production tabs intrinsic", () => {
     const files = sourceFiles(webSrc).map((file) => ({ name: path.relative(repoRoot, file), source: fs.readFileSync(file, "utf8") }));
     const audits = files.filter((file) => file.name.endsWith(".tsx")).map((file) => auditJsxTabLayout(file.source, file.name));
     expect(audits.reduce((total, audit) => total + audit.slotCount, 0)).toBeGreaterThan(0);
@@ -35,42 +28,12 @@ describe("HeroUI tab width contracts", () => {
     expect(violations, violations.join("\n")).toEqual([]);
   });
 
-  it("requires the sidebar navigation to fill its container with equally growing tabs", () => {
-    const audit = sidebarJsx();
-    expect(audit.slotCount).toBe(4);
-    expect(audit.violations).toEqual([]);
-    for (const token of ["kulo-navigation-tabs-container", "max-w-full", "kulo-navigation-tabs w-full", "kulo-navigation-tab", "w-0", "min-w-0 flex-1", "whitespace-nowrap", "gap-2"]) {
-      expect(sidebarJsx(sidebarBar.replace(token, "")).violations.length, token).toBeGreaterThan(0);
-    }
-  });
-
-  it("does not allow the sidebar contract in another file or without its explicit root", () => {
-    expect(sidebarJsx(sidebarBar, "packages/web/src/features/other/topics-sidebar.tsx").violations.length).toBeGreaterThan(0);
-    expect(sidebarJsx(sidebarBar.replace("data-kulo-sidebar-tabs", "")).violations.length).toBeGreaterThan(0);
-    expect(sidebarJsx(sidebarBar.replace("data-kulo-sidebar-tabs", "data-kulo-sidebar-tabs={enabled}")).violations.length).toBeGreaterThan(0);
-    expect(sidebarJsx(`<Tabs>${sidebarBar.match(/<Tabs.ListContainer[\s\S]*<\/Tabs.ListContainer>/)![0]}</Tabs>`).violations.length).toBeGreaterThan(0);
-  });
-
-  it.each(["w-auto", "w-[180px]", "md:w-full", "sm:w-0", "flex-auto", "grow", "basis-1/2", "min-w-48", "grid grid-cols-2"])("rejects sidebar sizing overrides %s", (sizing) => {
-    const audit = sidebarJsx(sidebarBar.replace(sidebarTab, `${sidebarTab} ${sizing}`));
-    expect(audit.violations.some((message) => message.includes("must not override"))).toBe(true);
-  });
-
-  it("keeps sibling and nested usage tab bars intrinsic even inside the sidebar file", () => {
-    const usage = `<Tabs><Tabs.ListContainer className="${container}"><Tabs.List className="${list}"><Tabs.Tab className="${tab}"/></Tabs.List></Tabs.ListContainer></Tabs>`;
-    expect(sidebarJsx(`<>${sidebarBar}${usage}</>`).violations).toEqual([]);
-    const nested = sidebarBar.replace("</Tabs>", `<Tabs.Panel>${usage}</Tabs.Panel></Tabs>`);
-    expect(sidebarJsx(nested).violations).toEqual([]);
-    for (const view of [`<>${sidebarBar}${usage}</>`, nested]) {
-      expect(sidebarJsx(view.replace(`className="${list}"`, 'className="w-full"')).violations.some((message) => message.includes("must not stretch"))).toBe(true);
-    }
-  });
-
-  it("does not permit broad CSS or local CSS to override the sidebar sizing utilities", () => {
-    const slots = sidebarJsx().slotClasses;
-    for (const selector of [".tabs__tab", ".kulo-ui .tabs__list", ".kulo-navigation-tabs", ".kulo-navigation-tab"]) {
-      expect(auditCssTabLayout(`${selector} { width:100%; flex:1; }`, "style.css", slots)).toHaveLength(1);
-    }
+  it("rejects the old two-column exception in the topics sidebar", () => {
+    const audit = auditJsxTabLayout(`import { Tabs } from "@heroui/react";
+      <Tabs data-kulo-sidebar-tabs><Tabs.List className="w-full"><Tabs.Tab className="w-0 flex-1" /></Tabs.List></Tabs>`,
+      "packages/web/src/features/topics/topics-sidebar.tsx");
+    expect(audit.slotCount).toBe(2);
+    expect(audit.violations.filter(message => message.includes("must not stretch"))).toHaveLength(2);
   });
 
   it("allows full-width content panels while the tab controls stay intrinsic", () => {

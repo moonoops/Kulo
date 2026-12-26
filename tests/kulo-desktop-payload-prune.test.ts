@@ -43,25 +43,25 @@ describe("desktop payload Layer-1 pruning guardrails", () => {
 
   it("prunes Claude & agent-browser platform packages in pnpm isolated layout while keeping main SDK and pi-env", async () => {
     const stage = td();
-    const claudeParent = "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk@0.3.353/node_modules/@anthropic-ai";
-    const claudePlat = "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-darwin-arm64@0.3.353/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64";
+    const claudeParent = "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk@0.3.358/node_modules/@anthropic-ai";
+    const claudePlat = "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-darwin-arm64@0.3.358/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64";
     const brParent = "node_modules/.pnpm/agent-browser@0.45.1/node_modules/@agent-browser";
     const brPlat = "node_modules/.pnpm/@agent-browser+cli-darwin-arm64@0.45.1/node_modules/@agent-browser/cli-darwin-arm64";
-    const piEnvRoot = "node_modules/.pnpm/@earendil-works+pi-env@1.10.0/node_modules/@earendil-works/pi-env";
+    const piEnvRoot = "node_modules/.pnpm/@earendil-works+pi-env@1.12.0/node_modules/@earendil-works/pi-env";
     const piTargets = [
       "darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64",
       "android-arm64", "android-x64", "windows-arm64", "windows-x64",
     ];
     const files: Record<string, string> = {
       "package.json": '{"name":"@kulo/desktop","type":"module"}',
-      [`${claudeParent}/claude-agent-sdk/package.json`]: '{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.353"}',
+      [`${claudeParent}/claude-agent-sdk/package.json`]: '{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.358"}',
       [`${claudeParent}/claude-agent-sdk/sdk.mjs`]: "export const query = () => {};\n",
-      [`${claudePlat}/package.json`]: '{"name":"@anthropic-ai/claude-agent-sdk-darwin-arm64","version":"0.3.353"}',
+      [`${claudePlat}/package.json`]: '{"name":"@anthropic-ai/claude-agent-sdk-darwin-arm64","version":"0.3.358"}',
       [`${claudePlat}/claude`]: "322mb-dead-binary",
       "node_modules/.pnpm/agent-browser@0.45.1/node_modules/agent-browser/package.json": '{"name":"agent-browser","version":"0.45.1"}',
       [`${brPlat}/package.json`]: '{"name":"@agent-browser/cli-darwin-arm64","version":"0.45.1"}',
       [`${brPlat}/bin/agent-browser`]: "21mb-duplicate-binary",
-      [`${piEnvRoot}/package.json`]: '{"name":"@earendil-works/pi-env","version":"1.10.0"}',
+      [`${piEnvRoot}/package.json`]: '{"name":"@earendil-works/pi-env","version":"1.12.0"}',
     };
     for (const t of piTargets) {
       files[`${piEnvRoot}/bin/pi-env-${t}/${t.startsWith("windows-") ? "pi-env.exe" : "pi-env"}`] = `daemon-${t}`;
@@ -86,7 +86,7 @@ describe("desktop payload Layer-1 pruning guardrails", () => {
     ]);
     expect(res.removedLinks).toHaveLength(4);
     expect(ex(j(stage, claudePlat))).toBe(false);
-    expect(ex(j(stage, "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-darwin-arm64@0.3.353"))).toBe(false);
+    expect(ex(j(stage, "node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-darwin-arm64@0.3.358"))).toBe(false);
     expect(ex(j(stage, brPlat))).toBe(false);
     expect(ex(j(stage, `${claudeParent}/claude-agent-sdk/sdk.mjs`))).toBe(true);
     for (const t of piTargets) {

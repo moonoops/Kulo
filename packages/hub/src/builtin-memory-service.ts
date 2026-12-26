@@ -142,7 +142,7 @@ export class BuiltinMemoryService {
   #h = () => this.#d.getHarness();
   #now = () => this.#d.now?.() ?? Date.now();
   #assertShared = () => {
-    if (!this.isSharedEffectiveActive()) fail(403, "builtin_shared_disabled", "共享项目记忆当前未开启。");
+    if (!this.isSharedEffectiveActive()) fail(403, "builtin_shared_disabled", "当前未开启工作目录的共享记忆。");
   };
   #cleanText = (raw: string) => {
     const flat = raw.replace(/\s+/g, " ").trim();
@@ -413,7 +413,7 @@ export class BuiltinMemoryService {
   }
   async retainExternalMcpMemory(input: { ticket: Readonly<TicketRecord>; runId: string; title: string; content: string }, _ctx: Context = BG): Promise<{ id: string; bank: MemoryBank }> {
     this.#assertShared();
-    if (!input.ticket.projectId || input.ticket.memberExecution) fail(403, "builtin_shared_disabled", "本任务无法写入共享项目记忆。");
+    if (!input.ticket.projectId || input.ticket.memberExecution) fail(403, "builtin_shared_disabled", "本任务无法写入工作目录的共享记忆。");
     const epochs = this.getCurrentEpochs();
     const safe = this.#sanitizeStrict(`${input.title.trim()}: ${input.content.trim()}`);
     const hash = createHash("sha256").update(`${input.runId}\0${safe}`).digest("hex").slice(0, 24);

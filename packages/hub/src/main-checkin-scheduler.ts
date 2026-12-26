@@ -230,7 +230,9 @@ export class MainCheckinScheduler {
       if (verifyInTx) await verifyInTx(tx);
       const now = this.#now(), firstAt = computeNextMainCheckinRunAt(p.schedule, now);
       if (firstAt <= now || p.expiresAt !== undefined && p.expiresAt <= firstAt) throw planError("请选择授权期内的未来执行时间。");
-      const work = { request: p, grants, firstAt, ...(account ? { account } : {}) };
+      const handoffGrant = p.source ? await host?.handoffGrant?.(tx) : undefined;
+      if (expected && expected.handoffGrant !== handoffGrant) throw planError("Kulo 的材料交接授权已改变。");
+      const work = { request: p, grants, firstAt, ...(account ? { account } : {}), ...(handoffGrant ? { handoffGrant } : {}) };
       await requireBinding(tx, p);
       const current = await requireApproval(tx, host, p, now, { work, originalAt: firstAt });
       if (grants.some((grant, i) => current[i] !== grant)) {

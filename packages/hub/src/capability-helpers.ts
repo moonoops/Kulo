@@ -88,11 +88,6 @@ export function raiseHttp(
 ): never {
   throw new Ctor(status, code, msg);
 }
-export function checkHttp(
-  ok: unknown, status: number, code: string, msg: string, Ctor: new (s: number, c: string, m: string) => Error = KuloHttpError,
-): asserts ok {
-  if (!ok) throw new Ctor(status, code, msg);
-}
 export const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
   isRecord(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 export function hasUnsafeKeysDeep(root: unknown): boolean {

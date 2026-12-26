@@ -835,10 +835,11 @@ describe.skipIf(!(process.platform === "darwin" && process.arch === "arm64") && 
       ok: true, ack: { type: "hub.ack", action: "state.sync", requestId: reqId },
       snapshot: { deliveryIdentity: { hubId: watch.hubId, principalId: watch.deviceId } },
     });
-    has((await watchRow())!, { deviceKind: "watchos", status: "online", connectionMode: "direct-relay" });
+    has((await watchRow())!, { deviceKind: "watchos", status: "online", connectionMode: "direct-relay", transportRoute: "relay", relayNodeId: relay.peer.deviceId });
     has(await f.pubJson(pOrig, "/api/tickets", { t: watch.clientToken }), { tickets: expect.any(Array), slots: expect.any(Object),
       ticketRevision: expect.any(Number) });
-    has((await watchRow())!, { connectionMode: "direct-public" });
+    has((await watchRow())!, { connectionMode: "direct-public", transportRoute: "public" });
+    expect((await watchRow())!.relayNodeId).toBeUndefined();
   });
 
   it("carries 4 TLS streams, WS & half-closed media over /ws/relay", async () => {
@@ -849,6 +850,7 @@ describe.skipIf(!(process.platform === "darwin" && process.arch === "arm64") && 
     await denyUpgrade(f, relay.peer.deviceId, p.clientToken, 401);
     has(await f.pubJson(relay.origin, connP, { t: p.clientToken }), { hubId: f.seed.hubId, deviceId: p.deviceId });
     await clientPing(relay.origin, p);
+    has((await f.view()).devices.find((d) => d.id === p.deviceId)!, { transportRoute: "relay", relayNodeId: relay.peer.deviceId });
     const conns = await Promise.all(Array.from({ length: 4 }, () => rawTls(relay.origin, p.spkiSHA256)));
     is(relay.reports.some((r) => r.backhaulMode === "ws-relay" && r.activeConnections >= 4), true);
     const [info, conn, media, hidden] = await Promise.all([

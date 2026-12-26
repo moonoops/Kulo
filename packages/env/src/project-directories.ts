@@ -20,10 +20,10 @@ const checkId = (v: string, k: string) => { if (typeof v !== "string" || !/^[a-z
 const isUnavail = (e: unknown) => UNAVAIL.has((e as NodeJS.ErrnoException).code ?? "");
 const dirOp = <T>(fn: () => T): T => {
   try { return fn(); }
-  catch (e) { if (isUnavail(e)) throw new ProjectDirectoryUnavailableError(e instanceof Error ? e.message : "Project directory unavailable"); throw e; }
+  catch (e) { if (isUnavail(e)) throw new ProjectDirectoryUnavailableError(e instanceof Error ? e.message : "Working directory unavailable"); throw e; }
 };
 function absDir(v: string) {
-  if (typeof v !== "string" || v.length > 8192 || /[\x00-\x1f\x7f]/.test(v) || !path.isAbsolute(v)) throw new Error("Project directory must be absolute");
+  if (typeof v !== "string" || v.length > 8192 || /[\x00-\x1f\x7f]/.test(v) || !path.isAbsolute(v)) throw new Error("Working directory path must be absolute");
   return dirOp(() => canon(v));
 }
 function dirId(dir: string) {
@@ -50,7 +50,7 @@ export class ProjectDirectoryRegistry {
     const st = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as GrantState;
     if (st.version !== 1 || !st.grants || !st.operations || Array.isArray(st.grants) || Array.isArray(st.operations)) throw new Error("Invalid grant registry");
     for (const g of Object.values(st.grants)) {
-      checkId(g.projectId, "project ID");
+      checkId(g.projectId, "directory grant ID");
       if (typeof g.workspaceDir !== "string" || !path.isAbsolute(g.workspaceDir) || !Number.isSafeInteger(g.revision) || g.revision < 1) throw new Error("Invalid persisted grant");
     }
     this.#state = st;
@@ -106,7 +106,7 @@ export class ProjectDirectoryRegistry {
   }
 
   authorize(i: AuthorizeDirectoryInput): ProjectDirectoryGrant {
-    checkId(i.projectId, "project ID"); checkId(i.operationId, "operation ID");
+    checkId(i.projectId, "directory grant ID"); checkId(i.operationId, "operation ID");
     const dir = absDir(i.path), { grants, operations } = this.#state;
     this.#checkAllowed(dir, true);
     const rec = operations[i.operationId];
@@ -165,7 +165,7 @@ export class ProjectDirectoryRegistry {
     }
   }
   revoke(projectId: string) {
-    checkId(projectId, "project ID");
+    checkId(projectId, "directory grant ID");
     const g = this.#state.grants[projectId];
     if (g && !g.revoked) this.#commit(() => { g.revoked = true; });
     if (g) dropShadowCheckpoints(this, g);

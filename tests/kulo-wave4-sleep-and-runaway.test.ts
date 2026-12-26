@@ -596,7 +596,9 @@ describe("Wave 4 runaway protection", () => {
         : mode === "still-looping" ? [true, true] : [true]);
       expect(result).toBe(terminal.type === "done" ? terminal.message : terminal.type === "error" ? terminal.error : null);
       expect(result.stopReason).toBe(mode === "recovered" ? "stop" : "error");
-      expect(JSON.stringify(events)).not.toMatch(/sensitive|toolCall|429/);
+      // A millisecond timestamp can contain 429 without being an HTTP status.
+      const payload = JSON.stringify(events, (key, value) => key === "timestamp" && typeof value === "number" ? undefined : value);
+      expect(payload).not.toMatch(/sensitive|toolCall|429/);
       if (mode !== "recovered") expect(result.errorMessage).toContain("runaway_tool_input");
     }
   });

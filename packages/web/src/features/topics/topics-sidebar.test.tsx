@@ -7,7 +7,7 @@ import type { ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { NEUTRAL_HEALTH_SUMMARY_EN, NEUTRAL_HEALTH_SUMMARY_ZH } from "../notifications/session-notification-format";
-import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
+import { makeSettings, makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import { CollaborationContext, type CollaborationContextValue } from "../collaboration/context";
 import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 import { TopicsSidebar } from "./topics-sidebar";
@@ -25,7 +25,6 @@ vi.mock("@heroui/react", async (importOriginal) => {
 });
 vi.mock("./agent-terminal", () => ({ AgentTerminal: () => null }));
 vi.mock("./conversation-model-settings", () => ({ ConversationModelSettings: () => null }));
-vi.mock("../projects/projects-sidebar", () => ({ ProjectsSidebar: () => null }));
 vi.mock("../voice/voice-context", () => ({ useVoiceWorkspace: () => null }));
 
 const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id, title: id, ...patch });
@@ -36,11 +35,11 @@ function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typ
     agents: [], available: true, reload: vi.fn(async () => {}), editAgent: vi.fn(), editTopic: vi.fn(), openTopic: vi.fn(), ...context,
   }}><TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
       settingsMode={false} settingsModule="appearance" onSelectSettingsModule={vi.fn()} onEnterSettings={vi.fn()}
-      onExitSettings={vi.fn()} topics={topics} projects={[]} onProjectsChange={vi.fn()} onTopicsChange={vi.fn()}
-      activeTopicId="recent" tickets={[]} envs={[]} settings={null} showProcess={false} onShowProcessChange={vi.fn()}
-      onSettingsUpdated={vi.fn()} onCreateTopic={vi.fn(async () => {})} onSelectTopic={vi.fn()}
-      onPatchTopic={vi.fn(async () => {})} onDeleteTopic={vi.fn(async () => {})} searchFocusRequest={0} searchQuery=""
-      onSearchQueryChange={vi.fn()} messagesCount={0} {...patch} /></CollaborationContext.Provider>);
+      onExitSettings={vi.fn()} topics={topics} projects={[]} onTopicsChange={vi.fn()}
+      activeTopicId="recent" tickets={[]} envs={[]} settings={null}
+      onSettingsUpdated={vi.fn()} onSelectTopic={vi.fn()}
+      onPatchTopic={vi.fn(async () => {})} onDeleteTopic={vi.fn(async () => {})}
+      onSearchConversations={vi.fn()} {...patch} /></CollaborationContext.Provider>);
 }
 
 function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}) {
@@ -52,6 +51,28 @@ function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof
 const ids = (html: string) => Array.from(html.matchAll(/data-topic-id="([^"]+)"/g), (m) => m[1]);
 
 describe("TopicsSidebar navigation", () => {
+  it("does not read activity for hidden rows in settings", () => {
+    const read = vi.fn();
+    const topicActivity = new Proxy({}, { get: read });
+    const topics = [topic("first"), topic("second")];
+    expect(ids(renderSidebar(topics, { settingsMode: true, topicActivity }))).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+    expect(ids(renderSidebar(topics, { topicActivity }))).toEqual(["first", "second"]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("only shows the remaining quota trigger when an external agent is configured", () => {
+    expect(renderSidebar([])).not.toContain('aria-label="剩余额度"');
+    const settings = makeSettings({ externalClients: {
+      "codex:local": { id: "codex:local", kind: "codex", envId: "local", models: [], updatedAt: 1 },
+    } });
+    const html = renderSidebar([], { settings });
+    const triggers = html.match(/<button\b[^>]*aria-label="剩余额度"[^>]*>/g);
+    expect(triggers).toHaveLength(1);
+    expect(triggers?.[0]).toContain('aria-expanded="false"');
+    expect(html).not.toContain("使用统计");
+  });
+
   it("scopes failures and cleanup counts and renders flat pinned-first topics without groups", () => {
     const tk: TicketCardView = makeTicket({ id: "failed", status: "failed", originTopicId: "recent" });
     const withStatus = renderList([topic("recent")], {
@@ -71,22 +92,18 @@ describe("TopicsSidebar navigation", () => {
     expect(html).toContain('aria-label="older操作"');
   });
 
-  it("enforces search, archive, project, and master boundaries with shared body-size empty copy", () => {
+  it("lists directory-bound topics and excludes archived and master conversations with shared body-size empty copy", () => {
     const html = renderList([topic("recent", { title: "设备检查" }), topic("other", { title: "写作讨论" }),
       topic("archived", { title: "设备归档", archived: true }), topic("project", { title: "设备项目", projectId: "project-1" }),
-      topic("deleted", { title: "设备删除", deletedAt: 1 }),], { searchQuery: "设备" });
-    expect(ids(html)).toEqual(["recent"]);
+      topic("deleted", { title: "设备删除", deletedAt: 1 }),]);
+    expect(ids(html)).toEqual(["recent", "other", "project"]);
     expect(html).not.toContain("已归档");
 
     const withMaster = [topic("root", { title: "Kulo", master: true, pinned: true }), topic("recent", { title: "Kulo 界面优化" })];
     expect(ids(renderList(withMaster))).toEqual(["recent"]);
-    expect(ids(renderList(withMaster, { searchQuery: "Kulo" }))).toEqual(["recent"]);
     expect(renderList([topic("archived", { archived: true })])).toContain("暂无话题");
 
-    for (const [markup, msg] of [[renderList([]), "暂无话题"],
-      [renderList([topic("recent")], { searchQuery: "不存在" }), "没有匹配的话题"],]) {
-      expect(markup).toMatch(new RegExp(`<p class="[^"]*\\btext-sm\\b[^"]*">${msg}</p>`));
-    }
+    expect(renderList([])).toMatch(/<p class="[^"]*\btext-sm\b[^"]*">暂无话题<\/p>/);
   });
 
   it("collapses system Orchestrator and disabled direct chats even after rename, while keeping ordinary namesakes and enabled Evolver", () => {
@@ -129,7 +146,7 @@ describe("TopicsSidebar navigation", () => {
     expect(html).not.toContain("line-through");
   });
 
-  it("manages create button state across topics, active projects, offline, and missing project", () => {
+  it("always offers topic search and creation, including when a legacy conversation is active", () => {
     const html = renderSidebar([], { connected: true });
     const footer = html.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/)?.[1]!;
     const header = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/)?.[1]!;
@@ -137,81 +154,94 @@ describe("TopicsSidebar navigation", () => {
     expect(actions).toHaveLength(1);
     expect(actions[0]![1]).toContain("button--ghost");
     expect(header).toContain('aria-label="新建话题"');
-    expect(header).toContain('aria-label="搜索话题"');
+    expect(header).toContain('aria-label="搜索对话正文"');
     expect(footer).toContain("设置");
     expect(footer).not.toMatch(/新建话题|搜索话题|持续任务|已归档/);
 
-    const onCreateTopic = vi.fn(async () => {});
     const editTopic = vi.fn();
-    const onSearchQueryChange = vi.fn();
-    renderSidebar([], { connected: true, onCreateTopic, onSearchQueryChange, searchQuery: "旧话题" }, { editTopic });
+    renderSidebar([], { connected: true }, { editTopic });
     createPresses[0]!();
     expect(editTopic).toHaveBeenCalledExactlyOnceWith();
-    expect(onCreateTopic).not.toHaveBeenCalled();
-    expect(onSearchQueryChange).toHaveBeenCalledExactlyOnceWith("");
 
     const project: ProjectView = { id: "project-1", name: "界面优化", deviceId: "local", deviceName: "本机",
       workspaceDir: "/projects/ui", directoryId: "directory-1", revision: 1, grantRevision: 1,
       notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
     };
-    const onCreateInProj = vi.fn(async () => {});
-    const projHtml = renderSidebar([topic("pt", { projectId: project.id })], { projects: [project], activeTopicId: "pt", connected: true, onCreateTopic: onCreateInProj });
-    expect(projHtml).toContain('aria-label="在 界面优化 新建话题"');
-    expect(projHtml).toContain('aria-label="搜索项目和会话"');
+    const legacy = topic("pt", { title: "检查设备", projectId: project.id });
+    const props = { projects: [project], activeTopicId: legacy.id, connected: true, onSearchConversations: vi.fn() };
+    const active = renderSidebar([legacy], props, { editTopic });
+    expect(active).toMatch(/<h2[^>]*>话题<\/h2>/);
+    expect(active).toContain('aria-label="搜索对话正文"');
+    expect(active).toContain('aria-label="新建话题"');
+    expect(active).not.toMatch(/切换话题或项目|搜索项目|项目列表|新建项目|在 界面优化 新建话题/);
+    expect(active).toContain('aria-current="page"');
     createPresses[0]!();
-    expect(onCreateInProj).toHaveBeenCalledExactlyOnceWith(project.id);
-
-    const disabledCreate = vi.fn(async () => {});
-    for (const patch of [{ connected: false }, { connected: true, projectNavigation: { projectId: "missing", sequence: 1 } }]) {
-      const disHtml = renderSidebar([], { ...patch, onCreateTopic: disabledCreate });
-      expect(disHtml.match(/<button\b[^>]*class="[^"]*kulo-navigation-create[^>]*>/)?.[0]).toContain('disabled=""');
+    expect(editTopic.mock.calls).toEqual([[], []]);
+    for (const connected of [false, true]) {
+      const disabled = renderSidebar([], { connected }, { editTopic, available: !connected });
+      expect(disabled.match(/<button\b[^>]*class="[^"]*kulo-navigation-create[^>]*>/)?.[0]).toContain('disabled=""');
       createPresses[0]!();
     }
-    expect(disabledCreate).not.toHaveBeenCalled();
+    expect(editTopic).toHaveBeenCalledTimes(2);
+    const paused = renderSidebar([legacy], { ...props, projects: [{ ...project, dataPolicy: "device_only" }] });
+    expect(paused).not.toContain(legacy.title);
+    expect(paused).not.toContain(project.workspaceDir);
+  });
+
+  it("keeps old item IDs navigable, with no task status until explicitly marked", () => {
+    const parent = topic("discussion", { title: "界面", collaboration: { kind: "topic", members: ["kulo"], revision: 1 } });
+    const item = topic("history", { projectId: "old", title: "旧讨论", collaboration: {
+      kind: "item", members: ["kulo"], parentId: parent.id, revision: 1,
+    } });
+    const html = renderList([item, parent], { activeTopicId: item.id });
+    expect(ids(html)).toEqual([parent.id, item.id]);
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain('aria-label="标记完成 旧讨论"');
+    expect(html).not.toContain('type="checkbox"');
   });
 });
 
-function renderRow(layout: "topic" | "project", activity?: TopicRowActivity, attentionCount = 0, selected = false,
+function renderRow(activity?: TopicRowActivity, attentionCount = 0, selected = false,
   failureCount = 0, topicPatch: Partial<TopicSummary> = {},) {
-  return renderToStaticMarkup(<TopicRow topic={makeTopic({ id: "topic-1", title: "检查设备连接", ...topicPatch })} layout={layout}
+  return renderToStaticMarkup(<TopicRow topic={makeTopic({ id: "topic-1", title: "检查设备连接", ...topicPatch })}
       selected={selected} activity={activity} attentionCount={attentionCount} failureCount={failureCount} onSelect={() => {}}
       onPatch={() => {}} onRequestDelete={() => {}} />,);
 }
 
-describe.each(["topic", "project"] as const)("%s TopicRow", (layout) => {
+describe("TopicRow", () => {
   it("renders running, queued, idle, failure, and capped attention states with accessible labels", () => {
-    const running = renderRow(layout, { running: true, queued: false, unread: true }, 2, true);
+    const running = renderRow({ running: true, queued: false, unread: true }, 2, true);
     expect(running).toContain('aria-current="page"');
     expect(running).toContain('aria-label="正在处理，有新进度，2 项待处理"');
     expect(running).toContain("kulo-thinking-indicator--compact");
     expect(running).toContain('data-notice="attention"');
 
-    const queued = renderRow(layout, { running: false, queued: true, unread: false }, 2);
+    const queued = renderRow({ running: false, queued: true, unread: false }, 2);
     expect(queued).toContain('aria-label="排队中，2 项待处理"');
     expect(queued).not.toContain("kulo-thinking-indicator");
 
-    const idle = renderRow(layout, { running: false, queued: false, unread: false });
+    const idle = renderRow({ running: false, queued: false, unread: false });
     expect(idle).not.toContain('role="img"');
     expect(idle.match(/class="kulo-topic-state-slot"/g)).toHaveLength(2);
 
-    const failed = renderRow(layout, { running: true, queued: true, unread: true }, 2, false, 1);
+    const failed = renderRow({ running: true, queued: true, unread: true }, 2, false, 1);
     expect(failed).toContain('aria-label="正在处理，1 项执行失败，有新进度，2 项待处理"');
     expect(failed).toContain('data-notice="failed"');
     expect(failed).not.toContain("kulo-topic-attention");
 
-    const capped = renderRow(layout, { running: false, queued: false, unread: true }, 14);
+    const capped = renderRow({ running: false, queued: false, unread: true }, 14);
     expect(capped).toContain('aria-label="有新进度，14 项待处理"');
     expect(capped).toContain('class="kulo-topic-attention">9+</span>');
   });
 
   it("exposes quick pin/archive actions, neutral menu trigger, and pinned/archived attributes", () => {
-    const html = renderRow(layout);
+    const html = renderRow();
     expect(html).toContain('aria-label="置顶：检查设备连接"');
     expect(html).toContain('aria-label="归档：检查设备连接"');
     expect(html).toContain('aria-label="检查设备连接操作"');
     expect(html).toContain('data-action-count="3"');
 
-    const pinned = renderRow(layout, undefined, 0, false, 0, { pinned: true, archived: true });
+    const pinned = renderRow(undefined, 0, false, 0, { pinned: true, archived: true });
     expect(pinned).toContain('data-pinned="true"');
     expect(pinned).toContain('aria-label="取消置顶：检查设备连接"');
     expect(pinned).toContain('aria-label="恢复话题：检查设备连接"');
@@ -225,8 +255,7 @@ describe("neutral delete menu guard and neutral health preview", () => {
   it("keeps dropdown delete entries neutral with delete icon across navigation and settings", () => {
     const webSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
     for (const rel of ["features/topics/topic-row.tsx",
-      "features/projects/projects-sidebar.tsx",
-      "features/settings/workers-module.tsx",
+      "features/settings/agents-module.tsx",
       "features/settings/machines-module.tsx",
       "features/settings/image-capabilities-panel.tsx",
       "features/settings/external-agents-list.tsx",
@@ -235,7 +264,6 @@ describe("neutral delete menu guard and neutral health preview", () => {
       expect(source, rel).not.toMatch(/<Dropdown\.Item\b[^>]*\bvariant="danger"/);
     }
     expect(fs.readFileSync(path.join(webSrc, "features/topics/topic-row.tsx"), "utf8")).toContain('<KuloIcon name="delete" size={16} />');
-    expect(fs.readFileSync(path.join(webSrc, "features/projects/projects-sidebar.tsx"), "utf8")).toContain('<KuloIcon name="delete" size={16} />');
   });
 
   it("localizes neutral health summary in English while preserving ordinary previews", () => {
@@ -245,7 +273,7 @@ describe("neutral delete menu guard and neutral health preview", () => {
 
     setLanguage("en");
     expect(localizeTopicPreview(NEUTRAL_HEALTH_SUMMARY_ZH)).toBe(NEUTRAL_HEALTH_SUMMARY_EN);
-    const html = renderRow("topic", undefined, 0, false, 0, { title: NEUTRAL_HEALTH_SUMMARY_ZH });
+    const html = renderRow(undefined, 0, false, 0, { title: NEUTRAL_HEALTH_SUMMARY_ZH });
     expect(html).toContain(NEUTRAL_HEALTH_SUMMARY_EN.replaceAll("&", "&amp;"));
     expect(html).not.toContain(NEUTRAL_HEALTH_SUMMARY_ZH);
   });

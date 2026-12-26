@@ -1,14 +1,14 @@
 ---
 name: image-generation
-description: Generate or edit images, project assets, and supported GIFs with Kulo's configured image capabilities, handling reference images, iterative edits, and workspace export.
+description: Generate or edit images and supported GIFs with Kulo's configured image capabilities. Check reference images, job status, and delivery.
 metadata:
   kulo-audiences: chat,worker
 ---
 
 # Image Generation
 
-Call `kulo_media_capabilities` first to check enabled capabilities and supported parameters/formats. Honor explicit user model selections; otherwise filter by required operation (generation, reference-guided edit, or supported GIF) and apply saved routing preferences. Never invent model capabilities or present static images as animated GIFs.
+Use only tools available in this conversation. For built-in generation, check `kulo_media_capabilities` before calling `kulo_generate_image`. When only `kulo_present` is available, use `action="generate_image"` and only the fields it supports. Honor explicit model selections. If no image tool is available, report the limitation and return the request to the coordinator.
 
-- **Prompting & Edits**: Distinguish fresh generation, reference-guided generation, and targeted editing before calling `kulo_generate_image`. State subject, purpose, composition, style, and constraints clearly while preserving detailed user prompts verbatim. For edits, specify both what changes and what stays unchanged, focusing each iteration on one clear adjustment.
-- **Reference Assets**: Pass managed `assetId` values accessible to the current conversation or ticket—never treat a filename as having inspected the image, and never pass raw paths from another device. Default to static images unless animated GIF is requested and supported; use video capabilities for audio or narrative motion.
-- **Job Idempotency & Delivery**: Generate only within explicit user requests or authorized `allowTaskGeneration` task scope, using one distinct intent per asset. After resume or reconnect, check existing jobs via `kulo_media_job` instead of resubmitting or switching billing sources. Report queued/running status accurately without polling and claim completion only after managed assets are saved—in direct chats, assets publish automatically and wake the coordinator via `[KULO_MEDIA_RELAY]` once sibling jobs settle; Workers with write access export project assets via `kulo_media_export` (overwriting existing files only when explicitly authorized).
+- **Prompts and edits.** Preserve detailed user prompts. Specify subject, purpose, composition, style, and constraints. For edits, identify what changes and what stays fixed. Use reference images only through supported fields with authorized asset IDs. A file name alone provides no visual evidence. Request animation only when supported and verify the delivered format.
+- **Generation and recovery.** Generate only on an explicit request or within authorized task scope. Reuse the same `operation_id` for the same intent. After a reconnect, check the original job with `kulo_media_job(action="get", job_id=...)` or `kulo_present(action="media_status", job_id=...)` as available. Never switch billing sources or resubmit an uncertain operation. Report pending status without polling.
+- **Delivery.** Direct chat publishes finished assets automatically. Wait for the background update and avoid duplicate delivery. In a task, reuse the supplied attachment copies and report staged asset IDs using the available reporting tool (`kulo_report` for built-in execution or `kulo_task_report` for external execution) or a direct answer. Only write a requested copy within a writable, authorized directory. Verify the file before claiming it was saved and obtain explicit permission before replacing an existing file.

@@ -157,6 +157,16 @@ async function projFx(opts: { dir?: string; env?: MockProjectEnv; stopTicket?: (
 }
 
 describe("durable project registry & tool guards", () => {
+  it("distinguishes unlinking a topic folder from deleting a grant and its legacy conversations", async () => {
+    const { tools } = await projFx();
+    const descriptions = new Map(tools.tools?.map(tool => [tool.name, tool.description]));
+    expect(descriptions.get("kulo_projects")).toContain("directory grants");
+    expect(descriptions.get("kulo_project_delete")).toContain("its legacy conversations");
+    expect(descriptions.get("kulo_project_delete")).toContain("Never use this to unlink a folder from a topic");
+    expect(descriptions.get("kulo_project_delete")).toContain("Topic settings");
+    expect([...descriptions.values()].join("\n")).not.toMatch(/新建项目|删除项目|项目列表|移入项目/);
+  });
+
   it("retires unbound API answers before handing a rebound directory to a native client", async () => {
     const { h, p, project, topic, writeMsg, dir, env } = await projFx();
     const prior = await nativeMemoryScope(h, BG);
@@ -306,7 +316,7 @@ describe("durable project registry & tool guards", () => {
     const okAbort = vi.fn(async () => undefined);
     const r = await f.reopen({ stopTicket: okAbort });
     await r.p.reconcileDevice("local");
-    eq(okAbort.mock.calls, arrC([["RUN", "项目已删除"], ["ORD", "会话已删除"]]));
+    eq(okAbort.mock.calls, arrC([["RUN", "目录授权已移除"], ["ORD", "会话已删除"]]));
     const n0 = okAbort.mock.calls.length;
     await r.p.reconcileCancellations();
     eq(okAbort.mock.calls.length, n0);
@@ -573,7 +583,7 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
       await send(top.id, "读文件", [toolTurn("read", { path: "b.txt" }), textTurn("不可用")]);
       const readRes = allToolResults(await conv.context(BG)).find((r) => r.toolName === "read")!;
       eq(readRes.isError, true);
-      has(toolResultText(readRes), "项目设备离线");
+      has(toolResultText(readRes), "目录所在设备离线");
     }
     expect(reads.flatMap((read) => read.mock.calls)).toEqual([]);
     noHas(JSON.stringify(allToolResults(await conv.context(BG))), "HUB_CANARY");
@@ -717,7 +727,7 @@ describe("recent work context", () => {
       p.projects.gone = mkProj("gone", { deletedAt: 10 });
       s.conversationToTicket["100"] = "sec";
     });
-    chk(del.snap.content, ["The project linked to this conversation is unavailable"], ["其他秘密"]);
+    chk(del.snap.content, ["The directory linked to this conversation is unavailable"], ["其他秘密"]);
     mo(del.build({ conversationId: 100 }), { enabled: false, content: "" });
     del.state.topics!.root!.deletedAt = 11;
     mo(del.build(), { enabled: false, content: "" });

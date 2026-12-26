@@ -27,6 +27,7 @@ import {
   detectAutomaticTurnFromDescendingEntries, resolveScheduleCallerFromState,
   scheduleAuthorityDenied, type ScheduleCaller,
 } from "./schedule-authority.js";
+import { privateConnectionChat } from "./connection-access.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { isActiveRootConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
@@ -47,6 +48,19 @@ export function resolveLarkProfileAccountId(snap: LarkConnectorSnapshot | undefi
   const openId = pv?.openId?.trim();
   if (!openId) return undefined;
   return `${pv?.appId?.trim() || profile}:${openId}`;
+}
+
+export function larkReplyBinding(snap: LarkConnectorSnapshot, requested?: string) {
+  const selected = snap.selectedProfiles ?? [];
+  const profile = requested?.trim() || (selected.length === 1 ? selected[0] : selected.length ? undefined : "default");
+  if (!profile || (selected.length && !selected.includes(profile))) return;
+  const view = snap.profiles?.find((p) => p.name === profile);
+  const accountId = resolveLarkProfileAccountId(snap, profile);
+  if (profile.startsWith("connection-") || snap.profiles?.some((p) => p.deviceId)) {
+    if (!snap.enabled || !selected.includes(profile) || !view?.ready || !accountId || !view.deviceId || !view.connectionRevision) return;
+  }
+  return { profile, accountId, envId: view?.deviceId, sourceVersion: view?.connectionRevision?.toString(),
+    label: view?.accountLabel ? "飞书 · " + view.accountLabel : profile === "default" ? "飞书" : "飞书 (" + profile + ")" };
 }
 
 export function buildBoundPendingAction(input: {
@@ -167,10 +181,11 @@ const req = (v: string | undefined, m: string) => {
   return t;
 };
 const parseObj = <T>(raw: string | undefined, name: string) => JSON.parse(req(raw, `缺少 ${name}`)) as T;
+const settingsStatus = ({ enabled, revision, backgroundModel, advice }: AssistantWorkspaceSnapshot) => ({ enabled, revision, backgroundModel, advice });
 const guardMain = (allowSettings = false) =>
   async (api: ToolExecutionApi, ctx: Parameters<typeof isMainOrchestratorApi>[1]) => {
     const r = await isMainOrchestratorApi(api, ctx);
-    return !r.allowed || (!allowSettings && r.isSettings)
+    return !r.allowed || (r.isSettings ? !allowSettings : !privateConnectionChat(r.state, Number(api.conversationId)))
       ? (allowSettings ? "仅主对话或设置助手可用。" : "仅主对话或话题可用。") : undefined;
   };
 const redactCatch = (get: () => { redact(t: string): string }, fb: string) =>
@@ -331,7 +346,7 @@ export function createMainCheckinTool(get: () => CheckinToolHost) {
     catchError: redactCatch(get, "定时复盘操作失败。"),
     execute: async (a, api, ctx) => {
       const { allowed, state, isSettings } = await isMainOrchestratorApi(api, ctx);
-      if (!allowed || isSettings) return fail("仅主对话或话题可用。");
+      if (!allowed || isSettings || !privateConnectionChat(state, Number(api.conversationId))) return fail("仅主对话或话题可用。");
       const topicId = state?.conversationToTopic?.[String(api.conversationId)] ??
         (isActiveRootConversation(api.conversationId, state) ? "root" : undefined);
       const { caller } = readBuiltInToolCaller(api, state);
@@ -451,7 +466,10 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         name: "kulo_assistant_read",
         description: "Read assistant status. 关键词：通知中心 个人助理 连接状态 本机加速 oMLX 本地小模型 本机小模型 后台处理模型 硬件建议",
         parameters: toolObj({}), deferred: true, replay: "safe", outputLimits: LIMITS,
-        guard: guardMain(true), execute: () => get().workspaceSnapshot(),
+        guard: guardMain(true), execute: async (_a, api, ctx) => {
+          const snapshot = await get().workspaceSnapshot();
+          return (await isMainOrchestratorApi(api, ctx)).isSettings ? settingsStatus(snapshot) : snapshot;
+        },
       }),
       defineJsonTool({
         name: "kulo_assistant_configure",
@@ -460,13 +478,13 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           enabled: b(), mute_app: s(), unmute_app: s(),
         }),
         deferred: true, replay: "safe", guard: guardMain(true),
-        execute: async (a) => {
+        execute: async (a, api, ctx) => {
           const host = get();
           let snapshot = await host.workspaceSnapshot();
           if (a.enabled !== undefined || a.mute_app !== undefined || a.unmute_app !== undefined) {
             snapshot = await host.configureNotifications(compact({ enabled: a.enabled, muteApp: a.mute_app, unmuteApp: a.unmute_app }));
           }
-          return { snapshot };
+          return { snapshot: (await isMainOrchestratorApi(api, ctx)).isSettings ? settingsStatus(snapshot) : snapshot };
         },
       }),
       defineJsonTool({
@@ -479,7 +497,8 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         }),
         deferred: true, replay: "safe", outputLimits: LIMITS,
         guard: guardMain(true), catchError: redactCatch(get, "Spark Mail 失败。"),
-        execute: async (a, api) => {
+        execute: async (a, api, ctx) => {
+          if ((await isMainOrchestratorApi(api, ctx)).isSettings) return fail("设置助手不能访问私人邮件连接。");
           const host = get();
           if (a.action === "status") return host.sparkMail.status(compact({ force: true, envId: a.env_id }));
           if (a.action === "configure") return host.configureSpark({ enabled: a.enabled !== false });
@@ -497,7 +516,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             const threadId = normalizeSparkSingleLine(a.thread_id, 200) || undefined;
             const boundEnvId = st.envId ?? reqEnvId;
             const rcpt = to ? (subj ? `${to} · ${subj}` : to) : (subj || "Spark 草稿箱");
-            const situationKey = `spark-mail:${threadId || to || subj || randomUUID()}`;
+            const situationKey = `spark-mail:${st.connectionId ? st.connectionId + ":" : ""}${threadId || to || subj || randomUUID()}`;
             return cardRes(host, api, {
               key: situationKey,
               app: "com.readdle.SparkDesktop", src: "Spark Mail", envName: st.envName,
@@ -508,7 +527,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
               op: "create_draft",
               params: compact({ replyToThreadId: threadId, to, subject: subj, body: fullBody }),
               binding: compact({
-                driverId: "spark-mail" as const,
+                driverId: "spark-mail" as const, connectionId: st.connectionId, connectionRevision: st.connectionRevision,
                 envId: boundEnvId,
                 accountId: st.accountId,
                 threadId,
@@ -546,9 +565,16 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           speaker_entity_id: s(), force: b(), sentinel_json: s(), announce_json: s(), title: s(), preview: s(),
         }),
         replay: "safe", outputLimits: LIMITS, guard: guardMain(true), catchError: redactCatch(get, "HA 操作失败。"),
-        execute: async (a, api) => {
+        execute: async (a, api, ctx) => {
+          if ((await isMainOrchestratorApi(api, ctx)).isSettings) return fail("设置助手不可读取或控制家庭设备。");
           const host = get(), ha = host.homeAssistant;
-          const card = (o: Omit<CardOpts, "app" | "src" | "driver">, extra?: Record<string, unknown>) => haCardRes(host, api, o, extra);
+          const target = a.action.startsWith("propose_") ? await ha.actionBinding() : undefined;
+          const card = (o: Omit<CardOpts, "app" | "src" | "driver">, extra?: Record<string, unknown>) => {
+            if (!target) return fail("Home Assistant 连接已变更，请重新确认。");
+            return haCardRes(host, api, { ...o, envId: target.envId, binding: {
+              ...target, recipient: o.target.slice(0, 120), matter: { accountKey: target.connectionId, matterKey: o.key },
+            } }, extra);
+          };
           switch (a.action) {
             case "status": return ha.status({ includeMigration: true });
             case "migration_guide": return ha.adviseMigration();
@@ -619,13 +645,13 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         }),
         replay: "safe", outputLimits: LIMITS, catchError: redactCatch(get, "飞书桥接失败。"),
         execute: async (a, api, ctx) => {
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, ctx);
-          if (!allowed) return fail("仅主对话、话题或设置助手可用。");
+          const { allowed, isSettings, state } = await isMainOrchestratorApi(api, ctx);
+          if (!allowed || (!isSettings && !privateConnectionChat(state, Number(api.conversationId)))) return fail("仅主对话、话题或设置助手可用。");
           const host = get(), lark = host.larkConnector;
+          if (isSettings) return a.action === "status" ? { managedInConnections: true } : fail("设置助手不可操作私人飞书连接。");
           if (a.action === "status") return lark.status();
           if (a.action === "sync_now") return lark.syncNow();
           if (a.action === "configure") return host.configureLark(compact({ enabled: a.enabled, selectedProfiles: a.profiles }));
-          if (isSettings) return fail("设置助手不可读写私人飞书消息。");
           const q = compact({ profile: a.profile, query: a.query, hours: a.hours, limit: a.limit });
           if (a.action === "list_chats") return lark.listChats(q);
           if (a.action === "read_chat") return lark.readChat({ ...q, chatId: req(a.chat_id, "需要 chat_id。") });
@@ -633,28 +659,26 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           const chatId = req(a.chat_id, "需要 chat_id 与 text。");
           const fullBody = normalizeLarkReplyText(host.redact(req(a.text, "需要 chat_id 与 text。")));
           if (!fullBody) return fail("回复内容不能为空。");
-          const profile = a.profile?.trim() || "default";
           const threadId = a.thread_id?.trim() || undefined;
           const replyToMessageId = a.reply_to_message_id?.trim() || undefined;
           if (threadId && !replyToMessageId) {
             return fail("飞书话题回复必须提供被回复消息 ID（reply_to_message_id），已拒绝退化为全群发送。");
           }
-          const [larkSnap, targetDisplay] = await Promise.all([
-            lark.status(),
-            lark.resolveReplyTargetDisplay?.({ profile, chatId, threadId, replyToMessageId }).catch(() => undefined),
-          ]);
-          const accountId = resolveLarkProfileAccountId(larkSnap, profile);
+          const binding = larkReplyBinding(await lark.status({ force: true }), a.profile);
+          if (!binding) return fail("请明确选择已连接且可用的飞书账号。");
+          const { profile, accountId, envId, sourceVersion } = binding;
+          const targetDisplay = await lark.resolveReplyTargetDisplay?.({ profile, chatId, threadId, replyToMessageId }).catch(() => undefined);
           const situationKey = `lark:${profile}:${chatId}${threadId ? `:${threadId}` : ""}${replyToMessageId ? `:${replyToMessageId}` : ""}`;
           return cardRes(host, api, {
             key: situationKey, app: `lark:${profile}`,
-            src: profile === "default" ? "飞书" : `飞书 (${profile})`,
+            src: binding.label,
             title: a.title?.trim() || "飞书回复待确认", summary: fullBody.slice(0, 140),
             wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
             target: targetDisplay?.chatName ?? chatId, preview: fullBody, fullBody, driver: "lark-cli",
             op: replyToMessageId ? "im.messages.reply" : "im.messages.send",
             params: compact({ profile, chatId, threadId, replyToMessageId, text: fullBody }),
             binding: compact({
-              driverId: "lark-cli" as const,
+              driverId: "lark-cli" as const, envId, sourceVersion,
               profile,
               accountId,
               chatId,

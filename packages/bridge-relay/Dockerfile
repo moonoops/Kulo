@@ -1,16 +1,20 @@
+# syntax=docker/dockerfile:1
 # Build from workspace root: docker build -f packages/bridge-relay/Dockerfile .
-FROM node:22-slim AS build
+FROM node:22.24.0-bookworm-slim AS base
+
+FROM base AS build
 WORKDIR /workspace
-RUN corepack enable
+RUN corepack enable pnpm
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY packages/edge-core/package.json packages/edge-core/tsconfig.json packages/edge-core/tsconfig.node.json ./packages/edge-core/
-COPY packages/bridge-relay/package.json packages/bridge-relay/tsconfig.json packages/bridge-relay/tsconfig.node.json ./packages/bridge-relay/
+# pnpm validates workspace:* links in the root manifest even with a project filter.
+COPY --parents packages/*/package.json ./
 RUN pnpm install --frozen-lockfile --filter @kulo/bridge-relay...
+COPY --parents packages/edge-core/tsconfig*.json packages/bridge-relay/tsconfig*.json ./
 COPY packages/edge-core/src ./packages/edge-core/src
 COPY packages/bridge-relay/src ./packages/bridge-relay/src
 RUN pnpm --filter @kulo/bridge-relay... build
 
-FROM node:22-slim
+FROM base
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8789 BRIDGE_SQLITE_PATH=/data/bridge-state.sqlite
 WORKDIR /opt/bridge-relay
 COPY packages/bridge-relay/package.json packages/bridge-relay/LICENSE ./

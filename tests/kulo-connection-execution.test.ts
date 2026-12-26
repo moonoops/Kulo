@@ -509,7 +509,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       },
     });
     installMockExternalWorker(f.hub, { onRun: async (run) => { await onWorker(run); } });
-    const conn = await mgr.save({ name: "API", kind: "api-key", url: "https://conn.example.test", secrets: { apiKey: CRED } });
+    const conn = await mgr.save({ allAgentsAvailable: true, name: "API", kind: "api-key", url: "https://conn.example.test", secrets: { apiKey: CRED } });
     const member = await saveFixtureMember(f.hub);
     const disp = (commandId: string, extra: Rec = {}) =>
       f.hub.dispatchTicket({ memberId: member.id, commandId, title: "t", goal: "g", scope: "s", ...extra } as never);
@@ -534,7 +534,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
   it("read-only app/info, dispatch grants, redaction, ungranted refusal & revision edit", async () => {
     const f = await wfFx();
     const inp = await f.mgr.prepare({ clientId: "w", category: "app", appId: "messages" });
-    const app = await f.mgr.submitInput(inp.id, "w", { name: "消息", kind: "app", category: "app", appId: "messages" });
+    const app = await f.mgr.submitInput(inp.id, "w", { allAgentsAvailable: true, name: "消息", kind: "app", category: "app", appId: "messages" });
     const acts = getConnectionApplication("messages").actions;
     const [readId, writeId] = [acts.find((a) => a.readOnly && a.id.endsWith("list"))!.id, acts.find((a) => !a.readOnly)!.id];
     const runW = async (cmd: string, fn: (run: MockExternalRunHelpers) => Promise<void>, extra?: Rec) => {
@@ -784,7 +784,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     await rej(fg.mgr.describe({ id: gh.id, expectedRevision: gh.revision, category: "information" }), "application_identity_changed");
 
     fg.mgr.grant("Tg", 1, [gh.id]);
-    const ge = await fg.mgr.prepare({ appId: "github", clientId: "w2" });
+    const ge = await fg.mgr.prepare({ appId: "github", connectionId: gh.id, clientId: "w2" });
     const oSet = fg.vault.set.bind(fg.vault);
     const [entered, gate] = [createDeferred(), createGate()];
     fg.vault.set = vi.fn(async (ref, fields) => {

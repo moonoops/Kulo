@@ -172,7 +172,9 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const searchSpy = vi.spyOn(hub.search, "search").mockResolvedValue({ results: [{ title: "Kulo", url: "https://example.com", snippet: "ok" }] } as never);
     const fetchSpy = vi.spyOn(hub.search, "fetch").mockResolvedValue({ url: "https://example.com", status: 200, text: "hello web" } as never);
     const cuSpy = vi.spyOn(hub.envManager, "requestComputerUse").mockResolvedValue({ ok: true, tool: "browser", action: "status", data: { url: "https://example.com" } });
-    const andSpy = vi.spyOn(hub.envManager, "requestAndroid").mockResolvedValue({ status: "completed", data: { ok: true } } as never);
+    const andSpy = vi.spyOn(hub.envManager, "requestAndroid").mockImplementation(async (_id, r) => ({
+      version: 1, operationId: r.operationId, ticketId: r.ticketId, runEpoch: r.runEpoch, action: r.action, status: "completed", data: { ok: true },
+    }));
     const voiceSpy = vi.spyOn(hub.voice, "synthesize").mockResolvedValue({ bytes: Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64"), mimeType: "audio/wav" });
     vi.spyOn(hub.voice, "snapshot").mockResolvedValue({ tts: { enabled: true, hasCredential: true } } as never);
     const mediaCreateSpy = vi.spyOn(hub.mediaJobs, "create").mockResolvedValue({ id: "mj-1", kind: "image", status: "queued", source: { conversationId: 1, topicId: "root" } } as never);
@@ -485,7 +487,9 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const wkSkills = await hub.skills.manage({ action: "import", source: skillSrc, audiences: ["chat", "worker"], commandId: "imp-w" });
     const wkSkillId = wkSkills.skills.find((s) => s.name === "wk-skill")!.id;
     vi.spyOn(hub.envManager, "requestComputerUse").mockImplementation(async (_e, req) => ({ ok: true, tool: req.tool, action: req.action, data: {} }));
-    vi.spyOn(hub.envManager, "requestAndroid").mockResolvedValue({ status: "completed", data: { screen: "home" } } as never);
+    vi.spyOn(hub.envManager, "requestAndroid").mockImplementation(async (_id, r) => ({
+      version: 1, operationId: r.operationId, ticketId: r.ticketId, runEpoch: r.runEpoch, action: r.action, status: "completed", data: { screen: "home" },
+    }));
     vi.spyOn(hub.search, "search").mockResolvedValue({ results: [{ title: "Docs", url: "https://docs.example", snippet: "ok" }] } as never);
     vi.spyOn(hub.search, "fetch").mockResolvedValue({ url: "https://docs.example", status: 200, text: "docs" } as never);
 

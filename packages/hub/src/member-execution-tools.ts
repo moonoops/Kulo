@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import type { EnvManager } from "@kulo/env";
+import { withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import type { TicketRecord, WorkerReportRecord } from "@kulo/protocol";
 import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { asRecord, compact } from "./core/validation.js";
@@ -19,6 +20,7 @@ import { assertTicketProjectAuthorized, hasHardExecuteRedline, isInsideDir, path
 import { currentReviewSource } from "./ticket-review-source.js";
 import type { ContentToolsOptions } from "./tools-content.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { splitShellArgs } from "./worker-permission-policy.js";
 
@@ -26,6 +28,8 @@ type Ticket = Readonly<TicketRecord>;
 type MemberExecutionOptions = {
   harness(): Harness;
   projects(): KuloProjects;
+  connections?: ConnectionToolController;
+  connectionScopeCurrent?(t: Ticket): boolean;
   envManager: EnvManager;
   uploads: KuloUploadStore;
   publishAsset: NonNullable<ContentToolsOptions["publishAsset"]>;
@@ -47,7 +51,7 @@ export const MemberReportDoc = defineDoc<{
   checkpointWhen: () => true, initial: () => ({}),
 });
 
-export const missingMaterials = "未读到本次任务指定的原文件，无法核实结果。请提供可读取的文件或授权对应项目目录。";
+export const missingMaterials = "未读到本次任务指定的原文件，无法核实结果。请提供可读取的文件或授权访问对应目录。";
 
 // Direct answers and tool reports share one output boundary. Never claim a
 // complete preview when the bounded text omitted part of the member's answer.
@@ -125,6 +129,10 @@ export function memberToolNames(t: Ticket, sandboxed: boolean) {
     return allowed;
   }
   allowed.add("kulo_tool_output_read");
+  if (t.connectionIds?.length) {
+    allowed.add("kulo_connections");
+    allowed.add("kulo_connection_use");
+  }
   if (t.memberExecution?.sourceEntryId && !t.parentTicketId && !t.schedule) allowed.add("kulo_service");
   if (t.projectId || t.scratchDir) allowed.add("read");
   if (t.scratchDir || (t.projectId && !t.readOnly)) {
@@ -260,7 +268,7 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         try {
           const t = await check(api, ctx, name);
           await assertTicketProjectAuthorized(opts.projects(), opts.envManager, t, ctx);
-          if (name === "kulo_tool_output_read") return await tool.execute(args, api, ctx);
+          if (name === "kulo_tool_output_read" || name === "kulo_connections" || name === "kulo_connection_use") return await tool.execute(args, api, ctx);
           const a = asRecord(args) ?? {};
           const platform = opts.envManager.getEnvDescriptor(t.envId)?.platform;
           if (name === "read") required = requiredFile(t, a.path, platform);
@@ -367,17 +375,21 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
     },
   });
 
+  const connections = opts.connections ? createConnectionTools(opts.connections, "worker").filter(tool => tool.name !== "kulo_connection_request") : [];
   return defineExtension({
-    name: "kulo-member-execution", tools: [report],
+    name: "kulo-member-execution", tools: [report, ...connections],
     hooks: [hook(GenerationTask, {
       beforeRequest: async ({ messages }, api, ctx) => {
         try {
           const preview = await opts.harness().commit(async tx => {
             const { t, live } = await activeMember(tx, api.conversationId, opts);
-            if (live.taskId !== api.taskId) throw new MemberExpired();
+            if (live.taskId !== api.taskId || opts.connectionScopeCurrent?.(t) === false) throw new MemberExpired();
             return t.memberExecution?.previewOnly === true;
           }, ctx);
-          if (!preview) return;
+          if (!preview) {
+            const clean = withoutPriorPrivateBatches(messages);
+            return clean === messages ? undefined : { messages: [...clean] };
+          }
           // A completed text preview has one output channel, the final answer.
           // Keep the registered tool compatible with previously issued calls.
           return { messages: messages.map(m => m.role === "system" && m.toolsAdded?.length
@@ -398,6 +410,6 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         }
       },
     })],
-    wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset"].map(wrap),
+    wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset", ...connections.map(t => t.name)].map(wrap),
   });
 }

@@ -121,5 +121,3 @@ export function createWebFetchTool(input?: (() => KuloSearch) | WebFetchToolOpti
     },
   });
 }
-
-export const webFetchTool = createWebFetchTool();

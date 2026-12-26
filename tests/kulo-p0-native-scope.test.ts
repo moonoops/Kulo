@@ -22,7 +22,7 @@ const project = (): P.ProjectView => ({
   directoryId: "dir-a", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
 });
 
-async function fixture(cleanup: (fn: () => Promise<void>) => void, kind: "pi" | "antigravity" | "hermes" = "hermes") {
+async function fixture(cleanup: (fn: () => Promise<void>) => void, kind: "pi" | "antigravity" = "antigravity") {
   const scripted = createScriptedModels({ provider: "test-api", modelId: "test-model" });
   const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry: createRegistry() }, BG);
   const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
@@ -31,7 +31,7 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void, kind: "pi" | 
   const mac = makeEnvDescriptor({ id: "project-mac", rootDir: "/home/user", capabilities: [P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY] });
   const envs = [local, mac];
   const clients = envs.map((e): P.ExternalClientConnection => ({
-    id: kind + ":" + e.id, envId: e.id, kind, models: [{ id: "test/model", name: "Test" }], updatedAt: 1,
+    id: kind + ":" + e.id, envId: e.id, kind, models: [{ id: "test/model", name: "Test" }, { id: "test/new", name: "New" }], verifiedAt: 1, updatedAt: 1,
   }));
   const config = {
     project: project(), topic: { projectId: "a", conversationId: cid } as Partial<P.TopicSummary> | undefined,
@@ -61,7 +61,7 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void, kind: "pi" | 
     getSettings: () => ({
       model: {
         defaultProvider: "test-api", defaultModel: "test-model",
-        mainBrain: { provider: P.mainBrainProviderId(kind), modelId: config.modelId, thinkingLevel: "medium", posture: "federated_os", postureExplicit: true },
+        mainBrain: { provider: P.mainBrainProviderId(kind), clientId: kind + ":project-mac", modelId: config.modelId, thinkingLevel: "medium", posture: "federated_os", postureExplicit: true },
       },
       externalClients: Object.fromEntries(clients.map((c) => [c.id, c])),
     }),
@@ -282,7 +282,7 @@ describe("P0 native conversation scope", () => {
     const { config, harness, cid, runs, send } = await fixture(onTestFinished);
     await harness.commit(async (tx) => {
       (await tx.doc(MainBrainStateDoc)).sessions[String(cid)] = {
-        clientId: "hermes:project-mac", envId: "project-mac", sessionId: "mixed", toolSurfaceVersion: 4,
+        clientId: "antigravity:project-mac", envId: "project-mac", sessionId: "mixed", toolSurfaceVersion: 4,
       };
     }, BG);
     await send();

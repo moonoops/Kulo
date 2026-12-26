@@ -2,7 +2,7 @@ import * as P from "@kulo/protocol";
 import { l2Normalize } from "./builtin-memory-store.js";
 import { hubFetch, readBoundedResponseText } from "./core/http-client.js";
 import { asRecord } from "./core/validation.js";
-import { assertResolvedLocalModelEndpoint, isPrivateLocalModelEndpoint } from "./local-model-endpoint.js";
+import { assertResolvedLocalModelEndpoint } from "./local-model-endpoint.js";
 import { parseStrictHttpUrl, providerAuthHeaders } from "./provider-connections.js";
 import { formatQwen3EmbedInput } from "./rawrag-local-presets.js";
 
@@ -316,5 +316,3 @@ export async function rerankWithProvider(
   hits.sort((a, b) => b.score - a.score || a.index - b.index);
   return hits.slice(0, topN);
 }
-
-export const isExternalRawRagProvider = (baseUrl: string): boolean => !isPrivateLocalModelEndpoint(baseUrl);

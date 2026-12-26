@@ -7,6 +7,7 @@ import {
   type ConnectionUseOperation, type ExternalAgentMcpToolName, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
+import type { AndroidCalls } from "./capability-kernel.js";
 
 interface OutputCall { name: string; args: Record<string, unknown>; callId?: string }
 const readFields = new Set(["archive_id", "tool_call_id", "start_line", "end_line", "max_bytes"]);
@@ -103,7 +104,9 @@ const ALLOWED_TOOLS = new Set<string>(EXTERNAL_AGENT_TOOL_HANDLER_NAMES);
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 
-export interface ExternalAgentToolScope { envId: string; runId: string; taskId: string; runEpoch: number; }
+export interface ExternalAgentToolScope {
+  envId: string; runId: string; taskId: string; runEpoch: number; callId?: string; androidCalls?: AndroidCalls;
+}
 export interface ExternalAgentToolCall extends ExternalAgentToolScope, OutputCall {}
 export interface ExternalAgentReportFile { path: string; name?: string; mimeType?: string; caption?: string; }
 export interface ExternalAgentToolSnapshot { ticket: TicketRecord; children: Record<string, { taskId: string; fingerprint: string }>; }
@@ -262,7 +265,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
   const runMem = (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot, tool: "kulo_memory_recall", args: Record<string, unknown>) => {
     if (snap.ticket.memberExecution) fail("external_memory_unavailable", "本任务只能使用已提供的授权上下文。");
     if (!host.memory) fail("external_memory_unavailable", "记忆服务未启用。");
-    if (!snap.ticket.projectId) fail("external_memory_project_required", "非项目独立任务不访问共享项目记忆库。");
+    if (!snap.ticket.projectId) fail("external_memory_project_required", "未关联工作目录的任务不能访问共享记忆库。");
     return runGuarded(s, () => host.memory!(s, tool, args));
   };
   const runCap = (
@@ -385,7 +388,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
       case "kulo_desktop":
         return runCap(scope, host.desktop, call.args, "桌面操控");
       case "kulo_android":
-        return runCap(scope, host.android, call.args, "Android 设备控制");
+        return runCap({ ...scope, callId: call.callId || randomUUID() }, host.android, call.args, "Android 设备控制");
       case "kulo_skill":
         return runCap(scope, host.skill, call.args, "Skill");
       case "kulo_web":

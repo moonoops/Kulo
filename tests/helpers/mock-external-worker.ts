@@ -2,7 +2,7 @@ import type { KuloHub } from "@kulo/hub";
 import { EnvManager } from "../../packages/env/src/bridge.js";
 import type {
   AgentTaskKind, ExternalAgentBinding, ExternalAgentKind, ExternalAgentRequest, ExternalAgentResponse,
-  ExternalAgentRun, ExternalClientConnection, MAIN_BRAIN_SUPPORTED_KINDS, RolePreset, StagedWorkspaceDiffSummary,
+  ExternalAgentRun, ExternalClientConnection, EXTERNAL_CHAT_KINDS, RolePreset, StagedWorkspaceDiffSummary,
 } from "@kulo/protocol";
 import { vi } from "vitest";
 import { registerCleanup } from "./temp-env.js";
@@ -44,7 +44,7 @@ export function defaultMockExternalClient(opts: {
 }
 
 /** Synthetic verified chat connection, separate from legacy worker-only fixtures. */
-export function mockChatClient(kind: typeof MAIN_BRAIN_SUPPORTED_KINDS[number] = "codex", envId = "local"): ExternalClientConnection {
+export function mockChatClient(kind: typeof EXTERNAL_CHAT_KINDS[number] = "codex", envId = "local"): ExternalClientConnection {
   const client = defaultMockExternalClient({ kind, envId });
   return {
     ...client, version: "1.2.3", ...(kind === "codex" ? { accountRef: "c".repeat(64) } : {}),

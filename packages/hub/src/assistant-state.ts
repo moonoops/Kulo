@@ -119,10 +119,10 @@ export type AssistantBackgroundModelPersisted = {
 };
 export type AssistantDurableState = {
   providerEpochs?: Record<string, number>;
-  revision: number; enabled: boolean; mutedApps: string[];
+  revision: number; enabled: boolean; mutedApps: string[]; notificationDevicesBound?: boolean;
   backgroundModel: AssistantBackgroundModelPersisted;
   spark?: { enabled: boolean }; appleHealth?: AppleHealthOwnerConfig; appleHealthExt?: AppleHealthExtConfig;
-  homeAssistant?: { enabled: boolean; baseUrl?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig };
+  homeAssistant?: { enabled: boolean; baseUrl?: string; bindingId?: string; boundNodeId?: string; sentinel?: HomeAssistantSentinelConfig; announce?: HomeAssistantAnnounceConfig };
   lark?: { enabled: boolean; selectedProfiles: string[] };
   watchRules?: AssistantWatchRule[]; quietHours?: AssistantQuietHours;
   nextActionSeq?: number;

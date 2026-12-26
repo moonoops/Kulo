@@ -366,7 +366,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     putT(st, "T-P2", { projectId: "p2", originTopicId: "topic-p2", originConversationId: 14 });
     w("lp1", 11, { boardId: bId, ticketId: "T-P1", note: "bind", now: 200 });
     eq(st.boards![bId]!.projectId, "p1");
-    expect(() => w("cp2", rc, { boardId: bId, ticketId: "T-P2", note: "x", now: 300 })).toThrow(/不能挂载不同项目/);
+    expect(() => w("cp2", rc, { boardId: bId, ticketId: "T-P2", note: "x", now: 300 })).toThrow(/不能挂载其他目录/);
     pr.projects.p1!.deletedAt = 400;
     eq(sb(rc, "门磁"), []);
     delete pr.projects.p1!.deletedAt;
@@ -516,7 +516,7 @@ describe("worker & subagent templates", () => {
       materialized: [],
       allowSubagents: true,
     });
-    chk(projPrompt.developerInstructions, ["Project: Demo"], []);
+    chk(projPrompt.developerInstructions, ["Working directory: Demo"], []);
     chk(projPrompt.userPrompt, ["&lt;/living_summary>", "[Truncated]"], []);
     lt(projPrompt.userPrompt.length, 10_000);
 

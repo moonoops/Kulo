@@ -136,7 +136,7 @@ export async function handleWatchClientRoutes(
     writeTopicReads: WriteTopicReads;
     apnsRuntime: Pick<ApnsPushRuntime, "onDeviceForeground">;
     publishClientSnapshot: PublishClientSnapshot;
-    transportRoute(req: IncomingMessage): P.ConnectionRoute | undefined;
+    transportEvidence(req: IncomingMessage): P.DeviceTransport;
   },
 ): Promise<boolean> {
   const expected = WATCH_METHODS[ctx.pathname];
@@ -155,7 +155,7 @@ export async function handleWatchClientRoutes(
       throw new DeviceConnectionError("不支持此请求方法。", 405, "method_not_allowed");
     }
     const { devices, clientEvents, apnsRuntime, publishClientSnapshot } = deps;
-    const route = deps.transportRoute(req);
+    const route = deps.transportEvidence(req);
     if (ctx.pathname === "/api/client/commands") {
       inCmd = true;
       const body = await ctx.readJsonBody(req, WATCH_FRAME_LIMIT).catch((error) => {

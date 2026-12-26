@@ -192,16 +192,16 @@
     <rect x="350" y="528" width="96" height="24" rx="6" fill="#2C1418" stroke="#991B1B" stroke-width="1.1"/>
     <text x="398" y="544.248" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="700" fill="#FCA5A5" text-anchor="middle">记忆存储</text>
   </g>
-    <text x="830" y="545" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="400" fill="#8B949E" text-anchor="end">私密记忆与任务共享记忆物理分库</text>
+    <text x="830" y="545" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="400" fill="#8B949E" text-anchor="end">按成员隔离私人笔记与工作记忆</text>
 
     <rect x="350" y="562" width="154" height="76" rx="9" fill="#2C1418" stroke="#991B1B" stroke-width="1.25"/>
     <g transform="translate(362,574)" fill="none" stroke="#F87171" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
     <rect x="3.5" y="8" width="11" height="8" rx="1.8"/>
     <path d="M 6 8 L 6 5.5 A 3 3 0 0 1 12 5.5 L 12 8"/>
   </g>
-    <text x="385" y="588" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#FCA5A5" text-anchor="start">私密库</text>
-    <text x="362" y="610" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="400" fill="#C9D1D9" text-anchor="start">kulo-core · 偏好</text>
-    <text x="362" y="628" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#FCA5A5" text-anchor="start">仅主脑读写</text>
+    <text x="385" y="588" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#FCA5A5" text-anchor="start">私人笔记</text>
+    <text x="362" y="610" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.2" font-weight="400" fill="#C9D1D9" text-anchor="start">个人偏好</text>
+    <text x="362" y="628" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#FCA5A5" text-anchor="start">按成员隔离</text>
 
     <rect x="513" y="562" width="154" height="76" rx="9" fill="#132238" stroke="#1E40AF" stroke-width="1.25"/>
     <g transform="translate(525,574)" fill="none" stroke="#60A5FA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -217,9 +217,9 @@
     <g transform="translate(688,574)" fill="none" stroke="#34D399" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
     <path d="M 9 1.8 L 15.5 4.2 L 15.5 9.2 C 15.5 13 12.6 15.6 9 16.8 C 5.4 15.6 2.5 13 2.5 9.2 L 2.5 4.2 Z"/>
   </g>
-    <text x="711" y="588" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#6EE7B7" text-anchor="start">共享库</text>
-    <text x="688" y="610" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="12.2" font-weight="400" fill="#C9D1D9" text-anchor="start">kulo-shared</text>
-    <text x="688" y="628" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#6EE7B7" text-anchor="start">Worker 受控读写</text>
+    <text x="711" y="588" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="14" font-weight="700" fill="#6EE7B7" text-anchor="start">工作记忆</text>
+    <text x="688" y="610" font-family='"SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace' font-size="12.2" font-weight="400" fill="#C9D1D9" text-anchor="start">共享偏好</text>
+    <text x="688" y="628" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12" font-weight="600" fill="#6EE7B7" text-anchor="start">按任务授权</text>
   
     <!-- 执行环境 -->
     <rect x="906" y="86" width="270" height="206" rx="14" fill="#151B23" stroke="#065F46" stroke-width="1.25" filter="url(#arch-zh-dark-shadow)"/>
@@ -276,7 +276,7 @@
     <rect x="1082" y="394" width="78" height="24" rx="5" fill="#1F1635" stroke="#5B21B6" stroke-width="1.1"/>
     <text x="1121" y="410.14" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.5" font-weight="600" fill="#C4B5FD" text-anchor="middle">Claude +7</text>
   </g>
-    <text x="922" y="444" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.4" font-weight="600" fill="#C4B5FD" text-anchor="start">沿用原生订阅 · 可作 Worker 或主脑</text>
+    <text x="922" y="444" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="12.4" font-weight="600" fill="#C4B5FD" text-anchor="start">沿用原生订阅，连接外部 Agent</text>
 
     <!-- 外部 MCP 与服务 -->
     <rect x="906" y="490" width="270" height="162" rx="14" fill="#151B23" stroke="#3B4759" stroke-width="1.25" filter="url(#arch-zh-dark-shadow)"/>
@@ -310,9 +310,9 @@
     <text x="724" y="224" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#FCD34D" text-anchor="start">加密推送</text>
 
     <line x1="428" y1="482" x2="428" y2="511" stroke="#F87171" stroke-width="2" marker-start="url(#arch-zh-dark-arrs-red)" marker-end="url(#arch-zh-dark-arr-red)"/>
-    <text x="440" y="502" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#FCA5A5" text-anchor="start">仅主脑读写</text>
+    <text x="440" y="502" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#FCA5A5" text-anchor="start">按成员隔离</text>
     <line x1="590" y1="482" x2="590" y2="511" stroke="#60A5FA" stroke-width="2" marker-start="url(#arch-zh-dark-arrs-blue)" marker-end="url(#arch-zh-dark-arr-blue)"/>
-    <text x="602" y="502" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#93C5FD" text-anchor="start">读写检索</text>
+    <text x="602" y="502" font-family='-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", sans-serif' font-size="11.8" font-weight="600" fill="#93C5FD" text-anchor="start">按授权检索</text>
 
     <path d="M 846 290 L 876 290 L 876 190 L 902 190" fill="none" stroke="#34D399" stroke-width="2.2" marker-start="url(#arch-zh-dark-arrs-green)" marker-end="url(#arch-zh-dark-arr-green)"/>
     <g>

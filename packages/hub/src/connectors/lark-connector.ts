@@ -8,6 +8,7 @@ import type {
 import { isSensitiveNotificationPayload } from "@kulo/protocol";
 import { asRecord, compact } from "../core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable } from "../host-path.js";
+import type { LarkDeviceRouter } from "./lark-devices.js";
 import { planError } from "../ongoing-plan.js";
 import { recurringLarkAccess, type RecurringLarkAccount } from "../recurring-lark.js";
 import {
@@ -32,7 +33,7 @@ const SAFE_THREAD_ID_RE = /^om(?:t)?_[A-Za-z0-9._-]{1,140}$/;
 export const normalizeLarkReplyText = (raw: unknown): string =>
   typeof raw === "string" ? raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "").trim().slice(0, 4_000) : "";
 
-export type LarkExecRunner = (exe: string, args: string[], timeoutMs: number) => Promise<LarkExecResult>;
+export type LarkExecRunner = (exe: string, args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<LarkExecResult>;
 export interface LarkPersistedConfig { enabled: boolean; selectedProfiles: string[] }
 export interface LarkIngestResult { inserted: number; deduplicated: number }
 export interface LarkPendingWindow {
@@ -66,8 +67,8 @@ export interface LarkConnectorServiceHost {
   persistedConfig(): Promise<LarkPersistedConfig>;
   saveConfig(next: LarkPersistedConfig): Promise<void>;
   redact(text: string): string;
-  onEvents: (profile: string, events: RawConnectorEvent[]) => Promise<void | LarkIngestResult>;
-  cursorStore?: LarkSyncCursorStore; executablePath?: string; runner?: LarkExecRunner; pollIntervalMs?: number; now?: () => number;
+  onEvents: (profile: string, events: RawConnectorEvent[], epoch?: string) => Promise<void | LarkIngestResult>;
+  devices?: LarkDeviceRouter; cursorStore?: LarkSyncCursorStore; executablePath?: string; runner?: LarkExecRunner; pollIntervalMs?: number; now?: () => number;
 }
 type DirEntry = { chats: Map<string, LarkChatSummary>; mutedChatIds: Set<string>; hasMore: boolean; refreshedAt: number };
 type SyncAcc = { fetched: number; ingested: number; dedup: number };
@@ -75,6 +76,7 @@ const accountOf = (profile: string, auth: ParsedLarkAuthStatus) => {
   const app = auth.appId?.trim() || profile;
   return auth.openId?.trim() ? `${app}:${auth.openId.trim()}` : app;
 };
+const cursorKey = (profile: string, auth: ParsedLarkAuthStatus) => (auth.view.deviceId ? profile + ":" : "") + accountOf(profile, auth);
 const scopeOf = (auth: ParsedLarkAuthStatus) => `${auth.grantedAt ?? ""}|${[...new Set(auth.scopes)].sort().join(",")}`;
 const revisionOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -105,9 +107,9 @@ export function findLarkCliExecutable(explicit?: string): string | undefined {
   } catch { return undefined; }
 }
 
-const defaultLarkRunner: LarkExecRunner = (exe, args, timeoutMs) => new Promise((resolve) => {
+const defaultLarkRunner: LarkExecRunner = (exe, args, timeoutMs, signal) => new Promise((resolve) => {
   execFile(exe, args, {
-    cwd: os.tmpdir(), timeout: timeoutMs, maxBuffer: MAX_OUT, windowsHide: true,
+    cwd: os.tmpdir(), timeout: timeoutMs, signal, maxBuffer: MAX_OUT, windowsHide: true,
     env: {
       PATH: buildAugmentedHostPath(), HOME: os.homedir(), TMPDIR: os.tmpdir(), LANG: "en_US.UTF-8",
       LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1",
@@ -145,11 +147,12 @@ export class LarkConnectorService {
   #lastError: string | undefined;
   #cachedProfiles: LarkProfileView[] | null = null;
   #cachedProfilesAt = 0;
+  #cachedBindings?: string;
   #authCache = new Map<string, ParsedLarkAuthStatus>();
   #profileChannels = new Map<string, { calendar?: LarkChannelDiagnostics; im?: LarkChannelDiagnostics }>();
   #directoryCache = new Map<string, DirEntry>();
   #seenCalendarKeys = new Set<string>();
-  #sentMessageIds = new Set<string>();
+  #sentMessageIds = new Map<string, Set<string>>();
   #closed = false;
 
   constructor(host: LarkConnectorServiceHost) {
@@ -164,18 +167,19 @@ export class LarkConnectorService {
   }
 
   #resolveExe() { return this.#host.runner ? (this.#host.executablePath ?? "lark-cli") : findLarkCliExecutable(this.#host.executablePath); }
-  async #exec(args: string[], timeoutMs = 12_000): Promise<LarkExecResult> {
+  async #exec(args: string[], timeoutMs = 12_000, signal?: AbortSignal): Promise<LarkExecResult> {
+    signal?.throwIfAborted();
     const exe = this.#resolveExe();
     if (!exe) return { ok: false, code: "ENOENT", stdout: "", stderr: "未检测到 lark-cli，请先安装并登录飞书 CLI。" };
-    return (this.#host.runner ?? defaultLarkRunner)(exe, args, timeoutMs);
+    return (this.#host.runner ?? defaultLarkRunner)(exe, args, timeoutMs, signal);
   }
-  async #runCli(args: string[], timeoutMs = 12_000) {
-    return parseLarkCliEnvelope(await this.#exec(args, timeoutMs), this.#host.redact);
+  async #runCli(args: string[], timeoutMs = 12_000, signal?: AbortSignal) {
+    return parseLarkCliEnvelope(await this.#exec(args, timeoutMs, signal), this.#host.redact);
   }
 
-  async #ingest(profile: string, events: RawConnectorEvent[]): Promise<LarkIngestResult> {
+  async #ingest(profile: string, events: RawConnectorEvent[], auth: ParsedLarkAuthStatus): Promise<LarkIngestResult> {
     if (!events.length) return { inserted: 0, deduplicated: 0 };
-    const res = await this.#host.onEvents(profile, events);
+    const res = await this.#host.onEvents(profile, events, auth.sourceEpoch);
     if (this.#cursorStore.inspectEvents && (!res || !Number.isSafeInteger(res.inserted) || res.inserted < 0 ||
       !Number.isSafeInteger(res.deduplicated) || res.deduplicated < 0 || res.inserted + res.deduplicated !== events.length)) {
       throw Error("飞书事件未全部入账，保留同步位置。");
@@ -203,25 +207,25 @@ export class LarkConnectorService {
       (ev) => ({ occurredAt: ev.occurredAt, chatId: ev.messageMeta?.chatId ?? ev.threadHint, messagePosition: ev.messageMeta?.messagePosition }),
     );
     if (!events.length) return;
-    const res = await this.#ingest(profile, events);
+    const res = await this.#ingest(profile, events, auth);
     acc.ingested += res.inserted;
     acc.dedup += res.deduplicated;
   }
 
   async #refreshDirectory(
-    profile: string, options: { force?: boolean; includeMutedDiff?: boolean } = {},
+    profile: string, options: { force?: boolean; includeMutedDiff?: boolean } = {}, signal?: AbortSignal,
   ): Promise<{ entry?: DirEntry; error?: LarkCliParsedError }> {
     const now = this.#now();
     const cached = this.#directoryCache.get(profile);
     if (!options.force && cached && now - cached.refreshedAt < 5 * 60_000) return { entry: cached };
     const listFlags = ["--types", "p2p,group", "--sort", "active_time", "--page-size", "50"];
-    const env = await this.#runCli(larkImArgs(profile, "+chat-list", listFlags, false), 12_000);
+    const env = await this.#runCli(larkImArgs(profile, "+chat-list", listFlags, false), 12_000, signal);
     if (!env.ok) return compact({ entry: cached, error: env.error });
     const parsed = extractChatDirectoryFromData(env.data);
     const chats = new Map(parsed.chats.map((c) => [c.chatId, c]));
     const mutedChatIds = new Set<string>();
     const unmutedEnv = options.includeMutedDiff !== false && parsed.chats.some((c) => c.chatMode !== "p2p")
-      ? await this.#runCli(larkImArgs(profile, "+chat-list", [...listFlags, "--exclude-muted"], false), 10_000) : undefined;
+      ? await this.#runCli(larkImArgs(profile, "+chat-list", [...listFlags, "--exclude-muted"], false), 10_000, signal) : undefined;
     if (unmutedEnv?.ok) {
       const unmuted = new Set(extractChatDirectoryFromData(unmutedEnv.data).chats.map((c) => c.chatId));
       for (const chat of parsed.chats) if (chat.chatMode !== "p2p" && !unmuted.has(chat.chatId)) {
@@ -321,7 +325,7 @@ export class LarkConnectorService {
 
   async #syncImChannel(profile: string, auth: ParsedLarkAuthStatus): Promise<LarkChannelDiagnostics> {
     const now = this.#now();
-    const accountKey = accountOf(profile, auth), scopesFp = scopeOf(auth);
+    const accountKey = cursorKey(profile, auth), scopesFp = scopeOf(auth);
     const cursor: LarkSyncCursorRecord = (await this.#cursorStore.get(accountKey, "im")) ?? { accountKey, channel: "im", updatedAt: now };
     const routeState: LarkRouteState = cursor.routeState?.scopesFingerprint === scopesFp ? { ...cursor.routeState } : { scopesFingerprint: scopesFp };
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: true });
@@ -405,8 +409,12 @@ export class LarkConnectorService {
     return imDiag(acc, Boolean(partialNote), { note: partialNote });
   }
 
-  async #inspectProfileAuth(name: string): Promise<ParsedLarkAuthStatus> {
-    const parsed = parseLarkAuthStatus(await this.#exec(larkProfileArgs(name, "auth", "status", "--json"), 8_000), name, this.#host.redact);
+  async #inspectProfileAuth(name: string, signal?: AbortSignal): Promise<ParsedLarkAuthStatus> {
+    const parsed = parseLarkAuthStatus(await this.#exec(larkProfileArgs(name, "auth", "status", "--json"), 8_000, signal), name, this.#host.redact);
+    const binding = this.#host.devices?.get(name);
+    parsed.sourceEpoch = this.#host.devices?.epoch(name);
+    if (binding) Object.assign(parsed.view, { deviceId: binding.deviceId, accountLabel: this.#host.devices!.label(binding), connectionRevision: binding.revision });
+    if (this.#authCache.get(name)?.sourceEpoch !== parsed.sourceEpoch || !parsed.view.ready) this.#directoryCache.delete(name);
     this.#authCache.set(name, parsed);
     return parsed;
   }
@@ -419,20 +427,26 @@ export class LarkConnectorService {
     const name = this.#authCache.get(profile)?.userName?.trim();
     return name ? [...new Set([name, `我 (${name})`])] : [];
   }
-  async start(): Promise<void> { if ((await this.#host.persistedConfig()).enabled) this.#schedulePolling(true); }
+  async start(): Promise<void> {
+    const previous = await this.#host.persistedConfig();
+    const config = this.#host.devices ? await this.#host.devices.migrate(previous, this.#cursorStore).catch(() => {
+      console.warn("[KuloConnector] lark-cli migration_unverified");
+      return { enabled: false, selectedProfiles: previous.selectedProfiles };
+    }) : previous;
+    if (config !== previous && JSON.stringify(previous) === JSON.stringify(await this.#host.persistedConfig())) await this.#host.saveConfig(config);
+    if ((await this.#host.persistedConfig()).enabled) this.#schedulePolling(true);
+  }
 
   async listProfiles(): Promise<LarkProfileView[]> {
     if (!this.#resolveExe()) return [];
     const listRes = await this.#exec(["profile", "list"], 6_000);
-    const names = listRes.ok ? parseLarkProfileList(listRes.stdout) : ["default"];
-    const views: LarkProfileView[] = [];
-    for (const name of names.slice(0, 8)) views.push(this.#decorateProfile((await this.#inspectProfileAuth(name)).view));
-    return views;
+    const names = parseLarkProfileList(listRes.ok ? listRes.stdout : "", !this.#host.devices);
+    return Promise.all(names.map(async (name) => this.#decorateProfile((await this.#inspectProfileAuth(name)).view)));
   }
 
   async #targetProfiles(cfg: LarkPersistedConfig): Promise<string[]> {
-    return cfg.selectedProfiles.length
-      ? cfg.selectedProfiles.filter((p) => SAFE_PROFILE_RE.test(p))
+    return cfg.selectedProfiles.length || this.#host.devices
+      ? cfg.selectedProfiles.filter((p) => SAFE_PROFILE_RE.test(p) && (!this.#host.devices || this.#host.devices.get(p)))
       : (await this.listProfiles()).filter((p) => p.ready).map((p) => p.name);
   }
 
@@ -444,7 +458,7 @@ export class LarkConnectorService {
     if (!profile || !SAFE_PROFILE_RE.test(profile) || !profiles.includes(profile)) throw planError("请明确选择已授权的飞书账号。");
     const auth = await this.#inspectProfileAuth(profile);
     if (!auth.view.ready || !auth.appId || !auth.openId) throw planError("无法核对飞书个人账号。");
-    return { profile, fingerprint: revisionOf([profile, accountOf(profile, auth), scopeOf(auth)]) };
+    return { profile, fingerprint: revisionOf([profile, accountOf(profile, auth), scopeOf(auth), auth.view.deviceId, auth.view.connectionRevision]) };
   }
 
   recurringAccess(account: RecurringLarkAccount) {
@@ -462,15 +476,17 @@ export class LarkConnectorService {
     const cliAvailable = Boolean(this.#resolveExe());
     let profiles: LarkProfileView[] = [];
     if (cliAvailable) {
-      if (!options.force && this.#cachedProfiles && this.#now() - this.#cachedProfilesAt < 20_000) {
+      const bindings = this.#host.devices?.cacheKey();
+      if (!options.force && this.#cachedProfiles && bindings === this.#cachedBindings && this.#now() - this.#cachedProfilesAt < 20_000) {
         profiles = this.#cachedProfiles.map((p) => this.#decorateProfile(p));
       } else {
         profiles = await this.listProfiles();
+        this.#cachedBindings = bindings;
         this.#cachedProfiles = profiles;
         this.#cachedProfilesAt = this.#now();
       }
     }
-    const selectedProfiles = cfg.selectedProfiles.length ? cfg.selectedProfiles : profiles.filter((p) => p.ready).map((p) => p.name);
+    const selectedProfiles = cfg.selectedProfiles.length || this.#host.devices ? cfg.selectedProfiles : profiles.filter((p) => p.ready).map((p) => p.name);
     return compact({ enabled: cfg.enabled, cliAvailable, profiles, selectedProfiles, lastSyncAt: this.#lastSyncAt, error: this.#lastError });
   }
 
@@ -485,11 +501,16 @@ export class LarkConnectorService {
 
   async configure(input: { enabled?: boolean; selectedProfiles?: string[] }): Promise<LarkConnectorSnapshot> {
     const prev = await this.#host.persistedConfig();
-    const selectedProfiles = input.selectedProfiles
-      ? [...new Set(input.selectedProfiles.map((p) => p.trim()).filter((p) => SAFE_PROFILE_RE.test(p)))].slice(0, 8)
-      : prev.selectedProfiles;
-    const enabled = typeof input.enabled === "boolean" ? input.enabled : prev.enabled;
-    await this.#host.saveConfig({ enabled, selectedProfiles });
+    const requested = [...new Set((input.selectedProfiles ?? prev.selectedProfiles).map((p) => p.trim()))];
+    const selectedProfiles = requested.filter((p) => SAFE_PROFILE_RE.test(p) && (!this.#host.devices || this.#host.devices.get(p)));
+    const enabled = (input.enabled ?? prev.enabled) && (!this.#host.devices || (selectedProfiles.length > 0 && selectedProfiles.length === requested.length));
+    this.#cachedProfiles = null;
+    this.#directoryCache.clear();
+    for (const id of this.#authCache.keys()) if (!enabled || !selectedProfiles.includes(id)) {
+      this.#authCache.delete(id); this.#profileChannels.delete(id); this.#sentMessageIds.delete(id);
+    }
+    // A legacy empty or unknown profile list cannot turn every historical account back on.
+    await this.#host.saveConfig({ enabled, selectedProfiles: !enabled && input.enabled !== false && this.#host.devices ? prev.selectedProfiles : selectedProfiles });
     this.#lastError = undefined;
     if (enabled) {
       this.#schedulePolling(false);
@@ -525,7 +546,7 @@ export class LarkConnectorService {
     for (const profile of profiles) {
       const auth = this.#authCache.get(profile);
       if (!auth?.view.ready || !auth.openId || !auth.appId) return;
-      const account = accountOf(profile, auth), scopes = scopeOf(auth);
+      const account = cursorKey(profile, auth), scopes = scopeOf(auth);
       const [im, cal] = await Promise.all([this.#cursorStore.get(account, "im"), this.#cursorStore.get(account, "calendar")]);
       if (!im || im.pendingWindow || im.routeState?.mode !== "search" || im.routeState.scopesFingerprint !== scopes ||
         !cal?.calendarRevision || !Number.isSafeInteger(im.verifiedSinceMs) ||
@@ -612,7 +633,7 @@ export class LarkConnectorService {
       }
     }
     if (fresh.length) {
-      const res = await this.#ingest(profile, fresh);
+      const res = await this.#ingest(profile, fresh, auth);
       ingestedCount = res.inserted;
       deduplicatedCount += res.deduplicated;
       for (const k of candidateKeys) this.#seenCalendarKeys.add(k);
@@ -623,7 +644,7 @@ export class LarkConnectorService {
       !data?.has_more && !data?.partial && !data?.truncated && !data?.note && !data?.notice &&
       extracted.skippedUnparseable === 0 && extracted.fetchedCount <= 50;
     if (complete) await this.#cursorStore.save({
-      accountKey: accountOf(profile, auth), channel: "calendar", completedUntilMs: now, updatedAt: now,
+      accountKey: cursorKey(profile, auth), channel: "calendar", completedUntilMs: now, updatedAt: now,
       calendarRevision: revisionOf(extracted.events.map((ev) => revisionOf(ev)).sort()),
     });
     return compact({
@@ -634,32 +655,33 @@ export class LarkConnectorService {
     });
   }
 
-  async #resolveProfile(requested?: string, chatId?: string): Promise<{ ok: true; profile: string; auth: ParsedLarkAuthStatus } | { ok: false; error: string }> {
+  async #resolveProfile(requested?: string, chatId?: string, signal?: AbortSignal): Promise<{ ok: true; profile: string; auth: ParsedLarkAuthStatus } | { ok: false; error: string }> {
     if (chatId !== undefined && !SAFE_CHAT_ID_RE.test(chatId)) return { ok: false, error: "飞书会话 ID 格式无效（需为 oc_ 开头）。" };
     const cfg = await this.#host.persistedConfig();
     if (!cfg.enabled) return { ok: false, error: "飞书连接未启用。" };
     if (!this.#resolveExe()) return { ok: false, error: "未检测到 lark-cli。" };
     const allowed = await this.#targetProfiles(cfg);
     if (!allowed.length) return { ok: false, error: "没有已启用的就绪飞书个人账号。" };
+    if (!requested?.trim() && allowed.length !== 1) return { ok: false, error: "请明确选择飞书账号。" };
     const target = requested?.trim() || allowed[0]!;
     if (!SAFE_PROFILE_RE.test(target) || !allowed.includes(target)) return { ok: false, error: `飞书账号 '${target}' 未启用或不在已授权范围内。` };
-    const auth = this.#authCache.get(target) ?? (await this.#inspectProfileAuth(target));
+    const auth = await this.#inspectProfileAuth(target, signal);
     return auth.view.ready ? { ok: true, profile: target, auth } : { ok: false, error: auth.view.error || `飞书账号 '${target}' 未完成个人用户授权。` };
   }
 
-  async listChats(params: { profile?: string; query?: string; limit?: number } = {}): Promise<Record<string, unknown>> {
-    const resolved = await this.#resolveProfile(params.profile);
+  async listChats(params: { profile?: string; query?: string; limit?: number } = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const resolved = await this.#resolveProfile(params.profile, undefined, signal);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const { profile } = resolved;
     const query = params.query?.trim().replace(/[\x00-\x1f\x7f]/g, "") ?? "", lowerQ = query.toLowerCase();
-    const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false });
+    const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false }, signal);
     if (!dirOut.entry && dirOut.error) return cliErr(profile, dirOut.error);
     const merged = new Map<string, LarkChatSummary>();
     for (const c of dirOut.entry?.chats.values() ?? []) {
       if (!lowerQ || c.name.toLowerCase().includes(lowerQ) || c.chatId.toLowerCase().includes(lowerQ)) merged.set(c.chatId, c);
     }
     if (query) {
-      const env = await this.#runCli(larkImArgs(profile, "+chat-search", [`--query=${query.slice(0, 64)}`, "--page-size", "20"], false));
+      const env = await this.#runCli(larkImArgs(profile, "+chat-search", [`--query=${query.slice(0, 64)}`, "--page-size", "20"], false), 12_000, signal);
       if (env.ok) for (const c of extractChatDirectoryFromData(env.data).chats) if (!merged.has(c.chatId)) merged.set(c.chatId, c);
     }
     const sanitized = [...merged.values()].slice(0, clampLimit(params.limit)).map((c) => compact({
@@ -670,33 +692,33 @@ export class LarkConnectorService {
     return { ok: true, untrustedData: true, profile, count: bounded.items.length, truncated: bounded.truncated || merged.size > bounded.items.length, chats: bounded.items };
   }
 
-  async readChat(params: { profile?: string; chatId: string; hours?: number; limit?: number }): Promise<Record<string, unknown>> {
+  async readChat(params: { profile?: string; chatId: string; hours?: number; limit?: number }, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const chatId = params.chatId.trim();
-    const resolved = await this.#resolveProfile(params.profile, chatId);
+    const resolved = await this.#resolveProfile(params.profile, chatId, signal);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const { profile, auth } = resolved, extra = ["--chat-id", chatId, "--order", "desc", "--page-size", String(clampLimit(params.limit))];
     if (typeof params.hours === "number" && Number.isFinite(params.hours) && params.hours > 0) {
       const now = this.#now();
       extra.push(...isoRange(now - Math.min(168, params.hours) * 3_600_000, now));
     }
-    const env = await this.#runCli(larkImArgs(profile, "+chat-messages-list", extra), 15_000);
+    const env = await this.#runCli(larkImArgs(profile, "+chat-messages-list", extra), 15_000, signal);
     if (!env.ok) return cliErr(profile, env.error, { chatId });
     const dir = this.#directoryCache.get(profile)?.chats, dirChat = dir?.get(chatId);
     return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, compact({ chatId, chatName: dirChat?.name, chatType: dirChat?.chatMode, sourceOrder: "desc" as const })), dir, { chatId });
   }
 
-  async searchMessages(params: { profile?: string; query?: string; chatId?: string; hours?: number; limit?: number } = {}): Promise<Record<string, unknown>> {
+  async searchMessages(params: { profile?: string; query?: string; chatId?: string; hours?: number; limit?: number } = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const chatId = params.chatId?.trim();
-    const resolved = await this.#resolveProfile(params.profile, chatId);
+    const resolved = await this.#resolveProfile(params.profile, chatId, signal);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const { profile, auth } = resolved, now = this.#now();
     const query = (params.query ?? "").trim().replace(/[\x00-\x1f\x7f]/g, "").slice(0, 120);
     const hours = typeof params.hours === "number" && Number.isFinite(params.hours) ? Math.max(0.25, Math.min(168, params.hours)) : 24;
     const env = await this.#runCli(larkImArgs(profile, "+messages-search", [
       `--query=${query}`, ...isoRange(now - hours * 3_600_000, now), "--page-size", String(clampLimit(params.limit)), ...(chatId ? ["--chat-id", chatId] : []),
-    ]), 18_000);
+    ]), 18_000, signal);
     if (!env.ok) return cliErr(profile, env.error);
-    const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false });
+    const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false }, signal);
     return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, { sourceOrder: "desc" }), dirOut.entry?.chats, compact({ chatId, hours }));
   }
 
@@ -744,6 +766,7 @@ export class LarkConnectorService {
   async resolveReplyTargetDisplay(params: { profile?: string; chatId: string; threadId?: string; replyToMessageId?: string }): Promise<LarkReplyTargetDisplay> {
     const profile = params.profile?.trim() || "default", chatId = params.chatId.trim(), replyTo = params.replyToMessageId?.trim() || undefined;
     if (this.#closed || !SAFE_PROFILE_RE.test(profile) || !SAFE_CHAT_ID_RE.test(chatId) || !this.#resolveExe()) return {};
+    if (this.#host.devices && !(await this.#resolveProfile(profile, chatId)).ok) return {};
     const cachedChat = (this.#directoryCache.get(profile) ?? (await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false }).catch(() => undefined))?.entry)?.chats.get(chatId);
     return fetchLarkReplyTargetDisplay({ runCli: (a, ms) => this.#runCli(a, ms), profile, chatId, replyTo: replyTo && SAFE_MESSAGE_ID_RE.test(replyTo) ? replyTo : undefined, cachedChat, redact: this.#host.redact });
   }
@@ -752,7 +775,7 @@ export class LarkConnectorService {
     params: {
       profile?: string; chatId: string; text: string; replyToMessageId?: string; threadId?: string;
       expectedBinding?: {
-        profile?: string; accountId?: string; chatId?: string;
+        profile?: string; accountId?: string; chatId?: string; envId?: string; sourceVersion?: string;
         replyToMessageId?: string; threadId?: string; expectedText?: string;
       };
     },
@@ -795,6 +818,9 @@ export class LarkConnectorService {
     if (!auth.view.ready || !auth.openId?.trim()) {
       return { ok: false, preDispatch: true, error: auth.view.error || `无法核验飞书账号 '${profile}' 的个人登录身份，已拒绝发送` };
     }
+    if (this.#host.devices && (!auth.view.deviceId || eb?.envId !== auth.view.deviceId || eb?.sourceVersion !== String(auth.view.connectionRevision))) {
+      return { ok: false, preDispatch: true, error: "飞书连接已变更，请重新确认。" };
+    }
     const liveAccountId = accountOf(profile, auth);
     if (eb?.accountId && eb.accountId.trim() !== liveAccountId) {
       return { ok: false, preDispatch: true, error: `飞书登录账号已变更（当前 ${liveAccountId} ≠ 已确认 ${eb.accountId}），已拒绝发送` };
@@ -810,11 +836,14 @@ export class LarkConnectorService {
     const recentCheck = await verifyNoRecentSelfReplyBeforeSend({
       runCli: (args, ms) => this.#runCli(args, ms),
       profile, chatId, threadId, replyTo, targetMsg,
-      selfOpenId: auth.openId, sentMessageIds: this.#sentMessageIds,
+      selfOpenId: auth.openId, sentMessageIds: this.#sentMessageIds.get(profile) ?? new Set(),
       pollIntervalMs: this.#pollIntervalMs, nowMs: this.#now(),
     });
     if (!recentCheck.ok) return recentCheck;
 
+    if (this.#host.devices && (!auth.sourceEpoch || this.#host.devices.epoch(profile) !== auth.sourceEpoch)) {
+      return { ok: false, preDispatch: true, error: "飞书所在设备已变更，请重新确认。" };
+    }
     const sendArgs = replyTo
       ? larkImArgs(profile, "+messages-reply", ["--message-id", replyTo, "--text", text, ...(threadId ? ["--reply-in-thread"] : [])], false)
       : larkImArgs(profile, "+messages-send", ["--chat-id", chatId, "--text", text], false);
@@ -822,7 +851,7 @@ export class LarkConnectorService {
     if (!res.ok) {
       const env = parseLarkCliEnvelope(res, this.#host.redact);
       return {
-        ok: false, preDispatch: res.code === "ENOENT" || res.code === "EACCES",
+        ok: false, preDispatch: ["ENOENT", "EACCES", "connection_changed", "account_changed", "auth_required", "env_offline", "cli_missing"].includes(res.code ?? ""),
         error: (!env.ok ? env.error.message : this.#host.redact(res.stderr || "发送飞书回复失败")).slice(0, 400),
       };
     }
@@ -832,8 +861,9 @@ export class LarkConnectorService {
       if (!env.ok) return { ok: false, preDispatch: false, error: env.error.message.slice(0, 400) };
       messageId = extractSentMessageId(env.data);
       if (messageId) {
-        this.#sentMessageIds.add(messageId);
-        if (this.#sentMessageIds.size > 512) this.#sentMessageIds.delete(this.#sentMessageIds.values().next().value!);
+        const sent = this.#sentMessageIds.get(profile) ?? new Set<string>();
+        this.#sentMessageIds.set(profile, sent.add(messageId));
+        if (sent.size > 512) sent.delete(sent.values().next().value!);
       }
     }
     return compact({ ok: true, messageId });

@@ -118,7 +118,7 @@ describe("agentProfileActivity, useAgentCompanion, and CompanionCompletionTracke
 
     for (const [reason, label] of [
       [undefined, "等待中"], ["env", "等待设备"], ["time", "等待时间"],
-      ["external", "等待外部结果"], ["project", "等待项目"], ["connection", "等待连接"],
+      ["external", "等待外部结果"], ["project", "等待目录可用"], ["connection", "等待连接"],
     ] as const) {
       mo(act({ tickets: [{ ...task, status: "waiting", waiting: reason ? { reason, since: 1 } : undefined }] }), { state: "idle", label });
     }

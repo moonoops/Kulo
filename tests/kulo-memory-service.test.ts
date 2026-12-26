@@ -822,8 +822,8 @@ describe("Shared Memory Isolation & Lightweight External Dispatch", () => {
     const ugReq = seenReqs[0] as Extract<ExternalAgentRequest, { operation: "run" }>;
     const grReq = seenReqs[1] as Extract<ExternalAgentRequest, { operation: "run" }>;
     expect([ugReq.readOnly, grReq.readOnly]).toEqual([true, true]);
-    noSec(`${ugReq.developerInstructions ?? ""}\n${ugReq.prompt}`, "Shared Project Memory");
-    noSec(`${grReq.developerInstructions ?? ""}\n${grReq.prompt}`, "Shared Project Memory");
+    noSec(`${ugReq.developerInstructions ?? ""}\n${ugReq.prompt}`, "Shared workspace memory");
+    noSec(`${grReq.developerInstructions ?? ""}\n${grReq.prompt}`, "Shared workspace memory");
     expect(scopeErrors).toEqual(["external_memory_unavailable", "external_memory_unavailable"]);
     eq([
       ugReq.enabledMcpTools?.includes("kulo_memory_recall") ?? false,
@@ -1296,9 +1296,9 @@ describe("Kulo 0.2.0 Main Brain memory parity, auto-recall, prefix stripping & i
         },
       },
       getSettings: () => ({
-        model: { mainBrain: { provider: "acp:hermes", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
+        model: { mainBrain: { provider: "acp:antigravity", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
         externalClients: {
-          "hermes:local": { id: "hermes:local", kind: "hermes", envId: "local", verifiedAt: 1, models: [] } as never,
+          "antigravity:local": { id: "antigravity:local", kind: "antigravity", envId: "local", verifiedAt: 1, models: [{ id: "m-1", name: "Model" }] } as never,
         },
       }),
       getTurnContext: createMainBrainAutoRecall({ harness: h, builtinMemory: svc, redact: (t) => t }),

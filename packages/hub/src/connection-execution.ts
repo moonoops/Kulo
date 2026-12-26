@@ -56,10 +56,10 @@ export async function resolveSshDeviceCredential(
   getSecrets: () => Promise<ConnectionSecrets>, requireVerified: boolean,
 ): Promise<{ connection: ConnectionRecordView; secrets: ConnectionSecrets; knownHostsPath: string; revision: number }> {
   check(rec.kind === "ssh", "所选凭据不是 SSH 服务器。", "invalid_connection");
-  check(rec.hasCredential && rec.host && rec.username, "此 SSH 凭据信息不完整，请先在「授权凭据」补全。", "connection_credential_missing", 409);
-  check(!requireVerified || rec.status === "verified", "请先在「授权凭据」中测试并验证此 SSH 凭据。", "connection_ssh_unverified", 409);
+  check(rec.hasCredential && rec.host && rec.username, "此 SSH 凭据信息不完整，请先在「连接与凭据」补全。", "connection_credential_missing", 409);
+  check(!requireVerified || rec.status === "verified", "请先在「连接与凭据」中测试并验证此 SSH 凭据。", "connection_ssh_unverified", 409);
   const knownHostsPath = rec.trustedHostFingerprint ? executor.trustedHostPath?.(view, rec.trustedHostFingerprint) : undefined;
-  check(rec.trustedHostFingerprint && knownHostsPath, "此 SSH 凭据的主机指纹尚未信任或已失效，请在「授权凭据」重新验证。", "connection_host_untrusted", 409);
+  check(rec.trustedHostFingerprint && knownHostsPath, "此 SSH 凭据的主机指纹尚未信任或已失效，请在「连接与凭据」重新验证。", "connection_host_untrusted", 409);
   const secrets = await getSecrets();
   check(secrets.password || secrets.privateKey, "此 SSH 凭据缺少登录密码或私钥。", "connection_credential_missing", 409);
   return { connection: view, secrets, knownHostsPath, revision: rec.revision };
@@ -220,6 +220,12 @@ export class LocalConnectionExecutor implements ConnectionExecutionBackend {
     check(op.kind !== "mcp" && c.kind !== "mcp", "MCP 连接须通过受管 MCP 连接池执行。", "connection_mcp_operation_invalid");
     if (c.kind === "app") {
       check(c.appId && op.kind === "app", "请使用该应用提供的操作。", "connection_application_operation_invalid");
+      if (c.appId === "messages" || c.appId === "mail") {
+        if (["messages.send", "mail.send", "mail.draft"].includes(op.action)) {
+          check(c.username, "无法核验本机应用发送账号，请重新连接。", "connection_app_account_unavailable");
+        }
+        if (c.username) return this.#applications.execute(c.appId, secrets, op, signal, c.username);
+      }
       return this.#applications.execute(c.appId, secrets, op, signal);
     }
     check(op.kind !== "app", "此连接不是预置应用。", "connection_application_operation_invalid");

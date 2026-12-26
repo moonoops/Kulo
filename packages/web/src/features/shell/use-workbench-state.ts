@@ -19,7 +19,6 @@ import { listenAll } from "../chat/message-motion";
 import { getFrozenTargetUnavailableReason, type ModalFooterComposerTarget, type PreviewCommandContextValue } from "../chat/modal-footer-composer";
 import { blockerDraftKey, newDeliveryId, type ChatViewItem, type PendingSubmissionBackup } from "../chat/reliable-outbox";
 import { ComputerPreviewClient, EMPTY_PREVIEW_STATE, type PreviewSocket } from "../computer-preview/preview-client";
-import { unfinishedTicket, type ProjectNavigationRequest } from "../projects/project-model";
 import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
 import type { ConnectionPrepare } from "../settings/connections-module";
 import { syncPresentationLanguage } from "../settings/language-sync";
@@ -108,7 +107,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     else setSheet("right");
   };
   const enterTarget = (module: SettingsModuleId, opts?: { page?: SettingsPage; voice?: boolean; intent?: SettingsAssistantEntryIntent | null; perm?: SystemPermissionEntry; capView?: CapabilityView }) => {
-    const page = opts?.page ?? modulePage(module, opts?.intent?.intent);
+    const page = module === "connections" && opts?.intent?.tab === "information" ? "memory" : opts?.page ?? modulePage(module, opts?.intent?.intent);
     if (isCollection(page)) return home.openCollection(page);
     resetShell(true);
     setNav((c) => ({
@@ -215,9 +214,9 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   });
   const caps = useCapabilitiesWorkspace({ enabled: mode, active: mode && nav.module === "capabilities", connected, clientId: asstCtrl.clientId, updateVersion: hub.capabilitiesUpdateVersion ?? 0, assistantBusy: sa.live.busy });
   const conns = useWorkspaceSnapshot<ConnectionWorkspaceSnapshot>({
-    enabled: mode && (nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"),
+    enabled: mode && (nav.page === "memory" || nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"),
     connected,
-    poll: mode && nav.module === "connections",
+    poll: mode && (nav.page === "memory" || nav.module === "connections"),
     pollMs: 2500,
     assistantBusy: sa.live.busy,
     deps: [asstCtrl.clientId],
@@ -231,7 +230,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     pollMs: 3000,
     assistantBusy: sa.live.busy,
     load: (signal) => kuloRest.getAssistantWorkspace(signal),
-    fallbackError: t("加载实时感知状态失败", "Failed to load ambient awareness status"),
+    fallbackError: t("加载设备连接状态失败", "Failed to load device connection status"),
   });
 
   const prepareConn: ConnectionPrepare = async (fields) => {
@@ -239,7 +238,9 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     patchNav({ prep: true });
     try {
       const res = await kuloRest.prepareConnection({ clientId: asstCtrl.clientId, ...fields });
-      patchNav({ module: "connections", page: "connections", target: res.connectionId ? { kind: "connection", id: res.connectionId } : undefined });
+      patchNav(res.category === "information" || fields?.category === "information"
+        ? { module: "identity", page: "memory", target: undefined }
+        : { module: "connections", page: "connections", target: res.connectionId ? { kind: "connection", id: res.connectionId } : undefined });
       revealAsst();
       await conns.refresh();
     } finally {
@@ -294,7 +295,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       ticketsLoaded: hub.schedulesLoaded, projects: hub.projects, topicsLoaded: hub.topicsLoaded,
       snapshotError: hub.snapshotError, onSnapshotRefresh: hub.refreshSnapshot,
       onTopicRestored: (r: typeof hub.topics[number]) => hub.setTopics((c) => c.map((i) => (i.id === r.id ? r : i))),
-      slots: hub.slots, onDirtyChange: setDirty, entryIntent: nav.intent, onIntentHandled: clearNav("intent", null),
+      onDirtyChange: setDirty, entryIntent: nav.intent, onIntentHandled: clearNav("intent", null),
       permissionEntry: nav.perm, onPermissionEntryHandled: clearNav("perm", null), clientId: asstCtrl.clientId,
       capabilities: caps.snapshot, capabilitiesLoading: caps.loading, capabilitiesError: caps.error, capabilityTarget: nav.target,
       capabilityRequestsDisabled: sa.live.busy || asstCtrl.sending || asstCtrl.unconfirmedSend || !hub.settingsAssistantLoaded,
@@ -319,7 +320,7 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
 export function useTicketProjection(
   hub: HubConnection,
   sh: ShellNavState & {
-    projectedTicketRef: MutableRefObject<string | undefined>; setCollapsed: Dispatch<SetStateAction<{ left: boolean; right: boolean }>>;
+    projectedTicketRef: MutableRefObject<string | undefined>;
     chatScrollRef: RefObject<HTMLDivElement | null>; returnChatScrollRef: MutableRefObject<TaskChatReturn | null>; composerRef: RefObject<HTMLTextAreaElement | null>;
   },
   ctx: { activeTopicId: string; mainChatTitle: string; draftKey: string; topics: readonly TopicSummary[]; pendingSubs: readonly PendingSubmissionBackup[]; selectTopic: (id: string) => void },
@@ -328,7 +329,6 @@ export function useTicketProjection(
   const { tickets, outboxRecords: outbox, inspectedTicket: insp, sendWs, sendWsWithAck } = hub;
   const { projectedTicketId: pid, setProjectedTicketId: setPid, projectedTicketRef: pRef, chatScrollRef, returnChatScrollRef: retRef, composerRef } = sh;
   const [title, setTitle] = useState("");
-  const [projectNav, setProjectNav] = useState<ProjectNavigationRequest>();
   const rt = useRef({ tickets, lastInsp: undefined as string | undefined });
   rt.current.tickets = tickets;
 
@@ -360,8 +360,7 @@ export function useTicketProjection(
   const pendingAnswer = pendRec?.envelope.type === "ticket.steer" ? { text: pendRec.envelope.text, commandId: pendRec.envelope.commandId } : undefined;
   const pendingStop = Boolean(detail && outbox.some((r) => r.envelope.type === "ticket.stop" && r.envelope.ticketId === detail.ticket.id && activeOutbox(r.state)));
 
-  const projProject = hub.projects.find((p) => p.id === detail?.ticket.projectId);
-  const topicTaskCount = tickets.filter((i) => (i.originTopicId ?? "root") === ctx.activeTopicId && unfinishedTicket(i)).length;
+  const topicTaskCount = tickets.filter((i) => (i.originTopicId ?? "root") === ctx.activeTopicId && isTaskUnfinished(i)).length;
   const pendingResultCount = tickets.filter((i) => i.resultReview?.state === "unread").length;
   const originId = detail?.ticket.originTopicId ?? "root";
   const originTopic = ctx.topics.find((tp) => tp.id === originId);
@@ -420,18 +419,8 @@ export function useTicketProjection(
     onResumeOverride: (ticketId: string, body: Parameters<typeof kuloRest.resumeTicketOverride>[1]) => kuloRest.resumeTicketOverride(ticketId, body).then(() => undefined),
   };
   const errMatch = Boolean(pid && hub.inspectError?.ticketId === pid);
-  const showProject = (projectId: string) => {
-    setProjectNav((c) => ({ projectId, sequence: (c?.sequence ?? 0) + 1 }));
-    if (sh.sizeClass === "compact") sh.setSheet("left");
-    else sh.setCollapsed((c) => ({ ...c, left: false }));
-  };
-
   return {
-    openProject: (id: string) => runGuarded(() => {
-      sh.leaveToChat();
-      showProject(id);
-    }),
-    ticketById, title: guarded ? taskReviewTitle(card?.resultReview) : title, projectNav, clearProjectNav: () => setProjectNav(undefined),
+    ticketById, title: guarded ? taskReviewTitle(card?.resultReview) : title,
     card: guarded ? undefined : card, aboutTitle: detail?.ticket.title && previewText(detail.ticket.title), pendingResultCount,
     reviewView: review.view ?? (errMatch ? { state: "error" as const, message: hub.inspectError?.message } : { state: "loading" as const }),
     failedSub, pendingSub, topicTaskCount, previewTarget: { topicId: originId, conversationId: originTopic?.conversationId },
@@ -440,8 +429,7 @@ export function useTicketProjection(
       ...shared, detail, detailLoading: Boolean(pid && insp?.ticket.id !== pid && !errMatch), detailError: errMatch ? hub.inspectError?.message ?? null : null,
       onRetryInspect: retry, pendingAnswer, pendingStop, roleLabel: card?.roleLabel ?? detail.ticket.role,
       onAnswerBlocker: answerBlocker, onArchiveClose: ignore, onDefer: close,
-      projectName: projProject?.name, deviceName: hub.envs.find((e) => e.id === detail.ticket.envId)?.name,
-      onOpenProject: projProject ? () => showProject(projProject.id) : undefined,
+      deviceName: hub.envs.find((e) => e.id === detail.ticket.envId)?.name,
       onOpenOrigin: originTopic && !originTopic.deletedAt ? () => {
         close();
         ctx.selectTopic(originId);

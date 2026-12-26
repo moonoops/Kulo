@@ -30,7 +30,7 @@ const WAIT: Record<string, [string, string]> = {
   user: ["等待确认", "Awaiting confirmation"], coordinator: ["主脑研判中", "Coordinating"],
   connection: ["等待连接", "Waiting for connection"], env: ["等待设备", "Waiting for device"],
   time: ["等待时间", "Waiting for scheduled time"], external: ["等待外部结果", "Waiting for external result"],
-  project: ["等待项目", "Waiting for project"], quota: ["额度暂停", "Quota paused"],
+  project: ["等待目录可用", "Waiting for folder access"], quota: ["额度暂停", "Quota paused"],
 };
 const STATUS: Record<P.TicketStatus, [string, string]> = {
   running: ["运行中", "Running"], queued: ["排队中", "Queued"], pausing: ["暂停中", "Pausing"],
@@ -144,7 +144,7 @@ export function handoffLabel(h: P.TicketHandoffView) {
     case "needs_permission": return t("需要允许操作", "Needs permission");
     case "reviewing": return t(`${h.owner || "负责人"} 正在验收`, `${h.owner || "Owner"} reviewing`);
     case "staged": return h.stagedDraft ? draftLabel() : t("已暂存，尚未应用", "Staged, not applied");
-    case "applied": return t("已应用到项目", "Applied to project");
+    case "applied": return t("已应用到原目录", "Applied to the original folder");
     case "delivered": return t("已回报", "Reported");
     case "failed": return t("执行失败", "Failed");
     case "stopping": return t("正在停止", "Stopping");
@@ -285,10 +285,6 @@ export function visibleTaskCards(tks: readonly Tk[], now: number, hrs: number | 
       || (isExpirable(a) && isExpirable(b) ? (endedAt(b) ?? b.createdAt) - (endedAt(a) ?? a.createdAt) : b.createdAt - a.createdAt)
       || a.id.localeCompare(b.id));
 }
-export const scopeTickets = (tks: readonly Tk[], scope: "topic" | "project" | "all", topicId: string, projId?: string) =>
-  scope === "all" ? [...tks]
-  : scope === "project" && projId ? tks.filter((tk) => tk.projectId === projId)
-  : tks.filter((tk) => norm(tk.originTopicId) === norm(topicId));
 export function reconcileTaskRows(prev: readonly TaskRow[], want: readonly Tk[], fresh: IdSet) {
   const ids = new Set(want.map((tk) => tk.id));
   const map = new Map(prev.map((r) => [r.ticket.id, r]));

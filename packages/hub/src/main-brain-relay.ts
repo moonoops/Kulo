@@ -25,7 +25,7 @@ export function entryProjectScope(entry: EntryRecord) {
 
 export function assertQueuedProject(expected: string | null | undefined, actual: string | undefined) {
   if (expected !== undefined && expected !== (actual ?? null)) {
-    throw new MainBrainScopeError("项目授权已变更，消息未发送。请确认项目后重试。");
+    throw new MainBrainScopeError("目录授权已变更，消息未发送。请核对关联目录后重试。");
   }
 }
 

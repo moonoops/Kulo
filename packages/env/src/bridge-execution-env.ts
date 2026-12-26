@@ -177,7 +177,7 @@ export function createBridgeWorkerExecutionEnv(
   if (!P.isWorkerEnvReady(desc, effectiveMode, { isLocal, requireStrictNetwork, requireOsIsolation })) {
     throw new Error(`Worker Env '${envId}' has no ready native isolation backend; update or configure the Env before execution`);
   }
-  if (options.projectId && ctx.revokedProjects.has(JSON.stringify([envId, options.projectId]))) throw new Error("Project execution has been revoked");
+  if (options.projectId && ctx.revokedProjects.has(JSON.stringify([envId, options.projectId]))) throw new Error("Execution in this directory has been revoked");
   const protectedPaths = effectiveMode === "trusted" ? ctx.getCoreProtectedPaths() : ctx.getSandboxProtectedPaths();
   const prevExecs = [...ctx.workerConnections.values(), ...ctx.retiredWorkerConnections]
     .filter((e) => e.envId === envId && e.cwd === cwd && e.cleaning);

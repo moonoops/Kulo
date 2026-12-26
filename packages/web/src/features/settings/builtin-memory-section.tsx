@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   BuiltinMemoryClearRequest as ClearReq, BuiltinMemoryEnabledRequest as EnabledReq,
-  BuiltinMemoryStateView as State, KuloSettingsView, RawRagStateView,
+  BuiltinMemoryStateView as State, KuloSettingsView, RawRagStateView, TopicSummary,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
@@ -42,10 +42,12 @@ const DEF: State = {
 };
 type LoadStatus = "ready" | "loading" | "error" | "forbidden";
 
-export function BuiltinMemorySection({ connected = true, settings, initialState, initialRawRag, onBusyChange, onOpenModels }: {
+interface MemorySectionProps {
   connected?: boolean; settings?: KuloSettingsView | null; initialState?: State; initialRawRag?: RawRagStateView;
-  onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
-}) {
+  topics?: readonly TopicSummary[]; onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
+}
+
+export function BuiltinMemorySection({ connected = true, settings, topics, initialState, initialRawRag, onBusyChange, onOpenModels }: MemorySectionProps) {
   useI18n();
   const { reload: reloadAgents } = useCollaboration();
   const [state, setState] = useState<State>(() => initialState ?? DEF);
@@ -112,8 +114,8 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
   const captureFocus = () => { focusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   const clearLabel = t("清除记忆", "Clear memory");
   const clearDesc = t(
-    "将永久清除个人、项目和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、身份约定、用户偏好和独立计划。已分享给第三方的副本不受影响。",
-    "Permanently clears personal, project and Agent memories. References will expire and dependent tasks will pause. Chats, instructions, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
+    "将永久清除个人、所有话题和所有 Agent 的记忆。原话引用会失效，依赖记忆的任务会暂停。保留聊天记录、身份约定、用户偏好和独立计划。已分享给第三方的副本不受影响。",
+    "Permanently clears personal memory and the memories of all topics and Agents. References will expire and dependent tasks will pause. Chats, instructions, user preferences and independent schedules stay. Copies shared with third parties are unaffected.",
   );
 
   const runClear = () => {
@@ -151,7 +153,7 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
               void block.saveDraft(enabled, state.revision);
             }}
           />
-          {active && connected && <MemoryHistoryRow key={"history-" + state.engineEpoch} disabled={locked} />}
+          {active && connected && <MemoryHistoryRow key={"history-" + state.engineEpoch} disabled={locked} topics={topics} />}
           {active && connected && (
             <MemoryRawRagRow
               key={"rawrag-" + state.engineEpoch}
@@ -200,16 +202,10 @@ export function BuiltinMemorySection({ connected = true, settings, initialState,
   );
 }
 
-export function MemorySettingsPanel({ connected = true, settings, initialState, initialRawRag, onBusyChange, onOpenModels }: {
-  connected?: boolean; settings?: KuloSettingsView | null; initialState?: State; initialRawRag?: RawRagStateView;
-  onBusyChange?: (busy: boolean) => void; onOpenModels?: () => void;
-}) {
+export function MemorySettingsPanel(props: MemorySectionProps) {
   return (
     <div className="kulo-settings-form gap-7">
-      <BuiltinMemorySection
-        connected={connected} settings={settings} initialState={initialState} initialRawRag={initialRawRag}
-        onBusyChange={onBusyChange} onOpenModels={onOpenModels}
-      />
+      <BuiltinMemorySection {...props} />
     </div>
   );
 }

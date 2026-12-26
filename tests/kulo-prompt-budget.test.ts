@@ -298,7 +298,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     });
     expect(seedNoSummary.length).toBeLessThanOrEqual(PROMPT_BUDGETS.mainBrainSessionSeedMax);
     expect(seedNoSummary).toContain('kulo_tasks(action="environment")');
-    expect(seedNoSummary).toContain("Bound project: Project-2(id=proj-2, device=env-mbp)");
+    expect(seedNoSummary).toContain("Working directory: Project-2(id=proj-2, device=env-mbp)");
     expect(seedNoSummary).not.toContain("workspace=");
     expect(seedNoSummary).not.toContain("Detailed localized usage guidance for specialist #1");
     expect(seedNoSummary).not.toContain("and diagnostics");

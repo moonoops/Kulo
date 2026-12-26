@@ -25,19 +25,19 @@
     "react-aria-components": "1.23.0",
     "react-dom": "^19.1.0",
     "react-markdown": "10.1.0",
-    "remark-cjk-friendly": "2.3.5",
-    "remark-cjk-friendly-gfm-strikethrough": "2.3.4",
+    "remark-cjk-friendly": "2.3.6",
+    "remark-cjk-friendly-gfm-strikethrough": "2.3.5",
     "remark-gfm": "4.0.1",
-    "shiki": "4.6.1",
+    "shiki": "4.8.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.0",
-    "@vitejs/plugin-react": "^4.4.1",
+    "@vitejs/plugin-react": "6.4.0",
     "tailwindcss": "4.3.5",
-    "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
   }
 }

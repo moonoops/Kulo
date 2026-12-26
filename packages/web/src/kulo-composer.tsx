@@ -8,7 +8,7 @@ import { useFocusRing } from "react-aria";
 import { AssetImageGallery, AssetPreview, formatAssetSize, resolveImageThumbUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { useComposerMentions } from "./features/chat/composer-mentions";
 import { DirectEffortMenu } from "./features/chat/effort-menu";
-import { FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
+import { chooseAIButton, FirstChatAIButton, type FirstChatSetup } from "./features/chat/first-chat-ai";
 import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
 import { MessageReply } from "./features/chat/message-actions";
 import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
@@ -576,9 +576,8 @@ export function KuloComposer(p: KuloComposerProps) {
               )}
               {action === "configure" && p.firstChat ? (
                 <FirstChatAIButton {...p.firstChat} connected={p.connected} open={!!ui.choosing} onOpenChange={setChoosing} />
-              ) : action === "configure" ? (
-                <Button size="sm" className="kulo-composer-configure shrink-0" onPress={p.onConfigure}>{tr("连接模型", "Connect a model")}</Button>
-              ) : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
+              ) : action === "configure" ? chooseAIButton(p.onConfigure)
+              : action === "call" && !callActive && callCfg && voiceWs?.call.canStartVideo ? (
                 <Dropdown>
                   <CtrlBtn aria-label={tr("选择通话方式", "Choose call type")} data-composer-action="call" className={primaryCls}
                     isDisabled={callDisabled} isPending={ui.prep}>

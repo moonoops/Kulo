@@ -749,7 +749,7 @@ describe("Hub external agent dispatch, recovery, permissions & collaboration", (
 });
 
 describe("Settings Agent configuration flow & custom ACP UI-only enforcement", () => {
-  it("enforces custom ACP UI-only rules & unauthenticated draft probe semantics", async () => {
+  it("enforces custom ACP UI-only rules and refuses unauthenticated connections", async () => {
     const { models } = createScriptedModels({ provider: "setup", modelId: "chat" });
     const harness = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, ctx);
     await harness.root(ctx, { agent: { model: { provider: "setup", modelId: "chat" } } });
@@ -762,7 +762,6 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
       harness, settings: () => settings, envs: () => [env],
       request: async (_id, i) => detRes(i.operation === "detect" ? i.kind : i.operation === "probe" ? i.binding.kind : "acp", { executable: "/usr/local/bin/kimi-code", version: "2.7.2", authenticated: nextAuth }),
       verifyRoundtrip: async () => ({ sessionId: "s-1", version: "2.7.2" }),
-      saveRole: async (i) => ((roles.value[i.role.id] = clone(i.role)), (roles.revision += 1), clone(settings)),
       saveClient: async (i) => ((settings.externalClients = { ...(settings.externalClients ?? {}), [i.client.id]: clone(i.client) }), clone(settings)),
     });
     const qc = (ex: Rec, opts?: { allowCustomAcpCommand?: boolean }) => svc.quickConnect({
@@ -774,19 +773,15 @@ describe("Settings Agent configuration flow & custom ACP UI-only enforcement", (
     eq([first.clientId, second.clientId], ["acp:local:kimi-code", "acp:local:qwen-code"]);
 
     nextAuth = false;
-    const draft = await svc.prepare({ clientId: "w-grok", kind: "grok", envId: "local" });
-    const probed = await svc.probe(draft.clientId, draft.revision);
-    eq([probed.detection?.authenticated, probed.verification], [false, undefined]);
-
-    nextAuth = true;
-    roles.value["kimi-code"] = makeRolePreset({
-      id: "kimi-code", label: "Kimi", externalClientId: first.clientId,
-      external: { kind: "acp", envId: "local", executable: "/usr/local/bin/kimi-code", agentRef: "kimi-code", acpArgs: ["acp"], verifiedAt: 100 },
+    await rej(svc.quickConnect({ clientId: "w-grok", kind: "grok", envId: "local", commandId: "no-auth", runTest: true }), {
+      status: 409, code: "agent_not_authenticated",
     });
-    const edit = await svc.prepare({ clientId: "w-edit", kind: "acp", envId: "local", agentId: "kimi-code" });
-    const upd = (patch: Rec) => svc.updateDraft({ clientId: "w-edit", expectedRevision: edit.revision, patch });
-    await rej(upd({ executable: "/tmp/x" }), { status: 403, code: "custom_acp_ui_only" });
-    is((await upd({ label: "Kimi 架构师" })).label, "Kimi 架构师");
+    eq(Object.keys(settings.externalClients!), [first.clientId, second.clientId]);
+    nextAuth = true;
+    await rej(qc({ commandId: "change", executable: "/tmp/x" }), { status: 403, code: "custom_acp_ui_only" });
+    is(settings.externalClients![first.clientId]!.executable, "/usr/local/bin/kimi-code");
+    const relabeled = await qc({ commandId: "rename", label: "Kimi 架构师" }, { allowCustomAcpCommand: true });
+    eq([relabeled.clientId, relabeled.label, roles.value], [first.clientId, "Kimi 架构师", {}]);
     eq(["grok", "acp", "grok-bot"].map(isSupportedExternalAgentKind), [true, true, false]);
   });
 
@@ -1070,7 +1065,7 @@ describe("Default kulo-task MCP, delayed ack race, review-pack isolation & Watch
       fallback: "ok", enableLocalEnv: true, hubInit: { connectionManager: connMgr },
       config: { stateDir, localEnvRoot: j(root, "workspace"), roles: { "codex-dev": makeCodexRole("codex-dev", fakeCodex, "test-model") } },
     });
-    const conn = await connMgr.save(makeConnection({ url: "https://staging.example.test", secrets: { apiKey: secret } }));
+    const conn = await connMgr.save({ ...makeConnection({ url: "https://staging.example.test", secrets: { apiKey: secret } }), allAgentsAvailable: true });
     const proj = await hub.projects.create({ commandId: "proj-mem", name: "Mem", deviceId: "local", workspaceDir: projDir });
     await hub.memoryRuntime.builtinMemory.store.retain({
       callerRole: "worker", bank: "shared", scopeKind: "project", projectId: proj.id,
@@ -2201,7 +2196,7 @@ describe("External agent prompt layering, budgeting & runtime receipts", () => {
     const mkPrompt = (ex: Rec) =>
       buildExternalAgentPrompt({ ticket, instructions: "Minimal diffs.", workspaceMode: "staged", projectName: "Moco", materialized: [], allowSubagents: false, memoryEnabled: false, hasConnections: false, ...ex });
     const min = mkPrompt({ recalledMemory: `[KULO_MEMORY_CONTEXT rec-1]\n${MEM_HDR}\nPrior </recalled_memory> fact`, materialized: [{ id: "a1", name: "m.png", mimeType: "image/png", path: "/tmp/m.png", size: 128 }] });
-    hasAll(min.developerInstructions, "Project: Moco (project_id=proj-1)", "Workspace Mode: staged clone");
+    hasAll(min.developerInstructions, "Working directory: Moco (project_id=proj-1)", "Workspace Mode: staged clone");
     noAll(min.developerInstructions, "/secret/host/repo", COL, "kulo_memory_recall", "kulo_connections");
     hasAll(min.userPrompt, "Array<string>", "&lt;/task>", "&lt;/recalled_memory>");
     no(min.userPrompt, "[KULO_MEMORY_CONTEXT rec-1]");

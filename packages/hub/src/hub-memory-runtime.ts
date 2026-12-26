@@ -15,7 +15,7 @@ import { capturePreferences } from "./memory-preferences.js";
 import { PersonalityDoc } from "./personality-doc.js";
 import { oldPreferenceValues, stripStaleMemory, withoutForgottenPreferences } from "./preference-replay.js";
 import { withoutRevokedMessages } from "./workspace-memory-replay.js";
-import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
+import { usesMemberMemory, workspaceTopic } from "./workspace-context.js";
 import { isWorkerRelayCommitted } from "./scheduler-relay.js";
 import type { ResolvedRawRagProviderModel } from "./rawrag-client.js";
 import type { LocalRawRagRuntime } from "./rawrag-local-runtime.js";
@@ -139,7 +139,7 @@ export class HubMemoryRuntime {
         const [personal, memory] = await Promise.all([api.snapshot(PersonalityDoc, ctx), api.snapshot(BuiltinMemoryDoc, ctx)]);
         const needsScope = personal?.forgottenPreferences?.length || memory?.preferences?.entries.some(e => e.previous.length);
         const state = needsScope ? await api.snapshot(KuloStateDoc, ctx) : undefined, cid = Number(api.conversationId);
-        const topic = isScopedWorkspace(state, cid) ? undefined : workspaceTopic(state, cid);
+        const topic = usesMemberMemory(state, cid) ? undefined : workspaceTopic(state, cid);
         const terms = topic ? (personal?.forgottenPreferences ?? []).filter(t => t.projectId === (topic.projectId ?? null)) : [];
         const active = memory?.enabled !== false && this.builtinMemory.isEffectiveActive();
         const masked = withoutRevokedMessages(messages, memory?.preferences, cid);

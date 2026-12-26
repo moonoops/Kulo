@@ -3,6 +3,7 @@ import net from "node:net";
 import type { Connection } from "@earendil-works/pi-env";
 import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
+import { connectorConfigForDevice } from "./connectors/device-connectors.js";
 import type { BridgeExecutionContext } from "./bridge-execution-env.js";
 import { isValidExternalStreamDelta, isValidExternalToolRequestMessage } from "./external-agent-validation.js";
 import { isExternalAgentResponse, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
@@ -42,6 +43,7 @@ export interface StreamMeta {
 }
 export interface RemoteWsPeer {
   descriptor: P.EnvNodeDescriptor; credDigest: string; ws: WebSocket | null; conn: Connection | null;
+  transport?: P.DeviceTransport;
   modeConns: Map<P.ExecutionTrustMode, Connection>; mux: WsStreamMux<StreamMeta>; nextId: number;
   lease?: string; state: "online" | "reconnecting" | "offline"; resumable: boolean;
   graceT?: NodeJS.Timeout; missed: number; closeIds: Set<number>;
@@ -69,9 +71,12 @@ const isKeyStr = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_-]{32,256
 const isAndroid = (p: RemoteWsPeer) => p.descriptor.executionKind === "native-device" && P.resolveMobileDeviceKind(p.descriptor.platform) === "android";
 
 export const validRegistrationPublicIps = (v: unknown): v is string[] => Array.isArray(v) && v.every(isPublicIp);
-export const displayDescriptor = (s: BridgeState, d: P.EnvNodeDescriptor): P.EnvNodeDescriptor => ({
-  ...d, name: s.names.get(d.id) ?? d.name, ...(d.publicIps ? { publicIps: [...d.publicIps] } : {}),
-});
+export function displayDescriptor(s: BridgeState, d: P.EnvNodeDescriptor): P.EnvNodeDescriptor {
+  // The stream resume grace period preserves scheduling state, never a stale socket path.
+  const peer = s.peers.get(d.id);
+  const transport = d.online && peer && isOpenWs(peer.ws) ? peer.transport : undefined;
+  return { ...d, ...transport, name: s.names.get(d.id) ?? d.name, ...(d.publicIps ? { publicIps: [...d.publicIps] } : {}) };
+}
 export const isExclusiveCredential = (s: BridgeState, id: string, token: string | undefined) =>
   typeof token === "string" && token.length > 0 && !sameToken(token, s.options.authToken) &&
   ![...Object.entries(s.options.envTokens ?? {}), ...s.deviceTokens].some(([k, v]) => k !== id && sameToken(token, v));
@@ -154,7 +159,16 @@ function readRelayStatus(m: P.EnvRelayStatusReport): P.EnvRelayStatusReport | un
     !opt(m.listenPort, isPort) || !opt(m.backhaulMode, (b) => b === "direct-tcp" || b === "ws-relay") ||
     !opt(m.errorCode, (c) => has("public_port_in_use backhaul_unavailable relay_error", c)) || !opt(m.error, (e) => isStr(e, 2000))
   ) return undefined;
-  return { ...pickDefined(m, ["configRevision", "state", "activeConnections", "listenPort", "backhaulMode", "error", "errorCode"]), ...(firewall !== undefined ? { firewall } : {}) } as P.EnvRelayStatusReport;
+  const forwards = m.directForwards;
+  if (forwards !== undefined && (
+    !Array.isArray(forwards) || forwards.length > Math.min(P.RELAY_MAX_DIRECT_FORWARDS, m.activeConnections) ||
+    (forwards.length > 0 && m.state !== "listening") ||
+    !forwards.every((f) => isRecord(f) && isPort(f.port) && isStr(f.address, 39) && P.normalizeIp(f.address) === f.address)
+  )) return undefined;
+  return {
+    ...pickDefined(m, ["configRevision", "state", "activeConnections", "listenPort", "backhaulMode", "error", "errorCode"]),
+    ...(firewall && { firewall }), ...(forwards && { directForwards: forwards.map(({ address, port }) => ({ address, port })) }),
+  } as P.EnvRelayStatusReport;
 }
 
 function readProbeResult(m: P.EnvPublicProbeResult): P.EnvPublicProbeResult | undefined {
@@ -338,6 +352,11 @@ export function endComputerPreview(s: BridgeState, id: string, update?: P.Comput
 export async function dispatchConnectorBatch(s: BridgeState, envId: string, batch: P.ConnectorEventBatch): Promise<P.ConnectorBatchAck> {
   const { batchId, driverId, streamId, sourceEpoch, cursorAfter } = batch;
   const base = { batchId, driverId, streamId, sourceEpoch, cursorAfter };
+  const cfg = connectorConfigForDevice(s.cCfg, envId, s.peers.get(envId)?.descriptor.capabilities);
+  if (driverId !== "macos-notifications" || !cfg.enabled || streamId !== "macos-notifications:" + envId ||
+      (cfg.sourceId && !sourceEpoch.startsWith(cfg.sourceId + ":"))) {
+    return { ...base, status: "rejected", code: "source_disabled" };
+  }
   if (!s.connectors?.onEvents) return { ...base, status: "rejected", code: "assistant_unavailable" };
   return Promise.resolve().then(() => s.connectors!.onEvents!(envId, batch)).catch(() => ({ ...base, status: "rejected" as const, code: "ingest_failed" }));
 }
@@ -356,7 +375,7 @@ export function failEnvChannels(s: BridgeState, id: string, kind: "reconnected" 
     computer: msg("Computer-use device"),
     hostAction: kind === "reconnected" || kind === "disconnected" ? `Device ${kind} before confirming the host action` : msg("Device"),
     android: msg("Android device"), androidControl: msg("Android device"),
-    ...(kind === "reconnected" || kind === "disconnected" ? { project: msg("Project device") } : {}),
+    ...(kind === "reconnected" || kind === "disconnected" ? { project: msg("Device") } : {}),
     externalAgent: extMsg, connector: () => codedErr(extMsg, "env_disconnected"),
   }, id);
 }
@@ -389,10 +408,10 @@ function sendRegAck(s: BridgeState, ws: WebSocket, d: P.EnvNodeDescriptor, resum
     relayConfig: relay ? meta?.relayConfig : undefined,
     executionTrustMode: trusted ? s.executionTrustMode : undefined, executionTrustModeRevision: trusted ? s.trustRev : undefined,
   } satisfies HubMsg<"hub.registered">);
-  if (conn) sendWsJson(ws, { type: "hub.connector_config", config: s.cCfg });
+  if (conn) sendWsJson(ws, { type: "hub.connector_config", config: connectorConfigForDevice(s.cCfg, d.id, d.capabilities) });
 }
 
-function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register">, boundId: string | null) {
+function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register">, boundId: string | null, transport?: P.DeviceTransport) {
   if (!s.remoteOn) return closeWs(ws, 4003, "Device interconnection disabled");
   const envId = typeof msg.envId === "string" ? msg.envId.trim() : "";
   if (!envId || envId === "local" || envId === s.localEnvId) return closeWs(ws, 4002, "Invalid or reserved envId");
@@ -456,7 +475,7 @@ function handleRegister(s: BridgeState, ws: WebSocket, msg: EnvMsg<"env.register
     failEnvChannels(s, envId, "reconnected");
     if (prevWs) s.tReqs.delete(prevWs);
   }
-  const patch = { ws, state: "online" as const, missed: 0, resumable, lease: msg.connectionLease, credDigest, descriptor };
+  const patch = { ws, state: "online" as const, missed: 0, resumable, lease: msg.connectionLease, credDigest, descriptor, transport };
   if (peer && resumed) {
     Object.assign(peer, patch);
     const kept = new Set(resumed.map((st) => st.streamId));
@@ -616,7 +635,9 @@ function dispatchEnvMsg(
       const meta = mainScopeMeta(msg);
       const { requestId, runId, taskId, runEpoch, cwd, allowSubagents, name, args } = msg;
       const base = { type: "hub.external_agent_tool_result" as const, ...meta, requestId, runId, taskId, runEpoch };
-      void handler({ ...meta, runId, taskId, runEpoch, cwd, allowSubagents, name, args, envId } as never)
+      void handler({ ...meta, runId, taskId, runEpoch, cwd, allowSubagents, name, args, envId,
+        ...(name === "kulo_android" && msg.callId && { callId: msg.callId }),
+      } as never)
         .then((result) => isLive() && sendWsJson(ws, { ...base, result }), (e: unknown) => isLive() && sendWsJson(ws, { ...base, error: redactErr(errMsg(e, "Kulo task tool failed")) }))
         .finally(() => pend!.delete(requestId));
       return;
@@ -651,7 +672,7 @@ function dispatchEnvMsg(
     case "env.project_result":
       return ch.project.resolveReply(msg.requestId, envId, undefined, {
         error: msg.error, mapError: (e) => Object.assign(new Error(e.slice(0, 2000)), msg.errorCode && PROJECT_ERR_CODES.has(msg.errorCode) ? { code: msg.errorCode } : {}),
-        parse: () => (msg.result && typeof msg.result === "object" ? msg.result : undefined), invalidError: "Env returned an invalid project response",
+        parse: () => (msg.result && typeof msg.result === "object" ? msg.result : undefined), invalidError: "Env returned an invalid directory response",
       });
     case "env.stream_ready": {
       const e = peer.mux.streams.get(msg.streamId);
@@ -671,7 +692,9 @@ function dispatchEnvMsg(
   }
 }
 
-export function attachEnvWebSocket(ws: WebSocket, s: BridgeState) {
+export function attachEnvWebSocket(ws: WebSocket, s: BridgeState, observed?: P.DeviceTransport) {
+  // Only the accepting server can supply route evidence, never an env.register frame.
+  const transport = observed?.transportRoute ? pickDefined(observed, ["transportRoute", "relayNodeId", "p2pPath"]) : undefined;
   const conn = { envId: null as string | null, lease: undefined as string | undefined };
   const activePeer = (touch = true): RemoteWsPeer | undefined => {
     if (s.closed || !conn.envId) return undefined;
@@ -709,7 +732,7 @@ export function attachEnvWebSocket(ws: WebSocket, s: BridgeState) {
     if (msg === undefined) return void closeWs(ws, 1003, "Invalid JSON control frame");
     if (!isRecord(msg)) return void closeWs(ws, 4002, "Invalid control frame");
     if (msg.type === "env.register") {
-      const bound = handleRegister(s, ws, msg as EnvMsg<"env.register">, conn.envId);
+      const bound = handleRegister(s, ws, msg as EnvMsg<"env.register">, conn.envId, transport);
       if (bound) Object.assign(conn, bound);
       return;
     }

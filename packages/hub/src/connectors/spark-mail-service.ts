@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  SPARK_VERIFIED_BINDING_CAPABILITY,
+  DEVICE_CONNECTORS_CAPABILITY, SPARK_VERIFIED_BINDING_CAPABILITY, type DeviceConnection,
   type AssistantPendingActionBinding, type ConnectorCallRequest, type ConnectorCallResult, type EnvNodeDescriptor, type SparkConnectorSnapshot,
 } from "@kulo/protocol";
 import { asRecord, compact } from "../core/validation.js";
@@ -14,6 +14,7 @@ const SPARK_PRE_DISPATCH_CODES = new Set([
 ]);
 
 export type SparkStatusSnapshot = SparkConnectorSnapshot & {
+  connectionId?: string; connectionRevision?: number;
   accountId?: string;
   accountIds?: string[];
   accountFingerprint?: string;
@@ -52,13 +53,16 @@ export const computeSparkAccountsFingerprint = (accountIds: readonly string[]): 
 
 export interface SparkMailServiceHost {
   listOnlineEnvs(): EnvNodeDescriptor[];
-  callConnector(envId: string, request: ConnectorCallRequest, timeoutMs?: number): Promise<ConnectorCallResult>;
+  connections?(): DeviceConnection[];
+  sessionFor?(deviceId: string): string | undefined;
+  callConnector(envId: string, request: ConnectorCallRequest, timeoutMs?: number, signal?: AbortSignal): Promise<ConnectorCallResult>;
   isEnabled(): Promise<boolean>;
   redact(text: string): string;
 }
 
 export class SparkMailService {
   readonly #host: SparkMailServiceHost;
+  readonly #sessions = new WeakMap<SparkStatusSnapshot, string>();
   readonly #cachedByKey = new Map<string, { snap: SparkStatusSnapshot; cachedAt: number }>();
 
   constructor(host: SparkMailServiceHost) { this.#host = host; }
@@ -67,8 +71,9 @@ export class SparkMailService {
   }
   #cache(key: string, snap: SparkStatusSnapshot): SparkStatusSnapshot {
     const now = Date.now();
+    if (this.#cachedByKey.size > 256) this.#cachedByKey.clear();
     this.#cachedByKey.set(key, { snap, cachedAt: now });
-    if (snap.envId) this.#cachedByKey.set(`env:${snap.envId}`, { snap, cachedAt: now });
+    if (snap.envId && !this.#host.connections) this.#cachedByKey.set(`env:${snap.envId}`, { snap, cachedAt: now });
     return snap;
   }
 
@@ -84,10 +89,31 @@ export class SparkMailService {
     return [...envs].sort((a, b) => (a.kind === "local" ? -1 : b.kind === "local" ? 1 : a.name.localeCompare(b.name)));
   }
 
-  async status(options: { force?: boolean; envId?: string } = {}): Promise<SparkStatusSnapshot> {
+  #bindings(envId?: string) {
+    return this.#host.connections?.().filter((r) => r.driverId === "spark-mail" && (!envId || envId === r.deviceId));
+  }
+
+  #current(snap: SparkStatusSnapshot) {
+    const bindings = this.#bindings(snap.envId);
+    if (!bindings) return true;
+    if (this.#host.sessionFor && (!snap.envId || !this.#sessions.has(snap) || this.#sessions.get(snap) !== this.#host.sessionFor(snap.envId))) return false;
+    const item = bindings[0];
+    return bindings.length === 1 && item && item.id === snap.connectionId && item.revision === snap.connectionRevision &&
+      item.accountFingerprint === snap.accountFingerprint;
+  }
+
+  async status(options: { force?: boolean; envId?: string; signal?: AbortSignal } = {}): Promise<SparkStatusSnapshot> {
     const enabled = await this.#host.isEnabled();
-    const targetEnvId = options.envId?.trim() || undefined;
-    const cacheKey = targetEnvId ? `env:${targetEnvId}` : "__auto__";
+    const requested = options.envId?.trim() || undefined;
+    const bindings = this.#bindings(requested);
+    if (bindings && (!enabled || bindings.length !== 1)) return compact({
+      enabled, available: false, envId: requested,
+      error: bindings.length > 1 ? "请明确选择已连接的 Spark Mail 设备。" : "请先在连接中选择 Spark Mail 设备。",
+    });
+    const binding = bindings?.[0], targetEnvId = binding?.deviceId ?? requested;
+    const session = binding && this.#host.sessionFor?.(binding.deviceId);
+    if (binding && this.#host.sessionFor && !session) return { enabled, available: false, envId: targetEnvId, error: "Spark Mail 所在设备不可用。" };
+    const cacheKey = binding ? JSON.stringify([binding.id, binding.revision, binding.deviceId, session]) : targetEnvId ? "env:" + targetEnvId : "__auto__";
     const hit = !options.force ? this.#cachedByKey.get(cacheKey) : undefined;
     if (hit && hit.snap.enabled === enabled && Date.now() - hit.cachedAt < 20_000) return hit.snap;
     const candidates = this.#candidateDesktopEnvs(targetEnvId);
@@ -101,7 +127,10 @@ export class SparkMailService {
     }
     let lastError: string | undefined;
     for (const env of candidates) {
-      const res = await this.#host.callConnector(env.id, { driverId: "spark-mail", action: "status" }, 8_000);
+      if (binding && env.kind !== "local" && !env.capabilities.includes(DEVICE_CONNECTORS_CAPABILITY)) {
+        return { enabled, available: false, envId: env.id, error: "请更新 Spark Mail 所在设备上的 Kulo。" };
+      }
+      const res = await this.#host.callConnector(env.id, { driverId: "spark-mail", action: "status" }, 8_000, options.signal);
       const data = res.ok ? asRecord(res.data) : undefined;
       if (data) {
         const accountIds = extractSparkAccountIdsFromData(data);
@@ -112,12 +141,18 @@ export class SparkMailService {
         );
         const accountId = rawCount === 1 && accountIds.length === 1 ? accountIds[0] : undefined;
         const accountFingerprint = computeSparkAccountsFingerprint(accountIds);
-        return this.#cache(cacheKey, compact({
-          enabled, available: true, envId: env.id, envName: env.name,
+        const snap = compact({
+          enabled, available: true, connectionId: binding?.id, connectionRevision: binding?.revision,
+          envId: env.id, envName: env.name, accountFingerprint,
           accessTier: (data.accessTier as SparkConnectorSnapshot["accessTier"] | undefined) ?? "read",
           accountCount: rawCount,
-          accountId, accountIds: accountIds.length ? accountIds : undefined, accountFingerprint,
-        }));
+          accountId, accountIds: accountIds.length ? accountIds : undefined,
+        });
+        if (session) this.#sessions.set(snap, session);
+        if (binding && (rawCount !== accountIds.length || !this.#current(snap))) {
+          return { enabled, available: false, envId: env.id, error: "Spark Mail 账号或连接已变更，请重新连接。" };
+        }
+        return this.#cache(cacheKey, snap);
       }
       lastError = res.error;
     }
@@ -127,30 +162,22 @@ export class SparkMailService {
     }));
   }
 
-  async #invoke(
-    action: ConnectorCallRequest["action"], params: Record<string, unknown>,
-    opts: { force?: boolean; preferredEnvId?: string; unavailableError: string; trackPreDispatch?: boolean },
-  ): Promise<ConnectorCallResult & { envId?: string; envName?: string; preDispatch?: boolean }> {
-    const snap = await this.status({ force: opts.force, envId: opts.preferredEnvId });
-    if (!snap.available || !snap.envId) {
-      const code = opts.preferredEnvId && !this.#candidateDesktopEnvs(opts.preferredEnvId).length ? "env_offline" : "spark_unavailable";
-      return { ok: false, code, error: snap.error || opts.unavailableError, ...(opts.trackPreDispatch ? { preDispatch: true } : {}) };
-    }
-    const res = await this.#host.callConnector(snap.envId, { driverId: "spark-mail", action, params }, 18_000);
-    return {
-      ...res, envId: snap.envId, ...(opts.trackPreDispatch ? {} : { envName: snap.envName }),
-      ...(opts.trackPreDispatch && !res.ok ? { preDispatch: Boolean(res.code && SPARK_PRE_DISPATCH_CODES.has(res.code)) } : {}),
-      ...(res.error ? { error: this.#host.redact(res.error) } : {}),
-    };
-  }
-
-  invokeRead(
+  async invokeRead(
     action: "list_emails" | "search" | "read_thread" | "list_events",
-    params: Record<string, unknown> = {}, preferredEnvId?: string,
+    params: Record<string, unknown> = {}, preferredEnvId?: string, signal?: AbortSignal,
   ): Promise<ConnectorCallResult & { envId?: string; envName?: string }> {
-    return this.#invoke(action, params, {
-      preferredEnvId, unavailableError: "Spark CLI 未就绪，请在 Spark Desktop「设置 → AI Agents → Setup CLI」启用。",
-    });
+    const snap = await this.status({ force: Boolean(this.#host.connections), envId: preferredEnvId, signal });
+    if (!snap.available || !snap.envId) {
+      const code = preferredEnvId && !this.#candidateDesktopEnvs(preferredEnvId).length ? "env_offline" : "spark_unavailable";
+      return { ok: false, code, error: snap.error || "请检查 Spark Mail 的登录状态。" };
+    }
+    const revoked = () => ({ ok: false, code: "binding_mismatch", error: "Spark Mail 连接已变更，请重新选择。" });
+    if (!snap.enabled || !this.#current(snap)) return revoked();
+    const verified = snap.connectionId ? { ...params, expectedAccountFingerprint: snap.accountFingerprint } : params;
+    const res = await this.#host.callConnector(snap.envId, { driverId: "spark-mail", action, params: verified }, 18_000, signal);
+    signal?.throwIfAborted();
+    if (!await this.#host.isEnabled() || !this.#current(snap)) return revoked();
+    return { ...res, envId: snap.envId, envName: snap.envName, ...(res.error ? { error: this.#host.redact(res.error) } : {}) };
   }
 
   /** Strictly executed ONLY after explicit L2 user confirmation (`confirm_action`). Never auto-sends or switches devices. */
@@ -218,6 +245,10 @@ export class SparkMailService {
         ok: false, code: "binding_mismatch", envId: targetEnvId, preDispatch: true,
         error: `目标设备上的 Spark 账号已变更（当前 ${snap.accountId}，已确认 ${expectedAccountId}），已拒绝创建草稿。`,
       };
+    }
+    if (this.#host.connections && (!this.#current(snap) || !binding?.sourceVersion || binding.connectionId !== snap.connectionId ||
+        binding.connectionRevision !== snap.connectionRevision)) {
+      return { ok: false, code: "binding_mismatch", envId: targetEnvId, preDispatch: true, error: "Spark Mail 连接已变更，请重新确认。" };
     }
     const res = await this.#host.callConnector(targetEnvId, {
       driverId: "spark-mail",

@@ -445,7 +445,7 @@ describe("chat invitations & credential privacy", () => {
   const sh = `curl -fsSL '${U}/connect/install.sh' | sh -s -- '${U}' '${T}'`;
   const ps = `& ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing '${U}/connect/install.ps1').Content)) '${U}' '${T}'`;
   const doc = [
-    `请将这台设备接入现有 Kulo 主脑 ${U}。确保 Node.js 22.19 或更新版本和 npm 可用，按系统运行下面的接入命令，验证设备在线，并打开安装程序输出的本机 Kulo 地址，确认能看到主脑的对话和任务。以后运行安装生成的 kulo 命令，默认连接这个主脑。`,
+    `请将这台设备接入现有 Kulo 主脑 ${U}。确保 Node.js 22.24 或更新版本和 npm 可用，按系统运行下面的接入命令，验证设备在线，并打开安装程序输出的本机 Kulo 地址，确认能看到主脑的对话和任务。以后运行安装生成的 kulo 命令，默认连接这个主脑。`,
     "", "macOS / Linux：", sh, "", "Windows PowerShell：", ps, "", "配对命令在十分钟内有效且只能使用一次。",
   ].join("\n");
 

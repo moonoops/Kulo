@@ -1,0 +1,119 @@
+import type { ClusterFailoverCandidate, DeviceInterconnectionView, DeviceSystemInfo, InterconnectedDevice } from "@kulo/protocol";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createDomHarness } from "../../../test/helpers/dom-harness";
+import { makeDevice, makeDeviceView } from "../../../test/helpers/fixtures";
+
+const dom = createDomHarness();
+const { click, mount, named, q, qa } = dom;
+let DeviceTopology: typeof import("./device-topology").DeviceTopology;
+let model: typeof import("./device-topology-model");
+beforeAll(async () => {
+  await dom.setup();
+  ({ DeviceTopology } = await import("./device-topology"));
+  model = await import("./device-topology-model");
+});
+afterEach(async () => dom.cleanup());
+afterAll(() => dom.teardown());
+
+const info: DeviceSystemInfo = { platform: "darwin", model: "MacBook Pro", formFactor: "laptop", osVersion: "macOS 26.2", release: "25.2.0",
+  hostname: "", arch: "arm64", cpu: "Apple M5", memoryBytes: 16 * 1024 ** 3, ips: ["192.0.2.7", "2001:db8::1", "192.0.2.7"] };
+const host = makeDevice({ id: "host", name: "Host", info, clusterRole: "primary" });
+const peer = (id: string, props: Partial<InterconnectedDevice> = {}) => makeDevice({ name: id, id, kind: "reverse-ws", ...props });
+const standby = peer("Mini", { clusterRole: "standby", transportRoute: "lan", syncStatus: { state: "synced", syncedAt: 1771234000000 } });
+const relay = peer("VPS", { kind: "ssh", transportRoute: "public", publicRelayCapable: true });
+const phone = peer("iPhone", { deviceKind: "ios", transportRoute: "tailscale" });
+const watch = peer("Watch", { deviceKind: "watchos", companionDeviceId: phone.id, viaCompanion: true, lastSeenAt: 1771234000000,
+  info: { platform: "watchOS", cpu: "Watch7,5", model: "Watch7,5", release: "26.2", arch: "", hostname: "", memoryBytes: 0, ips: [] } });
+const show = (view: DeviceInterconnectionView, onAction = vi.fn(), onPromote = vi.fn()) =>
+  mount(<DeviceTopology view={view} busy={false} onAction={onAction} onPromote={onPromote} failover={view.failoverOffer} />);
+const details = () => named("设备详情", '[role="region"]');
+const edges = () => qa(".kulo-topology-edge").map((e) => e.textContent);
+
+describe("device topology", () => {
+  it("shows one compact inspector and preserves IP grouping, deduplication, copying and hostname-independent model", async () => {
+    await show(makeDeviceView([host], { enabled: false }));
+    expect(qa('[role="listitem"]')).toHaveLength(0);
+    expect(details().textContent).toContain("MacBook Pro");
+    expect(details().textContent).toContain("macOS 26.2");
+    expect(details().textContent).not.toContain("25.2.0");
+    expect(details().textContent).toContain("16 GB");
+    await click("查看Host的全部 2 个 IP 地址");
+    expect(q('[role="dialog"]').textContent).toContain("IPv6");
+    await click("复制 192.0.2.7");
+    expect(dom.clipboardWrites).toEqual(["192.0.2.7"]);
+  });
+
+  it("keeps the selected Watch across reroutes, detaches and expiry, without inferring via pairing", async () => {
+    const devices = [host, phone, watch, standby];
+    await show(makeDeviceView(devices));
+    expect(edges()).toEqual(["局域网直连", "Tailscale", "经 iPhone 中继"]);
+    expect(qa('[role="listitem"]')).toHaveLength(4);
+    await click("查看Watch详情");
+    expect(details().textContent).toContain("watchOS 26.2");
+    expect(details().textContent).toContain("Apple Watch Ultra 2 (49mm)");
+    expect(q('[title="Watch7,5"]', details()).textContent).toContain("Ultra 2");
+    expect(details().textContent).not.toContain("处理器");
+    expect(details().textContent).toContain(model.deviceTime(watch.lastSeenAt));
+    expect(qa("ol li", details()).map((e) => e.textContent)).toEqual(["Host", "iPhone", "Watch"]);
+    expect(qa('.kulo-topology-branch[data-active="true"]')).toHaveLength(2);
+    const direct = { ...watch, viaCompanion: undefined, connectionMode: "companion-relay" as const, transportRoute: "p2p" as const, p2pPath: "direct" as const };
+    await show(makeDeviceView([host, phone, direct]));
+    expect(edges()).toEqual(["Tailscale", "P2P 直连"]);
+    expect(details().textContent).toContain("关联 iPhone");
+    expect(qa("ol", details())).toHaveLength(0);
+    await show(makeDeviceView([host, phone, { ...direct, status: "offline" }]));
+    expect(edges()).toEqual(["Tailscale", "已断开"]);
+    expect(details().textContent).toContain("离线");
+    expect(details().textContent).not.toContain("P2P");
+    await show(makeDeviceView([host, phone]));
+    expect(details().textContent).toContain("MacBook Pro");
+  });
+
+  it("distinguishes a real relay hop, TURN, unknown P2P, unreported paths and pending devices", async () => {
+    const relayedPhone = { ...phone, transportRoute: "relay" as const, relayNodeId: relay.id };
+    const view = makeDeviceView([host, watch, relayedPhone, relay, peer("T", { transportRoute: "p2p", p2pPath: "turn" }),
+      peer("Q", { transportRoute: "p2p" }), peer("X", { info, connectionMode: "direct-lan" }), peer("P", { status: "pending" })]);
+    await show(view);
+    expect(edges()).toEqual(["公网直连", "公网中继", "经 iPhone 中继", "TURN 中继", "P2P", "路径未知", "等待接入"]);
+    await click("查看Watch详情");
+    expect(qa("ol li", details()).map((e) => e.textContent)).toEqual(["Host", "VPS", "iPhone", "Watch"]);
+    await show(makeDeviceView([host, relayedPhone, { ...relay, status: "offline" }]));
+    await click("查看iPhone详情");
+    expect(qa("ol", details())).toHaveLength(0);
+    expect(details().textContent).not.toContain("VPS");
+    expect(model.systemName(peer("Pad", { info: { ...info, platform: "ios", formFactor: "tablet", release: "26.1", osVersion: undefined } }))).toBe("iPadOS 26.1");
+    expect(model.systemName(peer("Legacy", { info: { ...info, osVersion: undefined } }))).toBe("macOS");
+  });
+
+  it("uses exact identifiers only and avoids presenting a remote browser as the host", () => {
+    const ios = (code: string) => ({ ...phone, info: { ...info, platform: "ios", model: code } });
+    expect(model.hardwareModel(ios("iPhone17,1"))?.label).toBe("iPhone 16 Pro");
+    expect(model.hardwareModel(ios("iPhone100,1"))?.label).toBe("iPhone100,1");
+    expect(model.hardwareModel(ios("iPad14,9"))?.label).toBe("iPad Air 11-inch (M2)");
+    expect(model.hardwareModel(ios("Watch7,5"))?.label).toBe("Watch7,5");
+    expect(model.hardwareModel({ ...host, name: "iPhone17,1", info: undefined })).toBeUndefined();
+    expect(model.nodeRole(host, makeDeviceView([host], { currentDeviceKnown: false }))).toBe("主机");
+  });
+
+  it("preserves standby roles, synchronization, role changes and ability to promote after host failure", async () => {
+    const action = vi.fn(), promote = vi.fn();
+    await show(makeDeviceView([host, standby, phone]), action);
+    expect(named(standby.name, '[role="listitem"]').textContent).toContain("备用主机");
+    await click("查看Mini详情");
+    expect(details().textContent).toContain("已同步");
+    expect(details().textContent).toContain(model.deviceTime(standby.syncStatus!.syncedAt));
+    await click("Mini操作");
+    await click("切换为主机", '[role="menuitem"]');
+    expect(action).toHaveBeenCalledWith(standby, "handover");
+    const candidate: ClusterFailoverCandidate = { nodeId: standby.id, name: standby.name, urls: [], reachable: true, canPromote: true, isSelf: true };
+    await show(makeDeviceView([{ ...host, status: "offline" }, standby], { role: "joined", currentDeviceId: standby.id,
+      hubError: "主机离线", failoverOffer: { offlinePrimaryName: host.name, offlinePrimaryNodeId: host.id, offlineSince: 1, candidates: [candidate] } }), action, promote);
+    expect(edges()).toEqual(["主机不可达"]);
+    await click("切为主机");
+    expect(promote).toHaveBeenCalledWith(candidate);
+    await show(makeDeviceView([host, standby, phone], { enabled: false, canManageHub: false, canManagePublicAccess: false, canManageStandby: false }));
+    expect(qa(".kulo-topology-lines")).toHaveLength(0);
+    expect(qa('[role="listitem"]')).toHaveLength(2);
+    expect(qa("button", details())).toHaveLength(0);
+  });
+});

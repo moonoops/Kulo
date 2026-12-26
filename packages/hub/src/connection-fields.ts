@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import net from "node:net";
 import { createPrivateKey, randomUUID } from "node:crypto";
 import {
@@ -9,11 +8,12 @@ import {
   type ConnectionUseOperation, type McpAuthMode, type McpTransportKind,
 } from "@kulo/protocol";
 import {
-  PROTO_KEYS, assertAllowedKeys, cloneDoc, isPlainRecord, kset, own, raiseHttp, sha256, vals,
+  PROTO_KEYS, assertAllowedKeys, cloneDoc, isPlainRecord, own, raiseHttp, sha256, vals,
 } from "./capability-helpers.js";
 import { COMPOSIO_PRESET_ID } from "./composio-bridge.js";
 import { getConnectionApplication } from "./connection-applications.js";
 import { normalizeSshPrivateKey } from "./connection-ssh-auth.js";
+import { deviceView } from "./device-connection-record.js";
 import { compact } from "./core/validation.js";
 import { extractMcpOAuthSecrets, parseMcpOAuthVaultEntry } from "./mcp-oauth.js";
 import { isSpokenPreference } from "./memory-preference-language.js";
@@ -26,7 +26,7 @@ import { isCloudMetadataHostOrIp, isPrivateOrLoopbackHost } from "./net-policy.j
 export { isLocalBoundMcp, isMcpHttpOAuth, isSafeAuthHeader, textField };
 export const MAX_CONNECTION_RECORDS = 256;
 export interface StoredConnection extends ConnectionRecordView {
-  credentialRef?: string; trustedHostFingerprint?: string; boundNodeId?: string;
+  credentialRef?: string; trustedHostFingerprint?: string; boundNodeId?: string; accountFingerprint?: string;
 }
 export interface ConnectionDocument {
   version: 1; connections: ConnMap; inputs: Record<string, SetupInp>;
@@ -49,7 +49,7 @@ const LABELS: Dict = { password: "密码", privateKey: "私钥", passphrase: "�
 const NAMED_CRED_RE = /密码|口令|私钥|密钥|令牌|凭据|账号|帐号|验证码|Cookie|Token|API[ _-]?Key|Client[ _-]?Secret|Password|Passphrase|Secret|Access[ _-]?Key/iu;
 const VAULT_SECRET_RE = /^(?:password|passwd|passphrase|(?:private|api)[_-]?key|key|secret|access|refresh|(?:access|refresh)[_-]?token|(?:client|signing)[_-]?secret|authorization|(?:token|(?:push|device|bark[_-]?encrypt)[_-]?key|basic[_-]?password|auth[_-]?header)(?:[_-]?secret)?)$/i;
 const META_KEYS = [
-  "name", "username", "host", "url", "headerName", "typeLabel", "instructions",
+  "name", "username", "host", "url", "headerName", "typeLabel", "instructions", "remark",
   "mcpCommand", "mcpCwd", "mcpOAuthClientId", "mcpOAuthScope", "mcpComposioUserId", "mcpComposioSessionId",
 ] as const;
 const APP_INPUT_RE = /(?:invalid_input|invalid_parameters|action_unsupported|resource_unavailable|target_unavailable|mailbox_unavailable|send_rejected|rate_limited)$/;
@@ -110,7 +110,7 @@ export function validateConnectionUrl(
   return url;
 }
 
-const allowedSecretKeyFor = (kind: Kind, key: string, t?: McpTransportKind, auth?: McpAuthMode) =>
+export const allowedSecretKeyFor = (kind: Kind, key: string, t?: McpTransportKind, auth?: McpAuthMode) =>
   credentialKey(key) && (kind === "custom" ? true : kind === "mcp" ? allowedMcpSecretKey(key, t, auth) : SECRET_SET.has(key));
 
 function credentialSchema(v: unknown): CredField[] | undefined {
@@ -208,7 +208,22 @@ export function rememberVaultEntry(
   }
 }
 
+export function accessFields(input: Partial<CF>, previous?: Partial<CF>) {
+  chk(input.allAgentsAvailable === undefined || typeof input.allAgentsAvailable === "boolean", "共享设置无效。");
+  chk(input.remark === undefined || typeof input.remark === "string", "备注无效。");
+  return compact({
+    allAgentsAvailable: input.allAgentsAvailable ?? previous?.allAgentsAvailable ?? false,
+    remark: textField(input.remark ?? previous?.remark, "备注", 120),
+  });
+}
+
 export function normalizeFields(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?: boolean }): CF {
+  const fields = normalizeTarget(inp, stateDir, opts);
+  const access = accessFields(inp);
+  return { ...fields, ...access, allAgentsAvailable: isInfoCard(fields) ? false : access.allAgentsAvailable };
+}
+
+function normalizeTarget(inp: CF, stateDir?: string, opts?: { allowPrivateHttp?: boolean }): CF {
   chk(isPlainRecord(inp) && KNOWN_KINDS.has(inp.kind), "请选择连接类型。");
   if (inp.kind === "app") {
     const app = getConnectionApplication(inp.appId);
@@ -297,36 +312,14 @@ function usable(r: CF, f: CS, oauthOk = false): boolean {
   return r.kind === "account" || r.authType === "basic" ? Boolean(r.url && r.username && f.password) : Boolean(r.url && f.apiKey);
 }
 
-export function loadConnectionsDocument(file: string, stateDir: string): ConnectionDocument {
-  if (!fs.existsSync(file)) return { version: 1, connections: {}, inputs: {}, imports: {}, requests: {} };
-  chkC(!fs.lstatSync(file).isSymbolicLink() && fs.statSync(file).isFile(), "连接记录路径无效。", "storage_corrupt", 500);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    fail("连接记录损坏，请恢复有效的本地记录。", "connection_storage_corrupt", 500);
-  }
-  const doc = raw as Partial<ConnectionDocument>, bad = "连接记录格式无效。";
-  chkC(doc?.version === 1 && doc.connections && doc.inputs && doc.imports && Object.keys(doc.connections).length <= MAX_CONNECTION_RECORDS, bad, "storage_corrupt", 500);
-  for (const [id, r] of Object.entries(doc.connections)) {
-    chkC(
-      identifier(id) === r.id && Number.isSafeInteger(r.revision) && r.revision >= 1 && Array.isArray(r.secretFields)
-        && r.secretFields.length <= 32 && new Set(r.secretFields).size === r.secretFields.length
-        && !r.secretFields.some((k) => !allowedSecretKeyFor(r.kind, k, r.mcpTransport, r.mcpAuthMode)),
-      bad, "storage_corrupt", 500,
-    );
-    normalizeFields(r, stateDir, { allowPrivateHttp: true });
-  }
-  return { version: 1, connections: doc.connections, inputs: doc.inputs, imports: doc.imports, requests: doc.requests ?? {} };
-}
-
 export function prepareSaveDraft(req: SaveReq, prev: SC | undefined, allowDirect: boolean) {
   chkC(!prev || req.expectedRevision === prev.revision, "连接已被修改，请刷新后重试。", "conflict", 409);
   chkC(
     !prev || (prev.kind !== "app" && req.kind !== "app") || (prev.kind === req.kind && prev.appId === req.appId),
     "应用连接不能更换应用，请使用对应应用入口。", "application_identity_changed", 409,
   );
-  const draft = { ...req };
+  chk(prev?.kind !== "connector" && req.kind !== "connector", "请通过设备连接入口管理。");
+  const draft = { ...req, ...accessFields(req, prev) };
   const mcp = req.kind === "mcp" ? prepareMcpSaveDraft(req, draft, prev, allowDirect) : undefined;
   const supplied = normalizedSecrets(req.secrets, req.kind, mcp?.mcpT, mcp?.mcpA);
   if (req.kind === "custom") {
@@ -348,13 +341,12 @@ export function checkPreSaveConstraints(f: CF, supplied: Dict, conns: ConnMap, p
     const app = getConnectionApplication(f.appId);
     chkC(app.authentication !== "macos" || plat === "darwin", MSG_MAC, "application_unavailable", 503);
     chk(!Object.keys(supplied).some((k) => app.authentication !== "token" || k !== "apiKey"), "此应用不支持该凭据字段。");
-    chkC(!vals(conns).some((i) => i.kind === "app" && i.appId === f.appId && i.id !== prev?.id), "此应用已有连接，请编辑现有连接。", "application_exists", 409);
   }
   chk(prev || Object.keys(conns).length < MAX_CONNECTION_RECORDS, "连接数量已达到上限。");
 }
 
 export function buildPreparedInput(
-  req: ConnectionPrepareRequest, conns: ConnMap, existing: SC | undefined,
+  req: ConnectionPrepareRequest, existing: SC | undefined,
   stateDir: string, allowPrivateHttp: boolean, known: readonly string[],
 ): SetupInp {
   chk(isPlainRecord(req), "连接输入请求无效。");
@@ -362,11 +354,11 @@ export function buildPreparedInput(
   chk(clientId && !/\s/.test(clientId), "窗口标识无效。");
   const appId = req.appId ?? existing?.appId;
   chk(!appId || ((req.kind === undefined || req.kind === "app") && (req.category === undefined || req.category === "app") && (!existing || existing.appId === appId)), "请使用对应的预置应用入口。");
-  const target = existing ?? (appId ? vals(conns).find((r) => r.kind === "app" && r.appId === appId) : undefined);
+  const target = existing;
   const app = appId ? getConnectionApplication(appId) : undefined;
   const pid = req.mcpPresetId ?? target?.mcpPresetId;
   const preset = !app && (req.kind === "mcp" || target?.kind === "mcp" || req.mcpPresetId) && pid ? getMcpPreset(pid) : undefined;
-  chkC(preset?.id !== COMPOSIO_PRESET_ID && target?.mcpPresetId !== COMPOSIO_PRESET_ID, "Composio 连接请通过左侧「添加应用 → Composio」或该行的「编辑 / 管理应用」配置。", "composio_route_required");
+  chkC(preset?.id !== COMPOSIO_PRESET_ID && target?.mcpPresetId !== COMPOSIO_PRESET_ID, "Composio 连接请通过左侧「添加连接 → Composio」或连接详情中的「编辑配置 / 管理应用」配置。", "composio_route_required");
   const kind: Kind = app ? "app" : preset ? "mcp" : req.kind ?? target?.kind ?? "ssh";
   const pick = <K extends keyof CF>(k: K) => req[k] ?? target?.[k] ?? (preset as Partial<CF> | undefined)?.[k];
   const fields = normalizeFields(compact({
@@ -419,12 +411,12 @@ export function validateUsePreflight(
     chkC(!readOnly || act.readOnly, "只读任务不能执行此应用的写入操作。", "read_only", 403);
   } else if (r.kind === "mcp") {
     chkC(op.kind === "mcp", "MCP 连接请使用 operation='mcp' 执行 list_tools 或 call_tool。", "mcp_operation_invalid");
-    chkC(!isMcpHttpOAuth(r) || mcpOAuthAuthorized, "请先在「授权凭据」中完成此 MCP 应用的 OAuth 授权登录。", "mcp_auth_required", 401);
+    chkC(!isMcpHttpOAuth(r) || mcpOAuthAuthorized, "请先在「连接与凭据」中完成此 MCP 应用的 OAuth 授权登录。", "mcp_auth_required", 401);
   } else {
     chkC(op.kind !== "app" && op.kind !== "mcp", "此连接不支持该应用操作。", "application_action_invalid");
     chkC(!(readOnly && (op.kind === "ssh" || (op.kind === "http" && !["GET", "HEAD"].includes(op.method ?? "GET")))), "只读任务不能执行此连接操作。", "read_only", 403);
   }
-  chkC(r.kind !== "ssh" || r.trustedHostFingerprint, "请先在「授权凭据」中确认服务器指纹。", "host_untrusted", 409);
+  chkC(r.kind !== "ssh" || r.trustedHostFingerprint, "请先在「连接与凭据」中确认服务器指纹。", "host_untrusted", 409);
   return { infoRead };
 }
 
@@ -565,7 +557,7 @@ export function resolveSaveSecrets(
 export function validateDescribeInput(req: Record<string, unknown>, prev: SC) {
   assertAllowedKeys(req, DESCRIBE_KEYS, () => fail("连接描述只能修改分类、名称、类型说明和已有字段标签。"));
   chkC(req.expectedRevision === prev.revision, "连接已被修改，请刷新后重试。", "conflict", 409);
-  chkC(prev.kind !== "app", "预置应用请通过对应应用入口管理。", "application_identity_changed", 409);
+  chkC(prev.kind !== "app" && prev.kind !== "connector", "预置应用请通过对应应用入口管理。", "application_identity_changed", 409);
   if (prev.kind === "mcp") {
     chk(req.category === undefined || req.category === "app", "MCP 连接不能修改分类。");
     chk(req.credentialFields === undefined || prev.mcpTransport !== "http", "远程 MCP 连接不能修改凭据字段定义。");
@@ -582,6 +574,7 @@ const mcpMeta = (r?: SC, on = false) =>
 export function buildConnectionView(
   r: SC, stateDir: string, o: { redact: RedactFn; readableInfo: ReadonlySet<string>; mcpOAuthAuthorized: ReadonlySet<string> },
 ): ConnectionRecordView {
+  if (r.kind === "connector") return deviceView(r);
   return cloneDoc(compact({
     ...normalizeFields(r, stateDir, { allowPrivateHttp: true }),
     id: r.id, revision: r.revision, status: r.status, hasCredential: r.hasCredential, secretFields: r.secretFields,
@@ -602,7 +595,7 @@ export function buildSavedConnection(a: {
   const now = Date.now();
   const keepMcp = f.kind === "mcp" && sameId && prev?.kind === "mcp";
   const keepSsh = f.kind === "ssh" && sameId && !chg && prev?.status === "verified" && Boolean(prev.trustedHostFingerprint);
-  const boundNodeId = isLocalBoundMcp(f) ? (node && node !== "local" ? node : prev?.boundNodeId) : undefined;
+  const boundNodeId = isLocalBoundMcp(f) || (f.kind === "app" && (f.appId === "messages" || f.appId === "mail")) ? (node && node !== "local" ? node : prev?.boundNodeId) : undefined;
   const ok = usable(f, secrets, f.kind === "mcp" && sameId && oa);
   const status = f.kind === "app" ? ("verified" as const)
     : ok ? ((keepMcp || keepSsh) && prev?.status === "verified" ? ("verified" as const) : ("saved" as const)) : ("incomplete" as const);

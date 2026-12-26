@@ -307,7 +307,7 @@ const router = createHubRouter<Ctx>([
   ["POST", "/api/projects", async (c) => {
     assertProjectDataPolicy(c.body.dataPolicy);
     assertProjectDataPolicy(c.body.data_policy);
-    const bad = () => projErr("invalid_project", "项目名称、设备和目录无效。");
+    const bad = () => projErr("invalid_project", "目录名称、设备和目录无效。");
     return jsonResponse(201, {
       project: await prj(c).create({
         name: reqStr(c.body.name, bad), deviceId: reqStr(c.body.deviceId, bad), workspaceDir: reqStr(c.body.workspaceDir, bad),
@@ -331,8 +331,8 @@ const router = createHubRouter<Ctx>([
   ["PATCH", "/api/projects/:id", async (c) => {
     assertProjectDataPolicy(c.body.dataPolicy);
     assertProjectDataPolicy(c.body.data_policy);
-    if (c.body.deviceId !== undefined || c.body.workspaceDir !== undefined) throw projErr("project_binding_tool_required", "请通过 Kulo 重新关联项目目录。");
-    const bad = () => projErr("invalid_project", "项目修改参数无效。");
+    if (c.body.deviceId !== undefined || c.body.workspaceDir !== undefined) throw projErr("project_binding_tool_required", "请通过 Kulo 重新关联目录。");
+    const bad = () => projErr("invalid_project", "目录修改参数无效。");
     return {
       project: await prj(c).patch(pid(c), {
         name: optStr(c.body.name, bad), notes: optStr(c.body.notes, bad),
@@ -375,7 +375,7 @@ const router = createHubRouter<Ctx>([
   ["GET", "/api/topics", async (c) => ({ items: await c.hub.listTopics() })],
   ["POST", "/api/topics", (c) => {
     const title = optStr(c.body.title, () => projErr("invalid_topic", "会话名称无效。"));
-    const projectId = c.body.projectId === null ? null : optStr(c.body.projectId, () => projErr("invalid_project", "项目无效。"));
+    const projectId = c.body.projectId === null ? null : optStr(c.body.projectId, () => projErr("invalid_project", "目录授权无效。"));
     const draft = optBool(c.body.draft, () => projErr("invalid_topic", "会话参数无效。"));
     return c.hub.createTopic(title, undefined, projectId, draft !== undefined ? { draft } : undefined);
   }, { json: "obj" }],

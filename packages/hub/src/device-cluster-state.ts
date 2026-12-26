@@ -137,6 +137,18 @@ export function buildDeviceClusterTopology(
   return { version: 1, ...cluster, updatedAt: Date.now(), hubs };
 }
 
+function currentTransport(source?: P.DeviceTransport & { online: boolean }): P.DeviceTransport {
+  if (!source?.online || !source.transportRoute) return {};
+  const { transportRoute, relayNodeId, p2pPath } = source;
+  return { transportRoute, relayNodeId: transportRoute === "relay" ? relayNodeId : undefined,
+    p2pPath: transportRoute === "p2p" ? p2pPath : undefined };
+}
+
+function latestObservation(...values: (number | undefined)[]) {
+  const latest = Math.max(0, ...values.filter((v): v is number => !!v && Number.isSafeInteger(v) && v <= 8.64e15));
+  return latest || undefined;
+}
+
 export function buildClusterDeviceViews(
   state: DeviceState, envs: readonly P.EnvNodeDescriptor[], local: Pick<P.InterconnectedDevice, "id" | "name" | "rootDir" | "info">,
   preferredId: string, syncs: ReadonlyMap<string, P.ClusterSyncStatus>, presenceReg?: Pick<MobilePresenceRegistry, "view">,
@@ -152,13 +164,15 @@ export function buildClusterDeviceViews(
     }),
     ...recs.map((d) => {
       const env = envMap.get(d.id), pres = d.mobile && d.pairedAt ? presenceReg?.view(d.id) : undefined;
-      const seen = env?.lastSeenAt ?? d.lastSeenAt, info = env?.info ?? d.info, sb = Boolean(d.standby);
+      const info = env?.online ? env.info ?? d.info : d.info ?? env?.info, sb = Boolean(d.standby);
+      const source = pres?.online && (pres.transportRoute || pres.viaCompanion) ? pres : env;
       return devView({
         id: d.id, name: d.name, kind: d.kind, companionDeviceId: d.companionDeviceId, connectionMode: pres?.connectionMode,
+        ...currentTransport(source), viaCompanion: pres?.viaCompanion,
         deviceKind: d.mobile ? P.resolveMobileDeviceKind(d.mobile.platform ?? d.info?.platform ?? env?.platform) : "computer",
         status: env?.online || pres?.online ? "online" : !d.pairedAt ? "pending" : "offline",
         rootDir: env?.rootDir ?? d.rootDir, info: info && H.parseDeviceInfo(info),
-        lastSeenAt: pres?.lastSeenAt === undefined ? seen : Math.max(seen ?? 0, pres.lastSeenAt),
+        lastSeenAt: latestObservation(pres?.lastSeenAt, env?.lastSeenAt, d.lastSeenAt),
         error: d.error || undefined,
         sshConnectionId: d.ssh && isCredentialDeviceSshRecord(d.ssh) ? d.ssh.connectionId : undefined,
         sshConfigHost: d.ssh && isLocalConfigDeviceSshRecord(d.ssh) ? d.ssh.sshConfigHost : undefined,
@@ -170,7 +184,7 @@ export function buildClusterDeviceViews(
     }),
     ...remote.filter((e) => !ids.has(e.id) && e.id !== state.localNodeId).map((e) => devView({
       id: e.id, name: state.legacyNames && Object.hasOwn(state.legacyNames, e.id) ? state.legacyNames[e.id]! : e.name,
-      kind: e.kind, status: e.online ? "online" : "offline",
+      kind: e.kind, status: e.online ? "online" : "offline", ...currentTransport(e),
       deviceKind: e.executionKind === "native-device" ? P.resolveMobileDeviceKind(e.platform) : "computer",
       rootDir: e.rootDir, info: e.info && H.parseDeviceInfo(e.info), lastSeenAt: e.lastSeenAt,
       clusterRole: "peer", warmStandbyCapable: e.capabilities.includes(P.WARM_STANDBY_CAPABILITY), publicRelayCapable: relayCap(e),
@@ -185,7 +199,7 @@ export function observeDeviceHeartbeats(state: DeviceState, envs: readonly P.Env
   for (const d of state.devices) {
     const env = d.id === state.localNodeId ? undefined : envMap.get(d.id);
     if (!env) continue;
-    if (env.info) { const info = H.parseDeviceInfo(env.info); if (JSON.stringify(d.info) !== JSON.stringify(info)) { d.info = info; changed = true; } }
+    if (env.online && env.info) { const info = H.parseDeviceInfo(env.info); if (JSON.stringify(d.info) !== JSON.stringify(info)) { d.info = info; changed = true; } }
     if (env.listenPort !== undefined) set(d, "listenPort", env.listenPort);
     if (!d.standby && env.standbyPublicKey) set(d, "standbyPublicKey", env.standbyPublicKey);
     if (!d.standby && env.identityPublicKey) set(d, "identityPublicKey", env.identityPublicKey);
@@ -199,7 +213,6 @@ export function observeDeviceHeartbeats(state: DeviceState, envs: readonly P.Env
     }
     set(d, "rootDir", env.rootDir);
     if (env.online && d.error) { delete d.error; changed = true; }
-    d.lastSeenAt = env.lastSeenAt;
   }
   return changed;
 }

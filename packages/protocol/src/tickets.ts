@@ -99,7 +99,7 @@ export interface TicketWaitOption { id: string; label: string; tone?: "primary" 
 export interface TicketWait {
   reason: "user" | "env" | "time" | "external" | "project" | "connection" | "coordinator" | "quota";
   since: number; until?: number; detail?: string; externalJobIds?: string[]; waitToken?: string;
-  options?: TicketWaitOption[]; cardId?: string; requestId?: string;
+  options?: TicketWaitOption[]; cardId?: string; requestId?: string; connectionRequestEpoch?: number;
 }
 export interface StagedWorkspacePrepareResult { stagedCwd: string; reused: boolean; warnings?: string[] }
 

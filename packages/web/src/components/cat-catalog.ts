@@ -357,8 +357,6 @@ export const isAnimalAvatarId = (value: unknown): value is AnimalAvatarId =>
   getAnimalAvatar(value) !== undefined;
 export const isCustomAvatarUrl = (value: unknown): value is CustomAvatarUrl =>
   typeof value === "string" && UPLOADED_AVATAR_URL_RE.test(value);
-export const isPresetAvatarToken = (value: unknown): value is string =>
-  typeof value === "string" && KULO_AVATAR_PRESET_RE.test(value);
 export const isCatAppearance = (value: unknown): value is CatAppearance =>
   value === "auto" || isCatSpriteAppearance(value) || isAnimalAvatarId(value) || isCustomAvatarUrl(value);
 export const getCatAppearance = (id: CatAppearanceId) => CAT_BY_ID.get(id)!;

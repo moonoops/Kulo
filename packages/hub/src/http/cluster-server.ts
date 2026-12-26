@@ -19,6 +19,8 @@ import {
   matchSecret, resolveHttpRequestOrigin, resolveHubRequestAuthority,
 } from "./authority.js";
 import { errMsg, onResponseClosed } from "./context.js";
+import type { MobileTransportObservation } from "../mobile-presence.js";
+import { ConnectorTransports } from "./connector-transport.js";
 import * as clusterRoutes from "./devices-cluster-routes.js";
 import type { DeviceSshRuntime } from "./device-ssh-routes.js";
 
@@ -139,7 +141,9 @@ export function createClusterServerRuntime(
     },
   });
 
+  const transports = new ConnectorTransports();
   const relayBridge = new RelayHubBridge({
+    onRelayForward: (socket, id) => transports.track(socket, id),
     devices, getLocalConnectorPort: () => mobileConnector.activeListenPort,
     isRelayAllowed: (id) => {
       const cfg = devices.getNodePublicAccess(id);
@@ -149,6 +153,7 @@ export function createClusterServerRuntime(
 
   const rawDeviceView = (origin = localOrigin(), id = devices.localNodeId) => devices.view(state.port, origin, id);
   const publicEndpoints = new PublicEndpointsService({
+    onPublicForward: (socket) => transports.track(socket),
     devices, env: hub.envManager, connector: mobileConnector, ingress: publicIngress, getDeviceView: rawDeviceView,
     getClusterTopology: () => (isClusterActive() ? buildTopology() : undefined),
     getSshConnectionHost: serverOptions.getSshConnectionHost ?? ((id) => {
@@ -250,24 +255,34 @@ export function createClusterServerRuntime(
     if (!devices.enabled) throw new DeviceConnectionError("设备互联已关闭。", 403, "device_interconnection_disabled");
   };
   const requestOrigin = (req: http.IncomingMessage) => resolveHttpRequestOrigin(req, isMobileConnector(req), `localhost:${state.port}`);
-  const transportRoute = (req: http.IncomingMessage): P.ConnectionRoute | undefined => {
-    if (!isMobileConnector(req)) return;
-    if (req.headers["x-kulo-connector-route"] === "p2p") return "p2p";
-    const origin = requestOrigin(req);
-    return mobileConnector.routeForOrigin(origin) ?? publicEndpoints.routeForOrigin(origin);
+  const remoteRelay = (ip: string, port: number) => publicEndpoints.relayForSocket(ip, port);
+  const transportEvidence = (req: http.IncomingMessage): MobileTransportObservation => {
+    if (!isMobileConnector(req)) return {};
+    if (req.headers["x-kulo-connector-route"] === undefined) {
+      const origin = requestOrigin(req);
+      return { legacyRoute: mobileConnector.routeForOrigin(origin) ?? publicEndpoints.routeForOrigin(origin) };
+    }
+    const result = transports.read(req.headers, remoteRelay);
+    // The last hop of a relay's direct TCP backhaul may itself be LAN or Tailscale.
+    // With an older relay or a late report, don't mistake that hop for the caller.
+    if ((result.transportRoute === "lan" || result.transportRoute === "tailscale") &&
+        publicEndpoints.routeForOrigin(requestOrigin(req)) === "relay") return { legacyRoute: "relay" };
+    return result;
   };
   const requestAuthority = (req: http.IncomingMessage, parsedUrl: URL) => {
     const via = isMobileConnector(req);
     const auth = resolveHubRequestAuthority({ req, parsedUrl, hubAdminToken: authToken, devices, requestOrigin, isMobileConnector: via });
     if (auth.principalId && auth.isSameOrigin && !hasProxyForwardingHeaders(req, via)) {
       const extHost = req.headers["x-kulo-external-host"];
-      if (via && typeof extHost === "string" && req.headers["x-kulo-connector-route"] !== "p2p" && extHost.toLowerCase().split(":")[0] !== "p2p.kulo.internal") {
+      const observed = via ? transportEvidence(req) : {};
+      const legacyConnector = via && req.headers["x-kulo-connector-route"] === undefined;
+      if (typeof extHost === "string" && (observed.transportRoute === "public" || legacyConnector) && extHost.toLowerCase().split(":")[0] !== "p2p.kulo.internal") {
         publicEndpoints.noteExternalAuthenticatedTraffic(extHost);
       }
       if (auth.isMobilePrincipal && (auth.isTrustedMobilePeer || auth.isDirectLoopback) && auth.authSource === "bearer" &&
           !parsedUrl.searchParams.has("token") && parsedUrl.pathname.startsWith("/api/") && !req.headers.upgrade &&
           parsedUrl.pathname !== "/api/client/events" && parsedUrl.pathname !== "/api/mobile/presence") {
-        devices.mobilePresence.recordActivity(auth.principalId, transportRoute(req));
+        devices.mobilePresence.recordActivity(auth.principalId, observed);
       }
     }
     return auth;
@@ -416,7 +431,7 @@ export function createClusterServerRuntime(
     clusterNonceGuard, peerRouteUpdates, clusterSync, fenceMonitor, mobileConnector, relayBridge, publicEndpoints,
     getActualPort: () => state.port, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     shouldRunMobileConnector, cancelMobileConnectorRestore, restoreMobileConnector, stopInterconnectionTransport,
-    peerHubRoutes, buildClusterClientSummary, isMobileConnector, requireMobileConnector, requestOrigin, transportRoute,
+    peerHubRoutes, buildClusterClientSummary, isMobileConnector, requireMobileConnector, requestOrigin, transportEvidence,
     requestAuthority, rawDeviceView, deviceView, applyInterconnectionEnabled, setInterconnectionFromHttp,
     performRemoveDevice, prepareJoinPeer,
   };

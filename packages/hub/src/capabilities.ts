@@ -436,7 +436,7 @@ export class KuloCapabilities {
         cfl(conn.id === req.connectionId && conn.revision === req.connectionRevision && conn.origin === req.origin, "capability_input_stale", "连接已修改，请重新发起。");
         return { cap, conn };
       };
-      const { cap, conn } = match(s);
+      const { conn } = match(s);
       const finish = (status: P.SetupInputRequest["status"], onCommit?: (d: KuloCapabilitiesState) => void) =>
         this.#commit((d) => {
           onCommit?.(d);

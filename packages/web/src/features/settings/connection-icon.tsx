@@ -3,7 +3,7 @@ import type * as P from "@kulo/protocol";
 import { KuloIcon } from "../../kulo-icon";
 
 type BrandIconId =
-  | P.ConnectionApplicationId
+  | P.ConnectionApplicationId | "lark-cli" | "telegram" | "apple-health" | "spark-mail" | "macos-notifications" | "home-assistant"
   | "zapier" | "composio" | "linear" | "notion" | "atlassian" | "sentry" | "supabase"
   | "vercel" | "cloudflare" | "stripe" | "context7" | "slack" | "exa" | "deepwiki" | "tavily" | "posthog";
 
@@ -21,12 +21,24 @@ interface BrandSpec {
   bg?: string; fg?: string;
 }
 
-const ALIAS: Record<string, BrandIconId> = { "github-mcp": "github", "figma-mcp": "figma" };
+const ALIAS: Record<string, BrandIconId> = { gh: "github", "github-mcp": "github", "figma-mcp": "figma" };
 
 const MCP_HTTP_PATH =
   "M13.85 0a4.16 4.16 0 0 0-2.95 1.217L1.456 10.66a.835.835 0 0 0 0 1.18.835.835 0 0 0 1.18 0l9.442-9.442a2.49 2.49 0 0 1 3.541 0 2.49 2.49 0 0 1 0 3.541L8.59 12.97l-.1.1a.835.835 0 0 0 0 1.18.835.835 0 0 0 1.18 0l.1-.098 7.03-7.034a2.49 2.49 0 0 1 3.542 0l.049.05a2.49 2.49 0 0 1 0 3.54l-8.54 8.54a1.96 1.96 0 0 0 0 2.755l1.753 1.753a.835.835 0 0 0 1.18 0 .835.835 0 0 0 0-1.18l-1.753-1.753a.266.266 0 0 1 0-.394l8.54-8.54a4.185 4.185 0 0 0 0-5.9l-.05-.05a4.16 4.16 0 0 0-2.95-1.218c-.2 0-.401.02-.6.048a4.17 4.17 0 0 0-1.17-3.552A4.16 4.16 0 0 0 13.85 0m0 3.333a.84.84 0 0 0-.59.245L6.275 10.56a4.186 4.186 0 0 0 0 5.902 4.186 4.186 0 0 0 5.902 0L19.16 9.48a.835.835 0 0 0 0-1.18.835.835 0 0 0-1.18 0l-6.985 6.984a2.49 2.49 0 0 1-3.54 0 2.49 2.49 0 0 1 0-3.54l6.983-6.985a.835.835 0 0 0 0-1.18.84.84 0 0 0-.59-.245";
 
 const BRAND_SPECS: Record<BrandIconId, BrandSpec> = {
+  "lark-cli": {
+    bg: "#fff", w: 32, shapes: [
+      ["M2 8c5 2 8 2 11-2l3-4 2 6-6 6C6 13 3 11 2 8Z", "#00b6c8"],
+      ["M1 10c4 4 10 4 14 1l7-6c0 6-4 13-10 15-5 1-9-4-11-10Z", "#2871ed"],
+      ["M10 21c5-3 8-7 9-9l4-2c-2 7-7 12-13 11Z", "#19c696"],
+    ],
+  },
+  telegram: { bg: "#259bdc", fg: "white", shapes: ["M2 11 21 3q2-1 1 2l-3 15q-.3 2-2 1l-7-5 8-9-10 8-6-2q-2-1 0-2Z"] },
+  "apple-health": { bg: "white", fg: "#f44360", shapes: ["M12 21 3 12C-3 5 6-2 12 6 18-2 27 5 21 12Z"] },
+  "spark-mail": { bg: "#168bef", fg: "white", shapes: ["M2 6 22 2 16 22 11 14 18 6 9 12Z"] },
+  "macos-notifications": { bg: "#e95858", fg: "white", shapes: ["M3 17q3-3 3-8a6 6 0 1 1 12 0q0 5 3 8ZM9 19h6a3 3 0 0 1-6 0Z"] },
+  "home-assistant": { bg: "#1aa9e1", fg: "white", shapes: ["M1 12 12 1l11 11h-3v9H4v-9Zm10 8h2v-5l4-4-1-1-3 3V8h-2v5l-3-3-1 1 4 4Z"] },
   messages: { icon: "message", bg: "#32bc52", fg: "white" },
   mail: { icon: "mail", bg: "#1888ef", fg: "white" },
   github: {
@@ -136,11 +148,12 @@ function renderShape(shape: Shape, key: number): ReactNode {
   return <path key={key} d={shape.strokePath} stroke={shape.stroke} strokeWidth="2.6" strokeLinecap="round" />;
 }
 
-export function ConnectionIcon({ appId, kind, category, mcpPresetId, mcpTransport }: {
-  appId?: P.ConnectionApplicationId; kind?: P.ConnectionKind; category?: P.ConnectionCategory;
+export function ConnectionIcon({ appId, kind, category, driverId, mcpPresetId, mcpTransport }: {
+  driverId?: string; appId?: P.ConnectionApplicationId; kind?: P.ConnectionKind; category?: P.ConnectionCategory;
   mcpPresetId?: string; mcpTransport?: P.McpTransportKind;
 }) {
-  const raw = appId ?? (mcpPresetId ? (ALIAS[mcpPresetId] ?? mcpPresetId) : undefined);
+  const id = appId ?? driverId ?? mcpPresetId;
+  const raw = id && (ALIAS[id] ?? id);
   const brandId = raw && Object.hasOwn(BRAND_SPECS, raw) ? (raw as BrandIconId) : undefined;
   const spec = brandId ? BRAND_SPECS[brandId] : undefined;
   const style: CSSProperties | undefined = spec?.bg || spec?.fg

@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 
@@ -103,7 +103,7 @@ export function auditJsxControlAppearance(source: string, fileName: string): { v
         if (forced.length) report(node, `must use the shared control appearance; found ${[...new Set(forced)].join(", ")}.`);
         const style = attribute(node, "style")?.initializer;
         const visitedStyles = new Set<ts.Node>();
-        function visitStyle(value: ts.Node) {
+        const visitStyle = (value: ts.Node) => {
           if (visitedStyles.has(value)) return;
           visitedStyles.add(value);
           if (ts.isIdentifier(value)) {
@@ -114,7 +114,7 @@ export function auditJsxControlAppearance(source: string, fileName: string): { v
             report(node, `must leave ${value.name.getText(file)} to the shared control appearance.`);
           }
           ts.forEachChild(value, visitStyle);
-        }
+        };
         if (style) visitStyle(style);
       }
     }

@@ -35,6 +35,7 @@ export { hasDeliveredCanonicalSessionWake };
 export const HEALTH_FAILOVER_PAUSE_FILE = "health.sqlite.failover-paused";
 export interface AppleHealthServiceOptions {
   stateDir: string; identityDir: string; getIdentityDir?: () => string; canWrite: () => boolean;
+  onSourceChange?: (sourceDeviceId?: string) => Promise<void>;
   saveConfig: (config: P.AppleHealthOwnerConfig) => Promise<void>;
   saveExtConfig?: (ext: P.AppleHealthExtConfig) => Promise<void>;
   saveConfigs?: (config: P.AppleHealthOwnerConfig, ext: P.AppleHealthExtConfig) => Promise<void>;
@@ -169,6 +170,12 @@ export class AppleHealthService {
     this.#ingestPolicy();
     return fn();
   }
+  // Projection is derived. A projection failure must not roll back consent or
+  // report a committed activation or import as failed. Startup reconciles it.
+  async #sourcesChanged(ingested?: string) {
+    try { await this.#options.onSourceChange?.(ingested); }
+    catch { console.warn("[AppleHealth] Failed to refresh source connections."); }
+  }
   setOnWrite(hook: (() => void) | undefined) { this.store.setOnWrite(hook); }
   getClusterMeta() { return this.#healthy(() => this.store.getClusterMeta()); }
   backupTo(destPath: string) { return this.#healthy(() => this.store.backupTo(destPath)); }
@@ -275,6 +282,7 @@ export class AppleHealthService {
       this.#config = cfg;
       this.#extConfig = ext;
       if (prev.retentionDays !== cfg.retentionDays && !this.isDegraded()) await this.store.prune(cfg.retentionDays, ext.hotTimeseriesDays);
+      await this.#sourcesChanged();
       return pick();
     });
   }
@@ -363,6 +371,7 @@ export class AppleHealthService {
           this.#activationNonces.clear();
         }
         this.#legacyImportPolicy = false;
+        await this.#sourcesChanged();
         return entry.result;
       } catch (err) {
         if (intent) {
@@ -576,6 +585,7 @@ export class AppleHealthService {
     for (const listener of this.#commitListeners) this.#trackPostCommit(nextTurn().then(() => listener(events, summary)));
   }
   async #postCommit(summary: AppleHealthCommitSummary) {
+    await this.#sourcesChanged(summary.kind === "ingest" ? summary.sourceDeviceId : undefined);
     if (summary.kind === "ingest" && !summary.suppressProactiveEvents && !summary.isBackfill && summary.newWorkoutUuids.length && this.#xunji) {
       await this.#alignWatchWorkouts(this.#xunji, summary.newWorkoutUuids).catch(() => console.warn("[AppleHealth] Training alignment unavailable."));
     }

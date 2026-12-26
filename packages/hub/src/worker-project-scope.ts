@@ -18,7 +18,7 @@ export function matchesWorkerProjectGrant(projects: Readonly<KuloProjectsState> 
   if (id === undefined) return true;
   const p = projects?.projects[id];
   // Renames and note edits bump project.revision without changing the directory grant.
-  return Boolean(id && projects && p && p.id === id && hasValidProjectGrant(p)
+  return Boolean(id && projects && p && p.id === id && !p.requiresAuthorization && hasValidProjectGrant(p)
     && (p.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && !projects.cleanup[`${p.deviceId}:${id}`]
     && !projects.cancellations?.[t.id] && !projects.bindings[id] && !projects.needsAuthorization[id] && !projects.errors[id]
@@ -47,5 +47,6 @@ export function workerSessionScope(t: Ticket) {
     "scoped-summary-v2", t.id, t.role, t.envId, t.projectId, t.directoryId, t.grantRevision, t.workspaceDir,
     ext?.binding.kind, ext?.binding.envId, ext?.binding.agentRef, ext?.workspaceMode, ext?.effectiveReadOnly,
     ...(t.workspaceEpoch ? [t.workspaceEpoch] : []),
+    ...(t.connectionIds?.length ? [t.connectionIds, t.connectionRevisions] : []),
   ])).digest("hex");
 }

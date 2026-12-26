@@ -143,6 +143,7 @@ function toDiscoveredModel(item: P.DiscoverModelsResponse["models"][number], api
   const m: P.CustomModelConfig = P.isConversationModel(item)
     ? compact({
         id: item.id, name: item.name, contextWindow: item.contextWindow, maxTokens: Math.min(item.maxTokens, item.contextWindow),
+        maxInputTokens: item.maxInputTokens,
         reasoning: item.reasoning, thinkingEnabled: item.thinkingEnabled, modalities: [...item.modalities], vision: item.modalities.includes("image"),
         thinkingLevelMap: item.thinkingLevelMap, thinkingLevels: item.thinkingLevels,
         nativeTools: noWebSearch && item.nativeTools?.webSearch ? { webSearch: false } : item.nativeTools ? { ...item.nativeTools } : undefined,

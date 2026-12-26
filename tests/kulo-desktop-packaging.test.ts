@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { IpcMain, IpcMainInvokeEvent, MenuItemConstructorOptions } from "electron";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { WebSocketServer } from "ws";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {

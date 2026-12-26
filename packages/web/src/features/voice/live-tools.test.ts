@@ -336,7 +336,8 @@ describe("Live UI state and explicit share tools", () => {
   it("uses only permitted page, model and client metadata from the current topic", () => {
     vi.stubGlobal("window", {});
     const selection = { topicId: "test", projectId: "private id", client: "acp:codex", model: " gpt-5.5 ", draft: "draft", title: "secret title" };
-    expect(voiceUiContext("test", selection)).toEqual({ platform: "web", page: "project", model: "gpt-5.5", client: "codex" });
+    expect(voiceUiContext("test", selection)).toEqual({ platform: "web", page: "chat", model: "gpt-5.5", client: "codex" });
+    expect(voiceUiContext("test", { ...selection, settings: "projects" })).toEqual({ platform: "web", page: "settings" });
     expect(voiceUiContext("test", { ...selection, settings: "machines" })).toEqual({ platform: "web", page: "settings" });
     expect(voiceUiContext("test", { ...selection, task: { topicId: "test", status: "running" } })).toEqual({ platform: "web", page: "tasks", task: "running" });
     expect(voiceUiContext("test", { ...selection, task: { topicId: "other", status: "failed" } })).toEqual({ platform: "web", page: "tasks" });

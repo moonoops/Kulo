@@ -42,7 +42,7 @@ export interface HubMediaDeliveryDeps {
   projects: Pick<KuloProjects, "get">; settingsAssistant: Pick<SettingsAssistant, "refreshIfConversation">;
   topics: Pick<HubTopicManager, "refreshTopic" | "ensureTopicWatchedByConversation">;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive" | "resumeIfNotRecovering" | "broadcastTickets">;
-  ticketWaitPort: { queueWaitReconcile: () => Promise<void>; resumeWaitingTicket: (ticketId: string, context: Context) => Promise<void> };
+  ticketWaitPort: { queueWaitReconcile: (delivery: { ticketId: string; jobId: string }) => Promise<void> };
   onAcpMainBrainRelay?: (relay: AcpMainBrainRelayDispatch, context: Context) => Promise<unknown> | void;
 }
 
@@ -61,12 +61,6 @@ const markNotice = (doc: MediaNoticesState, key: string) => {
   doc.notices[key] = true;
   pruneMediaNotices(doc);
 };
-const detachWaitingJob = (t: TicketRecord, jobId: string, line: string) => {
-  t.waiting!.externalJobIds = t.waiting!.externalJobIds!.filter((id) => id !== jobId);
-  t.wakePending = true;
-  t.resumePrompt = [t.resumePrompt, line].filter(Boolean).join("\n");
-};
-
 export const MediaNoticesDoc = defineDoc<MediaNoticesState & JsonObject>({
   kind: "kulo.media-notices", version: 1, scope: "session",
   initial: () => ({ notices: {} }) as MediaNoticesState & JsonObject,
@@ -229,10 +223,9 @@ export class HubMediaDelivery {
     timer.unref?.();
     this.#timers.set(key, { timer, dueAt });
   }
-  async #wakeTicket(ticketId: string) {
-    if (this.#d.runtimeGates.isRecovering()) return;
-    await this.#d.ticketWaitPort.queueWaitReconcile();
-    await this.#d.ticketWaitPort.resumeWaitingTicket(ticketId, BACKGROUND_CONTEXT);
+  async #reconcileWait(job: MediaJob) {
+    if (!job.source.ticketId || this.#d.runtimeGates.isRecovering()) return;
+    await this.#d.ticketWaitPort.queueWaitReconcile({ ticketId: job.source.ticketId, jobId: job.id });
   }
   async #refreshOrigin(topicId: string, settingsCid: number | null, settingsSnap?: Readonly<SettingsAssistantState>) {
     this.#d.topics.refreshTopic(topicId);
@@ -326,7 +319,7 @@ export class HubMediaDelivery {
     const live = t.status === "running" && t.runEpoch === src.runEpoch;
     const waiting = Boolean(job && ["running", "pausing", "waiting"].includes(t.status) && isWaitingOnJob(t, job.id));
     if (!live && !waiting) throw new Error("生成所属任务的执行资格已失效。");
-    if (t.projectId && (await this.#d.projects.get(t.projectId)).grantRevision !== t.grantRevision) throw new Error("项目授权已变化，请重新确认任务。");
+    if (t.projectId && (await this.#d.projects.get(t.projectId)).grantRevision !== t.grantRevision) throw new Error("目录授权已变化，请重新确认任务。");
   }
 
   async onMediaSettled(job: MediaJob): Promise<void> {
@@ -335,7 +328,6 @@ export class HubMediaDelivery {
     const needsUser = job.status === "needs_user" || job.status === "needs_reconciliation";
     const msg = `媒体作业${needsUser ? "需要处理" : job.status === "stopped" ? "已停止跟踪" : "失败"}：${sanitizeMediaError(job.error, redact) ?? job.id}`;
     const noticeKey = `${job.id}:${job.status}:${job.updatedAt}`;
-    let wakeTicket: string | undefined;
     let reconcileCid: number | undefined;
     let pendingCount: number | undefined;
     let acpRelay: AcpMainBrainRelayDispatch | undefined;
@@ -367,6 +359,7 @@ export class HubMediaDelivery {
         return;
       }
       markNotice(notices, noticeKey);
+      if ((await tx.doc(KuloMediaJobsDoc)).jobs[job.id]?.status !== job.status) return;
       if (needsUser && recipient?.id === targetCid) {
         const submitted = await submitAutomaticChatInputWithMeta(tx, recipient, {
           type: "input", whenBusy: "followUp", requestId: `kulo:media-review:${noticeKey}`,
@@ -375,21 +368,12 @@ export class HubMediaDelivery {
         });
         acpRelay = submitted.acpRelay;
       }
-      if (!isWaitingOnJob(ticket, job.id)) return;
-      if (needsUser) {
-        ticket.waiting!.reason = "user";
-        ticket.waiting!.detail = msg;
-        ticket.latestReport = { state: "blocked", summary: msg, question: msg, at: Date.now() };
-      } else {
-        detachWaitingJob(ticket, job.id, `${msg}\nInspect the original job via kulo_media_job rather than resubmitting a paid generation.`);
-        wakeTicket = ticket.id;
-      }
     });
 
     if (reconcileCid !== undefined && pendingCount !== undefined) this.#setPending(reconcileCid, pendingCount);
     await this.#refreshOrigin(job.source.topicId, settingsCid, settingsSnap);
     if (reconcileCid !== undefined) void this.#reconcileRelay(reconcileCid).catch(() => {});
-    if (wakeTicket) await this.#wakeTicket(wakeTicket);
+    await this.#reconcileWait(job);
     if (acpRelay && this.#d.onAcpMainBrainRelay) {
       await Promise.resolve(this.#d.onAcpMainBrainRelay(acpRelay, BACKGROUND_CONTEXT)).catch(() => {});
     }
@@ -429,20 +413,7 @@ export class HubMediaDelivery {
       if (queuedCount !== undefined) this.#setPending(targetCid, queuedCount);
     }
     await this.#refreshOrigin(job.source.topicId, settingsCid);
-    if (ticket) {
-      await this.#commit(async (tx) => {
-        const cur = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-        if (!cur || isTicketStopped(cur.status) || !isWaitingOnJob(cur, job.id)) return;
-        const ids = job.assets.map((a) => a.id);
-        cur.resumeAttachmentIds = [...new Set([...(cur.resumeAttachmentIds ?? []), ...ids])];
-        detachWaitingJob(
-          cur, job.id,
-          `Media job ${job.id} completed with asset(s): ${ids.join(", ")}. Assets are staged privately (not yet published to the user)—reuse them and submit via kulo_report for coordinator review (use kulo_media_export to write into the project workspace; do not regenerate).`,
-        );
-        await injectEventToolsInTx(tx, cur.workerConversationId, cur.readOnly ? ["kulo_publish_asset"] : ["kulo_media_export", "kulo_publish_asset"]);
-      });
-      await this.#wakeTicket(ticket.id);
-    }
+    if (ticket) await this.#reconcileWait(job);
     await mediaJobs().markDelivered(job.id);
     if (isMainDirect && queuedCount !== undefined) void this.#reconcileRelay(targetCid).catch(() => {});
   }
@@ -565,7 +536,7 @@ export class HubMediaDelivery {
   }
 
   async stageWorkerArtifact(asset: ChatAttachment, src: MediaJobSource, callId: string): Promise<void> {
-    if (!src.ticketId) throw new UiCardError("content_scope_denied", "产物缺少 Worker 任务归属。", 403);
+    if (!src.ticketId) throw new UiCardError("content_scope_denied", "产物缺少任务归属。", 403);
     const settingsCid = parseSettingsTopicConversationId(src.topicId);
     const checkTicket = (t: TicketRecord | undefined, s: Readonly<KuloDurableState> | undefined, sd: Readonly<SettingsAssistantState> | undefined, expect?: TicketRecord) =>
       Boolean(

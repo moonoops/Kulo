@@ -3,7 +3,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import * as P from "@kulo/protocol";
 import { isProtectedAcpPath, nativeAgentEnvironment } from "../packages/env/src/external-agent-drivers.js";

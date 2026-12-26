@@ -49,7 +49,6 @@ import {LarkConnectorService, parseLarkProfileList, type LarkExecResult,
     type LarkExecRunner, type LarkSyncCursorRecord,} from "../packages/hub/src/connectors/lark-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { BackstageBudgetDoc, ensureBackstageBudgetState, settleBackstageReviewTaskInTx } from "../packages/hub/src/backstage-review.js";
-import { reviewRelationship } from "../packages/hub/src/core/hub-confirmations.js";
 import { ProactiveDeliveryDoc, admitProactiveDeliveryInTx, computeProactiveAuthEpoch, publicationRef, resolveDeliveryObligationId } from "../packages/hub/src/proactive-delivery.js";
 import {
   claimProactiveNotificationSend, confirmProactiveCompensationNotified, deliverOrDeferCardAlert,
@@ -2171,6 +2170,27 @@ describe.skipIf(process.platform !== "darwin")("macOS notification center sensor
         fs.rmSync(path.dirname(dbPath),
         { recursive: true, force: true }); db = mkDb(dbPath); },};};
 
+  it("rebases the notification cursor and stream after a device identity or grant changes", async () => {
+    const { sensor, db, batches } = mkSensor("kulo-macos-remap-");
+    const config = { driverId: "macos-notifications" as const, enabled: true, sourceId: "connection-one", mutedApps: [] };
+    sensor.configure(config);
+    await sleep(50);
+    addNotif(db, WX, { title: "A", body: "before remap" });
+    await sensor.scanNow();
+    expect(batches[0]?.streamId).toBe("macos-notifications:local");
+    sensor.setEnvId("machine", { ...config, enabled: false });
+    expect(sensor.status).toMatchObject({ envId: "machine", enabled: false });
+    sensor.handleAck({ ...batches[0]!, status: "accepted" });
+    addNotif(db, WX, { title: "A", body: "while paused" });
+    sensor.configure({ ...config, sourceId: "connection-two" });
+    await sleep(50);
+    addNotif(db, WX, { title: "A", body: "new event" });
+    await sensor.scanNow();
+    expect(batches).toHaveLength(2);
+    expect(batches[1]).toMatchObject({ streamId: "macos-notifications:machine", sourceEpoch: expect.stringMatching(/^connection-two:/),
+      events: [{ body: "new event" }] });
+  });
+
   it("parses bplist00 UTF-16, filters OTP/1Password/muted on WAL, enforces ACK/hubId/gapDetected, and fails closed on bad schema",
     async () => {const blob = mkBplist({ app: WX,
       req: { titl: "研发群", subt: "张三", body: "评审会", thrd: "chat_123" } });
@@ -2231,9 +2251,10 @@ describe.skipIf(process.platform !== "darwin")("macOS notification center sensor
     addNotif(g.db, WX, { title: "新库", body: "重建后第一条" });
     await g.sensor.scanNow();
     mo(g.batches[0], { gapDetected: true, events: [{ body: "重建后第一条" }] });
-    is(mkSensor("kulo-macos-b-",
-      "CREATE TABLE weird (id INTEGER PRIMARY KEY);").sensor.status.permission,
-      "unsupported_schema");});});
+    const bad = mkSensor("kulo-macos-b-", "CREATE TABLE weird (id INTEGER PRIMARY KEY);").sensor;
+    is(bad.status.permission, "unavailable");
+    bad.configure({ driverId: "macos-notifications", enabled: true, mutedApps: [] });
+    is(bad.status.permission, "unsupported_schema");});});
 
 describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial rule survival, and pre-send CAS", () => {
   it("MF-01/13: persists once-rule obligation in trigger tx, converts to deferred when crossing 23:00 before final emit, drains immediately at 0ms when hasDue & nextWakeAt=null, and coalesces concurrent sync()", async () => {
@@ -3479,9 +3500,9 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     const unauthUserEid = await appendUserMsg(designerConv, transferText, "r5-13-transfer-403");
 
     let externalAgentRunCalls = 0;
-    const hermesClient: P.ExternalClientConnection = {
-      id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes Local",
-      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1,
+    const antigravityClient: P.ExternalClientConnection = {
+      id: "antigravity:local", envId: "local", kind: "antigravity", label: "Antigravity Local",
+      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1, verifiedAt: 1,
     };
     const runner13 = reg(new MainBrainAcpRunner({
       harness,
@@ -3496,8 +3517,8 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
         },
       },
       getSettings: () => ({
-        model: { mainBrain: { provider: "acp:hermes", modelId: "custom:qwen4", thinkingLevel: "medium", posture: "isolated_brain" } },
-        externalClients: { [hermesClient.id]: hermesClient },
+        model: { mainBrain: { provider: "acp:antigravity", modelId: "custom:qwen4", thinkingLevel: "medium", posture: "isolated_brain" } },
+        externalClients: { [antigravityClient.id]: antigravityClient },
       }),
       onLiveChange: () => {},
     }));
@@ -4123,9 +4144,9 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
     const eidR6_13 = Number((await rootConv.entries({ order: "descending" }, 1, undefined, BG)).items[0]!.id);
 
     let acpRuns13 = 0;
-    const hermesClientR6: P.ExternalClientConnection = {
-      id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes Local",
-      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1,
+    const antigravityClientR6: P.ExternalClientConnection = {
+      id: "antigravity:local", envId: "local", kind: "antigravity", label: "Antigravity Local",
+      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1, verifiedAt: 1,
     };
     const origCommit = harness.commit.bind(harness);
     let injectTransferCommitErr = true;
@@ -4155,8 +4176,8 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
           },
         },
         getSettings: () => ({
-          model: { mainBrain: { provider: "acp:hermes", modelId: "custom:qwen4", thinkingLevel: "medium", posture: "isolated_brain" } },
-          externalClients: { [hermesClientR6.id]: hermesClientR6 },
+          model: { mainBrain: { provider: "acp:antigravity", modelId: "custom:qwen4", thinkingLevel: "medium", posture: "isolated_brain" } },
+          externalClients: { [antigravityClientR6.id]: antigravityClientR6 },
         }),
         onLiveChange: () => {},
       }));
@@ -4675,8 +4696,8 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
       return res;
     }) as typeof harness.commit);
     try {
-      const hermesClientR7: P.ExternalClientConnection = {
-        id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes", models: [{ id: "m1", name: "M1" }], updatedAt: 1,
+      const antigravityClientR7: P.ExternalClientConnection = {
+        id: "antigravity:local", envId: "local", kind: "antigravity", label: "Antigravity", models: [{ id: "m1", name: "M1" }], updatedAt: 1, verifiedAt: 1,
       };
       const runnerR7 = new MainBrainAcpRunner({
         harness, pollIntervalMs: 10,
@@ -4692,8 +4713,8 @@ describe("Gate 2 R3 quiet-hours atomic obligations, dedupe isolation, partial ru
           },
         },
         getSettings: () => ({
-          model: { mainBrain: { provider: "acp:hermes", modelId: "m1", thinkingLevel: "medium", posture: "isolated_brain" } },
-          externalClients: { [hermesClientR7.id]: hermesClientR7 },
+          model: { mainBrain: { provider: "acp:antigravity", modelId: "m1", thinkingLevel: "medium", posture: "isolated_brain" } },
+          externalClients: { [antigravityClientR7.id]: antigravityClientR7 },
         }),
         onLiveChange: () => {},
       });

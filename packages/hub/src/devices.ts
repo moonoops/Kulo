@@ -15,6 +15,7 @@ export { DeviceConnectionError, normalizedHubUrl, parseDeviceInfo } from "./devi
 export type { DeviceState, StoredDevice } from "./device-cluster-state.js";
 
 const NATIVE = "native-device";
+const OBSERVATION_INTERVAL_MS = 60_000;
 const TOO_MANY = "待接入设备过多，请先取消未使用的接入。";
 const INV_BAD = "device_invitation_invalid";
 const liveMobile = (i: MP.StoredMobileInvitation, now: number) => now < (i.binding?.recoveryExpiresAt ?? i.expiresAt);
@@ -29,9 +30,14 @@ export class DeviceInterconnectionManager {
   readonly #syncs = new Map<string, P.ClusterSyncStatus>();
   #onWrite?: () => void;
   #s: CS.DeviceState;
+  readonly #pendingObservations = new Set<string>();
+  #pendingMetadata = false;
+  #observationTimer?: NodeJS.Timeout;
+  #observationsStopped = false;
   readonly mobilePresence = new MobilePresenceRegistry(
     (id) => this.mobileIdentity(id), () => this.#s.devices.map((d) => d.id), () => Date.now(),
     (id) => this.isPersonalClient(id) ? this.hubId : undefined,
+    (id, closing) => this.#observeMobile(id, closing),
   );
   isPersonalClient(id: string) { return this.isLocalPrincipal(id) || (this.isActivePairedPrincipal(id) && !this.isSshPrincipal(id)); }
 
@@ -288,6 +294,10 @@ export class DeviceInterconnectionManager {
 
   setEnabled(enabled: boolean) {
     if (enabled !== this.enabled) this.#approvalSession = randomUUID();
+    if (!enabled && this.enabled) {
+      this.#cancelObservationTimer();
+      this.#sampleEnvs(this.#e.listEnvs());
+    }
     const s = this.#s;
     s.enabled = enabled;
     if (!enabled) {
@@ -448,6 +458,93 @@ export class DeviceInterconnectionManager {
   recordSsh(record: DeviceSshRecord) { const d = this.#find(record.deviceId); if (!d) H.devErr("SSH 设备配对记录不存在。", 404); d.ssh = record; this.#save(); }
   setError(id: string, msg: string) { const d = this.#find(id); if (d) { d.error = msg; this.#save(); } }
   #observe(envs: P.EnvNodeDescriptor[]) { if (CS.observeDeviceHeartbeats(this.#s, envs)) this.#save(); }
+
+  // Only Hub-observed activity advances history. Disconnects, polls and lease expiry do not.
+  #advanceSeen(d: CS.StoredDevice, at: number | undefined) {
+    const now = Date.now();
+    if (!at || !Number.isSafeInteger(at) || at <= 0 || at > now) return false;
+    if (d.lastSeenAt && Number.isSafeInteger(d.lastSeenAt) && d.lastSeenAt <= now && at <= d.lastSeenAt) return false;
+    d.lastSeenAt = at;
+    this.#pendingObservations.add(d.id);
+    return true;
+  }
+
+  #sampleEnvs(envs: readonly P.EnvNodeDescriptor[]) {
+    let immediate = false, online = false;
+    for (const env of envs) {
+      const d = this.#active(env.id);
+      if (!d) continue;
+      online ||= env.online;
+      const first = d.lastSeenAt === undefined;
+      if (this.#advanceSeen(d, env.lastSeenAt) && first) immediate = true;
+      if (!env.online && this.#pendingObservations.has(d.id)) immediate = true;
+    }
+    return { immediate, online };
+  }
+
+  observeEnvChanges(envs: readonly P.EnvNodeDescriptor[]) {
+    if (!this.enabled || this.#observationsStopped) return;
+    const { immediate, online } = this.#sampleEnvs(envs);
+    const metadata = CS.observeDeviceHeartbeats(this.#s, envs);
+    if (metadata || immediate) this.#writeObservations(metadata);
+    if (online || this.#pendingObservations.size || this.#pendingMetadata) this.#scheduleObservation();
+  }
+
+  #observeMobile(id: string, closing = false) {
+    if (!this.enabled || this.#observationsStopped) return;
+    const d = this.#active(id);
+    if (!d?.mobile) return;
+    const presence = this.mobilePresence.view(id);
+    const first = d.lastSeenAt === undefined;
+    const advanced = this.#advanceSeen(d, presence?.lastSeenAt);
+    // Watches have no Env registration. Persist just the validated hardware/OS fields,
+    // never the route or the companion's own identity and network addresses.
+    const info = presence?.deviceInfo;
+    let metadata = false;
+    if (d.mobile.platform === "watchos" && d.info && info) {
+      const model = info.model?.trim(), release = info.release?.trim();
+      if (model && d.info.model !== model) { d.info.model = model; metadata = true; }
+      if (release && d.info.release !== release) { d.info.release = release; metadata = true; }
+    }
+    if (metadata || (first && advanced) || (closing && this.#pendingObservations.has(id))) this.#writeObservations(metadata);
+    if (this.#pendingObservations.size || this.#pendingMetadata) this.#scheduleObservation();
+  }
+
+  // Env ping/pong updates its descriptor without a change event. Sample only while
+  // connected or when a mobile timestamp needs a checkpoint, even with Settings closed.
+  #scheduleObservation() {
+    if (this.#observationTimer) return;
+    this.#observationTimer = setTimeout(() => {
+      this.#observationTimer = undefined;
+      const { online } = this.#sampleEnvs(this.#e.listEnvs());
+      this.#writeObservations();
+      if (online || this.#pendingObservations.size || this.#pendingMetadata) this.#scheduleObservation();
+    }, OBSERVATION_INTERVAL_MS);
+    this.#observationTimer.unref();
+  }
+
+  #cancelObservationTimer() {
+    clearTimeout(this.#observationTimer);
+    this.#observationTimer = undefined;
+  }
+
+  flushObservations() {
+    if (this.#observationsStopped) return;
+    this.#observationsStopped = true;
+    this.#cancelObservationTimer();
+    if (this.enabled) this.#sampleEnvs(this.#e.listEnvs());
+    this.#writeObservations();
+  }
+
+  #writeObservations(metadata = false) {
+    this.#pendingMetadata ||= metadata;
+    if (!this.#pendingObservations.size && !this.#pendingMetadata) return;
+    // Timestamp-only changes share the next normal standby snapshot. A heartbeat
+    // must not force an entire cluster backup or interrupt a live transport on I/O error.
+    try { this.#save(this.#s, this.#pendingMetadata); }
+    catch (e) { console.error("设备在线记录保存失败", (e as NodeJS.ErrnoException)?.code ?? "unknown"); }
+  }
+
   #regEnv(d: CS.StoredDevice) {
     if (d.mobile?.platform === "watchos") return;
     if (d.id !== this.#s.localNodeId) this.#e.setDeviceCredential(d.id, d.envToken);
@@ -464,5 +561,10 @@ export class DeviceInterconnectionManager {
   }
   #requireMobile() { if (!this.enabled) H.devErr("设备互联已关闭。", 403, "mobile_interconnection_disabled"); }
   #commit(s: CS.DeviceState) { this.#save(s); this.#s = s; }
-  #save(s = this.#s) { writeJsonFileAtomic(this.#file, s, { mode: 0o600, pretty: true }); this.#onWrite?.(); }
+  #save(s = this.#s, notifyStandbys = true) {
+    writeJsonFileAtomic(this.#file, s, { mode: 0o600, pretty: true });
+    this.#pendingObservations.clear();
+    this.#pendingMetadata = false;
+    if (notifyStandbys) this.#onWrite?.();
+  }
 }

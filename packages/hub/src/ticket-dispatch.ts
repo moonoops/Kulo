@@ -44,16 +44,12 @@ export interface TicketCoreDeps {
   delivery: HubDeliveryCoordinator; runtimeGates: HubRuntimeGates;
 }
 
-export const MAX_EVIDENCE_PATHS = 40;
 export const MAX_ORIGIN_TURN_INPUT_ENTRY_IDS = 64;
-const EVIDENCE_TOOLS = new Set(["read", "edit"]);
 const REVIEWABLE = new Set(["ready", "failed", "waiting"]);
-const PRIVATE_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure)(?:[\\/]|$)/i;
 const PROTECTED_WS_SEG = /(?:^|[\\/])(?:\.kulo-state|\.kulo-env|\.secure|\.ssh|\.gnupg|\.aws|\.kube|\.hermes|\.openclaw|\.pi|\.claude|\.codex|\.gemini|\.opencode|\.dsh|Library[\\/]Keychains)(?:[\\/]|$)|^(?:\/(?:etc|System|private\/etc|proc|sys|dev|boot)(?:\/|$))/i;
 const SENSITIVE_READ_SEG = /(?:^|[\\/])(?:\.env(?:\.|$)|credentials\.json$)/i;
 const SENSITIVE_WRITE_SEG = /(?:^|[\\/])(?:\.git(?:[\\/]|$)|\.env(?:\.|$)|credentials\.json$|\.bashrc$|\.zshrc$|\.profile$|\.bash_profile$|\.zprofile$|\.github[\\/]workflows(?:[\\/]|$))/i;
 const EPHEMERAL_TABLE_RE = /(?:^|\/)table\/[A-Za-z0-9_-]+(?:-[a-z0-9-]{1,28})?$/i;
-const POSIX_SYS = new Set(["etc", "usr", "bin", "sbin", "lib", "lib64", "proc", "sys", "dev", "boot", "var", "root", "tmp", "private", "System", "Library"]);
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -162,9 +158,9 @@ export async function assertTicketProjectAuthorized(
 ) {
   if (!t.projectId) return undefined;
   const proj = await projects.get(t.projectId, ctx);
-  if (!matchesTicketProjectBinding(proj, t)) failProject(409, "project_binding_changed", opts?.bindingMsg ?? "项目位置已改变，请创建新任务。");
+  if (!matchesTicketProjectBinding(proj, t)) failProject(409, "project_binding_changed", opts?.bindingMsg ?? "工作目录已改变，请创建新任务。");
   if (opts?.checkRevision && t.projectRevision !== undefined && proj.revision !== t.projectRevision) {
-    failProject(409, "project_revision_changed", `项目基线版本已变更（原版本 ${t.projectRevision}，当前版本 ${proj.revision}），为避免盲目覆写请先核对差异或创建新任务。`, { projectId: proj.id });
+    failProject(409, "project_revision_changed", `工作目录的基线版本已变更（原版本 ${t.projectRevision}，当前版本 ${proj.revision}），为避免盲目覆写请先核对差异或创建新任务。`, { projectId: proj.id });
   }
   if (env.getEnvDescriptor(t.envId)?.online) await projects.ensureAuthorized(proj.id, ctx);
   return proj;
@@ -271,7 +267,7 @@ export async function requeueTicketRunInTx(
   const prev = t.runEpoch, next = prev + 1;
   if (t.projectId) {
     const projects = await tx.doc(KuloProjectsDoc);
-    if (projects.checkpointRestores?.[t.projectId]) failProject(409, "checkpoint_busy", "请等待项目恢复完成。");
+    if (projects.checkpointRestores?.[t.projectId]) failProject(409, "checkpoint_busy", "请等待工作目录恢复完成。");
     t.workspaceEpoch = projects.projects[t.projectId]?.workspaceEpoch ?? 0;
   }
   delete t.checkpointParentRequestId;
@@ -411,26 +407,6 @@ export function bindWorkspaceDirToProject(
   };
 }
 
-export function assertModelWorkspaceDirAllowed(
-  rawDir: string,
-  envRootDir: string,
-  opts: { isReadOnly?: boolean; canonicalize?: (dir: string) => string } = {},
-): void {
-  const { api, resolved } = validateWorkspaceDirSyntax(rawDir);
-  if (!envRootDir?.trim()) {
-    failProject(403, "workspace_dir_unauthorized", "工作目录不在已授权项目或目标设备工作区根目录内，请先授权为项目或使用已授权项目目录。");
-  }
-  const norm = (d: string) => {
-    const r = api.resolve(d);
-    if (!opts.canonicalize) return r;
-    try { return api.resolve(opts.canonicalize(r)); } catch { return r; }
-  };
-  const cand = norm(resolved), root = norm(envRootDir);
-  if (!isInsideDir(api, root, cand) || (!opts.isReadOnly && cand === root)) {
-    failProject(403, "workspace_dir_unauthorized", "工作目录不在已授权项目或目标设备工作区根目录内，请先授权为项目或使用已授权项目目录。");
-  }
-}
-
 const ALLOW_ONCE_FALLBACK_RE = /^(?:allow[_-]?once|approve[_-]?once|once|allow)$/i;
 const UNSAFE_CHOICE_RE = /always|forever|session|global|reject|deny|cancel/i;
 
@@ -521,43 +497,6 @@ export function evaluateInScopeWorkerPermission(
   return allowId;
 }
 
-export function collectCoordinatorEvidencePaths(
-  entries: readonly EntryRecord[], opts: { redact?: (t: string) => string; limit?: number } = {},
-) {
-  const limit = Math.max(0, Math.min(opts.limit ?? MAX_EVIDENCE_PATHS, MAX_EVIDENCE_PATHS));
-  const seen = new Set<string>(), paths: string[] = [];
-  for (const entry of entries) {
-    if (paths.length >= limit || !AssistantEntry.is(entry)) continue;
-    const msg = entry.model?.[0];
-    if (msg?.role !== "assistant") continue;
-    for (const b of msg.content) {
-      if (b.type !== "toolCall" || !EVIDENCE_TOOLS.has(b.name)) continue;
-      const raw = (b.arguments as { path?: unknown } | undefined)?.path;
-      const c = typeof raw === "string" ? raw.trim().replace(/^@/, "") : "";
-      if (!c || c.length > 1_024 || !(c.startsWith("/") || isWinPath(c)) || /[\u0000-\u001f]/.test(c) || PRIVATE_SEG.test(c)) {
-        continue;
-      }
-      const safe = opts.redact ? opts.redact(c) : c;
-      if (safe !== c || seen.has(safe)) continue;
-      seen.add(safe);
-      paths.push(safe);
-      if (paths.length >= limit) break;
-    }
-  }
-  return paths;
-}
-
-export function formatEvidenceManifest(paths: readonly string[]) {
-  if (!paths.length) return "";
-  let line = "Coordinator already inspected these paths on this Env (paths only; re-read only what you need): ";
-  for (const [i, entry] of paths.entries()) {
-    const next = `${i ? ", " : ""}${entry}`;
-    if (line.length + next.length > 2_000) return `${line}, …`;
-    line += next;
-  }
-  return line;
-}
-
 export function extractAbsolutePaths(text: string, api: typeof path.posix | typeof path.win32 = path.posix) {
   const found: string[] = [];
   const re = api === path.win32
@@ -569,41 +508,6 @@ export function extractAbsolutePaths(text: string, api: typeof path.posix | type
     if (found.length >= 64) break;
   }
   return found;
-}
-
-export function isDedicatedRemoteRoot(i: { isLocal: boolean; rootDir: string | undefined }) {
-  if (i.isLocal || !i.rootDir?.trim()) return false;
-  const api = pathApiFor(i.rootDir);
-  const parts = api.resolve(i.rootDir).split(/[\\/]+/).filter(Boolean);
-  if (api === path.win32) {
-    const rest = parts.slice(1).map((p) => p.toLowerCase());
-    return rest.length > 0 && rest[0] !== "windows" && !(rest[0] === "users" && rest.length <= 2);
-  }
-  return parts.length > 0 && !POSIX_SYS.has(parts[0]!) && !((parts[0] === "home" || parts[0] === "Users") && parts.length <= 2);
-}
-
-export function inferDispatchWorkspace(i: {
-  envRootDir: string; isReadOnly: boolean; texts: readonly (string | undefined)[];
-  coordinatorReadPaths?: readonly string[]; isRemoteDedicatedRoot?: boolean;
-}): { kind: "inferred" | "env_root_readonly"; dir: string } | { kind: "default" } {
-  if (!i.isReadOnly || !i.envRootDir?.trim()) return { kind: "default" };
-  const api = pathApiFor(i.envRootDir), root = api.resolve(i.envRootDir);
-  const refs = [
-    ...i.texts.flatMap((t) => (t ? extractAbsolutePaths(t, api) : [])),
-    ...(i.coordinatorReadPaths ?? []).filter((c) => api.isAbsolute(c) && !/[\\/]$/.test(c)),
-  ].slice(0, 64);
-  const dirs = refs.map((c) => (/[\\/]$/.test(c) ? api.resolve(c) : api.dirname(api.resolve(c)))).filter((c) => isInsideDir(api, root, c));
-  if (dirs.length) {
-    const eq = (a: string, b: string) => (api === path.win32 ? a.toLowerCase() === b.toLowerCase() : a === b);
-    const prefix = dirs.map((d) => api.resolve(d).split(api.sep)).reduce((acc, parts) => {
-      let k = 0;
-      while (k < acc.length && k < parts.length && eq(parts[k]!, acc[k]!)) k++;
-      return acc.slice(0, k);
-    });
-    const common = prefix.join(api.sep) || api.sep;
-    if (isInsideDir(api, root, common)) return { kind: "inferred", dir: common };
-  }
-  return i.isRemoteDedicatedRoot ? { kind: "env_root_readonly", dir: root } : { kind: "default" };
 }
 
 export interface ModelOriginTurn { conversationId: number; inputEntryIds: readonly number[]; }
@@ -690,8 +594,6 @@ export function bindTicketUpload(uploads: KuloUploadStore, saved: P.ChatAttachme
   }
 }
 
-export const stripExternalDispatchPolicy = (roles: Readonly<Record<string, P.RolePreset>>, _android: boolean) => roles;
-
 export function checkDispatchAdmission(i: {
   state: Readonly<S.KuloDurableState> | undefined; paused: boolean; params: Readonly<DispatchTicketInput>;
   originConversationId: number; dispatchSource: DispatchSourceContext; activeRoles: Readonly<Record<string, P.RolePreset>>;
@@ -702,7 +604,7 @@ export function checkDispatchAdmission(i: {
   const exId = i.state && Object.hasOwn(i.state.commandIndex, p.commandId) ? i.state.commandIndex[p.commandId] : undefined;
   const prior = exId ? i.state?.tickets[exId] : undefined;
   if (!prior) {
-    if (i.paused) throw new Error("新任务派发当前已暂停，请先在「角色与运行 -> 运行设置」中恢复处理。");
+    if (i.paused) throw new Error("新任务派发当前已暂停，请前往「设置 → 通用」恢复接收新任务。");
     if (!nonEmpty(p.commandId) || BAD_KEYS.has(p.commandId)) failProject(400, "invalid_command_id", "派单标识无效。");
     return undefined;
   }
@@ -770,7 +672,7 @@ export function resolveDispatchDomain(i: {
     failProject(400, "invalid_android_targets", "任务手机范围无效。");
   }
   if (executionDomain === "android" && (nonEmpty(p.projectId) || nonEmpty(p.workspaceDir))) {
-    failProject(400, "android_workspace_denied", "纯手机任务不使用电脑项目或工作目录。");
+    failProject(400, "android_workspace_denied", "纯手机任务不使用电脑上的工作目录。");
   }
   return {
     fixedTargetId, fixedTarget, proposedEnv, namedEnvResolution, namedEnv, namedAgent,
@@ -794,7 +696,7 @@ export function resolveDispatchAgentAndEnv(i: {
   const isPhoneEnv = (id: string | undefined) => Boolean(id && getEnv(id)?.executionKind === "native-device");
 
   if (proj && d.namedEnvResolution?.source === "current" && d.namedEnv !== proj.deviceId) {
-    failProject(409, "project_binding_conflict", "消息中指定的设备与项目所属设备不同，请核对实际目标。");
+    failProject(409, "project_binding_conflict", "消息中指定的设备与工作目录所在设备不同，请核对实际目标。");
   }
   if (!proj && i.modelDispatch && !rec && d.fixedTargetId && d.fixedTarget?.executionKind !== "native-device") {
     const locked = `当前会话已锁定执行设备「${d.fixedTarget?.name ?? d.fixedTargetId}」(${d.fixedTargetId})`;
@@ -832,7 +734,7 @@ export function resolveDispatchAgentAndEnv(i: {
     failProject(400, "agent_device_conflict", `指定的 Agent「${roleId}」已绑定其他执行设备，请明确选择同设备的 Agent。`);
   }
   if (proj && externalBinding && !isHubRemote && proj.deviceId !== externalBinding.envId) {
-    failProject(400, "agent_project_conflict", "外部智能体必须使用其绑定电脑上的授权项目。");
+    failProject(400, "agent_project_conflict", "外部智能体必须使用其绑定电脑上已授权的目录。");
   }
 
   let targetEnvId: string, envBinding: P.TicketEnvBinding, waitForSource: boolean;

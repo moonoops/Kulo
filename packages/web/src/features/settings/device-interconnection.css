@@ -1,54 +1,129 @@
 @reference "../../kulo.css";
 
-.kulo-device-grid {
+/* A map and inspector need more space than a single settings form. */
+.kulo-settings-board[data-settings-module="machines"] .kulo-settings-page { max-width: 1080px; }
+.kulo-workbench[data-layout="settings"]:has(.kulo-settings-board[data-settings-module="machines"]) .kulo-workbench-header { max-width: 1144px; }
+.kulo-device-topology {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
-  gap: var(--kulo-space-4);
-  min-width: 0;
-}
-
-.kulo-device-card-identity {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--kulo-control-gap);
-  min-width: 0;
-}
-
-.kulo-device-card-name {
-  display: -webkit-box;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--kulo-text-body);
-  font-weight: 600;
-  line-height: var(--kulo-leading-body);
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-
-.kulo-device-specs {
-  display: grid;
-  grid-template-columns: 1.1fr 1.1fr 0.65fr;
+  grid-template-columns: minmax(0, 1fr) minmax(278px, 32.5%);
+  align-items: start;
   gap: var(--kulo-space-3);
-  margin: 0;
+  min-width: 0;
 }
-
-.kulo-device-specs dt {
-  margin-bottom: var(--kulo-space-1);
-  color: var(--muted);
+.kulo-device-topology[data-single="true"] { grid-template-columns: minmax(0, 1fr); }
+.kulo-topology-plot, .kulo-topology-inspector {
+  border-radius: var(--kulo-list-radius);
+  border: 1px solid var(--kulo-list-edge);
+  min-width: 0;
+}
+.kulo-topology-plot {
+  --plot-bg: color-mix(in oklab, var(--surface) 82%, var(--background));
+  --link: color-mix(in oklab, var(--foreground) 60%, var(--surface));
+  --highlight: color-mix(in oklab, var(--accent) 62%, var(--foreground));
+  --edge-width: clamp(124px, 13cqi, 158px);
+  --row-gap: clamp(20px, 2.2cqi, 32px);
+  --joint: 20px;
+  display: grid;
+  position: relative;
+  align-items: center;
+  padding: var(--kulo-space-4);
+  background: var(--plot-bg);
+  align-self: stretch;
+}
+.kulo-topology-plot[data-tree="true"] {
+  grid-template-columns: minmax(0, 0.94fr) minmax(0, 1fr);
+  column-gap: var(--edge-width);
+  min-height: 390px;
+  padding-block: var(--kulo-space-6);
+}
+.kulo-topology-plot[data-tree="false"] { display: flex; flex-direction: column; gap: var(--kulo-space-3); justify-content: center; }
+.kulo-topology-plot[data-tree="false"] > * { width: 100%; }
+.kulo-topology-plot[data-tree="false"] .kulo-topology-edge { display: none; }
+.kulo-topology-host, .kulo-topology-branch { position: relative; min-width: 0; }
+.kulo-topology-branches { display: flex; min-width: 0; flex-direction: column; gap: var(--row-gap); }
+.kulo-topology-branch { display: grid; grid-template-columns: minmax(0, 1fr); }
+.kulo-topology-plot > .kulo-topology-branches > .kulo-topology-branch > .kulo-topology-node { grid-area: 1 / 1; }
+.kulo-topology-branch > .kulo-topology-branches { grid-row: 2; }
+.kulo-topology-branch .kulo-topology-branch > .kulo-topology-branches { grid-row: 3; }
+.kulo-topology-plot > .kulo-topology-branches > .kulo-topology-branch > .kulo-topology-edge {
+  position: relative;
+  grid-column: 1;
+  justify-self: start;
+  inset-inline-start: calc(-1 * var(--edge-width) + var(--joint));
+  width: calc(var(--edge-width) - var(--joint));
+  grid-row: 1;
+  align-self: center;
+}
+.kulo-topology-edge {
+  display: flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  color: color-mix(in oklab, var(--foreground) 78%, var(--surface));
   font-size: var(--kulo-text-caption);
   line-height: var(--kulo-leading-caption);
 }
-
-.kulo-device-specs dd {
-  margin: 0;
-  font-size: var(--kulo-text-body);
-  line-height: var(--kulo-leading-body);
-  overflow-wrap: anywhere;
+.kulo-topology-edge > span { position: relative; z-index: 1; padding-inline: 5px; background: var(--plot-bg); text-align: center; }
+.kulo-topology-branch[data-active="true"] > .kulo-topology-edge { color: var(--highlight); }
+.kulo-topology-branch .kulo-topology-branches { gap: 0; }
+.kulo-topology-branch .kulo-topology-branches .kulo-topology-edge { min-height: 42px; }
+.kulo-topology-branch .kulo-topology-branches:has(> :nth-child(2)) { padding-inline-start: var(--kulo-space-4); }
+.kulo-topology-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: var(--link); stroke-width: 1.25; }
+.kulo-topology-lines [data-active="true"] { stroke: var(--highlight); stroke-width: 1.75; }
+.kulo-topology-lines [data-connected="false"] { stroke-dasharray: 4 4; }
+.kulo-topology-node {
+  display: grid;
+  position: relative;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--kulo-space-2);
+  padding: 11px var(--kulo-space-3);
+  min-width: 0;
+  background: var(--kulo-list-background);
+  border: 1px solid var(--kulo-control-edge);
+  border-radius: var(--kulo-list-radius);
 }
-
+.kulo-topology-node[data-selected="true"] {
+  border-color: var(--highlight);
+  box-shadow: inset 0 0 0 1px var(--highlight);
+  background: color-mix(in oklab, var(--highlight) 6%, var(--kulo-list-background));
+}
+.kulo-topology-node[data-state="offline"] > :is(.mc-icon, div) { color: var(--muted); }
+.kulo-topology-node:has([data-focus-visible="true"]) { outline: 2px solid var(--focus); outline-offset: 3px; }
+.kulo-topology-select { --kulo-button-height: 100%; position: absolute; inset: 0; width: 100%; }
+.kulo-node-name { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
+.kulo-node-meta, .kulo-node-status { display: flex; align-items: center; gap: 5px; }
+.kulo-node-meta {
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: var(--kulo-text-caption);
+  line-height: var(--kulo-leading-caption);
+  margin-top: 2px;
+}
+.kulo-node-status { white-space: nowrap; }
+.kulo-node-status[data-status="online"] { color: var(--foreground); }
+.kulo-node-status[data-status="pending"] .kulo-device-presence-dot { background: var(--warning); }
+.kulo-topology-inspector {
+  display: flex;
+  flex-direction: column;
+  padding: var(--kulo-space-4);
+  background: var(--kulo-list-background);
+  gap: var(--kulo-space-3);
+  min-height: min(100%, 550px);
+  position: sticky;
+  top: var(--kulo-space-3);
+}
+.kulo-device-detail-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--kulo-space-2); }
+.kulo-device-detail-head h3 { overflow-wrap: anywhere; margin-bottom: var(--kulo-space-1); }
+.kulo-device-last, .kulo-device-hops { display: flex; flex-direction: column; gap: var(--kulo-space-1); border-top: 1px solid var(--separator); padding-top: var(--kulo-space-3); }
+.kulo-device-specs > div { display: flex; min-width: 0; justify-content: space-between; gap: var(--kulo-space-3); align-items: center; min-height: 36px; padding-block: var(--kulo-space-1); border-top: 1px solid var(--separator); }
+.kulo-device-specs dt { flex: none; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); }
+.kulo-device-specs dd { min-width: 0; overflow-wrap: anywhere; text-align: end; }
+.kulo-device-hops li { display: flex; position: relative; gap: var(--kulo-space-3); align-items: center; padding-block: var(--kulo-space-2); overflow-wrap: anywhere; }
+.kulo-device-hops li:not(:last-child)::after { content: ""; position: absolute; inset-inline-start: 10px; top: calc(50% + 12px); bottom: -6px; border-inline-start: 1px solid var(--muted); }
+.kulo-device-topology[data-single="true"] .kulo-topology-inspector { position: static; min-height: 0; }
+.kulo-device-topology[data-single="true"] .kulo-device-specs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: var(--kulo-space-8); }
+.kulo-device-topology[data-single="true"] .kulo-device-last { flex-direction: row; align-items: center; justify-content: space-between; }
 .kulo-device-address-scroll {
   @apply scrollbar;
   min-height: 0;
@@ -56,13 +131,40 @@
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-
-@container kulo-settings (max-width: 639px) {
-  .kulo-device-grid { grid-template-columns: minmax(0, 1fr); }
+@container kulo-settings (min-width: 980px) {
+  .kulo-topology-plot { --joint: 24px; padding: var(--kulo-space-6); }
+  .kulo-topology-node { grid-template-columns: auto minmax(0,1fr) auto; gap: var(--kulo-space-3); padding-inline: var(--kulo-space-4); }
+  .kulo-topology-node > div { display: contents; }
+  .kulo-topology-node .kulo-node-meta { display: contents; }
+  .kulo-topology-node { row-gap: 2px; }
+  .kulo-topology-node > .mc-icon { grid-area: 1 / 1 / 4; }
+  .kulo-node-name { grid-area: 1 / 2; }
+  .kulo-node-meta > .truncate { grid-area: 2 / 2; }
+  .kulo-node-meta .kulo-node-status { grid-area: 1 / 3 / 4; }
+  .kulo-topology-node > div > div:last-child:not(.kulo-node-meta) { grid-area: 3 / 2; }
+  .kulo-topology-node > .mc-icon { width: 32px; height: 32px; }
+  .kulo-topology-inspector { padding: 20px; }
+  .kulo-device-detail-head { gap: var(--kulo-space-3); }
+  .kulo-device-last > :last-child { font-size: var(--kulo-text-heading); line-height: var(--kulo-leading-heading); }
+  .kulo-device-specs dt, .kulo-topology-edge, .kulo-node-status { font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); }
 }
-
-@container kulo-settings (max-width: 360px) {
-  .kulo-device-card-identity:not([data-device-kind="watchos"]) { grid-template-columns: minmax(0, 1fr) auto; }
-  .kulo-device-card-identity:not([data-device-kind="watchos"]) .kulo-device-icon { display: none; }
-  .kulo-device-specs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--kulo-form-gap); }
+@container kulo-settings (max-width: 830px) {
+  .kulo-device-topology { grid-template-columns: minmax(0, 1fr); }
+  .kulo-topology-inspector { position: static; min-height: 0; }
+  .kulo-topology-plot[data-tree="true"] { min-height: 0; }
+  .kulo-device-specs { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); column-gap: var(--kulo-space-6); }
+}
+@container kulo-settings (max-width: 580px) {
+  .kulo-topology-plot[data-tree="true"] { grid-template-columns: minmax(0,1fr); row-gap: var(--kulo-space-4); padding: var(--kulo-space-3); }
+  .kulo-topology-plot { --edge-width: 116px; --row-gap: var(--kulo-space-3); }
+  .kulo-topology-plot[data-tree="true"] > .kulo-topology-branches { padding-inline-start: var(--edge-width); }
+  .kulo-device-topology .kulo-device-specs, .kulo-device-topology[data-single="true"] .kulo-device-specs { display: block; }
+}
+@container kulo-settings (max-width: 365px) {
+  .kulo-topology-plot { --edge-width: 94px; --joint: 10px; }
+  .kulo-topology-node { padding: var(--kulo-space-2); }
+  .kulo-node-meta { flex-wrap: wrap; row-gap: 0; }
+  .kulo-topology-edge > span { padding-inline: 2px; }
+  .kulo-device-specs > div { flex-wrap: wrap; row-gap: 0; }
+  .kulo-device-specs dd { margin-inline-start: auto; }
 }

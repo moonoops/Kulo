@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { KuloSettingsView, TopicSummary, WorkspaceAgent } from "@kulo/protocol";
+import { isKuloMainBrainProvider, type KuloSettingsView, type TopicAssistantChange, type TopicSummary, type WorkspaceAgent } from "@kulo/protocol";
 import { collaborationApi } from "../../collaboration-api";
 import { translate as t } from "../../kulo-i18n";
 import type { FirstChatSetup } from "../chat/first-chat-ai";
@@ -10,23 +10,33 @@ import { useWorkspaceEfforts } from "./use-workspace-efforts";
 import { disabledDirect, followedModel, specialistClients, specialistRole } from "./workspace-agents";
 
 const TopicEditor = lazy(() => import("../topics/topic-editor").then(m => ({ default: m.TopicEditor })));
+const LegacyTopicModel = lazy(() => import("../topics/legacy-topic-model").then(m => ({ default: m.LegacyTopicModel })));
 const AgentEditor = lazy(() => import("../settings/agent-editor").then(m => ({ default: m.AgentEditor })));
 
-type Editor = { kind: "agent" | "topic"; id?: string; parentId?: string };
+type Editor = { kind: "agent" | "topic"; id?: string; parentId?: string } | { kind: "model"; topic: TopicSummary };
 type Props = Pick<SidebarSharedProps, "topics" | "activeTopicId" | "connected" | "projects" | "envs" | "onProjectsChange" | "onTopicsChange"> & {
+  changeAssistant: (id: string, change: TopicAssistantChange) => Promise<void>;
   scope?: string;
   settingsMode?: boolean;
   settings: KuloSettingsView | null;
   onSettingsUpdated: (settings: KuloSettingsView) => void;
   openTopic: (id: string) => void;
+  onShowIdentity?: () => void;
 };
 
 export function workspaceComposerSetup(
-  topic: TopicSummary | undefined, workspace: Pick<CollaborationContextValue, "agents" | "editAgent">, firstChat?: FirstChatSetup,
+  topic: TopicSummary | undefined, workspace: Pick<CollaborationContextValue, "agents" | "editAgent" | "editLegacyModel">, firstChat?: FirstChatSetup,
   settings?: KuloSettingsView | null, openModels?: () => void,
 ) {
-  if (topic?.assistant?.defaultModel || topic?.assistant?.mainBrain || disabledDirect(topic, workspace.agents)) return {};
   const scope = topic?.collaboration;
+  const root = topic?.id === "root";
+  const solo = scope && scope.kind !== "direct" && scope.members.length === 1 && scope.members[0] === "kulo";
+  const binding = root ? workspace.agents.find(a => a.id === "kulo")?.assistant ?? topic.assistant ?? settings?.blocks.model.value
+    : !scope ? topic?.assistant : solo ? scope.legacyAssistant : undefined;
+  if (topic && !topic.archived && binding?.mainBrain && !isKuloMainBrainProvider(binding.mainBrain.provider)) {
+    return { onConfigure: root ? () => workspace.editAgent("kulo") : () => workspace.editLegacyModel?.(topic) };
+  }
+  if (topic?.assistant?.defaultModel || topic?.assistant?.mainBrain || disabledDirect(topic, workspace.agents)) return {};
   if (!scope || topic.id === "root") return { firstChat };
   const members = workspace.agents.filter(a => a.enabled !== false && scope.members.includes(a.id));
   if (scope.legacyAssistant || members.some(a => a.assistant)) return {};
@@ -90,12 +100,15 @@ export function useWorkspaceCollaboration(p: Props) {
     agents, efforts, error, loading: p.connected && loading, available: agents.length > 0,
     reload, openTopic: id => openTopic.current(id), editAgent: id => setEditor({ kind: "agent", id }),
     editTopic: (id, parentId) => setEditor({ kind: "topic", id, parentId }),
+    editLegacyModel: topic => setEditor({ kind: "model", topic }),
   }), [agents, efforts, error, p.connected, loading, reload]);
   const onClose = () => setEditor(undefined);
   const dialogs = editor && <Suspense fallback={null}>
-    {editor.kind === "agent" ?
+    {editor.kind === "model" ?
+      <LegacyTopicModel topic={editor.topic} settings={p.settings} envs={p.envs} connected={p.connected} onClose={onClose}
+        onSettingsUpdated={p.onSettingsUpdated} onChangeAssistant={p.changeAssistant} /> : editor.kind === "agent" ?
       <AgentEditor key={editor.id ?? "new"} id={editor.id} settings={p.settings} topics={p.topics} onCreated={p.settingsMode ? undefined : p.openTopic} envs={p.envs} connected={p.connected}
-        onSettingsUpdated={p.onSettingsUpdated} onClose={onClose} /> :
+        onSettingsUpdated={p.onSettingsUpdated} onShowIdentity={p.onShowIdentity} onClose={onClose} /> :
       <TopicEditor key={editor.id ?? "new"} id={editor.id} parentId={editor.parentId} topics={p.topics} projects={p.projects} envs={p.envs}
         connected={p.connected} activeTopicId={p.activeTopicId} settings={p.settings}
         onProjectsChange={p.onProjectsChange} onTopicsChange={p.onTopicsChange} onClose={onClose} />}

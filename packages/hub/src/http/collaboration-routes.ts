@@ -30,7 +30,7 @@ const routes = createHubRouter([
 const mobileRoutes = createHubRouter([
   ["GET", base + "/members", async c => {
     const agents = await c.hub.collaboration.listAgents();
-    return agents.filter(a => a.enabled !== false).map(({ id, name, avatar }) => ({ id, name, avatar }));
+    return agents.filter(a => a.enabled !== false).map(({ id, name, avatar, systemRole }) => ({ id, name, avatar, systemRole }));
   }],
   ["POST", base + "/topics", c => c.hub.collaboration.saveTopic(c.body, c.authority.principalId, undefined, "mobile"), {
     keys: ["id", "revision", "title", "members", "parentId", "done"], maxBytes: 16 * 1024,

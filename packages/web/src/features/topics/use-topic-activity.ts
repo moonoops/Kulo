@@ -5,7 +5,7 @@ import type { HubConnection } from "../shell/use-workbench-state";
 import { taskIsRecovering } from "../tasks/task-model";
 import { topicMessageTime, visibleTopicRead } from "./topic-read-cursors";
 
-export type TopicActivityState = { running: boolean; queued: boolean; unread: boolean };
+export type TopicActivityState = Readonly<{ running: boolean; queued: boolean; unread: boolean }>;
 export type SeenTopicActivity = {
   assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean;
   proactiveSeq?: number; readAt?: number; unreadAt?: number;
@@ -28,13 +28,32 @@ export function raf(fn: () => void) {
   const id = requestAnimationFrame(fn);
   return () => { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id); };
 }
-export function groupBy<T>(items: readonly T[], keyOf: (item: T) => string | undefined) {
-  const m = new Map<string, T[]>();
-  for (const x of items) {
-    const k = keyOf(x);
-    if (k) (m.get(k) ?? m.set(k, []).get(k)!).push(x);
+// Three flags give eight immutable row values. Unchanged rows keep their identity across renders.
+const activityRows = Array.from({ length: 8 }, (_, flags) => Object.freeze({
+  running: !!(flags & 4), queued: !!(flags & 2), unread: !!(flags & 1),
+}));
+
+export function indexTopicTasks(tickets: ActivityInput["tickets"]) {
+  const byTopic = new Map<string, { list: P.TicketCardView[]; tasks: Record<string, string>; running: boolean; queued: boolean }>();
+  for (const tk of tickets) {
+    const id = tk.originTopicId ?? "root";
+    let group = byTopic.get(id);
+    if (!group) {
+      group = { list: [], tasks: Object.create(null), running: false, queued: false };
+      byTopic.set(id, group);
+    }
+    group.list.push(tk);
+    group.tasks[tk.id] = tkTok(tk);
+    group.running ||= isRunningTask(tk);
+    group.queued ||= tk.status === "queued";
   }
-  return m;
+  return { tickets, byTopic };
+}
+
+function sameTasks(a: SeenTopicActivity["tasks"], b: SeenTopicActivity["tasks"]) {
+  if (a === b) return true;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => a[k] === b[k]);
 }
 export function readStorage(key: string): unknown {
   try { return JSON.parse(localStorage.getItem(key) ?? "null"); } catch { return null; }
@@ -71,16 +90,20 @@ export function parseSeenTopicActivities(value: string | null): SeenTopicActivit
     ));
   } catch { return {}; }
 }
-export function reconcileTopicActivity({ topics, tickets, topicActivities: acts, topicReadAt, seen, readableTopicId: readId }: ActivityInput & { seen: SeenTopicActivities; readableTopicId?: string }) {
+export function reconcileTopicActivity(
+  { topics, tickets, topicActivities: acts, topicReadAt, seen, readableTopicId: readId }: ActivityInput & { seen: SeenTopicActivities; readableTopicId?: string },
+  index?: ReturnType<typeof indexTopicTasks>,
+) {
   if (!topics.length) return { seen, states: {} as Record<string, TopicActivityState> };
-  const byTp = groupBy(tickets, (tk) => tk.originTopicId ?? "root");
+  const { byTopic } = index?.tickets === tickets ? index : indexTopicTasks(tickets);
   const next: SeenTopicActivities = {};
   const states: Record<string, TopicActivityState> = {};
   for (const tp of topics) {
-    if (tp.deletedAt) continue;
+    if (tp.deletedAt != null) continue;
     const act = acts[tp.id];
-    const list = byTp.get(tp.id) ?? [];
-    const tasks = Object.fromEntries(list.map((tk) => [tk.id, tkTok(tk)]));
+    const group = byTopic.get(tp.id);
+    const list = group?.list ?? [];
+    const tasks = group?.tasks ?? {};
     const prev = seen[tp.id];
     const asst = act ? (act.lastAssistantMessageId ?? 0) : (prev?.assistant ?? null);
     const setl = act && !act.busy ? asst : (prev?.settled ?? (act ? asst : null));
@@ -97,22 +120,37 @@ export function reconcileTopicActivity({ topics, tickets, topicActivities: acts,
     const unread = read ? false : newerReply || (prev
       ? !!(prev.unread || (act && prev.assistant !== null && asst !== null && asst > prev.assistant)
         || (act && !act.busy && prev.settled !== null && setl !== null && setl > prev.settled)
-        || list.some((tk) => (prev.tasks[tk.id] !== undefined ? prev.tasks[tk.id] !== tasks[tk.id] : !!(tk.latestReport || PROG.has(tk.status))))
+        || list.some((tk) => (Object.hasOwn(prev.tasks, tk.id) ? prev.tasks[tk.id] !== tasks[tk.id] : !!(tk.latestReport || PROG.has(tk.status))))
         || (pro !== undefined && pro > (prev.proactiveSeq ?? 0)))
       : pro !== undefined);
     const b = read ? undefined : prev;
-    const tracked = b ? { ...b.tasks } : tasks;
-    if (b) for (const tk of list) if (!(tk.id in tracked) && !tk.latestReport && INFLIGHT.has(tk.status)) tracked[tk.id] = tasks[tk.id]!;
+    let tracked = b?.tasks ?? tasks;
+    if (b) for (const tk of list) {
+      if (Object.hasOwn(tracked, tk.id) || tk.latestReport || !INFLIGHT.has(tk.status)) continue;
+      if (tracked === b.tasks) tracked = { ...tracked };
+      Object.defineProperty(tracked, tk.id, { value: tasks[tk.id]!, enumerable: true, writable: true, configurable: true });
+    }
     const pSeq = b?.proactiveSeq ?? (pro !== undefined ? (b || unread ? 0 : pro) : undefined);
     const acknowledged = covered ? readAt : prev?.readAt;
-    next[tp.id] = {
-      assistant: b?.assistant ?? asst, settled: covered ? asst : b?.settled ?? setl, tasks: tracked, unread,
-      ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}), ...(acknowledged ? { readAt: acknowledged } : {}),
-      ...(unread && topicReadAt && (tp.lastMessageAt || act?.lastAssistantMessageAt || prev?.unreadAt) ? { unreadAt: messageAt } : {}),
-    };
-    states[tp.id] = { running: !!(act?.busy || list.some(isRunningTask)), queued: !!(act?.queuedCount || list.some((tk) => tk.status === "queued")), unread };
+    const assistant = b?.assistant ?? asst, settled = covered ? asst : b?.settled ?? setl;
+    const unreadAt = unread && topicReadAt && (tp.lastMessageAt || act?.lastAssistantMessageAt || prev?.unreadAt) ? messageAt : undefined;
+    if (prev && prev.assistant === assistant && prev.settled === settled && prev.unread === unread && prev.proactiveSeq === pSeq
+      && prev.readAt === acknowledged && prev.unreadAt === unreadAt && sameTasks(prev.tasks, tracked)) {
+      next[tp.id] = prev;
+    } else {
+      next[tp.id] = {
+        assistant, settled, tasks: b ? tracked : { ...tracked }, unread,
+        ...(pSeq !== undefined ? { proactiveSeq: pSeq } : {}), ...(acknowledged !== undefined ? { readAt: acknowledged } : {}),
+        ...(unreadAt !== undefined ? { unreadAt } : {}),
+      };
+    }
+    const flags = (act?.busy || group?.running ? 4 : 0) | (act?.queuedCount || group?.queued ? 2 : 0) | (unread ? 1 : 0);
+    states[tp.id] = activityRows[flags]!;
   }
-  return { seen: next, states };
+  // Compare the final records, not the number of rows received. Repeated IDs must settle, too.
+  const ids = Object.keys(seen);
+  const unchanged = ids.length === Object.keys(next).length && ids.every(id => next[id] === seen[id]);
+  return { seen: unchanged ? seen : next, states };
 }
 export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSummary[], activeTopicId: string, viewingConversation: boolean) {
   const { tickets, topicActivities, topicReadAt, topicReadHubId, messages, sendWs } = hub;
@@ -128,12 +166,13 @@ export function useTopicActivity(hub: HubConnection, topics: readonly P.TopicSum
     [visible, topics, activeTopicId, activity, messages]);
   const latest = displayed && displayed.readAt >= (seen[activeTopicId]?.unreadAt ?? 0) ? displayed : undefined;
   const readableTopicId = topicReadAt ? latest?.topicId : visible ? activeTopicId : undefined;
+  const taskIndex = useMemo(() => indexTopicTasks(tickets), [tickets]);
   const res = useMemo(
-    () => reconcileTopicActivity({ topics, tickets, topicActivities, topicReadAt, seen, readableTopicId }),
-    [topics, tickets, topicActivities, topicReadAt, seen, readableTopicId],
+    () => reconcileTopicActivity({ topics, tickets, topicActivities, topicReadAt, seen, readableTopicId }, taskIndex),
+    [topics, tickets, topicActivities, topicReadAt, seen, readableTopicId, taskIndex],
   );
   useEffect(() => {
-    if (res.seen === seen || JSON.stringify(res.seen) === JSON.stringify(seen)) return;
+    if (res.seen === seen) return;
     setSaved({ key, seen: res.seen });
     writeStorage(key, res.seen);
   }, [res.seen, seen, key]);

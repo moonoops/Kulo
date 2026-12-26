@@ -18,14 +18,15 @@ components you redistribute.
 
 | Component | Version | Upstream | License / terms |
 | --- | --- | --- | --- |
-| `@earendil-works/pi-ai`, `pi-durable`, `pi-env`, `pi-mcp`, `pi-schema`, `chord` | 1.10.0 each | [Pi](https://github.com/earendil-works/pi) | MIT; [retained notice](licenses/pi-LICENSE) |
+| `@earendil-works/pi-ai`, `pi-durable`, `pi-env`, `pi-mcp`, `pi-schema`, `pi-codemode`, `chord` | 1.12.0 each | [Pi](https://github.com/earendil-works/pi) | MIT; [retained notice](licenses/pi-LICENSE) |
 | `@json-render/core`, `@json-render/react` | 0.24.0 each | [json-render](https://github.com/vercel-labs/json-render) | Apache-2.0 |
 | `@heroui/react`, `@heroui/styles` | 3.2.9 each | [HeroUI](https://github.com/heroui-inc/heroui) | Apache-2.0 |
+| Tabler Icons (selected device paths) | 3.62.0 | [Tabler](https://github.com/tabler/tabler-icons) | [MIT](licenses/tabler-icons-LICENSE) |
 | `react`, `react-dom` | 19.3.1 each | [React](https://github.com/react/react) | MIT |
-| `skills` | 1.11.0 | [Vercel Skills](https://github.com/vercel-labs/skills) | MIT; includes its own `ThirdPartyNoticeText.txt` |
+| `skills` | 1.12.2 | [Vercel Skills](https://github.com/vercel-labs/skills) | MIT; includes its own `ThirdPartyNoticeText.txt` |
 | `agent-browser` | 0.45.1 | [agent-browser](https://github.com/vercel-labs/agent-browser) | Apache-2.0 |
 | `agent-desktop` | 1.4.1 | [agent-desktop](https://github.com/vercel-labs/agent-desktop) | Apache-2.0 |
-| `@anthropic-ai/claude-agent-sdk` | 0.3.353 | [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-typescript) | Anthropic terms; [retained notice](licenses/claude-agent-sdk-0.3.353-LICENSE.md) |
+| `@anthropic-ai/claude-agent-sdk` | 0.3.358 | [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-typescript) | Anthropic terms; [retained notice](licenses/claude-agent-sdk-0.3.358-LICENSE.md) |
 | `ffmpeg-static` | 5.3.0 | [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static) | GPL-3.0-or-later for the npm package; downloaded FFmpeg binaries have their own applicable licenses |
 | `sherpa-onnx-node` | 2.0.4 | [sherpa-onnx](https://github.com/csukuangfj/sherpa-onnx) | Apache-2.0; models and native dependencies have separate notices |
 
@@ -45,7 +46,7 @@ applicable to the included TypeBox material.
 | `https-proxy-agent` | 9.1.0 | [Proxy Agents](https://github.com/TooTallNate/proxy-agents) | MIT |
 | `linkedom` | 0.18.15 | [LinkeDOM](https://github.com/WebReflection/linkedom) | ISC |
 | `pi-web-access` | 0.49.0 | [pi-web-access](https://github.com/nicobailon/pi-web-access) | MIT |
-| `pnpm` | 11.29.1 | [pnpm](https://github.com/pnpm/pnpm) | MIT |
+| `pnpm` | 12.31.0 | [pnpm](https://github.com/pnpm/pnpm) | MIT |
 | `undici` | 8.14.1 | [Undici](https://github.com/nodejs/undici) | MIT |
 | `ws` | 8.23.4 | [ws](https://github.com/websockets/ws) | MIT |
 | `yaml` | 2.9.1 | [YAML](https://github.com/eemeli/yaml) | ISC |
@@ -58,10 +59,10 @@ applicable to the included TypeBox material.
 | `pdfjs-dist` | 6.5.438 | [PDF.js](https://github.com/mozilla/pdf.js) | Apache-2.0 |
 | `qrcode.react` | 4.2.0 | [qrcode.react](https://github.com/zpao/qrcode.react) | ISC |
 | `react-markdown` | 10.1.0 | [react-markdown](https://github.com/remarkjs/react-markdown) | MIT |
-| `remark-cjk-friendly` | 2.3.5 | [markdown-cjk-friendly](https://github.com/tats-u/markdown-cjk-friendly) | MIT |
-| `remark-cjk-friendly-gfm-strikethrough` | 2.3.4 | [markdown-cjk-friendly](https://github.com/tats-u/markdown-cjk-friendly) | MIT |
+| `remark-cjk-friendly` | 2.3.6 | [markdown-cjk-friendly](https://github.com/tats-u/markdown-cjk-friendly) | MIT |
+| `remark-cjk-friendly-gfm-strikethrough` | 2.3.5 | [markdown-cjk-friendly](https://github.com/tats-u/markdown-cjk-friendly) | MIT |
 | `remark-gfm` | 4.0.1 | [remark-gfm](https://github.com/remarkjs/remark-gfm) | MIT |
-| `shiki` | 4.6.1 | [Shiki](https://github.com/shikijs/shiki) | MIT |
+| `shiki` | 4.8.2 | [Shiki](https://github.com/shikijs/shiki) | MIT |
 
 ## Bundled skill documentation
 
@@ -78,8 +79,8 @@ copied skill documents.
 
 ## Claude Agent SDK and external agents
 
-The Env package depends on `@anthropic-ai/claude-agent-sdk` **0.3.353**. Its
-[license notice](licenses/claude-agent-sdk-0.3.353-LICENSE.md) reserves Anthropic's
+The Env package depends on `@anthropic-ai/claude-agent-sdk` **0.3.358**. Its
+[license notice](licenses/claude-agent-sdk-0.3.358-LICENSE.md) reserves Anthropic's
 rights and refers to [Anthropic's legal agreements](https://code.claude.com/docs/en/legal-and-compliance).
 It is not licensed by Kulo under AGPL, MIT, or Apache-2.0. Its use and any
 redistribution remain subject to the applicable Anthropic terms.
@@ -115,6 +116,10 @@ and tokenizer. Those model terms apply independently of the engine's license.
 
 ## Desktop runtimes
 
+- **llama.cpp b13718** provides the local embedding and reranking server.
+  The [runtime manifest](packages/hub/native/llama-manifest.json) pins each
+  [upstream build](https://github.com/ggml-org/llama.cpp/releases/tag/b13718).
+  Keep its MIT license and the notices for the packaged libraries.
 - **Electron 45.8.2**: [Electron](https://github.com/electron/electron) is MIT
   licensed and includes Chromium and other components with their own notices.
   Keep the license and third-party notices supplied with the exact Electron

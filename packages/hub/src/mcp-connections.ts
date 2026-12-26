@@ -256,7 +256,7 @@ export class McpConnectionPool {
       });
     }
     if (this.#options.transportFactory) return { transport: await this.#options.transportFactory({ record, secrets, openGetStream, authProvider }), authProvider };
-    check(!record.mcpDisabled, 409, "connection_mcp_disabled", "此 MCP 连接当前已禁用，请先在授权凭据中启用。");
+    check(!record.mcpDisabled, 409, "connection_mcp_disabled", "此 MCP 连接当前已禁用，请在「连接与凭据」中重新配置。");
     if (record.mcpTransport === "http") {
       check(record.url, 400, "connection_mcp_invalid_config", "缺少远程 MCP 服务地址。");
       const allowPrivateNetwork = trusted || isNonPublicMcpUrl(record.url);

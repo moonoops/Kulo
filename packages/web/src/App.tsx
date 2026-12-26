@@ -82,7 +82,6 @@ function AppShell() {
   const sizeClass = useSyncExternalStore<WindowSizeClass>(subWinSize, getWinSize, () => "expanded");
   const [collapsed, setCollapsed] = useState(() => ({ left: readStoredPref("kulo:left-collapsed", false), right: readStoredPref("kulo:right-collapsed", false) }));
   const [sheet, setSheet] = useState<"left" | "right" | undefined>();
-  const [searchQuery, setSearchQuery] = useState("");
   const [settingsMode, setSettingsMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pid, setPid] = useState<string | undefined>();
@@ -120,7 +119,7 @@ function AppShell() {
   const s = conv.submissionSlice;
   const ml = conv.msgListProps;
   const proj = useTicketProjection(
-    hub, { ...sh, projectedTicketId: pid, projectedTicketRef: pidRef, setCollapsed, chatScrollRef, returnChatScrollRef: retScrollRef, composerRef },
+    hub, { ...sh, projectedTicketId: pid, projectedTicketRef: pidRef, chatScrollRef, returnChatScrollRef: retScrollRef, composerRef },
     { activeTopicId: s.activeTopicId, mainChatTitle: conv.mainTitle, draftKey: s.currentConversationDraftKey, topics: s.topics, pendingSubs: ml.pendingSubmissions, selectTopic: s.selectTopic },
     ws.runGuarded,
   );
@@ -149,8 +148,8 @@ function AppShell() {
     else setCollapsed((c) => ({ ...c, left: false }));
   };
 
-  const workspace = useWorkspaceCollaboration({ connected, settingsMode, scope: deliveryScope, topics: s.topics, activeTopicId: s.activeTopicId, envs, projects,
-    settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic });
+  const workspace = useWorkspaceCollaboration({ changeAssistant: conv.changeAssistant, connected, settingsMode, scope: deliveryScope, topics: s.topics, activeTopicId: s.activeTopicId, envs, projects,
+    settings, onSettingsUpdated: ws.acceptSettings, onTopicsChange: hub.setTopics, onProjectsChange: hub.setProjects, openTopic: conv.openTopic, onShowIdentity: () => ws.selectPage("assistantProfile") });
   const sub = useChatSubmission({ ...s, workspaceAgents: workspace.value.agents, onEdit: conv.composerProps.onDraftTextChange, projectedTicketId: pid, projectedTicketRef: pidRef, ticketById: proj.ticketById, inspectedTicket: hub.inspectedTicket, closeProjection: proj.close, clientId: ws.clientId });
   const rail = useHistoryRail(deliveryScope, !settingsMode && !pid && !activePersonalBotId, rightExpanded, () => togglePanel("right"));
   const [historyWidth, setHistoryWidth] = useState(410);
@@ -327,7 +326,7 @@ function AppShell() {
 
   return (
     <VoiceProvider connected={connected} clientId={ws.clientId} incoming={hub.voiceSnapshot} agentName={agentName}
-      ui={{ topicId: s.activeTopicId, projectId: s.activeTopic?.projectId, settings: settingsMode ? ws.page : undefined, model: modelId, client: providerId, task: pid ? { topicId: proj.card?.originTopicId, status: proj.card?.status } : undefined }}>
+      ui={{ topicId: s.activeTopicId, settings: settingsMode ? ws.page : undefined, model: modelId, client: providerId, task: pid ? { topicId: proj.card?.originTopicId, status: proj.card?.status } : undefined }}>
       <CollaborationContext.Provider value={workspace.value}><div className="mc-app">
         <WorkbenchShell
           settingsMode={settingsMode} sizeClass={sizeClass} leftCollapsed={collapsed.left}
@@ -361,20 +360,17 @@ function AppShell() {
           rightControl={<Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={settingsMode ? rightLbl : t("提醒与任务", "Reminders and tasks")} aria-expanded={rightExpanded && !rail.history} onPress={rail.toggleTasks}><KuloIcon name={settingsMode ? "panel-right" : "bell"} size={20} /></Button>}
           leftContent={(
             <TopicsSidebar
-              agentName={agentName} connected={connected} terminalEntries={hub.terminalEntries} agentLive={hub.live}
+              agentName={agentName} connected={connected} deliveryScope={deliveryScope} terminalEntries={hub.terminalEntries} agentLive={hub.live}
               onAgentClick={() => { setActivePersonalBotId(null); conv.openTopic(s.topics.find((i) => i.master)?.id ?? "root"); }}
               personalBots={personalBots.enabledBots} activePersonalBotId={activePersonalBot?.accountId ?? null}
               onSelectPersonalBot={openPersonalBot} onUpdatePersonalBot={personalBots.updateBot}
               settingsMode={settingsMode} settingsModule={ws.module} settingsPage={ws.page} onSelectSettingsPage={ws.selectPage} onSelectSettingsModule={ws.selectModule}
               onEnterSettings={ws.enter} onExitSettings={ws.exit} topics={s.topics} projects={projects}
-              onProjectsChange={hub.setProjects} onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId}
-              activeProjectId={s.activeTopic?.projectId ?? undefined} projectedTicketId={pid} projectNavigation={proj.projectNav}
-              onProjectNavigationHandled={proj.clearProjectNav} tickets={tickets} topicActivity={topicActivity} envs={envs}
-              settings={settings} showProcess={hub.showProcess} onShowProcessChange={hub.setShowProcess}
-              onSettingsUpdated={ws.acceptSettings} onCreateTopic={(projectId) => { setActivePersonalBotId(null); return conv.createTopic(projectId); }}
+              onTopicsChange={hub.setTopics} activeTopicId={s.activeTopicId} projectedTicketId={pid}
+              tickets={tickets} topicActivity={topicActivity} envs={envs} settings={settings} onSettingsUpdated={ws.acceptSettings}
               onSelectTopic={(id) => { setActivePersonalBotId(null); conv.openTopic(id); }}
-              onPatchTopic={conv.patchTopic} currentTopic={s.activeTopic} onChangeAssistant={conv.changeAssistant} onDeleteTopic={conv.deleteTopic} searchFocusRequest={0}
-              onSearchConversations={openAllSearch} searchQuery={searchQuery} onSearchQueryChange={setSearchQuery} messagesCount={conv.messages.length}
+              onPatchTopic={conv.patchTopic} onDeleteTopic={conv.deleteTopic}
+              onSearchConversations={openAllSearch}
             />
           )}
           centerContent={centerNode}

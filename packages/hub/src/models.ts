@@ -21,6 +21,21 @@ const THINKING_PREFIX = "kulo-thinking:";
 const thinkingModelRef = (modelId: string, wire: string) =>
   THINKING_PREFIX + Buffer.from(JSON.stringify([modelId, wire])).toString("base64url");
 
+// Durable looks up compaction overrides by the agent's stored model reference.
+// The public catalog only lists physical models, while a custom thinking choice
+// stores an alias that resolves to that same model at generation time.
+export function* modelsForCompaction(models: Models, config: P.ModelGatewayConfig) {
+  const connections = PC.listConfiguredProviderConnections(config);
+  const configured = new Map(connections.map(c => [c.providerId, new Map(c.models.map(m => [m.id, m]))]));
+  for (const model of models.getModels()) {
+    yield model;
+    if (!model.reasoning) continue;
+    const entry = configured.get(model.provider)?.get(model.id);
+    const wires = entry?.thinkingEnabled === false ? ["off"] : entry?.thinkingLevels?.map(level => level.value);
+    if (wires?.length) for (const wire of new Set(wires)) yield { ...model, id: thinkingModelRef(model.id, wire) };
+  }
+}
+
 export function withThinkingLevelModels(models: Models): Models {
   return new Proxy(models, {
     get(target, prop) {

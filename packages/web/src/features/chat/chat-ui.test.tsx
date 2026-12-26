@@ -115,7 +115,7 @@ describe("KuloComposer voice call and device join actions", () => {
       [{ tx: "下条", bsy: true, ...A }, ["下条</textarea>"], [CALL], [["停止生成", [CTRL], [DIS]], ["发送", [PRI], [DIS]]]],
       [{ att: [up] }, [], [CALL], [["发送", [DIS], []]]],
       [{ av: false }, [], [CALL], [["发送", [DIS], []]]],
-      [{ nm: true }, ["连接模型"], [CALL, SEND], []],
+      [{ nm: true }, ["选择 AI", "kulo-composer-configure"], [CALL, SEND, "连接模型"], []],
       [{ wt: false }, [], [CALL], []],
       [{ cfg: false }, [], [], [["设置语音通话", [], [DIS]]]],
       [{ ...A, con: false, ld: true }, [], [], [[RET, [], [DIS]], ["语音输入", [DIS], []]]],
@@ -175,7 +175,7 @@ describe("KuloComposer voice call and device join actions", () => {
     );
     eq([sw(HUB), sw(), sw({}, local), sw({}, vw({ hubId: "changed" })), sw(HU)], [false, true, false, true, false]);
     const [pHtml, cHtml] = [comp("preview"), comp("conflict")];
-    has(pHtml, ["工作室（studio.example.test）", 'data-composer-action="join"'], [tok, "curl -fsSL", "连接模型", "停止任务并接入"]);
+    has(pHtml, ["工作室（studio.example.test）", 'data-composer-action="join"'], [tok, "curl -fsSL", "选择 AI", "停止任务并接入"]);
     has(buttonTag(pHtml, "接入主 Kulo"), [], ["disabled"]);
     has(cHtml, ["停止任务并接入", ">取消<"]);
     has(buttonTag(cHtml, "接入主 Kulo"), ["disabled"]);

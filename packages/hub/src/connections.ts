@@ -1,10 +1,8 @@
-import fs from "node:fs";
-import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { McpTransport } from "@earendil-works/pi-mcp";
 import {
   redactDeviceInvitationText, redactSensitiveText,
-  type ConnectionAccessRequest, type ConnectionDescribeRequest, type ConnectionPrepareRequest,
+  type ConnectionAccessUpdate, type ConnectionAccessRequest, type ConnectionDescribeRequest, type ConnectionPrepareRequest,
   type ConnectionRecordView, type ConnectionSaveRequest, type ConnectionSecrets, type ConnectionSetupInput,
   type ConnectionTestResult, type ConnectionUseOperation, type ConnectionUseResult,
   type ConnectionWorkspaceSnapshot, type ExecutionTrustMode,
@@ -12,7 +10,7 @@ import {
 import { AbortTracker, cloneDoc, errCode, raiseHttp, sha256, vals } from "./capability-helpers.js";
 import { COMPOSIO_PRESET_ID, createComposioSession } from "./composio-bridge.js";
 import {
-  LocalConnectionApplications, getConnectionApplication, probeAppForSave, probeApplicationViews,
+  LocalConnectionApplications, getConnectionApplication, matchesAppIdentity, probeAppForSave, probeApplicationViews,
   type ApplicationProbeCacheEntry, type ConnectionApplicationBackend,
 } from "./connection-applications.js";
 import {
@@ -20,16 +18,18 @@ import {
   type ConnectionExecutionBackend, type ConnectionHostScan,
 } from "./connection-execution.js";
 import {
-  ConnectionAccessBook, MAX_CONNECTION_RECORDS, binding, buildChatSaveRequests, buildConnectionView,
+  ConnectionAccessBook, MAX_CONNECTION_RECORDS, accessFields, binding, buildChatSaveRequests, buildConnectionView,
   buildPreparedInput, buildSavedConnection, checkPreSaveConstraints, credentialKey, formatChatSaveReceipt,
-  identifier, isAppInputError, isInfoCard, isLocalBoundMcp, isMcpHttpOAuth, loadConnectionsDocument,
+  identifier, isAppInputError, isInfoCard, isLocalBoundMcp, isMcpHttpOAuth,
   outwardActionLabel, parseChatIngress, prepareSaveDraft, rememberVaultEntry, resolveSaveSecrets,
   textField, textHasSecret, validateCancelInput, validateDescribeInput, validateSubmitInput,
   validateUsePreflight, vaultSecretValues, normalizeFields, type ConnectionDocument, type StoredConnection,
 } from "./connection-fields.js";
+import { loadConnectionsDocument, persistConnectionsDocument } from "./connection-storage.js";
+import { deviceBinding, deviceRecord, type DeviceConnectionHost, type VerifiedDeviceInput } from "./device-connection-record.js";
 import { LocalConnectionVault, hasRequiredStartupSecrets } from "./connection-vault.js";
 import { KuloHttpError } from "./core/errors.js";
-import { SerialQueue, writeJsonFileAtomic } from "./core/json-store.js";
+import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { McpConnectionPool, type McpDiscoverySnapshot, type McpTransportFactoryContext } from "./mcp-connections.js";
 import { closeMcpHttpAgents } from "./mcp-fetch.js";
@@ -57,7 +57,6 @@ const mcpPatch = (d: McpDiscoverySnapshot, verified = false) =>
 /** Public records contain descriptions and opaque references; only the vault contains authentication material. */
 export class KuloConnections {
   readonly #stateDir: string;
-  readonly #file: string;
   readonly #vault: ConnectionVault;
   readonly #executor: ConnectionExecutionBackend;
   readonly #applications: ConnectionApplicationBackend;
@@ -87,6 +86,7 @@ export class KuloConnections {
   #getBlockedEnv: () => Iterable<string> = () => [];
   #initialized = false;
   #closed = false;
+  #deviceHost?: DeviceConnectionHost;
 
   constructor(options: {
     stateDir: string; vault?: ConnectionVault; executor?: ConnectionExecutionBackend; applications?: ConnectionApplicationBackend;
@@ -95,7 +95,6 @@ export class KuloConnections {
     mcpIdleMs?: number; getExecutionTrustMode?: () => ExecutionTrustMode; getBlockedEnvNames?: () => Iterable<string>;
   }) {
     this.#stateDir = options.stateDir;
-    this.#file = path.join(options.stateDir, "connections.json");
     if (options.getExecutionTrustMode) this.#getTrustMode = options.getExecutionTrustMode;
     if (options.getBlockedEnvNames) this.#getBlockedEnv = options.getBlockedEnvNames;
     this.#vault = options.vault ?? new LocalConnectionVault({ stateDir: options.stateDir });
@@ -108,7 +107,7 @@ export class KuloConnections {
     this.#onChanged = options.onChanged;
     this.#mcpLocks = new McpOAuthRefreshLockManager(options.stateDir);
     this.#mcpBaseFetch = options.mcpBaseFetch;
-    this.#doc = loadConnectionsDocument(this.#file, this.#stateDir);
+    this.#doc = loadConnectionsDocument(this.#stateDir);
     this.#access.load(this.#doc.requests);
     const sharedMcp = {
       vault: this.#vault, locks: this.#mcpLocks, redact: (t: string) => this.redact(t),
@@ -141,12 +140,61 @@ export class KuloConnections {
   }
 
   getConnectionRecord = (id: string): ConnectionRecordView | undefined => (this.#doc.connections[id] ? this.#view(this.#doc.connections[id]!) : undefined);
+  listConnectionRecords = () => vals(this.#doc.connections).map((r) => this.#view(r));
+  listConnectionRequests = () => this.#access.snapshotRequests();
+  #deviceRecord = (r: StoredConnection) => r.deviceId === "local" && this.#clusterHost?.legacyLocalNodeId
+    ? { ...r, deviceId: this.#clusterHost.legacyLocalNodeId } : r;
+  listDeviceConnections = () => vals(this.#doc.connections).filter((r) => r.kind === "connector").map(r => deviceBinding(this.#deviceRecord(r)));
+  setDeviceHost = (host: DeviceConnectionHost): void => void (this.#deviceHost = host);
+  registerDevice = (input: VerifiedDeviceInput): Promise<ConnectionRecordView> => this.#runAndNotify(async () => {
+    this.#assertOpen();
+    const record = deviceRecord({ ...input, ...accessFields(input) });
+    check(!["messages", "mail"].includes(input.driverId) || !this.listConnectionRecords().some(r => r.deviceId === input.deviceId && r.appId === input.driverId),
+      "此设备的应用已连接。", "connection_application_exists", 409);
+    check(![record.deviceName, record.profile, record.accountLabel, record.remark].some(v => v && textHasSecret(v, this.#knownList)), "连接信息不能包含凭据。");
+    check(Object.keys(this.#doc.connections).length < MAX_CONNECTION_RECORDS, "连接数量已达上限。");
+    check(!this.listDeviceConnections().some(other => other.driverId === input.driverId && other.deviceId === input.deviceId &&
+      (other.profile === input.profile || other.accountFingerprint === input.accountFingerprint)), "此设备的账号已连接。", "connection_application_exists", 409);
+    this.#persistRecord(record.id, record);
+    return this.#view(record);
+  });
+  setDeviceStatus = (id: string, expectedRevision: number, deviceStatus?: ConnectionRecordView["deviceStatus"]) =>
+    this.#runAndNotify(async () => {
+      const rec = this.#record(id);
+      check(rec.kind === "connector" && rec.revision === expectedRevision, MSG_TEST_CONFLICT, "connection_conflict", 409);
+      if (rec.deviceStatus === deviceStatus) return;
+      if (deviceStatus) this.#revokeConnection(id);
+      this.#persistRecord(id, { ...rec, deviceStatus, updatedAt: Date.now() });
+    });
+  updateAccess = (id: string, patch: ConnectionAccessUpdate): Promise<ConnectionRecordView> => this.#runAndNotify(async () => {
+    this.#assertOpen();
+    const rec = this.#record(id);
+    check(patch?.expectedRevision === rec.revision, MSG_TEST_CONFLICT, "connection_conflict", 409);
+    check(!isInfoCard(rec) && (patch.remark !== undefined || patch.allAgentsAvailable !== undefined), "请检查共享设置或备注。");
+    const { remark, allAgentsAvailable } = accessFields(patch, rec);
+    check(!remark || !textHasSecret(remark, this.#knownList), "备注不能包含凭据。");
+    if ((rec.allAgentsAvailable ?? false) === allAgentsAvailable && rec.remark === remark) return this.#view(rec);
+    const updated = { ...rec, remark, allAgentsAvailable, revision: rec.revision + 1, updatedAt: Date.now() };
+    this.#updating.add(id);
+    try {
+      this.#revokeConnection(id);
+      if (rec.kind === "mcp") await this.#teardownMcp(id);
+      this.#persistRecord(id, updated);
+      return this.#view(updated);
+    } finally { this.#updating.delete(id); }
+  });
   listSshConnectionRecords = (): ConnectionRecordView[] => vals(this.#doc.connections).filter((r) => r.kind === "ssh").map((r) => this.#view(r));
   getPendingInput = (id: string): ConnectionSetupInput | undefined => (this.#doc.inputs[id] ? cloneDoc(this.#doc.inputs[id]!) : undefined);
   setOnPersist = (hook: (() => void) | undefined): void => void (this.#onPersist = hook);
   setSshInUseGuard = (guard: ((id: string) => void) | undefined): void => void (this.#sshInUseGuard = guard);
   setOnSshChangedHook = (hook: ((e: DeviceSshConnectionEvent) => void) | undefined): void => void (this.#onSshChanged = hook);
-  setClusterHostContext = (ctx: { localNodeId: string; legacyLocalNodeId?: string } | undefined): void => void (this.#clusterHost = ctx);
+  setClusterHostContext(ctx: { localNodeId: string; legacyLocalNodeId?: string } | undefined): void {
+    const old = this.#clusterHost;
+    this.#clusterHost = ctx;
+    if (old?.localNodeId === ctx?.localNodeId && old?.legacyLocalNodeId === ctx?.legacyLocalNodeId) return;
+    this.#tracker.abortAll();
+    this.#deviceHost?.clusterChanged();
+  }
   setExecutionTrustModeProvider(getMode: () => ExecutionTrustMode, getBlocked?: () => Iterable<string>): void {
     this.#getTrustMode = getMode;
     if (getBlocked) this.#getBlockedEnv = getBlocked;
@@ -181,13 +229,12 @@ export class KuloConnections {
   });
   #trackAbort = <T>(tid: string, cid: string, fn: (sig: AbortSignal) => Promise<T>, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> =>
     this.#tracker.run({ ticketId: tid, connectionId: cid }, fn, opts);
-  #persist(next: ConnectionDocument): void {
-    check(!fs.existsSync(this.#file) || !fs.lstatSync(this.#file).isSymbolicLink(), "连接记录路径无效。", "connection_storage_corrupt", 500);
-    writeJsonFileAtomic(this.#file, next, { pretty: true, fsync: false });
+  #persist(next: ConnectionDocument, changed?: StoredConnection): void {
+    persistConnectionsDocument(this.#stateDir, next, changed?.kind === "connector");
     this.#doc = next;
     this.#onPersist?.();
   }
-  #persistRecord = (id: string, record: StoredConnection): void => this.#persist({ ...this.#doc, connections: { ...this.#doc.connections, [id]: record } });
+  #persistRecord = (id: string, record: StoredConnection): void => this.#persist({ ...this.#doc, connections: { ...this.#doc.connections, [id]: record } }, record);
   #persistRequests = (): void => this.#persist({ ...this.#doc, requests: this.#access.toRecord() });
   #assertOpen(): void {
     check(!this.#closed, "连接服务已关闭。", "connection_manager_closed", 503);
@@ -198,12 +245,23 @@ export class KuloConnections {
     return rec;
   }
   #assertNotPausedLocalMcp(record: StoredConnection): void {
+    if (record.kind === "app" && (record.appId === "mail" || record.appId === "messages")) {
+      check(!this.#pausedOwner(record), "本机应用已绑定原设备。", "connection_host_changed_paused", 409);
+    }
     if (!isLocalBoundMcp(record)) return;
     const ctx = this.#clusterHost, owner = record.boundNodeId ?? ctx?.legacyLocalNodeId;
     check(!(ctx && ctx.localNodeId !== "local" && owner && owner !== ctx.localNodeId), "该本地 MCP 服务绑定在原主机，当前运行于备用主机故已自动暂停。", "connection_host_changed_paused", 409);
   }
-  #view = (record: StoredConnection): ConnectionRecordView =>
-    buildConnectionView(record, this.#stateDir, { redact: (t) => this.redact(t), readableInfo: this.#readableInfo, mcpOAuthAuthorized: this.#mcpOAuthAuthorized });
+  #pausedOwner(record: StoredConnection) {
+    const ctx = this.#clusterHost, owner = record.boundNodeId ?? ctx?.legacyLocalNodeId;
+    const local = isLocalBoundMcp(record) || (record.kind === "app" && (record.appId === "mail" || record.appId === "messages"));
+    return local && ctx && ctx.localNodeId !== "local" && owner && owner !== ctx.localNodeId ? owner : undefined;
+  }
+  #view = (record: StoredConnection): ConnectionRecordView => {
+    record = this.#deviceRecord(record);
+    const view = buildConnectionView(record, this.#stateDir, { redact: (t) => this.redact(t), readableInfo: this.#readableInfo, mcpOAuthAuthorized: this.#mcpOAuthAuthorized });
+    return this.#deviceHost?.decorate(record, view, this.#pausedOwner(record)) ?? view;
+  };
   #remember = (fields: Record<string, string>, actualOnly = false): void => this.rememberSecrets(vaultSecretValues(fields, actualOnly));
   rememberSecrets(values: readonly string[]): void {
     const before = this.#known.size;
@@ -359,7 +417,7 @@ export class KuloConnections {
     options.signal?.throwIfAborted();
     const prev = request.id ? this.#record(request.id) : undefined, { draft, supplied } = prepareSaveDraft(request, prev, Boolean(options.allowComposioDirect));
     const oldBinding = prev ? binding(prev) : undefined, stored = prev?.credentialRef ? await this.#vault.get(prev.credentialRef) : undefined;
-    check(!stored || stored.__binding === oldBinding, "凭据与连接地址不匹配，请重新填写。", "connection_credential_mismatch", 409);
+    check(!stored || (stored.__binding === oldBinding && (!stored.__appInstance || stored.__appInstance === prev?.id)), "凭据与连接地址不匹配，请重新填写。", "connection_credential_mismatch", 409);
     const priorReadable = Boolean(prev && isInfoCard(prev) && stored?.__informationReadable === "1");
     const valueChanged = Object.entries(supplied).some(([k, v]) => (v || undefined) !== (stored?.[k] || undefined));
     if (stored) this.#remember(stored, priorReadable);
@@ -371,8 +429,10 @@ export class KuloConnections {
       trustedInformation: options.trustedInformation, humanInformation: options.humanInformation,
       getKnownList: () => this.#knownList, remember: (f) => this.#remember(f),
     });
+    let accountFingerprint: string | undefined;
     if (fields.kind === "app") {
-      const u = await probeAppForSave(fields.appId, secrets, this.#applications, options.signal ?? AbortSignal.timeout(30_000), options.requestPermission === true, () => {
+      if (prev) this.#assertNotPausedLocalMcp(prev);
+      const observed = await probeAppForSave(fields.appId, secrets, this.#applications, options.signal ?? AbortSignal.timeout(30_000), options.requestPermission === true, () => {
         this.#assertOpen();
         options.signal?.throwIfAborted();
       }, (raw) => {
@@ -380,8 +440,20 @@ export class KuloConnections {
         check(!clean || !textHasSecret(clean, this.#knownList), "应用账号信息无效。", "connection_application_identity_invalid", 409);
         return clean;
       });
-      if (u !== undefined) fields.username = u;
+      const u = observed.username;
+      accountFingerprint = observed.accountFingerprint;
+      if (prev) check(matchesAppIdentity(prev, observed), "应用账号已变化，请单独添加新账号。", "connection_application_identity_changed", 409);
+      fields.username = u;
+      check(!vals(this.#doc.connections).some(other => other.kind === "app" && other.appId === fields.appId && other.id !== id &&
+        (getConnectionApplication(fields.appId).authentication === "macos" || (accountFingerprint && other.accountFingerprint
+          ? accountFingerprint === other.accountFingerprint : !u || !other.username || other.username.toLowerCase() === u.toLowerCase()))),
+        "此应用账号已连接。", "connection_application_exists", 409);
+      if (getConnectionApplication(fields.appId).authentication === "macos") {
+        const host = this.#clusterHost?.localNodeId ?? "local";
+        check(!this.listDeviceConnections().some(r => r.deviceId === host && r.driverId === fields.appId), "此设备的应用已连接。", "connection_application_exists", 409);
+      }
     }
+    if (prev && (!sameId || valueChanged || prev.username !== fields.username)) fields.allAgentsAvailable = request.allAgentsAvailable === true;
     const ref = `connection:${id}`, dropOAuth = Boolean(prev?.kind === "mcp" && (!sameId || !isMcpHttpOAuth(fields)));
     let prevOAuth: Record<string, string> | undefined, vaultChanged = false, committed = false;
     options.signal?.throwIfAborted();
@@ -392,7 +464,7 @@ export class KuloConnections {
       if (dropOAuth) prevOAuth = await this.#dropOAuthVault(id, true);
       if (secretFields.length) {
         vaultChanged = true;
-        await this.#vault.set(ref, { ...secrets, __binding: newBinding, ...(infoReadable ? { __informationReadable: "1" } : {}) });
+        await this.#vault.set(ref, { ...secrets, __binding: newBinding, ...(fields.kind === "app" ? { __appInstance: id } : {}), ...(infoReadable ? { __informationReadable: "1" } : {}) });
       } else if (prev?.credentialRef) {
         vaultChanged = true;
         await this.#vault.delete(prev.credentialRef);
@@ -403,6 +475,7 @@ export class KuloConnections {
         id, fields, secrets, secretFields, ref, prev, sameId, valueChanged, source,
         mcpOAuthAuthorized: this.#mcpOAuthAuthorized.has(id), localNodeId: this.#clusterHost?.localNodeId,
       });
+      if (accountFingerprint) record.accountFingerprint = accountFingerprint;
       this.#persistRecord(id, record);
       committed = true;
       if (prev?.kind === "ssh" && !sameId) this.#executor.clearTrustedHost?.(this.#view(prev));
@@ -431,11 +504,13 @@ export class KuloConnections {
       }), prev.source ?? "form");
     });
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, expectedRevision?: number): Promise<void> {
+    if (expectedRevision !== undefined) check(this.#record(id).revision === expectedRevision, MSG_TEST_CONFLICT, "connection_conflict", 409);
     if (this.#doc.connections[id]?.kind === "ssh") this.#sshInUseGuard?.(id);
     await this.#teardownMcp(id);
     await this.#runAndNotify(async () => {
       const rec = this.#record(id);
+      if (expectedRevision !== undefined) check(rec.revision === expectedRevision, MSG_TEST_CONFLICT, "connection_conflict", 409);
       if (rec.kind === "ssh") this.#sshInUseGuard?.(id);
       this.#revokeConnection(id);
       if (rec.kind === "mcp") await this.#dropOAuthVault(id);
@@ -444,7 +519,7 @@ export class KuloConnections {
       delete next.connections[id];
       for (const [k, inp] of Object.entries(next.inputs)) if (inp.connectionId === id) delete next.inputs[k];
       for (const k of Object.keys(next.imports)) next.imports[k] = next.imports[k]!.filter((v) => v !== id);
-      this.#persist(next);
+      this.#persist(next, rec);
       if (rec.kind === "ssh") this.#executor.clearTrustedHost?.(this.#view(rec));
       this.#scans.delete(id);
     });
@@ -453,7 +528,7 @@ export class KuloConnections {
   prepare = (request: ConnectionPrepareRequest): Promise<ConnectionSetupInput> =>
     this.#runAndNotify(async () => {
       const input = buildPreparedInput(
-        request, this.#doc.connections, request?.connectionId ? this.#record(request.connectionId) : undefined,
+        request, request?.connectionId ? this.#record(request.connectionId) : undefined,
         this.#stateDir, this.#getTrustMode() === "trusted", this.#knownList,
       );
       const inputs = Object.fromEntries(Object.entries(this.#doc.inputs).filter(([, v]) => Date.now() - v.createdAt < MAX_INPUT_AGE && v.clientId !== input.clientId));
@@ -546,11 +621,12 @@ export class KuloConnections {
   }
 
   async #secrets(record: StoredConnection, information = false): Promise<ConnectionSecrets> {
+    if (record.kind === "app") this.#assertNotPausedLocalMcp(record);
     if (record.kind === "app" && getConnectionApplication(record.appId).authentication === "macos" && !record.credentialRef) return {};
     if (record.kind === "mcp" && !record.credentialRef && (record.mcpTransport === "stdio" || (record.mcpAuthMode ?? "oauth") === "none" || isMcpHttpOAuth(record))) return {};
     check(record.credentialRef, "连接凭据尚未填写。", "connection_credential_missing", 409);
     const fields = await this.#vault.get(record.credentialRef);
-    check(fields && fields.__binding === binding(record), "凭据与当前连接不匹配，请重新填写。", "connection_credential_mismatch", 409);
+    check(fields && fields.__binding === binding(record) && (!fields.__appInstance || fields.__appInstance === record.id), "凭据与当前连接不匹配，请重新填写。", "connection_credential_mismatch", 409);
     const readable = isInfoCard(record) && fields.__informationReadable === "1";
     check(!information || readable, "此记录包含受保护凭据，不能作为普通信息读取。", "connection_information_protected", 403);
     if (readable) this.#readableInfo.add(record.id);
@@ -559,6 +635,10 @@ export class KuloConnections {
     return Object.fromEntries(record.secretFields.flatMap((k) => (credentialKey(k) && fields[k] ? [[k, fields[k]!]] : [])));
   }
 
+  async #probeBoundApp(record: StoredConnection, secrets: ConnectionSecrets, signal: AbortSignal) {
+    const current = await this.#applications.probe(record.appId!, secrets, signal, { requestPermission: false });
+    check(matchesAppIdentity(record, current), "应用账号已变化，请重新连接。", "connection_application_identity_changed", 409);
+  }
   #applicationFailed(record: StoredConnection, error?: unknown): Promise<void> {
     const detail = errCode(error)?.startsWith("connection_") && error instanceof Error ? error.message : undefined;
     return this.#runAndNotify(async () => {
@@ -578,7 +658,7 @@ export class KuloConnections {
     this.#assertOpen();
     check(this.hasGrant(ticketId, runEpoch, connectionId), "本任务尚未获得此连接的使用权限，请向主模型申请。", "connection_access_denied", 403);
     const record = this.#record(connectionId);
-    const { infoRead } = validateUsePreflight(record, operation, {
+    const { infoRead } = record.kind === "connector" ? { infoRead: false } : validateUsePreflight(record, operation, {
       readOnly: options.readOnly, platform: this.#platform,
       appConnected: this.#appProbes.get(record.id)?.connected !== false, mcpOAuthAuthorized: this.#mcpOAuthAuthorized.has(record.id),
     });
@@ -589,6 +669,14 @@ export class KuloConnections {
       };
       try {
         assertGrant();
+        if (record.kind === "connector") {
+          check(this.#deviceHost, "连接设备暂不可用。", "connection_device_unavailable", 409);
+          await options.assertActive?.();
+          assertGrant();
+          const result = await this.#deviceHost.execute(deviceBinding(this.#deviceRecord(record)), operation, { ...options, signal, assertGrant });
+          assertGrant();
+          return { kind: "app", output: this.redact(result.output) };
+        }
         const secrets = await this.#secrets(record, infoRead);
         assertGrant();
         if (options.assertActive) {
@@ -596,7 +684,7 @@ export class KuloConnections {
           assertGrant();
         }
         if (record.kind === "app") {
-          await this.#applications.probe(record.appId!, secrets, signal, { requestPermission: false });
+          await this.#probeBoundApp(record, secrets, signal);
           assertGrant();
         }
         if (infoRead) {
@@ -610,6 +698,7 @@ export class KuloConnections {
         } else {
           const outward = options.onOutwardAction ? outwardActionLabel(record, operation) : undefined;
           if (outward) await options.onOutwardAction!(outward);
+          assertGrant();
           res = await this.#executor.execute(this.#view(record), secrets, operation, signal);
         }
         assertGrant();
@@ -647,11 +736,18 @@ export class KuloConnections {
 
   async #test(id: string, signal: AbortSignal, options: { rescan?: boolean } = {}): Promise<ConnectionTestResult> {
     const record = this.#record(id), rev = record.revision;
+    if (record.kind === "connector") {
+      check(this.#deviceHost, "连接设备暂不可用。", "connection_device_unavailable", 409);
+      const deviceStatus = await this.#deviceHost.verify(deviceBinding(this.#deviceRecord(record)), signal);
+      signal.throwIfAborted();
+      await this.setDeviceStatus(id, rev, deviceStatus);
+      return { connection: this.#view(this.#record(id)) };
+    }
     if (record.kind === "app") {
       try {
         const secrets = await this.#secrets(record);
         signal.throwIfAborted();
-        await this.#applications.probe(record.appId!, secrets, signal, { requestPermission: false });
+        await this.#probeBoundApp(record, secrets, signal);
         signal.throwIfAborted();
       } catch (error) {
         if (signal.aborted) throw error;

@@ -393,7 +393,7 @@ it("interrupts only the running native turn and never chooses a response on beha
   expect(f.fake.sent.find((m) => !m.method && m.id === 162)?.result).toBeUndefined();
 });
 
-it("rebuilds a pre-upgrade tool surface, routes a native question from the main runner and never repeats accepted turns", async () => {
+it("rebuilds a pre-upgrade tool surface, routes a native question from an independent Codex member and never repeats accepted turns", async () => {
   const f = await fixture();
   const { hub, localEnvRoot } = await createHubFixture({ enableLocalEnv: false, respond: () => { throw new Error("Unexpected API fallback"); } });
   const id = "codex:local";
@@ -413,11 +413,11 @@ it("rebuilds a pre-upgrade tool surface, routes a native question from the main 
     return f.service.request(req, sig);
   });
   await hub.harness.commit(async tx => { (await tx.doc(KuloSettingsDoc)).externalClients = { [id]: client }; }, BG);
-  const b = hub.getSettingsView().blocks.model;
-  await hub.updateSettingsBlock("model", b.revision, { ...b.value,
-    mainBrain: { clientId: id, provider: "acp:codex", modelId, thinkingLevel: "medium" },
-  }, BG);
-  const topic = await hub.createTopic("本周计划");
+  await hub.refreshLiveSettings(BG);
+  const coder = await hub.collaboration.saveAgent({ name: "Codex", instructions: "", memory: "", assistant: {
+    defaultModel: "", thinkingLevel: "medium", mainBrain: { clientId: id, provider: "acp:codex", modelId, thinkingLevel: "medium" },
+  } });
+  const topic = (await hub.listTopics()).find(t => t.id === coder.topicId)!;
   const send = async (n: number) => {
     await hub.sendUserMessage("第" + n + "条", { topicId: topic.id, requestId: "unique-" + n }, BG);
     await waitFor(() => f.fake.sent.filter((m) => m.method === "turn/start").length === n, 3500);
@@ -473,7 +473,7 @@ it("rebuilds a pre-upgrade tool surface, routes a native question from the main 
   expect(f.fake.sent.filter((m) => m.method === "thread/resume")).toHaveLength(1);
 });
 
-it("hands a read-only task from a native Codex main turn to agy through the actual Kulo MCP grant", async () => {
+it("blocks a native Codex member from delegating to agy through the actual Kulo MCP grant", async () => {
   const capture = vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler");
   const { hub, localEnvRoot } = await createHubFixture({ enableLocalEnv: true, respond: () => { throw new Error("API fallback"); } });
   const main = capture.mock.calls.find(([h]) => h)?.[0];
@@ -502,16 +502,18 @@ it("hands a read-only task from a native Codex main turn to agy through the actu
     return f.service.request(req, sig);
   });
   const block = hub.getSettingsView().blocks.model;
-  await hub.updateSettingsBlock("model", block.revision, { ...block.value,
-    mainBrain: { clientId: c.id, provider: "acp:codex", modelId, thinkingLevel: "medium" },
-  }, BG);
+  const mainBrain = { clientId: c.id, provider: "acp:codex", modelId, thinkingLevel: "medium" } as const;
+  await expect(hub.updateSettingsBlock("model", block.revision, { ...block.value, mainBrain }, BG)).rejects.toThrow("重新选择");
+  const coder = await hub.collaboration.saveAgent({ name: "Codex", instructions: "", memory: "",
+    assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain },
+  });
   const agy = await hub.collaboration.saveAgent({
     name: "agy", instructions: "Review code without edits.", memory: "",
     assistant: { defaultModel: "", thinkingLevel: "medium", mainBrain: {
       provider: "acp:antigravity", clientId: agyClient.id, modelId: neon, thinkingLevel: "medium",
     } },
   });
-  const topic = await hub.createTopic("协作");
+  const topic = (await hub.listTopics()).find(t => t.id === coder.topicId)!;
   await hub.sendUserMessage("请让 agy 只读复核", { topicId: topic.id, requestId: "reverse-mcp" }, BG);
   await waitFor(() => f.fake.sent.some((m) => m.method === "turn/start"), 5000);
   const codexPipe = f.fake.latestPipe!;
@@ -525,22 +527,10 @@ it("hands a read-only task from a native Codex main turn to agy through the actu
       },
     });
     const result = resp.body.result as { isError?: boolean; content: { text: string }[] };
-    expect(result.isError, result.content[0]?.text?.slice(0, 160)).not.toBe(true);
-    const ticketId = JSON.parse(result.content[0]!.text).ticket.id;
-    const current = async () => (await hub.harness.snapshot(KuloStateDoc, BG))!.tickets[ticketId]!;
-    const t = await waitFor(async () => {
-      const t = await current();
-      return t.status !== "running" && t.status !== "queued" && t;
-    }, 7000);
-    expect(t.status).toBe("ready");
-    expect(t.memberExecution?.memberId).toBe(agy.id);
-    expect(t.latestReport?.deliverable).toBe("Agy reviewed.");
-    expect(t.originConversationId).toBe(topic.conversationId);
-    expect(runs.filter(r => !r.mainBrain)).toHaveLength(1);
-    expect(runs.find(r => !r.mainBrain)).toMatchObject({
-      binding: { kind: "antigravity" }, readOnly: true, modelId: neon, allowSubagents: false,
-    });
-    expect(f.fake.sent.filter(m => m.method === "session/prompt")).toHaveLength(1);
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("普通成员只能自己执行");
+    expect(Object.keys((await hub.harness.snapshot(KuloStateDoc, BG))!.tickets)).toEqual([]);
+    expect(runs.filter(r => !r.mainBrain)).toHaveLength(0);
   } finally {
     codexPipe.emit({ method: "item/agentMessage/delta", params: { threadId, delta: "完成复核" } });
     codexPipe.emit({ method: "turn/completed", params: { threadId, turn: { id: "native-turn-1", status: "completed" } } });

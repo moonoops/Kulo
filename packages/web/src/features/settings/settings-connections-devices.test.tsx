@@ -75,6 +75,7 @@ describe("connections, credentials, MCP, and Composio", () => {
     const safe = csi.safeConnectionInputError(new Error("pw-secret-999 ak-secret-888"), leaked);
     expect(safe).not.toContain("pw-secret-999");
     expect(safe).not.toContain("ak-secret-888");
+    expect(csi.safeConnectionInputError(new KuloApiError(500, "internal-debug-stack"), leaked)).not.toContain("internal-debug-stack");
     mo(csi.clearConnectionDraftSecrets(leaked), { password: "", apiKey: "" });
 
     const customIn = mkIn({
@@ -105,8 +106,9 @@ describe("connections, credentials, MCP, and Composio", () => {
     const info = makeConnection({ id: "i1", name: "Wi-Fi", kind: "custom", category: "information", secretFields: ["credential"] });
     const legacy = makeConnection({ id: "l1", name: "旧自定义", kind: "custom", status: "incomplete", hasCredential: false, secretFields: [] });
     const html = modHtml(snap({ connections: [sshConn, info, legacy], applications: [nativeApp, tokenApp] }));
-    has(html, ["w-fit max-w-full min-w-0 shrink-0", "data-[inert=true]:hidden", "部署服务器", "Wi-Fi"]);
-    expect(html.match(/<table\b/g)).toHaveLength(3);
+    has(html, ["w-fit max-w-full min-w-0 shrink-0", "data-[inert=true]:hidden", "连接器", "我的连接", "添加连接", "部署服务器", "所有Agent可用"], ["Wi-Fi", "实时感知", "GitHub", "添加应用"]);
+    has(modHtml(snap({ connections: [info, sshConn] }), { informationOnly: true }), ["参考信息", "Wi-Fi"], ["部署服务器", "所有Agent可用"]);
+    expect(html.match(/<table\b/g)).toHaveLength(1);
     eq([cm.connectionCategory(legacy), cm.connectionCategory(info), cm.connectionStatusLabel(legacy)], ["credential", "information", "待补全"]);
     eq([
       cm.connectionAddress(makeConnection({ kind: "ssh", host: "h.local", port: 2222 })),
@@ -116,10 +118,10 @@ describe("connections, credentials, MCP, and Composio", () => {
     ], ["h.local:2222", "alice", "api.ex.com", ""]);
 
     has(modHtml(snap({ applications: [nativeApp, tokenApp], vault: { available: false, error: "locked" } })),
-      ["本地凭据库不可用", 'aria-label="移除部署服务器"', 'aria-label="连接消息"']);
+      ["本地凭据库不可用", 'aria-label="移除部署服务器"'], ['aria-label="连接消息"']);
     expect(modHtml(null, { loading: true })).toContain("加载中");
-    expect(modHtml(snap(), { error: "network_err" })).toContain("network_err");
-    expect(modHtml(snap({ connections: [], applications: [] }))).toContain("暂无可连接应用");
+    expect(modHtml(snap(), { error: "network_err" })).toContain("加载失败，请重试");
+    expect(modHtml(snap({ connections: [], applications: [] }))).toContain("我的连接");
 
     const appIn = mkIn({ id: "a1", kind: "app", category: "app", appId: "messages", name: "消息" });
     eq(csi.connectionSaveRequest(csi.createConnectionDraft(appIn), appIn), { name: "消息", kind: "app", category: "app", appId: "messages" });
@@ -168,6 +170,7 @@ describe("connections, credentials, MCP, and Composio", () => {
       connection: { ...sshConn, status: "error", error: "EHOSTUNREACH" }, requiresTrust: false, errorCode: "connection_local_network_blocked",
     });
     expect(act(blocked, true)).toContain("打开系统设置");
+    expect(blocked).toMatchObject({ error: "请允许 Kulo 访问本地网络。" });
     expect(act(blocked, false)).not.toContain("打开系统设置");
 
     let stored: string | null = "密码：legacy-password-123，请保存";
@@ -193,10 +196,11 @@ describe("connections, credentials, MCP, and Composio", () => {
       homeAssistant: { enabled: true, connected: false, hasToken: false, curatedEntities: 0, error: "HA down" },
       lark: { enabled: true, cliAvailable: true, selectedProfiles: ["work"], profiles: [{ name: "work", ready: true, im: { status: "ok", coverage: "partial" } }] },
     };
-    has(modHtml(snap(), { assistant, localEnvId: "local" }), [
-      "实时感知", "Office Mac", "打开系统设置", "Spark Mail", "重新检测",
-      "米家 / Home Assistant", "检查配置", "飞书 (lark-cli)", "已连接 · 部分会话", "Apple 健康", "slackmacgap",
-    ]);
+    const bound = makeConnection({ id: "lark", kind: "connector", driverId: "lark-cli", deviceId: "remote-1", deviceName: "Office Mac",
+      accountLabel: "Team", remark: "工作", deviceStatus: "offline", error: "internal diagnostic" });
+    has(modHtml(snap({ connections: [bound] }), { assistant, localEnvId: "local" }), [
+      "飞书", "Office Mac", "Team", "工作", "设备离线", "所有Agent可用",
+    ], ["实时感知", "重新检测", "internal diagnostic", "Apple 健康", "slackmacgap", "Spark Mail"]);
   });
 
   it("renders MCP/Composio, validates drafts, renders 18 brand SVGs, smoke modals", () => {
@@ -210,8 +214,8 @@ describe("connections, credentials, MCP, and Composio", () => {
       mcpAllowedToolkits: ["gmail", "googlecalendar"], status: "verified", mcpTools: [{ name: "SEARCH", readOnly: true }],
     });
     const html = modHtml(snap({ connections: [mcpOAuth, composio] }));
-    expect(html.match(/<table\b/g)).toHaveLength(3);
-    has(html, ["待授权", 'aria-label="管理Composio应用"', "gmail, googlecalendar"]);
+    expect(html.match(/<table\b/g)).toHaveLength(2);
+    has(html, ["待授权", "管理 Composio", "管理 Linear"], ["gmail, googlecalendar", "测试", "诊断"]);
     eq(cm.mcpConnectionStatus(composio), { color: "success", label: "已连接 · 1 项工具" });
     eq(cm.mcpConnectionStatus(mcpOAuth), { color: "warning", label: "待授权" });
 
@@ -250,7 +254,7 @@ describe("connections, credentials, MCP, and Composio", () => {
 
     for (const node of [
       <AddAppModal open applications={[nativeApp]} presets={[]} existingConnections={[]} connected vaultAvailable localHost
-        onSelectApplication={noop} onSavedMcp={noop} onStartOAuth={noop} onClose={noop} />,
+        onSavedMcp={noop} onStartOAuth={noop} onClose={noop} />,
       <McpOAuthModal open connection={mcpOAuth} clientId="tab-a" onCompleted={noop} onClose={noop} />,
       <ComposioConfigModal open existing={composio} connected vaultAvailable onSaved={noop} onClose={noop} />,
       <ComposioAppsModal open connection={composio} connected onClose={noop} />,

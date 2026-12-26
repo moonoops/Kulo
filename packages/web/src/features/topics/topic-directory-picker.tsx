@@ -15,6 +15,7 @@ import { ErrAlert, icon } from "./topic-row";
 
 interface DirectoryProps {
   rows: TopicDirectory[];
+  fixedDirectory?: string;
   envs: P.EnvNodeDescriptor[];
   projects: P.ProjectView[];
   onProjectsChange: (projects: P.ProjectView[]) => void;
@@ -33,12 +34,10 @@ export function TopicDirectoryList(p: DirectoryProps) {
       <Button size="sm" isIconOnly variant="ghost" aria-label={t("添加目录", "Add folders")}
         isDisabled={p.disabled || !p.connected || p.rows.length >= 32} onPress={() => setOpen(true)}>{icon("add")}</Button>
     </div>
-    {p.rows.some((row) => !row.grant) && <p className="text-xs text-muted">
-      {t("新授权的目录会保留在「项目」中。", "Newly authorized folders will remain in Projects.")}
-    </p>}
     {p.rows.map((row) => {
       const project = currentDirectory(row, p.projects);
       const stale = row.grant && !project;
+      const fixed = !!p.fixedDirectory && row.grant?.projectId === p.fixedDirectory;
       const name = project?.deviceName ?? row.deviceName;
       return <div key={row.grant?.projectId ?? row.commandId}
         className="flex min-w-0 items-center gap-3 border-b border-separator py-2 last:border-0">
@@ -47,7 +46,7 @@ export function TopicDirectoryList(p: DirectoryProps) {
           <span className="truncate">{projectDirectoryBasename(row.path) || t("目录不可用", "Folder unavailable")}</span>
           <div className="flex min-w-0 items-center gap-2 text-xs text-muted">
             {name && <span title={name} className="max-w-[45%] shrink-0 truncate rounded bg-default px-1.5">{name}</span>}
-            {stale ? <span className="text-danger">{t("授权已失效，请移除后重新添加", "Access expired. Remove and add again.")}</span>
+            {stale ? <span className="text-danger">{fixed ? t("原目录授权已失效", "Original access expired") : t("授权已失效，请移除后重新添加", "Access expired. Remove and add again.")}</span>
               : <span dir="auto" className="min-w-0 truncate">{row.path}</span>}
           </div>
         </div>
@@ -56,9 +55,9 @@ export function TopicDirectoryList(p: DirectoryProps) {
           : project && project.availability !== "ready" && <span className="shrink-0 text-xs text-muted">
           {project.availability === "offline" ? t("离线", "Offline") : t("不可用", "Unavailable")}
         </span>}
-        <Button size="sm" variant="ghost" isIconOnly isDisabled={p.disabled}
+        {!fixed && <Button size="sm" variant="ghost" isIconOnly isDisabled={p.disabled}
           aria-label={t(`移除目录 ${name} ${row.path}`, `Remove folder ${name} ${row.path}`)}
-          onPress={() => p.onChange(p.rows.filter((item) => item !== row))}>{icon("close")}</Button>
+          onPress={() => p.onChange(p.rows.filter((item) => item !== row))}>{icon("close")}</Button>}
       </div>;
     })}
     {open && <DirectoryPicker {...p} onClose={() => setOpen(false)} />}
@@ -180,7 +179,7 @@ function DirectoryPicker({ envs, projects, connected, rows, onChange, onClose }:
 
   const atHome = path && path === home;
   const children = data?.entries.filter((e) => !e.name.startsWith(".")) ?? [];
-  const recent = projects.filter((p) => p.deviceId === id && !p.deletedAt && !p.dataPolicy && p.availability === "ready" &&
+  const recent = projects.filter((p) => p.deviceId === id && !p.deletedAt && !p.dataPolicy && (p.availability === "ready" || p.requiresAuthorization) &&
     !children.some((entry) => entry.path === p.workspaceDir)).map((p) => ({ name: projectDirectoryBasename(p.workspaceDir), path: p.workspaceDir }));
   const found = query ? [...children, ...recent].filter((e) => e.path.toLowerCase().includes(query.toLowerCase())) : children;
   const here = path ? directoryKey(id, path) : "";
@@ -285,7 +284,7 @@ function DirectoryPicker({ envs, projects, connected, rows, onChange, onClose }:
             : listing.error ? <ErrAlert msg={listing.error} retry={listing.reload} />
             : <>
               {!query && atHome && !!recent.length && <>
-                <div className="px-3 py-2 text-xs text-muted">{t("项目目录", "Project folders")}</div>
+                <div className="px-3 py-2 text-xs text-muted">{t("已授权目录", "Authorized folders")}</div>
                 {recent.map((e) => renderFolder(e, true))}
                 <div className="px-3 py-2 text-xs text-muted">{t("当前目录", "Current folder")}</div>
               </>}

@@ -7,7 +7,7 @@ import {
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { oauthAccountBase } from "./subscription-accounts.js";
 import * as P from "@kulo/protocol";
-import { DEFAULT_MAX_TOKENS, type KuloModelConfig } from "./config.js";
+import { DEFAULT_MAX_TOKENS, effectiveContextWindow, tokenLimit, type KuloModelConfig } from "./config.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isLoopbackBaseUrl } from "./local-model-endpoint.js";
 
@@ -45,7 +45,7 @@ export const MODEL_PATCH_FIELDS = new Set([
   "outputModalities", "contextWindow", "maxTokens", "reasoning", "thinkingEnabled", "vision",
   "modalities", "thinkingLevelMap", "thinkingLevels", "nativeTools",
 ]);
-export const MODEL_CONFIG_FIELDS = new Set(["id", ...MODEL_PATCH_FIELDS]);
+export const MODEL_CONFIG_FIELDS = new Set(["id", "maxInputTokens", ...MODEL_PATCH_FIELDS]);
 
 export function parseStrictHttpUrl(raw: string): URL | null {
   try {
@@ -100,6 +100,9 @@ export function checkCustomModelConstraints(
     onErr("invalid_model_native_tools", "原生工具设置无效。");
   }
   const isChat = P.isConversationModel(raw as unknown as P.CustomModelConfig);
+  if (raw.maxInputTokens !== undefined && (!isChat || !tokenLimit(raw.maxInputTokens))) {
+    onErr("invalid_model_capacity", "对话模型输入上限必须为 1 到 10000000 之间的整数。");
+  }
   if (rejectGoogleSearch && isChat && (raw.nativeTools as { webSearch?: boolean } | undefined)?.webSearch === true && api && GOOGLE_APIS.has(api)) {
     onErr("invalid_model_native_tools", "Google API 不支持将原生联网搜索与智能体函数工具同时使用，请保持关闭。");
   }
@@ -166,9 +169,23 @@ export function openAIResponsesCompat(baseUrl: string): NonNullable<Model<"opena
 
 export const QWEN_CHAT_TEMPLATE_THINKING_RE = /(?:^|[/._-])qwen[34](?:\.\d+)?(?:[._:-]|$)/i;
 
+/** Keep the user's selected window and the route's input ceiling separate. */
+export function resolveModelLimits(
+  configured: Pick<P.CustomModelConfig, "contextWindow" | "maxTokens" | "maxInputTokens">,
+  reported?: { contextWindow?: number; maxTokens?: number; maxInputTokens?: number },
+) {
+  const input = tokenLimit(reported?.maxInputTokens) ?? tokenLimit(configured.maxInputTokens) ?? tokenLimit(reported?.contextWindow);
+  const maxInputTokens = input && Math.min(input, tokenLimit(reported?.contextWindow) ?? input);
+  const output = tokenLimit(reported?.maxTokens) ?? tokenLimit(configured.maxTokens);
+  return compact({
+    contextWindow: tokenLimit(configured.contextWindow) ?? maxInputTokens,
+    maxInputTokens, maxTokens: output && Math.min(output, tokenLimit(configured.maxTokens) ?? output),
+  });
+}
+
 export function createCustomModelEntry(
   providerId: string, baseUrl: string, api: P.CustomProviderApi, model: P.CustomModelConfig, fallbackContextWindow: number,
-): Model<Api> {
+): Model<Api> & { maxInputTokens?: number } {
   const reasoning = model.reasoning ?? true;
   const hasImage = model.modalities ? model.modalities.includes("image") : model.vision !== false;
   const base = compact({
@@ -176,7 +193,8 @@ export function createCustomModelEntry(
     thinkingLevelMap: sanitizeThinkingLevelMapForApi(model.thinkingLevelMap, api),
     input: (hasImage ? ["text", "image"] : ["text"]) as ("text" | "image")[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: model.contextWindow ?? fallbackContextWindow, maxTokens: model.maxTokens ?? DEFAULT_MAX_TOKENS,
+    contextWindow: effectiveContextWindow(model, fallbackContextWindow), maxInputTokens: tokenLimit(model.maxInputTokens),
+    maxTokens: model.maxTokens ?? DEFAULT_MAX_TOKENS,
   });
   if (api === "openai-completions") {
     const useQwenTemplate = reasoning && isLoopbackBaseUrl(baseUrl) && QWEN_CHAT_TEMPLATE_THINKING_RE.test(model.id);
@@ -409,7 +427,7 @@ const commonModelFields = (cfg: P.CustomModelConfig | undefined, modalities: P.M
 });
 
 export function toProviderModelItem(
-  m: Model<Api>, customCfg?: P.CustomModelConfig, preset?: string,
+  m: Model<Api> & { maxInputTokens?: number }, customCfg?: P.CustomModelConfig, preset?: string,
   lookupMetadata?: (modelId: string, hints?: { preset?: string; api?: P.CustomProviderApi }) => { inputModalities?: P.ModelModality[] } | undefined,
 ): P.ProviderModelItem {
   const regModalities = !customCfg?.modalities?.length
@@ -431,6 +449,7 @@ export function toProviderModelItem(
     outputModalities: customCfg?.outputModalities ? [...customCfg.outputModalities] : undefined,
     name: customCfg?.name?.trim() || m.name || m.id, api: m.api, reasoning: Boolean(m.reasoning),
     thinkingEnabled: customCfg?.thinkingEnabled, contextWindow: m.contextWindow, maxTokens: m.maxTokens, supportedThinkingLevels,
+    maxInputTokens: tokenLimit(m.maxInputTokens) ?? customCfg?.maxInputTokens,
     thinkingLevelMap: (m.thinkingLevelMap as P.ThinkingLevelMapConfig | undefined) ?? sanitizeThinkingLevelMapForApi(customCfg?.thinkingLevelMap, m.api),
     thinkingLevels: customCfg?.thinkingLevels?.map((o) => ({ ...o })),
     nativeTools: customCfg?.nativeTools ? { ...customCfg.nativeTools } : undefined,

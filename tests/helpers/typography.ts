@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 const roles = ["caption", "body", "heading", "title"] as const;
 const fontValues = new Set(roles.map((role) => `var(--kulo-text-${role})`));

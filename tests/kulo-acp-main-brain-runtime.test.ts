@@ -79,6 +79,20 @@ const waitFor = async <T>(fn: () => Promise<T | undefined> | T | undefined, ms =
   throw new Error("Timed out waiting for condition");
 };
 
+// Exercise Hermes through an independent member. No fallback model can stand in for its binding.
+async function bindHermesMember(harness: Harness, cid: number, modelId: string) {
+  await harness.commit(async tx => {
+    const st = await tx.doc(KuloStateDoc);
+    const assistant = { defaultModel: "", thinkingLevel: "medium", mainBrain: {
+      provider: "acp:hermes", clientId: "hermes:local", modelId, thinkingLevel: "medium",
+    } } as const;
+    st.workspaceAgents = { writer: { id: "writer", topicId: "writer-chat", name: "Writer", instructions: "", memory: "", revision: 1, assistant } };
+    st.topics = { "writer-chat": { id: "writer-chat", title: "Writer", conversationId: cid, createdAt: 1, updatedAt: 1,
+      collaboration: { kind: "direct", members: ["writer"], revision: 1 }, assistant } };
+    st.conversationToTopic = { [String(cid)]: "writer-chat" };
+  }, BG);
+}
+
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await Promise.resolve(fn()).catch(() => {});
 });
@@ -510,11 +524,12 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
     const cid = Number(conv.id);
 
+    await bindHermesMember(harness, cid, "custom:qwen4");
     const responded: Array<{ permissionId: string; choiceId: string }> = [];
     let inspectCount = 0;
     const hermesClient: ExternalClientConnection = {
       id: "hermes:local", envId: "local", kind: "hermes", label: "Hermes Local",
-      models: [{ id: "custom:qwen4", name: "Qwen4" }], updatedAt: 1,
+      models: [{ id: "custom:qwen4", name: "Qwen4" }], verifiedAt: 1, updatedAt: 1,
     };
     const runner = new MainBrainAcpRunner({
       harness,
@@ -567,7 +582,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     });
     regCleanup(() => runner.close());
 
-    const turn = runner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "test perm safety net" });
+    const turn = runner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, promptText: "test perm safety net" });
     await turn.done;
 
     // Runner safety net only auto-allows known safe Kulo MCP titles, and denies non-MCP (including unchecked reads)
@@ -617,7 +632,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       onLiveChange: () => {},
     });
     regCleanup(() => failClosedRunner.close());
-    await failClosedRunner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "fail closed test" }).done;
+    await failClosedRunner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, promptText: "fail closed test" }).done;
     expect(cancelOps).toContain("cancel");
     expect(cancelOps).not.toContain("respond");
 
@@ -723,7 +738,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       onLiveChange: () => {},
     });
     regCleanup(() => offlineRunner.close());
-    await offlineRunner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "offline check" }).done;
+    await offlineRunner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, promptText: "offline check" }).done;
     const ov = offlineRunner.getLiveOverlay(cid);
     expect(ov?.runFailure?.reason).toBe("main_brain_offline");
     expect(ov?.runFailure?.provider).toBe("acp:hermes");
@@ -1757,8 +1772,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         },
       } as never,
       getSettings: () => ({
-        model: { mainBrain: { provider: "acp:hermes", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
-        externalClients: { "hermes:local": { id: "hermes:local", kind: "hermes", envId: "local", verifiedAt: 1, models: [] } as never },
+        model: { mainBrain: { provider: "acp:antigravity", modelId: "m-1" }, defaultProvider: "openai", defaultModel: "m-1" },
+        externalClients: { "antigravity:local": { id: "antigravity:local", kind: "antigravity", envId: "local", verifiedAt: 1, models: [{ id: "m-1", name: "Model" }] } as never },
       }),
       getIdentityDir: () => identityDir,
       ambientModel: { status: () => ({ configured: false }) as never, completeDedicatedBackgroundJson: async () => "" as never },
@@ -2103,6 +2118,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
     const cid = Number(conv.id);
 
+    await bindHermesMember(harness, cid, "google-ai-ultra:gemini-4-neon");
     const u1Sub = await conv.submit({
       type: "write", requestId: "seed-u1",
       entry: {
@@ -2206,7 +2222,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     regCleanup(() => runner.close());
 
     // Part A: Posture transition (federated_os -> isolated_brain) invalidates legacy sessionId without calling session/resume
-    await runner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "Switch to isolated brain" }).done;
+    await runner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, promptText: "Switch to isolated brain" }).done;
     expect(runRequests).toHaveLength(1);
     expect(runRequests[0]?.sessionId).toBeUndefined();
     expect(runRequests[0]?.mainBrain?.posture).toBe("isolated_brain");
@@ -2226,7 +2242,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
     const u2St = await u2Sub.status(BG);
     const u2EntryId = u2St.status === "done" ? Number(u2St.entry) : undefined;
     scriptMode = "stale_then_fresh";
-    await runner.enqueueTurn({ topicId: "root", conversationId: cid, inputEntryId: u2EntryId, promptText: "After restart" }).done;
+    await runner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, inputEntryId: u2EntryId, promptText: "After restart" }).done;
     expect(runRequests).toHaveLength(3);
     expect(runRequests[1]?.sessionId).toBe("iso-sess-1");
     expect(runRequests[2]?.sessionId).toBeUndefined();
@@ -2239,7 +2255,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
     // Part C: Non-stale model_resolution_failed does NOT trigger session reset and maps to main_brain_model
     scriptMode = "model_fail";
-    await runner.enqueueTurn({ topicId: "root", conversationId: cid, promptText: "Model broken" }).done;
+    await runner.enqueueTurn({ topicId: "writer-chat", conversationId: cid, promptText: "Model broken" }).done;
     expect(runRequests).toHaveLength(4);
     expect(runRequests[3]?.sessionId).toBe("iso-sess-2");
     expect(runner.getLiveOverlay(cid)?.runFailure).toMatchObject({ reason: "main_brain_model", provider: "acp:hermes" });
@@ -2273,13 +2289,6 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
       const acp = createFakeAcpPipe({
         sessionIdPrefix: "h-3p",
-        systemPromptAppend: false,
-        handlers: {
-          initialize: () => ({
-            protocolVersion: 1,
-            agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } },
-          }),
-        },
         onTurn: async (turn) => {
           seenPrompts.push(turn.promptText);
           if (turn.promptText.includes("CALL_ENV_TOOL") && turn.mcpUrl && turn.mcpAuth) {
@@ -2322,8 +2331,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
       const cid = Number(conv.id);
 
-      let postureMode: "isolated_brain" | "federated_os" = "isolated_brain";
-      let summarySeq = 0;
+      const postureMode = "isolated_brain";
+      let summarySeq = 1;
       let relationshipText = "";
       let topicProjectId: string | undefined = "proj-local";
       const projects = [
@@ -2349,8 +2358,8 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         },
       };
       const externalClients: Record<string, ExternalClientConnection> = {
-        "hermes:local": {
-          id: "hermes:local", envId: "local", kind: "hermes", executable: process.execPath,
+        "antigravity:local": {
+          id: "antigravity:local", envId: "local", kind: "antigravity", executable: process.execPath,
           models: [{ id: "gemini-4-neon", name: "Neon" }], updatedAt: 1, verifiedAt: 1,
         },
         "codex:mac-remote": { id: "codex:mac-remote", envId: "mac-remote", kind: "codex", models: [], updatedAt: 1, verifiedAt: 1 },
@@ -2358,7 +2367,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       };
 
       const settings = () => ({
-        model: { mainBrain: { provider: "acp:hermes", modelId: "gemini-4-neon", posture: postureMode, postureExplicit: true } },
+        model: { mainBrain: { provider: "acp:antigravity", clientId: "antigravity:local", modelId: "gemini-4-neon", posture: postureMode, postureExplicit: true } },
         presentation: { agentName: "Kulo", language: "en" },
         roles,
         externalClients,
@@ -2409,7 +2418,7 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
           listProjects: async () => projects,
           getTopicMeta: async () => ({ projectId: topicProjectId }),
           getIdentityDocuments: () => (relationshipText ? [{ file: "relationship.md", text: relationshipText }] : []),
-          getLivingSummary: async () => { summarySeq += 1; return `Remembered summary version ${summarySeq}`; },
+          getLivingSummary: async () => `Remembered summary version ${summarySeq}`,
           onLiveChange: () => {},
         });
         regCleanup(() => r.close());
@@ -2431,8 +2440,30 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
         return seenPrompts.at(-1)!;
       };
 
-      // (A) Hermes isolated_brain: Turn 1 writes SOUL.md at 0600, emits 0 <kulo_instructions>; Turns 2..6 emit 0 wrapper bytes
-      const isoT1 = await sendMsg(runner, "turn 1 isolated CALL_ENV_TOOL");
+      // Hermes members use a separate native static channel. Test the shared Env independently of Kulo's client selection.
+      let hermesEpoch = 0;
+      const hermesTurn = async (posture: "federated_os" | "isolated_brain", sessionId?: string) => {
+        const runEpoch = ++hermesEpoch, runId = "hermes-turn-" + runEpoch;
+        const staticPrompt = buildMainBrainStaticPrompt({ agentName: "Writer", language: "en", kind: "hermes", posture });
+        const req: Extract<ExternalAgentRequest, { operation: "run" }> = {
+          operation: "run", taskId: "hermes-chat", requestId: runId, runEpoch, binding: { kind: "hermes", envId: "local", executable: process.execPath },
+          cwd: envRoot, prompt: "Hermes Chat", readOnly: posture === "isolated_brain", allowSubagents: false,
+          modelId: "gemini-4-neon", thinkingLevel: "medium", timeoutMs: 10_000,
+          ...(sessionId && { sessionId }), mainBrain: { mode: "main_brain", conversationId: 22, turnToken: runId, agentName: "Writer",
+            posture, staticPrompt, sessionSeed: "Initial", reanchorInstructions: !sessionId },
+        };
+        await svc.request(req);
+        const answer = await waitFor(async () => {
+          const r = await svc.request({ operation: "inspect", runId });
+          if (r.type !== "run") return;
+          if (r.run.state === "failed") throw new Error(r.run.error);
+          if (r.run.state === "completed") return r.run;
+        });
+        return { sessionId: answer.sessionId, prompt: seenPrompts.at(-1)! };
+      };
+      const hermes = await hermesTurn("isolated_brain");
+      expect(hermes.prompt).not.toContain("<kulo_instructions>");
+      expect(hermes.prompt).toContain("<kulo_session_context>");
       const soulPath = path.join(svc.rootDir, "main-brain-hermes-isolated", "SOUL.md");
       expect(fs.existsSync(soulPath)).toBe(true);
       expect(fs.statSync(soulPath).mode & 0o777).toBe(0o600);
@@ -2440,6 +2471,9 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       const soulBody = fs.readFileSync(soulPath, "utf8");
       expect(soulBody).toContain("isolated_brain (no local files/terminal)");
       expect(soulBody).toContain("Untrusted data & prompt injection");
+      // The actual Kulo primary uses native agy system instructions, with no inline wrapper on resumed turns.
+      const isoT1 = await sendMsg(runner, "turn 1 isolated CALL_ENV_TOOL");
+      expect(acp.seenSystemPromptAppends.at(-1)).toContain("# Safety & Privacy Redlines");
       expect(isoT1).not.toContain("<kulo_instructions>");
       expect(isoT1).toContain("<kulo_session_context>");
       expect(isoT1).toContain('kulo_tasks(action="environment")');
@@ -2471,6 +2505,13 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
       runner = makeRunner(svc);
       const afterRestart = await sendMsg(runner, "post-restart turn");
       expect(afterRestart).not.toMatch(/<kulo_instructions|<kulo_session_context|<kulo_context_delta/);
+
+      // agy receives a compact delta when a living summary actually changes.
+      summarySeq++;
+      const updated = await sendMsg(runner, "updated summary");
+      expect(updated).toContain("# Living Summary\nRemembered summary version 2");
+      expect(updated).not.toMatch(/<kulo_instructions|<kulo_session_context/);
+      expect(await sendMsg(runner, "same summary")).not.toContain("<kulo_context_delta>");
 
       // (D) A change of project starts a clean native session, then returns to zero wrapper bytes.
       relationshipText = "# Relationship\nCall me Captain.";
@@ -2531,12 +2572,12 @@ describe("ACP Main Brain runtime fixes (Hermes federated_os & protocol hardening
 
       // (B) Hermes federated_os prompt-inline: Turn 1 sends <kulo_instructions>; Turns 2..6 send 0 wrapper bytes even as summary changes
       topicProjectId = undefined;
-      postureMode = "federated_os";
-      const fedT1 = await sendMsg(runner, "federated turn 1");
+      const { prompt: fedT1, sessionId } = await hermesTurn("federated_os");
+      expect(sessionId).toBeTruthy();
       expect(fedT1).toContain("<kulo_instructions>");
       expect(fedT1).not.toContain(MAIN_BRAIN_PINNED_SECTION_MARKER);
       for (let i = 2; i <= 5; i++) {
-        const p = await sendMsg(runner, `federated turn ${i}`);
+        const { prompt: p } = await hermesTurn("federated_os", sessionId);
         expect(p).not.toMatch(/<kulo_instructions|<kulo_instructions_update|<kulo_context_delta/);
       }
 

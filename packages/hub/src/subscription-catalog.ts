@@ -1,5 +1,6 @@
 import { isModelType, type Api, type Model, type Provider, type ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { isConversationModel } from "@kulo/protocol";
+import { DEFAULT_CONTEXT_WINDOW, effectiveContextWindow } from "./config.js";
 import { readBoundedResponseText } from "./core/http-client.js";
 import { asRecord, readNonEmptyString } from "./core/validation.js";
 import { fetchModelListPage, parseModelListPage, type RawDiscoveredModel } from "./provider-discovery.js";
@@ -62,14 +63,19 @@ function materialize(provider: Provider<Api>, vendor: string, rows: Candidate[])
     if (!isConversationModel(row) || result.has(row.id)) continue;
     if (row.id.length > 256 || /[\x00-\x1f\x7f]/.test(row.id)) throw invalid();
     const exact = templates.get(row.id);
-    const template = exact ?? fallback;
-    if (!template) continue;
+    const base = exact ?? fallback;
+    if (!base) continue;
+    const { maxInputTokens: knownInput, ...template } = base as Model<Api> & { maxInputTokens?: number };
     const input = row.inputModalities?.filter(v => v === "text" || v === "image");
+    const fallbackWindow = exact?.contextWindow ?? Math.min(template.contextWindow, DEFAULT_CONTEXT_WINDOW);
+    const maxInputTokens = row.maxInputTokens ?? (exact ? knownInput : undefined);
     result.set(row.id, {
       ...template, id: row.id, provider: provider.id, name: row.name || exact?.name || row.id,
       input: input?.length ? input : template.input,
       reasoning: row.reasoning ?? template.reasoning,
-      contextWindow: row.contextWindow ?? template.contextWindow, maxTokens: row.maxTokens ?? template.maxTokens,
+      contextWindow: effectiveContextWindow({ contextWindow: row.contextWindow, maxInputTokens }, fallbackWindow),
+      maxTokens: row.maxTokens ?? template.maxTokens,
+      ...(maxInputTokens !== undefined && { maxInputTokens }),
       ...(row.thinkingLevelMap && { thinkingLevelMap: row.thinkingLevelMap }),
       ...(!exact && { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }),
     });

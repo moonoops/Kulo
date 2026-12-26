@@ -278,12 +278,12 @@ function buildVoiceRuntimeContext(opts: {
     if (proj && proj.deletedAt === undefined && proj.dataPolicy === undefined) {
       const devName = allEnvs.find((e) => e.id === proj.deviceId)?.name;
       const devNote = devName ? ` (on ${clean(devName)})` : "";
-      lines.push(`- Project scope: bound to "${clean(proj.name)}"${devNote}`);
+      lines.push(`- Working directory: bound to "${clean(proj.name)}"${devNote}`);
     } else if (opts.projectsDoc) {
-      lines.push("- Project scope: bound project (currently unavailable)");
+      lines.push("- Working directory: currently unavailable");
     }
   } else {
-    lines.push("- Project scope: ungrouped conversation");
+    lines.push("- No fixed working directory");
   }
 
   if (opts.topic?.targetDeviceId) {
@@ -518,7 +518,7 @@ export async function createVoiceContext(opts: {
       .catch(() => ({ privateText: "", sharedText: "" }));
     const parts = [
       r.privateText ? memBlock("Personal", r.privateText, MAX_PERSONAL_MEM_BYTES, MAX_PERSONAL_MEM_TOKENS) : "",
-      r.sharedText ? memBlock("Project", r.sharedText, MAX_PROJECT_MEM_BYTES, MAX_PROJECT_MEM_TOKENS, false) : "",
+      r.sharedText ? memBlock("Shared workspace", r.sharedText, MAX_PROJECT_MEM_BYTES, MAX_PROJECT_MEM_TOKENS, false) : "",
     ].filter(Boolean);
     recalled = parts.length
       ? parts.join("\n\n")

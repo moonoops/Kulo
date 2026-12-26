@@ -29,9 +29,6 @@ export interface LocalRawRagPresetSpec {
 export const QWEN3_EMBED_INSTRUCT =
   "Given a search query, retrieve relevant memories or conversation excerpts that answer or relate to the query";
 
-export const QWEN3_RERANK_INSTRUCT =
-  "Given a search query, retrieve relevant memory or conversation excerpts that answer or relate to the query";
-
 export const LOCAL_EMBEDDING_PRESETS: readonly LocalRawRagPresetSpec[] = [
   {
     id: "local-qwen3-embedding-4b",
@@ -243,14 +240,6 @@ export function formatQwen3EmbedInput(text: string, inputType: "query" | "docume
   if (inputType !== "query") return text;
   if (text.startsWith("Instruct:")) return text;
   return `Instruct: ${QWEN3_EMBED_INSTRUCT}\nQuery: ${text}`;
-}
-
-export function formatQwen3RerankPair(query: string, documents: readonly string[]): { query: string; documents: string[] } {
-  const formattedQuery = query.startsWith("<Instruct>:")
-    ? query
-    : `<Instruct>: ${QWEN3_RERANK_INSTRUCT}\n<Query>: ${query}`;
-  const formattedDocs = documents.map((d) => (d.startsWith("<Document>:") ? d : `<Document>: ${d}`));
-  return { query: formattedQuery, documents: formattedDocs };
 }
 
 export function normalizeAndTruncateVector(raw: readonly number[], targetDim?: number): Float32Array | null {

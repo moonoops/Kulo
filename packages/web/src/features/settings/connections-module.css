@@ -35,3 +35,7 @@
   background: var(--surface-secondary);
   color: var(--foreground);
 }
+
+.kulo-connection-table .kulo-settings-table-content { min-width: 0; }
+.kulo-connection-table .kulo-settings-table-primary { width: 100%; }
+.kulo-connection-table .kulo-connection-copy { overflow-wrap: anywhere; }

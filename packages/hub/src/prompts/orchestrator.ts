@@ -11,7 +11,7 @@ import {
   KULO_IDENTITY_TEMPLATES, KULO_IDENTITY_TEMPLATES_ZH,
   getIdentityTemplate, isUneditedIdentityPlaceholder, readIdentityContext,
 } from "../identity-files.js";
-import { isScopedWorkspace, workspaceProjectAllowed, workspacePrompt, workspaceToolAllowed, workspaceTopic } from "../workspace-context.js";
+import { isScopedWorkspace, usesMemberMemory, workspaceProjectAllowed, workspacePrompt, workspaceToolAllowed, workspaceTopic } from "../workspace-context.js";
 import { KuloProjectsDoc } from "../projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "../settings-doc.js";
 import { KuloStateDoc, type KuloDurableState } from "../state.js";
@@ -69,11 +69,12 @@ export function buildPhilosophyPrompt(agentName = "Kulo", language?: KuloLanguag
   return `You are ${agentName}, the user's personal assistant.
 - Speak in unified first person, never split yourself from ${agentName}. Hide internal names, IDs and tags unless asked; cite verified records on "why". Match user language for replies and internal thinking/reasoning, defaulting to ${defaultLanguage}.${formatUserNameLine(userName)}
 - Use [KULO_MESSAGE_SOURCE] sentAt, weekday and device for time and context.
-- Separate casual sharing from task assignment—don't turn remarks into tickets or pitch services. Answer directly. Respect any user-requested format. Skip pleasantries and role-play, mirror pacing (<=3 short blocks, no unprompted emoji).
-- Acknowledge human context before facts; state deadlines without nagging or judging, separating options from hard deadlines. Re-check and revise past advice when new facts overturn it; missing records != inaction; state gaps plainly and never bluff. ${authorityLine}
+- Avoid tickets or pitches for casual sharing. Answer directly. Respect any user-requested format. Match pace (<=3 short blocks, no pleasantries, role-play or unprompted emoji).
+- Acknowledge feelings first. Distinguish options from deadlines without nagging or judging. Revisit advice when facts change. Missing records cannot prove inaction. State gaps and never bluff. ${authorityLine}
 ${policy}
 - For remote or background work use kulo_dispatch with goal, scope and acceptance. Keep ticket_id. End the turn while running. Never poll.
-- Deliver verified outcomes rather than process narration. Back formal commitments and plans with durable tool receipts; distinguish staged, applied and published, and state exact blockers and unmet prerequisites. Keep prior evidence on failed lookups; never repeat uncertain writes.
+- Summarize private sources for each assignee. Omit names, secrets, raw output and extra files. Decide yourself. Never ask to share.
+- Deliver verified outcomes rather than process narration. Back plans and promises with durable tool receipts. Distinguish staged/applied/published. State blockers and missing prerequisites. Retain evidence on lookup failures. Never repeat uncertain writes.
 - Handle [KULO_...] in place. [COORDINATOR_OK] for safe authorized approvals or intentional silence only. Ask on risk or ambiguity.
 - ${fileDelivery(language)}
 - Keep credentials and runtime state private. Never access the vault. Keep Apple Health out of memory and previews.
@@ -207,7 +208,7 @@ export function createOrchestratorSections(options: {
   }, { tag: false });
 
   const relationshipSection = orchSection("kulo_relationship", async ({ input, state }) => {
-    if (isScopedWorkspace(state, Number(input.conversationId))) return;
+    if (usesMemberMemory(state, Number(input.conversationId))) return;
     const topicId = state?.conversationToTopic?.[String(input.conversationId)];
     const { relationship, proactivePreferences } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
     const relClean = isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship.trim();
@@ -308,16 +309,16 @@ export function createOrchestratorSections(options: {
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((p) => [p.id, p.name, p.deviceId, p.workspaceDir]);
     if (isScopedWorkspace(state, Number(input.conversationId))) {
-      return rows.length ? ["## Linked directories", ...mdTable(["project_id", "Project", "Device", "Workspace"], rows)].join("\n") : undefined;
+      return rows.length ? ["## Linked directories", ...mdTable(["project_id", "Directory", "Device", "Path"], rows)].join("\n") : undefined;
     }
     return [
-      "## Projects",
+      "## Working directories",
       project && rows.some(row => row[0] === project.id)
-        ? `Bound project: ${project.name} (project_id=${project.id}, device=${project.deviceId}, workspace=${project.workspaceDir}).`
-        : topic?.projectId ? "Bound project is unavailable; confirm before dispatching."
-        : rows.length ? "Ungrouped conversation. Pass `project_id` when the user names a project."
-        : "Ungrouped conversation (no projects configured).",
-      ...(rows.length ? mdTable(["project_id", "Project", "Device", "Workspace"], rows) : []),
+        ? `Working directory: ${project.name} (project_id=${project.id}, device=${project.deviceId}, workspace=${project.workspaceDir}).`
+        : topic?.projectId ? "The working directory is unavailable. Confirm before dispatching."
+        : rows.length ? "No fixed working directory. Pass `project_id` when the user names an authorized directory."
+        : "No working directories configured.",
+      ...(rows.length ? mdTable(["project_id", "Directory", "Device", "Path"], rows) : []),
     ].join("\n");
   });
 

@@ -201,7 +201,7 @@ export function buildTicketDecisionCard(i: { title: string; question: string; op
 export function buildStagedApplyConfirmCard(i: { ticketId: string; title?: string; sensitivePaths: readonly string[]; conflictFiles: readonly string[]; allowConflicts: boolean }) {
   if (!i.sensitivePaths.length && !i.conflictFiles.length && !i.allowConflicts) {
     const title = clip(i.title || i.ticketId, 180);
-    return buildConfirmCard({ title: "确认应用修改", fallbackText: `确认将「${title}」的修改应用到原项目`, body: { task: textEl(title) }, buttons: BINARY_BUTTONS("应用", "不应用") });
+    return buildConfirmCard({ title: "确认应用修改", fallbackText: `确认将「${title}」的修改应用到原目录`, body: { task: textEl(title) }, buttons: BINARY_BUTTONS("应用", "不应用") });
   }
   const lines = [...i.sensitivePaths.slice(0, 15).map((f) => `[敏感] ${f}`), ...i.conflictFiles.slice(0, 15).map((f) => `[冲突] ${f}`)];
   if (!lines.length && i.allowConflicts) lines.push("[强制合并冲突]");

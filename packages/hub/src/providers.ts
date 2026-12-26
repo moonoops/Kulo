@@ -21,7 +21,7 @@ import { registerLazyBedrockProvider } from "@earendil-works/pi-ai/lazy-bedrock-
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import * as P from "@kulo/protocol";
-import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, normalizeProviderBaseUrl, type KuloModelConfig } from "./config.js";
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, effectiveContextWindow, normalizeProviderBaseUrl, tokenLimit, type KuloModelConfig } from "./config.js";
 import { cloneJson, readJsonFile, SerialQueue, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { LOCAL_KEYLESS_SYNTHETIC_API_KEY, supportsKeylessLocalModel } from "./local-model-endpoint.js";
@@ -121,6 +121,18 @@ export class FileModelsStore implements ModelsStore {
   #load() { return (this.#cache ??= loadJsonMap<ModelsStoreEntry>(this.#file)); }
   #save(m: Record<string, ModelsStoreEntry>) { writeJsonFileAtomic(this.#file, m, { mode: 0o644, pretty: true }); }
   async read(id: string) { const e = this.#load()[id]; return e ? cloneJson(e) : undefined; }
+  // Re-registering a provider on settings changes must not lose a narrower
+  // server limit. Cached effective windows include past user choices, so read
+  // only explicit route ceilings for the same endpoint and protocol.
+  inputLimits(id: string, url: string, apiFor: (model: string) => P.CustomProviderApi) {
+    const result = new Map<string, number>();
+    const rows = this.#load()[id]?.models;
+    if (Array.isArray(rows)) for (const m of rows) {
+      const ceiling = tokenLimit(m?.maxInputTokens);
+      if (ceiling && m.provider === id && m.baseUrl === url && typeof m.id === "string" && m.api === apiFor(m.id)) result.set(m.id, ceiling);
+    }
+    return result;
+  }
   async write(id: string, entry: ModelsStoreEntry) { const m = this.#load(); m[id] = cloneJson(entry); this.#save(m); }
   async delete(id: string) { const m = this.#load(); if (Object.hasOwn(m, id)) { delete m[id]; this.#save(m); } }
 }
@@ -295,7 +307,7 @@ export class KuloProviderManager {
       this.#registerApiProvider({
         id: GW_ID, name: cfg.gatewayName?.trim() || "默认兼容网关", api: cfg.apiMode,
         baseUrl: cfg.baseUrl, modelBaseUrl: gwUrl, apiKeyLabel: "KULO_API_KEY", cw,
-        models: [...gwIds].map((id) => gwMap.get(id) ?? { id }), allStreams: true, isGateway: true, gatewayIds: gwIds,
+        models: [...gwIds].map((id) => gwMap.get(id) ?? { id }), allStreams: true, isGateway: true,
         resolveAuth: (cred) => {
           const r = this.#gatewayApiKey(cred, cfg.baseUrl);
           return r ? { auth: { apiKey: r.key, baseUrl: gwUrl }, env: { [API_KEY_ORIGIN_ENV]: PC.getOriginSafe(cfg.baseUrl)! }, source: r.source } : undefined;
@@ -339,15 +351,31 @@ export class KuloProviderManager {
   #registerApiProvider(spec: {
     id: string; name: string; api: P.CustomProviderApi; baseUrl: string; modelBaseUrl: string;
     preset?: string; apiKeyLabel: string; cw: number; models: P.CustomModelConfig[];
-    resolveApi?: (id: string) => P.CustomProviderApi; allStreams: boolean; isGateway?: boolean; gatewayIds?: Set<string>;
+    resolveApi?: (id: string) => P.CustomProviderApi; allStreams: boolean; isGateway?: boolean;
     resolveAuth: (c: Credential | undefined) => { auth: { apiKey: string; baseUrl: string }; env?: Record<string, string>; source: string } | undefined;
   }) {
     const apiFor = spec.resolveApi ?? (() => spec.api);
+    // Older saved models may predate input ceilings. A registry match may
+    // narrow the working window, but must not become a cached route limit.
+    const makeEntry = (m: P.CustomModelConfig, url = spec.modelBaseUrl, fallback = spec.cw) => {
+      const api = apiFor(m.id);
+      const input = m.maxInputTokens === undefined && m.contextWindow !== undefined
+        ? tokenLimit(this.metadataRegistry.lookup(m.id, { preset: spec.preset, api })?.maxInputTokens) : undefined;
+      const entry = input && input < m.contextWindow! ? { ...m, contextWindow: input } : m;
+      return PC.createCustomModelEntry(spec.id, url, api, entry, fallback);
+    };
+    const configuredModels = () => {
+      const cached = this.modelsStore.inputLimits(spec.id, spec.modelBaseUrl, apiFor);
+      return new Map(spec.models.map(m => {
+        const ceiling = cached.get(m.id);
+        return [m.id, ceiling ? { ...m, maxInputTokens: Math.min(m.maxInputTokens ?? ceiling, ceiling) } : m];
+      }));
+    };
     const headers: ProviderHeaders | undefined = spec.api === "anthropic-messages" ? { "anthropic-version": "2023-06-01" } : undefined;
-    this.models.setProvider(withGoSessions(createProvider({
+    const provider = createProvider({
       id: spec.id, name: spec.name, baseUrl: spec.baseUrl, ...(headers ? { headers } : {}),
       auth: { apiKey: { name: spec.apiKeyLabel, resolve: async ({ credential }) => spec.resolveAuth(credential) } },
-      models: spec.models.filter(P.isConversationModel).map((m) => PC.createCustomModelEntry(spec.id, spec.modelBaseUrl, apiFor(m.id), m, spec.cw)),
+      models: [...configuredModels().values()].filter(P.isConversationModel).map(m => makeEntry(m)),
       fetchModels: async (ctx) => {
         const live = this.#cfg;
         const effUrl = spec.isGateway && live ? live.baseUrl : spec.baseUrl;
@@ -357,19 +385,30 @@ export class KuloProviderManager {
         const discovered = await fetchLiveProviderModels({ baseUrl: effUrl, api: effApi, apiKey: key, ...(spec.preset ? { preset: spec.preset } : {}), signal: ctx.signal });
         this.#recordRefresh(spec.id);
         const cw = live?.contextWindow ?? spec.cw;
-        if (spec.isGateway) {
-          const liveMap = new Map((live?.gatewayModels ?? []).map((gm) => [gm.id, gm]));
-          const discMap = new Map(discovered.map((m) => [m.id, m]));
-          return [...new Set([...(spec.gatewayIds ?? []), ...discMap.keys()])]
-            .filter((id) => P.isConversationModel({ ...liveMap.get(id), ...discMap.get(id), id }))
-            .map((id) => PC.createCustomModelEntry(spec.id, effModelUrl, effApi, liveMap.get(id) ?? { id }, cw));
+        const merged = configuredModels();
+        for (const m of discovered) {
+          const selected = merged.get(m.id) ?? { id: m.id };
+          const meta = spec.isGateway ? { ...m, ...selected } : { ...selected, ...m };
+          merged.set(m.id, { ...meta, ...PC.resolveModelLimits(selected, m) });
         }
-        const merged = new Map<string, P.CustomModelConfig>(spec.models.map((m) => [m.id, m]));
-        for (const m of discovered) merged.set(m.id, { ...merged.get(m.id), ...m });
-        return [...merged.values()].filter(P.isConversationModel).map((m) => PC.createCustomModelEntry(spec.id, effModelUrl, apiFor(m.id), m, cw));
+        return [...merged.values()].filter(P.isConversationModel).map(m => makeEntry(m, effModelUrl, cw));
       },
       api: spec.allStreams ? allApiStreams() : API_STREAM_FACTORIES[spec.api](),
-    })));
+    });
+    // Pi restores stored runtime models before fetching. Reapply current limits
+    // to a matching cache row instead of reviving an old route or a larger cap.
+    this.models.setProvider(withGoSessions({ ...provider, refreshModels: async ctx => {
+      const configured = configuredModels();
+      const stored = ctx.stored && { ...ctx.stored, models: ctx.stored.models.flatMap(m => {
+        if (!isModelType(m, "chat") || m.provider !== spec.id || m.baseUrl !== spec.modelBaseUrl || typeof m.id !== "string" || m.api !== apiFor(m.id)) return [];
+        const selected = configured.get(m.id);
+        if (!selected) return [m];
+        if (!P.isConversationModel(selected)) return [];
+        const limits = PC.resolveModelLimits(selected, { maxTokens: m.maxTokens });
+        return [makeEntry({ ...selected, ...limits })];
+      }) };
+      await provider.refreshModels!({ ...ctx, stored });
+    } }));
   }
 
   #syncSubscriptionModels(subs: Record<string, P.CustomModelConfig[]> | undefined) {
@@ -385,15 +424,18 @@ export class KuloProviderManager {
         const tpls = [...cur, ...(this.#builtinTemplates.get(pid) ?? []).filter((m) => !cur.some((e) => e.id === m.id))];
         const byId = new Map(cur.map((m) => [m.id, m]));
         for (const e of entries) {
-          const tpl = PC.subscriptionModelTemplate(pid, e.id, tpls);
+          const template = PC.subscriptionModelTemplate(pid, e.id, tpls) as Model<Api> & { maxInputTokens?: number };
+          const { maxInputTokens: _templateInput, ...tpl } = template;
           const known = tpl.id === e.id;
+          const limits = PC.resolveModelLimits(e, known ? template : undefined);
+          const fallback = known ? tpl.contextWindow : Math.min(DEFAULT_CONTEXT_WINDOW, tpl.contextWindow);
           const thinkingLevelMap = PC.sanitizeThinkingLevelMapForApi(e.thinkingLevelMap, tpl.api) ?? tpl.thinkingLevelMap;
           const input = e.modalities ? e.modalities.filter((m): m is "text" | "image" => m === "text" || m === "image")
             : e.vision !== undefined ? (e.vision ? ["text" as const, "image" as const] : ["text" as const]) : [...tpl.input];
           byId.set(e.id, {
-            ...tpl, id: e.id, name: e.name?.trim() || (known ? tpl.name : e.id),
+            ...tpl, ...limits, id: e.id, name: e.name?.trim() || (known ? tpl.name : e.id),
             input: input.length ? input : ["text"], reasoning: e.reasoning ?? tpl.reasoning,
-            contextWindow: e.contextWindow ?? tpl.contextWindow, maxTokens: e.maxTokens ?? tpl.maxTokens,
+            contextWindow: effectiveContextWindow(limits, fallback), maxTokens: limits.maxTokens ?? tpl.maxTokens,
             ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
             ...(!known ? { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } : {}),
           });
@@ -475,7 +517,7 @@ export class KuloProviderManager {
       const outputModalities = raw.outputModalities?.length ? raw.outputModalities : reg?.outputModalities?.length ? reg.outputModalities : base?.outputModalities;
       const inferred = P.inferModelPurpose(compact({ id: raw.id, purpose: raw.purpose ?? reg?.purpose, outputModalities }));
       const purpose = raw.purpose ?? reg?.purpose ?? base?.purpose ?? (inferred !== "chat" ? inferred : undefined);
-      const metadataSource: P.ModelMetadataSource = raw.contextWindow !== undefined || raw.maxTokens !== undefined || raw.inputModalities?.length
+      const metadataSource: P.ModelMetadataSource = raw.contextWindow !== undefined || raw.maxInputTokens !== undefined || raw.maxTokens !== undefined || raw.inputModalities?.length
         ? "provider-api" : reg ? reg.source : base ? "pi-ai" : "default";
       if (purpose && purpose !== "chat") {
         return {
@@ -490,6 +532,7 @@ export class KuloProviderManager {
       const api: P.CustomProviderApi = presetMeta?.supportedApis && match?.api && (P.CUSTOM_PROVIDER_APIS as readonly string[]).includes(match.api)
         ? (match.api as P.CustomProviderApi) : targetApi;
       const contextWindow = raw.contextWindow ?? reg?.contextWindow ?? base?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxInputTokens = raw.maxInputTokens ?? raw.contextWindow ?? reg?.maxInputTokens ?? base?.maxInputTokens;
       const maxTokens = Math.min(raw.maxTokens ?? reg?.maxTokens ?? base?.maxTokens ?? DEFAULT_MAX_TOKENS, contextWindow);
       const modalities: P.ModelModality[] = raw.inputModalities?.length ? [...raw.inputModalities]
         : reg?.inputModalities?.length ? [...reg.inputModalities] : base?.modalities?.length ? [...base.modalities] : ["text"];
@@ -515,7 +558,7 @@ export class KuloProviderManager {
       return compact({
         id: raw.id, outputModalities: outputModalities ? [...outputModalities] : undefined,
         name: raw.name || reg?.name || base?.name || raw.id, api, reasoning, thinkingEnabled: reasoning,
-        vision: modalities.includes("image"), modalities, contextWindow, maxTokens,
+        vision: modalities.includes("image"), modalities, contextWindow, maxInputTokens, maxTokens,
         supportedThinkingLevels, thinkingLevelMap, thinkingLevels,
         nativeTools: MP.resolveDefaultNativeTools({ modelId: raw.id, api, officialSource, presetId: presetMeta?.id, registryEntry: reg }),
         metadataSource,

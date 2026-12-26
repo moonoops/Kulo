@@ -3,6 +3,7 @@ import type * as D from "@earendil-works/pi-durable";
 import type { MainBrainEffectiveCapabilityHints, MainBrainToolHandler } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import type { McpOutputTurn } from "./external-agent-tools.js";
+import type { AndroidCalls } from "./capability-kernel.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { isSilentAckPrefix } from "./main-brain-live.js";
@@ -24,6 +25,7 @@ export type MainBrainToolScope = Pick<
 >;
 
 export interface MainBrainAuthorizedTurn {
+  androidCalls?: AndroidCalls;
   output?: McpOutputTurn;
   batchForeground?: boolean; enabledTools?: readonly string[];
   scopedTools?: string[];
@@ -53,6 +55,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
+  androidCalls?: AndroidCalls;
   workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
   output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;

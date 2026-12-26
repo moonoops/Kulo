@@ -340,7 +340,7 @@ export function KuloTaskRail(p: RailProps) {
   const cCopy = cTk && (stop
     ? [t("停止当前任务？", "Stop current task?"), t(`停止「${cTk.title}」，并取消后续执行。`, `Stop “${cTk.title}” and cancel subsequent execution.`), t("停止任务", "Stop task")]
     : disc
-    ? [t("丢弃未合入改动并关闭？", "Discard unmerged changes and close?"), t(`关闭「${cTk.title}」将丢弃隔离副本中尚未合入的改动并释放项目写锁。`, `Closing “${cTk.title}” will discard unmerged staged changes and release the project write lock.`), discLbl]
+    ? [t("丢弃未合入改动并关闭？", "Discard unmerged changes and close?"), t(`关闭「${cTk.title}」将丢弃隔离副本中尚未合入的改动并释放目录写锁。`, `Closing “${cTk.title}” will discard unmerged staged changes and release the folder write lock.`), discLbl]
     : [t("停止并归档此任务？", "Stop and archive this task?"), t(`「${cTk.title}」仍在进行中，归档将先停止任务并删除该卡片。`, `“${cTk.title}” is still active. Archiving will stop it and delete this card.`), t("停止并归档", "Stop & archive")]);
   const pvCtx = pv ? { state: pv.state, client: pv.client, connected: conn, onStop: pv.onStop } : null;
 

@@ -6,6 +6,7 @@ import { useI18n } from "../../kulo-i18n";
 import { generateClientId } from "../../lib/async-hooks";
 import { clearConnectionDraftSecrets, McpTransportFields, type ConnectionDraft, type DraftOps } from "./connection-setup-inputs";
 import { parseMcpPaste, type ParsedMcpServer } from "./mcp-paste-parser";
+import { guardImeEnter } from "./device-api";
 import { onSubmitForm } from "./settings-shared-utils";
 
 function applyParsed(s: ParsedMcpServer, cur: ConnectionDraft): ConnectionDraft {
@@ -54,7 +55,7 @@ export function McpCustomForm(p: {
   };
 
   return (
-    <form id="kulo-add-mcp-form" autoComplete="off" className="kulo-form-stack" onSubmit={onSubmitForm(p.onSubmit)}>
+    <form onKeyDown={guardImeEnter} id="kulo-add-mcp-form" autoComplete="off" className="kulo-form-stack" onSubmit={onSubmitForm(p.onSubmit)}>
       {p.mode === "preset" && p.selectedPreset?.helpUrl && (
         <Link className="self-start text-xs" href={p.selectedPreset.helpUrl} target="_blank" rel="noopener noreferrer">
           {t("官方指南", "Official guide")}<Link.Icon />

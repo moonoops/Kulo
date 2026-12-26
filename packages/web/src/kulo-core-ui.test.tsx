@@ -134,8 +134,8 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     });
     expect(() => setLanguage("en")).not.toThrow();
     eq([getLanguage(), translate("外观", "Appearance")], ["en", "Appearance"]);
-    const zhM = "通用,模型,智能体,工具技能,记忆,授权凭据,系统权限,设备互联,定时任务,已归档会话".split(",");
-    const enM = "General,Models,Agents,Tools & skills,Memory,Credentials,System permissions,Devices,Scheduled tasks,Archived conversations".split(",");
+    const zhM = "通用,模型,智能体,工具技能,记忆,连接与凭据,系统权限,设备互联,定时任务,已归档会话".split(",");
+    const enM = "General,Models,Agents,Tools & skills,Memory,Connections & credentials,System permissions,Devices,Scheduled tasks,Archived conversations".split(",");
     const ids = SETTINGS_MODULES.map((m) => m.id);
     eq([SETTINGS_MODULES.map((m) => m.title), ids.map((id) => settingsModuleTitle(id, "en")),
       ids.map((id) => settingsModuleTitle(id, "zh-CN"))],
@@ -157,10 +157,9 @@ describe("kulo-app UI, errors, i18n, tasks & identity diff", () => {
     const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), (m) => m[1]);
     eq(new Set(ids).size, ids.length);
     expect(btns.some(b => b.includes('aria-label="本话题使用"'))).toBe(false);
-    ["添加附件", "使用统计"].forEach((l) => {
-      const hits = btns.filter((b) => b.includes(`aria-label="${l}"`));
-      eq([hits.length, hits[0]?.includes('aria-expanded="false"')], [1, true]);
-    });
+    const attachments = btns.filter(b => b.includes('aria-label="添加附件"'));
+    eq([attachments.length, attachments[0]?.includes('aria-expanded="false"')], [1, true]);
+    expect(html).not.toMatch(/aria-label="(?:使用统计|剩余额度)"/);
     ok(html, ['role="tablist"', "提醒事项", "持续任务"]);
     expect(html.match(/role="tabpanel"/g)).toHaveLength(1);
     const DONE = "已完成";

@@ -5,7 +5,7 @@
  */
 
 export const KULO_DISPATCH_DESCRIPTION =
-  "Run a task as yourself using your configured model. Only Kulo can choose a member_id from kulo_status(action='members'). Include applicable assignment_versions. Keep ticket_id for follow-up. Use project_id for authorized directories. Omit project_id for temporary work outside a bound project. Use target_scope ('hub_local'|'sender_device') when ungrouped; execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of copying prose; reuse command_id on retry.";
+  "Run a task as yourself using your configured model. Only Kulo can choose a member_id from kulo_status(action='members'). Include applicable assignment_versions. Keep ticket_id for follow-up. Use project_id for authorized directories. Omit project_id for temporary work outside a linked directory. Use target_scope ('hub_local'|'sender_device') when ungrouped; execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of copying prose; reuse command_id on retry.";
 
 export const KULO_DISPATCH_GOAL_DESCRIPTION =
   "Self-contained goal. Include only authorized context. Omit private notes, identity documents and secrets.";
@@ -18,9 +18,6 @@ export const KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION =
 
 export const KULO_STOP_DESCRIPTION =
   "Stop a Ticket immediately (never auto-resumes). Skip if card action already carries systemEffect: ticket_stopped.";
-
-export const KULO_REPORT_DESCRIPTION =
-  'Report progress, a blocker, completion or failure to the originating conversation. Include concrete results and verification. Staged files await authorized review and publication. A ready report does not prove delivery. Report material changes promptly.';
 
 export const KULO_UI_SHOW_DESCRIPTION =
   'Publish an interactive HeroUI v3 card (choices, forms, selectable tables; read `genui-cards` for multi-element/tabbed/chart cards). Example: `{"root":"main","elements":{"main":{"type":"Stack","props":{"gap":"md"},"children":["q","go"]},"q":{"type":"Choice","props":{"field":"choice","options":[{"value":"a","label":"Option A"}],"required":true}},"go":{"type":"Button","props":{"actionId":"ok","label":"Confirm","variant":"primary"}}},"state":{"values":{}}}` + `actions:[{"id":"ok","label":"Confirm","kind":"submit"}]` (<=80 elements, depth 8; no JS/style/class/URLs).';

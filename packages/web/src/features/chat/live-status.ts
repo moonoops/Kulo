@@ -60,8 +60,8 @@ connection_read|查阅连接资料|Reading via connection
 connection_use|调用外部连接|Using connection
 kulo_connection_request|申请连接权限|Requesting connection access
 kulo_connection_decide|处理连接授权|Deciding connection access
-kulo_projects_read|查看项目信息|Checking projects
-kulo_projects_write|更新项目信息|Updating project
+kulo_projects_read|查看目录信息|Checking folder details
+kulo_projects_write|更新目录信息|Updating folder details
 kulo_settings_read|查看设置|Checking settings
 kulo_settings_update|更新设置|Updating settings
 kulo_assistant_digests|查看通知摘要|Reading notification digests

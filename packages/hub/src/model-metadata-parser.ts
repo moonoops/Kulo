@@ -3,7 +3,7 @@ import { asRecord, compact, isRecord } from "./core/validation.js";
 import { GOOGLE_APIS, GOOGLE_VALID_WIRE_LEVELS, sanitizeModalitiesList } from "./provider-connections.js";
 
 export interface ModelMetadataEntry {
-  name?: string; contextWindow?: number; maxTokens?: number;
+  name?: string; contextWindow?: number; maxInputTokens?: number; maxTokens?: number;
   inputModalities?: P.ModelModality[]; outputModalities?: P.ModelModality[];
   reasoning?: boolean; reasoningEfforts?: string[]; reasoningToggle?: boolean; reasoningAlwaysOn?: boolean;
   webSearch?: boolean; purpose?: P.ModelPurpose; source: "models.dev" | "litellm";
@@ -108,9 +108,7 @@ function mergeModalities(a?: readonly P.ModelModality[], b?: readonly P.ModelMod
 }
 
 const positiveInt = (v: unknown): number | undefined => {
-  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
-  const r = Math.round(v);
-  return r >= 1 && r <= 10_000_000 ? r : undefined;
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= 10_000_000 ? v : undefined;
 };
 const stripResourcePrefix = (id: string) => id.trim().toLowerCase().replace(/^publishers\/[^/]+\/models\//, "").replace(/^models\//, "");
 const stripVersionDate = (id: string) => VERSION_DATE_STRIPS.reduce((cur, re) => cur.replace(re, ""), stripResourcePrefix(id));
@@ -213,6 +211,7 @@ function mergeEntry(
 ): ModelMetadataEntry {
   if (!primary) return { ...secondary };
   const contextWindow = primary.contextWindow ?? secondary.contextWindow;
+  const maxInputTokens = primary.maxInputTokens ?? (primary.contextWindow === undefined ? secondary.maxInputTokens : undefined);
   const rawMax = primary.maxTokens ?? secondary.maxTokens;
   const maxTokens = contextWindow && rawMax ? Math.min(rawMax, contextWindow) : rawMax;
   const pickArr = <T>(a?: T[], b?: T[]) => (a?.length ? [...a] : b?.length ? [...b] : undefined);
@@ -226,7 +225,7 @@ function mergeEntry(
     : primary.reasoningAlwaysOn ? undefined
     : secondary.reasoningToggle ? true : undefined;
   return compact({
-    name: primary.name || secondary.name || undefined, contextWindow, maxTokens,
+    name: primary.name || secondary.name || undefined, contextWindow, maxInputTokens, maxTokens,
     inputModalities, outputModalities: pickArr(primary.outputModalities, secondary.outputModalities),
     reasoning: primary.reasoning ?? secondary.reasoning,
     reasoningEfforts: pickArr(primary.reasoningEfforts, secondary.reasoningEfforts),
@@ -254,7 +253,8 @@ function parseModelsDevCatalog(raw: unknown): CatalogBuckets {
       const explicitPurpose = typeof item.type === "string" ? PURPOSE_MAP[item.type.trim().toLowerCase()] : undefined;
       if (explicitPurpose === "skip") continue;
       const limit = asRecord(item.limit);
-      const contextWindow = positiveInt(limit?.context) ?? positiveInt(limit?.input);
+      const maxInputTokens = positiveInt(limit?.input);
+      const contextWindow = positiveInt(limit?.context) ?? maxInputTokens;
       const rawOutput = positiveInt(limit?.output);
       const maxTokens = contextWindow && rawOutput ? Math.min(rawOutput, contextWindow) : rawOutput;
       const mods = asRecord(item.modalities);
@@ -273,7 +273,7 @@ function parseModelsDevCatalog(raw: unknown): CatalogBuckets {
       );
       const name = typeof item.name === "string" && item.name.trim() && item.name.trim() !== id ? item.name.trim().slice(0, 120) : undefined;
       const entry: ModelMetadataEntry = compact({
-        name, contextWindow, maxTokens, inputModalities, outputModalities, reasoning, ...reasoningOpts, purpose, source: "models.dev" as const,
+        name, contextWindow, maxInputTokens, maxTokens, inputModalities, outputModalities, reasoning, ...reasoningOpts, purpose, source: "models.dev" as const,
       });
       bucket[id] = entry;
       const bare = id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
@@ -320,7 +320,8 @@ function mergeLiteLLMCatalog(base: CatalogBuckets, rawLiteLLM: unknown): Catalog
       if (item.supports_web_search === true) noteSearch(providerId, id);
       continue;
     }
-    const contextWindow = positiveInt(item.max_input_tokens) ?? positiveInt(item.max_tokens);
+    const maxInputTokens = positiveInt(item.max_input_tokens);
+    const contextWindow = maxInputTokens ?? positiveInt(item.max_tokens);
     const rawOut = positiveInt(item.max_output_tokens) ?? positiveInt(item.max_tokens);
     const maxTokens = rawOut && contextWindow && rawOut === contextWindow && contextWindow >= 500_000
       ? undefined : rawOut && contextWindow ? Math.min(rawOut, contextWindow) : rawOut;
@@ -340,7 +341,7 @@ function mergeLiteLLMCatalog(base: CatalogBuckets, rawLiteLLM: unknown): Catalog
     parsed.push({
       providerId, id,
       entry: compact({
-        contextWindow, maxTokens, inputModalities, outputModalities,
+        contextWindow, maxInputTokens, maxTokens, inputModalities, outputModalities,
         reasoning, ...reasoningOpts,
         webSearch, purpose: modePurpose && modePurpose !== "chat" ? modePurpose : undefined, source: "litellm" as const,
       }),

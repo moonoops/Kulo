@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ReactNode } from "react";
 import * as P from "@kulo/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, is, len, mo, rej, stubStorage } from "../../../test/helpers/fixtures";

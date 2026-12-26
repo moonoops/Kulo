@@ -72,7 +72,7 @@ async function selectionVersion(tx: Tx, { doc, personality }: HistoryState, sour
 }
 
 function unavailable(): never {
-  throw new BuiltinMemoryError(409, "summary_source_changed", "记忆设置、话题或项目权限有变化，请重新选择话题。");
+  throw new BuiltinMemoryError(409, "summary_source_changed", "记忆设置、话题或目录权限有变化，请重新选择话题。");
 }
 
 /** The chooser reads metadata only. Never scan history while opening settings. */

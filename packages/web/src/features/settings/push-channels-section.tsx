@@ -172,7 +172,7 @@ export function PushChannelsSection() {
           emptyState={<div className="kulo-table-empty-state">{t("尚未添加外部通知通道。", "No external notification channels added.")}</div>}
           columns={<TableCols cols={cols} />}
         >
-          {list.channels.map((ch) => {
+          {list.channels.filter(ch => ch.type !== "telegram").map((ch) => {
             const { id, name } = ch;
             const res = tests[id];
             const [stLabel, stColor] = channelStatus(ch, res);
@@ -216,7 +216,7 @@ export function PushChannelsSection() {
       </div>
       {act.error && !del && <StatusAlert status="danger">{act.error}</StatusAlert>}
       {!secret?.inEditor && secretPanel}
-      {canManage && editor && (
+      {canManage && editor && (editor === "new" || editor.type !== "telegram") && (
         <PushChannelModal
           channel={editor === "new" ? undefined : editor} onClose={() => closeEditor()} onSaved={saved}
           onAccessDenied={onDenied} signingSecretPanel={secret?.inEditor && secretPanel}

@@ -303,7 +303,10 @@ export class SettingsTitleRunner {
     this.#tasks.get(id)?.cancel();
     if (titleConvId === undefined || this.#stops.has(titleConvId) || this.#closed) return;
     const ctx = this.#life.context;
-    const stop = this.#h.harness.conversation(titleConvId as ConversationId, ctx).then((c) => c?.abort(ctx, { background: true }))
+    // A deleted title job has no sender to reclaim withdrawn inputs.
+    const stop = this.#h.harness.conversation(titleConvId as ConversationId, ctx).then(async (c) => {
+      await c?.abort(ctx, { background: true });
+    })
       .catch((e: unknown) => void (!this.#closed && !ctx.abortSignal?.aborted && console.error("[KuloSettingsTitle] Could not stop deleted title", titleConvId, e instanceof Error ? e.name : "error")))
       .finally(() => this.#stops.delete(titleConvId));
     this.#stops.set(titleConvId, stop);

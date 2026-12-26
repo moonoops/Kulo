@@ -4,7 +4,7 @@ import { captureLiveFrame, usableShare } from "./live-frame";
 import type { CallVideo, VideoSource } from "./voice-webrtc";
 
 export interface CallUiSelection {
-  topicId: string; projectId?: string | null; settings?: string;
+  topicId: string; settings?: string;
   model?: string; client?: string; task?: { topicId?: string; status?: string };
 }
 
@@ -21,7 +21,7 @@ export function voiceUiContext(target: string, ui?: CallUiSelection): VoiceUiCon
   if (!ui) return { platform, page: "chat" };
   if (ui.settings) {
     const page = ["defaultAI", "apps", "api", "models", "background", "voice"].includes(ui.settings) ? "models"
-      : ui.settings === "projects" ? "project" : ["home", "archives", "schedules"].includes(ui.settings) ? "home" : "settings";
+      : ["home", "archives", "schedules"].includes(ui.settings) ? "home" : "settings";
     return { platform, page };
   }
   if (ui.task) {
@@ -30,7 +30,7 @@ export function voiceUiContext(target: string, ui?: CallUiSelection): VoiceUiCon
   }
   if (ui.topicId !== target) return { platform, page: "other" };
   const model = safeLabel(ui.model), client = safeLabel(parseMainBrainProviderId(ui.client) ?? ui.client);
-  return { platform, page: ui.projectId ? "project" : "chat", ...(model ? { model } : {}), ...(client ? { client } : {}) };
+  return { platform, page: "chat", ...(model ? { model } : {}), ...(client ? { client } : {}) };
 }
 
 export const liveCostLabel = (usage?: VoiceCallUsage) =>

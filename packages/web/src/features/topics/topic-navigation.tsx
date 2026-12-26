@@ -58,7 +58,11 @@ export const TopicTreeRow = memo(function TopicTreeRow({
     const saved = await collaborationApi.saveTopic({ id: topic.id, revision: c.revision, done });
     onTopicsChange((topics) => mergeSavedTopic(topics, saved));
   }, { fallbackError: t("无法更新事项", "Could not update this item") });
-  const control = item ? (
+  const history = item && topic.projectId && c.done === undefined;
+  const control = history ? (
+    <Button variant="ghost" isIconOnly size="sm" className="kulo-topic-disclosure" aria-label={t(`标记完成 ${topic.title}`, `Mark ${topic.title} complete`)}
+      isDisabled={!connected || changeDone.busy} onPress={() => void changeDone.run(true)}>{icon("history", 14, true)}</Button>
+  ) : item ? (
     <Checkbox variant="primary" isSelected={!!c.done} onChange={(done) => void changeDone.run(done)}
       isDisabled={!connected || changeDone.busy} aria-label={t(`完成事项 ${topic.title}`, `Complete ${topic.title}`)}>
       <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>

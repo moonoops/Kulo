@@ -14,7 +14,7 @@
   <a href="https://github.com/moonoops/Kulo/releases"><img src="https://img.shields.io/github/v/release/moonoops/Kulo?color=blue" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3%20%7C%20Edge%20Apache--2.0-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20watchOS%20%7C%20Android-111827" alt="Platforms">
-  <img src="https://img.shields.io/badge/node-%E2%89%A522.20-059669" alt="Node.js >= 22.20">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.24-059669" alt="Node.js >= 22.24">
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@
 
 ---
 
-**Kulo** 将分散在多台电脑、移动设备与外部编码工具上的 AI 能力整合到同一个常驻主脑之下。用户通过任意设备与唯一主脑对话，由主脑按任务类型、所在设备与安全边界，并行调度内置专家角色及本机已安装的外部智能体，覆盖软件开发、设备操控、文档预览、实时语音与日常主动提醒。
+**Kulo** 把电脑、移动设备和外部 AI 工具连接到同一个工作区。你可以直接和某个 Agent 聊天，也可以在话题里邀请多个 Agent 协作。Kulo 可以根据你的指派，把开发、文档处理和设备操作交给合适的成员，并把结果带回原对话。
 
 ---
 
@@ -58,27 +58,27 @@
 - **主备热备容灾**：可配对一台备用 Hub 实时增量备份状态，主节点离线后自动接管，恢复后再无损回切，并具备防双主冲突机制，保证个人中枢长期在线不中断。
 - **全终端接入与多路径连接**：支持桌面、Web、命令行及 iPhone / Apple Watch / Android 接入。iOS 与 watchOS 负责对话交互、离线提醒与健康同步；**Android 端同时支持作为移动端执行环境（Env）受 Hub 细粒度权限控制**。连接自动按 **局域网 → 公网直连 → 官方 Cloudflare Workers 穿透/中继 → Tailscale** 择优切换。
 - **P2P 穿透与脱敏通知服务**：官方托管且支持自建的 [`@kulo/p2p-signal`](packages/p2p-signal/README.md) 仅协助建立点对点连接，不经手任何对话内容；[`@kulo/push-relay`](packages/push-relay/README.md) 通过端到端加密转发离线提醒，服务端不可见正文，同时支持直连 APNs 及 Bark / ntfy / Webhook。
-- **记忆存储与外部生态**：内置基于 SQLite（`pi-durable` + `memory.sqlite`）的双库持久化记忆，在主脑层严格隔离私密个人记忆与项目共享记忆；外部统一接入 10+ ACP 智能体、标准 MCP 工具及飞书、Spark 邮件、Home Assistant、Apple Health 等服务。
+- **记忆与外部服务**。Hub 在本地保存对话，按成员和任务授权范围提供相关记忆。Agent 可以使用已连接的 ACP 客户端、MCP 工具和个人应用。
 
 ---
 
 <a id="collaboration"></a>
-## 1 对 1 对 N 协作、模型分层与记忆隔离
+## Agent 协作、后台模型与记忆权限
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kulo-agent-flow-zh-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/kulo-agent-flow-zh-light.svg">
-    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 1 对 1 对 N 协作架构：用户多渠道对接主脑、本地小模型常驻兜底、并行派发 Worker、内置分库记忆与权限沙箱">
+    <img src="assets/readme/kulo-agent-flow-zh-light.svg" alt="Kulo 协作流程。主脑和其他 Agent 分工执行任务，Hub 按成员和任务范围提供工作记忆。">
   </picture>
 </p>
 
-- **1 对 1 对 N 协作模式**：用户（**1**）通过任意终端始终与同一个常驻主脑（**1**）交互；主脑既可选用交互体验最好的大模型，也可直接通过 ACP 接入外部智能体担任主脑。复杂任务由主脑并行派发给后台多个执行单元（**N**），统筹 6 类内置专家角色与 10+ 外部 ACP 工具协同完成。
-- **大模型与本地小模型分工**：大模型专注于对话理解、任务拆解与最终验收；本地或轻量小模型（如 oMLX / Ollama）常驻后台，静默处理通知与飞书降噪、简报整理、话题标题润色、记忆提取与死循环巡检，既不打断主对话，也节省云端消耗。
-- **派单传递与结果复核**：主脑派发任务时附带清晰目标、约束与已读文件清单（避免重复检索），并仅注入当前任务所需工具；Worker 在系统沙箱与独立代码副本中执行，完成后仅提交变更差异（Diff）与摘要，自动唤醒主脑复核后再决定是否合入主仓库。
-- **内置分库记忆**：主脑与 Worker 共用本地 SQLite 记忆引擎（`memory.sqlite`），并在宿主层严格执行双库权限边界：
-  - **私密库（个人记忆 + 身份与约定文档）**：保存个人偏好、私人经历与长期约定，**仅主脑可读可写，Worker 与外部智能体完全无法访问**。
-  - **共享库（项目记忆 + 工作记忆）**：保存项目架构、技术规范与任务经验，**主脑只读，Worker 按当前任务作用域只读检索并通过候选事实提交主脑审核写入**。
+- 在「Agents 管理」中为成员**选择模型、思考强度和指令**。你可以在对话里点名，也可以让 Kulo 协调多个成员。任务会记录实际选中的成员，后续恢复时会再次核对模型连接和授权。
+- **后台模型**可以整理通知、生成简报、提取记忆和巡检任务。你可以继续在主对话里沟通。
+- **任务交付与复核**从原对话发起。成员收到任务目标、约束和可用工具。对使用暂存副本的任务，你可以先查看结果和变更差异，再决定是否合入。
+- Hub 根据成员身份、话题和任务范围管理**记忆权限**。
+  - 私人笔记归各自的 Agent。把工作交给其他成员时，Hub 不会把私人笔记一并转交。
+  - 成员只收到适用于这次任务且获准使用的工作记忆和共享偏好。你可以在设置中查看和调整这些内容。
 
 ---
 
@@ -95,12 +95,12 @@
 
 1. **跨设备多节点常驻运行**：Agent Loop 集中运行于 Hub，执行环境（Env）按任务目标自动分配，解决电脑休眠断线与跨机切换问题。内置局域网、公网、官方 Cloudflare Workers 穿透/中继及 Tailscale 多种连接方式，配合主备 Hub 自动容灾，确保 24 小时不离线。
 2. **Super Agent 非阻塞协同编排**：由一个交互体验优异的主脑统筹任务并分配给多个专业 Agent，解放用户注意力，告别多窗口人工搬运上下文。支持接入 Codex、Claude Code、Gemini CLI、Antigravity 等工具协同工作；对话全程非阻塞，运行中可随时插话纠偏，或通过 `/btw` 开启侧边支线追问而不打乱主记录。
-3. **复用现有 AI 订阅与多模态交互**：支持通过 ACP / CLI 直接接入 Google Antigravity、Codex、Claude Code 等已登录服务作为主控或执行模型，同时集成 TTS、全双工实时语音通话（Live）与生图/修图能力，充分利用已有的 Gemini / ChatGPT / Claude 订阅与 API 赠金，无需重复付费。
+3. **复用已有订阅**时，可选择 Antigravity 或 Pi 作为外部主脑，也可以为其他 Agent 连接 Codex、Claude Code 等客户端。工作区还支持语音对话、朗读和图像生成。
 4. **全终端接入与 Android 受控执行**：支持 macOS / Linux / Windows、Web、iPhone、Apple Watch（独立表端）与 Android 全终端接入及加密离线提醒。其中 **Android 端除日常交互外，还支持作为执行环境（Env）接入 Hub**，在细粒度授权下执行屏幕操作、应用控制、文件读取与状态获取。
-5. **多层持久化记忆与隐私分库**：通过内置 SQLite（`pi-durable` + `memory.sqlite`）持久化方案实现跨对话记忆接续、原话检索与混合召回，在宿主边界将主脑私密长期记忆与项目共享工作记忆彻底隔离。
+5. **跨对话记忆**让 Agent 能够延续之前的工作。Hub 按当前成员的授权范围提供记忆和历史检索。
 6. **文档与可视化工作流优化**：内置 20 种生成式 UI 交互组件与内联矢量图，解决纯文本长段回复难读、难决策的问题；HTML、Word、多表 Excel、PPT 与 PDF 在对话页直接渲染预览，省去下载再切换外部软件的繁琐步骤，并可在预览弹窗底部直接追问或一键接管电脑画面。
 7. **本地小模型 24 小时主动助理**：本地或轻量小模型（oMLX / Ollama）常驻后台，持续分拣 macOS 通知中心、飞书增量消息、Spark 邮件、Home Assistant 智能家居与 Apple Health 运动健康数据，过滤噪音并仅将关键事项整理为提醒卡片。
-8. **权限沙箱与长时运行容错**：后台任务运行于系统沙箱（Seatbelt / Bubblewrap）及独立代码副本，日常零打扰，仅在敏感代码合入、外部工具授权、界面自定制与家居物理动作三条红线处弹窗确认；内置死循环检测、模型额度耗尽原地换模续跑与独立签名回滚工具 `kulo-rescue`。
+8. **权限沙箱与恢复**支持按任务使用系统沙箱或暂存副本。对使用暂存副本的任务，可在合入前审阅差异。独立的 `kulo-rescue` 工具支持版本回滚。
 
 ---
 
@@ -123,8 +123,8 @@
   <tr>
     <td width="50%" valign="top">
       <img src="assets/readme/ui-task-detail-zh.png" alt="隔离代码副本并行开发与队友核验视图">
-      <br><strong>独立副本并行与角色交叉核验</strong><br>
-      <sub>查看侦察与审计角色实时进度、任务交接记录与执行耗时，核对变更差异后再合入主仓库。</sub>
+      <br><strong>独立副本与 Agent 交叉复核</strong><br>
+      <sub>查看成员进度、交接记录与执行耗时，核对变更差异后再决定是否合入。</sub>
     </td>
     <td width="50%" valign="top">
       <img src="assets/readme/ui-voice-call-zh.png" alt="实时语音通话与工作台并行交互">
@@ -194,7 +194,7 @@
 
 ### 2. 从源码构建运行
 
-需要 **Node.js ≥ 22.20.0** 与 **pnpm 11.25.0**：
+需要 **Node.js ≥ 22.24.0** 与 **pnpm 12.31.0**：
 
 ```sh
 git clone https://github.com/moonoops/Kulo.git
@@ -245,7 +245,7 @@ pnpm --filter @kulo/env exec agent-browser install
 | **桌面端** | macOS 14+ (arm64 `.dmg`)、Linux (x64/arm64 `.deb` & `AppImage`)、Windows (NSIS 实验性构建) |
 | **网页与终端** | 现代桌面及移动端浏览器；跨平台命令行 TUI |
 | **手机与手表端** | iOS、独立 watchOS、Android（支持交互与推送；Android 兼任移动端受控执行环境 Env） |
-| **中控与执行环境** | Node.js ≥ 22.20（支持 macOS Seatbelt、Linux Bubblewrap 与 Windows 隔离） |
+| **中控与执行环境** | Node.js ≥ 22.24（支持 macOS Seatbelt、Linux Bubblewrap 与 Windows 隔离） |
 
 </details>
 

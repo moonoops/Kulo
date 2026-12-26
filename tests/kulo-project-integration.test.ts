@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,16 +12,14 @@ import type { KuloHub } from "@kulo/hub";
 import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type {
-  CapabilityConfigurationInput, MediaJobSource, ProjectView, RolePreset, SettingsAssistantContext,
+  CapabilityConfigurationInput, ProjectView, RolePreset, SettingsAssistantContext,
   StagedWorkspaceDiffSummary,
 } from "@kulo/protocol";
 import { processFingerprint } from "../packages/env/src/worker-supervisor.js";
-import { ExecutionFileError } from "../packages/hub/src/execution-files.js";
+import { ExecutionFileError, writeExecutionFile } from "../packages/hub/src/execution-files.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { KuloSkills } from "../packages/hub/src/skills.js";
-import { createMediaExporter, type MediaExportOptions } from "../packages/hub/src/tools-media-export.js";
 import { materializeSkill, type SkillToolsOptions } from "../packages/hub/src/tools-capability-setup.js";
-import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import {
   createHubFixture, isOrchestratorContext, seedKuloTicket, textTurn, toolTurn,
 } from "./helpers/hub-harness.js";
@@ -225,6 +224,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const det = await f.ticket(c1.id);
     eq([det.directoryId, det.scratchDir?.startsWith(p1.workspaceDir)], [p1.directoryId, false]);
     await failCode(f.dispatch("cd", { projectId: p1.id, envId: "other" }), "agent_device_conflict");
+    await failCode(f.dispatch("unbound-path", { originConversationId: ord.conversationId, workspaceDir: f.dir }), "project_required");
     await failCode(f.dispatch("cw", { projectId: p1.id, workspaceDir: f.dir }), "project_binding_conflict");
 
     const p2 = await f.project("del-p");
@@ -616,7 +616,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
   });
 });
 
-describe("execution transfers (media export & skill materialization)", () => {
+describe("execution transfers (attachment & skill materialization)", () => {
   async function txFx() {
     const dir = useTempDir("kulo-tx-");
     const [ws, scratch] = [j(dir, "ws"), j(dir, "scratch")];
@@ -624,19 +624,17 @@ describe("execution transfers (media export & skill materialization)", () => {
     const env = new NodeExecutionEnv({ cwd: ws });
     const h = await Harness.open(new MemoryStorage(), { models: createModels(), registry: createRegistry() }, BG);
     registerCleanup(() => h.close(BG));
-    const uploads = new KuloUploadStore(j(dir, "hub-uploads"));
     const bytes = Buffer.alloc(700_000, "x");
-    const asset = uploads.saveUpload({ name: "gen.txt", mimeType: "text/plain", bytes, ownerId: "agent:12" });
-    const source: MediaJobSource = { conversationId: 12, topicId: "root", ticketId: "t1", projectId: "p1", envId: "remote", runEpoch: 1, readOnly: false };
+    const hash = createHash("sha256").update(bytes).digest("hex");
     let active = true;
-    const assertActive = vi.fn(async () => void (!active && fail(new ExecutionFileError(403, "execution_revoked", "已撤销"))));
-    const validateInput = vi.fn(async (id: string, sc: MediaJobSource) =>
-      void (!uploads.canReadUpload(id, `agent:${sc.conversationId}`, () => false) && fail(new ExecutionFileError(403, "asset_denied", "无权"))));
-    const opts: MediaExportOptions = { scope: async () => source, assertActive, validateInput, uploads: () => uploads, harness: () => h };
-    const exporter = createMediaExporter(opts);
-    const api = { env, conversationId: 12, callId: "exp-1" } as unknown as ToolExecutionApi;
-    const exp = (p: string, over: Record<string, unknown> = {}, callId = "exp-1", fresh = false) =>
-      (fresh ? createMediaExporter(opts) : exporter)({ asset_id: asset.id, path: p, ...over }, { ...api, callId } as ToolExecutionApi, BG);
+    const assertActive = async () => {
+      if (!active) throw new ExecutionFileError(403, "execution_revoked", "已撤销");
+    };
+    const transfer = (target: string, overwrite = false, content = bytes) => writeExecutionFile({
+      env, root: ws, target, hash, size: bytes.length, overwrite, assertActive, context: BG,
+      chunks: (async function* () { yield content; })(),
+    });
+    const api = { env, conversationId: 12, callId: "skill-1" } as unknown as ToolExecutionApi;
     const skills = new KuloSkills({ harness: h, stateDir: j(dir, "hub-priv") });
     await skills.initialize();
     const skillOpts: SkillToolsOptions = { get: () => skills, audience: () => "worker", executionScope: async () => ({ scratchDir: scratch, assertActive }) };
@@ -648,23 +646,26 @@ describe("execution transfers (media export & skill materialization)", () => {
       });
       return s;
     };
-    return { dir, ws, scratch, env, h, uploads, bytes, source, api, exp, skills, skillOpts, skillSrc, revoke: () => void (active = false) };
+    return { dir, ws, scratch, env, bytes, api, transfer, skills, skillOpts, skillSrc, revoke: () => void (active = false) };
   }
 
-  it("transfers bounded media chunks, guards overwrites/paths/revocation & reconciles receipts", async () => {
+  it("transfers bounded chunks, verifies data, and guards overwrites, paths and revocation", async () => {
     const f = await txFx();
     const app = vi.spyOn(f.env, "appendFile");
     const out = "assets/out.txt";
-    const r1 = await f.exp(out);
+    const r1 = await f.transfer(out);
     eq([r1.path, r1.path.includes("hub-uploads"), fs.readFileSync(r1.path).equals(f.bytes)], [j(f.ws, out), false, true]);
-    eq([app.mock.calls.map((c) => (c[1] as Uint8Array).length), (await f.exp(out, {}, "exp-1", true)).reused, app.mock.calls.length], [[262_144, 262_144, 175_712], true, 3]);
-    await failCode(f.exp("two.txt"), "media_export_command_conflict");
+    eq([app.mock.calls.map((c) => (c[1] as Uint8Array).length), (await f.transfer(out)).reused, app.mock.calls.length], [[262_144, 262_144, 175_712], true, 3]);
     writeFile(r1.path, "edited");
-    await failCode(f.exp(out), "media_export_target_changed");
+    await failCode(f.transfer(out), "execution_file_exists");
+    const changed = Buffer.from(f.bytes);
+    changed[0] = 1;
+    await failCode(f.transfer(out, true, changed), "execution_source_changed");
+    is(rd(r1.path), "edited");
 
     writeFile(j(f.ws, "ex.txt"), "keep");
-    await failCode(f.exp("ex.txt", {}, "c2"), "execution_file_exists");
-    await f.exp("ex.txt", { overwrite: true }, "c3");
+    await failCode(f.transfer("ex.txt"), "execution_file_exists");
+    await f.transfer("ex.txt", true);
     eq(fs.readFileSync(j(f.ws, "ex.txt")).equals(f.bytes), true);
 
     const flush = f.env.flushFile.bind(f.env);
@@ -674,36 +675,29 @@ describe("execution transfers (media export & skill materialization)", () => {
       return res;
     });
     spyFlush(() => writeFile(j(f.ws, "race.txt"), "conc"));
-    await failCode(f.exp("race.txt", {}, "c4"), "execution_file_exists");
+    await failCode(f.transfer("race.txt"), "execution_file_exists");
     eq(fs.readdirSync(f.ws).filter((n) => n.endsWith(".partial")), []);
 
     fs.symlinkSync(f.dir, j(f.ws, "lnk"));
-    const priv = f.uploads.saveUpload({ name: "p.txt", mimeType: "text/plain", bytes: Buffer.from("p"), ownerId: "agent:99" });
-    await runSeq([["../out.txt", {}, "c5", false, "invalid_execution_path"],
-      ["lnk/o.txt", {}, "c6", false, "execution_symlink_denied"], ["ro.txt", {}, "c7", true, "media_export_scope_denied"],
-      ["p.txt", { asset_id: priv.id }, "c8", false, "asset_denied"],
-    ] as const, ([p, over, id, ro, code]) => ((f.source.readOnly = ro), failCode(f.exp(p, over, id), code)));
+    await failCode(f.transfer("../out.txt"), "invalid_execution_path");
+    await failCode(f.transfer("lnk/o.txt"), "execution_symlink_denied");
+    is(fs.existsSync(j(f.dir, "o.txt")), false);
 
-    const commit = f.h.commit.bind(f.h);
-    let cc = 0;
-    const cSpy = vi.spyOn(f.h, "commit").mockImplementation(async (...a) => (++cc === 2 ? fail("receipt gap") : commit(...a)));
-    await expect(f.exp("rcpt.txt", {}, "c9")).rejects.toThrow("receipt gap");
-    cSpy.mockRestore();
-    eq((await f.exp("rcpt.txt", {}, "c9", true)).reused, true);
     const fdSpy = vi.spyOn(f.env, "flushDir");
     fdSpy.mockResolvedValueOnce({ ok: false, error: new FileError("not_supported", "old daemon") });
-    eq((await f.exp("compat.txt", {}, "c11")).reused, false);
+    eq((await f.transfer("compat.txt")).reused, false);
     eq([fdSpy.mock.calls.at(-1)?.[0], fs.readFileSync(j(f.ws, "compat.txt")).equals(f.bytes)], [f.ws, true]);
 
     const rmSpy = vi.spyOn(f.env, "remove");
     fdSpy.mockResolvedValueOnce({ ok: false, error: new FileError("io_error", "dir fsync failed") });
-    await failCode(f.exp("dirfail.txt", {}, "c12"), "io_error");
+    await failCode(f.transfer("dirfail.txt"), "io_error");
     eq([rmSpy.mock.calls.length, fs.readFileSync(j(f.ws, "dirfail.txt")).equals(f.bytes)], [0, true]);
     fdSpy.mockRestore();
     rmSpy.mockRestore();
+    is((await f.transfer("dirfail.txt")).reused, true);
 
     spyFlush(() => f.revoke());
-    await failCode(f.exp("stop.txt", {}, "c10"), "execution_revoked");
+    await failCode(f.transfer("stop.txt"), "execution_revoked");
     eq(fs.existsSync(j(f.ws, "stop.txt")), false);
   });
 

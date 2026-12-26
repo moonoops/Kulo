@@ -419,6 +419,11 @@ export class AppleHealthStore {
   getClusterMeta(): (HealthSyncMeta & { sha256?: string }) | undefined {
     return this.withReadDb((db) => (db ? { ...readSyncMeta(db), sha256: this.#backupSha } : undefined));
   }
+  listSourceIdentities() {
+    return this.withReadDb(db => (db?.prepare(
+      "SELECT source_device_id, source_kind FROM health_sources ORDER BY source_device_id",
+    ).all() ?? []).map(r => ({ sourceDeviceId: String(r.source_device_id), sourceKind: P.AppleHealthSourceKindSchema.parse(r.source_kind) })));
+  }
   getStatus(config: P.AppleHealthOwnerConfig): P.AppleHealthOwnerStatus { return this.withReadDb((db) => statusFor(db, config, epochOrZero(db))); }
   getCoverage(categories: readonly P.AppleHealthAllCategory[]): AppleHealthCoverage { return this.withReadDb((db) => coverageFor(db, categories)); }
   getSyncState(sourceDeviceId: string, config: P.AppleHealthOwnerConfig): P.AppleHealthSourceSyncState {

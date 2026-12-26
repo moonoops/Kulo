@@ -9,7 +9,7 @@ export const RECOVERY_REVIEW_INTERVAL_MS = 60_000;
 export const MAX_RECOVERY_ATTEMPTS = 2;
 const WAIT_LABELS = {
   user: "等待用户确认", coordinator: "主脑研判中", env: "等待设备", time: "等待约定时间",
-  external: "等待外部结果", project: "等待项目可用", connection: "等待连接授权", quota: "额度暂停",
+  external: "等待外部结果", project: "等待目录可用", connection: "等待连接授权", quota: "额度暂停",
 } as const;
 const DONE = new Set(["closed", "stopped", "ready"]);
 const TERM_DONE = { status: "terminal", outcome: { status: "completed", result: null } } as const;

@@ -11,9 +11,10 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import * as P from "@kulo/protocol";
 import { KuloHub, startKuloHubServer } from "@kulo/hub";
 import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
-import { KuloPersonality, PersonalityDoc } from "../packages/hub/src/personality.js";
+import { KuloPersonality, PersonalityDoc, RelationshipReviewsDoc } from "../packages/hub/src/personality.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
+import { SettingsTitleRunner, type SettingsAssistantHost } from "../packages/hub/src/settings-client-context.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import {
@@ -612,6 +613,27 @@ describe("settings assistant protocol flow, attachments, sessions, dispatch, and
 });
 
 describe("settings assistant safety boundaries", () => {
+  it("opens reference forms in Data & memory, including edits from another identity page", async () => {
+    const f = makeFixture({ enableLocalEnv: false });
+    f.provider.setResponses([() => txt("ready")]);
+    const hub = await openHub(f.init), sa = hub.settingsAssistant;
+    await sa.send("prepare", { ...ctx, module: "connections" }, "conn-start");
+    await settledText(hub, "ready");
+    const navigate = async (id: string) => (await snap(hub)).actions.find((a) => a.id === `connection-page:${id}`);
+    const input = await sa.prepareConnection({ category: "information", kind: "custom", name: "打印机位置" }, "note");
+    mo(await navigate("note"), { module: "identity", intent: "configure-memory", clientId: ctx.clientId });
+    const saved = await hub.connectionManager.submitInput(input.id, ctx.clientId, {
+      name: "打印机位置", category: "information", kind: "custom", typeLabel: "参考信息",
+      credentialFields: [{ key: "content", label: "内容" }], secrets: { content: "楼梯旁" },
+    });
+    sa.updateContext({ ...ctx, module: "identity" });
+    const edit = await sa.prepareConnection({ connectionId: saved.id }, "edit-note");
+    mo(edit, { category: "information", connectionId: saved.id, expectedRevision: saved.revision });
+    mo(await navigate("edit-note"), { module: "identity", intent: "configure-memory" });
+    await sa.prepareConnection({ category: "credential", kind: "ssh", name: "开发机" }, "credential");
+    mo(await navigate("credential"), { module: "connections", clientId: ctx.clientId });
+  });
+
   it("enforces field validation, stale revision, undo conflict, dirty context, scopes, browser binding, and cross-window confirm", async () => {
     const f = makeFixture({ enableLocalEnv: false });
     f.provider.setResponses(Array.from({ length: 12 }, () => () => txt("ok")));
@@ -831,6 +853,26 @@ describe("settings assistant safety boundaries", () => {
 });
 
 describe("settings session titles & appearance customization", () => {
+  it("waits for one abort when a deleted title job has withdrawn inputs", async () => {
+    const wait = deferred<void>();
+    const abort = vi.fn(async () => {
+      await wait.promise;
+      return { withdrawn: [{ conversationId: 11 }] };
+    });
+    const conversation = vi.fn(async () => ({ abort }));
+    const runner = new SettingsTitleRunner({ harness: { conversation } } as unknown as SettingsAssistantHost, s => s, async () => {});
+    runner.cancel(9, 11);
+    runner.cancel(9, 11);
+    const closed = vi.fn();
+    const done = runner.close().then(closed);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(closed).not.toHaveBeenCalled();
+    wait.resolve();
+    await done;
+    expect(conversation).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledExactlyOnceWith(expect.anything(), { background: true });
+  });
+
   async function titleFix(respondTitle: FauxResponseFactory) {
     const f = makeFixture({ providerId: "settings-title-test", models: [{ id: "test" }], enableLocalEnv: false, respondTitle });
     f.provider.setResponses(Array.from({ length: 30 }, () => () => fauxAssistantMessage("check")));
@@ -1121,6 +1163,7 @@ describe("KuloPersonality unit & durability", () => {
     const saved = await first.p.saveRelationship({ expected: (await first.rel()).version, content: "手动维护", summary: "手动" });
     const savedBefore = await first.rel();
     await first.harness.commit(async tx => {
+      (await tx.doc(RelationshipReviewsDoc)).conversationIds = [8, 17];
       const state = await tx.doc(PersonalityDoc);
       Object.assign(state.settings.relationshipUpdate, { enabled: true, intervalDays: 2, time: "03:00", timeZone: "Asia/Shanghai" });
       state.settings.recentWorkEnabled = false;
@@ -1140,6 +1183,7 @@ describe("KuloPersonality unit & durability", () => {
     is((await second.p.snapshot()).revision, snapshot.revision);
     await rejS(second.enable(), 400);
     expect(collect).not.toHaveBeenCalled();
+    eq((await second.harness.snapshot(RelationshipReviewsDoc, BG))?.conversationIds, [8, 17]);
     eq(await second.rel(), savedBefore);
   });
 
@@ -1191,6 +1235,15 @@ describe("personality HTTP, user-managed files, tool boundary & usage", () => {
     expect(usage.cacheHitRate).toBeCloseTo(0.35);
     mo(usage.models.find((m) => m.provider === "provider-a"), { inputTokens: 100, cacheHitRate: 0.6, totalTokens: 105 });
     mo(usage.models.find((m) => m.provider === "provider-b"), { inputTokens: 100, cacheHitRate: 0.1, totalTokens: 102 });
+    const review = await f.hub.harness.createConversation({ ownership: { kind: "ownerless" }, agent: {
+      model: (await f.hub.rootConversation.agent(BG)).model, extensions: [], tools: [],
+    } }, BG);
+    const historical = { ...txt("historical review"), provider: "old-review", model: "legacy", timestamp: Date.now() };
+    await (await review.submit({ type: "write", entry: { kind: AssistantEntry.kind, model: [historical] } }, BG)).wait(BG);
+    await f.hub.harness.commit(async tx => { (await tx.doc(RelationshipReviewsDoc)).conversationIds = [Number(review.id)]; }, BG);
+    const withReview = await f.hub.computeUsageStats();
+    is(withReview.turns, 3);
+    mo(withReview.models.find(m => m.provider === "old-review"), { model: "legacy", turns: 1 });
 
     is((await get("", null)).status, 401);
     const init = await pSnap();

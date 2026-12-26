@@ -11,7 +11,7 @@ import {
 import { CAT_REACTION_MS, CAT_SUCCESS_MS, catAppearanceForState as look, catMotion as motion, createCatAnimationLoop as animLoop, type CatState } from "./cat-motion";
 import { CatPicker } from "./cat-picker";
 import * as prefs from "./cat-preferences";
-import { DeviceName, DevicePresence, DeviceTypeIcon, WatchConnectionBadge,
+import { DeviceName, DevicePresence, DeviceTypeIcon,
   deviceDisplayKind as kind, formatDeviceLabel as label, orderDevices, } from "./device-identity";
 
 vi.mock("@heroui/react", async (orig) => {
@@ -261,10 +261,11 @@ it("cat avatar crops, image picker & device identity", () => {
     ["watchos", "watchos", "ios"]);
   ok(render(<DeviceTypeIcon kind="watchos" size={22} />), [KULO_ICONS.watch]);
   ok(render(<DeviceTypeIcon kind="ios" size={22} />), [KULO_ICONS.smartphone]);
-  const wb = (mode?: Parameters<typeof WatchConnectionBadge>[0]["mode"]) => render(<WatchConnectionBadge mode={mode} />);
-  (["direct-lan", "direct-public", "direct-relay"] as const).forEach((m) => ok(wb(m), ["直连"]));
-  ok(wb("companion-relay"), ["经 iPhone 中继"]);
-  eq(wb(), "");
+  ok(render(<DeviceTypeIcon kind="android" size={22} />), [KULO_ICONS["android-phone"]]);
+  ok(render(<DeviceTypeIcon kind="ios" formFactor="tablet" size={22} />), [KULO_ICONS.tablet]);
+  for (const shape of ["laptop", "desktop", "server", "mini"] as const) {
+    ok(render(<DeviceTypeIcon kind="computer" formFactor={shape} size={22} />), [KULO_ICONS[shape]]);
+  }
   const DEV = "Dev-Laptop.local";
   const MINI = "Macmini.local";
   const TAG = "kulo-device-local-tag";

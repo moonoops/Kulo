@@ -5,9 +5,9 @@
   "private": true,
   "description": "Kulo: A self-hosted, always-on personal agent across devices",
   "type": "module",
-  "packageManager": "pnpm@11.29.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
-    "node": ">=22.20.0"
+    "node": ">=22.24.0"
   },
   "scripts": {
     "build": "pnpm -r build",
@@ -25,23 +25,24 @@
     "desktop:install": "pnpm build && node packages/desktop/scripts/install.mjs"
   },
   "devDependencies": {
-    "@earendil-works/chord": "1.10.0",
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-durable": "1.10.0",
-    "@earendil-works/pi-env": "1.10.0",
-    "@earendil-works/pi-mcp": "1.10.0",
-    "@earendil-works/pi-schema": "1.10.0",
+    "@earendil-works/chord": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-durable": "1.12.0",
+    "@earendil-works/pi-env": "1.12.0",
+    "@earendil-works/pi-mcp": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0",
     "@kulo/cli": "workspace:*",
     "@kulo/env": "workspace:*",
     "@kulo/hub": "workspace:*",
     "@kulo/protocol": "workspace:*",
     "@kulo/recovery": "workspace:*",
-    "@types/node": "^22.15.0",
+    "@types/node": "26.6.12",
     "@types/ws": "^8.18.1",
+    "@typescript/typescript6": "6.0.2",
     "esbuild": "0.28.2",
     "tsx": "^4.23.16",
-    "typescript": "^5.8.3",
-    "vitest": "^4.1.12",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2",
     "ws": "^8.23.4"
   }
 }

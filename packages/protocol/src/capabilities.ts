@@ -189,7 +189,20 @@ export const isMcpToolVisibleToApp = (meta: unknown): boolean => isMcpToolVisibl
 
 // --- Connections & MCP Servers ---
 
-export type ConnectionKind = "ssh" | "account" | "api-key" | "custom" | "app" | "mcp";
+export type ConnectionKind = "ssh" | "account" | "api-key" | "custom" | "app" | "mcp" | "connector";
+export const DEVICE_CONNECTION_DRIVERS = ["gh", "lark-cli", "spark-mail", "macos-notifications", "messages", "mail", "home-assistant", "apple-health"] as const;
+export type DeviceConnectionDriver = typeof DEVICE_CONNECTION_DRIVERS[number];
+export interface ConnectionCandidate {
+  id: string; deviceId: string; deviceName: string; driverId: DeviceConnectionDriver;
+  profile?: string; accountLabel?: string; ready: boolean; expiresAt?: number;
+}
+/** Internal, verified device binding. A display label is never an account identifier. */
+export interface DeviceConnection {
+  id: string; deviceId: string; driverId: DeviceConnectionDriver; profile: string; accountFingerprint: string;
+  revision: number; accountLabel?: string; remark?: string; allAgentsAvailable?: boolean;
+}
+export interface ConnectionAccessUpdate { expectedRevision: number; remark?: string; allAgentsAvailable?: boolean }
+export interface ConnectionBindRequest { candidateId: string; remark?: string; allAgentsAvailable?: boolean }
 export type ConnectionCategory = "app" | "credential" | "information";
 export type ConnectionApplicationId = "messages" | "mail" | "github" | "figma";
 export type ConnectionAuthType = "bearer" | "basic" | "header";
@@ -210,6 +223,7 @@ export interface McpPresetDefinition {
 }
 export interface ComposioConnectedAccountView { id: string; toolkit: string; status: string; updatedAt?: string }
 export interface ComposioConnectSessionRequest {
+  remark?: string; allAgentsAvailable?: boolean;
   id?: string; expectedRevision?: number; name?: string; apiKey?: string; allowedToolkits?: string[];
 }
 export interface McpOAuthSessionView {
@@ -222,6 +236,7 @@ export interface ConnectionSecrets {
 }
 export interface ConnectionCredentialField { key: string; label: string }
 export interface ConnectionFields {
+  remark?: string; allAgentsAvailable?: boolean;
   name: string; kind: ConnectionKind; category?: ConnectionCategory; appId?: ConnectionApplicationId;
   host?: string; port?: number; username?: string; url?: string; authType?: ConnectionAuthType;
   headerName?: string; typeLabel?: string; instructions?: string;
@@ -232,6 +247,9 @@ export interface ConnectionFields {
   mcpDisabled?: boolean; mcpAppsEnabled?: boolean;
 }
 export interface ConnectionRecordView extends ConnectionFields {
+  deviceId?: string; deviceName?: string; driverId?: DeviceConnectionDriver; accountLabel?: string; profile?: string;
+  transport?: "native" | "api" | "cli" | "mcp" | "ssh" | "webhook" | "sync" | "channel";
+  deviceStatus?: "offline" | "unsupported" | "needs_auth" | "paused";
   id: string; revision: number; status: "saved" | "verified" | "error" | "incomplete";
   hasCredential: boolean; secretFields: string[]; error?: string; hostFingerprint?: string;
   createdAt: number; updatedAt: number; source?: "form" | "chat"; canReadInformation?: boolean;

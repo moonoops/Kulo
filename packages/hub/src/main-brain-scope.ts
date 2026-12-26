@@ -12,7 +12,7 @@ interface ScopeReader {
   getTopicMeta?: (topicId: string) => Promise<MainBrainTopicMeta | undefined>;
   listProjects?: () => Promise<P.ProjectView[]>;
 }
-const changed = "话题或项目的访问权限已变更，请重新打开话题后再试。";
+const changed = "话题或目录的访问权限已变更，请重新打开话题后再试。";
 
 export interface SpecialistTurnScope {
   conversationId: number; topicId: string; workspaceAuthor?: P.WorkspaceAuthor;
@@ -73,18 +73,19 @@ export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid:
   const project = topicMeta.projectId ? projects.find((p) => p.id === topicMeta.projectId) : undefined;
   if (topicMeta.projectId !== undefined) {
     if (project?.dataPolicy !== undefined) throw new MainBrainScopeError("当前无法保证资料只留在这台设备，已暂停。");
-    if (!project || project.error || !hasValidProjectGrant(project)) throw new MainBrainScopeError(changed);
-    if (project.availability === "offline") throw new MainBrainScopeError("项目设备离线，请等它上线后再试。");
+    if (!project || project.error || project.requiresAuthorization || !hasValidProjectGrant(project)
+      || !P.matchesTopicDirectory(meta, project.id, project.grantRevision)) throw new MainBrainScopeError(changed);
+    if (project.availability === "offline") throw new MainBrainScopeError("目录所在设备离线，请等它上线后再试。");
     if (project.availability !== "ready") throw new MainBrainScopeError(changed);
     if (topicMeta.targetDeviceId && topicMeta.targetDeviceId !== project.deviceId) {
-      throw new MainBrainScopeError("指定设备与项目所在设备不一致，请先确认执行设备。");
+      throw new MainBrainScopeError("指定设备与目录所在设备不一致，请先确认执行设备。");
     }
   }
   const projectScope = project ? projectScopeKey(project) : undefined;
   if (meta.collaboration && meta.id !== "root") {
     const linked = (meta.collaboration.directories ?? []).map(ref => {
       const p = projects.find(item => item.id === ref.projectId);
-      if (!p || p.grantRevision !== ref.grantRevision || p.error || !hasValidProjectGrant(p)) throw new MainBrainScopeError(changed);
+      if (!p || p.grantRevision !== ref.grantRevision || p.requiresAuthorization || p.error || !hasValidProjectGrant(p)) throw new MainBrainScopeError(changed);
       return p;
     });
     if (project && !linked.includes(project)) linked.unshift(project);
@@ -104,7 +105,7 @@ export async function readMainBrainScope(d: ScopeReader, tid: string, cid: numbe
     return resolveMainBrainScope(meta, cid, projects);
   } catch (err) {
     if (err instanceof MainBrainScopeError) throw err;
-    throw new MainBrainScopeError("暂时无法核实话题和项目权限，请稍后重试。");
+    throw new MainBrainScopeError("暂时无法核实话题和目录权限，请稍后重试。");
   }
 }
 
@@ -115,11 +116,11 @@ export function mainBrainWorkspace(scope: Scope, federated: boolean, env: P.EnvN
   const generation = p && env?.capabilities.includes(P.WORKSPACE_CHECKPOINT_CAPABILITY) ? { workspaceEpoch: p.workspaceEpoch ?? 0 } : {};
   if (p) {
     if (!env?.online || (env.id !== p.deviceId && (federated || env.id !== localId))) {
-      throw new MainBrainScopeError("项目设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
+      throw new MainBrainScopeError("目录所在设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
     }
     if (federated) {
       if (!env.capabilities.includes(P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY)) {
-        throw new MainBrainScopeError("这台设备还不能核对项目目录权限，请先更新 Kulo。");
+        throw new MainBrainScopeError("这台设备还不能核对目录权限，请先更新 Kulo。");
       }
       return { cwd: p.workspaceDir, projectId: p.id, directoryId: p.directoryId, grantRevision: p.grantRevision, ...generation };
     }
@@ -134,7 +135,7 @@ export async function assertMainBrainScopeCurrent(
   if (!d.getTopicMeta) return;
   const current = await readMainBrainScope(d, tid, cid);
   if ((current.project?.workspaceEpoch ?? 0) !== (expected.project?.workspaceEpoch ?? 0)) {
-    throw new MainBrainScopeError("项目文件已恢复，请重新发送。");
+    throw new MainBrainScopeError("工作目录中的文件已恢复，请重新发送。");
   }
   if (current.grant !== expected.grant || current.projectScope !== expected.projectScope || current.topicMeta.targetDeviceId !== expected.topicMeta.targetDeviceId) {
     throw new MainBrainScopeError(changed);

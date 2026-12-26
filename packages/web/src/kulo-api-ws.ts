@@ -4,6 +4,7 @@ import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
 import { mergeReadCursors } from "./features/topics/topic-read-cursors";
+import { uniqueTopicSummaries } from "./features/topics/topic-tree";
 import { findRootConversationId } from "./features/shell/root-rotation";
 import { ensureMediaSession, KuloApiError, resetMediaSession } from "./kulo-api-rest";
 import { writeStored, type HubOps, type HubRuntime, type HubState, type KuloWsAckResult, type PatchHubState } from "./kulo-api";
@@ -380,6 +381,10 @@ const WS_HANDLERS: WsHandlers = {
 };
 
 export function dispatchHubWsMessage(msg: IncomingHubMsg, ctx: WsCtx): void {
+  if (msg.type === "hub.snapshot" || msg.type === "hub.topics") {
+    const topics = uniqueTopicSummaries(msg.topics);
+    if (topics !== msg.topics) msg = { ...msg, topics };
+  }
   const key = SIMPLE_PATCH[msg.type as keyof typeof SIMPLE_PATCH];
   if (key) {
     const val = "snapshot" in msg ? msg.snapshot : (msg as Record<string, unknown>)[key];

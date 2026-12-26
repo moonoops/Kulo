@@ -32,7 +32,7 @@ export interface CloudP2pRouteDeps {
   requireMobileConnector(req: IncomingMessage): void;
 }
 export interface PushChannelRouteDeps {
-  runtime: Pick<PushChannelsRuntime, "store" | "ready" | "reloadFromDisk" | "sendTest" | "sendTestPreview" | "onChannelDeleted">;
+  runtime: Pick<PushChannelsRuntime, "store" | "ready" | "reloadFromDisk" | "sendTest" | "sendTestPreview" | "onChannelDeleted" | "beginTelegram" | "confirmTelegram">;
   assertOwnerAccess(ctx: PushChannelRouteContext): void;
   canManagePushCredentials(ctx: PushChannelRouteContext): boolean;
 }
@@ -250,7 +250,31 @@ const ch = (
 const channelRouter = createHubRouter<ChannelCtx>([
   ch("GET", CH, false, true, async (_c, { rt, canManage }) => {
     if (!rt.store.vaultAvailable) await rt.reloadFromDisk();
-    return { canManagePushCredentials: canManage, vaultAvailable: rt.store.vaultAvailable, channels: parseSchema(PUBLIC_CHANNELS, rt.store.listViews(), chRespBad) };
+    return { canManagePushCredentials: canManage, vaultAvailable: rt.store.vaultAvailable, channels: parseSchema(PUBLIC_CHANNELS, rt.store.listViews().filter(c => c.type !== "telegram"), chRespBad) };
+  }),
+  ch("GET", CH + "/telegram", false, true, async (_c, { rt, canManage }) => {
+    if (!rt.store.vaultAvailable) await rt.reloadFromDisk();
+    const channels = rt.store.listViews().filter(c => c.type === "telegram");
+    return { canManagePushCredentials: canManage, vaultAvailable: rt.store.vaultAvailable,
+      channels: parseSchema(P.TelegramChannelViewSchema.array(), channels, chRespBad) };
+  }),
+  ch("POST", CH + "/telegram/begin", true, false, async (c, { rt, body }) =>
+    parseSchema(P.TelegramChallengeSchema, await rt.beginTelegram(c.authority.principalId!, parseSchema(P.TelegramBeginSchema, body, chBad)), chRespBad)),
+  ch("POST", CH + "/telegram/confirm", true, false, async (c, { rt, body }) => ({
+    channel: parseSchema(P.TelegramChannelViewSchema, await rt.confirmTelegram(c.authority.principalId!, parseSchema(P.TelegramConfirmSchema, body, chBad)), chRespBad),
+  })),
+  ch("PATCH", CH + "/telegram", true, false, async (_c, { rt, body }) => ({
+    channel: parseSchema(P.TelegramChannelViewSchema, await rt.store.updateTelegram(parseSchema(P.TelegramPolicySchema, body, chBad)), chRespBad),
+  })),
+  ch("POST", CH + "/telegram/test", true, false, async (_c, { rt, body }) => {
+    const { id, updatedAt } = parseSchema(P.TelegramBindingSchema, body, chBad);
+    return parseSchema(P.PushChannelTestResponseSchema, await rt.sendTest(id, updatedAt), chRespBad);
+  }),
+  ch("DELETE", CH + "/telegram", true, false, async (_c, { rt, body }) => {
+    const { id, updatedAt } = parseSchema(P.TelegramBindingSchema, body, chBad);
+    await rt.store.deleteChannel(id, updatedAt);
+    rt.onChannelDeleted(id);
+    return { ok: true };
   }),
   ch("POST", CH, true, false, async (_c, { rt, body }) =>
     jsonResponse(201, channelWithSecret(await rt.store.createChannel(parseSchema(P.PushChannelCreateRequestSchema, body, chBad))))),
@@ -271,4 +295,4 @@ const channelRouter = createHubRouter<ChannelCtx>([
 ], { allow405: true });
 
 export const handlePushChannelRoutes = (ctx: PushChannelRouteContext, deps: PushChannelRouteDeps): Promise<boolean> =>
-  runGroup(ctx, /^\/api\/push\/channels(?:\/[^/]*(?:\/(?:test|rotate-secret))?)?$/, channelRouter, PushChannelStoreError, () => ({ ...ctx, deps }));
+  runGroup(ctx, /^\/api\/push\/channels(?:\/[^/]*(?:\/(?:test|rotate-secret|begin|confirm))?)?$/, channelRouter, PushChannelStoreError, () => ({ ...ctx, deps }));

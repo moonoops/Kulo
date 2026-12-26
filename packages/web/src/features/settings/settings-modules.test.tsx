@@ -327,6 +327,8 @@ describe("scheduled tasks and archived conversations", () => {
   const arch = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id, title: id, archived: true, ...patch });
 
   it("lists schedules and gates queue/connection", () => {
+    const waiting = ssr(<ScheduledTasksModule loaded connected tickets={[tk("报表", { waiting: { reason: "project", since: 1 } })]} />);
+    has(waiting, ["等待目录可用"], ["等待项目"]);
     const html = ssr(<ScheduledTasksModule loaded connected actions={act} tickets={[
       tk("待执行的晨报", { schedule: { executeAt: exAt, nextRunAt: exAt, repeatEverySeconds: 86400 } }),
       tk("已停止的巡检", { status: "stopped", waiting: undefined, schedule: { executeAt: exAt, nextRunAt: null } }),
@@ -363,6 +365,15 @@ describe("scheduled tasks and archived conversations", () => {
     expect(ssr(<ArchivedConversationsModule connected loaded topics={[]} projects={[]} />)).toContain("暂无已归档会话");
     has(ssr(<KuloSettingsBoard module="archives" settings={{} as never} envs={[]} topics={[]} projects={[]} topicsLoaded={false} snapshotError="存储异常" onSnapshotRefresh={noop} onSettingsUpdated={noop} />),
       ["存储异常", "重试"]);
+  });
+
+  it("locates archived items by their current parent, including migrated and missing directory records", () => {
+    const html = ssr(<ArchivedConversationsModule loaded connected topics={[
+      arch("group", { title: "新话题名称", archived: false }),
+      arch("旧会话", { projectId: "dir", collaboration: { kind: "item", revision: 1, members: ["kulo"], parentId: "group" } }),
+      arch("历史对话", { projectId: "unavailable" }),
+    ]} projects={[{ id: "dir", name: "旧目录名称" }]} onOpen={noop} />);
+    has(html, ["新话题名称", "旧会话", "历史对话", "还原“旧会话”"], ["旧目录名称", "项目", "unavailable"]);
   });
 });
 

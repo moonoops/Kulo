@@ -192,7 +192,7 @@ async function ticketRow(tx: Tx, host: TaskListHost, t: TicketRecord, topic: Top
     version: planVersion([t.runEpoch, t.updatedAt, t.status, s, status]), topicId: t.originTopicId,
     independent: false, owner: t.modelOverride ?? t.role, actions: opts, nextRunAt: enabled ? s.nextRunAt ?? undefined : undefined,
     trigger: s.repeatEverySeconds ? `每 ${s.repeatEverySeconds} 秒` : "单次", delivery: "执行任务并回报",
-    authorization: [...(t.projectId ? ["项目"] : []), ...(t.connectionIds?.length ? ["应用连接"] : [])],
+    authorization: [...(t.projectId ? ["工作目录"] : []), ...(t.connectionIds?.length ? ["应用连接"] : [])],
     lastRunAt: t.latestReport?.at, lastOutcome: t.latestReport?.state === "failed" ? "执行失败" : t.latestReport?.state === "ready" ? "已完成" : undefined,
     lastResult: !invalid && t.latestReport?.summary ? host.redact(t.latestReport.summary) : undefined, pauseReason: invalid ?? p?.pauseReason,
   });

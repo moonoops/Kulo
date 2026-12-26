@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Link, Spinner } from "@heroui/react";
-import { redactSensitiveText } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
+import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, FoldSection, FormField, SecretField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest, rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { useAbortableResource, useCopyText, useKeyedAction, usePolling } from "../../lib/async-hooks";
+import { ConnectionAccessFields, initialAccess } from "./connection-access";
+import { guardImeEnter } from "./device-api";
 import { actionBtn, loadingRow, modalFooter, onSubmitForm, statusChip } from "./settings-shared-utils";
 
 const enc = encodeURIComponent;
@@ -52,11 +54,13 @@ export function ComposioConfigModal(p: {
 }) {
   const { t } = useI18n();
   const isEdit = Boolean(p.existing), initName = p.existing?.name ?? "Composio", initToolkits = (p.existing?.mcpAllowedToolkits ?? []).join(", ");
+  const [access, setAccess] = useState(() => initialAccess(p.existing ?? undefined));
   const [form, setForm] = useState({ name: initName, apiKey: "", toolkits: initToolkits, scopeOpen: false });
   const act = useKeyedAction(), busy = Boolean(act.busy);
 
   useEffect(() => {
     if (!p.open) return;
+    setAccess(initialAccess(p.existing ?? undefined));
     setForm({ name: initName, apiKey: "", toolkits: initToolkits, scopeOpen: Boolean(p.existing?.mcpAllowedToolkits?.length) });
     act.setError(undefined);
   }, [p.open, p.existing?.id, p.existing?.revision]);
@@ -70,11 +74,11 @@ export function ComposioConfigModal(p: {
     void act.run("save", async () => {
       const { connection } = await composioApi.connectSession({
         ...(p.existing ? { id: p.existing.id, expectedRevision: p.existing.revision } : {}),
-        name: n, ...(k ? { apiKey: k } : {}), allowedToolkits,
+        name: n, ...(k ? { apiKey: k } : {}), allowedToolkits, ...access, remark: access.remark.trim(),
       });
       setForm((c) => ({ ...c, apiKey: "" }));
       p.onSaved(connection, !isEdit);
-    }, { onError: (_, c) => act.setError(redactSensitiveText(c instanceof Error ? c.message : t("保存失败。", "Failed to save."), k ? [k] : [])) });
+    }, { onError: () => act.setError(t("保存失败，请检查密钥和应用范围。", "Could not save. Check the API key and allowed apps.")) });
   };
 
   const edit = (patch: Partial<typeof form>) => {
@@ -85,7 +89,8 @@ export function ComposioConfigModal(p: {
   return (
     <AppModal
       open={p.open} onClose={p.onClose} busy={busy} confirmDiscardWhenDirty
-      isDirty={form.name !== initName || Boolean(form.apiKey) || form.toolkits !== initToolkits}
+      isDirty={form.name !== initName || Boolean(form.apiKey) || form.toolkits !== initToolkits
+        || access.remark !== (p.existing?.remark ?? "") || access.allAgentsAvailable !== !!p.existing?.allAgentsAvailable}
       title={isEdit ? t(`编辑 ${initName}`, `Edit ${initName}`) : t("连接 Composio", "Connect Composio")}
       dialogClassName="w-full max-w-[520px] rounded-3xl" bodyClassName="kulo-form-stack"
       footer={modalFooter({
@@ -94,12 +99,13 @@ export function ComposioConfigModal(p: {
       })}
     >
       {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
-      <form id="kulo-composio-config-form" autoComplete="off" className="kulo-form-stack" onSubmit={onSubmitForm(submit)}>
+      <form onKeyDown={guardImeEnter} id="kulo-composio-config-form" autoComplete="off" className="kulo-form-stack" onSubmit={onSubmitForm(submit)}>
         <Link className="self-start text-xs" href="https://dashboard.composio.dev/~/project/settings/api-keys" target="_blank" rel="noopener noreferrer">
           {t("获取 Composio Project API Key (ak_…)", "Get Composio Project API Key (ak_…)")}<Link.Icon />
         </Link>
         <FormField label={t("连接名称", "Connection name")} value={form.name} onChange={(name) => edit({ name })} maxLength={120} isRequired isDisabled={busy} />
         <SecretField label="Project API Key" autoComplete="new-password" value={form.apiKey} onChange={(apiKey) => edit({ apiKey })} hasSaved={isEdit} placeholder="ak_..." isRequired={!isEdit} isDisabled={busy} />
+        <ConnectionAccessFields value={access} onChange={setAccess} disabled={busy || !p.connected} />
         <FoldSection title={t("限制应用范围（可选）", "Limit allowed apps (optional)")} isExpanded={form.scopeOpen} onExpandedChange={(scopeOpen) => setForm((c) => ({ ...c, scopeOpen }))}>
           <FormField label={t("允许的应用标识（逗号分隔，留空不限）", "Allowed toolkit slugs (comma-separated)")} value={form.toolkits} onChange={(toolkits) => edit({ toolkits })} spellCheck={false} placeholder="gmail, googlecalendar, googledrive" isDisabled={busy} />
         </FoldSection>
@@ -112,6 +118,7 @@ export function ComposioAppsModal(p: {
   open: boolean; connection: P.ConnectionRecordView | null; connected: boolean; onClose: () => void;
 }) {
   const { t } = useI18n();
+  const [remove, setRemove] = useState<P.ComposioConnectedAccountView | null>(null);
   const [st, setSt] = useState<{ slug: string; link: { toolkit: string; url: string } | null }>({ slug: "", link: null });
   const act = useKeyedAction();
   const { data, setData, loading, error: loadErr, reload } = useAbortableResource(
@@ -130,7 +137,7 @@ export function ComposioAppsModal(p: {
     const allow = new Set(scope);
     return QUICK.filter(([slug]) => allow.has(slug));
   }, [data?.allowedToolkits, p.connection?.mcpAllowedToolkits]);
-  const busy = Boolean(act.busy), err = act.error ?? loadErr, trimmedSlug = st.slug.trim().toLowerCase();
+  const busy = Boolean(act.busy), err = act.error ?? (loadErr && t("无法加载授权应用。", "Could not load authorized apps.")), trimmedSlug = st.slug.trim().toLowerCase();
   const connect = (raw: string) => {
     const slug = raw.trim().toLowerCase();
     if (!p.connection || !p.connected || !slug) return;
@@ -138,14 +145,15 @@ export function ComposioAppsModal(p: {
       const { redirectUrl } = await composioApi.createConnectLink(p.connection!.id, slug);
       setSt({ slug: "", link: { toolkit: slug, url: redirectUrl } });
       safeOpen(redirectUrl);
-    });
+    }, { onError: () => act.setError(t("授权失败，请检查应用标识后重试。", "Could not authorize. Check the app name and retry.")) });
   };
   const disconnect = (account: P.ComposioConnectedAccountView) => {
     if (!p.connection || !p.connected) return;
     void act.run(`del:${account.id}`, async () => {
       await composioApi.disconnectAccount(p.connection!.id, account.id);
       setData((prev) => prev && { ...prev, accounts: prev.accounts.filter((a) => a.id !== account.id) });
-    });
+      setRemove(null);
+    }, { onError: () => act.setError(t("未能断开连接，请重试。", "Could not disconnect. Try again.")) });
   };
 
   return (
@@ -155,7 +163,10 @@ export function ComposioAppsModal(p: {
       dialogClassName="w-full max-w-[560px] rounded-3xl" bodyClassName="kulo-form-stack"
       footer={<Button size="sm" variant="tertiary" isDisabled={busy} onPress={p.onClose}>{t("关闭", "Close")}</Button>}
     >
-      {err && <StatusAlert status="danger">{err}</StatusAlert>}
+      {err && !remove && <StatusAlert status="danger">{err}</StatusAlert>}
+      {remove && <ConfirmDialog open isPending={busy} title={t(`断开与「${remove.toolkit}」的连接？`, `Disconnect from “${remove.toolkit}”?`)}
+        description={act.error || t("将撤销此应用在 Composio 的授权。", "This revokes this app’s authorization in Composio.")}
+        confirmLabel={t("断开", "Disconnect")} onCancel={() => { act.setError(undefined); setRemove(null); }} onConfirm={() => disconnect(remove)} />}
       {st.link && (
         <AuthLinkBanner
           url={st.link.url} label={t(`打开 ${st.link.toolkit} 授权页面`, `Open ${st.link.toolkit} sign-in`)}
@@ -177,7 +188,7 @@ export function ComposioAppsModal(p: {
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="kulo-item-title">{a.toolkit}</span>{statusChip(b.label, b.color)}
                 </div>
-                {actionBtn(t("断开", "Disconnect"), () => disconnect(a), { ariaLabel: t(`断开 ${a.toolkit}`, `Disconnect ${a.toolkit}`), isPending: act.busy === `del:${a.id}`, isDisabled: !p.connected || busy })}
+                {actionBtn(t("断开", "Disconnect"), () => { act.setError(undefined); setRemove(a); }, { ariaLabel: t(`断开 ${a.toolkit}`, `Disconnect ${a.toolkit}`), isPending: act.busy === `del:${a.id}`, isDisabled: !p.connected || busy })}
               </div>
             );
           })}
@@ -228,7 +239,7 @@ export function McpOAuthModal(p: {
       });
       setSt((c) => ({ ...c, session: next }));
       if (next.status === "pending" && next.authorizationUrl) safeOpen(next.authorizationUrl);
-    });
+    }, { onError: () => act.setError(t("无法启动授权，请重试。", "Could not start sign-in. Try again.")) });
   };
   useEffect(() => {
     if (!p.open || !p.connection) {
@@ -269,7 +280,7 @@ export function McpOAuthModal(p: {
     void act.run("manual", async () => {
       const res = await kuloRest.completeConnectionOAuth(session.sessionId, { ...(p.clientId ? { clientId: p.clientId } : {}), redirectUrl: pasted });
       setSt({ session: res.session, redirect: "" });
-    }, { onError: (_, c) => act.setError(redactSensitiveText(c instanceof Error ? c.message : t("回调验证失败。", "Failed to verify redirect URL."), [pasted])) });
+    }, { onError: () => act.setError(t("回调验证失败，请检查回调地址。", "Could not verify the redirect URL.")) });
   };
 
   const name = p.connection?.name ?? "MCP";
@@ -299,7 +310,7 @@ export function McpOAuthModal(p: {
       )}
       {(session?.status === "failed" || session?.status === "cancelled") && (
         <StatusAlert status="danger">
-          {redactSensitiveText(session.error || (session.status === "cancelled" ? t("已取消授权登录", "Sign-in cancelled") : t("授权登录失败", "Sign-in failed")))}
+          {session.status === "cancelled" ? t("已取消授权登录", "Sign-in cancelled") : t("授权登录失败，请重试。", "Sign-in failed. Try again.")}
         </StatusAlert>
       )}
       {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}

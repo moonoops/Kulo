@@ -17,7 +17,7 @@ export async function checkScheduledMemberInTx(tx: Pick<Tx, "doc">, st: Readonly
   const m = t.memberExecution;
   if (!m) throw new ScheduledMemberChanged("旧计划尚未绑定成员，请重新选择执行者。");
   const cfg = await tx.doc(KuloSettingsDoc);
-  const selected = workspaceSelection(st, cfg, m.memberId);
+  const selected = workspaceSelection(st, cfg, m.memberId, t.originTopicId ? st.topics?.[t.originTopicId]?.collaboration : undefined);
   if (!selected || memberGrantKey(selected, cfg.externalClients, cfg.model) !== m.grantKey || memberBindingBlock(t, cfg.externalClients, cfg.model) ||
       !await isWorkerProjectGrantCurrent(tx, t) || !await memberInputsCurrent(tx, t) || (m.memoryGrant && !workspaceMemoryGrantCurrent(st, m, await tx.doc(BuiltinMemoryDoc)))) {
     throw new ScheduledMemberChanged("计划的成员、连接、目录或工作要求已经改变，请核对后重新安排。");

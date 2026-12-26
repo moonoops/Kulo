@@ -9,6 +9,63 @@ const activity = { busy: false, queuedCount: 0, lastAssistantMessageId: 3, lastA
 const open = { topicId: "A", readAt: 30 };
 
 describe("topic read cursors", () => {
+  it("keeps the saved record and unaffected rows stable while another conversation is active", () => {
+    const input = { topics: [topic, makeTopic({ id: "B" })], tickets: [], topicActivities: { A: activity }, seen: {} };
+    const initial = reconcileTopicActivity(input);
+    const busy = reconcileTopicActivity({ ...input, seen: initial.seen, topicActivities: { A: { ...activity, busy: true } } });
+    expect(busy.seen).toBe(initial.seen);
+    expect(busy.states.A).not.toBe(initial.states.A);
+    expect(busy.states.B).toBe(initial.states.B);
+    const changed = reconcileTopicActivity({ ...input, seen: busy.seen, topicActivities: { A: { ...activity, lastAssistantMessageId: 4 } } });
+    expect(changed.seen.A?.unread).toBe(true);
+    expect(initial.seen.A?.unread).toBe(false);
+    expect(changed.seen.B).toBe(initial.seen.B);
+    const removed = reconcileTopicActivity({ ...input, topics: [topic], seen: changed.seen });
+    expect(Object.keys(removed.seen)).toEqual(["A"]);
+    expect(changed.seen.B).toBeDefined();
+  });
+
+  it("tracks new tasks without mutating saved cursors and drops them only when read", () => {
+    const step = (seen: SeenTopicActivities, tickets: ReturnType<typeof makeTicket>[], readableTopicId?: string) =>
+      reconcileTopicActivity({ topics: [topic], tickets, seen, readableTopicId, topicActivities: { A: activity } });
+    const saved = step({}, []).seen;
+    const queued = makeTicket({ id: "q", originTopicId: "A", status: "queued" });
+    const pending = step(saved, [queued]);
+    expect(saved.A?.tasks).toEqual({});
+    expect(pending.seen.A?.tasks.q).toBeDefined();
+    expect(pending.states.A).toMatchObject({ queued: true, unread: false });
+    const failed = step(pending.seen, [{ ...queued, status: "failed" }]);
+    expect(failed.states.A).toMatchObject({ queued: false, unread: true });
+    expect(step(failed.seen, []).seen).toBe(failed.seen);
+    const cleared = step(failed.seen, [], "A");
+    expect(cleared.seen.A?.tasks).toEqual({});
+    expect(cleared.states.A?.unread).toBe(false);
+    expect(step(cleared.seen, [], "A").seen).toBe(cleared.seen);
+  });
+
+  it("settles repeated topic IDs without rewriting storage or retaining a missing topic", () => {
+    const input = { topics: [topic, makeTopic({ id: "B" })], tickets: [], topicActivities: {}, seen: {} };
+    const initial = reconcileTopicActivity(input);
+    const replacement = { ...input, topics: [{ ...topic, origin: "proactive" as const }, topic] };
+    const first = reconcileTopicActivity({ ...replacement, seen: initial.seen });
+    expect(Object.keys(first.seen)).toEqual(["A"]);
+    expect(first.states.A?.unread).toBe(false);
+    expect(reconcileTopicActivity({ ...replacement, seen: first.seen }).seen).toBe(first.seen);
+  });
+
+  it("keeps zero cursors through a real update and only compares recorded task keys", () => {
+    const seen = parseSeenTopicActivities(JSON.stringify({ A: { assistant: null, settled: null, tasks: {}, unread: false, readAt: 0 } }));
+    const queued = makeTicket({ id: "toString", originTopicId: "A", status: "queued" });
+    const input = { topics: [topic], seen, tickets: [queued], topicActivities: {} };
+    const first = reconcileTopicActivity(input);
+    expect(first.states.A).toMatchObject({ queued: true, unread: false });
+    expect(first.seen.A?.readAt).toBe(0);
+    expect(Object.hasOwn(first.seen.A!.tasks, queued.id)).toBe(true);
+    const next = reconcileTopicActivity({ ...input, seen: first.seen, tickets: [{ ...queued, status: "failed" }] });
+    expect(next.states.A?.unread).toBe(true);
+    expect(next.seen.A?.readAt).toBe(0);
+  });
+
   it("uses message times rather than topic edits, with a Hub timestamp fallback only for undated messages", () => {
     expect(topicMessageTime(topic, activity, 40)).toBe(40);
     expect(topicMessageTime(topic, activity, 10)).toBe(30);

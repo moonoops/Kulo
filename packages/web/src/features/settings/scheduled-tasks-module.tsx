@@ -15,7 +15,7 @@ const FREQ_UNITS = [[604800, "周", "每周", "week"], [86400, "天", "每天", 
 const STATUS_TEXT: Record<string, readonly [string, string]> = {
   "w:time": ["待执行", "Scheduled"], "w:env": ["等待设备", "Waiting for device"], "w:user": ["待确认", "Awaiting confirmation"],
   "w:coordinator": ["主脑研判中", "Coordinating"], "w:external": ["等待结果", "Waiting for result"],
-  "w:connection": ["等待授权", "Waiting for access"], "w:project": ["等待项目", "Waiting for project"], "w:quota": ["额度暂停", "Quota paused"],
+  "w:connection": ["等待授权", "Waiting for access"], "w:project": ["等待目录可用", "Waiting for folder access"], "w:quota": ["额度暂停", "Quota paused"],
   queued: ["排队中", "Queued"], running: ["执行中", "Running"], pausing: ["正在暂停", "Pausing"], blocked: ["待确认", "Awaiting confirmation"],
   ready: ["已完成", "Completed"], failed: ["执行失败", "Failed"], stopped: ["已停止", "Stopped"], closed: ["已结束", "Closed"],
 };

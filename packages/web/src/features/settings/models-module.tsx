@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Chip, Spinner, Table } from "@heroui/react";
 import {
-  isConversationModel, supportsKeylessLocalModel,
+  isConversationModel, isKuloMainBrainProvider, supportsKeylessLocalModel,
   type CustomModelConfig, type CustomProviderApi,
   type CustomProviderConfig, type EnvNodeDescriptor, type KuloSettingsView, type OAuthSessionView,
   type ProviderModelItem, type ThinkingEffort,
@@ -145,8 +145,8 @@ export function ModelsModule({
   const apiNames = [...(mv.gatewayDisabled ? [] : [gwName]), ...customProviders.map((c) => c.name)];
 
   const buildPayload = (patch: Record<string, unknown>) => {
-    const { gatewayDisabled, ...rest } = mv;
-    return { ...rest, defaultProvider, contextWindow: mv.contextWindow ?? 256_000, customProviders, ...(gatewayDisabled ? { gatewayDisabled: true } : {}), ...patch };
+    const { gatewayDisabled, mainBrain, ...rest } = mv;
+    return { ...rest, ...(mainBrain && isKuloMainBrainProvider(mainBrain.provider) && { mainBrain }), defaultProvider, contextWindow: mv.contextWindow ?? 256_000, customProviders, ...(gatewayDisabled ? { gatewayDisabled: true } : {}), ...patch };
   };
   const persistModelBlock = async (patch: Record<string, unknown>) => {
     modelDraft.setError(null);
