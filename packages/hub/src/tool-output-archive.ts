@@ -294,7 +294,7 @@ class ToolOutputArchive {
     const input = { toolName, toolCallId, inputEntryId, resultEntryId };
     if (!tag || !present(input.toolCallId) || !present(input.toolName) ||
         "privateIds" in result || "privateContext" in result || "privateHealth" in result || "excludeFromMemory" in result ||
-        /health|private|history|memory|credential|auth|login|password|secret|token|keychain|vault|cookie|session|pairing|tool_output_read/i.test(input.toolName) ||
+        /health|private|history|memory|credential|auth|login|password|secret|token|keychain|vault|cookie|session|pairing|tool_output_read|kulo_batch_read/i.test(input.toolName) ||
         /"(?:privateIds|privateContext|privateHealth|excludeFromMemory)\\?"\s*:/.test(text)) {
       this.discard(turnKey);
       return;

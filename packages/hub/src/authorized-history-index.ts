@@ -108,6 +108,7 @@ export class AuthorizedHistoryIndex {
       },
     });
   }
+  get isOpen() { return this.#db.isOpen; }
   close() { this.#db.close(); }
   /** Upgrade old caches in bounded idle pages, retaining previously issued citations. */
   backfill() {
@@ -368,14 +369,16 @@ export class AuthorizedHistoryIndex {
       for (const source of sources) put.run(source.cid, source.version);
     });
   }
-  find(sources: readonly HistorySourceAccess[], terms: string[], input: P.MemoryHistorySearch, offset: number, count: number) {
-    this.#select(sources);
+  find(sources: readonly HistorySourceAccess[], terms: string[], input: P.MemoryHistorySearch, offset: number, count: number, readOnly = false) {
+    if (!readOnly) this.#select(sources);
     // Match the most specific term first. Other terms may be in remote
     // fragments of the same message, never in a different reply or topic.
     const [primary, ...rest] = [...terms].sort((a, b) => [...b].length - [...a].length);
     const trigram = [...primary!].length >= 3;
     const where: string[] = [];
     const params: (string | number)[] = [];
+    const cte = readOnly ? "WITH selected(cid,version) AS (SELECT value->>0,value->>1 FROM json_each(?)) " : "";
+    if (readOnly) params.push(JSON.stringify(sources.map(s => [s.cid, s.version])));
     if (trigram) {
       where.push("words MATCH ?");
       params.push('"' + primary!.replaceAll('"', '""') + '"');
@@ -391,7 +394,7 @@ export class AuthorizedHistoryIndex {
     if (input.before !== undefined) { where.push("f.created<?"); params.push(input.before); }
     // Preserve the assistant transcript for "what did you say?" but don't
     // let a newer paraphrase push the user's original off the first page.
-    return this.#db.prepare(`SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.role,f.created
+    return this.#db.prepare(`${cte}SELECT f.cid,f.eid,f.first_id,f.last_id,f.digest,s.version,f.role,f.created
       FROM selected s JOIN positions p USING(cid,version) JOIN fragments f ON f.cid=p.cid
       ${trigram ? "JOIN words ON words.rowid=f.id" : ""}
       WHERE ${where.join(" AND ")} GROUP BY f.cid,f.eid

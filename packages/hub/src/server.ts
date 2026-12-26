@@ -29,6 +29,7 @@ import {
 } from "./http/devices-cluster-routes.js";
 import { createMediaHttpHandler } from "./http/media-routes.js";
 import { handlePublicAccessRoutes } from "./http/public-access-routes.js";
+import { handleLiveApproval } from "./http/push-routes.js";
 import { handleSettingsProvidersRoutes } from "./http/settings-providers-routes.js";
 import { createStaticAssetHandler, sendJson, streamStaticFile } from "./http/static-assets.js";
 import { handleVoiceAssistantConnectionsRoutes } from "./http/voice-assistant-connections-routes.js";
@@ -149,10 +150,10 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     isPrincipalActive: (p) => devices.isLocalPrincipal(p) || devices.isActivePairedPrincipal(p),
     ...mediaUploadAccess(hub.harness, hub.uploads, BACKGROUND_CONTEXT),
   });
-  const wsHub = await createHubWsHub(hub, cluster, state, () => pushWiring.apnsRuntime);
+  const wsHub = await createHubWsHub(hub, cluster, state, () => pushWiring);
   const pushWiring = createPushWiring({
     stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager, harness: hub.harness,
-    subscribe: (l) => hub.subscribe(l), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
+    subscribe: (l) => hub.subscribe(l), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(), liveTaskDelivery: wsHub.liveTaskDelivery,
     listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),
     isHandoverBarrierActive: () => hub.isHandoverBarrierActive,
     onPersist: (info) => {
@@ -185,6 +186,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   const deviceRouteDeps = { ...cluster, sshDevices: sshRuntime.connector, sshJobs: sshRuntime.jobs, localSshHosts: sshRuntime.localHosts, cloudP2p: pushWiring.cloudP2p };
   const apiHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
     wsHub.handleAssistantStreamRoute, pushWiring.handlePushRoutes, handleVoiceAssistantConnectionsRoutes,
+    (ctx) => handleLiveApproval(ctx, devices, pushWiring.privacyTracker),
     (ctx) => handlePublicAccessRoutes(ctx, { ...cluster, getSandboxPort: () => mcpAppSandboxProxy?.port, disconnectRelay: (id) => cluster.relayBridge.disconnectDevice(id) }),
     (ctx) => handleDevicesAndClusterRoutes(ctx, deviceRouteDeps),
     handleRemoteAgentApiRoutes,

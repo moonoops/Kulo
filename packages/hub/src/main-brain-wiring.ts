@@ -1,3 +1,4 @@
+import { runMainBrainBatch } from "./batch-read.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
@@ -172,6 +173,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           && turn.relayRequestId === `kulo:host-action-request:${args.request_id}`);
       if (inv.name !== "kulo_tasks" || !allowed) fail("review_scope_denied", "本次验收只能处理原委托。");
     }
+    if (inv.name === "kulo_batch_read") return clean(await runMainBrainBatch(inv.args, turn, async () => deps.authorizeToolCall(inv), redact));
     if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args) ?? { status: "unavailable" };
     const { output, ...authorized } = turn;
     const run = () => dispatch(inv, authorized, review);

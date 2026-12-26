@@ -425,7 +425,7 @@ describe("C6: ComputerUse profile lock & recovery", () => {
     const br = (s: ComputerUseService, action: string, extra: Record<string, unknown> = {}) =>
       s.request({ tool: "browser", action, executionMode: TR, ...extra } as never);
     const open = async (sessionId: string) => {
-      const r = await br(svc, "open", { sessionId, url: URL1 });
+      const r = await br(svc, "open", { sessionId, url: URL1, returnSnapshot: false });
       return r.ok ? (r as Extract<CuRes, { ok: true }>).data : undefined;
     };
     mo(await open("s1"), { profileMode: "persistent" });

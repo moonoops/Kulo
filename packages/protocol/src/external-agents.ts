@@ -127,10 +127,10 @@ export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[numb
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
-  "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read",
+  "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read", "kulo_batch_read",
 ] as const;
 // Rebuild old native sessions for scoped memory, schedule plan actions, and revised tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 11;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 12;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 
@@ -493,6 +493,8 @@ export const EXTERNAL_PERMISSION_COMMAND_MAX_CHARS = 16_000;
 export interface ExternalAgentPermission {
   id: string; title: string; choices: Array<{ id: string; label: string; kind?: string }>;
   toolKind?: string; locations?: string[]; command?: string; commandTruncated?: boolean;
+  /** Bound by Env before redaction. Legacy requests without a digest require in-app review. */
+  operationHash?: string; verifiedReadPath?: string;
 }
 export type ExternalWorkspaceMode = "staged" | "direct" | "read_only";
 
@@ -549,7 +551,7 @@ export type ExternalAgentRequest =
   | { operation: "apply"; expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
   | { operation: "cancel"; runId: string }
   | { operation: "steer"; runId: string; prompt: string; attachments?: ExternalAgentInputAttachment[] }
-  | { operation: "respond"; runId: string; permissionId: string; choiceId: string }
+  | { operation: "respond"; runId: string; permissionId: string; choiceId: string; operationHash?: string }
   | { operation: "answer"; runId: string; clarificationId: string; answers: ExternalAgentAnswer[]; cancel?: boolean }
   | { operation: "close"; runId: string; discardStaged?: boolean };
 

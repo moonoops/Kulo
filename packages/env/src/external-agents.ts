@@ -180,8 +180,9 @@ export class ExternalAgentService {
       await this.#p.flush(st);
     } else if (req.operation === "respond") {
       const p = live?.perms.get(req.permissionId);
-      if (!p || !p.choices.has(req.choiceId)) throw new Error("Permission is no longer active");
+      if (!p || !p.choices.has(req.choiceId) || (req.operationHash !== undefined && req.operationHash !== p.operationHash)) throw new Error("Permission is no longer active");
       if (st.projectId) this.#reg.validate(st.projectId, st.cwd, st.grantRevision);
+      if (p.readCurrent && !p.readCurrent()) throw new Error("Permission target has changed");
       live!.perms.delete(req.permissionId);
       p.resolve(req.choiceId);
       Evidence.markObserved(st, "approval");
@@ -544,7 +545,7 @@ export class ExternalAgentService {
         if (st === "cancelled" && live.requestedStop && !isTerm(run.state)) Evidence.markObserved(stored, "stop");
         this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined);
       },
-      ...inputHandlers(live, run, assertWorkspace, this.#redact, (type, text) => this.#event(live, type, text)),
+      ...inputHandlers(live, run, assertWorkspace, this.#redact, (type, text) => this.#event(live, type, text), stored.executionCwd ?? stored.cwd),
     };
   }
 

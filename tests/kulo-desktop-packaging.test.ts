@@ -73,7 +73,7 @@ import {
   type WindowStateEventName,
 } from "../packages/desktop/src/window-state.js";
 import {
-  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
+  APP_ID, APP_NAME, assertBundledPiImagesWasm, assertBundledQuickJS, assertClosedLinks, finalizePackagedRelease, materializeWindowsNodeModules,
   parseCodeSigningIdentities, prepareAgentClis, prepareMacAgentClis, prepareRecoveryRuntime, preserveConnectorBroker,
   renderLinuxCliWrapper, renderLinuxRuntimeHostWrapper, repairDeployedSelfLink, resolveTarget,
   resolveMacSignIdentity, runPackagedSmokeTest, signMacAppBundle, verifyRecoveryCleanupRuntime,
@@ -543,6 +543,27 @@ describe("packaged release identity, recovery runtime, links, broker, and CLI dr
       j(piStage, "node_modules/.pnpm/pi-durable/node_modules/@earendil-works/pi-images"), "dir");
     const piWasm = j(piImgDir, "pi-images.wasm");
     is(await assertBundledPiImagesWasm(piStage, hubPkg), fs.realpathSync(piWasm));
+    const codemode = fs.realpathSync(urlPath("../packages/hub/node_modules/@earendil-works/pi-codemode"));
+    const quickjs = path.dirname(createRequire(j(codemode, "package.json")).resolve("quickjs-wasi/quickjs.wasm"));
+    const hubModules = j(path.dirname(hubPkg), "node_modules");
+    const codeDir = j(hubModules, "@earendil-works/pi-codemode"), jsDir = j(hubModules, "quickjs-wasi");
+    fs.cpSync(codemode, codeDir, { recursive: true });
+    fs.cpSync(quickjs, jsDir, { recursive: true });
+    const { worker, wasm } = await assertBundledQuickJS(piStage, hubPkg);
+    eq([worker, wasm], [fs.realpathSync(j(codeDir, "dist/runtime/worker.js")), fs.realpathSync(j(jsDir, "quickjs.wasm"))]);
+    for (const resource of [worker, wasm]) {
+      const saved = fs.readFileSync(resource);
+      rm(resource);
+      await rej(assertBundledQuickJS(piStage, hubPkg));
+      const outside = j(td(), path.basename(resource));
+      fs.writeFileSync(outside, saved);
+      ln(outside, resource);
+      await rej(assertBundledQuickJS(piStage, hubPkg), "指向安装包外部");
+      rm(resource);
+      fs.writeFileSync(resource, "corrupt");
+      await rej(assertBundledQuickJS(piStage, hubPkg), "QuickJS Worker 与 WASM 自检失败");
+      fs.writeFileSync(resource, saved);
+    }
     const smokeRt = td();
     writeTree(smokeRt, { "recovery/package.json": '{"type":"module"}', "recovery/index.js": "export {};\n" });
     is(await runPackagedSmokeTest(process.execPath, piStage, smokeRt), undefined);

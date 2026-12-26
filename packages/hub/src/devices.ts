@@ -70,6 +70,12 @@ export class DeviceInterconnectionManager {
   #remote = (d: CS.StoredDevice) => Boolean(d.pairedAt && !this.isLocalPrincipal(d.id) && !this.isRevoked(d.id));
   #active(id: string) { return !id || this.isLocalPrincipal(id) || this.isRevoked(id) ? undefined : this.#s.devices.find((d) => d.id === id && Boolean(d.pairedAt)); }
   isActivePairedPrincipal(id: string) { return Boolean(this.enabled && this.#active(id)); }
+  #approvalSession = randomUUID();
+  androidApprovalGeneration(id: string) {
+    const device = this.enabled ? this.#active(id) : undefined;
+    if (!device?.mobile || device.mobile.platform !== "android" || device.kind === "ssh") return;
+    return [this.#approvalSession, this.clusterEpoch, device.mobile.invitationId, device.pairedAt].join(".");
+  }
   isMobilePrincipal(id: string) { return Boolean(this.#active(id)?.mobile); }
   isSshPrincipal(id: string) { return this.#active(id)?.kind === "ssh"; }
   #isStandby = (d: CS.StoredDevice) => Boolean(d.standby && this.#remote(d));
@@ -281,6 +287,7 @@ export class DeviceInterconnectionManager {
   }
 
   setEnabled(enabled: boolean) {
+    if (enabled !== this.enabled) this.#approvalSession = randomUUID();
     const s = this.#s;
     s.enabled = enabled;
     if (!enabled) {

@@ -6,7 +6,7 @@ export interface CapabilityArbitrationResult {
 }
 
 const MAIN_CORE_TOOLS = [
-  "kulo_dispatch",
+  "kulo_dispatch", "kulo_batch_read",
   "kulo_tasks",
   "kulo_messages",
   "kulo_schedule",

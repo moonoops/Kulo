@@ -1,6 +1,8 @@
 import type { IncomingMessage, Server } from "node:http";
+import { createHash } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
-import type { PushChannelCreateRequest, PushChannelUpdateRequest } from "@kulo/protocol";
+import type { LiveTaskProjection, PushChannelCreateRequest, PushChannelUpdateRequest } from "@kulo/protocol";
 import { ApnsPushRuntime, type ApnsRuntimeOptions, type NativeDispatchSummary, type PushAlertInput } from "./apns-runtime.js";
 import { ApnsRelayStore, type ApnsRelayStoreOptions } from "./apns-store.js";
 import { CloudP2pCoordinator, type CloudP2pCoordinatorOptions } from "./cloud-p2p-coordinator.js";
@@ -11,9 +13,11 @@ import { handlePushChannelRoutes, type PushChannelRouteContext } from "./http/pu
 import { PushChannelsRuntime, type PushChannelAlert } from "./push-channels-runtime.js";
 import { PushChannelStoreError, PushChannelsStore, type PushChannelsStoreOptions } from "./push-channels-runtime.js";
 import { createPushOutboundRequester, validatePushOutboundTarget, type PushOutboundGuardOptions } from "./push-outbound-guard.js";
-import { PushPrivacyTracker } from "./push-privacy.js";
+import { bindPushPrivacy, LIVE_TASK_MIN_MS, liveTaskPrivacy, PushPrivacyTracker } from "./push-privacy.js";
 import { bindTicketPushAuthorization, type BindTicketPush } from "./push-ticket-authorization.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
+import { KuloStateDoc } from "./state.js";
+import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 
 const TTL = 5 * 60_000;
 type Listener = number | Pick<Server, "address"> | (() => number | undefined) | undefined;
@@ -23,12 +27,14 @@ export interface PushConfigUpdate { updatedAt: number; pushRelayEnabled: boolean
 export interface PushCoordinatorOptions {
   apnsRuntime: ApnsPushRuntime; channelsRuntime: PushChannelsRuntime; privacyTracker: PushPrivacyTracker;
   bindTicketPush?: BindTicketPush;
+  onLiveTaskChange?(): void;
   subscribe: NonNullable<ApnsRuntimeOptions["subscribe"]>; isHandoverBarrierActive(): boolean;
   broadcastPushConfigUpdated(update: PushConfigUpdate): void; now?: () => number; fallbackSoftTimeoutMs?: number;
 }
 interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   "stateDir" | "hubId" | "devices" | "getCurrentTicketBoard" | "listTopics" | "getSettings" | "isHandoverBarrierActive"> {
   harness: Pick<Harness, "commit">;
+  liveTaskDelivery: LiveTaskDelivery;
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
   subscribe: PushCoordinatorOptions["subscribe"]; broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
   broadcastCloudP2pUpdated?: CloudP2pCoordinatorOptions["broadcastCloudP2pUpdated"];
@@ -60,6 +66,7 @@ export class PushCoordinator {
         for (const t of d.upsert) priv.observeTicket(t);
         apns.handleTicketDelta(d, pub, options.bindTicketPush);
         for (const { id } of d.upsert) if (!priv.isTicketPrivate(id) && apns.hasPrivateTicketProvenance(id)) priv.markTicketPrivate(id);
+        options.onLiveTaskChange?.();
       },
       onTopics: (topics) => {
         const named = topics.filter((t) => t.id !== "root");
@@ -68,6 +75,7 @@ export class PushCoordinator {
       },
       onTopicView: (id, msgs, live) => {
         if (id !== "root") priv.observeTopicView(id, msgs, live);
+        else priv.observeRootTurn(msgs, live);
         if (apns.handleTopicView(id, msgs, live) && id !== "root" && !priv.isTopicPrivate(id)) priv.markTopicPrivate(id);
       },
     });
@@ -163,7 +171,12 @@ class GuardedPushChannelsStore extends PushChannelsStore {
 
 export function createPushWiring(o: PushWiringOptions) {
   const shared = { stateDir: o.stateDir, connectionManager: o.connectionManager, onPersist: o.onPersist };
-  const privacyTracker = new PushPrivacyTracker({ stateDir: o.stateDir, onPersist: () => o.onPersist({ vaultChanged: false }) });
+  const privacyTracker = new PushPrivacyTracker({ stateDir: o.stateDir, onPersist: () => {
+    liveTasks.refresh();
+    o.onPersist({ vaultChanged: false });
+  } });
+  const liveTasks = new LiveTaskPublisher(o, privacyTracker);
+  const unbindPrivacy = bindPushPrivacy(o.harness, privacyTracker);
   const apnsRuntime = new ApnsPushRuntime({
     ...shared, relayStore: new ApnsRelayStore(shared), privacy: privacyTracker, hubId: o.hubId, devices: o.devices,
     getCurrentTicketBoard: o.getCurrentTicketBoard, listTopics: o.listTopics, getSettings: o.getSettings, isHandoverBarrierActive: o.isHandoverBarrierActive,
@@ -175,7 +188,7 @@ export function createPushWiring(o: PushWiringOptions) {
     redact: (t) => o.connectionManager.redact(t), isHandoverBarrierActive: o.isHandoverBarrierActive,
   });
   const coordinator = new PushCoordinator({
-    apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe,
+    apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe, onLiveTaskChange: liveTasks.refresh,
     bindTicketPush: bindTicketPushAuthorization(o.harness, (s) => o.connectionManager.redact(s)),
     isHandoverBarrierActive: o.isHandoverBarrierActive, broadcastPushConfigUpdated: o.broadcastPushConfigUpdated,
   });
@@ -195,12 +208,13 @@ export function createPushWiring(o: PushWiringOptions) {
     canManagePushCredentials: (ctx: PushChannelRouteContext) => ctx.authority.hasSecureOwnerTransport,
   };
   return {
-    apnsRuntime, channelsRuntime, coordinator, privacyTracker, cloudP2p,
+    apnsRuntime, channelsRuntime, coordinator, privacyTracker, cloudP2p, liveTasks,
     async handlePushRoutes(ctx: PushChannelRouteContext) {
       return await handleApnsRoutes(ctx, apnsDeps) || await handleCloudP2pRoutes(ctx, p2pDeps) || handlePushChannelRoutes(ctx, chDeps);
     },
     async reloadFromDisk() {
       privacyTracker.reloadFromDisk();
+      liveTasks.refresh();
       await Promise.all([apnsRuntime.reloadFromDisk(), channelsRuntime.reloadFromDisk(), cloudP2p.reloadFromDisk()]);
     },
     async onDeviceRemoved(id: string) {
@@ -208,7 +222,123 @@ export function createPushWiring(o: PushWiringOptions) {
       await Promise.all([apnsRuntime.onDeviceRemoved(id), cloudP2p.onDeviceRemoved(id)]);
     },
     close() {
-      coordinator.close(); cloudP2p.close(); apnsRuntime.close(); channelsRuntime.close(); mobileTestRequests.clear();
+      unbindPrivacy(); liveTasks.close(); coordinator.close(); cloudP2p.close(); apnsRuntime.close(); channelsRuntime.close(); mobileTestRequests.clear();
     },
   };
+}
+
+export interface LiveTaskDelivery {
+  principals(): Set<string>;
+  issue(principal: string, id: string, runEpoch: number, privacy: PushPrivacyTracker): Promise<{ id: string; expiresAt: number } | undefined>;
+  send(principal: string, task: LiveTaskProjection): void;
+}
+type LiveTaskOptions = Pick<PushWiringOptions, "hubId" | "harness" | "liveTaskDelivery" | "getCurrentTicketBoard" | "isHandoverBarrierActive">;
+type LiveState = Pick<LiveTaskProjection, "taskRef" | "runEpoch" | "phase" | "privacy">;
+
+// Deltas and reconnects are invalidation hints only. A quiet task still crosses
+// the long-running threshold and renews its lease without producing more deltas.
+export class LiveTaskPublisher {
+  #published = new Map<string, LiveState>();
+  #revision = 0;
+  #timer?: NodeJS.Timeout;
+  #closed = false;
+  #dirty = false;
+  #running = false;
+  #queued = false;
+  constructor(private readonly opts: LiveTaskOptions, private readonly privacy: PushPrivacyTracker) {}
+
+  refresh = () => {
+    if (this.#closed) return;
+    this.#dirty = true;
+    if (this.#running || this.#queued) return;
+    this.#queued = true;
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => void this.#flush(), 20).unref();
+  };
+
+  close() {
+    this.#closed = true;
+    clearTimeout(this.#timer);
+    this.#published.clear();
+  }
+
+  async #flush() {
+    this.#queued = false;
+    this.#running = true;
+    this.#dirty = false;
+    const { harness, hubId, liveTaskDelivery: delivery, isHandoverBarrierActive, getCurrentTicketBoard } = this.opts;
+    let renewAt = Infinity;
+    const stale = () => this.#dirty || this.#closed || isHandoverBarrierActive();
+    try {
+      const recipients = delivery.principals();
+      if (!recipients.size || stale()) return;
+      const now = Date.now();
+      const ids = getCurrentTicketBoard().tickets.filter(t => {
+        if (t.status !== "running") return this.#published.has(t.id);
+        if (!t.startedRunningAt || t.schedule) return false;
+        const eligibleAt = t.startedRunningAt + LIVE_TASK_MIN_MS;
+        if (eligibleAt <= now) return true;
+        renewAt = Math.min(renewAt, eligibleAt);
+        return false;
+      }).map(t => t.id);
+      if (!ids.length) { this.#published.clear(); return; }
+
+      const tasks = await harness.commit(async tx => {
+        const state = await tx.doc(KuloStateDoc), rows: [string, LiveState][] = [];
+        for (const id of ids) {
+          const t = state.tickets[id], prev = this.#published.get(id);
+          if (!t || t.id !== id || (t.status !== "running" && prev?.runEpoch !== t.runEpoch)) continue;
+          const privacy = await liveTaskPrivacy(tx, t, this.privacy, now);
+          if (!privacy) continue;
+          const ext = t.externalExecution;
+          const waiting = ext?.pendingPermissions?.some(p => ext.userPromptedPermissions?.includes(p.id));
+          const phase = t.status === "running" ? (waiting ? "approval" : "running")
+            : t.status === "waiting" || t.status === "blocked" ? "waiting"
+            : t.status === "ready" ? "finished" : t.status === "failed" || t.status === "stopped" ? "failed" : undefined;
+          if (!phase) continue;
+          const taskRef = createHash("sha256").update(JSON.stringify([hubId, t.id, t.createdAt])).digest("hex").slice(0, 32);
+          const restricted = privacy === "restricted" || prev?.privacy === "restricted" || !await isWorkerRelayOriginCurrent(tx, t);
+          rows.push([id, { taskRef, runEpoch: t.runEpoch, phase, privacy: restricted ? "restricted" : "public_status" }]);
+        }
+        return rows;
+      }, BACKGROUND_CONTEXT);
+
+      const active = new Map<string, LiveState>();
+      for (const [id, task] of tasks) {
+        if (stale()) return;
+        const terminal = task.phase === "finished" || task.phase === "failed";
+        for (const principal of recipients) {
+          let privacy = task.privacy;
+          let ref: Awaited<ReturnType<LiveTaskDelivery["issue"]>>;
+          if (task.phase === "approval" && privacy === "public_status") {
+            try { ref = await delivery.issue(principal, id, task.runEpoch, this.privacy); }
+            catch { privacy = "restricted"; logErr(); }
+          }
+          if (stale()) return;
+          const at = Date.now();
+          if (this.privacy.isTicketPrivate(id)) privacy = "restricted";
+          const actionable = ref && privacy === "public_status" && ref.expiresAt > at ? ref : undefined;
+          if (actionable) renewAt = Math.min(renewAt, actionable.expiresAt);
+          this.#revision = Math.max(this.#revision + 1, at);
+          delivery.send(principal, {
+            ...task, privacy, revision: this.#revision, expiresAt: at + (terminal ? 8_000 : 90_000),
+            ...(actionable && { approvalRef: actionable.id, expiresAt: actionable.expiresAt }),
+          });
+        }
+        if (!terminal) active.set(id, task);
+      }
+      this.#published = active;
+      if (active.size) renewAt = Math.min(renewAt, Date.now() + 40_000);
+    } catch {
+      // Never log the failed payload, source text or device-specific approval reference.
+      logErr();
+      renewAt = Date.now() + 40_000;
+    } finally {
+      this.#running = false;
+      if (!this.#closed && this.#dirty) this.refresh();
+      else if (!this.#closed && Number.isFinite(renewAt)) {
+        this.#timer = setTimeout(this.refresh, Math.max(1, renewAt - Date.now())).unref();
+      }
+    }
+  }
 }

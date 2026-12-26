@@ -25,6 +25,7 @@ export type MainBrainToolScope = Pick<
 
 export interface MainBrainAuthorizedTurn {
   output?: McpOutputTurn;
+  batchForeground?: boolean; enabledTools?: readonly string[];
   scopedTools?: string[];
   markBackgroundDispatch?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
@@ -52,7 +53,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
-  workspaceEpoch?: number;
+  workspaceEpoch?: number; batchForeground?: boolean; enabledTools?: readonly string[];
   output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
   dispatchedInput?: number;

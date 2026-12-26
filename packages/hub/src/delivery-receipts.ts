@@ -104,6 +104,11 @@ export function validateReliableClientMessage(m: ReliableClientMessage): void {
   if (m.type === "ticket.stop" && m.reason !== undefined && typeof m.reason !== "string") inv();
   if (m.type === "ticket.close" && ((m.kind !== "obsolete" && m.kind !== "superseded") || typeof m.reason !== "string" || (m.replacementTicketId !== undefined && !validId(m.replacementTicketId)))) inv();
   if (m.type === "assistant.item_action" && (!validId(m.itemId) || !Number.isSafeInteger(m.expectedRevision) || m.expectedRevision < 1 || !isAssistantItemAction(m.action))) inv();
+  if (m.type === "assistant.item_action" && m.expected !== undefined && (
+    m.action !== "confirm_action" || !isRecord(m.expected) || !Number.isSafeInteger(m.expected.actionRevision) || m.expected.actionRevision < 1
+    || typeof m.expected.payloadHash !== "string" || !/^[0-9a-f]{64}$/.test(m.expected.payloadHash)
+    || Object.keys(m.expected).some(k => k !== "actionRevision" && k !== "payloadHash")
+  )) inv();
 }
 
 export function assertDeliveryIntent(r: Readonly<DeliveryReceipt> | undefined, intent: DeliveryReceiptIdentity) {

@@ -118,7 +118,7 @@ export class MainBrainAcpRunner {
     return {
       markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
-      output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
+      batchForeground: a.batchForeground, enabledTools: a.enabledTools, output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
       markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
         await a.assertScope?.();
@@ -478,6 +478,7 @@ export class MainBrainAcpRunner {
         ? resolveMcpFn({ kind: client.kind, posture, capabilityHints: client.capabilityHints }).filter((t) => (P.MAIN_BRAIN_MCP_TOOL_NAMES as readonly string[]).includes(t))
         : undefined;
       const enabledMcpTools = externalChatTools(surface ?? P.MAIN_BRAIN_MCP_TOOL_NAMES, profile.scoped, !!projects.length, profile.toolTopic, profile.author?.id);
+      a.enabledTools = enabledMcpTools;
       if (profile.scoped) a.scopedTools = enabledMcpTools;
       const safeSkillBundles = profile.scoped ? [] : await mainSkillBundles(this.#d, settings, client.kind);
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
@@ -604,6 +605,7 @@ export class MainBrainAcpRunner {
           : await harness.commit((tx) => Promise.all(a.inputEntryIds.map((id) => tx.entry(id as D.EntryId))), BG);
         if (turnEntries.every((e): e is D.EntryRecord => Boolean(e && Number(e.conversationId) === cid))
             && isNaturalForegroundUserTurnEntries(turnEntries)) {
+          a.batchForeground = true;
           if (turnEntries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
             await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, turnEntries), BG);
           }

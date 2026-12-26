@@ -12,6 +12,7 @@ export interface RunHealthExtensionOptions {
 }
 export interface RunHealthController {
   readonly extension: ReturnType<typeof defineExtension>;
+  isBatchSubcallBlocked: RunawayRuns["isBatchSubcallBlocked"];
   recordBatchSubcallTrajectory: RunawayRuns["recordBatchSubcallTrajectory"];
   onTicketSettled(ticketId: string): Promise<void>;
   close(): void;
@@ -79,7 +80,8 @@ export function createRunHealthController(options: RunHealthExtensionOptions = {
     })],
   });
   return {
-    extension, recordBatchSubcallTrajectory: runs.recordBatchSubcallTrajectory.bind(runs),
+    extension, isBatchSubcallBlocked: runs.isBatchSubcallBlocked.bind(runs),
+    recordBatchSubcallTrajectory: runs.recordBatchSubcallTrajectory.bind(runs),
     async onTicketSettled() {},
     close() { closed = true; runs.clear(); },
   };

@@ -437,6 +437,34 @@ export async function assertBundledPiImagesWasm(root, hubPkgJson) {
   return piWasm;
 }
 
+export async function assertBundledQuickJS(root, hubPkgJson, nodePath = process.execPath, env) {
+  const realRoot = await fs.realpath(root), hub = dirname(await fs.realpath(hubPkgJson));
+  check(contained(realRoot, hub), "内置 Hub 指向安装包外部。");
+  // pi-codemode exposes import-only entries. Resolve from the deployed Hub, including hoisted installs.
+  const { stdout } = await run(nodePath, ["--input-type=module", "-e",
+    "console.log(JSON.stringify(['@earendil-works/pi-codemode', '@earendil-works/pi-codemode/worker'].map(id => import.meta.resolve(id))))",
+  ], { cwd: hub, env, windowsHide: true });
+  const resource = async (file) => {
+    const real = await fs.realpath(file);
+    check(contained(realRoot, real), "内置 QuickJS 运行时指向安装包外部。");
+    await assertRegularFile(real);
+    return real;
+  };
+  const [entry, worker] = await Promise.all(JSON.parse(stdout).map((url) => resource(fileURLToPath(url))));
+  const wasm = await resource(createRequire(entry).resolve("quickjs-wasi/quickjs.wasm"));
+  await resource(createRequire(worker).resolve("quickjs-wasi"));
+  // A file-backed Worker inherits --input-type and fails to start if that flag is passed here.
+  await run(nodePath, ["-e", `
+    import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+    const sandbox = new CodemodeSandbox({ timeoutMs: 5000, memoryLimitBytes: 32 * 1024 * 1024 });
+    try {
+      const result = await sandbox.execute("return 6 * 7");
+      if (!result.ok || result.value !== 42) throw new Error("内置 QuickJS Worker 与 WASM 自检失败。");
+    } finally { await sandbox.close(); }
+  `], { cwd: hub, env, timeout: 10_000, windowsHide: true });
+  return { worker, wasm };
+}
+
 export async function prepareRuntimePayload(stage, opts = {}) {
   const srcRoot = await fs.realpath(opts.workspaceRoot ?? workspaceRoot), plat = platOf(opts), arch = opts.arch ?? process.arch;
   check(isAbsolute(stage), "运行制品目录必须是绝对路径。");
@@ -512,6 +540,7 @@ export async function prepareRuntimePayload(stage, opts = {}) {
   ];
   for (const f of reqFiles) await assertRegularFile(f);
   await assertBundledPiImagesWasm(root, hb("package.json"));
+  await assertBundledQuickJS(root, hb("package.json"));
   if (plat === "darwin") {
     const kc = hb("dist/kulo-vault-keychain");
     await run("/usr/bin/clang", [
@@ -658,6 +687,8 @@ export async function runPackagedSmokeTest(nodePath, appDir, runtimeDir, opts = 
     "await r.verifyRelease(process.cwd(), await r.readReleaseManifest(process.cwd()), { full: true });",
   ].join(" ");
   const execNode = (cwd, code) => run(nodePath, ["--input-type=module", "-e", code], { cwd, env, maxBuffer: 1024 * 1024, windowsHide: true });
+  const hub = await pkgRoot(createRequire(join(appDir, "package.json")), "@kulo/hub");
+  await assertBundledQuickJS(appDir, join(hub, "package.json"), nodePath, env);
   await execNode(appDir, smoke);
   await execNode(runtimeDir, "await import('./recovery/index.js');");
 }

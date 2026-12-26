@@ -272,6 +272,7 @@ const router = createHubRouter<HubHttpRouteContext>([
     if (!P.isAssistantItemAction(c.body.action) || typeof c.body.expectedRevision !== "number" || !Number.isSafeInteger(c.body.expectedRevision)) throw httpErr(400, "", "提醒动作参数无效。");
     return c.hub.deliverClientMessage({
       type: "assistant.item_action", itemId: c.params.itemId!, expectedRevision: c.body.expectedRevision,
+      expected: c.body.expected as { actionRevision: number; payloadHash: string } | undefined,
       action: c.body.action, commandId: readNonEmptyString(c.body.commandId) ?? `http:${randomUUID()}`,
     }, c.currentDevice(c.req, c.parsedUrl));
   }, { json: "obj", maxBytes: 32 * 1024 }],

@@ -690,10 +690,13 @@ export async function pollExternalWorkerRun(
       for (const p of [...run.permissions]) {
         const autoChoice = evaluateInScopeWorkerPermission(activeT, p, effTrust);
         if (!autoChoice) continue;
-        await readActiveRun(rt, ctx, deps, t);
+        const current = await readActiveRun(rt, ctx, deps, t);
+        // A user decision (including an unresolved delivery) takes precedence over a later poll.
+        if (current.externalExecution?.userPromptedPermissions?.includes(p.id)) continue;
         try {
           const resp = await deps.envManager.requestExternalAgent(activeT.envId, {
             operation: "respond", runId: ext.runId, permissionId: p.id, choiceId: autoChoice,
+            ...(p.operationHash && { operationHash: p.operationHash }),
           });
           if (sameWorkerResponse(activeT, resp)) {
             requireConfirmedWorkerModel(activeT, resp.run);

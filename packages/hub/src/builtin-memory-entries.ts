@@ -35,8 +35,37 @@ export const isMemberWorkResult = (msg: Message) => msg.role === "toolResult"
   && (msg.toolName === "kulo_status" || !!msg.nestedCalls?.calls.some(c => c.name === "kulo_status"))
   && extractContentText(msg.content).some(s => s.includes('"member_work"'));
 
+// Use the declaration on the original tool call, even if execution is
+// interrupted before Durable can commit a result. Archive-only reads stay public.
+export const privateBatchCall = (name: string, args: unknown) =>
+  name === "kulo_batch_read" && isRecord(args) && Array.isArray(args.sources)
+    && args.sources.some(source => source !== "kulo_tool_output_read");
+
+function privateBatchMessage(msg: Message) {
+  if (msg.role === "assistant") return msg.content.some(p => p.type === "toolCall" && privateBatchCall(p.name, p.arguments));
+  return msg.role === "toolResult" && msg.toolName === "kulo_batch_read" && isRecord(msg.details) && msg.details.privateContext === true;
+}
+
+// Keep the local transcript intact. A later model must never see a private
+// answer, including after a transcript projection retained only its receipt.
+export function withoutPriorPrivateBatches(messages: readonly Message[]): readonly Message[] {
+  const lastUser = messages.findLastIndex(m => m.role === "user");
+  const hidden = new Set<number>();
+  let start = 0, restricted = false;
+  for (let i = 0; i <= lastUser; ++i) {
+    const m = messages[i]!;
+    if (m.role === "user") {
+      if (restricted) for (let j = start; j < i; ++j) hidden.add(j);
+      start = i;
+      restricted = false;
+    } else if (privateBatchMessage(m)) restricted = true;
+  }
+  return hidden.size ? messages.filter((m, i) => m.role === "system" || !hidden.has(i)) : messages;
+}
+
 export const messageUsesTool = (msg: Message, names: ReadonlySet<string>): boolean =>
-  (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isMemberWorkResult(msg))
+  ((names === HEALTH_PRIVATE_TOOL_NAMES || names === MEMORY_TOOL_ECHO_SKIP_NAMES) && privateBatchMessage(msg))
+  || (names === MEMORY_TOOL_ECHO_SKIP_NAMES && isMemberWorkResult(msg))
   || (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((c) => names.has(c.name))))
   || (Array.isArray(msg.content) && msg.content.some((p) => p.type === "toolCall" && names.has(p.name)));
 

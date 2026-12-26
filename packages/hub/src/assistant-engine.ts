@@ -727,6 +727,7 @@ export class AssistantCoordinator {
 
   async performItemAction(input: {
     itemId: string; expectedRevision: number; action: P.AssistantItemAction; intent?: DeliveryIntent; context?: Context;
+    expected?: { actionRevision: number; payloadHash: string };
   }): Promise<{ ack: ItemAck; deduplicated?: boolean }> {
     const ctx = input.context ?? BG;
     const h = this.host;
@@ -747,6 +748,8 @@ export class AssistantCoordinator {
       // Stage 3 Pre-Execution Live Outgoing Reply Recheck
       const preSnap = await h.harness.snapshot(S.AssistantDoc, ctx);
       const preItem = preSnap?.items?.find((c) => c.id === input.itemId);
+      // Older clients send only the item revision. Pin both fields before awaiting the outgoing check.
+      const expected = input.expected ?? { actionRevision: preItem?.pendingAction?.actionRevision, payloadHash: preItem?.pendingAction?.payloadHash };
       const preSit = preItem ? preSnap?.situations?.[preItem.situationId] : undefined;
       if (preItem?.pendingAction && preItem.revision === input.expectedRevision && preItem.pendingAction.kind === "lark_send_reply") {
         const pa = preItem.pendingAction;
@@ -764,7 +767,7 @@ export class AssistantCoordinator {
         const dup = await checkItemDeliveryReceiptInTx<ItemAck>(tx, input.intent, true);
         if (dup) return { dup: true as const, ack: dup };
         const doc = await tx.doc(S.AssistantDoc), now = Date.now();
-        const { pendingAction: pa, token } = S.claimPendingActionInDoc(doc, input.itemId, input.expectedRevision, now);
+        const { pendingAction: pa, token } = S.claimPendingActionInDoc(doc, input.itemId, input.expectedRevision, now, expected);
         await writeDeliveryReceipt(tx, input.intent, baseAck, "admitted");
         return { dup: false as const, pa, token, changed: snapItems(doc, now) };
       }, ctx);

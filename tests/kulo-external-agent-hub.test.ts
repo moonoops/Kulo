@@ -1753,6 +1753,33 @@ function makeEnvService(acpOpts: FakeAcpHarnessOptions = {}, extra: ExtSvcOpts =
 }
 
 describe("Native Codex, Claude Code & ACP drivers", () => {
+  it("binds shortcut approvals to actual ACP arguments and an unchanged, unaliased workspace file", async () => {
+    const s = makeEnvService(), doc = j(s.cwd, "README.md"), outside = j(s.root, "README.md");
+    writeFile(doc, "Project"); writeFile(outside, "Outside");
+    await s.run({ binding: exe("dsh"), readOnly: false });
+    await waitFor(() => s.fake.sent.some(m => m.method === "session/prompt"));
+    const ask = async (id: number, rawInput: Rec) => {
+      s.fake.emit({ id, method: "session/request_permission", params: {
+        sessionId: "acp-sess-1", toolCall: { toolCallId: String(id), title: "Read", kind: "read", name: "Read", rawInput },
+        options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }, { optionId: "no", kind: "reject_once", name: "Reject" }],
+      } });
+      await waitFor(async () => (await s.insp()).permissions.length === id);
+      return (await s.insp()).permissions.at(-1)!;
+    };
+    const first = await ask(1, { path: "README.md" });
+    is(first.verifiedReadPath, "README.md");
+    expect(first.operationHash).toMatch(/^[a-f0-9]{64}$/);
+    const response = { operation: "respond" as const, runId: R1, permissionId: first.id, choiceId: "yes" };
+    await rej(s.service.request({ ...response, operationHash: "0".repeat(64) }), /no longer active/);
+    is((await ask(2, { path: outside })).verifiedReadPath, undefined);
+    is((await ask(3, { path: "README.md", command: "other" })).verifiedReadPath, undefined);
+    fs.unlinkSync(doc);
+    fs.symlinkSync(outside, doc);
+    is((await ask(4, { path: "README.md" })).verifiedReadPath, undefined);
+    await rej(s.service.request({ ...response, operationHash: first.operationHash }), /target has changed/);
+    await s.service.request({ operation: "cancel", runId: R1 });
+  });
+
   it("handles Codex defaults, probe, serviceTier, approval, heartbeats, user input & validation", async () => {
     const f = await runDrv("codex");
     mo(f.fake.latestPipe?.options, { args: ["app-server"], isolated: false, env: {} });

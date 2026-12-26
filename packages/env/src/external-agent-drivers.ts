@@ -76,7 +76,7 @@ export interface ExternalDriverContext {
   compacted?: () => void;
 }
 /** Structured ACP `toolCall` fields forwarded with a permission request (all optional, untrusted). */
-export interface AcpPermissionDetail { toolKind?: string; locations?: string[]; rawInput?: unknown }
+export interface AcpPermissionDetail { toolKind?: string; locations?: string[]; rawInput?: unknown; requestHash?: string; verifiedReadPath?: string }
 export interface ExternalDriver {
   cancel(): Promise<void>; steer?(p: string, a?: ExternalAgentInputAttachment[]): Promise<boolean>;
   close(): void; cleanup?(): Promise<boolean>;
@@ -134,6 +134,19 @@ function extractAcpPermissionDetail(call: RpcValue): AcpPermissionDetail | undef
   return toolKind || locations.length || rawInput !== undefined
     ? { ...(toolKind ? { toolKind } : {}), ...(locations.length ? { locations } : {}), ...(rawInput !== undefined ? { rawInput } : {}) }
     : undefined;
+}
+
+// Only explicit, single-file reads with a completely understood argument shape qualify.
+function verifiedReadPath(call: RpcValue) {
+  if (call.kind !== "read" || !["Read", "read_file", "read_text_file"].includes(asStr(call.name))
+    || Object.keys(call).some(k => !["name", "kind", "title", "toolCallId", "status", "locations", "rawInput"].includes(k))) return;
+  const input = asObj(call.rawInput), keys = Object.keys(input);
+  if (keys.length !== 1 || !["path", "file_path"].includes(keys[0]!)) return;
+  const path = asStr(input[keys[0]!]);
+  if (!path || path.length > 4096 || path.trim() !== path) return;
+  if (call.locations !== undefined && (!Array.isArray(call.locations)
+    || call.locations.some(l => (typeof l === "string" ? l : asObj(l).path) !== path))) return;
+  return path;
 }
 
 export async function attachDriverPipe(
@@ -345,7 +358,9 @@ export async function connectAcp(
     }
     const choices = opts.map((v) => ({ id: asStr(v.optionId), label: asStr(v.name) || asStr(v.kind), ...(asStr(v.kind) ? { kind: asStr(v.kind).slice(0, 64) } : {}) }));
     if (!choices.length) { guard.dismiss(callId); return { outcome: { outcome: "cancelled" } }; }
-    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(callId) || "Permission", choices, callName, extractAcpPermissionDetail(call));
+    const choice = await ctx.permission(`acp:${sha256(String(id))}`, asStr(call.title) || callName || tools.get(callId) || "Permission", choices, callName, {
+      ...extractAcpPermissionDetail(call), requestHash: sha256(JSON.stringify(params)), verifiedReadPath: verifiedReadPath(call),
+    });
     const opt = opts.find((v) => v.optionId === choice);
     if (!opt || /reject|deny|cancel/i.test(asStr(opt.kind) || choice)) {
       guard.dismiss(callId);

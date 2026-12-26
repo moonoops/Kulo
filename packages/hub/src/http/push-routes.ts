@@ -6,6 +6,9 @@ import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
 import { CloudP2pStoreError } from "../cloud-p2p-coordinator.js";
 import type { HttpMethod } from "../core/http-router.js";
 import { DeviceConnectionError } from "../device-helpers.js";
+import type { DeviceInterconnectionManager } from "../devices.js";
+import type { PushPrivacyPort } from "../push-privacy.js";
+import { consumeApprovalRef } from "../push-ticket-authorization.js";
 import type { PushChannelsRuntime } from "../push-channels-runtime.js";
 import { PushChannelStoreError } from "../push-channels-runtime.js";
 import { isDesktopOwnerAuth } from "./authority.js";
@@ -37,6 +40,23 @@ export interface PushChannelRouteDeps {
 const MAX_BYTES = 16 * 1024;
 const PUBLIC_CHANNELS = P.PushChannelViewSchema.array();
 const devErr = (msg: string, status: number, code: string) => new DeviceConnectionError(msg, status, code);
+
+export async function handleLiveApproval(ctx: HubHttpRouteContext, devices: DeviceInterconnectionManager, privacy: PushPrivacyPort) {
+  if (ctx.pathname !== "/api/live/approval" || ctx.req.method !== "POST") return false;
+  noStore(ctx.res);
+  const body = await ctx.readJsonObject(ctx.req, 1024);
+  const a = ctx.requestAuthority?.(ctx.req, ctx.parsedUrl);
+  if (!a?.isTrustedMobilePeer || !a.isVerifiedMobileConnector || a.authSource !== "bearer" || ctx.parsedUrl.search ||
+      !a.principalId || a.principalId !== ctx.authority.principalId || !devices.androidApprovalGeneration(a.principalId)) {
+    throw devErr("请通过已配对的 Android 设备确认。", 403, "mobile_tls_required");
+  }
+  const { approvalRef, decision } = body;
+  if (Object.keys(body).length !== 2 || typeof approvalRef !== "string" || !/^[0-9a-f-]{36}$/.test(approvalRef)
+      || (decision !== "allow_once" && decision !== "reject_once")) throw devErr("确认参数无效。", 400, "invalid_approval");
+  const receipt = await consumeApprovalRef(ctx.hub, devices, a.principalId, approvalRef, decision, privacy);
+  ctx.sendJson(ctx.res, 200, receipt);
+  return true;
+}
 
 export function assertDesktopOrHostOwner({ authority: a, parsedUrl }: BasePushCtx): void {
   if (!isDesktopOwnerAuth(a, parsedUrl)) throw devErr("请使用受信任的桌面端或主机管理推送。", 403, "device_owner_control_required");

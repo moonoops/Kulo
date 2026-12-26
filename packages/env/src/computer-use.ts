@@ -3,18 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  BROWSER_V2_CAPABILITY, COMPUTER_USE_MAX_RESULT, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs,
+  BROWSER_L0_CAPABILITY, BROWSER_V2_CAPABILITY, COMPUTER_USE_MAX_RESULT, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs,
   isComputerPreviewInputEvent, isComputerUseRequest, isComputerUseResult, type BrowserBatchStep,
   type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate, type ComputerUseRequest,
   type ComputerUseResult, type DesktopSystemPermissions, type ExecutionTrustMode, type SystemPermissionState,
 } from "@kulo/protocol";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "./agent-cli.js";
 import {
-  browserBatchStepToCliCommand, browserSnapshotCliArgs, collectInputSecrets, compactBrowserSnapshotData,
+  browserHandoff, runBrowserDriver, collectInputSecrets, compactBrowserSnapshotData,
   executeBrowserBatch, extractBrowserRefs, normalizeBrowserRef, runSecondaryAutoSnapshot, scrubSecretsInString,
 } from "./computer-browser-batch.js";
 import {
-  allSettledOk, asRecord, buildAgentCliEnv, check, checkMacosChromeBackgroundTasks, defined, enqueueKeyed,
+  allSettledOk, asRecord, buildAgentCliEnv, check, checkMacosChromeBackgroundTasks, defined, enqueueKeyed, hex,
   extractNativeError, readNoFollowText, resolveManagedBrowserExecutable, rmTree, sha256Hex, singleFlight,
   SUPPORTED_PLATFORMS, tmpRoot, type MacosChromeBackgroundTaskState, type ManagedBrowserExecutable,
 } from "./computer-browser-host.js";
@@ -29,7 +29,7 @@ export interface ComputerUseServiceOptions {
 }
 
 type BrowserSession = {
-  refs: Set<string>; cleanupRequired: boolean; previewReady?: boolean; launchedOnce?: boolean; unexpectedRestarts: number;
+  world: string; refs: Set<string>; cleanupRequired: boolean; previewReady?: boolean; launchedOnce?: boolean; unexpectedRestarts: number;
   usingSysChrome?: boolean; profileDir?: string; autoConnect?: boolean; profileMode?: "persistent" | "ephemeral" | "auto_connect";
 };
 type DesktopSession = { app: string; windowId?: string; refs: Set<string> };
@@ -133,7 +133,7 @@ export class ComputerUseService {
   capabilities(): string[] {
     if (!SUPPORTED_PLATFORMS.has(this.#plat)) return [];
     const caps: string[] = [];
-    if (this.#enabled("browser")) caps.push("agent-browser", BROWSER_V2_CAPABILITY);
+    if (this.#enabled("browser")) caps.push("agent-browser", BROWSER_V2_CAPABILITY, BROWSER_L0_CAPABILITY);
     if (this.#enabled("desktop")) caps.push("agent-desktop");
     return caps;
   }
@@ -211,7 +211,7 @@ export class ComputerUseService {
       const profileDir = typeof e?.profileDir === "string" ? e.profileDir : undefined;
       const autoConnect = e?.autoConnect === true ? true : undefined;
       const profileMode = autoConnect ? "auto_connect" : profileDir ? "persistent" : undefined;
-      this.#b.set(id, { refs: new Set(), cleanupRequired: true, unexpectedRestarts: 0, ...defined({ profileDir, autoConnect, profileMode }) });
+      this.#b.set(id, { world: "kulo-" + hex(16), refs: new Set(), cleanupRequired: true, unexpectedRestarts: 0, ...defined({ profileDir, autoConnect, profileMode }) });
       if (profileDir && !this.#owner) this.#owner = id;
     }
   }
@@ -284,17 +284,16 @@ export class ComputerUseService {
   #ok(req: ComputerUseRequest, data: unknown) { return this.#reply(req, { ok: true, data }); }
   #err(req: ComputerUseRequest, code: string, msg: string) { return this.#reply(req, { ok: false, error: { code, message: msg.slice(0, 2000) } }); }
 
-  #native(req: ComputerUseRequest, val: unknown, batch = false): { data?: unknown; failure?: ComputerUseResult } {
-    const env = batch ? (Array.isArray(val) && val.length === 1 ? val[0] : undefined) : val;
-    if (batch && env === undefined) throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid batch response");
-    const n = asRecord(env), ok = req.tool === "browser" ? n?.success : n?.ok;
+  #native(req: ComputerUseRequest, val: unknown): { data?: unknown; failure?: ComputerUseResult } {
+    const n = asRecord(val), ok = req.tool === "browser" ? n?.success : n?.ok;
     if (!n || typeof ok !== "boolean") throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid native response");
     if (!ok) {
       const e = extractNativeError(n);
+      if (req.tool === "browser" && e.code === browserHandoff.error.code) return { failure: { ...this.#err(req, e.code, e.message), ...browserHandoff } };
       const msg = "text" in req && req.text ? scrubSecretsInString(e.message, collectInputSecrets([req.text])) : e.message;
       return { failure: this.#err(req, e.code, msg) };
     }
-    return { data: batch ? n.result : n.data };
+    return { data: n.data };
   }
 
   async #execPerms(
@@ -390,7 +389,7 @@ export class ComputerUseService {
         profileMode = "persistent"; this.#owner = req.sessionId; claimed = true;
       } else profileMode = "ephemeral";
     }
-    const s: BrowserSession = { refs: new Set(), cleanupRequired: false, unexpectedRestarts: 0, usingSysChrome, ...defined({ profileDir, autoConnect, profileMode }) };
+    const s: BrowserSession = { world: "kulo-" + hex(16), refs: new Set(), cleanupRequired: false, unexpectedRestarts: 0, usingSysChrome, ...defined({ profileDir, autoConnect, profileMode }) };
     this.#b.set(req.sessionId, s);
     try { this.#persistJournal(); } catch (e) {
       this.#b.delete(req.sessionId);
@@ -414,36 +413,49 @@ export class ComputerUseService {
     }
     if (!s) return this.#err(req, "SESSION_NOT_FOUND", "Open a browser session first");
     const bArgs = this.#bArgs(sessionId);
+    const drive = (steps: BrowserBatchStep[], timeoutMs: number, batch = false) => {
+      const deadline = Date.now() + timeoutMs;
+      return runBrowserDriver({
+        steps, world: s!.world, signal: sig, timeoutMs, batch, active,
+        run: (cmd, input) => this.#call(req, [...bArgs, ...cmd], active, sig, input, Math.max(1, deadline - Date.now())),
+      });
+    };
     if (action === "batch") {
       const res = await executeBrowserBatch({
         request: req, sessionRefs: s.refs, platform: this.#plat,
-        runBatchCli: (cmds, ms) => this.#call(req, [...bArgs, "batch", "--omit-command", "--bail"], active, sig, JSON.stringify(cmds), ms),
+        runBatch: (steps, ms) => drive(steps, ms, true),
         onLifecycle: (lc) => this.#checkRestart(s!, "batch", lc, sig),
       });
-      if (res.ok || asRecord(res.data)?.steps) this.#pv.changed({ tool: "browser", sessionId });
+      if (res.ok || asRecord(res.data)?.steps || asRecord(res.data)?.handoffRequired) this.#pv.changed({ tool: "browser", sessionId });
       return res;
     }
-    if ("ref" in req && req.ref !== undefined && !s.refs.has(normalizeBrowserRef(req.ref))) {
-      return this.#err(req, "REF_NOT_AUTHORIZED", "Take a fresh snapshot first");
+    const ref = "ref" in req ? req.ref : "rootRef" in req ? req.rootRef : undefined;
+    if (ref !== undefined && !s.refs.has(normalizeBrowserRef(ref))) {
+      return { ...this.#err(req, "REF_NOT_AUTHORIZED", "Take a fresh snapshot first"), data: browserHandoff.data };
     }
-    const deadlineAt = Date.now() + computerUseEnvDeadlineMs(req), singleText = action === "fill" || action === "type";
-    const [cmd, input]: [string[], string?] = action === "open" ? [["open", req.url]]
-      : action === "close" ? [["close"]]
-      : singleText ? [["batch", "--omit-command"], JSON.stringify([browserBatchStepToCliCommand(req)])]
-      : action === "wait"
-        ? [["wait", ...(req.ref !== undefined ? [`@${normalizeBrowserRef(req.ref)}`] : ["--text", req.text!]),
-            ...(req.timeoutMs !== undefined ? ["--timeout", String(req.timeoutMs)] : [])]]
-      : [browserBatchStepToCliCommand(req as BrowserBatchStep)];
-    if (action !== "get-url" && action !== "get-text") s.refs.clear();
-    const native = this.#native(req, await this.#call(req, [...bArgs, ...cmd], active, sig, input), singleText);
-    if (native.failure) return native.failure;
+    const deadlineAt = Date.now() + computerUseEnvDeadlineMs(req);
+    const singleText = action === "fill" || action === "type" || action === "set-value";
+    if (action !== "get-url" && action !== "get-text" && action !== "read_all") s.refs.clear();
+    const { tool: _tool, executionMode: _mode, sessionId: _id, ...step } = req;
+    const raw = action === "open" || action === "close"
+      ? await this.#call(req, [...bArgs, action, ...(action === "open" ? [req.url] : [])], active, sig)
+      : await drive([step as BrowserBatchStep], 30_000);
+    const native = this.#native(req, raw);
+    if (native.failure) {
+      if (native.failure.error?.code === browserHandoff.error.code) {
+        s.refs.clear();
+        this.#pv.changed({ tool: "browser", sessionId });
+      }
+      return native.failure;
+    }
     const reset = await this.#checkRestart(s, action, asRecord(asRecord(native.data)?.lifecycle), sig);
     if (action === "open") { s.previewReady = true; s.launchedOnce = true; }
     if (action === "close") this.#forgetBrowser(sessionId);
     if (action === "snapshot") s.refs = extractBrowserRefs(native.data);
     if (action !== "close") this.#pv.changed({ tool: "browser", sessionId });
     const wantsAuto = browserRequestWantsAutoSnapshot(req);
-    const rawMain = action === "snapshot" ? compactBrowserSnapshotData(native.data) : native.data;
+    const rawMain = action === "snapshot" || action === "read_all"
+      ? compactBrowserSnapshotData(native.data, { stripLifecycle: action === "read_all" }) : native.data;
     const base = singleText
       ? { actionAccepted: true, ...defined({ observationRequired: wantsAuto ? undefined : true, sessionReset: reset }) }
       : reset && asRecord(rawMain) ? { ...asRecord(rawMain)!, sessionReset: reset } : rawMain;
@@ -451,9 +463,13 @@ export class ComputerUseService {
     if (wantsAuto && !(reset && action !== "open")) {
       payload = await runSecondaryAutoSnapshot({
         request: req, mainData: payload, deadlineAt, active, signal: sig,
-        runSnapshot: async (mode, ms) => this.#native(req, await this.#call(req, [...bArgs, ...browserSnapshotCliArgs(mode)], active, sig, undefined, ms)),
+        runSnapshot: async (mode, ms) => this.#native(req, await drive([{ action:"snapshot", mode }], ms)),
         onRefs: (refs) => { s!.refs = refs; },
       });
+    }
+    if (asRecord(payload)?.handoffRequired) {
+      s.refs.clear();
+      return { ...this.#err(req, browserHandoff.error.code, browserHandoff.error.message), ...browserHandoff };
     }
     return this.#ok(req, payload);
   }

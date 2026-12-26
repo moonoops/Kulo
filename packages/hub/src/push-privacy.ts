@@ -1,13 +1,18 @@
 import path from "node:path";
+import type { EntryId, Tx } from "@earendil-works/pi-durable";
 import {
   APPLE_HEALTH_BODY_METRICS, APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS,
   APPLE_HEALTH_DAILY_METRIC_KEYS_V2, type ChatDisplayItem, type LiveStreamState, type TicketCardView, type TopicSummary,
+  isSensitiveNotificationPayload, type LiveTaskProjection, type TicketRecord,
 } from "@kulo/protocol";
 import { isRecord } from "./core/validation.js";
 import { isNonNegInt, readPushJson, writePushJson } from "./push-vault-store.js";
+import { KuloStateDoc } from "./state.js";
+import { extractUserEntryPlainText, isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
 
 export interface PushPrivacyPort {
   isTopicPrivate(id: string): boolean; isTicketPrivate(id: string): boolean; mentionsHealth(...values: (string | undefined)[]): boolean;
+  observeRootTicket?(ticketId: string, entryId: number): void;
 }
 
 const healthKeys = [...new Set([
@@ -35,14 +40,15 @@ type ToolView = Partial<NonNullable<ChatDisplayItem["toolCalls"]>[number] & Live
 export function isPrivateTopicView(
   msgs: readonly ChatDisplayItem[], live?: Pick<LiveStreamState, "activeTools">, isRoot = false, check = mentionsHealth,
 ): boolean {
-  const privTool = (c: ToolView) => hasHealthSource(c) || hasHealthSource(c.result) || check(c.name, c.id, c.callId, c.argsSummary, c.actionSummary, c.result?.text, c.outputTail);
+  const privTool = (c: ToolView) => c.name === "kulo_batch_read" || hasHealthSource(c) || hasHealthSource(c.result) || check(c.name, c.id, c.callId, c.argsSummary, c.actionSummary, c.result?.text, c.outputTail);
   const lastUser = msgs.findLastIndex((m) => m.role === "user"), scope = isRoot ? msgs.slice(Math.max(0, lastUser)) : msgs;
-  return Boolean(live?.activeTools.some(privTool)) || scope.some((m) => hasHealthSource(m.meta) || hasHealthSource(m) || Boolean(m.toolCalls?.some(privTool))) ||
+  return Boolean(live?.activeTools.some(privTool)) || scope.some((m) => m.meta?.privateContext || m.meta?.privateHealth || hasHealthSource(m.meta) || hasHealthSource(m) || Boolean(m.toolCalls?.some(privTool))) ||
     (isRoot ? scope.some((m) => check(m.text)) : check(msgs[lastUser]?.text));
 }
 
 type StoredIds = { privateTopicIds: string[]; privateTicketIds: string[] };
 const DEF_LIMIT = 2_000;
+const rootTurnKey = (id: number) => "root:entry:" + id;
 const validIds = (v: unknown): v is string[] => Array.isArray(v) && v.every((id) => typeof id === "string" && id.length > 0) && new Set(v).size === v.length;
 const sameIds = (a: readonly string[], b: Set<string>) => a.length === b.size && a.every((id) => b.has(id));
 const touch = (s: Set<string>, id: string) => (s.delete(id) ? (s.add(id), true) : false);
@@ -69,6 +75,8 @@ export class PushPrivacyTracker implements PushPrivacyPort {
   readonly #origins = new Map<string, string>();
   #saved: StoredIds = { privateTopicIds: [], privateTicketIds: [] };
   #dirty = false; #unreadable = false;
+  #rootEntry?: number;
+  #unboundRoot = false;
   readonly mentionsHealth = mentionsHealth;
 
   constructor(opts: { stateDir: string; maxEntries?: number; now?: () => number; onPersist?: () => void }) {
@@ -79,15 +87,29 @@ export class PushPrivacyTracker implements PushPrivacyPort {
     this.reloadFromDisk();
   }
 
-  isTopicPrivate(id: string) { return this.#unreadable || touch(this.#topics, id); }
-  isTicketPrivate(id: string) { return this.#unreadable || touch(this.#tickets, id) || this.isTopicPrivate(this.#origins.get(id) ?? "root"); }
+  isTopicPrivate(id: string) {
+    return this.#unreadable || touch(this.#topics, id) ||
+      (id === "root" && (this.#unboundRoot || (!!this.#rootEntry && touch(this.#topics, rootTurnKey(this.#rootEntry)))));
+  }
+  observeRootTicket(ticketId: string, entryId: number) {
+    this.#origins.set(ticketId, rootTurnKey(entryId));
+  }
+  isTicketPrivate(id: string) {
+    const origin = this.#origins.get(id) ?? "root";
+    return this.#unreadable || touch(this.#tickets, id) || touch(this.#topics, origin) ||
+      (origin.startsWith("root:entry:") && (this.#unboundRoot || touch(this.#topics, "root")));
+  }
 
   #mark(s: Set<string>, id: string) {
     if (!id || touch(s, id)) return false;
     s.add(id); if (s.size > this.#limit) s.delete(s.values().next().value!);
     this.#dirty = true; return true;
   }
-  #inherit(topics: Set<string>) { if (topics.size) for (const [id, o] of this.#origins) if (topics.has(o)) this.#mark(this.#tickets, id); }
+  #inherit(topics: Set<string>) {
+    if (topics.size) for (const [id, o] of this.#origins) {
+      if (topics.has(o) || (o.startsWith("root:entry:") && topics.has("root"))) this.#mark(this.#tickets, id);
+    }
+  }
 
   #save(): boolean {
     if (this.#unreadable || !this.#dirty) return false;
@@ -99,6 +121,32 @@ export class PushPrivacyTracker implements PushPrivacyPort {
 
   markTopicPrivate(id: string) { if (this.#mark(this.#topics, id)) this.#inherit(new Set([id])); return this.#save(); }
   markTicketPrivate(id: string) { this.#mark(this.#tickets, id); return this.#save(); }
+
+  // Root is a sequence of independent requests. Keep its taint bound to the actual
+  // input entry, including after the user starts a different foreground turn.
+  markTurnPrivate(topicId: string, inputs: readonly number[] = []) {
+    if (topicId !== "root") return this.markTopicPrivate(topicId);
+    const ids = inputs.filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length && this.#rootEntry) ids.push(this.#rootEntry);
+    if (!ids.length) this.#unboundRoot = true;
+    const added = new Set<string>();
+    for (const id of ids) {
+      if (id > (this.#rootEntry ?? 0)) this.#rootEntry = id;
+      if (this.#mark(this.#topics, rootTurnKey(id))) added.add(rootTurnKey(id));
+    }
+    this.#inherit(added);
+    return this.#save();
+  }
+
+  observeRootTurn(msgs: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "activeTools">) {
+    const id = msgs.findLast(m => m.role === "user" && m.id > 0 && !m.delivery)?.id;
+    const pending = this.#unboundRoot;
+    if (id && id > (this.#rootEntry ?? 0)) {
+      this.#rootEntry = id;
+      this.#unboundRoot = false;
+    }
+    if (id && (pending || isPrivateTopicView(msgs, live, true))) this.markTurnPrivate("root", [id]);
+  }
 
   observeTopicView(id: string, msgs: readonly ChatDisplayItem[], live?: Pick<LiveStreamState, "activeTools">) {
     if (!touch(this.#topics, id) && ((this.#unreadable && this.#saved.privateTopicIds.includes(id)) || isPrivateTopicView(msgs, live))) return this.markTopicPrivate(id);
@@ -115,9 +163,11 @@ export class PushPrivacyTracker implements PushPrivacyPort {
   }
 
   observeTicket(c: TicketCardView) {
-    const o = c.originTopicId ?? "root"; this.#origins.set(c.id, o);
-    const priv = touch(this.#topics, o) || (this.#unreadable && (this.#saved.privateTopicIds.includes(o) || this.#saved.privateTicketIds.includes(c.id))) ||
-      mentionsHealth(c.title, c.userSummary, c.latestReport?.summary, c.latestReport?.question, c.waiting?.detail);
+    const o = c.originTopicId ?? "root", first = !this.#origins.has(c.id);
+    if (o !== "root" || !this.#origins.get(c.id)?.startsWith("root:entry:")) this.#origins.set(c.id, o);
+    const priv = (first && o === "root" && !this.#unreadable && this.isTopicPrivate(o)) ||
+      touch(this.#topics, o) || (this.#unreadable && (this.#saved.privateTopicIds.includes(o) || this.#saved.privateTicketIds.includes(c.id))) ||
+      mentionsHealth(c.title, c.userSummary, c.latestReport?.summary, c.latestReport?.question, c.waiting?.detail, c.pendingExternalPermission?.title);
     if (priv) this.#mark(this.#tickets, c.id); else touch(this.#tickets, c.id);
     return this.#save();
   }
@@ -128,6 +178,7 @@ export class PushPrivacyTracker implements PushPrivacyPort {
   }
 
   reset() {
+    this.#rootEntry = undefined; this.#unboundRoot = false;
     const changed = this.#unreadable || this.#topics.size > 0 || this.#tickets.size > 0;
     const ids: StoredIds = { privateTopicIds: [], privateTicketIds: [] };
     if (changed) writeIds(this.#file, ids, this.#now());
@@ -153,4 +204,68 @@ export class PushPrivacyTracker implements PushPrivacyPort {
     for (const id of pendK) this.#mark(this.#tickets, id);
     this.#save();
   }
+}
+
+// The Hub may run tools before the HTTP server starts. Scope the pending marks
+// by durable harness, never by a process-global current topic.
+type PendingPrivacy = { tracker?: PushPrivacyTracker; pending: Map<string, readonly number[]> };
+const privacyByHarness = new WeakMap<object, PendingPrivacy>();
+export function markPushTopicPrivate(harness: object, topicId: string, inputs: readonly number[] = []) {
+  const state: PendingPrivacy = privacyByHarness.get(harness) ?? { pending: new Map() };
+  if (state.tracker) {
+    try { state.tracker.markTurnPrivate(topicId, inputs); }
+    catch { console.warn("Could not persist push privacy markers."); } // In-memory mark remains active.
+    return;
+  }
+  const key = topicId === "root" ? rootTurnKey(inputs.at(-1) ?? 0) : topicId;
+  state.pending.set(key, inputs);
+  if (state.pending.size > DEF_LIMIT) state.pending.delete(state.pending.keys().next().value!);
+  privacyByHarness.set(harness, state);
+}
+
+export function bindPushPrivacy(harness: object, tracker: PushPrivacyTracker) {
+  const state = privacyByHarness.get(harness);
+  privacyByHarness.set(harness, { tracker, pending: new Map() });
+  for (const [key, inputs] of state?.pending ?? []) markPushTopicPrivate(harness, key.startsWith("root:entry:") ? "root" : key, inputs);
+  return () => { if (privacyByHarness.get(harness)?.tracker === tracker) privacyByHarness.delete(harness); };
+}
+
+export const LIVE_TASK_MIN_MS = 15_000;
+
+// A card, model-provided title or pending permission alone is never evidence
+// of a foreground user request. The same check runs in the approval transaction.
+export async function liveTaskPrivacy(
+  tx: Tx, t: Readonly<TicketRecord>, privacy: PushPrivacyPort, now = Date.now(),
+): Promise<LiveTaskProjection["privacy"] | undefined> {
+  const id = t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId;
+  if (!t.originTopicId || !t.originConversationId || !id || !Number.isSafeInteger(id) || id <= 0 ||
+      t.schedule || t.parentTicketId || t.recovery || !Number.isSafeInteger(t.runEpoch) || t.runEpoch <= 0) return;
+  if (t.status === "running" && (!t.startedRunningAt || !Number.isSafeInteger(t.startedRunningAt) ||
+      now - t.startedRunningAt < LIVE_TASK_MIN_MS)) return;
+  const state = await tx.doc(KuloStateDoc), topic = state.topics?.[t.originTopicId];
+  if (!topic || topic.origin === "proactive" || topic.draft || topic.archived || topic.archivedFromRoot ||
+      topic.deletedAt !== undefined || state.conversationToTopic?.[String(t.originConversationId)] !== topic.id ||
+      topic.id !== t.originTopicId || topic.conversationId !== t.originConversationId) return;
+  const entry = await tx.entry(id as EntryId);
+  if (!entry || entry.id !== id || entry.conversationId !== t.originConversationId || !isNaturalForegroundUserTurnEntries([entry])) return;
+  const data = isRecord(entry.data) ? entry.data : undefined;
+  const text = extractUserEntryPlainText(entry);
+  const c = topic.collaboration;
+  // The default Kulo root is also represented as a one-member direct chat
+  // after an effort edit. Its privacy follows the input, not the display shape.
+  const root = topic.id === "root" && (!c || (c.kind === "direct" && c.members.length === 1 && c.members[0] === "kulo"));
+  // The final synchronous check immediately before challenge consumption sees
+  // a privacy change even if it occurred while the transaction was awaiting I/O.
+  if (root) privacy.observeRootTicket?.(t.id, id);
+  const sensitive = !text || !data || data.privateContext || data.privateHealth || data.excludeFromMemory || data.privateIds ||
+    data.relayRequestIds || hasHealthSource(data) ||
+    (!root && (c?.kind === "direct" || t.memberExecution?.scope === "private")) || privacy.isTicketPrivate(t.id) ||
+    (!(root && privacy.observeRootTicket) && privacy.isTopicPrivate(topic.id)) ||
+    t.memberExecution?.prerequisites?.some(p => privacy.isTicketPrivate(p.ticketId)) ||
+    t.externalExecution?.pendingPermissions?.some(p => privacy.mentionsHealth(p.title, p.command, p.verifiedReadPath) ||
+      p.locations?.some(path => privacy.mentionsHealth(path)) || p.choices?.some(choice => privacy.mentionsHealth(choice.label))) ||
+    privacy.mentionsHealth(text, topic.title, topic.lastMessagePreview, t.title, t.userSummary, t.scope, t.goal,
+      t.latestReport?.summary, t.latestReport?.question, t.waiting?.detail, t.contextSummary) ||
+    isSensitiveNotificationPayload({ appId: "kulo", title: topic.title, subtitle: t.title, body: text });
+  return sensitive ? "restricted" : "public_status";
 }

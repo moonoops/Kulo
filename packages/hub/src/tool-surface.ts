@@ -64,8 +64,8 @@ const rSet = (s: S): ToolSurfaceTier => (s.audience === "settings" ? R : D);
 const rOn = (...ms: Mod[]) => (s: S): ToolSurfaceTier => s.audience === "settings" && Boolean(s.settingsModule && ms.includes(s.settingsModule)) ? R : D;
 const dUn = (...ms: Mod[]) => (s: S): ToolSurfaceTier => s.audience === "settings" && (!s.settingsModule || !ms.includes(s.settingsModule)) ? D : R;
 
-const S_BB = kset("snapshot screenshot get-url get_url get-text get_text read");
-const S_BW = kset("click fill type press navigate open scroll back forward close");
+const S_BB = kset("snapshot screenshot get-url get_url get-text get_text read read_all");
+const S_BW = kset("click fill type set-value press navigate open scroll back forward close");
 const S_LR = kset("list_chats read_chat search_messages");
 const S_SR = kset("status emails search thread events");
 const S_HR = kset("status entities migration_guide list_automations get_automation get_traces get_history");
@@ -235,6 +235,7 @@ const od = (name: string, act?: ActRef, opts?: Opts) => t(name, O, D, act, opts)
 const unConn = dUn("connections"), unSched = dUn("schedules"), MEM: Opts = { requires: memG };
 
 const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
+  t("kulo_batch_read", CH, D, { category: "read", labelKey: "kulo_inspect_asset", privateResult: true }),
   t("kulo_tool_output_read", CC, R, { category: "read", labelKey: "kulo_inspect_asset" }),
   t("read", OC, R, { category: "read", target: "path" }, TD),
   ...g(["write", "edit"], CC, R, { category: "write", target: "path" }),

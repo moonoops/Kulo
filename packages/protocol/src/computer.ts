@@ -8,14 +8,15 @@ export type BrowserSnapshotMode = "interactive" | "compact";
 
 export const COMPUTER_USE_MAX_RESULT = 1024 * 1024;
 export const BROWSER_V2_CAPABILITY = "agent-browser-v2" as const;
+export const BROWSER_L0_CAPABILITY = "agent-browser-l0" as const;
 export const BROWSER_BATCH_MAX_STEPS = 5;
 export const BROWSER_BATCH_MAX_WAIT_MS = 15_000;
 export const BROWSER_BATCH_DEFAULT_WAIT_MS = 5_000;
 export const BROWSER_BATCH_MAX_TEXT_BYTES = 20_000;
 
 const AUTO_SNAP_DEFAULT_TRUE = new Set(["open", "click", "scroll", "back", "forward"]);
-const AUTO_SNAP_OPT_IN = new Set(["fill", "type"]);
-const BATCH_READ_ONLY = new Set(["snapshot", "get-url", "get-text"]);
+const AUTO_SNAP_OPT_IN = new Set(["fill", "type", "set-value"]);
+const BATCH_READ_ONLY = new Set(["snapshot", "get-url", "get-text", "read_all"]);
 const utf8 = new TextEncoder();
 const utf8Bytes = (s: string) => utf8.encode(s).byteLength;
 const check = <T>(schema: z.ZodType<T>) => (v: unknown): v is T => schema.safeParse(v).success;
@@ -29,7 +30,7 @@ const fitsJson = (value: unknown, max: number): boolean => {
 
 const execModeSchema = z.enum(["trusted", "sandboxed"]).optional();
 const sessionIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
-const browserRefSchema = z.string().regex(/^@?e[0-9]+$/);
+const browserRefSchema = z.string().max(64).regex(/^@?e[0-9]+$/);
 const desktopRefSchema = z.string().regex(/^@s[a-zA-Z0-9_-]+:e[0-9]+$/);
 const scrollDirSchema = z.enum(["up", "down", "left", "right"]);
 const snapModeSchema = z.enum(["interactive", "compact"]);
@@ -52,9 +53,24 @@ const validWaitXor = (w: { ref?: string; text?: string }) => (w.ref !== undefine
 const scrollShape = { direction: scrollDirSchema, amount: z.number().int().min(1).max(4000).optional() };
 const fillShape = { ref: browserRefSchema, text: noNullStr(0, BROWSER_BATCH_MAX_TEXT_BYTES) };
 
+const readAllShape = {
+  action: z.literal("read_all"), rootRef: browserRefSchema.optional(), rowRole: z.enum(["row", "listitem", "article"]),
+  fields: z.array(z.strictObject({
+    key: z.string().min(1).max(64).regex(/^[\p{L}_][\p{L}\d_.-]*$/u)
+      .refine(k => !["__proto__", "prototype", "constructor"].includes(k)),
+    role: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/).optional(),
+    value: z.enum(["text", "href", "label"]),
+  })).min(1).max(16).refine(fs => new Set(fs.map(f => f.key)).size === fs.length),
+  limit: z.number().int().min(1).max(300).optional(),
+  cursor: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+};
+const BrowserReadAllSchema = z.strictObject(readAllShape);
+export type BrowserReadAll = z.infer<typeof BrowserReadAllSchema>;
+
 const BrowserBatchStepSchema = z.union([
+  BrowserReadAllSchema,
   z.strictObject({ action: z.literal("click"), ref: browserRefSchema }),
-  z.strictObject({ action: z.enum(["fill", "type"]), ...fillShape }),
+  z.strictObject({ action: z.enum(["fill", "type", "set-value"]), ...fillShape }),
   z.strictObject({ action: z.literal("scroll"), ...scrollShape }),
   z.strictObject({ action: z.literal("wait"), ...browserWaitFields }).refine(validWaitXor),
   z.strictObject({ action: z.literal("snapshot"), mode: snapModeSchema.optional() }),
@@ -68,7 +84,7 @@ const BrowserBatchStepsSchema = z.array(BrowserBatchStepSchema).min(1).max(BROWS
     if (s.action === "wait") {
       waitMs += s.timeoutMs ?? BROWSER_BATCH_DEFAULT_WAIT_MS;
       if (s.text !== undefined) textBytes += utf8Bytes(s.text);
-    } else if (s.action === "fill" || s.action === "type") textBytes += utf8Bytes(s.text);
+    } else if (s.action === "fill" || s.action === "type" || s.action === "set-value") textBytes += utf8Bytes(s.text);
     if (waitMs > BROWSER_BATCH_MAX_WAIT_MS || textBytes > BROWSER_BATCH_MAX_TEXT_BYTES) return false;
   }
   return true;
@@ -84,11 +100,12 @@ const dReq = <S extends z.ZodRawShape>(shape: S) => dTool({ sessionId: sessionId
 const ComputerUseRequestSchema = z.union([
   z.strictObject({ tool: z.enum(["browser", "desktop"]), action: z.literal("status"), executionMode: execModeSchema }),
   bSnap({ action: z.literal("open"), url: httpUrlNoAuth }),
+  bReq(readAllShape),
   bReq({ action: z.literal("snapshot"), mode: snapModeSchema.optional() }),
   bReq({ action: z.enum(["get-url", "get-text", "close"]) }),
   bSnap({ action: z.enum(["back", "forward"]) }),
   bSnap({ action: z.literal("click"), ref: browserRefSchema }),
-  bSnap({ action: z.enum(["fill", "type"]), ...fillShape }),
+  bSnap({ action: z.enum(["fill", "type", "set-value"]), ...fillShape }),
   bSnap({ action: z.literal("scroll"), ...scrollShape }),
   bReq({ action: z.literal("wait"), ...browserWaitFields }).refine(validWaitXor),
   bSnap({ action: z.literal("batch"), steps: BrowserBatchStepsSchema }),
@@ -113,7 +130,8 @@ export function browserRequestWantsAutoSnapshot(req: ComputerUseRequest): boolea
   if (req.tool !== "browser") return false;
   if (AUTO_SNAP_DEFAULT_TRUE.has(req.action)) return (req as { returnSnapshot?: boolean }).returnSnapshot !== false;
   if (AUTO_SNAP_OPT_IN.has(req.action)) return (req as { returnSnapshot?: boolean }).returnSnapshot === true;
-  return req.action === "batch" && req.returnSnapshot !== false && req.steps.at(-1)?.action !== "snapshot";
+  return req.action === "batch" && req.returnSnapshot !== false && req.steps.at(-1)?.action !== "snapshot"
+    && (req.returnSnapshot === true || req.steps.at(-1)?.action !== "read_all");
 }
 export function computerUseEnvDeadlineMs(req: ComputerUseRequest): number {
   if (req.tool === "browser" && req.action === "batch") {

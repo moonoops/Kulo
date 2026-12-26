@@ -6,7 +6,7 @@ import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-d
 import { KuloStateDoc, isOrchestratorConversation } from "./state.js";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import { normalizeShellOutput, takeShellCapture } from "@kulo/env";
-import { MEMORY_TOOL_ECHO_SKIP_NAMES, marksPrivateHealthTurn } from "./builtin-memory-entries.js";
+import { MEMORY_TOOL_ECHO_SKIP_NAMES, marksPrivateHealthTurn, privateBatchCall } from "./builtin-memory-entries.js";
 import { asRecord } from "./core/validation.js";
 import { authorityEpoch, contextAuthorityStamp } from "./native-memory-scope.js";
 import { resolveTicketExecutionScope } from "./state.js";
@@ -87,7 +87,7 @@ export const privateMetadata = (data: unknown): boolean => {
   return false;
 };
 export function privateCall(call: { name: string; arguments: Readonly<Record<string, unknown>> }) {
-  if (MEMORY_TOOL_ECHO_SKIP_NAMES.has(call.name) || sensitive.test(call.name) || privateMetadata(call.arguments)) return true;
+  if (privateBatchCall(call.name, call.arguments) || MEMORY_TOOL_ECHO_SKIP_NAMES.has(call.name) || sensitive.test(call.name) || privateMetadata(call.arguments)) return true;
   if (call.name !== "kulo_connection_use") return false;
   if (call.arguments.operation !== "mcp") return true;
   try {

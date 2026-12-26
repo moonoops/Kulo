@@ -232,7 +232,7 @@ const det = (m: EnvManager, id: string) => m.requestExternalAgent(id, { operatio
 const makeCompSvc = (
   rootDir: string,
   handler: (req: ComputerUseRequest, active: () => boolean, signal?: AbortSignal) => Promise<ComputerUseResult> = async (r) => okRes(r),
-  capabilities = ["agent-browser", "agent-browser-v2", "agent-desktop"],
+  capabilities = ["agent-browser", "agent-browser-v2", "agent-browser-l0", "agent-desktop"],
 ) => {
   fs.mkdirSync(rootDir, { recursive: true });
   const v = { rootDir, capabilities: () => capabilities, request: vi.fn(handler), suspend: vi.fn(async () => {}), close: vi.fn(async () => {}) };
@@ -259,7 +259,7 @@ async function connectCuEnv(url: string, envId: string, token: string, platform 
   c.send({
     type: "env.register", envId, token, name: envId, platform, arch: "x64",
     rootDir: platform === "win32" ? "C:\\kulo-env" : "/tmp/kulo-env",
-    capabilities: ["agent-browser", "agent-browser-v2", "agent-desktop"], ...x,
+    capabilities: ["agent-browser", "agent-browser-v2", "agent-browser-l0", "agent-desktop"], ...x,
   });
   await c.waitForJson((m) => m.type === "hub.registered", 5_000).catch(() => {
     throw new Error("Registration rejected");
@@ -1139,51 +1139,30 @@ describe("Computer Use & External Agent Env Routing", () => {
     },
   );
 
-  it("downgrades browser-v2, enforces RPC timeouts, secures ext routing", async () => {
+  it("refuses legacy browsers without L0, enforces RPC timeouts, secures ext routing", async () => {
     const legH = await mkEnvHost({ legacy: "l-t", v2: "v2-t" });
     const legM = legH.mgr;
     const legacy = await connectCuEnv(legH.url, "legacy", "l-t", "linux", { capabilities: ["agent-browser", "agent-desktop"] });
     const rec: ComputerUseRequest[] = [];
-    let failSnap = false;
     legacy.ws.on("message", (raw) => {
       const m = JSON.parse(raw.toString()) as HubToEnvControlMessage;
       if (m.type !== "hub.computer_request") return;
       rec.push(m.request);
-      if (m.request.action !== "snapshot") return sendCu(legacy, m.requestId, okRes(m.request, "linux", { url: "https://l.test" }));
-      if (failSnap) {
-        failSnap = false;
-        return sendCu(legacy, m.requestId, {
-          tool: "browser", action: "snapshot", sessionId: m.request.sessionId,
-          platform: "linux", ok: false, error: { code: "SNAP_ERR", message: "navigating" },
-        });
-      }
-      sendCu(legacy, m.requestId, okRes(m.request, "linux", { snapshot: '- button "Login" [ref=e1] sec-v', refs: { e1: { role: "button" } } }));
+      sendCu(legacy, m.requestId, okRes(m.request, "linux", {}));
     });
     const lCu = (action: string, x: Record<string, unknown> = {}) => cu(legM, "legacy", br(action, { sessionId: "s1", ...x }));
-
-    const opened = await lCu("open", { url: "https://l.test", returnSnapshot: true, snapshotMode: "compact" });
-    mo(opened, { ok: true, data: { url: "https://l.test", snapshot: '- button "Login" [ref=e1] sec-v' } });
-    no("refs" in (opened.data as Record<string, unknown>));
-    eq(rec.slice(0, 2), [br("open", { sessionId: "s1", url: "https://l.test" }), br("snapshot", { sessionId: "s1" })]);
-
-    const n0 = rec.length;
-    ok((await lCu("open", { url: "https://l.test", returnSnapshot: false })).ok);
-    eq(rec.length, n0 + 1);
-    ok((await lCu("snapshot", { mode: "compact" })).ok);
-    eq(rec.at(-1), br("snapshot", { sessionId: "s1" }));
-
-    const filled = await lCu("fill", { ref: "@e1", text: "sec-v", returnSnapshot: true });
-    noHas(filled, "sec-v");
-    has((filled.data as { snapshot: string }).snapshot, "[input omitted]");
-
-    failSnap = true;
-    mo(await lCu("click", { ref: "@e1" }), { ok: true, data: { observationRequired: true, snapshotError: "navigating" } });
-
-    const nB = rec.length;
-    mo(await lCu("batch", { steps: [{ action: "click", ref: "@e1" }] }), {
-      ok: false, action: "batch", error: { code: "CAPABILITY_UNSUPPORTED", message: sc("agent-browser-v2") },
-    });
-    eq(rec.length, nB);
+    for (const r of [
+      lCu("open", { url: "https://l.test", returnSnapshot: true, snapshotMode: "compact" }),
+      lCu("snapshot", { mode: "compact" }), lCu("click", { ref: "@e1" }),
+      lCu("fill", { ref: "@e1", text: "sec-v", returnSnapshot: true }),
+      lCu("batch", { steps: [{ action: "click", ref: "@e1" }] }),
+    ]) {
+      const result = await r;
+      mo(result, { ok: false, data: { handoffRequired: true }, error: { code:"HANDOFF_REQUIRED" } });
+      noHas(result, "sec-v");
+    }
+    ok((await lCu("close")).ok);
+    eq(rec, [br("close", { sessionId: "s1" })]);
 
     const v2 = await connectCuEnv(legH.url, "v2", "v2-t");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

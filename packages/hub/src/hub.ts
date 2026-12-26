@@ -189,7 +189,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     DR.validateReliableClientMessage(m);
     const intent = DR.clientDeliveryIntent(m, pid, source);
     if (m.type === "assistant.item_action") {
-      const res = await this.assistantCoordinator.performItemAction({ itemId: m.itemId, expectedRevision: m.expectedRevision, action: m.action, intent, context: c });
+      const res = await this.assistantCoordinator.performItemAction({ itemId: m.itemId, expectedRevision: m.expectedRevision, expected: m.expected, action: m.action, intent, context: c });
       return { ...res.ack, ...(res.deduplicated ? { deduplicated: true } : {}) };
     }
     let fb: DR.DeliveryAck;

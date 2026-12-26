@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type {
-  ActionConfirmationKind, ActionEffectState, ComputerUseTool, ExecutionTrustMode,
+  ActionConfirmationKind, ActionEffectState, ComputerUseTool, ExecutionTrustMode, ExternalAgentPermission,
   InheritedBrowserSession, TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues,
 } from "@kulo/protocol";
-import { cloneDoc as clone, sha256 } from "./capability-helpers.js";
+import { canonicalFingerprint, cloneDoc as clone, sha256 } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { KuloStateDoc } from "./state.js";
@@ -159,8 +159,8 @@ const mapChoiceButtons = (
 
 export const customizationValidateFingerprint = (sessionId: string, revision: number, changedFiles: readonly string[]): string =>
   hashConfirmationValue(["customization_validate", sessionId, revision, [...changedFiles].sort()]);
-export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permissionId: string): string =>
-  hashConfirmationValue(["external_permission", ticketId, runEpoch, permissionId]);
+export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permission: Readonly<ExternalAgentPermission>, runId: string): string =>
+  canonicalFingerprint(["external_permission", ticketId, runEpoch, runId, permission]);
 export const stagedApplyFingerprint = (i: {
   expectedDigest?: string;
   ticketId: string; runEpoch: number; paths?: readonly string[];
@@ -276,7 +276,7 @@ export class ActiveComputerHandoffTracker {
 
 export type ActionConfirmationPayload =
   | { kind: "customization_validate"; sessionId: string; revision: number; summary: string; changedFiles: string[] }
-  | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: Array<{ id: string; label: string }> }
+  | { kind: "external_permission"; ticketId: string; runEpoch: number; permissionId: string; title: string; choices: ExternalAgentPermission["choices"] }
   | { kind: "staged_apply"; expectedDigest?: string; ticketId: string; runEpoch: number; commandId: string; paths?: string[]; allowConflicts: boolean; sensitivePaths: string[]; conflictFiles: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }
   | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[]; expectedControl?: TicketControlCasSnapshot }
@@ -671,12 +671,21 @@ export class KuloActionConfirmations {
   }
 
   async resolveFromUiSubmitInTx(
-    tx: Tx, cardId: string, actionId: string, values?: UiValues, opts?: { markExecuted?: boolean },
+    tx: Tx, cardId: string, actionId: string, values?: UiValues, opts?: { markExecuted?: boolean; dispatchNow?: boolean },
   ): Promise<PendingActionConfirmation | undefined> {
     const [doc, uiDoc] = await Promise.all([tx.doc(ActionConfirmationsDoc), tx.doc(UiCardsDoc)]);
     const hit = pendingCardAction(doc, cardId, actionId);
     if (!hit) return undefined;
     const { record, logical } = hit;
+    if (record.payload.kind === "external_permission") {
+      const p = record.payload, t = (await tx.doc(KuloStateDoc)).tickets[p.ticketId], e = t?.externalExecution;
+      const permission = e?.pendingPermissions?.find(i => i.id === p.permissionId);
+      if (!permission || !e?.runId || !t || t.status !== "running" || t.runEpoch !== p.runEpoch || t.originConversationId !== record.conversationId
+        || effectiveConfirmationEffect(record) !== "none" || (logical !== "manual" && !permission.choices.some(c => c.id === logical))
+        || externalPermissionFingerprint(t.id, t.runEpoch, permission, e.runId) !== record.fingerprint) {
+        throw new KuloHttpError(409, "external_permission_changed", "待授权操作已变更，请重新核对。");
+      }
+    }
     const liveById = doc.byId?.[record.id];
     if (liveById && (liveById.status !== "pending" || liveById.cardId !== cardId || liveById.cardInstanceId !== record.cardInstanceId)) {
       return undefined;
@@ -697,6 +706,7 @@ export class KuloActionConfirmations {
       : record.kind === "ticket_decision" ? (stopDecision ? "denied" : "approved") : (logical === "confirm" ? "approved" : "denied");
     Object.assign(record, {
       resolvedAt: now, selectedChoiceId: logical, status, cardRevision: settledRev, cardRevisionHighWater: settledRev,
+      ...(opts?.dispatchNow && { effect: "dispatched" as const, dispatchedAt: now }),
       ...(opts?.markExecuted ? { executed: true, effect: "confirmed" as const } : {}),
     });
     writeRecord(doc, record);

@@ -114,7 +114,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
   cancel: runReq(),
   close: runReq({ discardStaged: OB }),
   steer: runReq({ prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
-  respond: runReq({ permissionId: isSafeId, choiceId: noNull(200) }),
+  respond: runReq({ permissionId: isSafeId, choiceId: noNull(200), operationHash: O(shaStr) }),
   answer: runReq({ clarificationId: isSafeId, cancel: OB,
     answers: L(8, H({ questionId: C(160), optionIndex: O(I(0, 39)), text: O(noNull(4000)) }, true)) }),
   run: req({
@@ -167,6 +167,7 @@ const okRun = H({
     id: isSafeId, title: S(4000, 0),
     choices: L(20, H({ id: S(200), label: S(500, 0), kind: OS(64) }), 1),
     toolKind: OS(64), locations: O(paths(16, 4096)), command: OS(P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS), commandTruncated: OB,
+    operationHash: O(shaStr), verifiedReadPath: OS(4096),
   })),
   nextSequence: I(1), quiescent: OB, sessionId: OS(512), confirmedModelId: O(P.isExactModelId),
   stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),

@@ -33,13 +33,15 @@ const parameters = toolObj({
   include_segments: optBool(), max_points: opt(int({ minimum: 10, maximum: 1000 })), limit: opt(int({ minimum: 1, maximum: 50 })),
 });
 const validArguments = compile(parameters).check;
+export { parameters as healthReadSchema };
 
 export interface HealthToolAccessPort {
   getConfig(): Pick<P.AppleHealthOwnerConfig, "enabled" | "aiAccessEnabled">;
   isDegraded?(): boolean;
   getClearState(): { clearEpoch: number };
 }
-interface HealthReadPort extends HealthToolAccessPort {
+export interface HealthReadPort extends HealthToolAccessPort {
+  getExtConfig?(): Pick<P.AppleHealthExtConfig, "sourceState" | "consentRevision" | "extAllowedCategories">;
   getCoverage(): unknown;
   getProfile(options: AppleHealthProfileReadOptions): unknown;
   getBaselines(options: { asOfDate?: string; days?: number; metrics?: readonly P.AppleHealthBaselineMetric[] }): unknown;
@@ -112,8 +114,8 @@ function boundedRead<T extends { coverage: unknown }>(data: T) {
 
 const isBaselineMetric = (m: string): m is P.AppleHealthBaselineMetric => P.APPLE_HEALTH_BASELINE_METRICS.some((v) => v === m);
 
-function read(host: HealthReadPort, a: Static<typeof parameters>) {
-  const withCov = (extra: Record<string, unknown>) => boundedRead({ coverage: host.getCoverage(), ...extra });
+function readPayload(host: HealthReadPort, a: Static<typeof parameters>) {
+  const withCov = (extra: Record<string, unknown>) => ({ coverage: host.getCoverage(), ...extra });
   if (a.action === "status") return withCov(host.getConfig());
   if (a.action === "profile_get") return withCov({ profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }) });
   if (a.action === "digest") return withCov({ digest: host.getDigest(a.date) });
@@ -136,9 +138,19 @@ function read(host: HealthReadPort, a: Static<typeof parameters>) {
       !Array.isArray(x.workoutLinks) || !Array.isArray(x.exercises)
       || x.exercises.some((e: { sets?: unknown }) => !Array.isArray(e.sets)),
     );
-    if (incomplete) return boundedRead({ ...data, trainingSessions: host.getTrainingSessionsForWorkout(a.workout_id) });
+    if (incomplete) return { ...data, trainingSessions: host.getTrainingSessionsForWorkout(a.workout_id) };
   }
-  return boundedRead(data);
+  return data;
+}
+
+export function readLocalHealth(host: HealthReadPort, args: Static<typeof parameters>) {
+  if (healthToolUnavailable(host) || host.getExtConfig?.().sourceState === "owner_paused") throw new Error("health_unavailable");
+  const payload = readPayload(host, args);
+  const allowed = new Set(["coverage", "enabled", "aiAccessEnabled", "profile", "digest", "baselines", "training",
+    "dailyMetrics", "sleepNights", "workouts", "bodySamples", "activitySummaries", "metric", "unit", "series", "statistics",
+    "sleepSegments", "from", "to", "hotRetentionDays", "segments", "workout", "hrSeries", "hrSummary", "trainingSessions",
+    "points", "originalCount", "downsampled"]);
+  return envelope(Object.fromEntries(Object.entries(payload).filter(([k]) => allowed.has(k))));
 }
 
 function executeQuery(host: HealthReadPort, args: Static<typeof parameters>, receiptEpoch?: number | null): ToolExecutionResult {
@@ -148,7 +160,7 @@ function executeQuery(host: HealthReadPort, args: Static<typeof parameters>, rec
     if (receiptEpoch === null) return healthToolResult({ reason: "health_data_unavailable", message: "This query had no access to health data." });
     const { clearEpoch } = host.getClearState();
     if (receiptEpoch !== undefined && clearEpoch !== receiptEpoch) return healthDataCleared();
-    return { ...read(host, args), details: { ...HEALTH_TOOL_PRIVACY, mode: "read", clearEpoch } };
+    return { ...boundedRead(readPayload(host, args)), details: { ...HEALTH_TOOL_PRIVACY, mode: "read", clearEpoch } };
   } catch {
     return healthErr("health_query_failed", "The Hub could not read the requested health data.");
   }

@@ -303,6 +303,11 @@ export class RunawayRuns {
     return current;
   }
 
+  isBatchSubcallBlocked(cid: ConversationId, parentId: string, name: string, args: unknown) {
+    const run = this.#active.get(cid);
+    return !run?.prepared.has(parentId) || run.trajectory.isBlocked(name, args);
+  }
+
   /** Wave 6 passes observations from the host, once per script. Only accept a
    * currently admitted parent, so a late script cannot charge the next run. */
   recordBatchSubcallTrajectory(cid: ConversationId, parentId: string, calls: readonly RunawayObservation[]) {

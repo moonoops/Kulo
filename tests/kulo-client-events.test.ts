@@ -24,6 +24,8 @@ import type {
   ClientToHubMessage as C2H, HubToClientMessage as Msg, SubagentRecord, TicketRecord,
 } from "@kulo/protocol";
 import { dispatchClientCommand as dispatchCmd } from "../packages/hub/src/http/client-commands.js";
+import { handleExternalAgentPermission } from "../packages/hub/src/core/hub-confirmations.js";
+import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { ClientEventStream } from "../packages/hub/src/http/client-event-stream.js";
 import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-event-stream.js";
 import { ProjectError } from "../packages/hub/src/projects.js";
@@ -186,14 +188,14 @@ async function openWatch(enableLocalEnv = false) {
   return { ...f, sub, sync, rej };
 }
 
-async function openWatchWs(f: WatchFx) {
+async function openWatchWs(f: WatchFx, frames: Msg[] = [], profile = f.watch) {
   const url = new URL("/ws/client", f.origin);
   url.protocol = "wss:";
+  if (profile !== f.watch) url.search = "?presence=background&topic=root&ticketDeltas=1";
   const ws = createPinnedWebSocket(url, {
-    expectedSpkiSHA256: f.watch.spkiSHA256,
-    headers: { authorization: `Bearer ${f.watch.clientToken}` },
+    expectedSpkiSHA256: profile.spkiSHA256,
+    headers: { authorization: `Bearer ${profile.clientToken}` },
   });
-  const frames: Msg[] = [];
   ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
   await once(ws, "open");
   onClean(() => {
@@ -341,6 +343,65 @@ describe("client SSE journal & command auth", () => {
 });
 
 describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => {
+  it("binds a live shortcut to the same paired Android TLS identity for the approval POST", async () => {
+    const f = await openWatch(true);
+    const android = await f.pairAndroid(), frames: Msg[] = [];
+    await openWatchWs(f, frames, android);
+    const cid = f.hub.rootConversation.id, ticketId = "T-LIVE";
+    const sourceEntryId = await f.hub.harness.commit(async tx => Number((await tx.appendEntry(KuloUserEntry, cid, {
+      data: { kuloContentVersion: 1, text: "Review project documentation", attachments: [] },
+      model: [{ role: "user", content: "Review project documentation", timestamp: Date.now() }],
+    })).id), BACKGROUND_CONTEXT);
+    const permission = {
+      id: "read", toolKind: "read", title: "Read README.md", operationHash: "a".repeat(64), verifiedReadPath: "README.md",
+      choices: [{ id: "no", kind: "reject_once", label: "Decline" }, { id: "yes", kind: "allow_once", label: "Allow" }],
+    };
+    await seedTicket(f.hub, "local", ticketId, {
+      status: "running", startedRunningAt: Date.now() - 30_000, workerConversationId: 5,
+      originTopicId: "root", originConversationId: Number(cid), workspaceDir: f.hub.config.localEnvRoot,
+      agentAssignment: { agentId: "worker", source: "manual", sourceEntryId },
+      externalExecution: { binding: { kind: "acp", envId: "local" }, runId: "sample-run", pendingPermissions: [permission] },
+    });
+    await handleExternalAgentPermission(f.hub, { ticketId, runEpoch: 1, mode: "ask_user", permissionId: "read" },
+      { conversationId: Number(cid), callId: "ask" });
+    const ref = await vi.waitUntil(() => frames.find(m => m.type === "hub.live_task" && m.task.phase === "approval"), { timeout: 5_000 });
+    if (ref.type !== "hub.live_task") throw new Error("Missing Android approval event");
+    is(ref.task.privacy, "public_status");
+    is(typeof ref.task.approvalRef, "string");
+    const dispatch = vi.spyOn(f.hub.envManager, "requestExternalAgent").mockResolvedValue({
+      type: "run", run: { id: "sample-run", taskId: ticketId, runEpoch: 1, kind: "acp", state: "running",
+        text: "", events: [], permissions: [], nextSequence: 1 },
+    });
+    const submit = (token: string) => f.request("/api/live/approval", "POST", { approvalRef: ref.task.approvalRef, decision: "reject_once" }, token);
+    is((await submit(f.watch.clientToken)).status, 403);
+    is((await submit(android.clientToken)).status, 200);
+    match(JSON.parse((await submit(android.clientToken)).data), { deduplicated: true });
+    eq(dispatch.mock.calls.filter(([, r]) => r.operation === "respond").map(([, r]) => r), [
+      { operation: "respond", runId: "sample-run", permissionId: "read", choiceId: "no", operationHash: permission.operationHash },
+    ]);
+  });
+
+  it("delivers only an opaque live task to a paired Android socket, never to a Watch", async () => {
+    const f = await openWatch();
+    const android: Msg[] = [], watch: Msg[] = [];
+    await openWatchWs(f, watch);
+    await openWatchWs(f, android, await f.pairAndroid());
+    const cid = f.hub.rootConversation.id;
+    const sourceEntryId = await f.hub.harness.commit(async tx => Number((await tx.appendEntry(UserEntry, cid, {
+      model: [{ role: "user", content: "Analyze Apple Health records", timestamp: Date.now() }],
+    })).id), BACKGROUND_CONTEXT);
+    await seedTicket(f.hub, "local", "private-task", {
+      status: "running", startedRunningAt: Date.now() - 30_000, workerConversationId: 5,
+      originTopicId: "root", originConversationId: Number(cid), agentAssignment: { sourceEntryId },
+    });
+    const frame = await vi.waitUntil(() => android.find(m => m.type === "hub.live_task"), { timeout: 5_000 });
+    eq(frame.task, {
+      taskRef: expect.stringMatching(/^[0-9a-f]{32}$/u), runEpoch: 1, revision: expect.any(Number),
+      phase: "running", privacy: "restricted", expiresAt: expect.any(Number),
+    });
+    is(watch.some(m => m.type === "hub.live_task"), false);
+  });
+
   it("streams events, resumes offline & checks limits/handover", async () => {
     const f = await openWatch();
     const topic = await f.hub.createTopic("Watch transport");

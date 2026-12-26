@@ -6,7 +6,7 @@ import type { KuloSearch } from "./search.js";
 import type { KuloSkills, ProjectableSkillBundle } from "./skills.js";
 import { validatePublicWebUrl } from "./web-content.js";
 
-const BROWSER_RO = new Set(["status", "open", "snapshot", "get-url", "get-text", "close"]);
+const BROWSER_RO = new Set(["status", "open", "snapshot", "read_all", "get-url", "get-text", "close"]);
 const DESKTOP_RO = new Set(["status", "snapshot", "close"]);
 const ANDROID_ACT_SET = new Set<string>(P.ANDROID_ACTIONS);
 const FORBIDDEN = new Set(["__proto__", "prototype", "constructor"]);
@@ -126,7 +126,7 @@ const ownerIdFor = (ctx: CapabilityCallContext) =>
 const desktopSessionId = (ctx: CapabilityCallContext) =>
   `kulo-${sha(`${ctx.ticketId ?? `main:${ctx.conversationId ?? 0}`}:${ctx.conversationId ?? 0}:${ctx.runEpoch ?? 1}`).slice(0, 32)}`;
 
-function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
+export function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
   if (!isRecord(v)) fail("invalid_arguments", `${label}必须是 JSON 对象。`);
   const seen = new Set<object>();
   for (const stack: unknown[] = [v]; stack.length; ) {
@@ -147,6 +147,13 @@ function assertSafeObject(v: unknown, label: string): Record<string, unknown> {
     }
   }
   return v;
+}
+
+/** A nested local read can only narrow the capabilities of its authenticated parent. */
+export function permitsBatchRead(ctx: CapabilityCallContext, name: string, enabled: readonly string[], scoped?: readonly string[]) {
+  const allows = (tool: string) => enabled.includes(tool) && (!scoped || scoped.includes(tool));
+  return ctx.scope === "main" && !!ctx.conversationId && !ctx.ticketId && !ctx.signal?.aborted
+    && allows("kulo_batch_read") && allows(name);
 }
 
 function normalizeBrowserSteps(raw: unknown): Array<Record<string, unknown>> | undefined {
@@ -210,7 +217,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
       reason: input.reason, url: input.url, app: input.app,
     }));
     return toJson(compact({
-      status: handoff.status, target, cardId: cardMeta?.cardId ?? handoff.cardId, requestId: cardMeta?.requestId,
+      status: handoff.status, target, handoffRequired: target === "browser" ? true : undefined, cardId: cardMeta?.cardId ?? handoff.cardId, requestId: cardMeta?.requestId,
       resumeToken: handoff.resumeToken, profileRef: handoff.profileRef, expiresAt: cardMeta?.expiresAt,
       reason: input.reason, url: input.url, app: input.app,
     }));
@@ -251,6 +258,7 @@ export function createCapabilityKernel(deps: CapabilityKernelDeps): CapabilityKe
         tool: "browser" as const, action,
         sessionId: action === "status" ? undefined : (ctx.browserSessionId ?? "kulo-pool-default"),
         url: optStr(args.url), ref: optStr(args.ref),
+        rootRef: args.rootRef, rowRole: args.rowRole, fields: args.fields, limit: args.limit, cursor: args.cursor,
         text: typeof args.text === "string" ? args.text : undefined, direction: optStr(args.direction),
         amount: optNum(args.amount), timeoutMs: optNum(args.timeout_ms ?? args.timeoutMs),
         returnSnapshot: typeof args.snapshot === "boolean" ? args.snapshot : undefined,

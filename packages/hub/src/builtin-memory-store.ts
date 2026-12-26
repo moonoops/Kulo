@@ -154,6 +154,7 @@ export interface BuiltinMemoryRecallScope {
   scopeFilter?: BuiltinMemoryScopeKind; limit?: number; afterMs?: number; beforeMs?: number;
   excludeIds?: ReadonlySet<string>; resolveTopicState?: (topicId: string) => BuiltinMemoryTopicLiveState | undefined;
   excludePrivate?: (content: string, sourceProjectId?: string) => boolean;
+  localReadOnly?: boolean;
   queryVector?: Float32Array; embeddingModel?: string; minCosine?: number; relativeDrop?: number; now?: number;
   onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
 }
@@ -582,7 +583,7 @@ export class BuiltinMemoryStore {
         }
       }
 
-      const normQ = scope.queryVector && scope.embeddingModel ? l2Normalize(scope.queryVector) : null;
+      const normQ = !scope.localReadOnly && scope.queryVector && scope.embeddingModel ? l2Normalize(scope.queryVector) : null;
       if (normQ && scope.embeddingModel) {
         const minCos = scope.minCosine ?? VECTOR_MIN_COSINE;
         const relDrop = scope.relativeDrop;
@@ -626,6 +627,7 @@ export class BuiltinMemoryStore {
         onTotalMatched: (n) => { totalMatched = n; },
       });
       scope.onRecallMeta?.({ totalMatched, truncated: totalMatched > selected.length });
+      if (scope.localReadOnly) return selected;
       const touch = db.prepare("UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? WHERE id = ?");
       for (const h of selected) touch.run(now, h.id);
       return selected;

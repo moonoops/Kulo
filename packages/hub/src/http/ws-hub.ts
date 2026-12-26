@@ -3,7 +3,8 @@ import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import type * as P from "@kulo/protocol";
-import type { ApnsPushRuntime } from "../apns-runtime.js";
+import type { createPushWiring, LiveTaskDelivery } from "../push-wiring.js";
+import { issueApprovalRef } from "../push-ticket-authorization.js";
 import { attachComputerPreviewSocket } from "../computer-preview-socket.js";
 import { compact } from "../core/validation.js";
 import { threadPrivacyRevision } from "../hub-display-projection.js";
@@ -23,6 +24,7 @@ import { SSE_HEADERS, sseEventFrame, writeSseChunk, type HubHttpRouteContext } f
 type MsgOf<T extends P.HubToClientMessage["type"]> = Extract<P.HubToClientMessage, { type: T }>;
 interface ClientMeta {
   personal: boolean;
+  liveAuthorized?: () => boolean;
   principal: string; manage?: boolean; deltas?: boolean; topic?: string; saId?: string; ticketId?: string; dispose?: () => void;
 }
 const DELIVER_ACTIONS = new Set(["ticket.retry", "ticket.stop", "schedule.stop", "schedule.delete", "assistant.item_action"]);
@@ -37,7 +39,7 @@ const upgradeTo = (wss: WebSocketServer, req: http.IncomingMessage, socket: Dupl
 
 export async function createHubWsHub(
   hub: KuloHub, cluster: ReturnType<typeof createClusterServerRuntime>, state: HubServerState,
-  getApns: () => Pick<ApnsPushRuntime, "onClientPresence" | "onSocketOpen" | "onSocketActivity" | "onSocketClose" | "onTopicsRead">,
+  getPush: () => Pick<ReturnType<typeof createPushWiring>, "apnsRuntime" | "liveTasks">,
 ) {
   const { devices, relayBridge, isMobileConnector, requestOrigin, transportRoute, requestAuthority } = cluster;
   const clients = new Map<WebSocket, ClientMeta>();
@@ -64,11 +66,17 @@ export async function createHubWsHub(
   const sendMatching = (encoded: string, pred: (m: ClientMeta) => boolean) => {
     for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && pred(m)) ws.send(encoded);
   };
+  const liveTaskDelivery: LiveTaskDelivery = {
+    principals: () => new Set([...clients.values()].filter(m => m.topic && m.liveAuthorized?.()).map(m => m.principal)),
+    issue: (principal, id, epoch, privacy) => issueApprovalRef(hub, devices, principal, id, epoch, privacy),
+    send: (principal, task) => sendMatching(JSON.stringify({ type: "hub.live_task", task } satisfies P.HubToClientMessage),
+      m => m.principal === principal && Boolean(m.topic && m.liveAuthorized?.())),
+  };
   const writeTopicReads = await createTopicReadWriter(hub.harness, devices, (source, topicReadAt, topics, mobileIds) => {
     const frame = { type: "hub.read_cursors", topicReadAt } satisfies P.HubToClientMessage;
     sendMatching(JSON.stringify(frame), m => m.personal && !!m.topic && devices.isPersonalClient(m.principal));
     for (const id of mobileIds) if (devices.isMobilePrincipal(id)) clientEvents.publishReadCursors(id, topicReadAt);
-    void getApns().onTopicsRead(source, topics).catch(() => console.warn("Could not deliver topic read hints."));
+    void getPush().apnsRuntime.onTopicsRead(source, topics).catch(() => console.warn("Could not deliver topic read hints."));
   });
   const hasTopicWs = () => [...clients.values()].some((m) => Boolean(m.topic));
   const dropSse = (res: http.ServerResponse) => {
@@ -182,7 +190,15 @@ export async function createHubWsHub(
     const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalHttpRequest(req);
     const initPresence = parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background";
     const mobileConn = wsAuth.isMobilePrincipal ? devices.mobilePresence.openConnection(principal, initPresence, initTopic, transportRoute(req)) : undefined;
-    const apns = getApns();
+    const { apnsRuntime: apns, liveTasks } = getPush();
+    if (wsAuth.isTrustedMobilePeer && wsAuth.authSource === "bearer" && !parsedUrl.searchParams.has("token") &&
+      devices.mobileIdentity(principal)?.platform === "android") {
+      meta.liveAuthorized = () => {
+        if (state.closing || ws.readyState !== ws.OPEN || devices.mobileIdentity(principal)?.platform !== "android") return false;
+        const current = requestAuthority(req, parsedUrl);
+        return current.isTrustedMobilePeer && current.principalId === principal;
+      };
+    }
     if (wsAuth.isMobilePrincipal) {
       apns.onSocketOpen(ws, principal, initPresence);
       const bump = () => {
@@ -209,6 +225,7 @@ export async function createHubWsHub(
           if (reqSel.topicId !== published) selection = { ...reqSel, topicId: published };
           meta.topic = published;
           send(personal ? frame : { ...frame, topicReadAt: undefined });
+          if (meta.liveAuthorized) liveTasks.refresh();
         }, { fallbackToRoot: true, isCurrent: () => isCurrent(reqSel) });
         if (published) return published;
       }
@@ -351,7 +368,7 @@ export async function createHubWsHub(
   };
 
   return {
-    clientEvents, publishClientSnapshot, writeTopicReads, broadcastToAllClients: bc,
+    clientEvents, publishClientSnapshot, writeTopicReads, broadcastToAllClients: bc, liveTaskDelivery,
     broadcastSshJobUpdate: (job: P.DeviceSshOnboardingJob) => sendMatching(JSON.stringify({ type: "hub.device_ssh_job", job }), (m) => Boolean(m.manage)),
     resolvePrincipalForClient: (clientId?: string) => (clientId && [...clients.values()].find((m) => m.saId === clientId)?.principal) || devices.localNodeId,
     async handleAssistantStreamRoute({ pathname, req, res }: HubHttpRouteContext) {

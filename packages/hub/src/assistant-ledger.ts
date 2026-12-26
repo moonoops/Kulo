@@ -11,7 +11,7 @@ import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lar
 import { HaSnapshotArchive, isHaSnapshotRef, type HaImageMime } from "./connectors/ha-snapshot-archive.js";
 import {
   buildAssistantMatterIdentity, buildOutgoingSqlFilter, deriveMatterSituationKey,
-  evaluateOutgoingResolution, isLarkAppId, LARK_BUNDLES, type AssistantAnchorPromiseRecord,
+  evaluateOutgoingResolution, isLarkAppId, isSparkAppId, LARK_BUNDLES, type AssistantAnchorPromiseRecord,
 } from "./assistant-matter.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
@@ -690,9 +690,10 @@ export class AssistantLedger {
     });
   }
 
-  async searchDigests(opts: { query?: string; appId?: string; sinceMs?: number; limit?: number; foldShadowedNotifications?: boolean } = {}) {
+  async searchDigests(opts: { query?: string; appId?: string; sinceMs?: number; limit?: number; foldShadowedNotifications?: boolean; localKind?: "messages" | "mail" } = {}) {
     const allow = await this.#historyAccess?.();
     return this.#run(() => {
+      if (opts.localKind && (!allow || !this.#exists())) return [];
       const limit = Math.max(1, Math.min(50, opts.limit ?? 20)), fold = opts.foldShadowedNotifications !== false;
       const fetchLimit = fold ? Math.min(100, limit * 2) : limit, sinceMs = opts.sinceMs ?? 0;
       const rawQuery = opts.query?.trim() ?? "", appFilter = opts.appId?.trim() || undefined;
@@ -714,9 +715,13 @@ export class AssistantLedger {
         }
       }
       if (af) add(af.clause, ...af.params);
-      if (allow) add(`${fts ? "d." : ""}app_id IN (SELECT value FROM json_each(?))`, this.#allowedApps(allow));
+      if (allow) add(`${fts ? "d." : ""}app_id IN (SELECT value FROM json_each(?))`, this.#allowedApps(id =>
+        allow(id) && (!opts.localKind || (opts.localKind === "messages" ? isLarkAppId(id)
+          : isSparkAppId(id) || id === "spark" || id === "spark-mail"))));
       const from = fts ? "digests_fts f JOIN digests d ON d.id=f.digest_id" : "digests";
       const alias = fts ? "d" : "digests";
+      if (opts.localKind === "messages") add(`NOT EXISTS (SELECT 1 FROM json_each(${alias}.event_ids_json) j
+        JOIN events e ON e.id=j.value WHERE e.native_event_id LIKE 'lark:cal:%')`);
       const rows = this.#all(`SELECT ${alias}.*,p.outcome,json_extract(p.decision_json,'$.reason') AS reason,
         json_extract(p.decision_json,'$.evidence') AS evidence FROM ${from} LEFT JOIN assistant_dispatch p ON p.digest_id=${alias}.id
         WHERE ${where.join(" AND ")} ORDER BY ${tsCol} DESC LIMIT ?`, ...params, fetchLimit);
@@ -725,12 +730,35 @@ export class AssistantLedger {
     });
   }
 
-  async readEventsByIds(eventIds: readonly string[], redact: (v: string) => string) {
+  // Calendar entries can already be synced before the sorter creates a digest.
+  async localCalendarIds(input: { from: number; until: number; app?: string; query?: string; limit: number }) {
     const allow = await this.#historyAccess?.();
     return this.#run(() => {
+      if (!allow || !this.#exists()) return [];
+      const ids = this.#all("SELECT DISTINCT app_id FROM events WHERE driver_id='lark-cli' AND app_id LIKE 'lark:%'")
+        .map(r => String(r.app_id)).filter(id => allow(id) && (!input.app || input.app === "lark" || id === input.app));
+      if (!ids.length) return [];
+      return this.#all(`WITH ranked AS (
+        SELECT id, title, occurred_at, deleted_at, row_number() OVER (
+          PARTITION BY app_id, native_event_id ORDER BY received_at DESC, rowid DESC) AS rn
+        FROM events WHERE driver_id='lark-cli' AND app_id IN (SELECT value FROM json_each(?))
+          AND native_event_id LIKE 'lark:cal:%')
+        SELECT id FROM ranked WHERE rn=1 AND deleted_at IS NULL AND occurred_at>=? AND occurred_at<?
+          AND instr(lower(title),lower(?))>0 ORDER BY occurred_at,id LIMIT ?`,
+        JSON.stringify(ids), input.from, input.until, input.query ?? "", input.limit).map(r => String(r.id));
+    });
+  }
+  async readEventsByIds(eventIds: readonly string[], redact: (v: string) => string, localLarkOnly = false) {
+    const allow = await this.#historyAccess?.();
+    return this.#run(() => {
+      if (localLarkOnly && (!allow || !this.#exists())) return [];
       const ids = [...new Set(eventIds.map((id) => id.trim()).filter(Boolean))].slice(0, 20);
       if (!ids.length) return [];
-      return this.#all(`SELECT * FROM events WHERE deleted_at IS NULL AND id IN (${ids.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`, ...ids)
+      const filter = `deleted_at IS NULL AND id IN (${ids.map(() => "?").join(",")})`;
+      const approved = localLarkOnly && allow ? this.#all(`SELECT id, app_id FROM events WHERE ${filter}`, ...ids)
+        .filter(r => isLarkAppId(String(r.app_id)) && allow(String(r.app_id))).map(r => String(r.id)) : ids;
+      if (!approved.length) return [];
+      return this.#all(`SELECT * FROM events WHERE deleted_at IS NULL AND id IN (${approved.map(() => "?").join(",")}) ORDER BY ${EVENT_ORDER_SQL}`, ...approved)
         .filter((r) => !allow || allow(String(r.app_id))).map((r) => mapEvent(r, redact));
     });
   }

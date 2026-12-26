@@ -63,6 +63,11 @@ export function findReplyWakeAttribution(
   return null;
 }
 
+/** An autonomous or mixed turn never inherits the foreground batch surface. */
+export function permitsForegroundBatch(foreground: boolean, wake?: ActiveProactiveWakeInfo | null) {
+  return foreground && !wake;
+}
+
 export function readOnlyToolsForWakeSource(sourceApp: string): string[] {
   if (isHealthAppId(sourceApp)) return ["kulo_apple_health", "kulo_ui_diagram"];
   const tools = ["kulo_assistant_digests", "kulo_assistant_event_read"];
@@ -106,6 +111,7 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
         }
         if (cacheKey) setBounded(taintCache, cacheKey, wake, 128);
       }
+      if (call.name === "kulo_batch_read" && !permitsForegroundBatch(true, wake)) return { block: "批量读取仅限用户主动发起的对话。" };
       if (!wake) return;
 
       const tool = call.name, args = asRecord(call.arguments) ?? {};

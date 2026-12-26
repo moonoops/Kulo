@@ -1,3 +1,4 @@
+import { createBatchReadExtension } from "../batch-read.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { defineExtension, section, type ConversationId, type EntryRecord, type Extension, type Harness, type JsonObject, type Storage } from "@earendil-works/pi-durable";
@@ -625,6 +626,11 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       else hr().topics.refreshTopic(src.topicId);
     },
   });
+  const batchRead = createBatchReadExtension({
+    archive, redact, blocked: runHealth.isBatchSubcallBlocked, record: runHealth.recordBatchSubcallTrajectory, protectBatch: turns.protectBatch,
+    get harness() { return h().harness; }, get ledger() { return h().assistantLedger; },
+    get memory() { return bm(); }, get health() { return h().appleHealth; },
+  });
   const historyExt = createHistoryToolsExtension(() => h().history, () => bm().history);
   const healthWiring = createHubHealthExtensions({
     recurring: {
@@ -692,7 +698,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
-    healthOrchestratorExts: [...healthWiring.orchestratorExtensions, servicesExt, createEvolverExtension(() => hr().specialists.evolver), proactiveDeliveryExt, workHandoffExt],
+    healthOrchestratorExts: [...healthWiring.orchestratorExtensions, batchRead, servicesExt, createEvolverExtension(() => hr().specialists.evolver), proactiveDeliveryExt, workHandoffExt],
     runHealthExt: runHealth.extension,
     mediaExt, voiceExt, historyExt, assistantToolsExt,
     globalSettingsExt, customizationExtensions, contextCompactionExt: contextCompaction.extension,

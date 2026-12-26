@@ -432,7 +432,7 @@ export class BuiltinMemoryService {
     o: {
       callerRole: "router" | "worker"; bank: MemoryBank; projectId?: string; conversationId?: string | number;
       scopeFilter?: BuiltinMemoryScopeKind; limit: number; afterMs?: number; beforeMs?: number;
-      deep?: boolean; embedTimeoutMs?: number; rerankTimeoutMs?: number; rerankMinScore?: number;
+      deep?: boolean; localReadOnly?: boolean; embedTimeoutMs?: number; rerankTimeoutMs?: number; rerankMinScore?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
     ctx: Context,
@@ -440,7 +440,7 @@ export class BuiltinMemoryService {
     const epoch = this.#doc.clearTargetEpoch;
     let meta: { totalMatched: number; truncated: boolean } | undefined;
     const mask = async () => o.bank === "private" ? privateRecallMask(await this.#h().snapshot(PersonalityDoc, ctx), o.projectId) : undefined;
-    const rawRagOn = this.rawRag.isEnabled();
+    const rawRagOn = !o.localReadOnly && this.rawRag.isEnabled();
     const emb = rawRagOn && query.trim()
       ? await this.rawRag.embedQueryForRecall(query, {
         timeoutMs: o.embedTimeoutMs ?? (o.deep ? 4_000 : RAW_RAG_EMBED_RECALL_MS),
@@ -451,7 +451,7 @@ export class BuiltinMemoryService {
     const vecFilter = emb ? this.rawRag.getVectorFilter(useRerank) : undefined;
     const fetchLim = useRerank ? Math.min(20, Math.max(o.limit * 2, 16)) : o.limit;
     const hits = await this.store.recall(query, compact({
-      excludePrivate: await mask(),
+      excludePrivate: await mask(), localReadOnly: o.localReadOnly,
       callerRole: o.callerRole, bank: o.bank, projectId: o.projectId || undefined,
       topicId: o.conversationId !== undefined ? (await this.#topicIdFor(o.conversationId, ctx)) || undefined : undefined,
       scopeFilter: o.scopeFilter, limit: fetchLim, afterMs: o.afterMs, beforeMs: o.beforeMs,
@@ -472,7 +472,7 @@ export class BuiltinMemoryService {
   recallForTool = async (
     input: {
       caller: MemoryCallerContext; bank: MemoryBank; query: string; scope?: BuiltinMemoryScopeKind;
-      limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean;
+      limit?: number; afterMs?: number; beforeMs?: number; includeDefaults?: boolean; localReadOnly?: boolean;
       embedTimeoutMs?: number; rerankTimeoutMs?: number; rerankMinScore?: number;
       onRecallMeta?: (meta: { totalMatched: number; truncated: boolean }) => void;
     },
@@ -483,13 +483,13 @@ export class BuiltinMemoryService {
     const epoch = this.#doc.clearTargetEpoch;
     const hits = await this.#recallScoped(query, {
       callerRole: caller.role, bank, projectId: caller.projectId, conversationId: caller.conversationId,
-      scopeFilter: scope, limit, afterMs, beforeMs, deep: true,
+      scopeFilter: scope, limit, afterMs, beforeMs, deep: true, localReadOnly: input.localReadOnly,
       embedTimeoutMs: input.embedTimeoutMs, rerankTimeoutMs: input.rerankTimeoutMs, rerankMinScore: input.rerankMinScore,
       onRecallMeta: input.onRecallMeta,
     }, ctx);
     // An empty fact search doesn't disprove a confirmed default. Only explicit
     // private lookups may consult current preferences, never dated scans or workers.
-    if (hits.length || !input.includeDefaults || bank !== "private" || caller.role !== "router" || !query.trim()
+    if (hits.length || input.localReadOnly || !input.includeDefaults || bank !== "private" || caller.role !== "router" || !query.trim()
       || afterMs != null || beforeMs != null || scope && scope !== (caller.projectId ? "project" : "global")) return hits;
     const defaults = await recallDefaults({ harness: this.#h(), memory: this, redact: this.#d.redact },
       caller.conversationId, caller.projectId, query);

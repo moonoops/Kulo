@@ -250,15 +250,20 @@ const isJsonObjectString = (v: unknown): boolean => {
   return true;
 };
 
+const readAllFields = {
+  rootRef: S(64), rowRole: E(["row", "listitem", "article"]), limit: I(1, 300), cursor: S(32),
+  fields: A(O({ key: S(64), role: S(48), value: E(["text", "href", "label"]) }, ["key", "value"]), 16, 1),
+};
 const browserStepSchema = O({
-  action: E(["click", "fill", "type", "scroll", "wait", "back", "forward", "get-url", "get-text", "snapshot"]),
+  ...readAllFields,
+  action: E(["click", "fill", "type", "set-value", "read_all", "scroll", "wait", "back", "forward", "get-url", "get-text", "snapshot"]),
   ref: S(64), text: S(20_000, 0), direction: E(DIRS), amount: I(1, 4000),
   timeout_ms: I(100, 15_000), mode: E(SNAP_MODES),
 }, ["action"]);
 
 const makeBrowserTool = () => T("kulo_browser", "Operate shared browser session.", O({
-  action: E(["status", "open", "snapshot", "get-url", "get-text", "click", "fill", "type", "scroll", "wait", "back", "forward", "batch", "close", "handoff"]),
-  profile_ref: S(64), url: S(4096), ref: S(64), text: S(20_000, 0), direction: E(DIRS),
+  action: E(["status", "open", "snapshot", "get-url", "get-text", "click", "fill", "type", "set-value", "read_all", "scroll", "wait", "back", "forward", "batch", "close", "handoff"]),
+  ...readAllFields, profile_ref: S(64), url: S(4096), ref: S(64), text: S(20_000, 0), direction: E(DIRS),
   amount: I(1, 4000), timeout_ms: I(100, 15_000), snapshot: B(), snapshot_mode: E(SNAP_MODES),
   steps: A(browserStepSchema, 5), reason: S(400),
 }, ["action"]), false);
@@ -275,7 +280,7 @@ const makeAndroidTool = () => T("kulo_android", "Inspect or control paired Andro
   direction: E(DIRS), query: S(1000), image: B(), marks: B(), reason: S(500),
 }, ["action"]), false);
 
-const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "List, read, materialize, or manage Kulo skills.", O({
+const makeSkillTool = (actions: readonly string[]) => T("kulo_skill", "Manage Kulo skills.", O({
   action: E(actions), id: S(160), resource: S(512), version: S(64), source: S(2048),
   audiences: A(E(["settings", "chat", "worker"]), 3), scope: E(["global", "project"]),
 }, ["action"]), false);
@@ -288,8 +293,9 @@ const makeWebTool = () => T("kulo_web", "Search public web information or fetch 
 function validBrowserStep(step: unknown): boolean {
   if (!isObj(step)) return false;
   const act = step.action;
+  if (act === "read_all") return nonBlank(step.rowRole) && Array.isArray(step.fields) && step.fields.length > 0;
   if (act === "click") return nonBlank(step.ref);
-  if (act === "fill" || act === "type") return nonBlank(step.ref) && typeof step.text === "string";
+  if (act === "fill" || act === "type" || act === "set-value") return nonBlank(step.ref) && typeof step.text === "string";
   if (act === "scroll") return nonBlank(step.direction);
   if (act === "wait") return nonBlank(step.ref) !== nonBlank(step.text);
   return true;
@@ -303,8 +309,9 @@ function validateSharedToolSemantics(name: string, value: Record<string, unknown
   if (name === "kulo_browser") {
     const act = value.action;
     if (act === "open") return isHttpUrl(value.url);
+    if (act === "read_all") return validBrowserStep(value);
     if (act === "click") return nonBlank(value.ref);
-    if (act === "fill" || act === "type") return nonBlank(value.ref) && typeof value.text === "string";
+    if (act === "fill" || act === "type" || act === "set-value") return nonBlank(value.ref) && typeof value.text === "string";
     if (act === "scroll") return nonBlank(value.direction);
     if (act === "wait") return nonBlank(value.ref) !== nonBlank(value.text);
     if (act === "batch") return Array.isArray(value.steps) && value.steps.length >= 1 && value.steps.every(validBrowserStep);
@@ -355,7 +362,7 @@ const serviceTool = T("kulo_service", "Request a scoped service in the original 
 // Keep wire names recognizable for older nodes, without offering a callable
 // schema even if a stale run still asks to enable these tools.
 const retired = <N extends ExternalAgentMcpToolName>(name: N) => ["retired", T(name, "Retired tool.", O({}), true)] as const;
-const outputReadTool = T("kulo_tool_output_read", "Read a cached tool result by archive_id or tool_call_id, 1-based inclusive lines. Never reruns a command.", O({
+const outputReadTool = T("kulo_tool_output_read", "Cached lines by archive_id or tool_call_id. 1-based inclusive. No rerun.", O({
   archive_id: S(512), tool_call_id: S(512), start_line: I(1, Number.MAX_SAFE_INTEGER), end_line: I(1, Number.MAX_SAFE_INTEGER), max_bytes: I(1, 65536),
 }), true);
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
@@ -461,6 +468,9 @@ const LIFE_ACTIONS = [
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
   kulo_tool_output_read: outputReadTool,
+  kulo_batch_read: T("kulo_batch_read", "Local JS: return await tools.kulo_tool_output_read(args). Archive only, 8 reads, 5s.", O({
+    code: S(16384), sources: A(E(["kulo_tool_output_read"]), 1, 1),
+  }, ["code"]), true),
   kulo_evolve: T("kulo_evolve", "Diagnose triage; feedback(1 digest ID); propose app experiment/schedule. User approves/adopts/rolls back in original chat.", O({
     action: E(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
     id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650),
@@ -468,13 +478,13 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     schedule_kind: E(["daily", "weekly", "interval", "cron"]), hour: I(0, 23), minute: I(0, 59),
     timezone: S(128), days_of_week: A(I(0, 6), 7, 1), every_seconds: I(1800, 30 * 86400), cron_expr: S(120),
   }, ["action"]), false),
-  kulo_memory: T("kulo_memory", "recall(query|after/before YYYY-MM-DD); retain(no secrets/health); history_search(query,role,after/before,sort,limit<=20,cursor); history_read(ref,offset?,max_chars?). Max 3-4 calls.", O({
+  kulo_memory: T("kulo_memory", "recall(query|YYYY-MM-DD range), retain(no secrets/health), history_search(query,cursor?), history_read(ref). Max 3-4 calls.", O({
     action: E(["recall", "retain", "history_search", "history_read"]), query: S(3000, 0), content: S(16_000), budget: E(["low", "mid", "high"]),
     after: S(64), before: S(64), limit: I(1, 20), scope: E(["global", "project", "topic", "conversation", "personal"]),
     mode: E(["phrase", "keywords"]), sort: E(["relevance", "chronological"]), role: E(["user", "assistant"]),
     ref: S(64), cursor: S(1024), offset: I(0, Number.MAX_SAFE_INTEGER), max_chars: I(1, 6000),
   }, ["action"]), false),
-  kulo_dispatch: T("kulo_dispatch", "Dispatch work (only Kulo sets member_id + assignment_versions). Keep task_id; on background_running, end turn without polling.", O({
+  kulo_dispatch: T("kulo_dispatch", "Only Kulo sets member_id + assignment_versions. Keep task_id. End on background_running, no polling.", O({
     goal: S(16_000), target_device: S(120), target_scope: E(["hub_local", "sender_device"]),
     project_id: S(120), member_id: S(200), assignment_versions: A(I(1, Number.MAX_SAFE_INTEGER), 64),
     task_kind: E(["coding", "debugging", "review", "architecture", "design", "research", "writing", "general"]),
@@ -482,7 +492,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     inline_wait_ms: I(0, 24_000), scope: S(4000),
     acceptance: S(4000), attachments: A(S(200)), execute_at: S(64), repeat_every_seconds: I(1, 31_536_000), preference_ids: A(S(128), 16),
   }, ["goal"]), false),
-  kulo_tasks: T("kulo_tasks", "status/members(Kulo)/environment; inspect/diff/apply/steer/stop/transfer(task_id; transfer:+mode=supervisor|owner,member_id?)/approve_permission(task_id,run_epoch,permission_id,mode,choice_id); host_action.", O({
+  kulo_tasks: T("kulo_tasks", "Target tasks by task_id. transfer adds mode=supervisor|owner,member_id? approve_permission adds run_epoch,permission_id,mode,choice_id.", O({
     action: E(["status", "inspect", "steer", "stop", "diff", "apply", "approve_permission", "decide_host_action", "environment", "members", "transfer"]),
     task_id: S(120), member_id: S(120), reason: S(500), text: S(8000), interrupt: B(),
     file_path: S(4096), paths: A(S(4096), 256), allow_conflicts: B(), ask_user: B(), command_id: S(200),
@@ -500,7 +510,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     env_id: S(120), thread_id: S(200), folder: S(120), unread: B(),
     from: S(200), to: S(200), subject: S(240), body: S(8000),
   }, ["action"]), false),
-  kulo_schedule: T("kulo_schedule", "Check-ins, watches, quiet hours, ongoing plans & root prefs. skip/move: plan_version,expected_at,next_at(ms). plan_*: id|plan_json. prefs_read/prefs_write(content|backup_id,summary,directory_revision,expected_sha256).", O({
+  kulo_schedule: T("kulo_schedule", "skip/move(plan_version,expected_at,next_at ms), plan_*(id|plan_json), prefs_write(content|backup_id,summary,directory_revision,expected_sha256).", O({
     action: E([
       "checkin_list", "checkin_create", "checkin_update", "checkin_pause", "checkin_resume", "checkin_delete", "checkin_skip", "checkin_move",
       "watch_list", "watch_create", "watch_update", "watch_pause", "watch_resume", "watch_delete", "set_quiet_hours",
@@ -534,7 +544,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_desktop: makeDesktopTool(),
   kulo_android: makeAndroidTool(),
   kulo_skill: makeSkillTool(["list", "read", "materialize", "import", "enable", "disable", "update", "rollback", "remove"]),
-  kulo_connections: T("kulo_connections", "List/use/decide/grant/describe saved connections.", O({
+  kulo_connections: T("kulo_connections", "Manage saved connections.", O({
     action: E(["list", "use", "decide", "grant", "describe"]),
     connection_id: S(256), operation: E(["ssh", "http", "app", "mcp", "information"]),
     command: S(32_000), timeout_ms: I(1000, 600_000), path: S(4096), method: E(HTTP_METHODS),
@@ -545,7 +555,7 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     name: S(120), type_label: S(120), instructions: S(8000),
   }, []), false),
   kulo_web: makeWebTool(),
-  kulo_present: T("kulo_present", "Show UI/diagrams/speech/media; publish_asset(asset_id) attaches files.", O({
+  kulo_present: T("kulo_present", "UI/media. publish_asset(asset_id) attaches files.", O({
     action: E(["ui_show", "ui_update", "diagram", "publish_asset", "inspect_asset", "synthesize_speech", "generate_image", "generate_video", "media_status"]),
     title: S(240), card_id: S(128), revision: I(1, 1_000_000_000), spec_json: S(65_536),
     actions: A(O({ id: S(64), label: S(120), kind: E(["submit", "cancel"]), fields_json: S(16_384) }, ["id", "label", "kind"]), 12),
@@ -557,14 +567,16 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     duration_seconds: I(1, 60), count: I(1, 10),
   }, ["action"]), false),
 };
-// Leave repetitive length and JS safe-integer hints off the model-facing copy. The full schema remains
-// authoritative for every call. Keep text budgets, enums, required keys and nested shapes.
+// Only compact the model-facing copy. Keep types, enums, required keys, nested shapes,
+// array/page limits and common text budgets. mainValidators retains every bound.
 function advertisedSchema(field: SchemaField, name?: string): SchemaField {
   const out = { ...field };
   if (out.type === "string") {
     delete out.minLength;
-    if (out.maxLength !== undefined && (out.maxLength <= 256 || name?.endsWith("_id")) && name !== "ref") delete out.maxLength;
+    if (!["code", "content", "ref", "text"].includes(name ?? "")) delete out.maxLength;
   }
+  if (out.minimum === 0 || out.minimum === 1) delete out.minimum;
+  if (out.required?.length === 0) delete out.required;
   if (out.maximum === Number.MAX_SAFE_INTEGER) delete out.maximum;
   if (out.items) out.items = advertisedSchema(out.items);
   if (out.properties) out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, f]) => [k, advertisedSchema(f, k)]));
@@ -663,6 +675,7 @@ function mainBrainInvalidInputHint(name: string, args: unknown): string | undefi
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
   const schema = mainValidators.get(name);
   if (!schema || !isObj(value) || !validBySchema(value, schema, true)) return false;
+  if (name === "kulo_batch_read") return nonBlank(value.code) && Buffer.byteLength(String(value.code)) <= 16384;
   if (name === "kulo_memory") {
     if (value.action === "history_read") return !!parseHistoryCitationRef(value.ref)
       && Object.keys(value).every(k => ["action", "ref", "offset", "max_chars"].includes(k));

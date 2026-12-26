@@ -1,3 +1,6 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import * as P from "@kulo/protocol";
 import type { ExternalDriverContext } from "./external-agent-drivers.js";
 import { isTermState as isTerm } from "./external-agent-persist.js";
@@ -5,13 +8,30 @@ import { isTermState as isTerm } from "./external-agent-persist.js";
 type Answer = Extract<P.ExternalAgentRequest, { operation: "answer" }>;
 type ResolveAnswer = (value: P.ExternalAgentAnswer[] | undefined) => void;
 export interface LiveInputs {
-  perms: Map<string, { choices: Set<string>; resolve: (v: string) => void }>;
+  perms: Map<string, { operationHash: string; readCurrent?: () => boolean; choices: Set<string>; resolve: (v: string) => void }>;
   questions: Map<string, ResolveAnswer>;
+}
+
+// A shortcut can only refer to an existing, unaliased document immediately under the
+// execution root. Verify the same filesystem object again just before selecting the ACP option.
+function readIdentity(root: string | undefined, file: string | undefined) {
+  if (!root || !file || !path.isAbsolute(root)) return;
+  const name = path.basename(file);
+  if (!/^(README\.md|CHANGELOG\.md|LICENSE(?:\.md)?)$/i.test(name) || (file !== name && file !== path.join(root, name))) return;
+  try {
+    const full = path.join(root, name);
+    const stat = fs.lstatSync(full, { bigint: true });
+    if (!fs.lstatSync(root).isDirectory() || !stat.isFile() || stat.nlink !== 1n || fs.realpathSync(full) !== path.join(fs.realpathSync(root), name)) return;
+    return [stat.dev, stat.ino, stat.ctimeNs, stat.size].join(":");
+  } catch {
+    return undefined; // An unreadable or missing target requires in-app review.
+  }
 }
 
 export function inputHandlers(
   live: LiveInputs, run: P.ExternalAgentRun, assertWorkspace: (() => void) | undefined,
   redact: (v: string) => string, event: (type: "state" | "permission", text: string) => void,
+  executionRoot?: string,
 ): Pick<ExternalDriverContext, "permission" | "clarification"> {
   return {
     permission: async (id, title, choices, _toolName, detail) => {
@@ -19,7 +39,10 @@ export function inputHandlers(
       assertWorkspace?.();
       if (live.perms.has(id)) throw new Error("Duplicate permission");
       return new Promise<string>((resolve) => {
-        live.perms.set(id, { choices: new Set(choices.map((c) => c.id)), resolve });
+        const file = detail?.verifiedReadPath, identity = readIdentity(executionRoot, file);
+        const readCurrent = identity ? () => readIdentity(executionRoot, file) === identity : undefined;
+        const operationHash = createHash("sha256").update(JSON.stringify([randomUUID(), run.id, id, title, choices, _toolName, detail, identity])).digest("hex");
+        live.perms.set(id, { operationHash, readCurrent, choices: new Set(choices.map((c) => c.id)), resolve });
         Object.assign(run, { state: "waiting", phase: "waiting_permission" });
         const permChoices = choices.map((c) => ({
           id: c.id, label: redact(c.label).slice(0, 500),
@@ -38,7 +61,8 @@ export function inputHandlers(
           : redactedTitle.length > 4000;
         const cmd = redactedCmd ? redactedCmd.slice(0, P.EXTERNAL_PERMISSION_COMMAND_MAX_CHARS) : undefined;
         run.permissions.push({
-          id, title: redactedTitle.slice(0, 4000), choices: permChoices,
+          id, operationHash, title: redactedTitle.slice(0, 4000), choices: permChoices,
+          ...(identity && file && redact(file) === file && { verifiedReadPath: file }),
           ...(detail?.toolKind ? { toolKind: detail.toolKind.slice(0, 64) } : {}),
           ...(locs?.length ? { locations: locs } : {}),
           ...(cmd ? { command: cmd } : {}),

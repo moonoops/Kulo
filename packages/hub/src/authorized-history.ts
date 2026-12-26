@@ -429,6 +429,37 @@ export class AuthorizedHistory {
       return frame + end;
     }, ctx);
   }
+  // Batch queries use only the currently available lexical index. Do not
+  // backfill, mint persistent links, retain query cursors or call RawRAG.
+  async searchLocal(caller: number, input: Omit<P.MemoryHistorySearch, "cursor">, ctx: Context) {
+    const normalized = normalizeHistory(input.query.trim()), limit = input.limit ?? 12;
+    const terms = input.mode === "phrase" ? [normalized] : [...new Set(normalized.split(/\s+/))];
+    if (!normalized || terms.length > 32 || normalized.length > 1024 || !uint(limit, 1, 20)) invalid();
+    return this.#tx(async (tx, access) => {
+      const scope = input.scope ?? (access.allowed.get(caller)?.scope != null ? "project" : "personal");
+      const { sources } = historyView(access, caller, scope, "search");
+      const positions = this.#index.isOpen ? this.#index.positions() : undefined;
+      const indexed = sources.filter(s => positions?.get(s.cid)?.version === s.version
+        && !this.#all && !this.#error && !this.#processing.has(s.cid) && !this.#wanted.has(s.cid)).length;
+      const excluded = sources.filter(s => (!s.selected && s.grant.through > s.grant.floor) || !!s.grant.gaps?.length).length;
+      const hits = positions ? this.#index.find(sources, terms, input, 0, limit + 1, true) : [];
+      const matches = [];
+      for (const hit of hits.slice(0, limit)) {
+        ctx.abortSignal?.throwIfAborted();
+        const source = sources.find(s => s.cid === hit.cid);
+        const item = source && await currentText(tx, access, source, hit);
+        if (!item || (input.role && input.role !== item.role) || item.createdAt < (input.after ?? 0)
+          || (input.before != null && item.createdAt >= input.before)) continue;
+        const text = normalizeHistory(item.text);
+        if (!terms.every(term => text.includes(term))) continue;
+        const anchor = Math.min(...terms.map(term => text.indexOf(term)));
+        const { excerpt, offset } = sliceSpeakerSafeExcerpt(item.text, Math.max(0, anchor - 120), SEARCH_EXCERPT_WIN, false, true, anchor + 120);
+        matches.push({ role: item.role, createdAt: item.createdAt, excerpt, offset, totalLength: item.text.length });
+      }
+      if (input.sort === "chronological") matches.sort((a, b) => a.createdAt - b.createdAt);
+      return { matches, truncated: hits.length > limit, coverage: { scope, indexed, eligible: sources.length, excluded, pending: indexed < sources.length } };
+    }, ctx);
+  }
   async search(caller: number, input: P.MemoryHistorySearch, ctx: Context = BG, turnEntries?: readonly number[]): Promise<P.MemoryHistoryResult> {
     const limit = input?.limit ?? 12;
     const maxQueryLen = input?.mode === "phrase" ? 256 : 1024;

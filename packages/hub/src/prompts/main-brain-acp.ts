@@ -237,21 +237,21 @@ function formatCapabilitiesBullet(ctx: MainBrainPromptContext, isEn: boolean): s
   const posture: MainBrainPosture = ctx.posture ?? (ctx.kind ? resolveEffectiveMainBrainPosture(ctx.kind) : "isolated_brain");
   const tools = ctx.enabledMcpTools !== undefined ? [...new Set(ctx.enabledMcpTools)] : [...DEFAULT_LISTED_MCP_TOOLS];
   const toolSet = new Set(tools);
-  const mcpList = tools.join(isEn ? ", " : "、");
+  const mcpList = tools.join(isEn ? "," : "、");
   const webTool = !toolSet.has("kulo_web") ? nativeWebSearchToolName(ctx.kind) : undefined;
   const sandboxed = posture === "federated_os" && ctx.executionTrustMode !== "trusted";
   const shell = ctx.kind === "antigravity" ? "run_command" : "shell";
   if (isEn) {
     const parts: string[] = [
       sandboxed
-        ? `federated_os (sandboxed). Read/write project files via workspace file tools; no ${shell}`
+        ? `federated_os (sandboxed). Project read/write via workspace file tools, no ${shell}`
         : posture === "federated_os"
         ? `federated_os (local files/terminal${!toolSet.has("kulo_browser") ? "/native-browser" : ""})`
         : `isolated_brain (no local files/terminal). No ${shell}`,
     ];
     if (webTool) parts.push(`native web search (${webTool})`);
     if (mcpList) parts.push(`Kulo MCP: ${mcpList}`);
-    return `- Capabilities: ${parts.join("; ")}.`;
+    return `- Mode: ${parts.join("; ")}.`;
   }
   const parts: string[] = [
     sandboxed

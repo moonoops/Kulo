@@ -21,6 +21,7 @@ import {
   configureDesktopSystemPermissionHandlers as cfgIpc, createDesktopSystemPermissions as mkPerms,
   type DesktopPermissionState,
 } from "../packages/desktop/src/system-permissions.js";
+import * as browserDriver from "../packages/env/src/computer-browser-batch.js";
 import { AgentCliError, runAgentCli, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
 import {
   parseMacosChromeBackgroundTasksStatus, resolveManagedBrowserExecutable,
@@ -142,11 +143,20 @@ function svcFx(
       ? (r.args.includes("snapshot") ? structuredClone(D_SNAP) : { ok: true, data: { accessibility: { state: "granted" } } })
       : r.args.includes("doctor")
         ? { success: true, checks: [{ id: "chrome.binary", status: "pass" }], summary: { pass: 1, warn: 0 } }
+        : r.args.includes("fill") ? S_OK({ value: "input should be omitted" })
         : r.args.includes("snapshot")
           ? structuredClone(B_SNAP)
           : r.args.includes("batch")
             ? [{ index: 0, success: true, result: { value: "input should be omitted" } }]
             : S_OK();
+  // This fixture tests scheduling, ref lifetimes and sanitisation above the
+  // isolated driver. The Wave 6 tests exercise the real driver in Chromium.
+  vi.spyOn(browserDriver, "runBrowserDriver").mockImplementation(async ({ batch, steps, run }) => {
+    const step = steps[0]!;
+    if (batch) return run(["batch"], JSON.stringify(steps));
+    if (step.action === "snapshot") return run(["snapshot", step.mode ?? "interactive"]);
+    return run([step.action === "get-url" ? "url" : step.action], JSON.stringify(step));
+  });
   const runner = vi.fn<AgentCliRunner>(rest.runner ?? defRunner);
   const open = vi.fn(opts.openSystemSettings ?? (async () => {}));
   const svc = new ComputerUseService({
@@ -464,7 +474,7 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     await diag.failD("status", "PERM_DENIED", {}, undefined, "No D-Bus session bus is reachable");
   });
 
-  it("browser sessions, stdin fill, limits, close, env, waits & CfT/BTM", async () => {
+  it("browser sessions, guarded fill, limits, close, env, waits & CfT/BTM", async () => {
     const f = svcFx();
     await f.failB("snapshot", "SESSION_NOT_FOUND");
     await f.openUrl("one", NS);
@@ -477,15 +487,16 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const txt = "--json $(do-not-execute)\nprivate text";
     const filled = await f.b("fill", { ref: "e1", text: txt });
     const fCall = f.last();
-    eq(fCall.args, expect.arrayContaining(["batch", "--omit-command"]));
-    eq([fCall.args.join(" ").includes(txt), JSON.parse(fCall.input!)], [false, [["fill", e1, "--", txt]]]);
+    has(fCall.args, "fill");
+    no(fCall.args.join(" "), txt);
+    mo(JSON.parse(fCall.input!), fl("e1", txt));
     ok(filled, { actionAccepted: true, ...OBS });
     noLeak(filled, ["input should be omitted"]);
     await f.b("wait", { text: "Mac mini", timeoutMs: 8000 });
-    eq(f.last().args.slice(f.last().args.indexOf("wait")), ["wait", "--text", "Mac mini", "--timeout", "8000"]);
+    mo(JSON.parse(f.last().input!), wt({ text:"Mac mini", timeoutMs:8000 }));
     await f.b("snapshot");
     await f.b("wait", { ref: "e1", timeoutMs: 5000 });
-    eq(f.last().args.slice(f.last().args.indexOf("wait")), ["wait", e1, "--timeout", "5000"]);
+    mo(JSON.parse(f.last().input!), wt({ ref:"e1", timeoutMs:5000 }));
     await runSeq(["two", "three", "four"], (id) => f.openUrl(id));
     fail(await f.openUrl("five"), "SESSION_LIMIT");
     await f.b("close", {}, "one");
@@ -670,14 +681,14 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
 
   it("browser v2 modes, auto-snapshot, budget, barriers & scrubbing", async () => {
     const f = svcFx();
-    eq(f.svc.capabilities(), ["agent-browser", "agent-browser-v2", "agent-desktop"]);
+    eq(f.svc.capabilities(), ["agent-browser", "agent-browser-v2", "agent-browser-l0", "agent-desktop"]);
     await f.openUrl("s1", NS);
     const inter = await f.b("snapshot", {}, "s1");
-    eq([inter.ok, f.last().args.slice(-3)], [true, ["snapshot", "-i", "-c"]]);
+    eq([inter.ok, f.last().args.slice(-2)], [true, ["snapshot", "interactive"]]);
     mo(inter.data, { snapshot: '- textbox "Name" [ref=e1]' });
     noProp(inter.data, "refs");
     const comp = await f.b("snapshot", MC, "s1");
-    eq([comp.ok, f.last().args.slice(-2), f.last().args.includes("-i")], [true, ["snapshot", "-c"], false]);
+    eq([comp.ok, f.last().args.slice(-2)], [true, ["snapshot", "compact"]]);
     noProp(comp.data, "refs");
     await f.okB("click", { ref: e1, ...NS }, "s1");
     const bigSnap = `${'- button "Item" [ref=e2]\n'.repeat(800)}tail-line`;
@@ -686,10 +697,10 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const auto = svcFx({
       runner: onCmd({
         open: () => S_OK({ url: U, title: "H", lifecycle: { launched: true, reused: false } }),
-        snapshot: (c) => (c.args.includes("-i")
+        snapshot: (c) => (c.args.includes("interactive")
           ? snap(bigSnap, { e2: { role: "button" } }, { origin: U })
           : snap(`- textbox "S" [ref=e2]: ${secret} (${esc})`, { e2: { role: "textbox" } }, { origin: U })),
-        batch: () => [{ index: 0, success: true, result: { typed: secret } }],
+        type: () => S_OK({ typed: secret }),
       }),
     });
     const op = await auto.openUrl("s1");
@@ -750,9 +761,9 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     const bar = svcFx({
       runner: onCmd({
         snapshot: () => snap("- [ref=e1]\n- [ref=e2]\n- [ref=e3]", { e1: {}, e2: {}, e3: {} }),
-        batch: (c) => (JSON.parse(c.input!) as string[][]).map((cmd, index) => ({
+        batch: (c) => (JSON.parse(c.input!) as Rec[]).map((cmd, index) => ({
           index, success: true,
-          result: cmd[0] === "snapshot" ? { snapshot: '- button "After" [ref=e9]', refs: { e9: {} } } : { ok: true },
+          result: cmd.action === "snapshot" ? { snapshot: '- button "After" [ref=e9]', refs: { e9: {} } } : { ok: true },
         })),
       }),
     });
@@ -770,10 +781,9 @@ describe("Env ComputerUseService: config, browser, desktop, cancel & v2", () => 
     }, "b1");
     const bCall = bar.last();
     eq([okB.ok, bCall.timeoutMs! > 30_000], [true, true]);
-    eq(bCall.args, expect.arrayContaining(["batch", "--omit-command", "--bail"]));
+    has(bCall.args, "batch");
     eq(JSON.parse(bCall.input!), [
-      ["type", e1, "--", "alice"], ["fill", e2, "--", "bob"], ["click", e3],
-      ["wait", "--text", "Done", "--timeout", "10000"], ["snapshot", "-c"],
+      tp(e1, "alice"), fl(e2, "bob"), ck(e3), wt({ text:"Done", timeoutMs:10_000 }), st("snapshot", MC),
     ]);
     await bar.okB("click", { ref: "@e9", ...NS }, "b1");
     await bar.failB("click", RNA, { ref: e1, ...NS }, "b1");

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Message, Model, Models, ModelsSimpleStreamOptions, SystemMessage } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
@@ -6,10 +6,11 @@ import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
   AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
-  type Agent, type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
+  type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
 } from "@earendil-works/pi-durable";
-import { extractRawUserQuery, isRealUserEntry } from "./builtin-memory-entries.js";
+import { extractRawUserQuery, isRealUserEntry, withoutPriorPrivateBatches } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
+import { fingerprint, prefixConfiguration, prefixDigest as digest, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
 import { SignedRunawayHints } from "./model-runaway.js";
 import { containsSummary } from "./compaction-redaction.js";
 import { asRecord } from "./core/validation.js";
@@ -24,7 +25,7 @@ import { readClosedContextInTx } from "./work-continuity.js";
 import { formatClosedContext } from "./working-memory.js";
 import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
 
-const digest = (x: unknown) => createHash("sha256").update(JSON.stringify(x ?? null)).digest("hex");
+export { fingerprint, prefixConfiguration, signedEnd, signedPrefixChanged, unsafePrefixBody } from "./model-native-tools.js";
 const stampKey = "kulo_context_stamp";
 const rotating = new Set(["kulo_relationship", "kulo_workspace", "kulo_envs", "kulo_projects", "kulo_voice_facts", "kulo_media"]);
 
@@ -63,20 +64,6 @@ export function prefixTtlMs(model: Pick<Model<Api>, "provider" | "api">, retenti
   if (retention === "none") return 0;
   if (model.api === "anthropic-messages" || model.provider === "anthropic") return (retention === "long" ? 60 : 5) * 60_000;
   return 30 * 60_000;
-}
-
-export function signedEnd(messages: readonly Message[]) {
-  return messages.findLastIndex(m => m.role === "assistant" && m.content.some(c =>
-    (c.type === "thinking" && !!c.thinkingSignature) || (c.type === "toolCall" && !!c.thoughtSignature)));
-}
-
-// A privacy transform can invalidate a whole signed chain. Never retain the
-// signature while changing its earlier images, reasoning or tool ordering.
-export function signedPrefixChanged(before: readonly Message[], after: readonly Message[]) {
-  const end = signedEnd(before);
-  if (end < 0) return false;
-  const through = (m: readonly Message[], i: number) => m.slice(0, i + 1).filter(v => v.role !== "system");
-  return digest(through(before, end)) !== digest(through(after, signedEnd(after)));
 }
 
 function skills(catalog?: string | null) {
@@ -179,7 +166,7 @@ type Permit = {
   prefix?: State["signed"]; configuration: string;
   validate?: (tx: Tx) => Promise<boolean>;
 };
-type Attempt = { original: readonly Message[]; permit?: Permit };
+type Attempt = { original: readonly Message[]; permit?: Permit; localBatch?: (model: Model<Api>) => boolean };
 type Source = { harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string; receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined };
 
 function retire(doc: State) {
@@ -188,34 +175,6 @@ function retire(doc: State) {
   delete doc.baseline;
   delete doc.lease;
   delete doc.receipt;
-}
-
-export function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
-  const body = asRecord(payload), head = getCurrentSystemMessage(request.messages);
-  const messages = body?.input ?? body?.messages ?? body?.contents;
-  const history = Array.isArray(messages) ? messages : request.messages.filter(m => m.role !== "system");
-  return {
-    systemHash: digest(body?.instructions ?? body?.system ?? body?.systemInstruction ?? [head?.content, head?.sections]),
-    toolsHash: digest(body?.tools ?? head?.toolsAdded), messageDigests: history.map(digest),
-  };
-}
-
-// A provider replacement (including re-login) or process restart invalidates
-// the sharing proof. Never fingerprint a key or other credential material.
-const providerInstances = new WeakMap<object, string>();
-export function prefixConfiguration(agent: Agent, models: Models, model?: Model<Api>) {
-  const provider = model && models.getProvider(model.provider);
-  if (provider && !providerInstances.has(provider)) providerInstances.set(provider, randomUUID());
-  return digest([provider ? providerInstances.get(provider) : randomUUID(),
-    agent.model, model?.api, model?.baseUrl, model?.thinkingLevelMap, agent.thinkingLevel,
-    agent.tools.map(t => [t.name, t.description, t.parameters]), agent.instructions]);
-}
-
-export function unsafePrefixBody(payload: unknown) {
-  const body = asRecord(payload);
-  return !body || !Array.isArray(body.input ?? body.messages) ||
-    Boolean(body.previous_response_id || body.conversation || body.container || body.thread_id ||
-      (Array.isArray(body.tools) && body.tools.some(t => asRecord(t)?.type !== "function")));
 }
 
 export function leasedProjection(state: Readonly<State>, view: ContextView, cut: number, messages: readonly Message[],
@@ -288,6 +247,7 @@ export function createTurnContext(source: Source) {
     if (!current?.sections || current.sections[stampKey] !== auth || !agent.model) return invalidate(cid, ctx);
     delete current.sections[stampKey];
     for (const key of rotating) delete current.sections[key];
+    messages = withoutPriorPrivateBatches(messages);
     const positions = locate(view, messages);
     const input = positions.values().next().value;
     if (input === undefined) throw new Error(changed);
@@ -496,6 +456,10 @@ export function createTurnContext(source: Source) {
       const out = new AssistantMessageEventStream();
       void (async () => {
         const p = attempt?.permit;
+        const verifyBatch = (chosen: Model<Api>) => {
+          if (attempt?.localBatch && !attempt.localBatch(chosen)) throw new Error(changed);
+        };
+        verifyBatch(model);
         if (attempt && !p || !p && getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) throw new Error(changed);
         if (checkBaseline) await checkBaseline();
         if (p) await validate(p);
@@ -505,10 +469,12 @@ export function createTurnContext(source: Source) {
           ...options,
           onPayload: async (originalBody, chosen) => {
             const payload = (await options?.onPayload?.(originalBody, chosen)) ?? originalBody;
+            verifyBatch(chosen);
             hashes = fingerprint(request, payload);
             unsafeWire ||= unsafePrefixBody(payload);
             if (checkBaseline) await checkBaseline();
             if (p) await validate(p);
+            verifyBatch(chosen);
             options?.signal?.throwIfAborted();
             return payload;
           },
@@ -517,6 +483,7 @@ export function createTurnContext(source: Source) {
           if (event.type === "done" && event.reason !== "deferred") {
             options?.signal?.throwIfAborted();
             if (checkBaseline) await checkBaseline();
+            verifyBatch(model);
             if (p) await validate(p, doc => {
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
               if (p.prefix && signedEnd([event.message]) >= 0) doc.signed = p.prefix;
@@ -558,6 +525,12 @@ export function createTurnContext(source: Source) {
   return {
     preparingTurn: (input: object) => preparing.has(input), query: (input: object) => queries.get(input),
     partition, marker, begin, finish, dispatch, models, baselines,
+    protectBatch(signal: AbortSignal, check: (model: Model<Api>) => boolean) {
+      const attempt = attempts.get(signal);
+      if (!attempt) return false;
+      attempt.localBatch = check;
+      return true;
+    },
     linkAttempt(parent: AbortSignal, child: AbortSignal) {
       const attempt = attempts.get(parent), baseline = baselines.get(parent);
       if (attempt) attempts.set(child, attempt);

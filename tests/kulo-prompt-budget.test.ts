@@ -51,9 +51,23 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(direct).toContain("kulo_service");
     expect(JSON.stringify(device.filter(t => direct.includes(t.name))).length).toBeLessThanOrEqual(15_900);
     const minimal = device.filter(t => main.includes(t.name));
-    expect(minimal).toHaveLength(12);
+    expect(minimal).toHaveLength(13);
+    expect(main).toContain("kulo_batch_read");
     expect(main).toContain("kulo_tool_output_read");
     expect(JSON.stringify(minimal).length).toBeLessThanOrEqual(15_900);
+    const schema = (name: string) => minimal.find(t => t.name === name)!.inputSchema;
+    expect(schema("kulo_batch_read")).toMatchObject({ required: ["code"], properties: { code: { type: "string", maxLength: 16_384 } } });
+    const browser = schema("kulo_browser");
+    for (const level of [browser, browser.properties!.steps!.items!]) {
+      expect(level.properties!.action!.enum).toContain("read_all");
+      expect(level.properties).toMatchObject({
+        rowRole: { enum: ["row", "listitem", "article"] }, limit: { maximum: 300 },
+        fields: { items: { required: ["key", "value"], properties: { value: { enum: ["text", "href", "label"] } } } },
+      });
+    }
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", inline_wait_ms: 0 })).toBe(true);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", inline_wait_ms: -1 })).toBe(false);
+    expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "x".repeat(16_001) })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "" })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "a".repeat(201) })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", workspace_mode: "invalid" })).toBe(false);
@@ -741,7 +755,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     }
   });
 
-  it("Gate 2-4 R6 MF-14: aligns versioned SHA-256 skill estimation (74 vs 175), preserves Alex + core identity docs under 10 real skills + 14 MCP tools, and enforces <= 2200 ZH / <= 3800 EN across Codex, Hermes out-of-band channel, and Pi Turn-2 single-char identity updates", () => {
+  it("Gate 2-4 R6 MF-14: aligns versioned SHA-256 skill estimation (74 vs 175), preserves Alex + core identity docs under 10 real skills + 15 MCP tools, and enforces <= 2200 ZH / <= 3800 EN across Codex, Hermes out-of-band channel, and Pi Turn-2 single-char identity updates", () => {
     // 1. Default 2 projectable skills stored under 64-hex SHA-256 versioned directories MUST estimate 74 chars (never 175)!
     const shaA = "a".repeat(64);
     const shaB = "b".repeat(64);
@@ -761,7 +775,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
     const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChatTools).toHaveLength(14);
+    expect(mainChatTools).toHaveLength(15);
 
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
@@ -983,7 +997,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
     const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChatTools).toHaveLength(14);
+    expect(mainChatTools).toHaveLength(15);
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
@@ -1172,7 +1186,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
     const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChatTools).toHaveLength(14);
+    expect(mainChatTools).toHaveLength(15);
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);

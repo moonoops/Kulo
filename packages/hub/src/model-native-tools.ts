@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Api, AssistantMessage, Context, Model, Models, ModelsApiStreamOptions, ModelsSimpleStreamOptions, StreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Context, Message, Model, Models, ModelsApiStreamOptions, ModelsSimpleStreamOptions, StreamOptions } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
+import type { Agent } from "@earendil-works/pi-durable";
 import { sanitizeSurrogates } from "@earendil-works/pi-ai/utils/sanitize-unicode";
 import * as P from "@kulo/protocol";
 import { asRecord, compact } from "./core/validation.js";
@@ -39,6 +41,52 @@ const jsonBytes = (v: unknown) => Buffer.byteLength(typeof v === "string" ? v : 
 const nonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const isGoogleSig = (v: unknown): v is string => nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && v.length % 4 === 0 && GOOGLE_SIG_RE.test(v);
 const isOpaqueSig = (v: unknown): v is string => nonEmptyStr(v) && v.length <= MAX_NATIVE_CONTENT_BYTES && !/^\s*[\[{]/.test(v);
+
+// Provider replay depends on the exact original order, including tool schemas
+// and opaque signed blocks. The native envelope hash below uses canonical JSON.
+export const prefixDigest = (x: unknown) => createHash("sha256").update(JSON.stringify(x ?? null)).digest("hex");
+
+export function signedEnd(messages: readonly Message[]) {
+  return messages.findLastIndex(m => m.role === "assistant" && m.content.some(c =>
+    (c.type === "thinking" && !!c.thinkingSignature) || (c.type === "toolCall" && !!c.thoughtSignature)));
+}
+
+// A privacy transform can invalidate a whole signed chain. Never retain the
+// signature while changing its earlier images, reasoning or tool ordering.
+export function signedPrefixChanged(before: readonly Message[], after: readonly Message[]) {
+  const end = signedEnd(before);
+  if (end < 0) return false;
+  const through = (m: readonly Message[], i: number) => m.slice(0, i + 1).filter(v => v.role !== "system");
+  return prefixDigest(through(before, end)) !== prefixDigest(through(after, signedEnd(after)));
+}
+
+export function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
+  const body = asRecord(payload), head = getCurrentSystemMessage(request.messages);
+  const messages = body?.input ?? body?.messages ?? body?.contents;
+  const history = Array.isArray(messages) ? messages : request.messages.filter(m => m.role !== "system");
+  return {
+    systemHash: prefixDigest(body?.instructions ?? body?.system ?? body?.systemInstruction ?? [head?.content, head?.sections]),
+    toolsHash: prefixDigest(body?.tools ?? head?.toolsAdded), messageDigests: history.map(prefixDigest),
+  };
+}
+
+// A provider replacement (including re-login) or process restart invalidates
+// the sharing proof. Never fingerprint a key or other credential material.
+const providerInstances = new WeakMap<object, string>();
+export function prefixConfiguration(agent: Agent, models: Models, model?: Model<Api>) {
+  const provider = model && models.getProvider(model.provider);
+  if (provider && !providerInstances.has(provider)) providerInstances.set(provider, randomUUID());
+  return prefixDigest([provider ? providerInstances.get(provider) : randomUUID(),
+    agent.model, model?.api, model?.baseUrl, model?.thinkingLevelMap, agent.thinkingLevel,
+    agent.tools.map(t => [t.name, t.description, t.parameters]), agent.instructions]);
+}
+
+export function unsafePrefixBody(payload: unknown) {
+  const body = asRecord(payload);
+  return !body || !Array.isArray(body.input ?? body.messages) ||
+    Boolean(body.previous_response_id || body.conversation || body.container || body.thread_id ||
+      (Array.isArray(body.tools) && body.tools.some(t => asRecord(t)?.type !== "function")));
+}
 
 export const nativeContentHash = (content: AssistantMessage["content"]): string =>
   createHash("sha256").update(stableJson(content)).digest("hex");

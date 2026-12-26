@@ -6,6 +6,7 @@ import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
+import { externalPermissionFingerprint } from "./action-confirmations.js";
 import { checkWorkerModelInTx, ensureConfirmedWorker } from "./worker-model-runtime.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
@@ -665,7 +666,7 @@ export class TicketExternalRuntime {
     return createExternalAgentToolHandler(host);
   }
 
-  async respondPermission(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, ctx: Context = BG) {
+  async respondPermission(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, ctx: Context = BG, fingerprint?: string) {
     const d = this.d;
     await d.delivery.queueTicket(ticketId, async () => {
       const t = (await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
@@ -680,11 +681,16 @@ export class TicketExternalRuntime {
       }
       if (!await d.harness.commit(async (tx) => {
         await checkWorkerModelInTx(tx, d.envManager, t, true);
+        const e = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]?.externalExecution;
+        const live = e?.pendingPermissions?.find(p => p.id === permissionId);
+        if (!live || !e?.runId || (fingerprint && externalPermissionFingerprint(ticketId, runEpoch, live, e.runId) !== fingerprint)) return false;
         return canAnswerWorkerPermission(tx, t, permissionId, choiceId);
       }, ctx)) {
         throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
       }
-      const res = await d.envManager.requestExternalAgent(t.envId, { operation: "respond", runId: ext.runId, permissionId, choiceId });
+      const res = await d.envManager.requestExternalAgent(t.envId, {
+        operation: "respond", runId: ext.runId, permissionId, choiceId, ...(pending.operationHash && { operationHash: pending.operationHash }),
+      });
       const run = TD.assertExternalRunMatch(res, ext.runId, t, runEpoch, "客户端返回了不匹配的授权回执。");
       await d.harness.commit(async (tx) => {
         const live = assertExternalAgentScope({ envId: t.envId, taskId: ticketId, runEpoch, runId: ext.runId! }, (await tx.doc(S.KuloStateDoc)).tickets);

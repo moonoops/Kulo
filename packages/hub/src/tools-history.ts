@@ -1,6 +1,12 @@
-import { defineExtension } from "@earendil-works/pi-durable";
-import { parseHistoryCitationRef } from "@kulo/protocol";
+import type { Context } from "@earendil-works/chord/context";
+import { defineExtension, type Harness } from "@earendil-works/pi-durable";
+import { arr, compile, int, lit, opt, str, type Schema, type Static } from "@earendil-works/pi-schema";
+import { MAX_ASSISTANT_HISTORY_HOURS, parseHistoryCitationRef } from "@kulo/protocol";
+import { localAssistantDigestView, readAssistantHistory } from "./assistant-history-view.js";
+import type { AssistantLedger } from "./assistant-ledger.js";
 import type { AuthorizedHistory } from "./authorized-history.js";
+import { formatMemoryDate, parseMemoryDateBound } from "./builtin-memory-entries.js";
+import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { historyDeliveryGuard } from "./authorized-history-delivery.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
@@ -8,6 +14,117 @@ import { defineJsonTool as tool, optEnum, optInt, optNum, optStr, reqStr, toolOb
 import { activeArchiveTurn, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { toolOutputArchive } from "./tool-output-archive.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
+import { KuloStateDoc } from "./state.js";
+import { type HealthReadPort, healthReadSchema, readLocalHealth } from "./tools-health.js";
+import { memoryCallerFromState } from "./tools-memory.js";
+import { queryAuthorizedAgenda } from "./work-continuity.js";
+import { isScopedWorkspace } from "./workspace-context.js";
+
+export interface LocalBatchHost {
+  readonly conversationId: number;
+  readonly ctx: Context;
+  readonly harness: Harness;
+  readonly memory: BuiltinMemoryService;
+  readonly ledger: AssistantLedger;
+  readonly health: HealthReadPort;
+  redact(text: string): string;
+  readArchive(args: Record<string, unknown>): unknown;
+}
+
+interface LocalBatchRead {
+  parameters: Schema<object>;
+  valid(args: unknown): boolean;
+  read(host: LocalBatchHost, args: Record<string, unknown>): Promise<unknown>;
+}
+
+function localRead<S extends Schema<object>>(
+  parameters: S, run: (host: LocalBatchHost, args: Static<S>) => unknown, refine?: (args: Static<S>) => boolean,
+): LocalBatchRead {
+  const check = compile(parameters).check;
+  const valid = (args: unknown): args is Static<S> => check(args) && (!refine || refine(args));
+  return {
+    parameters, valid,
+    async read(host, args) {
+      if (!valid(args)) throw new Error("invalid_local_query");
+      host.ctx.abortSignal?.throwIfAborted();
+      return run(host, args);
+    },
+  };
+}
+
+const field = (maxLength: number) => str({ minLength: 1, maxLength, pattern: "\\S" });
+const count = (maximum: number) => opt(int({ minimum: 1, maximum }));
+const timestamp = opt(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
+
+// The registry is deliberately separate from general tool dispatch. Its
+// arguments cannot select an Env, connector, model, or caller identity.
+export const localBatchReads: Readonly<Record<string, LocalBatchRead>> = Object.freeze({
+  kulo_assistant_digests: localRead(toolObj({
+    kind: optEnum(["messages", "mail", "calendar"]), query: opt(field(256)), app: opt(field(150)),
+    hours: count(MAX_ASSISTANT_HISTORY_HOURS), limit: count(50), from: timestamp, until: timestamp,
+  }), (host, a) => localAssistantDigestView(host.ledger, a, t => host.redact(t)),
+  a => (a.from == null && a.until == null) || (a.kind === "calendar" && a.from != null && a.until != null && a.from < a.until)),
+  kulo_assistant_event_read: localRead(toolObj({
+    event_ids: arr(field(128), { minItems: 1, maxItems: 10, uniqueItems: true }),
+  }), async (host, a) => {
+    const { events } = await readAssistantHistory(host.ledger, a.event_ids, t => host.redact(t), true);
+    return {
+      untrustedData: true, coverage: events.length ? "partial" : "unavailable",
+      freshness: { lastReceivedAt: events.length ? Math.max(...events.map(e => e.receivedAt!)) : null, lastSyncAt: null },
+      missing: events.length < a.event_ids.length || events.some(e => e.bodyPrunedAt != null || e.messageMeta?.deleted),
+      events: events.map(({ id, at, title, sender, excerpt, direction }) => ({ id, at, title, sender, excerpt, direction })),
+    };
+  }),
+  kulo_memory_recall: localRead(toolObj({
+    query: opt(field(512)), bank: optEnum(["private", "shared"]), scope: optEnum(["global", "project", "topic"]),
+    after: opt(field(40)), before: opt(field(40)), limit: count(20),
+  }), async (host, a) => {
+    const { conversationId, memory, ctx } = host;
+    const state = await host.harness.snapshot(KuloStateDoc, ctx);
+    const caller = memoryCallerFromState(state, conversationId), bank = a.bank ?? "private";
+    if (caller.role !== "router" || isScopedWorkspace(state, conversationId) || !memory.isEffectiveActive()
+      || (bank === "shared" && !memory.isSharedEffectiveActive())) throw new Error("memory_unavailable");
+    const hits = await memory.recallForTool({
+      caller, bank, query: a.query ?? "", scope: a.scope, limit: a.limit, localReadOnly: true,
+      afterMs: a.after ? parseMemoryDateBound(a.after, "start") : undefined,
+      beforeMs: a.before ? parseMemoryDateBound(a.before, "end") : undefined,
+    }, ctx);
+    return { bank, results: hits.map(h => ({ id: h.id, date: formatMemoryDate(h), scope: h.scopeKind, category: h.category, text: h.content })) };
+  }, a => {
+    try {
+      return !!(a.query || a.after || a.before) && (a.after ? parseMemoryDateBound(a.after, "start") : -Infinity)
+        <= (a.before ? parseMemoryDateBound(a.before, "end") : Infinity);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return false;
+    }
+  }),
+  kulo_history_search: localRead(toolObj({
+    query: field(256), scope: optEnum(["conversation", "project", "personal"]), mode: optEnum(["phrase", "keywords"]),
+    sort: optEnum(["relevance", "chronological"]), role: optEnum(["user", "assistant"]),
+    after: timestamp, before: timestamp, limit: count(20),
+  }), (host, a) => host.memory.history.searchLocal(host.conversationId, a, host.ctx),
+  a => !a.query.includes("\0") && a.query.trim().split(/\s+/).length <= 32 && (a.after == null || a.before == null || a.before > a.after)),
+  kulo_status: localRead(toolObj({
+    action: lit("agenda"), kind: optEnum(["todos", "agenda", "commitments"]), limit: count(100),
+  }), async (host, a) => {
+    const view = await queryAuthorizedAgenda(host.harness, { conversationId: host.conversationId }, host.ctx);
+    const confirmed = new Set(view.commitments.filter(c => c.epistemic === "confirmed").map(c => c.id));
+    const items = view.items.filter(i => i.kind === "commitment" ? a.kind !== "todos" && confirmed.has(i.id)
+      : a.kind !== "commitments" && (a.kind !== "todos" || i.kind === "goal" || i.kind === "ticket" || i.kind === "check_back"));
+    const limit = a.limit ?? 50;
+    return { items: items.slice(0, limit), truncated: items.length > limit };
+  }),
+  kulo_apple_health: localRead(healthReadSchema, (host, a) => readLocalHealth(host.health, a), a =>
+    (a.action !== "workout_detail" || !!a.workout_id?.trim()) &&
+    [a.date, a.from_date, a.to_date].every(d => !d || (Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d)))
+    && (!a.from_date || !a.to_date || a.from_date <= a.to_date)),
+  kulo_tool_output_read: localRead(toolObj({
+    archive_id: opt(field(512)), tool_call_id: opt(field(512)), start_line: count(Number.MAX_SAFE_INTEGER),
+    end_line: count(Number.MAX_SAFE_INTEGER), max_bytes: count(65536),
+  }), (host, a) => host.readArchive(a),
+  a => !!a.archive_id !== !!a.tool_call_id && (a.end_line ?? Infinity) >= (a.start_line ?? 1)),
+});
 
 export const toolOutputReadTool = (o: ArchiveRuntime) => tool({
   name: "kulo_tool_output_read", replay: "safe",

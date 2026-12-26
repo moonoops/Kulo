@@ -143,7 +143,8 @@ export type ClientToHubMessage =
   | { type: "schedule.stop"; ticketId: string; commandId?: string }
   | { type: "schedule.delete"; ticketId: string; commandId?: string }
   | { type: "ticket.inspect"; ticketId: string; requestId?: string; reviewKey?: string }
-  | { type: "assistant.item_action"; itemId: string; expectedRevision: number; action: AssistantItemAction; commandId?: string; requestId?: string }
+  | { type: "assistant.item_action"; itemId: string; expectedRevision: number; action: AssistantItemAction; commandId?: string; requestId?: string;
+      expected?: { actionRevision: number; payloadHash: string } }
   | { type: "client.ping"; requestId?: string }
   | ClientPresenceMessage
   | { type: "state.sync"; requestId?: string };
@@ -154,7 +155,15 @@ export const CLIENT_HTTP_COMMAND_TYPES = [
 ] as const satisfies readonly ClientWsActionType[];
 export type ClientHttpCommand = Extract<ClientToHubMessage, { type: typeof CLIENT_HTTP_COMMAND_TYPES[number] }>;
 
+/** Delivered only to the paired Android principal. Never include user or tool text. */
+export interface LiveTaskProjection {
+  taskRef: string; runEpoch: number; revision: number;
+  phase: "running" | "waiting" | "approval" | "finished" | "failed";
+  progress?: number; privacy: "public_status" | "restricted"; expiresAt: number; approvalRef?: string;
+}
+
 export type HubToClientMessage =
+  | { type: "hub.live_task"; task: LiveTaskProjection }
   | { type: "hub.capabilities"; snapshot: CapabilitiesWorkspaceSnapshot }
   | { type: "hub.voice"; snapshot: VoiceSnapshot }
   | { type: "hub.device_ssh_job"; job: import("./devices.js").DeviceSshOnboardingJob }

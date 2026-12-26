@@ -675,7 +675,7 @@ function matchesClaimedAction(item: AssistantItemView, token: ClaimedPendingActi
   if (item.revision !== token.claimedRevision) return false;
   if (pa.actionId !== token.actionId) return false;
   if (token.actionRevision !== undefined && pa.actionRevision !== token.actionRevision) return false;
-  if (token.payloadHash !== undefined && (pa.payloadHash ?? computePendingActionPayloadHash(pa)) !== token.payloadHash) return false;
+  if (token.payloadHash !== undefined && (pa.payloadHash !== token.payloadHash || computePendingActionPayloadHash(pa) !== token.payloadHash)) return false;
   return true;
 }
 
@@ -691,17 +691,16 @@ export function claimPendingActionInDoc(
   if (!item) throw new KuloHttpError(404, "assistant_item_not_found", "待确认事项已不存在。");
   if (item.revision !== expectedRevision) throw new KuloHttpError(409, "assistant_item_conflict", "提醒卡片已更新，请刷新重试。");
   if (!item.pendingAction) throw new KuloHttpError(400, "assistant_action_missing", "此卡片没有待确认动作。");
-  const effectiveHash = item.pendingAction.payloadHash ?? computePendingActionPayloadHash(item.pendingAction);
+  const effectiveHash = computePendingActionPayloadHash(item.pendingAction);
   if (
-    (expected?.actionRevision !== undefined && item.pendingAction.actionRevision !== expected.actionRevision)
-    || (expected?.payloadHash !== undefined && effectiveHash !== expected.payloadHash)
+    !Number.isSafeInteger(item.pendingAction.actionRevision) || (item.pendingAction.actionRevision ?? 0) < 1
+    || item.pendingAction.payloadHash !== effectiveHash
+    || (expected && (item.pendingAction.actionRevision !== expected.actionRevision || effectiveHash !== expected.payloadHash))
   ) {
     throw new KuloHttpError(409, "assistant_item_conflict", "待确认动作内容已变更，请刷新核对后重试。");
   }
   if (item.pendingAction.executionState === "dispatched") throw new KuloHttpError(409, "action_in_flight", "该动作正在执行中。");
   if (item.pendingAction.executionState === "unknown") throw new KuloHttpError(409, "action_outcome_unknown", "该动作结果未决，请核对后收起。");
-  item.pendingAction.payloadHash ??= effectiveHash;
-  item.pendingAction.fullBody ??= resolvePendingActionFullBody(item.pendingAction);
   touchPending(item, "dispatched", now);
   const sit = doc.situations[item.situationId];
   if (sit) sit.lastItemRevision = Math.max(sit.lastItemRevision ?? 0, item.revision);

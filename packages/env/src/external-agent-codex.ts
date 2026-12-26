@@ -139,10 +139,10 @@ export async function connectCodex(
     st.pendingInt = false;
     void rpc.call("turn/interrupt", { threadId: st.sid, turnId: st.turnId }).catch(() => {});
   };
-  const askPerm = (key: string, title: string, choices: Array<{ id: string; label: string }>) =>
-    ctx.permission(`codex:${R.sha256(key)}`, title, choices);
   const rpc = new R.ExternalAgentRpc({
     request: async (method, p, id) => {
+      const askPerm = (key: string, title: string, choices: Array<{ id: string; label: string }>) =>
+        ctx.permission(`codex:${R.sha256(key)}`, title, choices, undefined, { requestHash: R.sha256(JSON.stringify([method, p])) });
       if (required && !st.submitted) throw new ModelVerificationError("Codex model verification is pending");
       if (p.threadId && p.threadId !== st.sid) throw new Error("Stale Codex thread");
       if (method === "item/fileChange/requestApproval" && ro) {

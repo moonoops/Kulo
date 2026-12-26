@@ -206,20 +206,6 @@ export async function handleExternalAgentPermission(
   src: { conversationId: number; callId: string }, ctx: Context = BG,
 ) {
   const { ticketId, permissionId, choiceId, runEpoch, mode } = inp;
-  const fp = AC.externalPermissionFingerprint(ticketId, runEpoch, permissionId);
-  const existing = await rt.actionConfirmations.lookup(src.conversationId, "external_permission", fp, ctx);
-  if (mode === "decide") {
-    const clean = choiceId?.trim();
-    if (!clean) throw new Error("mode='decide' 时必须提供有效的 choice_id。");
-    if (existing?.executed) return rt.inspectWorker(ticketId, ctx);
-    const res = await rt.respondExternalAgentPermission(ticketId, permissionId, clean, runEpoch, ctx);
-    if (existing && (existing.status === "pending" || existing.status === "pending_orchestrator")) {
-      await rt.actionConfirmations.resolveProgrammatically(existing.id, {
-        status: "approved", selectedChoiceId: clean, resultSummary: existing.cardId ? "已通过对话处理" : "主智能体已处理", markExecuted: true,
-      }, ctx);
-    }
-    return res;
-  }
   const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[ticketId], exec = tk?.externalExecution;
   if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== runEpoch) throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
   const pending = exec.pendingPermissions?.find((p) => p.id === permissionId);
@@ -227,8 +213,28 @@ export async function handleExternalAgentPermission(
   if (tk.originConversationId !== src.conversationId || !await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, permissionId), ctx)) {
     throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
   }
+  const fp = AC.externalPermissionFingerprint(ticketId, runEpoch, pending, exec.runId);
+  const existing = await rt.actionConfirmations.lookup(src.conversationId, "external_permission", fp, ctx);
+  if (mode === "decide") {
+    const clean = choiceId?.trim();
+    if (!clean || !pending.choices.some(c => c.id === clean)) throw new Error("mode='decide' 时必须提供有效的 choice_id。");
+    if (!existing && exec.userPromptedPermissions?.includes(permissionId)) throw new Error("待授权操作已变更，请重新核对。");
+    if (existing && (existing.executed || (existing.status !== "pending" && existing.status !== "pending_orchestrator")
+      || !await rt.actionConfirmations.markDispatched(existing.id, ctx))) return rt.inspectWorker(ticketId, ctx);
+    const res = await rt.respondExternalAgentPermission(ticketId, permissionId, clean, runEpoch, ctx, fp).catch(async err => {
+      if (existing) await rt.actionConfirmations.markOutcome(existing.id, "unknown");
+      throw err;
+    });
+    if (existing) {
+      await rt.actionConfirmations.resolveProgrammatically(existing.id, {
+        status: "approved", selectedChoiceId: clean, resultSummary: existing.cardId ? "已通过对话处理" : "主智能体已处理", markExecuted: true,
+      }, ctx);
+      await rt.actionConfirmations.markOutcome(existing.id, "confirmed");
+    }
+    return res;
+  }
   const redact = (t: string) => rt.connectionManager.redact(t);
-  const choices = pending.choices.map((c) => ({ id: c.id, label: redact(c.label) })), title = redact(pending.title);
+  const choices = pending.choices.map((c) => compact({ id: c.id, label: redact(c.label), kind: c.kind })), title = redact(pending.title);
   const c = await ensureCard(rt, {
     cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId, callId: src.callId,
     kind: "external_permission", fp, built: AC.buildExternalPermissionCard(title, choices, inp.reason ? redact(inp.reason) : undefined),
@@ -265,13 +271,13 @@ export async function ensureExternalPermissionUserFallback(
   if (tk.originConversationId !== inp.conversationId || !await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, inp.permissionId), ctx)) return false;
   const pending = exec.pendingPermissions?.find((p) => p.id === inp.permissionId && p.choices.length > 0);
   if (!pending) return false;
-  const fp = AC.externalPermissionFingerprint(inp.ticketId, inp.runEpoch, inp.permissionId);
+  const fp = AC.externalPermissionFingerprint(inp.ticketId, inp.runEpoch, pending, exec.runId);
   const existing = await rt.actionConfirmations.lookup(inp.conversationId, "external_permission", fp, ctx);
   if (existing?.executed || existing?.cardId) return false;
   const autoChoice = evaluateInScopeWorkerPermission(tk, pending);
   if (autoChoice) {
     try {
-      await rt.respondExternalAgentPermission(inp.ticketId, inp.permissionId, autoChoice, inp.runEpoch, ctx);
+      await rt.respondExternalAgentPermission(inp.ticketId, inp.permissionId, autoChoice, inp.runEpoch, ctx, fp);
       return true;
     } catch {
       if (!await rt.harness.commit((tx) => canAnswerWorkerPermission(tx, tk, inp.permissionId), ctx)) return false;
@@ -667,7 +673,7 @@ async function applyResolvedConfirmation(
   if (res.status !== "approved") return;
   if (p.kind === "external_permission" && res.selectedChoiceId) {
     await runDispatched(rt, res.id, "External permission execution skipped", "外部权限回应失败",
-      () => rt.respondExternalAgentPermission(p.ticketId, p.permissionId, res.selectedChoiceId!, p.runEpoch));
+      () => rt.respondExternalAgentPermission(p.ticketId, p.permissionId, res.selectedChoiceId!, p.runEpoch, BG, res.fingerprint));
   } else if (p.kind === "staged_apply") {
     await runDispatched(rt, res.id, "Staged apply execution skipped", "应用暂存更改失败",
       () => rt.applyStagedChanges({ expectedRunEpoch: p.runEpoch, expectedDigest: p.expectedDigest, commandId: p.commandId, ticketId: p.ticketId, paths: p.paths, allowConflicts: p.allowConflicts, originConversationId: cid }),

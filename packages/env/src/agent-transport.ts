@@ -16,7 +16,7 @@ export const PUSH_V2_SYNC_CAPABILITY = "push-v2" as const;
 export interface AgentTransportTarget { wsUrl: string; spkiSHA256?: string; }
 export type AgentTransportSelector = (signal: AbortSignal) => Promise<AgentTransportTarget>;
 
-const DETECTED_CAPS = new Set(["agent-browser", "agent-browser-v2", "agent-desktop", PUSH_V2_SYNC_CAPABILITY]);
+const DETECTED_CAPS = new Set(["agent-browser", "agent-browser-v2", P.BROWSER_L0_CAPABILITY, "agent-desktop", PUSH_V2_SYNC_CAPABILITY]);
 
 export class AgentTransportDialer {
   #attempt?: { controller: AbortController; selecting: boolean };

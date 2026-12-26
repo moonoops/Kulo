@@ -144,7 +144,7 @@ export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
     const ch = [{ id: "allow", label: "Allow once" }, ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []), { id: "deny", label: "Reject" }];
     const projectBrain = ctx.projectId && ctx.warmPosture === "federated_os";
     const c = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, ch,
-      projectBrain ? name : undefined, projectBrain ? { rawInput: input } : undefined);
+      projectBrain ? name : undefined, { ...(projectBrain && { rawInput: input }), requestHash: R.sha256(JSON.stringify([name, input, sug])) });
     return c === "allow" || c === "allow-suggested"
       ? { behavior: "allow", updatedInput: input, ...(c === "allow-suggested" && sug.length ? { updatedPermissions: sug } : {}) }
       : { behavior: "deny", message: "Tool request declined" };
