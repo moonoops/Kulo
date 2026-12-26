@@ -13,7 +13,7 @@ import { formatExternalPermissionMessage } from "./prompts/events-and-jobs.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
 import { hasNonResumableWorker } from "./ticket-handoff.js";
-import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
+import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, matchesWorkerReceiptEpoch, workerSessionScope } from "./worker-project-scope.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
@@ -66,10 +66,16 @@ const hasExpiredContext = async (rt: WorkerRuntime, ctx: Context, t: Ticket) =>
   t.externalExecution?.sessionScope && t.externalExecution.memoryScope !== await nativeMemoryScope(rt, ctx);
 const sameRun = (live: Ticket | undefined, t: Ticket): live is Ticket =>
   Boolean(live && !isTicketClosed(live) && matchesWorkerRelayRun(live, t)
+    && (live.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && eqJ(live.externalExecution?.modelRequirement, t.externalExecution?.modelRequirement)
     && live.externalExecution?.clientId === t.externalExecution?.clientId);
 const grantValid = async (rt: WorkerRuntime, ctx: Context, t: Ticket) =>
   t.externalExecution?.binding.envId === t.envId && (t.projectId === undefined || matchesWorkerProjectGrant(await rt.snapshot(KuloProjectsDoc, ctx), t));
+function sameWorkerResponse(t: Ticket, res: P.ExternalAgentResponse): res is Extract<P.ExternalAgentResponse, { type: "run" }> {
+  const ext = t.externalExecution;
+  return res.type === "run" && !!ext && res.run.id === ext.runId && res.run.taskId === t.id
+    && res.run.runEpoch === t.runEpoch && res.run.kind === ext.binding.kind && matchesWorkerReceiptEpoch(t, res.run);
+}
 async function checkExecutionModel(rt: WorkerRuntime, ctx: Context, deps: WorkerTicketTaskDependencies, t: Ticket) {
   if (!t.delegation && t.externalExecution?.modelRequirement === undefined) return;
   assertExactWorkerAccess(t, await rt.snapshot(KuloSettingsDoc, ctx), deps.envManager.getEnvDescriptor(t.envId));
@@ -84,7 +90,11 @@ const commitLive = (rt: WorkerRuntime, ctx: Context, t: Ticket, fn: (live: P.Tic
   rt.commit(async (tx) => {
     const live = (await tx.doc(KuloStateDoc)).tickets[t.id];
     if (!sameRun(live, t)) return ABORTED;
-    if (live.externalExecution?.binding.envId !== live.envId || !await isWorkerProjectGrantCurrent(tx, live)) return blockedWorker(live, rt.now());
+    if (live.externalExecution?.binding.envId !== live.envId || !await isWorkerProjectGrantCurrent(tx, live)) {
+      const project = live.projectId ? (await tx.doc(KuloProjectsDoc)).projects[live.projectId] : undefined;
+      if (project && (project.workspaceEpoch ?? 0) !== (live.workspaceEpoch ?? 0)) return ABORTED;
+      return blockedWorker(live, rt.now());
+    }
     if (!starting && live.externalExecution.sessionScope && live.externalExecution.memoryScope !== await nativeMemoryScopeInTx(tx)) {
       return blockedWorker(live, rt.now(), memoryChanged);
     }
@@ -240,7 +250,7 @@ export function applyExternalRunSnapshotToTicket(
   live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number, redact: (v: string) => string,
 ): void {
   const ext = live.externalExecution!;
-  if (run.taskId !== live.id || run.runEpoch !== live.runEpoch || run.runEpoch !== runEpoch) {
+  if (run.taskId !== live.id || run.runEpoch !== live.runEpoch || run.runEpoch !== runEpoch || !matchesWorkerReceiptEpoch(live, run)) {
     return;
   }
   if (ext.sessionId && run.sessionId && run.sessionId !== ext.sessionId) return;
@@ -399,6 +409,7 @@ export async function startExternalWorkerRun(
   const consumedAtts = [...(t.resumeAttachmentIds ?? [])];
   const followUp = input.promptOverride ?? t.resumePrompt;
   const isResuming = Boolean(input.runEpoch > 1 && ext.memoryScope === memoryScope && ext.sessionScope === scope && ext.sessionId
+    && (ext.workspaceEpoch ?? 0) === (t.workspaceEpoch ?? 0)
     && ext.binding.capabilities?.resume !== false && P.isSupportedExternalAgentKind(ext.binding.kind) && followUp?.trim());
   const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
   let materialized;
@@ -454,6 +465,16 @@ export async function startExternalWorkerRun(
     androidAvailable: capFlags?.androidAvailable,
     fallbackCwd: envDesc?.rootDir || "/",
   }));
+  if (t.projectId && envDesc?.capabilities?.includes(P.WORKSPACE_CHECKPOINT_CAPABILITY)) {
+    runReq.workspaceEpoch = t.workspaceEpoch ?? 0;
+    if (t.checkpointParentRequestId) runReq.checkpointParentRequestId = t.checkpointParentRequestId;
+  }
+  if (!isResuming && t.projectId && t.workspaceEpoch) {
+    const event = (await rt.snapshot(KuloProjectsDoc, ctx))?.projects[t.projectId]?.workspaceRestored;
+    if (event?.workspaceEpoch === t.workspaceEpoch) {
+      runReq.prompt = `${JSON.stringify(event)}\nRe-read the affected files and verify earlier conclusions again.\n${runReq.prompt}`;
+    }
+  }
   let granted = false;
   await commitLive(rt, ctx, t, async (cur, tx) => {
     if (cur.status !== "running") return ABORTED;
@@ -478,6 +499,8 @@ export async function startExternalWorkerRun(
     if (memoryScope) ce.memoryScope = memoryScope;
     else delete ce.memoryScope;
     ce.sessionScope = scope;
+    if (runReq.workspaceEpoch !== undefined) ce.workspaceEpoch = runReq.workspaceEpoch;
+    else delete ce.workspaceEpoch;
     ce.runId = runId;
     if (cur.delegation) cur.delegation.admission = { runEpoch: cur.runEpoch, runId, sentAt: rt.now() };
     granted = true;
@@ -493,12 +516,13 @@ export async function startExternalWorkerRun(
     return runPhase({ phase: "external_wait" });
   }, true);
   if (!granted) return;
-  const launched = { ...t, externalExecution: { ...ext, runId } };
+  const launched = { ...t, externalExecution: { ...ext, runId, workspaceEpoch: runReq.workspaceEpoch } };
   try {
     if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") return;
     if (!recalled && enabledMcpTools?.includes("kulo_tool_output_read")) await deps.outputBoundary?.(launched, "begin");
     const res = await reqExt(deps, launched, runReq, ctx);
-    const run = assertExternalRunMatch(res, runId, t, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
+    if (res.type === "run" && !matchesWorkerReceiptEpoch(launched, res.run)) return;
+    const run = assertExternalRunMatch(res, runId, launched, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
     await checkExecutionModel(rt, ctx, deps, launched);
     const starting = ext.modelRequirement && !run.confirmedModelId;
     assertWorkerStagedCwd(launched, run.stagedCwd);
@@ -572,7 +596,7 @@ export async function pollExternalWorkerRun(
   let lastDeltaSeq = 0;
   const matchesDelta = (delta: P.ExternalAgentStreamDelta) => {
     if (delta.envId !== t.envId || delta.runId !== ext.runId || delta.taskId !== t.id || delta.runEpoch !== input.runEpoch) return false;
-    if (delta.sequence <= lastDeltaSeq) return false;
+    if (delta.sequence <= lastDeltaSeq || !matchesWorkerReceiptEpoch(t, delta)) return false;
     lastDeltaSeq = delta.sequence;
     return true;
   };
@@ -588,6 +612,12 @@ export async function pollExternalWorkerRun(
   try {
     const res = await reqExt(deps, t, { operation: "inspect", runId: ext.runId, afterSequence: ext.lastSequence }, ctx);
     if (res.type !== "run") throw new Error("外部任务状态无效。");
+    if (!matchesWorkerReceiptEpoch(t, res.run)) {
+      offInspectDelta?.();
+      return commitLive(rt, ctx, t, async live => failuresSoFar < 5
+        ? sleepPhase(rt.now() + 750, { phase: "external_wait", failures: failuresSoFar + 1 })
+        : blockedWorker(live, rt.now(), "执行设备未返回当前工作区的回执，请核对后重试。"));
+    }
     let activeT = await readActiveRun(rt, ctx, deps, t);
     let run = assertExternalRunMatch(res, ext.runId, activeT, input.runEpoch, "外部任务执行归属不匹配。", true);
     assertWorkerStagedCwd(activeT, run.stagedCwd);
@@ -602,7 +632,7 @@ export async function pollExternalWorkerRun(
         const ref = await reqExt(deps, activeT, {
           operation: "inspect", runId: ext.runId, afterSequence: Math.max(ext.lastSequence ?? 0, run.nextSequence - 1), ackReportIds: ackIds,
         }, ctx);
-        if (ref.type === "run" && ref.run.id === ext.runId && ref.run.taskId === activeT.id && ref.run.runEpoch === input.runEpoch && ref.run.kind === ext.binding.kind) {
+        if (sameWorkerResponse(activeT, ref)) {
           requireConfirmedWorkerModel(activeT, ref.run);
           const evBySeq = new Map<number, P.ExternalAgentRuntimeEvent>();
           for (const ev of run.events) evBySeq.set(ev.sequence, ev);
@@ -665,7 +695,7 @@ export async function pollExternalWorkerRun(
           const resp = await deps.envManager.requestExternalAgent(activeT.envId, {
             operation: "respond", runId: ext.runId, permissionId: p.id, choiceId: autoChoice,
           });
-          if (resp.type === "run" && resp.run.id === ext.runId && resp.run.taskId === activeT.id && resp.run.runEpoch === input.runEpoch && resp.run.kind === ext.binding.kind) {
+          if (sameWorkerResponse(activeT, resp)) {
             requireConfirmedWorkerModel(activeT, resp.run);
             run = mergeRunSnapshotEvents(run, resp.run);
           }

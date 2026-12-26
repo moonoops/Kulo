@@ -27,6 +27,8 @@ import type { KuloMediaJobs } from "./media-jobs.js";
 import { authorityEpoch, contextAuthorityStampInTx, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
+import { reconcileWorkspaceRestores, sealMemberCheckpoint } from "./workspace-checkpoints.js";
+import { memberRequestId } from "./member-execution-tools.js";
 import { canAnswerWorkerPermission, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
 import { publishMemberUpdate } from "./workspace-delivery.js";
 import { formatConnectionRequestMessage, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
@@ -53,6 +55,7 @@ const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.Ticke
   Boolean(t && S.isTicketUnfinished(t) && t.status !== "waiting" && t.status !== "blocked");
 
 type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "runtimeGates"> & {
+  config?: { stateDir: string };
   ports: {
     discardOutput?: (runId: string) => void;
     watchdog: Pick<HubWatchdog, "untrack">;
@@ -152,6 +155,7 @@ export class TicketReconciler {
         if (env.executionKind !== "native-device") {
           try {
             await projects.reconcileDevice(env.id);
+            await reconcileWorkspaceRestores(this.d, env.id);
           } catch (e) {
             console.error(`[KuloProjects:reconcile:${env.id}]`, e);
           }
@@ -245,6 +249,10 @@ export class TicketReconciler {
           ? Promise.resolve({ cleanupPending: extPending })
           : (async () => {
               const rel = await envManager.releaseWorkerExecutionEnv(t.envId, S.getEffectiveWorkspaceDir(t), { scratchDir: t.scratchDir, executionKey: t.id });
+              if (!rel.cleanupPending && t.memberExecution && t.projectId && !staged.active) {
+                const mode = (await harness.snapshot(S.KuloStateDoc, BG))?.ticketExecutionModes?.[t.id];
+                if (t.trustedWorkspaceWrite || mode?.mode === "trusted") await sealMemberCheckpoint(envManager, t, memberRequestId(t));
+              }
               const stg = !rel.cleanupPending && discardBuiltIn ? await ports.stagedApply.discardTicketStagedWorkspace(t) : false;
               return { cleanupPending: rel.cleanupPending || stg };
             })(),

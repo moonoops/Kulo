@@ -26,6 +26,7 @@ export interface StoredStagedTask {
   scratchNotesDir: string; workspaceMode: P.ExternalWorkspaceMode; baseline: WorkspaceManifest; appliedAt?: number;
 }
 export interface StoredRun {
+  shadowWriter?: P.ProjectDirectoryGrant;
   evidence?: import("./external-agent-evidence.js").RunEvidence;
   version: 1; managedProcesses?: boolean; fingerprint: string; cwd: string; executionCwd?: string;
   workspaceMode?: P.ExternalWorkspaceMode; scratchNotesDir?: string; executable: string; projectId?: string;
@@ -36,7 +37,7 @@ type RunEvent = Run["events"][number];
 export type StreamDeltaPatch = Omit<P.ExternalAgentStreamDelta, "envId" | "runId" | "taskId" | "runEpoch" | "sequence">;
 
 export function buildStreamDelta(envId: string, run: Run, sequence: number, patch: StreamDeltaPatch): P.ExternalAgentStreamDelta {
-  return { envId, runId: run.id, taskId: run.taskId, runEpoch: run.runEpoch, sequence, ...patch };
+  return defined({ envId, runId: run.id, taskId: run.taskId, runEpoch: run.runEpoch, workspaceEpoch: run.workspaceEpoch, sequence, ...patch });
 }
 
 export function appendRunEvent(

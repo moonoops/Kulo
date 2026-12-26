@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type * as D from "@earendil-works/pi-durable";
 import type { MainBrainEffectiveCapabilityHints, MainBrainToolHandler } from "@kulo/env";
-import type * as P from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import type { McpOutputTurn } from "./external-agent-tools.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import * as DS from "./main-brain-delta-sync.js";
@@ -52,6 +52,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
+  workspaceEpoch?: number;
   output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
   dispatchedInput?: number;
@@ -64,6 +65,29 @@ export interface ActiveTurn {
   preLaunchSteers: QueuedTurn[]; steerChain: Promise<void>; deferredSteers: QueuedTurn[];
   doneResolvers: Array<() => void>; cancelSnapshot?: P.ExternalAgentRun; cancelling?: Promise<void>;
   wakePoll?: () => void; finished: Promise<void>; resolveFinished: () => void;
+}
+
+export function canReuseMainBrainSession(
+  prev: P.MainBrainSessionBinding | undefined, turn: ActiveTurn, client: P.ExternalClientConnection,
+  posture: P.MainBrainPosture, runtimeBinding: string,
+) {
+  return Boolean(prev?.sessionId && prev.clientId === client.id && prev.envId === client.envId
+    && (prev.workspaceEpoch ?? 0) === (turn.workspaceEpoch ?? 0)
+    && prev.fingerprint === turn.fingerprint && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION
+    && prev.projectScope === turn.projectScope && prev.memoryScope === turn.memoryScope && prev.posture === posture
+    && prev.instructionState?.authorityEpoch === turn.authorityEpoch && prev.instructionState?.runtimeBinding === runtimeBinding);
+}
+
+// Scope-less chat lists accessible projects for discovery. It has no workspace to refresh.
+export function mainBrainRestoreContext(
+  bound: boolean, projects: P.ProjectView[], epoch: number | undefined, resume: boolean,
+) {
+  const restored = bound ? projects.filter(p => p.workspaceRestored && p.workspaceRestored.workspaceEpoch === p.workspaceEpoch) : [];
+  // Only a single negotiated project generation can safely key a warm process.
+  const warmSession = restored.length === 0 || (projects.length === 1 && !!epoch);
+  if (resume || !restored.length) return { warmSession };
+  const events = restored.map(p => JSON.stringify(projects.length === 1 ? p.workspaceRestored : { projectId: p.id, event: p.workspaceRestored }));
+  return { warmSession, prompt: [...events, "Re-read the affected files and verify earlier conclusions again."].join("\n") };
 }
 
 export function deferred() {

@@ -48,7 +48,38 @@ export function resolveEffectiveExecutionMode(input: EffectiveExecutionModeInput
 
 // --- Projects & Wait Options ---
 
+export const WORKSPACE_CHECKPOINT_CAPABILITY = "workspace-checkpoint-v1";
+export interface WorkspaceRestored {
+  kind: "workspace_restored"; checkpointId: string; workspaceEpoch: number;
+  changedFiles: number; previousVerificationInvalidated: true;
+}
+export interface WorkspaceWriter {
+  requestId: string; workspaceEpoch: number; parentRequestId?: string;
+  conversationId?: number; ticketId?: string; runEpoch?: number;
+}
+export interface WorkspaceCheckpoint extends WorkspaceWriter {
+  checkpointId: string; createdAt: number; state: "open" | "sealed" | "undo" | "unavailable";
+  coverage: "complete" | "partial"; excludedCount: number; mixed?: true;
+}
+export interface CheckpointScope {
+  projectId: string; directoryId: string; grantRevision: number; workspaceDir: string; workspaceEpoch: number;
+}
+export type WorkspaceCheckpointRequest = CheckpointScope & (
+  | ({ action: "checkpoint_begin" } & WorkspaceWriter)
+  | { action: "checkpoint_seal"; requestId: string }
+  | { action: "checkpoint_list" }
+  | { action: "checkpoint_preview"; checkpointId: string; throughId?: string }
+  | { action: "checkpoint_restore"; checkpointId: string; throughId?: string; expectedDigest: string }
+);
+export interface WorkspaceCheckpointResult {
+  directoryId: string; grantRevision: number; workspaceEpoch: number; restored?: WorkspaceRestored;
+  code?: "checkpoint_unsupported_non_git" | "checkpoint_unsupported_git" | "checkpoint_conflict" | "checkpoint_partial" | "checkpoint_mixed" | "checkpoint_busy";
+  checkpoints?: WorkspaceCheckpoint[]; checkpoint?: WorkspaceCheckpoint; undoId?: string;
+  changes?: { path: string; action: "create" | "replace" | "remove" | "skip" }[];
+  conflicts?: string[]; digest?: string;
+}
 export interface ProjectRecord {
+  workspaceEpoch?: number; workspaceRestored?: WorkspaceRestored;
   /** A restored directory must be approved by the owner before it can be used again. */
   requiresAuthorization?: true;
   /** A strict request must never be silently treated as an ordinary directory grant. */
@@ -73,6 +104,7 @@ export interface TicketWait {
 export interface StagedWorkspacePrepareResult { stagedCwd: string; reused: boolean; warnings?: string[] }
 
 export type ProjectEnvRequest =
+  | WorkspaceCheckpointRequest
   | { action: "list"; path?: string }
   | { action: "authorize"; projectId: string; path: string; create?: boolean; operationId: string; revision?: number }
   | { action: "revoke"; projectId: string }
@@ -203,6 +235,7 @@ export interface TicketDelegation {
 }
 
 export interface TicketRecord {
+  workspaceEpoch?: number; checkpointParentRequestId?: string; trustedWorkspaceWrite?: true;
   /** Independent of the payload so a damaged member ticket can never be interpreted as a legacy role. */
   executionVersion?: "member-v1";
   memberUpdates?: string[];

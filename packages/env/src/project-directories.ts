@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import type { ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing } from "@kulo/protocol";
 import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath as isPriv } from "./isolation.js";
 import { isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
+import { dropShadowCheckpoints } from "./shadow-checkpoints.js";
 
 interface StoredGrant extends ProjectDirectoryGrant { operationId: string; revoked?: boolean }
 interface GrantState { version: 1; grants: Record<string, StoredGrant>; operations: Record<string, ProjectDirectoryGrant> }
@@ -55,6 +56,15 @@ export class ProjectDirectoryRegistry {
     this.#state = st;
   }
 
+  checkpointProtectedPaths(projectId: string) {
+    const others = Object.values(this.#state.grants).filter(g => g.projectId !== projectId).map(g => g.workspaceDir);
+    return [...this.protectedPaths(), ...others];
+  }
+  checkpointsEnabled() { return this.#getTrust?.() === "trusted"; }
+  isCurrentGrant(grant: ProjectDirectoryGrant) {
+    const current = this.#state.grants[grant.projectId];
+    return Boolean(current && !current.revoked && current.revision === grant.revision && current.directoryId === grant.directoryId);
+  }
   protectedPaths(): string[] {
     return this.#getTrust?.() === "trusted"
       ? [this.privateDirectory, ...(this.#getCore?.() ?? [])].map(canon)
@@ -119,6 +129,7 @@ export class ProjectDirectoryRegistry {
     if (!sameRev && (!Number.isSafeInteger(rev) || rev < 1 || (prev && rev <= prev.revision))) throw new Error("Grant revision must increase");
     const grant = this.#grant(i.projectId, real, directoryId, rev);
     this.#commit(() => { if (!sameRev) this.#state.grants[i.projectId] = { ...grant, operationId: i.operationId }; this.#state.operations[i.operationId] = grant; });
+    if (prev && !sameRev) dropShadowCheckpoints(this, prev);
     return { ...grant };
   }
 
@@ -157,5 +168,6 @@ export class ProjectDirectoryRegistry {
     checkId(projectId, "project ID");
     const g = this.#state.grants[projectId];
     if (g && !g.revoked) this.#commit(() => { g.revoked = true; });
+    if (g) dropShadowCheckpoints(this, g);
   }
 }

@@ -14,7 +14,7 @@ import { compact } from "./core/validation.js";
 import {
   absorbMeta, after, cancelRemoteExternalRun, computeNextConsumedPublications, computeNextSyncedEntryId,
   createExternalRunStreamController, deferred, drainSteers, resolveAll, resolveExternalTurnPermissions,
-  scanMainBrainDeltaEntries,
+  canReuseMainBrainSession, mainBrainRestoreContext, scanMainBrainDeltaEntries,
   type ActiveTurn, type MainBrainAuthorizedTurn, type MainBrainEnqueueInput, type MainBrainSettingsSlice,
   type MainBrainToolScope, type QueuedTurn,
 } from "./main-brain-acp-helpers.js";
@@ -324,7 +324,7 @@ export class MainBrainAcpRunner {
       clientId: client.id, envId: client.envId, sessionId, syncedThroughEntryId: active?.detached ? prev?.syncedThroughEntryId : synced,
       consumedPublicationRefs: active?.detached ? prev?.consumedPublicationRefs : pubWatermarks?.consumedPublicationRefs,
       consumedPublicationThroughEntryId: active?.detached ? prev?.consumedPublicationThroughEntryId : pubWatermarks?.consumedPublicationThroughEntryId,
-      toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope,
+      toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope, workspaceEpoch: active?.workspaceEpoch,
     });
     if (!active) throw memoryChanged();
     await saveMainBrainBinding(this.#d.harness, cid, prev, next, active.detached, active, tx => assertTurnAuthority(tx, active));
@@ -426,6 +426,7 @@ export class MainBrainAcpRunner {
       const scope = await readMainBrainScope(this.#d, tid, cid);
       const { topicMeta, projects, project, projectScope } = scope;
       a.projectScope = projectScope;
+      a.workspaceEpoch = project ? project.workspaceEpoch ?? 0 : undefined;
       a.memoryScope = route.memoryScope;
       a.nativeGrant = scope.grant;
       a.authorityEpoch = authorityEpoch(route.authority, scope.grant);
@@ -484,12 +485,8 @@ export class MainBrainAcpRunner {
       const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION]));
       const convWatermarkMatches = !route.watermarks
         || (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope);
-      const sameClient = !item.forceNewSession && convWatermarkMatches && Boolean(
-        prev && prev.sessionId && prev.clientId === client.id && prev.envId === client.envId
-        && prev.fingerprint === a.fingerprint && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION
-        && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && prev.posture === posture
-        && prev.instructionState?.authorityEpoch === a.authorityEpoch && prev.instructionState?.runtimeBinding === runtimeBinding,
-      );
+      const sameClient = !item.forceNewSession && convWatermarkMatches && canReuseMainBrainSession(prev, a, client, posture, runtimeBinding);
+      const restore = mainBrainRestoreContext(!!scope.grant, projects, workspace.workspaceEpoch, sameClient);
       const wmSource = !a.detached && route.watermarks
         ? (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope ? route.watermarks : undefined)
         : (prev && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope ? prev : undefined);
@@ -667,7 +664,7 @@ export class MainBrainAcpRunner {
       }
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
-        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
+        runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, restore.prompt, ...promptParts].filter(Boolean).join("\n\n"),
         ...workspace, readOnly: !isFederated, allowSubagents: false, modelId: mb.modelId, thinkingLevel: mb.thinkingLevel,
         modelRequirement: client.kind === "codex" ? { modelId: mb.modelId, version: client.version!, accountRef: client.accountRef! } : undefined,
         sessionId: prevSessionId, attachments: attachments.length ? attachments : undefined, timeoutMs: 600_000,
@@ -675,7 +672,7 @@ export class MainBrainAcpRunner {
         ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
         mainBrain: compact({
           mode: "main_brain" as const, conversationId: cid, turnToken: a.turnToken, agentName: "kulo-main",
-          posture, warmSession: true as const,
+          posture, warmSession: restore.warmSession,
           ...(safeSkillBundles.length ? { skillBundlePaths: safeSkillBundles } : {}),
           ...(enabledMcpTools !== undefined ? { enabledMcpTools } : {}),
           staticPrompt, ...(sessionSeed ? { sessionSeed } : {}), ...(contextDelta ? { contextDelta } : {}),

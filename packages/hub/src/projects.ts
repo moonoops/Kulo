@@ -45,6 +45,7 @@ export interface ProjectEnvManager {
 interface CreateOp { projectId: string; input: P.CreateProjectInput }
 interface BindOp { operationId: string; deviceId: string; workspaceDir: string; revision: number; grantRevision: number }
 export interface KuloProjectsState {
+  checkpointRestores?: Record<string, P.CheckpointScope & { checkpointId: string }>;
   projects: Record<string, P.ProjectRecord>; commands: Record<string, CreateOp>; bindings: Record<string, BindOp>;
   needsAuthorization: Record<string, boolean>; cleanup: Record<string, { projectId: string; deviceId: string; since: number }>;
   errors: Record<string, string>;
@@ -250,6 +251,7 @@ export class KuloProjects {
       if (rebind) {
         await this.#commit(ctx, async (s, tx) => {
           reqPatchable(s, id, expected);
+          if (s.checkpointRestores?.[id]) err(409, "checkpoint_busy", "请等待项目恢复完成。");
           await checkTickets(tx);
           // Unbound chats can quote the old directory without a project scope.
           // Retire their handover history as soon as the old grant is suspended.
@@ -272,6 +274,7 @@ export class KuloProjects {
             await checkTickets(tx);
             this.#assertUnique(s, id, deviceId, grant.directoryId);
             if (cur.deviceId !== deviceId) addCleanup(s, cur.deviceId, id);
+            if (cur.deviceId !== deviceId || cur.directoryId !== grant.directoryId) delete cur.workspaceRestored;
             Object.assign(cur, { deviceId, workspaceDir: grant.workspaceDir, directoryId: grant.directoryId, grantRevision: grant.revision });
             applyGrantEnv(cur, grant);
             delete s.bindings[id];

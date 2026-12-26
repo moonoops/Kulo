@@ -140,7 +140,7 @@ export class TicketDispatchService {
     const d = this.#d;
     let p = redactCredentialData(params, this.#redact);
     validateWorkerModelInput(p);
-    const fingerprint = canonicalFingerprint({ ...p, inlineWaitMs: undefined });
+    const fingerprint = canonicalFingerprint({ ...p, inlineWaitMs: undefined, checkpointParentRequestId: undefined });
     const requestedAgent = p.role;
     const normTurn = TD.normalizeModelOriginTurn(p.originTurn, p.originConversationId, p.originToolTaskId);
     if (normTurn) p = { ...p, originConversationId: normTurn.conversationId, originTurn: normTurn };
@@ -417,7 +417,12 @@ export class TicketDispatchService {
       for (const id of atts) ticketInputUpload({ state: st, projects: projsDoc, settings: curSet }, d.uploads, id);
       const liveCfg = d.liveSettings.get();
       S.ensureDefaultRootTopic(st, liveCfg.presentation.agentName);
-      if (proj) assertProjectBinding(projsDoc, proj.id, proj.revision);
+      if (proj) {
+        assertProjectBinding(projsDoc, proj.id, proj.revision);
+        if (projsDoc.checkpointRestores?.[proj.id] || (projsDoc.projects[proj.id]?.workspaceEpoch ?? 0) !== (proj.workspaceEpoch ?? 0)) {
+          fail(409, "checkpoint_scope_changed", "项目文件正在恢复或已经变化，请重新核对任务。");
+        }
+      }
       const isSetOrigin = !S.isOrchestratorConversation(originConvId, st) && isActiveSettingsConversation(originConvId, curSet);
       const mappedTopicId = st.conversationToTopic?.[String(originConvId)];
       const liveTopic = mappedTopicId ? st.topics?.[mappedTopicId] : undefined;
@@ -587,6 +592,10 @@ export class TicketDispatchService {
         executionDomain, androidDeviceIds: androidDeviceIds.length ? androidDeviceIds : undefined,
         workspaceDir, scratchDir, readOnly: isReadOnly,
         connectionIds: connIds.length ? [...connIds] : undefined, connectionRevisions: connIds.length ? { ...connRevs } : undefined,
+        workspaceEpoch: proj ? projsDoc.projects[proj.id]?.workspaceEpoch ?? 0 : undefined,
+        // Built-in tools stay sandboxed even with a trusted grant for the original directory.
+        trustedWorkspaceWrite: !extBind && extWs === "direct" && targetTrust === "trusted" ? true : undefined,
+        checkpointParentRequestId: p.originTurn ? p.checkpointParentRequestId : undefined,
         projectId: proj?.id, projectRevision: proj?.revision, directoryId: proj?.directoryId, grantRevision: proj?.grantRevision,
         runEpoch: 1, createdAt: now, updatedAt: now, queuedAt: now, accumulatedRunningMs: 0,
         schedule: executeAt !== undefined ? compact({ executeAt, nextRunAt: executeAt, repeatEverySeconds: p.repeatEverySeconds,

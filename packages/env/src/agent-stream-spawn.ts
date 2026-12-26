@@ -17,6 +17,7 @@ import {
 import { isWithinCanonicalDir } from "./platform-fs.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
 import { errMsg, omitUndefined, PROJECT_ERR_CODES, tryCall, type EnvMsg, type HubMsg } from "./rpc-channel.js";
+import { maintainShadowCheckpoints, runShadowCheckpoint } from "./shadow-checkpoints.js";
 import { StagedWorkspaceService } from "./staged-workspace-service.js";
 import { buildCoreStateProtectedPaths, buildTrustedHostEnv, createTrustedWorkerSession, primeLoginShellPath } from "./trusted-execution.js";
 import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
@@ -39,16 +40,33 @@ export function buildNodeCapabilities(o: {
 }): string[] {
   return [...new Set([
     "fs", "bash", ...(process.platform === "darwin" ? [o.macosCap, P.CONNECTORS_CAPABILITY, P.SPARK_VERIFIED_BINDING_CAPABILITY] : []),
-    P.TRUSTED_HOST_EXECUTION_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
+    P.TRUSTED_HOST_EXECUTION_CAPABILITY, P.WORKSPACE_CHECKPOINT_CAPABILITY, ...EXTERNAL_AGENT_NODE_CAPABILITIES, "host-actions",
     ...workerIsolationCapabilities(), ...(o.extra ?? []),
     ...o.computerCapabilities,
   ])];
+}
+
+const scheduled = new WeakSet<ProjectDirectoryRegistry>();
+function scheduleRetention(ref: WeakRef<ProjectDirectoryRegistry>) {
+  setTimeout(async () => {
+    const projects = ref.deref();
+    if (!projects) return;
+    try { await maintainShadowCheckpoints(projects); }
+    catch (error) { console.error("[KuloCheckpoints] retention failed", error); }
+    scheduleRetention(ref);
+  }, 3600_000).unref();
 }
 
 export async function recoverLocalEnvServices(svc: LocalEnvServices): Promise<void> {
   void primeLoginShellPath();
   await cleanupRecordedExecutions(path.join(svc.projects.privateDirectory, "executions"));
   await svc.externalAgents.recover?.();
+  if (!scheduled.has(svc.projects)) {
+    scheduled.add(svc.projects);
+    scheduleRetention(new WeakRef(svc.projects));
+  }
+  try { await maintainShadowCheckpoints(svc.projects); }
+  catch (error) { console.error("[KuloCheckpoints] startup retention failed", error); }
 }
 
 export function createLocalEnvServices(o: {
@@ -94,12 +112,14 @@ export function createLocalEnvServices(o: {
   return { projects, stagedWorkspaces, computer, hostActions, externalAgents, notificationSensor, sparkConnector: new SparkMailConnector() };
 }
 
-export function executeLocalProjectAction(
+export async function executeLocalProjectAction(
   svc: Pick<LocalEnvServices, "projects" | "stagedWorkspaces">,
   req: Exclude<P.ProjectEnvRequest, { action: "revoke" | "cleanup" }>,
   devId?: string,
-): NonNullable<EnvMsg<"env.project_result">["result"]> {
+): Promise<NonNullable<EnvMsg<"env.project_result">["result"]>> {
   switch (req.action) {
+    case "checkpoint_begin": case "checkpoint_seal": case "checkpoint_list":
+    case "checkpoint_preview": case "checkpoint_restore": return runShadowCheckpoint(svc.projects, req);
     case "list": return devId ? { ...svc.projects.list(req.path), deviceId: devId } : svc.projects.list(req.path);
     case "authorize": return svc.projects.authorize(req);
     case "staged_prepare": return svc.stagedWorkspaces.prepare(req);
@@ -118,7 +138,7 @@ export async function runAgentProjectRequest(
     if (!req || typeof req !== "object") throw new Error("Invalid project control request");
     const result = req.action === "revoke" || req.action === "cleanup"
       ? await cleanupAgentProjectScopes(req, svc, scopes, stopStream)
-      : executeLocalProjectAction(svc, req);
+      : await executeLocalProjectAction(svc, req);
     if (result === undefined) throw new Error("Unknown project control action");
     return { type: "env.project_result", requestId, result };
   } catch (err) {

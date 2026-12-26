@@ -230,6 +230,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
             : inferAgentTaskKind(`${goal}\n${scope ?? ""}`, workspaceMode === "read_only");
         const out = await deps.dispatchTicketForModel(compact({
           commandId: `main-brain:${turn.conversationId}:${callId()}`,
+          checkpointParentRequestId: inv.runId,
           title: goal.split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim().slice(0, 60) || "后台任务",
           goal, scope: scope ? redact(scope) : goal, acceptance: acc ? redact(acc) : undefined,
           envId: optText(a.target_device, "设备", 120),

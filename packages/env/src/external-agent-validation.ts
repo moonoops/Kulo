@@ -118,6 +118,7 @@ const REQ_SPECS: Record<string, R.Pred> = {
   answer: runReq({ clarificationId: isSafeId, cancel: OB,
     answers: L(8, H({ questionId: C(160), optionIndex: O(I(0, 39)), text: O(noNull(4000)) }, true)) }),
   run: req({
+    workspaceEpoch: O(I(0)), checkpointParentRequestId: OId,
     binding: okBinding, taskId: isSafeId, runEpoch: I(0), requestId: isSafeId, prompt: S(256_000, 0),
     developerInstructions: O(noNull(EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS, 0)),
     attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)),
@@ -154,6 +155,7 @@ const okDetection = H({
   capabilityHints: O(okCapabilityHints),
 });
 const okRun = H({
+  workspaceEpoch: O(I(0)),
   clarifications: O(L(8, H({
     id: isSafeId, requestId: (v) => C(256)(v) || I()(v),
     questions: L(8, H({ id: C(160), header: S(240, 0), question: S(4000), isOther: B,
@@ -177,6 +179,7 @@ const okRun = H({
 const okEvType = E("message thought tool permission state error");
 const okStreamEvent = H({ sequence: I(1), at: F(0), type: okEvType, text: S(16_000, 0) }, true);
 const okStreamDelta = H({
+  workspaceEpoch: O(I(0)),
   envId: isSafeId, runId: isSafeId, taskId: isSafeId, runEpoch: I(0), sequence: I(0),
   event: O(okStreamEvent), state: O(E("starting running waiting completed failed cancelled uncertain")),
   sessionId: OS(512), textDelta: O(S(256_000, 0)), thinkingDelta: O(S(128_000, 0)),

@@ -600,7 +600,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveOrchestratorAgent: orchAgent, redact,
   });
   const ticketReconciler: TicketReconciler = new TicketReconciler({
-    ...core,
+    ...core, config,
     ports: {
       discardOutput: id => externalRuntime.discardOutput(id),
       rescheduleStopped: (id, epoch) => ongoingTasks.rescheduleStopped(id, epoch),

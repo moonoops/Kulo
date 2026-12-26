@@ -20,6 +20,7 @@ import {
 } from "./goal-convergence-effects.js";
 import { findMatchingForgottenTerm, PersonalityDoc } from "./personality.js";
 import { forgottenForScope, type PersonalityState } from "./personality-doc.js";
+import { KuloProjectsDoc } from "./projects.js";
 import { computeWorkTargetAuthEpoch, extractUserEntryPlainText, isAutomaticScheduleTurnEntry, scheduleAuthorityDenied } from "./schedule-authority.js";
 import { KuloStateDoc, type KuloDurableState } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
@@ -153,11 +154,34 @@ export function markAttemptHistoryOutcome(step: GoalWaveStep, reservationId: str
 export const computePersistedRecoveryCount = (step: Readonly<GoalWaveStep>, goalGeneration: number): number =>
   (step.attemptHistory ?? []).filter((h) => h.generation === goalGeneration && h.outcome === "interrupted_reset").length;
 
+export function goalStepWorkspace(state: KuloDurableState, goal: GoalRecord, step: GoalWaveStep) {
+  const tid = parseContinuityTicketRef(step.ticketId ?? goal.ticketId)?.ticketId;
+  const ticket = tid ? state.tickets?.[tid] : undefined;
+  // An external action without a workspace ticket is not undone by restoring local files.
+  const scope = goal.projectId === undefined ? state.topics?.[goal.topicId]?.projectId : goal.projectId;
+  const projectId = ticket?.projectId ?? (step.externalEffectKey ? undefined : scope ?? undefined);
+  return { projectId, ticket };
+}
+
+export async function goalWorkspaceVersion(tx: Tx, goal: GoalRecord, step: GoalWaveStep) {
+  const { projectId, ticket } = goalStepWorkspace(await tx.doc(KuloStateDoc), goal, step);
+  const epoch = projectId ? (await tx.doc(KuloProjectsDoc)).projects[projectId]?.workspaceEpoch ?? 0 : undefined;
+  const staleTicket = ticket?.projectId && (ticket.workspaceEpoch ?? 0) !== epoch;
+  const staleReservation = step.inFlight && ((step.inFlight.workspaceEpoch ?? 0) !== (epoch ?? 0)
+    || (step.inFlight.workspaceProjectId && step.inFlight.workspaceProjectId !== projectId));
+  const stale = Boolean(staleTicket || staleReservation);
+  return { version: compact({ workspaceProjectId: projectId, workspaceEpoch: epoch }), stale };
+}
+
 export function evaluateWaveBarrier(plan: GoalWavePlan, wave: GoalWave): { waveCompleted: boolean; goalCompleted: boolean } {
-  if (!wave.waveSteps.every((s) => !s.required ? (s.status === "accepted" || s.status === "failed") : (s.status === "accepted" && s.latestReceipt?.verdict === "accepted"))) {
+  const ready = (w: GoalWave) => w.dependsOn.every((id) => plan.waves.find((p) => p.id === id)?.status === "completed")
+    && w.waveSteps.every((s) => !s.required ? (s.status === "accepted" || s.status === "failed") : (s.status === "accepted" && s.latestReceipt?.verdict === "accepted"));
+  if (!ready(wave)) {
     return { waveCompleted: false, goalCompleted: false };
   }
   wave.status = "completed";
+  // A restored prerequisite can unblock a downstream wave with still-valid independent receipts.
+  for (const dependent of plan.waves) if (dependent.status === "pending" && ready(dependent)) dependent.status = "completed";
   const nextIdx = plan.waves.findIndex((w) => w.status !== "completed");
   plan.currentWaveIndex = nextIdx >= 0 ? nextIdx : plan.waves.length - 1;
   if (nextIdx === -1) plan.status = "completed";

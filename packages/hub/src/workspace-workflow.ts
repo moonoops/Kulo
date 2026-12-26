@@ -344,7 +344,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
 
     const proj = current.projectId ? projectsDoc.projects[current.projectId] : undefined;
     if (current.projectId && (
-      !proj || proj.deletedAt !== undefined || projectsDoc.needsAuthorization?.[proj.id]
+      !proj || proj.deletedAt !== undefined || projectsDoc.needsAuthorization?.[proj.id] || projectsDoc.checkpointRestores?.[proj.id]
       || !memberProjectAllowed(liveTopic, proj.id, proj)
     )) {
       throw new KuloHttpError(403, "project_not_linked", "项目目录授权已变更，未启动下一阶段。");
@@ -489,6 +489,7 @@ export async function prepareSequentialAssignmentAdvanceInTx(
       projectRevision: proj?.revision,
       directoryId: proj?.directoryId,
       grantRevision: proj?.grantRevision,
+      workspaceEpoch: proj ? proj.workspaceEpoch ?? 0 : undefined,
       runEpoch: 1,
       createdAt: now,
       updatedAt: now,

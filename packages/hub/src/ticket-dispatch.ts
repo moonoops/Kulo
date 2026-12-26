@@ -17,7 +17,7 @@ import * as ER from "./env-routing-policy.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
-import { ProjectError, type KuloProjects, type KuloProjectsState } from "./projects.js";
+import { KuloProjectsDoc, ProjectError, type KuloProjects, type KuloProjectsState } from "./projects.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { isActiveSettingsConversation, parseSettingsTopicConversationId, SettingsAssistantDoc, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
@@ -32,7 +32,7 @@ import type { DispatchTicketParams } from "./tools-router.js";
 import { TurnAbortedEntry } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
-import { matchesTicketProjectBinding } from "./worker-project-scope.js";
+import { matchesTicketProjectBinding, matchesWorkerReceiptEpoch } from "./worker-project-scope.js";
 import { checkScheduledMemberInTx, ScheduledMemberChanged } from "./workspace-schedule.js";
 import { requireConfirmedWorkerModel } from "./worker-model.js";
 
@@ -110,6 +110,7 @@ export function assertExternalRunMatch(
 ): P.ExternalAgentRun {
   const r = res.type === "run" ? res.run : undefined;
   if (!r || r.id !== runId || r.taskId !== t.id || r.kind !== t.externalExecution!.binding.kind || (runEpoch !== undefined && r.runEpoch !== runEpoch)
+    || !matchesWorkerReceiptEpoch(t, r)
     || (t.externalExecution!.modelRequirement && r.runEpoch !== t.runEpoch)) {
     throw new Error(msg);
   }
@@ -268,6 +269,12 @@ export async function requeueTicketRunInTx(
     return { created: false };
   }
   const prev = t.runEpoch, next = prev + 1;
+  if (t.projectId) {
+    const projects = await tx.doc(KuloProjectsDoc);
+    if (projects.checkpointRestores?.[t.projectId]) failProject(409, "checkpoint_busy", "请等待项目恢复完成。");
+    t.workspaceEpoch = projects.projects[t.projectId]?.workspaceEpoch ?? 0;
+  }
+  delete t.checkpointParentRequestId;
   if (t.delegation) { delete t.delegation.admission; delete t.delegation.review; }
   if (t.externalExecution) {
     delete t.externalExecution.runId;
@@ -600,7 +607,7 @@ export function inferDispatchWorkspace(i: {
 }
 
 export interface ModelOriginTurn { conversationId: number; inputEntryIds: readonly number[]; }
-export type DispatchTicketInput = DispatchTicketParams & { ownerAssistant?: P.TopicAssistant; originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
+export type DispatchTicketInput = DispatchTicketParams & { checkpointParentRequestId?: string; ownerAssistant?: P.TopicAssistant; originTurn?: ModelOriginTurn; collabMode?: "sync_wait" | "async_report" };
 export const hasModelDispatchOrigin = (p: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">) =>
   p.originToolTaskId !== undefined || p.originTurn !== undefined;
 export const isModelDispatch = (p: Pick<DispatchTicketInput, "parentTicketId" | "originToolTaskId" | "originTurn">) =>

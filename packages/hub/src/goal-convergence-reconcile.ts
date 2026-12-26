@@ -11,7 +11,7 @@ import {
   buildHubWaveEvidenceVerifier, buildUnifiedMarkdownDiff, bumpEpochInMemory, computeCombinedContinuityDigest,
   computeCombinedContinuityDigestV1, computeCombinedContinuityEpoch, containsExactGoalId, CONTINUITY_DIGEST_VERSION,
   doesTextMatchGoalTarget, doesWakeRecordMatchNeedle, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
-  explicitTokenMatchesGoalId, extractExplicitWorkTargetIds, GoalConvergenceDoc, hasExplicitGoalReconfirmIntent,
+  explicitTokenMatchesGoalId, extractExplicitWorkTargetIds, GoalConvergenceDoc, goalWorkspaceVersion, hasExplicitGoalReconfirmIntent,
   hasExplicitRelationshipApprovalIntent, hasExplicitWakeCancelIntent, hasExplicitWakeReconfirmIntent, hasNegatedOrUndecidedActionClause,
   hasPendingGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx, isBatchReconfirmAllGoalsIntent,
   isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isWakeAllowedInCallerScope, locateWaveAndStep,
@@ -399,7 +399,8 @@ export async function reconcileGoalConvergenceOnStartup(
         if (!step || !wave) { bumpEpochInMemory(doc); return "applied" as const; }
         const srcLive = options.isSourceLive ? Boolean(await options.isSourceLive(step.activeSource)) : true;
         const liveAuth = await inspectLiveGoalAndSourceAuthInTx(tx, goal, { plan, waveId: wave.id, step, activeSource: step.activeSource, isSourceLive: options.isSourceLive });
-        const staleOrRevoked = goal.generation !== p.reservedGeneration || Boolean(p.reservedAuthEpoch && goal.authEpoch !== p.reservedAuthEpoch)
+        const { version, stale } = await goalWorkspaceVersion(tx, goal, step);
+        const staleOrRevoked = stale || goal.generation !== p.reservedGeneration || Boolean(p.reservedAuthEpoch && goal.authEpoch !== p.reservedAuthEpoch)
           || Boolean(led?.planRevision !== undefined && plan.planRevision !== led.planRevision) || !liveAuth.goalValid || !liveAuth.sourceValid || !srcLive;
         const boundTid = parseContinuityTicketRef(step.ticketId)?.ticketId, boundTk = boundTid ? stateDoc.tickets?.[boundTid] : undefined;
         const boundTkNotReady = Boolean(boundTid && (!boundTk || boundTk.status !== "ready" || boundTk.latestReport?.state !== "ready"));
@@ -443,7 +444,7 @@ export async function reconcileGoalConvergenceOnStartup(
         if (receipt.verdict === "accepted" && liveVerifier && !(await liveVerifier.verifyBatchAlive(true))) {
           receipt.verdict = "blocked"; receipt.summary = "启动对账最终批量核验发现引用账本事件已被删除或版本变更，拒绝签发验收。";
         }
-        step.latestReceipt = receipt;
+        Object.assign(step, version, { latestReceipt: receipt });
         if (!priorHardBreaker && plan.circuitBreaker?.triggerKind === "unknown_external_effect") { delete plan.circuitBreaker; delete plan.circuitBreakerReason; }
         if (receipt.verdict === "accepted" && !priorHardBreaker) {
           markAttemptHistoryOutcome(step, undefined, "accepted", now);

@@ -16,6 +16,7 @@ import { SkillError } from "../skills.js";
 import { assertTicketOperationInTx } from "../ticket-review.js";
 import { UiCardError } from "../ui-cards.js";
 import { hasPersonalAccess, isDesktopOwnerAuth } from "./authority.js";
+import { parseCheckpointCommand, workspaceCheckpoints } from "../workspace-checkpoints.js";
 import { stagedReviewRoutes } from "./staged-review.js";
 import {
   assertAllowedKeys, assertHttpSameOrigin, createHubRouter, decodeUriParam,
@@ -314,6 +315,10 @@ const router = createHubRouter<Ctx>([
       }),
     });
   }, { json: "obj" }],
+  ["POST", "/api/projects/:id/checkpoints", async (c) => {
+    if (!isDesktopOwnerAuth(c.authority, c.parsedUrl)) throw projErr("project_owner_required", "请在授权电脑上管理检查点。", 403);
+    return workspaceCheckpoints(c.hub, pid(c), parseCheckpointCommand(c.body));
+  }, { json: "obj", sameOrigin: { code: "project_owner_required", message: "请在 Kulo 中管理检查点。" } }],
   ["POST", "/api/projects/:id/reauthorize", async (c) => {
     if (!isDesktopOwnerAuth(c.authority, c.parsedUrl)) throw projErr("project_owner_required", "请在授权电脑上重新授权目录。", 403);
     const bad = () => projErr("invalid_project", "请确认要重新授权的设备和目录。");

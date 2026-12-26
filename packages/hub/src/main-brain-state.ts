@@ -68,17 +68,18 @@ export async function getMainBrainBinding(tx: Pick<D.Tx, "doc">, cid: number, as
   return doc.byAssistant?.[key] as P.MainBrainSessionBinding | undefined;
 }
 
-export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number, sessionId: string) {
+/** Omitting the session rotates all assistants without losing conversation delivery watermarks. */
+export async function forgetMainBrainSession(tx: Pick<D.Tx, "doc">, cid: number, sessionId?: string) {
   const doc = await tx.doc(MainBrainStateDoc);
-  if (doc.sessions[String(cid)]?.sessionId === sessionId) delete doc.sessions[String(cid)];
+  if (sessionId === undefined || doc.sessions[String(cid)]?.sessionId === sessionId) delete doc.sessions[String(cid)];
   for (const [key, binding] of Object.entries(doc.byAssistant ?? {})) {
-    if (key.startsWith(`[${cid},`) && binding.sessionId === sessionId) delete doc.byAssistant![key];
+    if (key.startsWith(`[${cid},`) && (sessionId === undefined || binding.sessionId === sessionId)) delete doc.byAssistant![key];
   }
 }
 
 const BINDING_KEYS = [
   "clientId", "envId", "sessionId", "syncedThroughEntryId", "consumedPublicationThroughEntryId",
-  "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision",
+  "toolSurfaceVersion", "posture", "projectScope", "memoryScope", "fingerprint", "assistantRevision", "workspaceEpoch",
 ] as const;
 export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,

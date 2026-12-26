@@ -391,6 +391,8 @@ export function buildWorkerSandboxProfile(options: {
       return [`(deny file-read* ${filter(readEx)})`, `(deny file-write* ${filter(taskEx)})`];
     }),
     ...writeDeniedPaths.map((e) => `(deny file-write* (subpath ${quoted(e)}))`),
+    // Directory readers need metadata to enumerate siblings. Deny dotenv contents and all writes.
+    ...visiblePaths.map((e) => `(deny file-read-data file-write* (require-all (subpath ${quoted(e)}) (regex #"/[.]env([.][^/]*)?(/|$)")))`),
     ...seatbeltCommonTail(homePaths, protectedAncestors, options.sandboxIdentity, Boolean(options.network?.offline)),
   ].join("\n");
 }
@@ -425,8 +427,12 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
   const workspaceDir = canonicalExecutionPath(options.workspaceDir);
   const scratchDir = options.scratchDir ? canonicalExecutionPath(options.scratchDir) : undefined;
   const extraProtected = nativeProtectedPaths(options.protectedPaths ?? []).map(canonicalExecutionPath);
+  if (process.platform === "darwin") extraProtected.push(canonicalExecutionPath(path.join(workspaceDir, ".env")));
   const canonicalProtected = [...new Set([...homePaths.defaultProtected, ...extraProtected])];
   const writeDeniedPaths = uniqueCanon(nativeProtectedPaths([...discoverGitWriteDeniedPaths(workspaceDir), ...(options.writeDeniedPaths ?? [])]));
+  if (process.platform === "darwin" && !fs.existsSync(path.join(workspaceDir, ".git"))) {
+    writeDeniedPaths.push(path.join(workspaceDir, ".git/hooks"));
+  }
   const runtimePaths = uniqueCanon(options.runtimePaths ?? []);
   for (const dir of runtimePaths) {
     if (dir === path.parse(dir).root || dir === homePaths.home || canonicalProtected.some((e) => inside(dir, e))) {
@@ -466,6 +472,13 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
     const sandboxCleanup = sandboxIdentity ? createMacSandboxCleanupCommand(controlDir, sandboxIdentity.marker, sandboxIdentity.negative) : undefined;
     const network: WorkerNetworkPolicy = { localConnectPorts: [...(options.network?.localConnectPorts ?? []), port], localListenPorts: [...(options.network?.localListenPorts ?? []), port], ...(options.network?.offline ? { offline: true } : {}) };
     const allProtected = [...canonicalProtected, controlDir];
+    // Git's default templates copy sample hooks into a write-denied directory.
+    // Keep this empty directory readable, but deny replacement and chmod too.
+    const gitTemplate = path.join(temporaryDir, "git-template");
+    if (process.platform === "darwin") {
+      fs.mkdirSync(gitTemplate, { mode: 0o500 });
+      writeDeniedPaths.push(gitTemplate);
+    }
     const profile = buildWorkerSandboxProfile({
       writablePaths: [...projectWritable, ...(scratchDir ? [scratchDir] : []), temporaryDir], readOnlyPaths: projectReadOnly,
       executable, protectedPaths: [...extraProtected, controlDir], writeDeniedPaths, workspaceRoot, managedScratchRoot, network, sandboxIdentity,
@@ -481,7 +494,8 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
     } else {
       innerCommand = [
         "/usr/bin/env", "-i", `PATH=${buildWorkerExecutionPath(allProtected, os.homedir())}`, `HOME=${homeDir}`, `KULO_HOST_HOME=${os.homedir()}`,
-        `TMPDIR=${tempDir}`, `PORT=${port}`, "LANG=en_US.UTF-8", "SHELL=/bin/bash", ...(network.offline ? [] : workerProxyEnvironment()), "/usr/bin/sandbox-exec", "-p", profile, executable,
+        `TMPDIR=${tempDir}`, `GIT_TEMPLATE_DIR=${gitTemplate}`, `PORT=${port}`, "LANG=en_US.UTF-8", "SHELL=/bin/bash",
+        ...(network.offline ? [] : workerProxyEnvironment()), "/usr/bin/sandbox-exec", "-p", profile, executable,
       ];
     }
     let cleanupPromise: Promise<boolean> | undefined;

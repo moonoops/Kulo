@@ -10,6 +10,7 @@ import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir as privDir, isWithinCanonicalDir as within } from "./platform-fs.js";
 import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
+import { beginShadowWriter, sealShadowWriter } from "./shadow-checkpoints.js";
 import { acpCapabilityHints, getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota } from "./external-agent-acp.js";
 import * as D from "./external-agent-drivers.js";
 import { connectGrok, detectGrok } from "./external-agent-grok.js";
@@ -19,7 +20,7 @@ import {
   type MainBrainMcpInvocation, type MainBrainMcpServer,
 } from "./loopback-mcp-server.js";
 import {
-  cleanupHermesGatewaysForEnv, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn,
+  beginMainBrainShadowWriter, cleanupHermesGatewaysForEnv, ensureMainBrainIsolationDirs, launchMainBrainAcpTurn,
   prepareMainBrainAcpLaunchConfig, resolveMainBrainPosture, resolveMainBrainWorkspace,
 } from "./main-brain-acp-host.js";
 import * as Q from "./external-agent-quota.js";
@@ -44,6 +45,7 @@ export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId:
 export type MainBrainToolHandler = (inv: MainBrainMcpInvocation & { envId: string }) => Promise<unknown>;
 type RunReq = Extract<P.ExternalAgentRequest, { operation: "run" }>;
 interface LiveRun extends LiveInputs {
+  checkpoint?: Promise<(() => Promise<void>) | undefined>;
   sentImages?: boolean; requestedStop?: boolean; resumedSession?: string;
   stored: S.StoredRun; deadline?: number; lastHb?: number; driver?: D.ExternalDriver;
   mcp?: ExternalAgentMcpServer | MainBrainMcpServer; submitted: boolean; launched?: boolean;
@@ -116,6 +118,16 @@ export class ExternalAgentService {
           if ((await cleanupRecordedExecutions(this.#ctl, { workspaceDir: dir })) || hasOrphanedExecution(this.#ctl, dir)) pending = true;
         }
         if (!pending) {
+          // The receipt can precede begin. Never recreate a missing before-tree.
+          if (st.shadowWriter) {
+            try { await sealShadowWriter(this.#reg, st.shadowWriter, st.run.id); }
+            catch (err) {
+              // Keep this workspace pending without disabling every other project.
+              st.run.error = this.#redact(R.errMsg(err, "Checkpoint recovery failed")).slice(0, 4000);
+              await this.#p.flush(st);
+              continue;
+            }
+          }
           st.run.quiescent = true;
           if (st.workspaceMode === "read_only" && st.executionCwd && st.executionCwd !== st.cwd && fs.existsSync(st.executionCwd)) {
             R.ignore(() => rmTree(st.executionCwd!));
@@ -280,11 +292,16 @@ export class ExternalAgentService {
     checkWorkspaceAdmission(req, cwd, executable, startupErr, [...this.#runs.values()], this.#live.values(), this.#mbRuns);
     const prep = startupErr || isMb ? { executionCwd: cwd } : prepareExternalWorkspace(req, cwd, this.#reg, this.rootDir, this.#staged);
     const roSnap = !startupErr && !isMb && readOnly && prep.executionCwd === cwd ? S.captureRoSnapshot(cwd, prep.scratchNotesDir) : undefined;
+    const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
+    const shadowWriter = !startupErr && trustMode === "trusted" && projectId && !readOnly && binding.kind !== "grok-bot"
+      && runEpoch > 0 && (!req.workspaceMode || req.workspaceMode === "direct")
+      ? this.#reg.validate(projectId, cwd, grantRevision) : undefined;
     const stored: S.StoredRun = {
+      shadowWriter,
       version: 1, managedProcesses: binding.kind !== "grok-bot", fingerprint: fp, cwd, executionCwd: prep.executionCwd,
       workspaceMode: prep.workspaceMode, scratchNotesDir: prep.scratchNotesDir, executable, projectId, directoryId, grantRevision, readOnly,
       run: R.defined({
-        id: requestId, taskId, runEpoch, kind: binding.kind, sessionId: startupErr ? undefined : sessionId,
+        id: requestId, taskId, runEpoch, workspaceEpoch: req.workspaceEpoch, kind: binding.kind, sessionId: startupErr ? undefined : sessionId,
         state: "starting" as const, phase: "starting" as const, text: "", events: [], permissions: [], nextSequence: 1, quiescent: false,
         stagedCwd: prep.executionCwd !== cwd ? prep.executionCwd : undefined, scratchNotesDir: prep.scratchNotesDir,
       }),
@@ -307,13 +324,13 @@ export class ExternalAgentService {
       live.driver?.close();
       this.#finish(live, "uncertain", "Deadline expired", "timeout");
     }, timeoutMs).unref();
-    live.launchPromise = this.#launch(live, req).catch(async (err: unknown) => {
+    live.launchPromise = this.#launch(live, req, trustMode).catch(async (err: unknown) => {
       const hasCleanups = Boolean(live.cleanups?.length);
       const cleanupOk = hasCleanups ? await runCleanups(live.cleanups) : live.pendingPipes === 0;
       const safe = !live.submitted && (cleanupOk || (err as { externalAgentQuiescent?: boolean })?.externalAgentQuiescent === true);
       if (live.mcp) await live.mcp.close().catch(() => {});
       this.#finish(live, live.submitted ? "uncertain" : "failed", R.errMsg(err, "Startup failed"), live.submitted ? "disconnect" : undefined);
-      if (safe) {
+      if (safe && !live.checkpoint) {
         stored.run.quiescent = true;
         await this.#p.flush(stored);
         this.#live.delete(requestId);
@@ -330,21 +347,32 @@ export class ExternalAgentService {
     }
   }
 
-  async #launch(live: LiveRun, req: RunReq): Promise<void> {
+  async #launch(live: LiveRun, req: RunReq, trustMode: P.ExecutionTrustMode): Promise<void> {
     const { stored } = live;
     const { run } = stored;
     const kind = req.binding.kind;
     if (kind === "dots" || kind === "muse" || kind === "gemini-agent") throw new Error(`${kind} runs via Hub Personal Bridge`);
     if (kind !== "grok-bot" && !stored.executable) throw new Error("Local agent executable unavailable");
     const expired = () => this.#s.closed || this.#live.get(run.id) !== live || isTerm(run.state);
+    if (stored.shadowWriter) {
+      live.launched = true;
+      live.checkpoint = req.mainBrain
+        ? beginMainBrainShadowWriter(this.#reg, req, trustMode)
+        : beginShadowWriter(this.#reg, stored.shadowWriter, {
+          requestId: req.requestId, workspaceEpoch: req.workspaceEpoch ?? 0, ticketId: req.taskId,
+          runEpoch: req.runEpoch, parentRequestId: req.checkpointParentRequestId,
+        });
+      await live.checkpoint;
+      if (expired()) return;
+      if ((this.#o.getExecutionTrustMode?.() ?? "sandboxed") !== trustMode) throw new Error("Execution mode changed");
+    }
     let driver: D.ExternalDriver;
     if (req.mainBrain?.mode === "main_brain") {
       live.launched = true;
-      const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
       const blockedEnvNames = this.#o.getBlockedEnvNames?.();
       const rawWarmFactory = this.#pipeFactory(kind, req.projectId, trustMode, blockedEnvNames);
       const launched = await launchMainBrainAcpTurn({
-        ...this.#context(live, req), permission: undefined, stateDir: this.rootDir, request: req, redact: this.#redact,
+        ...this.#context(live, req, trustMode), permission: undefined, stateDir: this.rootDir, request: req, redact: this.#redact,
         projectRegistry: this.#reg, warmPool: this.#warmPool,
         warmPipeFactory: async (spec) => {
           if (expired() || live.launchCtl?.signal.aborted) {
@@ -400,7 +428,7 @@ export class ExternalAgentService {
         this.#addMcpSecrets(live.mcp);
       }
       if (isTerm(run.state)) return void (await live.mcp?.close());
-      const ctx = this.#context(live, req);
+      const ctx = this.#context(live, req, trustMode);
       live.launched = true;
       driver = kind === "grok-bot" ? await connectGrok(ctx) : (await this.#connectDriver(kind, ctx, false)).driver;
     }
@@ -412,11 +440,10 @@ export class ExternalAgentService {
     }
   }
 
-  #context(live: LiveRun, req: RunReq): D.ExternalDriverContext {
+  #context(live: LiveRun, req: RunReq, trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed"): D.ExternalDriverContext {
     const { stored } = live;
     const { run } = stored;
     const { binding, projectId, readOnly, developerInstructions, attachments, modelId, thinkingLevel, serviceTier, sessionId, runEpoch, timeoutMs } = req;
-    const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed";
     const blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
     const isProbe = stored.fingerprint === "probe";
     const assertWorkspace = !isProbe && projectId && !req.mainBrain ? () => { this.#workspace(req, stored.cwd); } : undefined;
@@ -581,6 +608,9 @@ export class ExternalAgentService {
     return (live.settling ??= (async () => {
       live.launchCtl?.abort();
       live.driver?.close();
+      // Cancellation can race an asynchronous begin. A rejected begin is
+      // reported by #launch and never creates a writer that needs sealing.
+      const seal = await live.checkpoint?.then((fn) => fn, () => undefined);
       if (!live.driver && live.cleanups?.length) await runCleanups(live.cleanups);
       if (!live.driver && !live.launchDone && live.launchPromise) {
         await Promise.race([live.launchPromise.catch(() => {}), new Promise<void>((r) => { setTimeout(r, 500).unref(); })]);
@@ -590,6 +620,7 @@ export class ExternalAgentService {
         ? (await live.driver.cleanup?.().catch(() => false) ?? false)
         : (live.cleanups?.length ? await runCleanups(live.cleanups) : Boolean(live.launchDone && live.pendingPipes === 0));
       const q = ok && run.kind !== "grok-bot";
+      if (q && seal) await seal();
       if (q && stored.workspaceMode === "read_only" && stored.executionCwd && stored.executionCwd !== stored.cwd) rmTree(stored.executionCwd);
       run.quiescent = q;
       await this.#p.flush(stored);

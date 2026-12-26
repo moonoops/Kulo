@@ -90,7 +90,7 @@ export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid:
     if (project && !linked.includes(project)) linked.unshift(project);
     const grant = createHash("sha256").update(JSON.stringify([
       meta.collaboration.kind, meta.collaboration.members, meta.collaboration.enabled !== false,
-      linked.map(projectScopeKey).sort(),
+      linked.map(p => projectScopeKey(p) + (p.workspaceEpoch ? `:${p.workspaceEpoch}` : "")).sort(),
     ])).digest("hex");
     return { topicMeta, project, projectScope, projects: linked, grant };
   }
@@ -112,6 +112,7 @@ type Scope = ReturnType<typeof resolveMainBrainScope>;
 
 export function mainBrainWorkspace(scope: Scope, federated: boolean, env: P.EnvNodeDescriptor | undefined, localId: string) {
   const p = scope.project;
+  const generation = p && env?.capabilities.includes(P.WORKSPACE_CHECKPOINT_CAPABILITY) ? { workspaceEpoch: p.workspaceEpoch ?? 0 } : {};
   if (p) {
     if (!env?.online || (env.id !== p.deviceId && (federated || env.id !== localId))) {
       throw new MainBrainScopeError("项目设备上的 AI 暂不可用，请检查设备连接和 AI 设置。");
@@ -120,10 +121,10 @@ export function mainBrainWorkspace(scope: Scope, federated: boolean, env: P.EnvN
       if (!env.capabilities.includes(P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY)) {
         throw new MainBrainScopeError("这台设备还不能核对项目目录权限，请先更新 Kulo。");
       }
-      return { cwd: p.workspaceDir, projectId: p.id, directoryId: p.directoryId, grantRevision: p.grantRevision };
+      return { cwd: p.workspaceDir, projectId: p.id, directoryId: p.directoryId, grantRevision: p.grantRevision, ...generation };
     }
   }
-  return { cwd: federated && env?.rootDir && path.isAbsolute(env.rootDir) ? env.rootDir : "/" };
+  return { cwd: federated && env?.rootDir && path.isAbsolute(env.rootDir) ? env.rootDir : "/", ...generation };
 }
 
 export async function assertMainBrainScopeCurrent(
@@ -132,6 +133,9 @@ export async function assertMainBrainScopeCurrent(
 ) {
   if (!d.getTopicMeta) return;
   const current = await readMainBrainScope(d, tid, cid);
+  if ((current.project?.workspaceEpoch ?? 0) !== (expected.project?.workspaceEpoch ?? 0)) {
+    throw new MainBrainScopeError("项目文件已恢复，请重新发送。");
+  }
   if (current.grant !== expected.grant || current.projectScope !== expected.projectScope || current.topicMeta.targetDeviceId !== expected.topicMeta.targetDeviceId) {
     throw new MainBrainScopeError(changed);
   }

@@ -176,7 +176,7 @@ export interface MainBrainSessionBinding {
   consumedPublicationRefs?: string[]; consumedPublicationThroughEntryId?: number;
   assistant?: import("./domain.js").TopicAssistant; fingerprint?: string; assistantRevision?: number;
   toolSurfaceVersion?: number; posture?: MainBrainPosture; instructionState?: MainBrainInstructionDeliveryState;
-  projectScope?: string; memoryScope?: string;
+  projectScope?: string; memoryScope?: string; workspaceEpoch?: number;
 }
 export interface MainBrainRunOptions {
   mode: "main_brain"; conversationId: number; turnToken: string; systemPromptAppend?: string; agentName: string;
@@ -511,6 +511,7 @@ export interface ExternalAgentPendingReport {
   deliverable?: string; question?: string; files?: ExternalAgentPendingReportFile[]; at: number;
 }
 export interface ExternalAgentRun {
+  workspaceEpoch?: number;
   clarifications?: ExternalAgentClarification[];
   confirmedModelId?: string;
   id: string; taskId: string; runEpoch: number; kind: ExternalAgentKind; sessionId?: string;
@@ -525,6 +526,7 @@ export interface ExternalAgentRun {
 }
 
 export interface ExternalAgentStreamDelta {
+  workspaceEpoch?: number;
   envId: string; runId: string; taskId: string; runEpoch: number; sequence: number;
   event?: ExternalAgentRuntimeEvent; state?: ExternalAgentRun["state"]; sessionId?: string;
   textDelta?: string; thinkingDelta?: string; error?: string;
@@ -541,7 +543,7 @@ export type ExternalAgentRequest =
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
   | { operation: "prewarm"; binding: ExternalAgentBinding; mainBrain?: Pick<MainBrainRunOptions, "mode" | "agentName" | "posture">; cwd?: string; modelId?: string; thinkingLevel?: string; skillBundlePaths?: string[] }
-  | { operation: "run"; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
+  | { operation: "run"; workspaceEpoch?: number; checkpointParentRequestId?: string; modelRequirement?: ExternalModelRequirement; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions; skillBundlePaths?: string[]; enabledMcpTools?: string[]; browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean; livingSummary?: string }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "diff"; taskId: string; filePath?: string }
   | { operation: "apply"; expectedDigest?: string; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
@@ -604,7 +606,7 @@ export interface ExternalTicketExecution {
   workspaceMode?: ExternalWorkspaceMode; stagedCwd?: string; stagedDiff?: StagedWorkspaceDiffSummary;
   stagedAppliedAt?: number; lastActivityAt?: number; interruptPending?: boolean; runId?: string;
   sessionId?: string; lastSequence?: number; phase?: WorkerExecutionPhase; touchedFiles?: string[];
-  sessionScope?: string; memoryScope?: string;
+  sessionScope?: string; memoryScope?: string; workspaceEpoch?: number;
   recentEvents?: ExternalAgentRuntimeEvent[]; uncertainReason?: ExternalAgentUncertainReason;
   readOnlyViolation?: ReadOnlyViolationSummary;
   explicitReadyReport?: WorkerReportRecord & { runEpoch: number; version: number };

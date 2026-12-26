@@ -28,6 +28,7 @@ export async function waitForMainBrainSession<L extends { stored: StoredRun; set
     if (settling) { await settling; continue; }
     if (run.state !== "completed" || run.quiescent !== false || !stored.managedProcesses || !evidence ||
         stored.projectId !== req.projectId || stored.directoryId !== req.directoryId || stored.grantRevision !== req.grantRevision ||
+        (run.workspaceEpoch ?? 0) !== (req.workspaceEpoch ?? 0) ||
         evidence.conversationId !== req.mainBrain.conversationId || !matchesChatThread(stored, req, stored.executable)) continue;
     const next = initialEvidence(req, stored.executable);
     if (evidence.clientFingerprint === next.clientFingerprint && evidence.mode === next.mode) await recheck(entry);
@@ -113,9 +114,10 @@ export function checkWorkspaceAdmission(
   if (!isMb && [...live].some((l) => !isTermState(l.stored.run.state) && conflicts(l.stored, cwd, req, mbRuns))) throw new Error("Another task owns write access");
   if (sessionId && !startupErr) {
     const previous = runs.filter((i) => i.run.sessionId === sessionId && i.run.kind === binding.kind);
-    if ((!isMb || binding.kind === "codex" || projectId || previous.some((i) => i.projectId)) && !previous.some((i) =>
+    if ((!isMb || binding.kind === "codex" || projectId || req.workspaceEpoch || previous.some((i) => i.projectId || i.run.workspaceEpoch)) && !previous.some((i) =>
       matchesChatThread(i, req, executable) && i.run.taskId === taskId && i.run.quiescent === true && isTermState(i.run.state) && i.cwd === cwd && i.executable === executable &&
-      i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision)) {
+      i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision &&
+      (i.run.workspaceEpoch ?? 0) === (req.workspaceEpoch ?? 0))) {
       throw new Error("Native session does not belong to this task and workspace");
     }
   }

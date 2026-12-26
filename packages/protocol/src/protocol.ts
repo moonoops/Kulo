@@ -229,7 +229,7 @@ export type EnvToHubControlMessage =
   | { type: "env.host_action_result"; requestId: string; result?: HostActionResult; error?: string }
   | {
       type: "env.project_result"; requestId: string;
-      result?: ProjectDirectoryListing | ProjectDirectoryGrant | { cleanupPending: boolean } | StagedWorkspacePrepareResult
+      result?: import("./tickets.js").WorkspaceCheckpointResult | ProjectDirectoryListing | ProjectDirectoryGrant | { cleanupPending: boolean } | StagedWorkspacePrepareResult
         | import("./external-agents.js").StagedWorkspaceDiffDetail | import("./external-agents.js").StagedWorkspaceApplyResult | { discarded: boolean };
       error?: string; errorCode?: string;
     }

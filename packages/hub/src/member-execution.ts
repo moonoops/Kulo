@@ -15,6 +15,8 @@ import { currentReviewSource } from "./ticket-review-source.js";
 import { ticketInputUpload } from "./ticket-upload-access.js";
 import { extractAssistantText } from "./ticket-subagent-compat.js";
 import { snapshotUploadScope } from "./upload-access.js";
+import { KuloProjectsDoc } from "./projects.js";
+import { beginMemberCheckpoint } from "./workspace-checkpoints.js";
 import { UploadError } from "./uploads.js";
 
 type Ticket = Readonly<TicketRecord>;
@@ -51,7 +53,9 @@ async function inputContent(deps: Deps, t: Ticket, input: WorkerTicketTaskInput,
   if (t.reviewTicketId && !extra?.reviewContext) throw new Error("本次评审的授权材料不可用。");
   const followUp = [...new Set([input.promptOverride, t.resumePrompt].filter(Boolean))].join("\n");
   const ids = [...new Set([...(input.attachmentIds ?? []), ...(t.inputAttachmentIds ?? []), ...(t.resumeAttachmentIds ?? [])])];
+  const restored = t.projectId && t.workspaceEpoch ? (await rt.snapshot(KuloProjectsDoc, ctx))?.projects[t.projectId]?.workspaceRestored : undefined;
   const text = JSON.stringify({
+    workspace: restored?.workspaceEpoch === t.workspaceEpoch ? restored : undefined,
     title: t.title, goal: t.goal, scope: t.scope, acceptance: t.acceptance, assignment: t.assignment,
     context: t.contextSummary, board: extra?.boardContext, review: extra?.reviewContext,
     followUp: followUp || undefined,
@@ -125,61 +129,69 @@ export async function runMemberExecution(deps: Deps, expected: Ticket, input: Wo
       return undefined;
     }, ctx);
     if (!prepare && !admitted) return;
-    if (prepare) {
-      if (expected.workspaceStaging?.mode === "staged") {
-        if (!expected.projectId || expected.readOnly || !deps.prepareBuiltInStagedWorkspace || !deps.inspectBuiltInStagedDiff) {
-          throw new Error("隔离副本不可用，未改为直接写入。");
+    const frozen = (await rt.snapshot(S.KuloStateDoc, ctx))?.ticketExecutionModes?.[id];
+    const seal = await beginMemberCheckpoint(deps.envManager, expected, requestId, frozen?.runEpoch === runEpoch ? frozen.mode : undefined);
+    let idle = false;
+    try {
+      if (prepare) {
+        if (expected.workspaceStaging?.mode === "staged") {
+          if (!expected.projectId || expected.readOnly || !deps.prepareBuiltInStagedWorkspace || !deps.inspectBuiltInStagedDiff) {
+            throw new Error("隔离副本不可用，未改为直接写入。");
+          }
+          const prep = await deps.prepareBuiltInStagedWorkspace(expected, ctx);
+          let prepared = false;
+          await rt.commit(async tx => {
+            const t = await current(tx);
+            if (!t) return ABORTED;
+            t.workspaceStaging = compact({ mode: "staged" as const, stagedCwd: prep.stagedCwd, warnings: prep.warnings?.length ? prep.warnings : undefined });
+            t.updatedAt = rt.now();
+            if (!await authorized(tx, t)) return block(t, rt.now(), denied);
+            prepared = true;
+            return undefined;
+          }, ctx);
+          if (!prepared) return;
         }
-        const prep = await deps.prepareBuiltInStagedWorkspace(expected, ctx);
-        let prepared = false;
+        const active = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[id];
+        if (!active || active.status !== "running" || !matchesWorkerRelayRun(active, expected)) {
+          await rt.commit(async () => ABORTED, ctx);
+          return;
+        }
+        const agent = deps.resolveMemberAgent(member.assistant);
+        if (!agent.model || (member.assistant.defaultProvider && agent.model.provider !== member.assistant.defaultProvider)) {
+          throw new Error("无法使用本次工作指定的模型连接。");
+        }
+        const extensions = deps.memberExtensions();
+        const content = await inputContent(deps, active, input, rt, ctx);
         await rt.commit(async tx => {
           const t = await current(tx);
           if (!t) return ABORTED;
-          t.workspaceStaging = compact({ mode: "staged" as const, stagedCwd: prep.stagedCwd, warnings: prep.warnings?.length ? prep.warnings : undefined });
-          t.updatedAt = rt.now();
           if (!await authorized(tx, t)) return block(t, rt.now(), denied);
-          prepared = true;
+          if (!await tx.submissionByRequest(cid, requestId)) {
+            const frozen = (await tx.doc(S.KuloStateDoc)).ticketExecutionModes?.[id];
+            const names = memberToolNames(t, frozen?.runEpoch === runEpoch && frozen.mode === "sandboxed");
+            const output = input.promptOverride || t.resumePrompt ? undefined : await initialMemberDelivery(tx, t);
+            if (output === "diff") names.delete("kulo_publish_asset");
+            const tools = extensions.flatMap(e => e.tools ?? []).filter(tool => names.has(tool.name));
+            if (tools.length !== names.size) throw new Error("成员执行所需工具未完整加载。");
+            await configure(tx, cid, {
+              ...agent, extensions, tools, modelTools: tools, instructions: instructions(t, output),
+              cwd: t.projectId ? S.getEffectiveWorkspaceDir(t) : t.scratchDir, maxTurns: WORKER_MAX_TURNS,
+            });
+            await worker.admit(tx, { type: "input", content, requestId, whenBusy: "reject" });
+            reconcileConsumedResumeState(t, active.resumePrompt, active.resumeAttachmentIds ?? []);
+            if (!t.resumePrompt && !t.resumeAttachmentIds?.length) delete t.wakePending;
+          }
+          admitted = true;
           return undefined;
         }, ctx);
-        if (!prepared) return;
       }
-      const active = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[id];
-      if (!active || active.status !== "running" || !matchesWorkerRelayRun(active, expected)) {
-        await rt.commit(async () => ABORTED, ctx);
-        return;
-      }
-      const agent = deps.resolveMemberAgent(member.assistant);
-      if (!agent.model || (member.assistant.defaultProvider && agent.model.provider !== member.assistant.defaultProvider)) {
-        throw new Error("无法使用本次工作指定的模型连接。");
-      }
-      const extensions = deps.memberExtensions();
-      const content = await inputContent(deps, active, input, rt, ctx);
-      await rt.commit(async tx => {
-        const t = await current(tx);
-        if (!t) return ABORTED;
-        if (!await authorized(tx, t)) return block(t, rt.now(), denied);
-        if (!await tx.submissionByRequest(cid, requestId)) {
-          const frozen = (await tx.doc(S.KuloStateDoc)).ticketExecutionModes?.[id];
-          const names = memberToolNames(t, frozen?.runEpoch === runEpoch && frozen.mode === "sandboxed");
-          const output = input.promptOverride || t.resumePrompt ? undefined : await initialMemberDelivery(tx, t);
-          if (output === "diff") names.delete("kulo_publish_asset");
-          const tools = extensions.flatMap(e => e.tools ?? []).filter(tool => names.has(tool.name));
-          if (tools.length !== names.size) throw new Error("成员执行所需工具未完整加载。");
-          await configure(tx, cid, {
-            ...agent, extensions, tools, modelTools: tools, instructions: instructions(t, output),
-            cwd: t.projectId ? S.getEffectiveWorkspaceDir(t) : t.scratchDir, maxTurns: WORKER_MAX_TURNS,
-          });
-          await worker.admit(tx, { type: "input", content, requestId, whenBusy: "reject" });
-          reconcileConsumedResumeState(t, active.resumePrompt, active.resumeAttachmentIds ?? []);
-          if (!t.resumePrompt && !t.resumeAttachmentIds?.length) delete t.wakePending;
-        }
-        admitted = true;
-        return undefined;
-      }, ctx);
-    }
-    if (!admitted) return;
+      if (!admitted) return;
 
-    await worker.waitForIdle(ctx);
+      await worker.waitForIdle(ctx);
+      idle = true;
+    } finally {
+      if (seal && (idle || !admitted)) await seal();
+    }
     await rt.commit(async tx => {
       const t = await current(tx);
       if (!t) return ABORTED;

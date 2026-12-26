@@ -490,7 +490,7 @@ export class EnvManager {
     this.#openPi(id);
     const p = this.#onlinePeer(id, `Project device '${id}' is offline`);
     return this.#s.rpc.project.send(p.ws, "hub.project_request", { request }, {
-      envId: id, meta: undefined, timeoutMs: request.action.startsWith("staged_") ? 60_000 : 15_000,
+      envId: id, meta: undefined, timeoutMs: request.action.startsWith("checkpoint_") ? 180_000 : request.action.startsWith("staged_") ? 60_000 : 15_000,
       timeoutError: "Project device did not confirm the operation in time",
     });
   }
@@ -594,7 +594,7 @@ export class EnvManager {
   async #project<T extends ProjectResultValue>(id: string, req: Exclude<P.ProjectEnvRequest, { action: "revoke" | "cleanup" }>, ok: (r: ProjectResultValue) => boolean, label: string): Promise<T> {
     this.#assertPiEnv(id);
     if (this.isLocalEnv(id)) {
-      if (this.#l) return executeLocalProjectAction(this.#l, req, this.#s.localEnvId) as T;
+      if (this.#l) return await executeLocalProjectAction(this.#l, req, this.#s.localEnvId) as T;
       if (req.action === "staged_discard") return { discarded: false } as unknown as T;
       throw new Error(req.action.startsWith("staged_") ? "Local staged workspace service is not enabled" : "Local project environment is not enabled");
     }
@@ -602,13 +602,17 @@ export class EnvManager {
     if (!ok(res)) throw new Error(`Project device returned an invalid ${label}`);
     return res as T;
   }
+  workspaceCheckpoint(id: string, req: P.WorkspaceCheckpointRequest): Promise<P.WorkspaceCheckpointResult> {
+    return this.#project(id, req, r => "workspaceEpoch" in r && r.directoryId === req.directoryId && r.grantRevision === req.grantRevision, "checkpoint result");
+  }
   listProjectDirectories(id: string, directory?: string): Promise<P.ProjectDirectoryListing> {
     return this.#project(id, { action: "list", ...(directory ? { path: directory } : {}) }, (r) => "entries" in r && r.deviceId === id && Array.isArray(r.entries), "directory list");
   }
   async authorizeProjectDirectory(id: string, input: AuthorizeDirectoryInput): Promise<P.ProjectDirectoryGrant> {
     const grant = await this.#project<P.ProjectDirectoryGrant>(
       id, { action: "authorize", ...input },
-      (r) => "directoryId" in r && r.projectId === input.projectId && Boolean(r.workspaceDir) && Number.isSafeInteger(r.revision),
+      (r) => "projectId" in r && r.projectId === input.projectId && typeof r.directoryId === "string" && !!r.directoryId
+        && Boolean(r.workspaceDir) && Number.isSafeInteger(r.revision),
       "directory grant",
     );
     this.#s.revokedProjects.delete(JSON.stringify([id, input.projectId]));

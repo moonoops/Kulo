@@ -61,11 +61,13 @@ function stamp(
     ? Object.values(projects?.projects ?? {}).filter(p => p.grantRevision !== 1 || p.deletedAt != null || p.requiresAuthorization
       || p.dataPolicy || projects?.needsAuthorization[p.id] || projects?.bindings[p.id] || projects?.cleanup[p.deviceId + ":" + p.id])
       .map(p => p.id).sort() : [];
-  const grants = [topic?.projectId ?? ticket?.projectId, ...(scope?.directories ?? []).map(g => g.projectId), ...changed].map(id => {
+  const bound = [topic?.projectId ?? ticket?.projectId, ...(scope?.directories ?? []).map(g => g.projectId)];
+  const grants = [...bound, ...changed].map((id, i) => {
     const project = id && projects?.projects[id];
     return project ? [project.id, project.deviceId, project.directoryId, project.workspaceDir, project.grantRevision,
       project.deletedAt, project.dataPolicy, !!project.requiresAuthorization, !!projects?.needsAuthorization[project.id],
-      !!projects?.bindings[project.id], !!projects?.cleanup[project.deviceId + ":" + project.id]] : id;
+      !!projects?.bindings[project.id], !!projects?.cleanup[project.deviceId + ":" + project.id],
+      ...(i < bound.length && project.workspaceEpoch ? [project.workspaceEpoch] : [])] : id;
   });
   // Disabling a queued peer cancels its own turn, not the active speaker's grant.
   const speaker = scope?.kind === "direct" ? scope.members[0] : state?.workspaceReplies?.[cid]?.author.id;

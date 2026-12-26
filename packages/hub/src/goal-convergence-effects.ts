@@ -28,12 +28,15 @@ export type WaveStepAttemptOutcome = "in_flight" | "accepted" | "rework" | "fail
 
 export interface WaveStepAttemptRecord { attemptNumber: number; generation: number; reservationId: string; activeSource: string; dispatchPhase?: DispatchPhase; reservedAt: number; settledAt?: number; outcome: WaveStepAttemptOutcome }
 export interface InFlightWaveStep {
+  workspaceProjectId?: string; workspaceEpoch?: number;
   reservationId: string; reservedGeneration: number; reservedAuthEpoch: string; reservedBreakerEpoch?: number;
   reservedPlanRevision?: number; activeSource: string; attemptNumber: number; externalEffectKey?: string;
   expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;
   dispatchPhase?: DispatchPhase; effectVerified?: boolean; reservedAt: number;
 }
 export interface GoalWaveStep {
+  workspaceProjectId?: string; workspaceEpoch?: number;
+  invalidatedReceipts?: Array<{ projectId: string; workspaceEpoch: number; receipt: VerificationReceipt; evidenceIds?: string[]; assetIds?: string[] }>;
   id: string; title: string; required: boolean; primarySource: string; authorizedFallbackSources: string[]; activeSource: string; triedSources: string[];
   ticketId?: string; ticketRunEpoch?: number; evidenceIds?: string[]; assetIds?: string[]; acceptanceText?: string; requiredCriteriaIds: string[];
   externalEffectKey?: string; expectedEffectKind?: string; expectedCanonicalTarget?: string; expectedOperationDigest?: string;

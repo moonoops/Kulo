@@ -3,11 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   mainBrainPostureForKind, MAIN_BRAIN_SUPPORTED_KINDS as CHAT_KINDS,
-  type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
+  type ExecutionTrustMode, type ExternalAgentKind, type ExternalAgentRequest, type MainBrainPosture,
 } from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
 import { ensurePrivateDir, isWithinCanonicalDir as within } from "./platform-fs.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
+import { beginShadowWriter } from "./shadow-checkpoints.js";
 import { connectClaude } from "./external-agent-claude.js";
 import { getAcpFlavor } from "./external-agent-acp.js";
 import { connectAcp, connectCodex, connectPi, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
@@ -234,21 +235,26 @@ export interface PreparedMainBrainLaunch {
 type MainBrainWorkspace = Partial<Pick<Extract<ExternalAgentRequest, { operation: "run" }>,
   "cwd" | "projectId" | "directoryId" | "grantRevision" | "workspaceMode" | "readOnly">>;
 
+function mainBrainProjectGrant(req: MainBrainWorkspace, registry?: ProjectDirectoryRegistry) {
+  const { projectId, directoryId, grantRevision, cwd } = req;
+  if (!registry || !projectId || !directoryId || !grantRevision || !cwd || cwd === "/") {
+    throw new Error("Incomplete main-brain project directory grant");
+  }
+  const grant = registry.validate(projectId, cwd, grantRevision);
+  if (grant.directoryId !== directoryId || grant.workspaceDir !== canon(cwd)) throw new Error("Project directory grant changed");
+  return grant;
+}
+
 /** Only an unbound request may use the legacy "/" sentinel for home. */
 export function resolveMainBrainWorkspace(
   req: MainBrainWorkspace, posture: MainBrainPosture, registry?: ProjectDirectoryRegistry, home = os.homedir(),
 ): string | undefined {
   const { projectId, directoryId, grantRevision, cwd } = req;
   if (projectId !== undefined || directoryId !== undefined || grantRevision !== undefined) {
-    if (!registry || !projectId || !directoryId || !grantRevision || !cwd || cwd === "/") {
-      throw new Error("Incomplete main-brain project directory grant");
-    }
     if (posture !== "federated_os" || req.readOnly || (req.workspaceMode && req.workspaceMode !== "direct")) {
       throw new Error("Main-brain project access requires a direct federated workspace");
     }
-    const grant = registry.validate(projectId, cwd, grantRevision);
-    if (grant.directoryId !== directoryId || grant.workspaceDir !== canon(cwd)) throw new Error("Project directory grant changed");
-    return grant.workspaceDir;
+    return mainBrainProjectGrant(req, registry).workspaceDir;
   }
   if (posture !== "federated_os") return undefined;
   if (!cwd || cwd === "/") return home;
@@ -258,6 +264,19 @@ export function resolveMainBrainWorkspace(
   const actual = canon(cwd);
   registry?.assertNoOtherProject(actual);
   return actual;
+}
+
+// Called only for admitted runs. The shared external process owner seals after cleanup.
+export async function beginMainBrainShadowWriter(
+  projects: ProjectDirectoryRegistry, req: Extract<ExternalAgentRequest, { operation: "run" }>, trustMode: ExecutionTrustMode,
+) {
+  const mb = req.mainBrain;
+  if (!mb || trustMode !== "trusted" || !req.projectId || req.readOnly ||
+      (req.workspaceMode && req.workspaceMode !== "direct") || resolveMainBrainPosture(req.binding.kind, mb.posture) !== "federated_os") return;
+  const grant = mainBrainProjectGrant(req, projects);
+  return beginShadowWriter(projects, grant, {
+    requestId: req.requestId, workspaceEpoch: req.workspaceEpoch ?? 0, conversationId: mb.conversationId, runEpoch: req.runEpoch,
+  });
 }
 
 export function prepareMainBrainAcpLaunchConfig(o: MainBrainWorkspace & {
@@ -476,7 +495,8 @@ export async function launchMainBrainAcpTurn(
     extraArgs: prep.extraArgs,
     warmEnv: prep.warmEnv,
     warmPosture: prep.posture,
-    warmIsolationKey: prep.warmIsolationKey,
+    warmIsolationKey: req.workspaceEpoch
+      ? sha256(JSON.stringify([prep.warmIsolationKey, mb.conversationId, req.workspaceEpoch])) : prep.warmIsolationKey,
     // A pooled process outlives its grant, even when the next cwd string matches.
     warmPool: !req.projectId && kind !== "codex" && kind !== "claude-code" && kind !== "pi" && !getAcpFlavor(kind)?.disableWarmPoolWithMcp && warmPool && mb.warmSession !== false ? warmPool : undefined,
     systemPromptMetaAppend: kind === "antigravity" ? (usesThreePlane ? staticBody : combinedAppend) : undefined,

@@ -9,7 +9,7 @@ import { compact } from "./core/validation.js";
 import {
   assertAuthorizedSource, assertWavePrerequisitesCompleted, BACKUP_RESTORE_PAUSE_REASON, buildHubWaveEvidenceVerifier,
   bumpEpochInMemory, clearPendingDispatchInHighwater, computePersistedRecoveryCount, ensureGoalConvergenceState, evaluateStepAcceptance, evaluateWaveBarrier,
-  GoalConvergenceDoc, hasPendingGoalExternalEffectInDoc, hasReconcileRequiredGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx,
+  GoalConvergenceDoc, goalStepWorkspace, goalWorkspaceVersion, hasPendingGoalExternalEffectInDoc, hasReconcileRequiredGoalExternalEffectInDoc, inspectLiveGoalAndSourceAuthInTx,
   isLedgerOwnedByStep, isLiveGoalAuthValidInTx, isPlanBackupFrozen, isTicketBoundToAnotherStepInPlan, isTicketCompatibleWithStepSource,
   locateWaveAndStep, markAttemptHistoryOutcome, MAX_STEP_AUTO_RETRIES, measureRealGoalProgress, mkStepAttachment,
   NO_PROGRESS_CIRCUIT_BREAKER_THRESHOLD, parseContinuityTicketRef, recordPendingDispatchInHighwater, runWithLedgerVerificationBarrier,
@@ -27,13 +27,57 @@ import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-d
 import { KuloStateDoc } from "./state.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import type { KuloUploadStore } from "./uploads.js";
-import { appendGoalCheckpointInDoc, assertGoalAuthorityCurrent, canAgentFollowOrControlTicketInDocs, cleanContinuityRefs, cloneContinuity as clone, continuityUid, ensureWorkContinuityState, MAX_CHECKPOINT_SUMMARY_CHARS, redactContinuitySummary, reqContinuityText, validateGoalCheckpoint, WorkContinuityDoc, type GoalRecord } from "./work-continuity-doc.js";
+import { appendGoalCheckpointInDoc, assertGoalAuthorityCurrent, bumpContinuityMutationEpochInDoc, canAgentFollowOrControlTicketInDocs, cleanContinuityRefs, cloneContinuity as clone, continuityUid, ensureWorkContinuityState, MAX_CHECKPOINT_SUMMARY_CHARS, redactContinuitySummary, reqContinuityText, validateGoalCheckpoint, WorkContinuityDoc, type GoalRecord } from "./work-continuity-doc.js";
 import { WorkHandoffDoc } from "./work-handoff.js";
 import { assertAuthorizationCapableSource, computeDeliverableRevision, detectUntrustedDelegationInjection, evaluateWorkVerification, formatBoundEvidenceRef, isReservedBuiltinCriterionId, sanitizeUntrustedDeliverableText, verifyCustomCriterionEvidence, type RequiredVerificationCriterionInput, type VerificationContentSourceKind } from "./work-verification.js";
 
 export * from "./goal-convergence-effects.js";
 export * from "./goal-convergence-helpers.js";
 export * from "./goal-convergence-reconcile.js";
+
+/** Commit with the project epoch so no observer can see old acceptance on a new tree. */
+export async function invalidateWorkspaceGoals(tx: Tx, projectId: string, workspaceEpoch: number) {
+  const [{ doc, continuityDoc }, state] = await Promise.all([loadConvergenceDocsInTx(tx), tx.doc(KuloStateDoc)]);
+  const now = Date.now();
+  for (const plan of Object.values(doc.plans)) {
+    const goal = continuityDoc.goals[plan.goalId];
+    if (!goal || goal.status === "cancelled" || plan.status === "cancelled") continue;
+    const reopened = new Set<string>(), frozen = isPlanBackupFrozen(doc, plan, undefined, goal);
+    for (const wave of plan.waves) {
+      for (const step of wave.waveSteps) {
+        if (step.status !== "accepted" || (step.workspaceEpoch ?? 0) >= workspaceEpoch) continue;
+        if ((step.workspaceProjectId ?? goalStepWorkspace(state, goal, step).projectId) !== projectId) continue;
+        if (step.latestReceipt) {
+          step.invalidatedReceipts ??= [];
+          step.invalidatedReceipts.push(clone(compact({
+            projectId, workspaceEpoch: step.workspaceEpoch ?? 0, receipt: step.latestReceipt, evidenceIds: step.evidenceIds, assetIds: step.assetIds,
+          })));
+        }
+        delete step.latestReceipt;
+        // The production runner otherwise re-reads the same static assets as proof for the new tree.
+        delete step.evidenceIds;
+        delete step.assetIds;
+        delete step.deliverableRevision;
+        delete step.assetId;
+        delete step.checkpointSummary;
+        step.verifiedEvidenceRefs = [];
+        step.status = frozen || step.externalEffectKey ? "paused" : "rework_pending";
+        step.lastError = "工作区已回退，需重新核验代码。";
+        const prefix = `${wave.id}:${step.id}:`;
+        plan.progressSnapshot.passedRequiredCriteria = plan.progressSnapshot.passedRequiredCriteria.filter((key) => !key.startsWith(prefix));
+        reopened.add(wave.id);
+      }
+      if (wave.dependsOn.some((id) => reopened.has(id))) reopened.add(wave.id);
+      if (reopened.has(wave.id) && (wave.status === "completed" || wave.status === "running")) wave.status = "pending";
+    }
+    if (!reopened.size) continue;
+    plan.currentWaveIndex = plan.waves.findIndex((wave) => wave.status !== "completed");
+    if (plan.status === "completed") plan.status = frozen ? "paused" : "active";
+    if (goal.status === "completed") goal.status = frozen ? "paused" : "active";
+    plan.updatedAt = goal.updatedAt = now;
+    goal.revision++; continuityDoc.revision++; bumpContinuityMutationEpochInDoc(continuityDoc); bumpEpochInMemory(doc);
+  }
+}
 
 class PreRunnerDispatchAbortError extends Error {
   readonly isPreRunnerAbort = true;
@@ -236,7 +280,10 @@ export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStep
   if (step.reworkCount + persistedRecoveries > MAX_STEP_AUTO_RETRIES) throw new KuloHttpError(409, "retry_budget_exhausted", "单委派链自动返工与恢复共享预算已耗尽，禁止跨层连乘重试。");
   step.recoveryCount = persistedRecoveries;
   const attemptNumber = step.attemptCount + 1;
+  const { version, stale } = await goalWorkspaceVersion(tx, goal, step);
+  if (stale) throw new KuloHttpError(409, "stale_workspace_evidence", "工单对应的工作区已回退，请重新执行验证。");
   const reservation: InFlightWaveStep = compact({
+    ...version,
     reservationId: continuityUid("rsv"), reservedGeneration: goal.generation, reservedAuthEpoch: goal.authEpoch,
     reservedBreakerEpoch: plan.breakerEpoch ?? 0, reservedPlanRevision: plan.planRevision,
     activeSource: step.activeSource, attemptNumber, externalEffectKey: extKey,
@@ -275,7 +322,7 @@ export async function reserveGoalWaveStepInTx(tx: Tx, input: ReserveGoalWaveStep
 export async function markWaveStepDispatchStartedInTx(
   tx: Tx, input: { goalId: string; waveId: string; stepId: string; reservationId: string; activeSource?: string; now?: number },
 ): Promise<void> {
-  const { doc } = await loadConvergenceDocsInTx(tx), now = input.now ?? Date.now();
+  const { doc, continuityDoc } = await loadConvergenceDocsInTx(tx), now = input.now ?? Date.now();
   const plan = doc.plans[input.goalId];
   if (!plan) throw new KuloHttpError(404, "wave_plan_not_found", "目标波次计划不存在。");
   const { step } = locateWaveAndStep(plan, input.waveId, input.stepId), stepKey = `${input.waveId}:${input.stepId}`;
@@ -283,6 +330,8 @@ export async function markWaveStepDispatchStartedInTx(
   if (!step.inFlight || step.inFlight.reservationId !== input.reservationId || (perStepRes && perStepRes.reservationId !== input.reservationId)) {
     throw new KuloHttpError(409, "stale_step_reservation", "步骤预留凭据不存在或已失效。");
   }
+  const goal = continuityDoc.goals[input.goalId];
+  if (!goal || (await goalWorkspaceVersion(tx, goal, step)).stale) throw new KuloHttpError(409, "stale_workspace_evidence", "工作区已回退，步骤预留已失效。");
   const extKey = step.inFlight.externalEffectKey;
   if (extKey) {
     const led = doc.externalEffects[extKey];
@@ -494,7 +543,8 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     plan.updatedAt = now; bumpEpochInMemory(doc);
     return { outcome: "rework_scheduled", madeProgress: false, waveCompleted: false, goalCompleted: false, goal: clone(goal), plan: clone(plan) };
   }
-  if (goal.status === "cancelled" || goal.generation !== inFlight.reservedGeneration || goal.authEpoch !== inFlight.reservedAuthEpoch
+  const { version, stale } = await goalWorkspaceVersion(tx, goal, step);
+  if (stale || goal.status === "cancelled" || goal.generation !== inFlight.reservedGeneration || goal.authEpoch !== inFlight.reservedAuthEpoch
       || (inFlight.reservedPlanRevision !== undefined && plan.planRevision !== inFlight.reservedPlanRevision)) {
     if (extKey) updateExtLedger(input.executed.effectVerified === true ? "applied" : (input.executed.effectAttempted === false ? "not_applied" : "reconcile_required"));
     markAttemptHistoryOutcome(step, inFlight.reservationId, "stale_generation", now);
@@ -539,7 +589,7 @@ export async function settleGoalWaveStepInTx(tx: Tx, input: SettleGoalWaveStepIn
     if (idx >= 0) receipt.criteria[idx] = patched; else receipt.criteria.push(patched);
     receipt.verdict = "blocked"; receipt.summary = gap;
   }
-  step.latestReceipt = receipt;
+  Object.assign(step, version, { latestReceipt: receipt });
   if (pendingEffects.length > 0) {
     inFlight.effectVerified = false; updateExtLedger("reconcile_required", pendingEffects.join(", "));
     return settleBreaker("reconcile_required", "unknown_external_effect", `未知外部写入结果待对账（${pendingEffects.join(", ")}）`, "reconcile_required", false, receipt);
