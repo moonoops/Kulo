@@ -23,7 +23,11 @@ export interface NativeContentEnvelope { version: 1; provider: string; api: "ant
 export type NativeContentMessage = AssistantMessage & { kuloNativeContent?: NativeContentEnvelope };
 export interface NativeOpaqueField { owner: Record<string, unknown>; field: string; path: Array<string | number> }
 export interface NativeReplay { context: Context; restore: (payload: Record<string, unknown>) => Record<string, unknown>; active: boolean; release: () => void }
-export interface NativeSearchMessage extends AssistantMessage { kuloSearchSources?: P.WebSource[]; kuloSearchSuggestions?: string[]; kuloNativeContent?: NativeContentEnvelope }
+export interface NativeSearchMessage extends AssistantMessage {
+  kuloSearchSources?: P.WebSource[]; kuloSearchSuggestions?: string[]; kuloNativeContent?: NativeContentEnvelope;
+  /** pause_turn usage sums multiple requests. Keep for billing, never use as a context anchor. */
+  kuloAggregatedUsage?: true;
+}
 interface NativeToolsModelsOptions { getNativeTools: (provider: string, modelId: string) => P.ModelNativeTools | undefined; fetch?: typeof fetch }
 type StreamOpts = (ModelsSimpleStreamOptions | ModelsApiStreamOptions<Api>) & { disableNativeTools?: boolean };
 interface ReplayAnchor { end: string; envelope: NativeContentEnvelope; visible: unknown[] }
@@ -366,12 +370,12 @@ const failureMessage = (model: Model<Api>, error: unknown): AssistantMessage => 
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 });
 
-function mergeAssistant(previous: AssistantMessage | undefined, current: AssistantMessage): AssistantMessage {
+function mergeAssistant(previous: AssistantMessage | undefined, current: AssistantMessage): NativeSearchMessage {
   if (!previous) return current;
   const usage = { ...current.usage, cost: { ...current.usage.cost } };
   for (const k of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) usage[k] += previous.usage[k];
   for (const k of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) usage.cost[k] += previous.usage.cost[k];
-  return { ...current, content: [...previous.content, ...current.content], usage, timestamp: previous.timestamp };
+  return { ...current, content: [...previous.content, ...current.content], usage, timestamp: previous.timestamp, kuloAggregatedUsage: true };
 }
 
 const nativePartial = (msg: AssistantMessage): AssistantMessage => ({

@@ -130,7 +130,7 @@ export function workspaceProjectAllowed(t: P.TopicSummary | undefined, project?:
 // Chat participants can use their own history and the topic's explicit projects.
 // New or deferred tools must opt in rather than inheriting the owner's surface.
 const scopedTools = new Set([
-  "web_search", "web_fetch", "kulo_history_search", "kulo_history_read", "kulo_expression",
+  "web_search", "web_fetch", "kulo_tool_output_read", "kulo_history_search", "kulo_history_read", "kulo_expression",
   "kulo_ui_show", "kulo_ui_update", "kulo_ui_diagram", "kulo_inspect_asset",
   "kulo_web", "kulo_present", "kulo_memory", "kulo_publish_asset",
 ]);

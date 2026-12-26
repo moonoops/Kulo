@@ -7,14 +7,14 @@ export const REPORT_DELIVERABLE_OVERFLOW_CHARS = 8_000;
 export const REPORT_DELIVERABLE_PREVIEW_CHARS = 2_000;
 export const SUBAGENT_INLINE_MAX_CHARS = 8_000;
 export const INSPECT_RESULT_MAX_UTF8_BYTES = 8_192;
-export const ORCHESTRATOR_TOOL_OVERFLOW_ALLOWLIST = new Set<string>(["read", "bash", "web_fetch"]);
+export const ORCHESTRATOR_TOOL_OVERFLOW_ALLOWLIST = new Set<string>(["read", "bash", "powershell", "web_fetch"]);
 export const ORCHESTRATOR_TOOL_OVERFLOW_THRESHOLD_CHARS = 24_000;
 export const ORCHESTRATOR_TOOL_OVERFLOW_HEAD_CHARS = 8_000;
 export const ORCHESTRATOR_TOOL_OVERFLOW_TAIL_CHARS = 6_000;
 export const ORCHESTRATOR_TOOL_OVERFLOW_MAX_BYTES = 44 * 1024;
 export const ORCHESTRATOR_TOOL_OVERFLOW_MAX_LINES = 1_600;
 export const TOOL_OVERFLOW_MARKER_PREFIX = "[KULO_TOOL_OVERFLOW ";
-export const TOOL_OVERFLOW_MARKER_RE = /\[KULO_TOOL_OVERFLOW\s+asset_id="([^"]+)"/i;
+export const TOOL_OVERFLOW_MARKER_RE = /\[KULO_TOOL_OVERFLOW\s+(?:archive_id|asset_id)="([^"]+)"/i;
 
 const SUMMARY_MAX = 4_000;
 const QUESTION_MAX = 2_000;

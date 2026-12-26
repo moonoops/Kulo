@@ -5,10 +5,11 @@ import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-s
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
   AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
-  type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
+  type Agent, type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
 } from "@earendil-works/pi-durable";
 import { extractRawUserQuery, isRealUserEntry } from "./builtin-memory-entries.js";
 import { projectScope } from "./chat-project-scope.js";
+import { containsSummary } from "./compaction-redaction.js";
 import { asRecord } from "./core/validation.js";
 import { CONTEXT_AUTHORITY_CHANGED as changed, authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, type ContextAuthorityStamp } from "./native-memory-scope.js";
 import { consumePrivateAttachNextInTx, publicationContext, type PrivateAttachConsumeToken } from "./proactive-delivery.js";
@@ -31,6 +32,11 @@ export type PrefixLease = {
   systemHash: string;
   toolsHash: string;
   projectionVersion: number;
+  // Pre-serialization proof and independent provider-body proof. Neither stores messages.
+  projection?: { systemHash: string; toolsHash: string; messageDigests: string[] };
+  configuration?: string;
+  retention?: "short" | "long" | "none";
+  unsafeWire?: boolean;
   messageDigests: string[];
   lastSuccessfulAt: number;
 };
@@ -41,6 +47,7 @@ type Receipt = { answered?: boolean; task: number; input: number; attach: Privat
 type State = {
   epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
   signed?: { count: number; digest: string };
+  summaries?: { first: number; digest: string; epoch: string }[];
   turns: Record<string, FrozenTurn>; lease?: PrefixLease; receipt?: Receipt;
 };
 export const TurnContextDoc = defineDoc<State & JsonObject>({
@@ -165,7 +172,7 @@ function project(messages: readonly Message[], positions: Map<number, number>, s
 
 type Permit = {
   cid: ConversationId; epoch: string; stamp: ContextAuthorityStamp; head: number; route: string;
-  prefix?: State["signed"];
+  prefix?: State["signed"]; configuration: string;
   validate?: (tx: Tx) => Promise<boolean>;
 };
 type Attempt = { original: readonly Message[]; permit?: Permit };
@@ -179,7 +186,7 @@ function retire(doc: State) {
   delete doc.receipt;
 }
 
-function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
+export function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
   const body = asRecord(payload), head = getCurrentSystemMessage(request.messages);
   const messages = body?.input ?? body?.messages ?? body?.contents;
   const history = Array.isArray(messages) ? messages : request.messages.filter(m => m.role !== "system");
@@ -189,7 +196,43 @@ function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: u
   };
 }
 
+// A provider replacement (including re-login) or process restart invalidates
+// the sharing proof. Never fingerprint a key or other credential material.
+const providerInstances = new WeakMap<object, string>();
+export function prefixConfiguration(agent: Agent, models: Models, model?: Model<Api>) {
+  const provider = model && models.getProvider(model.provider);
+  if (provider && !providerInstances.has(provider)) providerInstances.set(provider, randomUUID());
+  return digest([provider ? providerInstances.get(provider) : randomUUID(),
+    agent.model, model?.api, model?.baseUrl, model?.thinkingLevelMap, agent.thinkingLevel,
+    agent.tools.map(t => [t.name, t.description, t.parameters]), agent.instructions]);
+}
+
+export function unsafePrefixBody(payload: unknown) {
+  const body = asRecord(payload);
+  return !body || !Array.isArray(body.input ?? body.messages) ||
+    Boolean(body.previous_response_id || body.conversation || body.container || body.thread_id ||
+      (Array.isArray(body.tools) && body.tools.some(t => asRecord(t)?.type !== "function")));
+}
+
+export function leasedProjection(state: Readonly<State>, view: ContextView, cut: number, messages: readonly Message[],
+  configuration: string, model: Model<Api>, sessionId: string, now: number) {
+  const lease = state.lease;
+  if (!lease?.projection || lease.projectionVersion !== 2 || !state.baseline || !lease.retention || lease.retention === "none"
+    || lease.unsafeWire !== false || lease.configuration !== configuration || state.epoch !== lease.authorityEpoch
+    || lease.headEntryId !== Number(view.head?.id ?? 0) || now - lease.lastSuccessfulAt >= (state.ttl ?? 0)
+    || lease.routeFingerprint !== digest([state.route, sessionId, lease.retention, model.api, model.provider, model.id])) return;
+  const system: SystemMessage = JSON.parse(state.baseline);
+  if (system.sections?.kulo_private_note || system.sections?.kulo_staged_decision) return;
+  const positions = locate({ ...view, entries: view.entries.slice(0, cut), contributions: view.contributions.slice(0, cut) }, messages);
+  const projected = project(messages, positions, system, state, -1, [], false);
+  const proof = fingerprint({ messages: projected });
+  if (!proof.messageDigests.length || proof.systemHash !== lease.projection.systemHash || proof.toolsHash !== lease.projection.toolsHash
+    || proof.messageDigests.some((d, i) => lease.projection!.messageDigests[i] !== d)) return;
+  return { messages: projected, lease, sessionId };
+}
+
 export function createTurnContext(source: Source) {
+  const baselines = new WeakMap<AbortSignal, () => Promise<void>>();
   const preparing = new WeakSet<object>();
   const queries = new WeakMap<object, string>();
   const attempts = new WeakMap<AbortSignal, Attempt>();
@@ -295,7 +338,7 @@ export function createTurnContext(source: Source) {
       if (pubs) pairs.push(["publications", pubs]);
       freeze(state, input, pairs);
     }
-    const permit: Permit = { cid, epoch: auth, stamp, head, route };
+    const permit: Permit = { cid, epoch: auth, stamp, head, route, configuration: prefixConfiguration(agent, api.models, model) };
     const transient: string[] = [];
     const receipt = source.receipt(+cid, st);
     if (natural && receipt) transient.push(source.redact(receipt));
@@ -331,7 +374,7 @@ export function createTurnContext(source: Source) {
       if (!state.signed) delete doc.signed;
       if (!state.lease) delete doc.lease;
       if (!state.receipt) delete doc.receipt;
-      const { turns: _turns, ...fields } = state;
+      const { turns: _turns, summaries: _proofs, ...fields } = state;
       Object.assign(doc, fields);
       return true;
     }, ctx);
@@ -407,22 +450,27 @@ export function createTurnContext(source: Source) {
   function models(target: Models): Models {
     const streamSimple: Models["streamSimple"] = (model, request, options) => {
       const attempt = options?.signal && attempts.get(options.signal);
-      if (!attempt && !getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) {
+      const baseline = options?.signal && baselines.get(options.signal);
+      const checkBaseline = baseline && containsSummary(request.messages) ? baseline : undefined;
+      if (!attempt && !checkBaseline && !getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) {
         return target.streamSimple(model, request, options);
       }
       const out = new AssistantMessageEventStream();
       void (async () => {
         const p = attempt?.permit;
-        if (!p) throw new Error(changed);
-        await validate(p);
+        if (attempt && !p || !p && getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) throw new Error(changed);
+        if (checkBaseline) await checkBaseline();
+        if (p) await validate(p);
         options?.signal?.throwIfAborted();
-        let hashes: ReturnType<typeof fingerprint> | undefined;
+        let hashes: ReturnType<typeof fingerprint> | undefined, unsafeWire = false;
         const incoming = target.streamSimple(model, request, {
           ...options,
-          onPayload: async (body, chosen) => {
-            const payload = (await options?.onPayload?.(body, chosen)) ?? body;
+          onPayload: async (originalBody, chosen) => {
+            const payload = (await options?.onPayload?.(originalBody, chosen)) ?? originalBody;
             hashes = fingerprint(request, payload);
-            await validate(p);
+            unsafeWire ||= unsafePrefixBody(payload);
+            if (checkBaseline) await checkBaseline();
+            if (p) await validate(p);
             options?.signal?.throwIfAborted();
             return payload;
           },
@@ -430,7 +478,8 @@ export function createTurnContext(source: Source) {
         for await (const event of incoming) {
           if (event.type === "done" && event.reason !== "deferred") {
             options?.signal?.throwIfAborted();
-            await validate(p, doc => {
+            if (checkBaseline) await checkBaseline();
+            if (p) await validate(p, doc => {
               if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
               if (p.prefix && signedEnd([event.message]) >= 0) doc.signed = p.prefix;
               const retention = options?.cacheRetention
@@ -439,7 +488,8 @@ export function createTurnContext(source: Source) {
               doc.lease = {
                 headEntryId: p.head, authorityEpoch: p.epoch, clearEpoch: p.stamp.clearTargetEpoch,
                 routeFingerprint: digest([p.route, options?.sessionId, retention, model.api, model.provider, model.id]),
-                ...(hashes ?? fingerprint(request)), projectionVersion: 1, lastSuccessfulAt: Date.now(),
+                ...(hashes ?? fingerprint(request)), projection: fingerprint(request), configuration: p.configuration,
+                retention, unsafeWire: unsafeWire || !hashes, projectionVersion: 2, lastSuccessfulAt: Date.now(),
               };
             });
           }
@@ -469,6 +519,6 @@ export function createTurnContext(source: Source) {
   }
   return {
     preparingTurn: (input: object) => preparing.has(input), query: (input: object) => queries.get(input),
-    partition, marker, begin, finish, dispatch, models,
+    partition, marker, begin, finish, dispatch, models, baselines,
   };
 }

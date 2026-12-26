@@ -6,13 +6,13 @@ import type { Context } from "@earendil-works/chord/context";
 import { applyImmutable } from "@earendil-works/chord/delta";
 import {
   CompactionTask, defineExtension, GenerationTask, hook, ToolTask,
-  AssistantEntry, UserEntry, type AnyTask, type DocumentId, type HookApi, type JsonObject, type Storage, type StorageWrite,
+  AssistantEntry, UserEntry, type AnyTask, type CompactionHooks, type DocumentId, type HookApi, type JsonObject, type Storage, type StorageWrite,
 } from "@earendil-works/pi-durable";
 import {
   inspectSensitiveText, isVerifiedImageBinaryPayload, isVerifiedImageContainerValue, isVisionImageMime,
   mayContainDeviceInvitation, redactDeviceInvitationText,
 } from "@kulo/protocol";
-import { createRedactedBeforeCompact, type CompactionDecision, type CompactionHookInput } from "./compaction-redaction.js";
+import { containsSummary, createRedactedBeforeCompact, type CompactionDecision, type CompactionHookInput } from "./compaction-redaction.js";
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
 import { SerialQueue } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
@@ -404,6 +404,8 @@ export function createCredentialRedactionExtension(
     getRedactionRevision?: () => number;
     onCompactionDeclined?: (conversationId: number, reasonCode: "unredacted_in_memory_secret") => void;
     redactedCompactionTask?: AnyTask;
+    beforeCompact?: CompactionHooks["beforeCompact"];
+    guardBaseline?: (api: HookApi, ctx: Context) => void;
     summarizeRedacted?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<CompactionDecision>;
   } = {},
 ) {
@@ -434,7 +436,10 @@ export function createCredentialRedactionExtension(
     ...(options.redactedCompactionTask ? { tasks: [options.redactedCompactionTask] } : {}),
     hooks: [
       hook(GenerationTask, {
-        beforeRequest: (req) => ({ messages: redactRequestMessages(req.messages) }),
+        beforeRequest: (req, api, ctx) => {
+          if (containsSummary(req.messages)) options.guardBaseline?.(api, ctx);
+          return { messages: redactRequestMessages(req.messages) };
+        },
         beforeProviderRequest: (req) => ({ payload: redactCredentialData(req.payload, redact, { nativeContent: "wire", isKnownSecret: options.isKnownSecret }) }),
       }),
       hook(ToolTask, {
@@ -442,7 +447,7 @@ export function createCredentialRedactionExtension(
         afterTool: (_call, res) => redactCredentialData(res, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
       }),
       hook(CompactionTask, {
-        beforeCompact: createRedactedBeforeCompact({
+        beforeCompact: options.beforeCompact ?? createRedactedBeforeCompact({
           redact, sanitizeMessages: redactMessages, summarizeRedacted: options.summarizeRedacted, onCompactionDeclined: options.onCompactionDeclined,
         }),
       }),

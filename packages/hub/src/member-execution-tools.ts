@@ -10,7 +10,7 @@ import { optStr, reqStr, strEnum, textToolResult, toolErrorResult, toolObj } fro
 import { asRecord, compact } from "./core/validation.js";
 import { checkedExecutionPath, executionFileInfo } from "./execution-files.js";
 import type { KuloProjects } from "./projects.js";
-import { spillOversizedReport } from "./report-overflow.js";
+import { containsToolOverflowMarker, spillOversizedReport } from "./report-overflow.js";
 import { isWorkerRelayOriginCurrent } from "./scheduler-relay.js";
 import { readEnvDirPages } from "./skill-runtime.js";
 import * as S from "./state.js";
@@ -124,6 +124,7 @@ export function memberToolNames(t: Ticket, sandboxed: boolean) {
     if (t.projectId) allowed.add("read");
     return allowed;
   }
+  allowed.add("kulo_tool_output_read");
   if (t.memberExecution?.sourceEntryId && !t.parentTicketId && !t.schedule) allowed.add("kulo_service");
   if (t.projectId || t.scratchDir) allowed.add("read");
   if (t.scratchDir || (t.projectId && !t.readOnly)) {
@@ -253,12 +254,13 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         description: "Stage a generated file from this task for review. pending_review is not a delivery receipt.",
         parameters: toolObj({ path: reqStr("Path of an output file."), name: optStr(), mime_type: optStr(), caption: optStr() }),
       } : {}),
-      replay: name === "read" || name === "kulo_publish_asset" ? "safe" : "unsafe",
+      replay: name === "read" || name === "kulo_tool_output_read" || name === "kulo_publish_asset" ? "safe" : "unsafe",
       execute: async (args, api, ctx) => {
         let required: string | undefined;
         try {
           const t = await check(api, ctx, name);
           await assertTicketProjectAuthorized(opts.projects(), opts.envManager, t, ctx);
+          if (name === "kulo_tool_output_read") return await tool.execute(args, api, ctx);
           const a = asRecord(args) ?? {};
           const platform = opts.envManager.getEnvDescriptor(t.envId)?.platform;
           if (name === "read") required = requiredFile(t, a.path, platform);
@@ -274,7 +276,9 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
             const timeout = typeof a.timeout === "number" ? Math.min(a.timeout, 300) : 120;
             await check(api, ctx, name);
             const result = await tool.execute({ ...a, timeout }, api, ctx);
-            if (!result.isError && !/[;&|<>$\n]/.test(a.command)) {
+            if (!result.isError && !asRecord(result.structuredOutput)?.truncated
+              && !result.output?.some(p => p.type === "text" && containsToolOverflowMarker(p.text))
+              && !/[;&|<>$\n]/.test(a.command)) {
               const [bin, ...files] = splitShellArgs(a.command) ?? [];
               if (bin && /^(?:\/(?:usr\/)?bin\/)?(?:cat|head|tail)$/.test(bin)) {
                 for (const file of files) {
@@ -394,6 +398,6 @@ export function createMemberExecutionExtension(opts: MemberExecutionOptions) {
         }
       },
     })],
-    wraps: ["read", "write", "edit", "bash", "kulo_publish_asset"].map(wrap),
+    wraps: ["read", "write", "edit", "bash", "kulo_tool_output_read", "kulo_publish_asset"].map(wrap),
   });
 }

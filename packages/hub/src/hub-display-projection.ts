@@ -584,7 +584,9 @@ export class HubMessageProjection {
           for (const p of m.content) if (p.type === "toolCall") ret.add(p.name);
         } else if (m.role === "toolResult") {
           ret.add(m.toolName);
-          if (m.content.some((p) => p.type === "text" && containsToolOverflowMarker(p.text))) ret.add("kulo_inspect_asset");
+          for (const p of m.content) if (p.type === "text" && containsToolOverflowMarker(p.text)) {
+            ret.add(p.text.includes("[KULO_TOOL_OVERFLOW archive_id=") ? "kulo_tool_output_read" : "kulo_inspect_asset");
+          }
         }
       }
     }

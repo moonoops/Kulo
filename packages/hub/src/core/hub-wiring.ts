@@ -199,6 +199,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   cm.setOnPersist(() => {
     dirty("files");
     mcpApps.reconcileConnections();
+    ext.revalidateArchives(harness);
   });
   cm.localVault?.setOnChange(() => dirty("vault"));
   em.setAndroidNotificationClassifier((req, sig) => androidNotifications.classify(req, sig));
@@ -473,7 +474,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       superagent.maybeScheduleQuietTending(tid);
       bm.history.schedule(Number(cid));
       if (lv.author || lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
-      void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
+      void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(logErr("[KuloCompaction:idle]"));
       mediaDelivery?.onConversationIdle(cid);
     },
     isMainBrainBusy: (cid) => mainBrain?.runner.isBusy(cid) ?? false,
@@ -601,6 +602,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const ticketReconciler: TicketReconciler = new TicketReconciler({
     ...core,
     ports: {
+      discardOutput: id => externalRuntime.discardOutput(id),
       rescheduleStopped: (id, epoch) => ongoingTasks.rescheduleStopped(id, epoch),
       ...sharedTicketPorts, connectionsBridge, notifyInlineWaiters: (tid) => inlineWaiters.notify(tid),
       ensureTopicWatchedByConversation: (cid, ctx) => topics.ensureTopicWatchedByConversation(cid, ctx),
@@ -648,6 +650,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   em.setExternalAgentToolHandler(externalRuntime.createToolHandler());
   const mainBrain: ReturnType<typeof createMainBrainWiring> = createMainBrainWiring({
+    archive: { stateDir: config.stateDir, nodeId: em.localEnvId, mcpAuthority: () => cm.mcpAuthority(),
+      redact: text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }) },
     service: (conversationId, sourceEntryId, args) => _rt.specialists.requests.call({ conversationId, sourceEntryId }, args),
     evolve: (cid, source, input) => _rt.specialists.evolver.propose(cid, source, input),
     ...core, uiCards, getSettings: live, getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir), ambientModel,

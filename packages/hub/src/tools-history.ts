@@ -4,8 +4,23 @@ import type { AuthorizedHistory } from "./authorized-history.js";
 import { historyDeliveryGuard } from "./authorized-history-delivery.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { KuloHttpError } from "./core/errors.js";
-import { defineJsonTool as tool, optEnum, optNum, optStr, reqStr, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool as tool, optEnum, optInt, optNum, optStr, reqStr, toolObj } from "./core/tool-helpers.js";
+import { activeArchiveTurn, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
+import { toolOutputArchive } from "./tool-output-archive.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
+
+export const toolOutputReadTool = (o: ArchiveRuntime) => tool({
+  name: "kulo_tool_output_read", replay: "safe",
+  description: "Read cached output in this conversation by archive_id or tool_call_id. Inclusive lines from 1, default 200 lines / 16 KiB, max 64 KiB. Never reruns a command.",
+  parameters: toolObj({
+    archive_id: optStr(), tool_call_id: optStr(), start_line: optInt(), end_line: optInt(), max_bytes: optInt(),
+  }),
+  execute: async (args, api, ctx) => {
+    const turn = await activeArchiveTurn(o, api, ctx);
+    ctx.abortSignal?.throwIfAborted();
+    return turn ? toolOutputArchive(o.stateDir).read(turn.scope, args, turn.turnKey) : { status: "revoked" };
+  },
+});
 
 export const createHistoryToolsExtension = (get: () => KuloConversationHistory, authorized?: () => AuthorizedHistory) => defineExtension({
   name: "kulo-history",

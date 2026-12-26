@@ -251,8 +251,8 @@ function isValidRecord(r: StoredUploadRecord, id: string): boolean {
   );
 }
 
-type CleanupOptions = { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number; expiredConversationIds?: ReadonlySet<number> };
-type CleanupModes = { draftsBefore?: number; incompleteBefore?: number; overflow?: { now: number; maxAgeMs?: number; expiredConvs?: ReadonlySet<number> } };
+type CleanupOptions = { now?: number; incompleteBefore?: number; draftsBefore?: number };
+type CleanupModes = { draftsBefore?: number; incompleteBefore?: number; legacyToolOutputs?: boolean };
 type UploadMetaIn = {
   name?: string; mimeType?: string; ownerId?: string; idempotencyKey?: string; sourceProjectId?: string;
   internalOnly?: boolean; internalKind?: "tool-overflow"; checkReuse?: (record: StoredUploadRecord) => void;
@@ -547,7 +547,7 @@ export class KuloUploadStore {
 
   #cleanupEntry(name: string, m: CleanupModes): { paths: string[]; id?: string } | null {
     if (name.endsWith(".meta.json")) {
-      if (m.draftsBefore === undefined && !m.overflow) return null;
+      if (m.draftsBefore === undefined && !m.legacyToolOutputs) return null;
       const id = name.slice(0, -10);
       let loaded: LoadedUpload | null = null;
       try {
@@ -556,13 +556,10 @@ export class KuloUploadStore {
       if (!loaded) return null;
       const r = loaded.record;
       const draft = m.draftsBefore !== undefined && r.ownerId !== undefined && !r.referenceScopes?.length && !this.#scopes[id]?.length && r.createdAt < m.draftsBefore;
-      const ov = m.overflow;
-      const cids = ov?.expiredConvs?.size ? (r.referenceScopes ?? []).map((s) => /^conversation:(\d+)$/.exec(s)?.[1]).filter(Boolean).map(Number) : [];
-      // The transcript may contain only the marker. Keep its sole full copy
-      // unless the caller supplied a retention window or retired every owner.
-      const overflow = Boolean(ov && r.internalOnly && r.internalKind === "tool-overflow" &&
-        ((ov.maxAgeMs !== undefined && ov.maxAgeMs > 0 && r.createdAt < ov.now - ov.maxAgeMs) ||
-          (cids.length > 0 && cids.every((c) => ov.expiredConvs!.has(c)))));
+      // Retire plaintext tool spill files at boot, even when an old transcript
+      // still references them. Internal ticket reports do not carry this kind.
+      const overflow = m.legacyToolOutputs && r.internalOnly && r.internalKind === "tool-overflow"
+        && r.fileName.startsWith(`${id}-`);
       return draft || overflow ? { paths: [loaded.filePath, path.join(this.dir, name)], id } : null;
     }
     if (m.incompleteBefore === undefined) return null;
@@ -576,7 +573,7 @@ export class KuloUploadStore {
     const now = o.now ?? Date.now();
     return {
       incompleteBefore: o.incompleteBefore ?? now - DAY_MS, draftsBefore: o.draftsBefore ?? now - 7 * DAY_MS,
-      overflow: { now, maxAgeMs: o.overflowMaxAgeMs, expiredConvs: o.expiredConversationIds },
+      legacyToolOutputs: true,
     };
   }
   #scanSync(m: CleanupModes): number {
@@ -596,9 +593,6 @@ export class KuloUploadStore {
   }
   cleanupDrafts(before = Date.now() - 7 * DAY_MS): number { return this.#scanSync({ draftsBefore: before }); }
   cleanupIncompleteUploads(before = Date.now() - DAY_MS): number { return this.#scanSync({ incompleteBefore: before }); }
-  cleanupToolOverflows(o: { maxAgeMs?: number; expiredConversationIds?: ReadonlySet<number>; now?: number } = {}): number {
-    return this.#scanSync({ overflow: { now: o.now ?? Date.now(), maxAgeMs: o.maxAgeMs, expiredConvs: o.expiredConversationIds } });
-  }
   cleanupAll(options: CleanupOptions = {}): number { return this.#scanSync(this.#thresholds(options)); }
   async cleanupAllAsync(options: CleanupOptions = {}): Promise<number> {
     const dirStat = await FSP.lstat(this.dir).catch((e: NodeJS.ErrnoException) => (e?.code === "ENOENT" ? null : Promise.reject(e)));

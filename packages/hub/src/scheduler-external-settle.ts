@@ -496,6 +496,7 @@ export async function startExternalWorkerRun(
   const launched = { ...t, externalExecution: { ...ext, runId } };
   try {
     if ((await readActiveRun(rt, ctx, deps, launched)).status !== "running") return;
+    if (!recalled && enabledMcpTools?.includes("kulo_tool_output_read")) await deps.outputBoundary?.(launched, "begin");
     const res = await reqExt(deps, launched, runReq, ctx);
     const run = assertExternalRunMatch(res, runId, t, input.runEpoch, "客户端未返回匹配的任务执行标识。", true);
     await checkExecutionModel(rt, ctx, deps, launched);
@@ -517,6 +518,7 @@ export async function startExternalWorkerRun(
       return runPhase({ phase: "external_wait" });
     });
   } catch (err) {
+    await deps.outputBoundary?.(launched, "discard");
     if (err instanceof WorkerModelError) return stopForModel(rt, ctx, deps, launched, err);
     const rawMsg = err instanceof Error ? err.message : String(err);
     const msg = deps.redact?.(rawMsg) ?? "客户端接收状态待核对。";
@@ -719,6 +721,8 @@ export async function pollExternalWorkerRun(
       return settleTerminalRun(live, run, input.runEpoch, adaptedCandidate, backfilledExplicitReady, redact, rt.now(), remote)
         ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
     });
+    if (TERMINAL_EXT.has(run.state)) await deps.outputBoundary?.(activeT,
+      run.state === "completed" && !ctx.abortSignal?.aborted ? "complete" : "discard");
     if (run.clarifications?.length || ext.pendingClarifications?.length) {
       await deps.syncWorkerInputs?.(activeT, run).catch(() => console.warn("[Kulo] 无法在原话题显示待回答问题。"));
     }

@@ -1999,7 +1999,7 @@ describe("Native compaction, legacy task retirement & main-session notifications
       provider: "context-test", models: [{ id: "model", contextWindow: 2048, maxTokens: 512 }],
       respond: (req) => { reqs.push(structuredClone(req)); return sumReply(req); },
     });
-    const ctrl = createContextCompactionController({ getHarness: () => harness, getReserveTokens: () => 512 });
+    const ctrl = createContextCompactionController({ getHarness: () => harness });
     const reg = createRegistry();
     reg.install(ctrl.extension);
     harness = await Harness.open(await openNodeSqliteStorage(dbPath), {

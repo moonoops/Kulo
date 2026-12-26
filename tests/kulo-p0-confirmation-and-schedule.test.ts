@@ -557,12 +557,13 @@ describe("P0-A B2 Confirmation Full-Text & Strict Connector Binding", () => {
 });
 
 describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Contract", () => {
-  it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 11-tool MCP budget", async () => {
-    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(10);
+  it("3. internalizes 5 narrow plan_* actions into root kulo_schedule with confirmation cards, rejects wakes/relays/numeric plan_version/cross-member control, and keeps 12-tool MCP budget", async () => {
+    expect(MAIN_BRAIN_TOOL_SURFACE_VERSION).toBe(11);
     const singleDeviceTools = MAIN_BRAIN_MCP_TOOLS.filter((t) => !["kulo_android", "kulo_web"].includes(t.name));
     const rootNames = externalChatTools(singleDeviceTools.map((t) => t.name), false, false);
     const rootMinimal = singleDeviceTools.filter((t) => rootNames.includes(t.name));
-    expect(rootMinimal).toHaveLength(11);
+    expect(rootMinimal).toHaveLength(12);
+    expect(rootNames).toContain("kulo_tool_output_read");
     expect(rootNames).not.toContain("kulo_service");
     expect(rootNames).toContain("kulo_schedule");
     expect(JSON.stringify(rootMinimal).length).toBeLessThanOrEqual(15_900);
@@ -947,7 +948,7 @@ describe("P0-A Decision 1-A Schedule Internalization, Owl Collapse & B6 Soul Con
     expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).toContain("不装懂");
     expect(KULO_IDENTITY_TEMPLATES_ZH["identity-agreement.md"]).not.toContain("不不懂装懂");
     expect(KULO_IDENTITY_TEMPLATES["identity-agreement.md"]).toContain("Deliver verified results, not process narration");
-    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(15);
+    expect(MAIN_BRAIN_MCP_TOOL_NAMES).toHaveLength(16);
     // Ensure kulo_messages MCP schema stayed 0-char bloated (no full-body / UI fields leaked into MCP schema)
     const msgTool = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === "kulo_messages")!;
     expect(JSON.stringify(msgTool)).not.toContain("fullBody");

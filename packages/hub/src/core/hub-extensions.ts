@@ -1,16 +1,16 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import { defineExtension, section, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Storage } from "@earendil-works/pi-durable";
+import { defineExtension, section, type ConversationId, type EntryRecord, type Extension, type Harness, type JsonObject, type Storage } from "@earendil-works/pi-durable";
 import { FileError } from "@earendil-works/pi-durable/env";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { createCodingTools, createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
-import type { EnvManager } from "@kulo/env";
+import { createReadTool, type ImageProcessor } from "@earendil-works/pi-durable/tools";
+import { createKuloCodingTools, type EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { createTopicHandoverExtension } from "../topic-api-handover.js";
 import { voiceFactContext } from "../voice-facts.js";
 import { createAssetPublisher } from "../asset-publication.js";
 import { chatRoutingData } from "../chat-submissions.js";
-import { createRedactedCompactionController } from "../compaction-redaction.js";
+import { createCompactionPolicy } from "../compaction-policy.js";
 import { DEFAULT_COMPACTION_CONFIG, DEFAULT_CONTEXT_WINDOW, type KuloHubConfig, type KuloHubConfigOverrides, type KuloModelConfig } from "../config.js";
 import type { LocalConnectionVault } from "../connection-vault.js";
 import type { KuloConnections } from "../connections.js";
@@ -60,7 +60,7 @@ import {
 import type { ConnectionToolController } from "../tools-connections.js";
 import { createContentToolsExtension } from "../tools-content.js";
 import { DeviceJoinStaging, createDeviceToolsExtension } from "../tools-devices.js";
-import { createHistoryToolsExtension } from "../tools-history.js";
+import { createHistoryToolsExtension, toolOutputReadTool } from "../tools-history.js";
 import type { HostActionController } from "../tools-host-action.js";
 import { createMediaToolsExtension } from "../tools-media-export.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../tools-router.js";
@@ -270,9 +270,12 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   };
 
   const deviceJoinStaging = new DeviceJoinStaging();
-  const toolOverflowExt = createOrchestratorToolOverflowExtension({ uploads, redact, isKnownSecret });
+  const archive = { stateDir: config.stateDir, nodeId: em.localEnvId, mcpAuthority: () => cm.mcpAuthority() };
+  const overflow = createOrchestratorToolOverflowExtension({ ...archive, redact, isKnownSecret,
+    redactArchive: text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }) });
+  const toolOverflowExt = defineExtension({ ...overflow, tools: [toolOutputReadTool(archive)] });
   const runHealth = createRunHealthController({ getHarness: () => gh()?.harness });
-  const codingToolsExt = createCodingTools({ images });
+  const codingToolsExt = createKuloCodingTools({ images });
   const routerReadExt = defineExtension({ name: "kulo-router-read", tools: [createReadTool({ images })] });
   const orchestratorGuardExt = createOrchestratorCodingGuardExtension({
     getHarness: () => h().harness,
@@ -351,7 +354,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const workerTicketTask = createWorkerTicketTask({
     services: { envManager: em, uploads, settings: ss, redact }, recoveryTask: failureRecoveryTask,
     resolveMemberAgent: assistant => h()._resolveOrchestratorAgent(assistant),
-    memberExtensions: () => [redactionExt, memberExecutionExt, servicesExt, codingToolsExt, contentExt, runHealth.extension, workHandoffExt],
+    memberExtensions: () => [redactionExt, toolOverflowExt, contextCompaction.extension, memberExecutionExt, servicesExt, codingToolsExt, contentExt, runHealth.extension, workHandoffExt],
     prepareBuiltInStagedWorkspace: (tk, ctx) => hr().stagedApply.prepareBuiltInStagedWorkspace(tk, ctx),
     inspectBuiltInStagedDiff: tk => hr().stagedApply.inspectBuiltInStagedDiffSummary(tk),
     discardBuiltInStagedWorkspace: async tk => {
@@ -371,6 +374,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     materializeExternalAttachments: (tk, ids, ctx) => gh()?._rt.externalRuntime.materializeAttachments(tk, ids, ctx) ?? Promise.resolve([]),
     recallExternalMemory: (tk, ctx) => memoryLifecycleExt.recallTicketMemory(tk, ctx),
     retainExternalMemory: (tk, rep, ctx) => memoryLifecycleExt.retainExternalTicketReport(tk, rep, ctx),
+    outputBoundary: (tk, phase) => hr().externalRuntime.outputBoundary(tk, phase),
     consumeExternalPendingReports: (tk, reps, ctx) => gh()?._rt.externalRuntime.consumePendingReports(tk, reps, ctx) ?? Promise.resolve([]),
     hasTicketConnections: (tk) => Boolean(tk.connectionIds?.length),
     isExternalMemoryEnabled: () => bm().getExternalMemoryMode() !== "none",
@@ -652,9 +656,16 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   });
   const toolSearchExt = createToolSearchExtension();
   const settingsTierExt = createSettingsTierExtension();
+  const policy = createCompactionPolicy({
+    getHarness: () => h().harness, redact, isKnownSecret, mcpAuthority: archive.mcpAuthority,
+    getReserveTokens: () => ss.getCompactionConfig().reserveTokens, baselines: turns.baselines,
+    admit: (input, api, ctx) => hr().contextGuard.admitCompaction(input, api, ctx),
+    audit: input => h().ambientModel.completeDedicatedBackgroundJson(input),
+    onDeclined: cid => gh()?._rt.contextGuard.recordCompactionDeclined(cid, "unredacted_in_memory_secret"),
+  });
   const contextCompaction = createContextCompactionController({
     getHarness: () => h().harness,
-    getReserveTokens: () => ss.getCompactionConfig().reserveTokens, redact, isKnownSecret,
+    getContextGuard: () => gh()?._rt.contextGuard, authorizeBaseline: policy.authorizeBaseline,
     onCompactionBaseline: async (cid, firstKept, ctx) => {
       const host = gh();
       if (!host) return;
@@ -662,14 +673,9 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
       void memoryRuntime.onCompactionCommitted(cid, firstKept, BG).catch(() => {});
     },
   });
-  const redactedCompaction = createRedactedCompactionController({
-    getHarness: () => gh()?.harness, redact, getReserveTokens: () => ss.getCompactionConfig().reserveTokens,
-    tryCustomCompaction: (safeInput, api, ctx) => contextCompaction.tryCompact(safeInput, api, ctx),
-  });
   const redactionExt = createCredentialRedactionExtension(redact, {
-    isKnownSecret, getRedactionRevision: () => cm.redactionRevision,
-    redactedCompactionTask: redactedCompaction.task, summarizeRedacted: redactedCompaction.summarize,
-    onCompactionDeclined: (cid, reason) => gh()?._rt.contextGuard.recordCompactionDeclined(cid, reason),
+    isKnownSecret, getRedactionRevision: () => cm.redactionRevision, guardBaseline: policy.guardBaseline,
+    redactedCompactionTask: policy.task, beforeCompact: policy.beforeCompact,
   });
   const mediaScope = createNativeMediaScopeExtension(), handover = createTopicHandoverExtension(redact);
   const nativeMediaScopeExt = defineExtension({ ...mediaScope, hooks: [turns.finish, ...mediaScope.hooks ?? []] });
@@ -712,5 +718,10 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
     contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt,
     orchestratorParts, settingsParts, allExtensions, turns,
+    revalidateArchives(harness: Harness) {
+      overflow.revalidate(harness);
+      gh()?._rt?.externalRuntime?.revalidateOutputs();
+      gh()?._rt?.mainBrain?.runner.revalidateOutputs();
+    },
   };
 }

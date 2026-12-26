@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, Models, ModelThinkingLevel, Usage } from "@earendil-works/pi-ai";
-import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
+import { createHash, randomUUID } from "node:crypto";
 import {
   UsageDoc, defineTask, type CompactionHooks, type ConversationId, type EntryRecord,
   type Harness, type HookApi, type JsonObject, type TaskId, type Tx,
@@ -17,7 +17,7 @@ const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. 
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
 
-const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it.
+export const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it.
 
 Use this EXACT format:
 
@@ -52,6 +52,10 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
 export type CompactionHookInput = Parameters<CompactionHooks["beforeCompact"]>[0];
 export type CompactionDecision = { readonly kind: "summary"; readonly summary: string } | { readonly kind: "decline" };
+
+export const containsSummary = (messages: readonly Message[]) => messages.some(m => m.role === "user" &&
+  (typeof m.content === "string" ? m.content.includes("<summary>") :
+    m.content.some(b => b.type === "text" && b.text.includes("<summary>"))));
 
 const contentText = (content: string | readonly { type: string; text?: string }[]): string =>
   typeof content === "string" ? content : content.flatMap((b) => (b.type === "text" && typeof b.text === "string" ? [b.text] : [])).join("\n");
@@ -142,11 +146,12 @@ export function createRedactedBeforeCompact(options: RedactedBeforeCompactOption
   };
 }
 
-const buildCompactionUserPrompt = (messages: readonly Message[], instructions?: string): string =>
+export const buildCompactionUserPrompt = (messages: readonly Message[], instructions?: string): string =>
   `<conversation>\n${serializeCompactionMessages(messages)}\n</conversation>\n\n${SUMMARIZATION_PROMPT}\n\nAdditional focus: ${instructions?.trim() || DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS}`;
 
 /** Wraps `models` so every built-in compaction summarization prompt includes default focus and passes through `redact`. */
-export function withKuloCompactionModels(models: Models, redact?: (text: string) => string): Models {
+const authorizedRequests = new WeakSet<object>();
+export function withKuloCompactionModels(models: Models, redact?: (text: string) => string, strict = false): Models {
   return new Proxy(models, {
     get(target, property, receiver) {
       if (property === "completeSimple") {
@@ -155,6 +160,9 @@ export function withKuloCompactionModels(models: Models, redact?: (text: string)
           if (context.messages.length === 2 && sys?.role === "system" && typeof sys.content === "string"
             && sys.content.startsWith(SUMMARIZATION_SYSTEM_PREFIX) && user?.role === "user"
             && Array.isArray(user.content) && user.content.length === 1 && user.content[0]?.type === "text") {
+            // Durable catches hook failures. Its default summarizer has no
+            // authority or privacy proof, even when recovering an old task.
+            if (strict && !authorizedRequests.has(context)) throw new Error("Unapproved compaction request");
             const rawText = user.content[0].text;
             const withFocus = rawText.includes("Additional focus:") ? rawText : `${rawText}\n\nAdditional focus: ${DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS}`;
             const safeText = redact ? redact(withFocus) : withFocus;
@@ -170,11 +178,11 @@ export function withKuloCompactionModels(models: Models, redact?: (text: string)
   });
 }
 
-interface RedactedSummaryTaskInput { model: { provider: string; modelId: string }; promptText: string; maxTokens: number; thinkingLevel?: ModelThinkingLevel }
-type RedactedSummaryCheckpoint = { phase: "summarize"; attempt: number } | { phase: "retry"; attempt: number; until: number };
-interface RedactedSummaryTaskResult { summary: string }
+export interface RedactedSummaryTaskInput { binding: string; epoch: string; model: { provider: string; modelId: string }; promptText: string; maxTokens: number; thinkingLevel?: ModelThinkingLevel }
+type RedactedSummaryCheckpoint = { phase: "summarize"; attempt: number } | { phase: "retry"; attempt: number };
+export interface RedactedSummaryTaskResult { summary: string; binding: string }
 
-async function recordSummaryUsage(tx: Tx, conversationId: ConversationId, key: string, usage: Usage): Promise<void> {
+export async function recordSummaryUsage(tx: Tx, conversationId: ConversationId, key: string, usage: Usage): Promise<void> {
   const doc = await tx.doc(UsageDoc, conversationId), total = Object.hasOwn(doc.models, key) ? doc.models[key] : undefined;
   if (!total) { doc.models[key] = cloneJson(usage); return; }
   for (const f of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) total[f] += usage[f];
@@ -182,56 +190,69 @@ async function recordSummaryUsage(tx: Tx, conversationId: ConversationId, key: s
   for (const f of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) total.cost[f] += usage.cost[f];
 }
 
-const extractSummaryText = (msg: AssistantMessage): string | undefined =>
+export const extractSummaryText = (msg: AssistantMessage): string | undefined =>
   msg.stopReason !== "stop" || msg.content.some((c) => c.type === "toolCall")
     ? undefined : msg.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n").trim() || undefined;
 const summarizeFailureReason = (msg: AssistantMessage): string =>
   msg.stopReason === "error" || msg.stopReason === "aborted" ? `Summarization failed: ${msg.errorMessage ?? msg.stopReason}`
     : msg.stopReason === "length" ? "Summarization hit the token limit; the summary is incomplete"
-    : msg.content.some((c) => c.type === "toolCall") ? "Summarization attempted to call a tool" : "Summarization produced no text";
+    : msg.stopReason === "toolUse" || msg.content.some((c) => c.type === "toolCall") ? "Summarization attempted to call a tool" : "Summarization produced no text";
 
 export interface RedactedCompactionControllerOptions {
   getHarness: () => Harness | undefined; redact: (text: string) => string;
   getReserveTokens?: (conversationId: ConversationId) => number;
-  tryCustomCompaction?: (input: CompactionHookInput, api: HookApi, context: Context) => Promise<CompactionDecision | undefined>;
+  authority: (cid: ConversationId, context: Context) => Promise<string>;
 }
 
 /** Durable silent summarizer used when `pi-durable`'s in-memory session cache still holds unredacted messages. */
 export function createRedactedCompactionController(options: RedactedCompactionControllerOptions) {
+  const binding = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const redactedSummaryTask = defineTask<
     RedactedSummaryTaskInput & JsonObject, RedactedSummaryCheckpoint & JsonObject, RedactedSummaryTaskResult & JsonObject
   >({
     name: "kulo.redacted-compaction-summary", version: 1,
     initial: () => ({ phase: "summarize", attempt: 1 }) as RedactedSummaryCheckpoint & JsonObject,
     phases: {
-      retry: async (task, runtime, context) => {
-        const pt = task.state.checkpoint;
-        if (pt.phase !== "retry") return;
-        if (pt.until > runtime.now()) return runtime.sleepUntil(pt.until, pt, context);
-        await runtime.commit(() => ({ status: "running", checkpoint: { phase: "summarize", attempt: pt.attempt + 1 } as RedactedSummaryCheckpoint & JsonObject }), context);
+      // Never resume a pre-Wave-3 retry without an authority binding.
+      retry: async (_task, runtime, context) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
       },
       summarize: async (task, runtime, context) => {
-        const { input } = task, pt = task.state.checkpoint, model = runtime.models.getModel(input.model.provider, input.model.modelId);
-        if (!model) {
-          await runtime.commit(() => ({ status: "terminal", outcome: { status: "failed", error: { message: `Model ${input.model.provider}/${input.model.modelId} is not available` } } }), context);
+        const { input } = task, model = runtime.models.getModel(input.model.provider, input.model.modelId);
+        const valid = async () => !!input.epoch && input.epoch === await options.authority(runtime.conversationId, context);
+        // Sending is not atomic with recording the answer. A recovered task
+        // may return an already completed result, never re-send a spent slot.
+        const dispatch = randomUUID();
+        if (!model || !await valid() || task.state.checkpoint.attempt !== 1 ||
+            await runtime.memo("kulo.summary.sent", dispatch, context) !== dispatch) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
           return;
         }
-        const now = runtime.now(), safePrompt = options.redact(input.promptText), { deferred: _d, ...forwarded } = runtime.settings.stream;
-        const message = await runtime.models.completeSimple(
-          model,
-          { messages: [{ role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now }, { role: "user", content: [{ type: "text", text: safePrompt }], timestamp: now }] },
-          compact({ ...forwarded, cacheRetention: "none" as const, maxTokens: input.maxTokens, signal: runtime.signal, telemetry: context.telemetry, reasoning: input.thinkingLevel && input.thinkingLevel !== "off" ? input.thinkingLevel : undefined }),
-        );
+        const now = runtime.now(), safePrompt = options.redact(input.promptText);
+        const request = { messages: [
+          { role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now },
+          { role: "user", content: [{ type: "text", text: safePrompt }], timestamp: now },
+        ] as Message[] };
+        authorizedRequests.add(request);
+        const check = async () => {
+          runtime.signal.throwIfAborted();
+          if (!await valid()) throw new Error("Compaction authority changed");
+        };
+        const stream = compact({
+          disableNativeTools: true, cacheRetention: "none" as const, maxTokens: input.maxTokens, maxRetries: 0,
+          signal: runtime.signal, telemetry: context.telemetry, onPayload: check,
+          reasoning: input.thinkingLevel && input.thinkingLevel !== "off" ? input.thinkingLevel : undefined,
+        });
+        const message = await runtime.models.completeSimple(model, request, stream);
+        if (!await valid()) {
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+          return;
+        }
         runtime.signal.throwIfAborted();
         const rawSummary = extractSummaryText(message), safeSummary = rawSummary ? options.redact(rawSummary).trim() : undefined;
-        const retry = !safeSummary && message.stopReason === "error" && isRetryableAssistantError(message) && runtime.settings.retry.enabled && pt.attempt <= runtime.settings.retry.maxRetries;
         await runtime.commit(async (tx) => {
           await recordSummaryUsage(tx, runtime.conversationId, `${message.provider}/${message.model}`, message.usage);
-          if (safeSummary) return { status: "terminal", outcome: { status: "completed", result: { summary: safeSummary } } };
-          if (retry) {
-            const until = runtime.now() + retryDelayMs(runtime.settings.retry, pt.attempt);
-            return { status: "sleeping", until, checkpoint: { phase: "retry", attempt: pt.attempt, until } as RedactedSummaryCheckpoint & JsonObject };
-          }
+          if (safeSummary) return { status: "terminal", outcome: { status: "completed", result: { summary: safeSummary, binding: input.binding } } };
           return { status: "terminal", outcome: { status: "failed", error: { message: options.redact(summarizeFailureReason(message)) } } };
         }, context);
       },
@@ -239,11 +260,7 @@ export function createRedactedCompactionController(options: RedactedCompactionCo
     abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
   });
 
-  async function summarizeRedacted(safeInput: CompactionHookInput, api: HookApi, context: Context): Promise<CompactionDecision> {
-    if (options.tryCustomCompaction) {
-      const custom = await options.tryCustomCompaction(safeInput, api, context);
-      if (custom) return custom.kind === "summary" ? { kind: "summary", summary: options.redact(custom.summary) } : custom;
-    }
+  async function summarizeRedacted(safeInput: CompactionHookInput, api: HookApi, context: Context, epoch: string, slot: number): Promise<CompactionDecision> {
     const harness = options.getHarness();
     const conversation = harness ? await harness.conversation(api.conversationId, context) : undefined;
     const agent = conversation ? await conversation.agent(context) : undefined, ref = agent?.model;
@@ -256,16 +273,22 @@ export function createRedactedCompactionController(options: RedactedCompactionCo
     const maxTokens = Math.max(1, Math.min(Math.floor(0.8 * reserveTokens), model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY));
     const promptText = options.redact(buildCompactionUserPrompt(safeInput.messages, safeInput.instructions));
 
-    const existingId = await api.memo<number>("kulo.redacted-compaction.taskId", context);
+    const proof = binding([epoch, ref, agent.thinkingLevel, safeInput.firstKept, safeInput.messages, promptText]);
+    const memo = "kulo.redacted-compaction.taskId." + slot;
+    const existingId = await api.memo<number>(memo, context);
     let taskId: TaskId<RedactedSummaryTaskResult & JsonObject>;
     if (typeof existingId === "number") taskId = existingId as TaskId<RedactedSummaryTaskResult & JsonObject>;
     else {
-      const taskInput = compact({ model: { provider: ref.provider, modelId: ref.modelId }, promptText, maxTokens, thinkingLevel: agent.thinkingLevel }) as RedactedSummaryTaskInput & JsonObject;
+      const nonce = randomUUID();
+      if (await api.memo("kulo.compaction.slot." + slot, nonce, context) !== nonce) return { kind: "decline" };
+      const taskInput = compact({ epoch, binding: proof, model: { provider: ref.provider, modelId: ref.modelId }, promptText, maxTokens, thinkingLevel: agent.thinkingLevel }) as RedactedSummaryTaskInput & JsonObject;
       taskId = await harness.commit((tx) => tx.createTask(redactedSummaryTask, taskInput, { ownership: { kind: "task", taskId: api.taskId }, conversationId: api.conversationId }), context);
-      await api.memo("kulo.redacted-compaction.taskId", Number(taskId), context);
+      await api.memo(memo, Number(taskId), context);
     }
     const done = await harness.waitForTask(taskId, context);
-    if (done.state.outcome.status === "completed") return { kind: "summary", summary: options.redact(done.state.outcome.result.summary) };
+    if (done.state.outcome.status === "completed" && done.state.outcome.result.binding === proof
+      && epoch === await options.authority(api.conversationId, context)) return { kind: "summary", summary: options.redact(done.state.outcome.result.summary) };
+    if (done.state.outcome.status === "completed") return { kind: "decline" };
     if (done.state.outcome.status === "aborted") return { kind: "decline" };
     throw new Error("error" in done.state.outcome && done.state.outcome.error?.message ? options.redact(done.state.outcome.error.message) : "Summarization failed");
   }

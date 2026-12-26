@@ -602,13 +602,14 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
     closePartialStorage = () => rawStorage.close(BG);
     const storage = wrapRedactedStorage(rawStorage, redact, { ...sealing, onCommit: () => {
       dataProtection?.invalidateLatestScope();
+      if (hostRef) ext.revalidateArchives(hostRef.harness);
       hostRef?._notifyClusterDirty("sqlite");
     } });
     const registry = createRegistry();
     ext.allExtensions.forEach((e) => registry.install(e));
 
     const harness = await Harness.open(storage, {
-      models: withKuloCompactionModels(models, redact), registry, identity: { attribution: null },
+      models: withKuloCompactionModels(models, redact, true), registry, identity: { attribution: null },
       settings: () => ({
         toolExecution: "parallel", steeringMode: "all", followUpMode: "all",
         compaction: buildAdaptiveCompactionPolicy(ss.getCompactionConfig(), models.getModels()),

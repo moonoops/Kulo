@@ -235,6 +235,7 @@ const od = (name: string, act?: ActRef, opts?: Opts) => t(name, O, D, act, opts)
 const unConn = dUn("connections"), unSched = dUn("schedules"), MEM: Opts = { requires: memG };
 
 const CORE_TOOLS: readonly ToolSurfaceEntry[] = [
+  t("kulo_tool_output_read", CC, R, { category: "read", labelKey: "kulo_inspect_asset" }),
   t("read", OC, R, { category: "read", target: "path" }, TD),
   ...g(["write", "edit"], CC, R, { category: "write", target: "path" }),
   t("bash", CC, R, "w"), t("tool_search", ALL, R, "r"),
@@ -529,6 +530,7 @@ export const composeOrchestratorExtensions = (p: OrchestratorExtensionParts, _op
   p.computerUseExt, p.toolSearchExt, p.contentExt, p.projectExt, p.skillExt, p.orchestratorTailExt,
   ...(p.builtinMemoryRecallExt ? [p.builtinMemoryRecallExt] : []), ...p.healthOrchestratorExts,
   p.runHealthExt, p.mediaExt, p.voiceExt,
-  p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions, p.contextCompactionExt,
+  p.historyExt, p.assistantToolsExt, p.globalSettingsExt, ...p.customizationExtensions,
   ...(p.nativeMediaScopeExt ? [p.nativeMediaScopeExt] : []),
+  p.contextCompactionExt, // Measure the projected request after turn-context has frozen its messages.
 ];

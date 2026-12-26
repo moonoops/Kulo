@@ -6,34 +6,53 @@ import { pathToFileURL } from "node:url";
 
 // Limit each key to an explicitly owned directory. In particular, never inherit
 // the primary's key in a staged restore, mounted workspace or standby replica.
-const keys = new Map<string, Buffer>();
+const keys = new Map<string, { data: Buffer; lifetime: AbortController }>();
 export const HUB_DATABASES: readonly string[] = [
   "kulo.sqlite", "memory.sqlite", "assistant.sqlite", "health.sqlite", "authorized-history.sqlite", "conversation-history.sqlite",
 ];
 const sidecars = ["-wal", "-shm", "-journal"];
+// Discard on replacement. Never migrate, back up or replicate these databases.
+export const HUB_EPHEMERAL_DATABASES = ["tool-archive.sqlite"] as const;
+export const HUB_EPHEMERAL_FILES = HUB_EPHEMERAL_DATABASES.flatMap(name => [name, ...sidecars.map(s => name + s)]);
 const plainHeader = Buffer.from("SQLite format 3\0");
+const isEphemeral = (file: string) => HUB_EPHEMERAL_DATABASES.some(name => path.basename(file) === name);
+
+export function ephemeralDatabaseLifetime(stateDir: string): AbortSignal | undefined {
+  return keys.get(path.resolve(stateDir))?.lifetime.signal;
+}
+
+export function clearEphemeralDatabases(stateDir: string) {
+  const owner = keys.get(path.resolve(stateDir));
+  if (owner) {
+    owner.lifetime.abort();
+    owner.lifetime = new AbortController();
+  }
+  for (const name of HUB_EPHEMERAL_FILES) fs.rmSync(path.join(stateDir, name), { force: true });
+}
 
 export function registerDataKey(stateDir: string, key: Buffer): () => void {
   const dir = path.resolve(stateDir);
   if (key.length !== 32 || keys.has(dir)) throw new Error("Invalid or duplicate database key registration.");
-  const owned = Buffer.from(key);
+  const owned = { data: Buffer.from(key), lifetime: new AbortController() };
   keys.set(dir, owned);
   return () => {
     if (keys.get(dir) === owned) keys.delete(dir);
-    owned.fill(0);
+    owned.data.fill(0);
+    owned.lifetime.abort();
   };
 }
 
 /** A disposable copy for transport to an authenticated standby. */
 export function copyDataKey(stateDir: string): Buffer | undefined {
-  const key = keys.get(path.resolve(stateDir));
+  const key = keys.get(path.resolve(stateDir))?.data;
   return key && Buffer.from(key);
 }
 
 function keyFor(file: string) {
   if (file === ":memory:") return;
   const dir = path.dirname(path.resolve(file));
-  return keys.get(dir) ?? (path.basename(dir) === "backups" ? keys.get(path.dirname(dir)) : undefined);
+  if (isEphemeral(file)) return keys.get(dir)?.data;
+  return keys.get(dir)?.data ?? (path.basename(dir) === "backups" ? keys.get(path.dirname(dir))?.data : undefined);
 }
 
 export function isProtectedDatabase(file: string): boolean {
@@ -83,6 +102,7 @@ function openCipher(file: string, key: Buffer, readOnly: boolean): Cipher.Databa
 export function openDatabase(file: string, options: { readOnly?: boolean; immutable?: boolean } = {}): DatabaseSync {
   const key = keyFor(file);
   if (!key) {
+    if (isEphemeral(file)) throw new Error("Protected database key required.");
     const name = options.immutable ? `${pathToFileURL(file).href}?immutable=1` : file;
     return new DatabaseSync(name, { readOnly: options.readOnly ?? false });
   }
@@ -120,6 +140,7 @@ export function assertDatabaseKey(file: string, key: Buffer): void {
 /** Consistent snapshot including committed WAL frames. The SQLite3MC online
  * backup API opens an unkeyed target. VACUUM INTO inherits the source codec. */
 export async function backupDatabase(source: string, target: string): Promise<void> {
+  if (isEphemeral(source)) throw new Error("Cannot back up ephemeral databases.");
   const key = keyFor(source);
   if (!key) {
     const db = new DatabaseSync(source, { readOnly: true });
@@ -188,7 +209,7 @@ async function migrateOne(file: string, key: Buffer) {
 /** Called under the Hub state-owner lock, before redaction or store startup.
  * Each verified rename is independently retryable after interruption. */
 export async function migrateLegacyDatabases(stateDir: string): Promise<void> {
-  const key = keys.get(path.resolve(stateDir));
+  const key = keys.get(path.resolve(stateDir))?.data;
   if (!key) return;
   for (const name of HUB_DATABASES) await migrateOne(path.join(stateDir, name), key);
   const dir = path.join(stateDir, "backups");

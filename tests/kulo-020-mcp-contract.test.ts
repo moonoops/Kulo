@@ -25,6 +25,7 @@ import {
   dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
   type MainBrainToolArgHelpers,
 } from "../packages/hub/src/main-brain-tools.js";
+import { nativeMemoryScopeInTx } from "../packages/hub/src/native-memory-scope.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
@@ -35,7 +36,7 @@ import {
 } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
 import { callMcpJsonRpc } from "./helpers/acp-harness.js";
-import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { makeEnvDescriptor, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import { createHubFixture, setExecutionTrustMode, textTurn } from "./helpers/hub-harness.js";
 import { registerCleanup, TINY_PNG, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
@@ -128,10 +129,11 @@ async function seedProjectAndTicket(hub: KuloHub, opts: {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
-  it("1. Main Brain MCP end-to-end: exercises all 13 MAIN_BRAIN_MCP_TOOL_NAMES through HTTP -> MainBrainWiring -> CapabilityKernel -> HubCapabilitiesWiring", async () => {
+  it("1. Main Brain MCP end-to-end: exercises MAIN_BRAIN_MCP_TOOL_NAMES through HTTP -> MainBrainWiring -> CapabilityKernel -> HubCapabilitiesWiring", async () => {
     const cap = captureHandlers();
     const fix = await createHubFixture({
       prefix: "kulo-mb-contract-", enableLocalEnv: true,
+      hubInit: { dataProtection: { keyStore: new MemoryKeyStore() } },
       config: { executionTrustMode: "sandboxed" },
       respond: () => textTurn("ok"),
     });
@@ -252,6 +254,17 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const cli = mcpClient(mbMcp.server.url, mbMcp.server.headers[0]!.value);
     expect(await cli.list()).toEqual([...MAIN_BRAIN_MCP_TOOL_NAMES]);
 
+    fetchSpy.mockResolvedValueOnce({ status: 200, text: "x".repeat(48000) + "END" } as never);
+    const large = await cli.call("kulo_web", { action: "fetch", url: "https://example.com" });
+    expect(large.json).toMatchObject({ truncated: true, read_with: "kulo_tool_output_read" });
+    expect(large.text.length).toBeLessThan(8000);
+    const read = "kulo_tool_output_read", reference = { archive_id: large.json.archive_id };
+    expect((await cli.call(read, { ...reference, start_line: 201 })).json).toMatchObject({ status: "ok", text: expect.stringContaining("END") });
+    expect((await cli.call(read, { tool_call_id: large.json.tool_call_id, start_line: 2, end_line: 2 })).json.text).toBe("x".repeat(240));
+    for (const args of [{}, { ...reference, tool_call_id: "ambiguous" }, { ...reference, max_bytes: 65537 }, { ...reference, conversation_id: 2 }]) {
+      expect((await cli.call(read, args)).error?.code).toBe(-32602);
+    }
+
     // Unknown aliases (kulo_history / kulo_task) must not exist
     expect((await cli.call("kulo_history", { query: "x" })).error?.code).toBe(-32602);
     expect((await cli.call("kulo_task", { action: "status" })).error?.code).toBe(-32602);
@@ -259,6 +272,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     // 1. kulo_memory (retain, recall, history_search, secret block)
     const retained = await cli.call("kulo_memory", { action: "retain", content: "User prefers dark mode" });
     expect(retained.isError).toBe(false);
+    expect((await cli.call(read, reference)).json).toEqual({ status: "revoked" });
     expect(retained.json).toMatchObject({ engine: "builtin", bank: "private", inserted: true });
     expect((await cli.call("kulo_memory", { action: "retain", content: "Bearer sk-ant-api03-1234567890abcdef1234567890" })).isError).toBe(true);
     const recalled = await cli.call("kulo_memory", { action: "recall", query: "dark mode", budget: "low" });
@@ -442,7 +456,10 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
 
   it("2. Worker MCP end-to-end: exercises kulo_browser, kulo_desktop, kulo_android, kulo_skill, kulo_web, kulo_living_summary, kulo_collab_call, kulo_task_report", async () => {
     const cap = captureHandlers();
-    const { hub, dir } = await createHubFixture({ prefix: "kulo-wk-contract-", enableLocalEnv: true, respond: () => textTurn("ok") });
+    const { hub, dir } = await createHubFixture({
+      prefix: "kulo-wk-contract-", enableLocalEnv: true, respond: () => textTurn("ok"),
+      hubInit: { dataProtection: { keyStore: new MemoryKeyStore() } },
+    });
     hub._rt.androidHubId = "hub-wk-1";
     const devs = makeFakeDevices(dir);
     vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => structuredClone(devs));
@@ -498,7 +515,7 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
       const srv = await startExternalAgentMcp({
         runId, taskId, runEpoch: 1, cwd, allowSubagents, memoryEnabled: true, memoryMode: "builtin",
         browserPoolEnabled: true, desktopEnabled: true, androidAvailable,
-        enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_agents", "kulo_request_collaboration", "kulo_collab_call", "kulo_memory_ingest", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"],
+        enabledTools: ["kulo_task_context", "kulo_task_report", "kulo_tool_output_read", "kulo_agents", "kulo_request_collaboration", "kulo_collab_call", "kulo_memory_ingest", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary"],
         handler: (inv) => cap.getExt()({ ...inv, envId: "local" }),
       });
       registerCleanup(() => srv.close());
@@ -510,6 +527,31 @@ describe("Kulo 0.2.0 MCP & Capability Contract Suite", () => {
     const mcAndRo = await startWorkerMcp("T-ANDRO", wAndRo.runId, wAndRo.ws, false, true);
     const mcEph = await startWorkerMcp("T-EPH", wEph.runId, wEph.ws, false, false);
     const mcProjB = await startWorkerMcp("T-PROJB", wOtherProj.runId, wOtherProj.ws, false, false);
+
+    // A ticket RPC obtains all identity fields from the current run on the Hub.
+    const currentTicket = (taskId: string) => hub.harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc), t = st.tickets[taskId]!;
+      t.externalExecution!.memoryScope = await nativeMemoryScopeInTx(tx);
+      return JSON.parse(JSON.stringify(t)) as TicketRecord;
+    }, BG);
+    const ticket = await currentTicket("T-PROJ"), other = await currentTicket("T-PROJB");
+    const runtime = hub._rt.externalRuntime;
+    await runtime.outputBoundary(ticket, "begin");
+    await runtime.outputBoundary(other, "begin");
+    vi.mocked(hub.search.fetch).mockResolvedValueOnce({ status: 200, text: "p".repeat(40000) } as never);
+    const page = await mcProj.call("kulo_web", { action: "fetch", url: "https://docs.example" });
+    expect(page.json).toMatchObject({ read_with: "kulo_tool_output_read", truncated: true });
+    const id = { archive_id: page.json.archive_id, start_line: 2, end_line: 2 };
+    expect((await mcProj.call("kulo_tool_output_read", id)).json.text).toBe("p".repeat(240));
+    expect((await mcProjB.call("kulo_tool_output_read", id)).json.status).toBe("revoked");
+    expect((await mcProjB.call("kulo_tool_output_read", { ...id, task_id: "T-PROJ" })).error?.code).toBe(-32602);
+    await runtime.outputBoundary(ticket, "complete");
+    expect((await mcProj.call("kulo_tool_output_read", id)).json).toEqual({ status: "unavailable" });
+    await runtime.outputBoundary(ticket, "begin");
+    expect((await mcProj.call("kulo_tool_output_read", id)).json.text).toBe("p".repeat(240));
+    expect((await mcProjB.call("kulo_tool_output_read", id)).json.status).toBe("revoked");
+    await runtime.outputBoundary(ticket, "discard");
+    await runtime.outputBoundary(other, "discard");
 
     // Browser & Desktop: RO allows snapshot/RO-batch, blocks click/handoff/mutating-batch/permissions; RW allows click
     expect((await mcRo.call("kulo_browser", { action: "snapshot" })).isError).toBe(false);

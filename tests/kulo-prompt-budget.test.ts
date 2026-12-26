@@ -51,7 +51,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(direct).toContain("kulo_service");
     expect(JSON.stringify(device.filter(t => direct.includes(t.name))).length).toBeLessThanOrEqual(15_900);
     const minimal = device.filter(t => main.includes(t.name));
-    expect(minimal).toHaveLength(11);
+    expect(minimal).toHaveLength(12);
+    expect(main).toContain("kulo_tool_output_read");
     expect(JSON.stringify(minimal).length).toBeLessThanOrEqual(15_900);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "" })).toBe(false);
     expect(validateMainBrainToolArguments("kulo_dispatch", { goal: "read", agent: "a".repeat(201) })).toBe(false);
@@ -740,7 +741,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     }
   });
 
-  it("Gate 2-4 R6 MF-14: aligns versioned SHA-256 skill estimation (74 vs 175), preserves Alex + core identity docs under 10 real skills + 13 MCP tools, and enforces <= 2200 ZH / <= 3800 EN across Codex, Hermes out-of-band channel, and Pi Turn-2 single-char identity updates", () => {
+  it("Gate 2-4 R6 MF-14: aligns versioned SHA-256 skill estimation (74 vs 175), preserves Alex + core identity docs under 10 real skills + 14 MCP tools, and enforces <= 2200 ZH / <= 3800 EN across Codex, Hermes out-of-band channel, and Pi Turn-2 single-char identity updates", () => {
     // 1. Default 2 projectable skills stored under 64-hex SHA-256 versioned directories MUST estimate 74 chars (never 175)!
     const shaA = "a".repeat(64);
     const shaB = "b".repeat(64);
@@ -752,15 +753,15 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     expect(expectedDefaultLine.length).toBe(74);
     expect(estimateMainBrainSkillIndexChars(versionedDefaultBundles, MAIN_BRAIN_MCP_TOOL_NAMES)).toBe(74);
 
-    // 2. Load the 10 REAL repository skill directories (`packages/hub/skills/*`) + ALL 13 `MAIN_BRAIN_MCP_TOOL_NAMES`!
+    // 2. Load the 10 REAL repository skill directories (`packages/hub/skills/*`) + 14 chat tools!
     const realSkillsRoot = path.resolve(import.meta.dirname, "..", "packages", "hub", "skills");
     const real10SkillDirs = fs.readdirSync(realSkillsRoot, { withFileTypes: true })
       .filter((e) => e.isDirectory() && !e.name.startsWith("."))
       .map((e) => path.join(realSkillsRoot, e.name))
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
-    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChat13Tools).toHaveLength(13);
+    const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChatTools).toHaveLength(14);
 
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
@@ -815,7 +816,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
           const promptCtx = {
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
-            enabledMcpTools: mainChat13Tools,
+            enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
               { file: "identity-agreement.md" as const, text: idDoc },
@@ -857,7 +858,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
               : inlinePrefix1.length;
             expect(
               totalTurn1,
-              `Turn-1 10-skills+13-tools ${kind} ${posture} ${lang} (${totalTurn1} > ${combinedMax})`,
+              `Turn-1 10-skills+14-tools ${kind} ${posture} ${lang} (${totalTurn1} > ${combinedMax})`,
             ).toBeLessThanOrEqual(combinedMax);
             const allDeliveredTurn1 = nativeSystemDelivered ? `${staticBody}\n\n${inlinePrefix1}` : inlinePrefix1;
             expect(allDeliveredTurn1).toContain("Alex");
@@ -962,7 +963,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const piLongIdPlan = planMainBrainTurnInstructions({
       promptCtx: {
         agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "federated_os",
-        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
           { file: "identity-agreement.md", text: longCustomIdZh },
           { file: "relationship.md", text: relZh1150 },
@@ -981,8 +982,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .map((e) => path.join(realSkillsRoot, e.name))
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
-    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChat13Tools).toHaveLength(13);
+    const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChatTools).toHaveLength(14);
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
@@ -1034,7 +1035,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
           const promptCtx = {
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
-            enabledMcpTools: mainChat13Tools,
+            enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
               { file: "identity-agreement.md" as const, text: idDoc },
@@ -1136,7 +1137,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const piSingleParaZh = planMainBrainTurnInstructions({
       promptCtx: {
         agentName: "Kulo", userName: "Alex", language: "zh", kind: "pi", posture: "isolated_brain",
-        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
           { file: "identity-agreement.md", text: longSingleParaZh },
           { file: "relationship.md", text: relZh1150 },
@@ -1151,7 +1152,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
     const hermesFedEn = planMainBrainTurnInstructions({
       promptCtx: {
         agentName: "Kulo", userName: "Alex", language: "en", kind: "hermes", posture: "federated_os",
-        enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+        enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
         identityDocuments: [
           { file: "identity-agreement.md", text: customEnSafety },
           { file: "relationship.md", text: relEn1150 },
@@ -1170,8 +1171,8 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .map((e) => path.join(realSkillsRoot, e.name))
       .sort();
     expect(real10SkillDirs).toHaveLength(10);
-    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
-    expect(mainChat13Tools).toHaveLength(13);
+    const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    expect(mainChatTools).toHaveLength(14);
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
@@ -1226,7 +1227,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
           const promptCtx = {
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
-            enabledMcpTools: mainChat13Tools,
+            enabledMcpTools: mainChatTools,
             localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
               { file: "identity-agreement.md" as const, text: idDoc },
@@ -1358,7 +1359,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
       .filter((e) => e.isDirectory() && !e.name.startsWith("."))
       .map((e) => path.join(realSkillsRoot, e.name))
       .sort();
-    const mainChat13Tools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
+    const mainChatTools = externalChatTools(MAIN_BRAIN_MCP_TOOL_NAMES, false, true);
     const real10Slugs = real10SkillDirs.map((d) => path.basename(d)).sort();
     const real10SkillLine = `Available Kulo Skills: ${real10Slugs.join(", ")} (read via kulo_skill)`;
     const real10SkillChars = estimateMainBrainSkillIndexChars(real10SkillDirs, MAIN_BRAIN_MCP_TOOL_NAMES);
@@ -1393,7 +1394,7 @@ describe("Prompt anti-bloat budget ratchet & unedited placeholder suppression", 
           const nativeSystemDelivered = kind === "antigravity" || kind === "pi" || kind === "claude-code" || outOfBand;
           const promptCtx = {
             agentName: "Kulo", userName: "Alex", language: lang, kind, posture,
-            enabledMcpTools: mainChat13Tools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
+            enabledMcpTools: mainChatTools, localEnvId: "local", envs, topicProjectId: "proj-core", projects,
             identityDocuments: [
               { file: "identity-agreement.md" as const, text: idDoc },
               { file: "relationship.md" as const, text: relDoc },

@@ -7,7 +7,7 @@ export interface SensitiveTextInspection {
   customCredential?: CustomCredentialInspection;
   metadata: { name?: string; host?: string; port?: number; username?: string; url?: string; kind?: "ssh" | "account" | "api-key" };
 }
-export interface SensitiveTextOptions { definiteOnly?: boolean }
+export interface SensitiveTextOptions { definiteOnly?: boolean; toolArchive?: boolean }
 
 interface SecretSpan { start: number; end: number; quotedRedaction?: true }
 interface JsonLiteralSpan extends SecretSpan { kind: "number" | "boolean" | "null" }
@@ -506,7 +506,7 @@ function firstField(text: string, pattern: RegExp, allowBare: boolean, quotedEnd
 
 /** Detects supported credential formats before a message is persisted or sent to a model. */
 export function inspectSensitiveText(text: string, options: SensitiveTextOptions = {}): SensitiveTextInspection {
-  if (text.length > MAX_TEXT_LENGTH) return blockedInspection("[消息过长，敏感内容已隐藏]");
+  if (text.length > (options.toolArchive ? 8 * MAX_TEXT_LENGTH : MAX_TEXT_LENGTH)) return blockedInspection("[消息过长，敏感内容已隐藏]");
   const definiteOnly = Boolean(options.definiteOnly);
   const spans: SecretSpan[] = [], secrets: SensitiveTextInspection["secrets"] = [], metadata: SensitiveTextInspection["metadata"] = {}, seen = new Set<string>();
   let quotedEndsCache: ReadonlySet<number> | undefined, overloaded = false;

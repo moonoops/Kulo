@@ -1,8 +1,102 @@
+import { randomUUID } from "node:crypto";
+import { privateCall, privateMetadata } from "./orchestrator-tool-overflow.js";
+import { sliceHeadTail } from "./report-overflow.js";
+import { toolOutputArchive, type ToolArchiveScope } from "./tool-output-archive.js";
 import {
   EXTERNAL_AGENT_MCP_TOOL_NAMES, isEffectiveExternalReadOnly, redactSensitiveText,
   type ConnectionUseOperation, type ExternalAgentMcpToolName, type TicketRecord, type WorkerReportRecord,
 } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
+
+interface OutputCall { name: string; args: Record<string, unknown>; callId?: string }
+const readFields = new Set(["archive_id", "tool_call_id", "start_line", "end_line", "max_bytes"]);
+const safeOutputs = new Set(["kulo_skill", "kulo_web", "kulo_browser", "kulo_android", "kulo_desktop"]);
+
+/** One native run owns its pending results. Cancellation, a private call or an
+ * unjoined RPC closes this object permanently, including for late callbacks. */
+export class McpOutputTurn {
+  #closed = false;
+  #inflight = 0;
+  #staged = false;
+  #scheduled = false;
+  readonly #tasks = new Set<string>();
+  readonly #store: ReturnType<typeof toolOutputArchive>;
+
+  constructor(
+    stateDir: string, private readonly key: string, private readonly scope: ToolArchiveScope,
+    private readonly isCurrent: (tasks: ReadonlySet<string>) => Promise<boolean>, private readonly redact: (s: string) => string,
+    private readonly inputEntryId?: number,
+  ) { this.#store = toolOutputArchive(stateDir); }
+
+  ownsTicket(s: ExternalAgentToolScope) {
+    return this.scope.ticketId === s.taskId && this.scope.runEpoch === s.runEpoch;
+  }
+
+  discard() {
+    this.#closed = true;
+    this.#store.discard(this.key);
+  }
+
+  async #check() {
+    if (this.#closed) return false;
+    try {
+      if (await this.isCurrent(this.#tasks) && !this.#closed) return true;
+    } catch {
+      console.warn("[Kulo] MCP 输出授权核验失败，已丢弃暂存。");
+    }
+    this.discard();
+    return false;
+  }
+
+  revalidate() {
+    if (this.#scheduled || !this.#staged || this.#closed) return;
+    this.#scheduled = true;
+    setImmediate(() => {
+      this.#scheduled = false;
+      void this.#check();
+    });
+  }
+
+  async finish() {
+    try {
+      if (this.#staged && !this.#inflight && await this.#check() && !this.#inflight) this.#store.finish(this.scope, this.key);
+    } finally { this.discard(); }
+  }
+
+  async read(args: Record<string, unknown>) {
+    if (!isRecord(args) || Object.keys(args).some(k => !readFields.has(k))) return { status: "unavailable" };
+    if (!await this.#check()) return { status: "revoked" };
+    return this.#store.read(this.scope, args, this.key);
+  }
+
+  async invoke(call: OutputCall, execute: () => Promise<unknown>) {
+    const { name, args } = call;
+    const connection = name === "kulo_connection_use" || (name === "kulo_connections" && args?.action === "use");
+    if (!isRecord(args) || privateCall({ name: connection ? "kulo_connection_use" : name, arguments: args })
+      || name === "kulo_life" || name === "kulo_messages" || name === "kulo_living_summary") this.discard();
+    const eligible = safeOutputs.has(name) || (name === "kulo_tasks" && args?.action === "diff")
+      || (connection && args?.operation === "mcp");
+    this.#inflight++;
+    try {
+      const value = await execute();
+      if (privateMetadata(value)) this.discard();
+      if (this.#closed || !eligible) return value;
+      const raw = JSON.stringify(value);
+      if (!raw || Buffer.byteLength(raw) <= 32 * 1024) return value;
+      if (/"type":"(?:image|audio|video)"|"mimeType":"(?:image|audio|video)\//.test(raw)) return value;
+      if (Buffer.byteLength(raw) > 8 * 1024 * 1024) return { truncated: true, status: "unavailable" };
+      if (name === "kulo_tasks" && typeof args.task_id === "string") this.#tasks.add(args.task_id.trim());
+      const text = this.redact(raw);
+      if (this.redact(text) !== text || !await this.#check()) return { truncated: true, status: "unavailable" };
+      const toolCallId = call.callId ?? randomUUID();
+      const saved = this.#store.stage(this.scope, this.key, { text, toolName: name, toolCallId, inputEntryId: this.inputEntryId });
+      this.#staged ||= Boolean(saved);
+      const { head, tail } = sliceHeadTail(text, 4000, 2000);
+      return { truncated: true, head, tail, ...(saved
+        ? { ...saved, tool_call_id: toolCallId, read_with: "kulo_tool_output_read" } : { status: "unavailable" }) };
+    } finally { this.#inflight--; }
+  }
+}
 
 export const EXTERNAL_AGENT_TOOL_HANDLER_NAMES: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOL_NAMES;
 const ALLOWED_TOOLS = new Set<string>(EXTERNAL_AGENT_TOOL_HANDLER_NAMES);
@@ -10,10 +104,12 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 
 export interface ExternalAgentToolScope { envId: string; runId: string; taskId: string; runEpoch: number; }
-export interface ExternalAgentToolCall extends ExternalAgentToolScope { name: string; args: Record<string, unknown>; }
+export interface ExternalAgentToolCall extends ExternalAgentToolScope, OutputCall {}
 export interface ExternalAgentReportFile { path: string; name?: string; mimeType?: string; caption?: string; }
 export interface ExternalAgentToolSnapshot { ticket: TicketRecord; children: Record<string, { taskId: string; fingerprint: string }>; }
 export interface ExternalAgentToolHost {
+  output?(s: ExternalAgentToolScope): McpOutputTurn | undefined;
+  readOutput?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   service?(s: ExternalAgentToolScope, args: Record<string, unknown>): Promise<unknown>;
   read(s: ExternalAgentToolScope): Promise<ExternalAgentToolSnapshot>;
   report(s: ExternalAgentToolScope, r: WorkerReportRecord, files?: ExternalAgentReportFile[]): Promise<unknown>;
@@ -161,7 +257,7 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     if (s === undefined || s.length > 128 * 1024) fail("external_task_result_too_large", "结果过大。");
     return JSON.parse(redact(s));
   };
-  const runGuarded = async (s: ExternalAgentToolScope, fn: () => Promise<unknown>) => { await read(s); return cleanResult(await fn()); };
+  const runGuarded = async (s: ExternalAgentToolScope, fn: () => Promise<unknown>) => { await read(s); return fn(); };
   const noSecret = (code: string, msg: string, ...vals: Array<string | undefined>) => { if (vals.some((v) => v !== undefined && redact(v) !== v)) fail(code, msg); };
   const runMem = (s: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot, tool: "kulo_memory_recall", args: Record<string, unknown>) => {
     if (snap.ticket.memberExecution) fail("external_memory_unavailable", "本任务只能使用已提供的授权上下文。");
@@ -185,6 +281,15 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
     const snap = await read(scope);
     if (!ALLOWED_TOOLS.has(call.name)) fail("external_task_tool_unknown", "不支持此工具。");
 
+    if (call.name === "kulo_tool_output_read") {
+      return host.readOutput?.(scope, call.args) ?? { status: "unavailable" };
+    }
+    const output = host.output?.(scope);
+    const run = () => dispatch(call, scope, snap);
+    return cleanResult(await (output ? output.invoke(call, run) : run()));
+  };
+
+  async function dispatch(call: ExternalAgentToolCall, scope: ExternalAgentToolScope, snap: ExternalAgentToolSnapshot) {
     switch (call.name as ExternalAgentMcpToolName) {
       case "kulo_service":
         if (!snap.ticket.memberExecution || snap.ticket.parentTicketId || snap.ticket.schedule) {
@@ -196,13 +301,13 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
         const t = snap.ticket;
         const e = t.externalExecution;
         const stagedCwd = e?.stagedAppliedAt ? undefined : e?.stagedCwd;
-        return cleanResult(compact({
+        return compact({
           taskId: t.id, title: t.title, goal: t.goal, scope: t.scope, acceptance: t.acceptance, projectId: t.projectId,
           workspaceDir: stagedCwd ?? (e?.workspaceMode === "staged" ? undefined : t.workspaceDir), workspaceMode: e?.workspaceMode,
           stagedCwd, scratchNotesDir: t.scratchDir ? `${t.scratchDir}/notes` : undefined,
           readOnly: isEffectiveExternalReadOnly(t), member: t.memberExecution?.name, allowSubagents: false,
           hasConnections: Boolean(t.connectionIds?.length), children: Object.values(snap.children).map((c) => c.taskId),
-        }));
+        });
       }
       case "kulo_task_report": {
         const a = argsObj(call.args, ["state", "summary", "deliverable", "question", "files", "proposed_facts"]);
@@ -294,5 +399,5 @@ export function createExternalAgentToolHandler(host: ExternalAgentToolHost): (ca
       }
       default: fail("external_task_tool_unknown", "不支持此工具。");
     }
-  };
+  }
 }

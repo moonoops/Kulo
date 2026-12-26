@@ -117,7 +117,7 @@ export interface AcpRegistryTemplate {
 }
 
 export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
-  "kulo_task_context", "kulo_task_report", "kulo_service", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
+  "kulo_task_context", "kulo_task_report", "kulo_tool_output_read", "kulo_service", "kulo_agents", "kulo_request_collaboration", "kulo_child_task",
   "kulo_memory_recall", "kulo_memory_ingest",
   "kulo_connections", "kulo_connection_use",
   "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill", "kulo_web", "kulo_living_summary", "kulo_collab_call",
@@ -127,10 +127,10 @@ export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[numb
 export const MAIN_BRAIN_MCP_TOOL_NAMES = [
   "kulo_memory", "kulo_dispatch", "kulo_tasks", "kulo_messages", "kulo_schedule", "kulo_service", "kulo_evolve",
   "kulo_life", "kulo_browser", "kulo_desktop", "kulo_android", "kulo_skill",
-  "kulo_connections", "kulo_web", "kulo_present",
+  "kulo_connections", "kulo_web", "kulo_present", "kulo_tool_output_read",
 ] as const;
 // Rebuild old native sessions for scoped memory, schedule plan actions, and revised tool schemas.
-export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 10;
+export const MAIN_BRAIN_TOOL_SURFACE_VERSION = 11;
 export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
 export type ExternalAgentToolScopeKind = "ticket" | "main";
 

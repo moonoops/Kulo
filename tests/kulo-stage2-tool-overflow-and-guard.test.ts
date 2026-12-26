@@ -1,24 +1,29 @@
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
   CompactionEntry, Harness, LiveDoc, MemoryStorage, ToolResultEntry, UserEntry, createRegistry,
-  type ConversationId, type ConversationView, type EntryId, type ToolExecutionResult, type ToolHookCall,
+  type ConversationId, type ConversationView, type EntryId, type HookApi, type ToolExecutionResult, type ToolHookCall, type ToolHooks,
 } from "@earendil-works/pi-durable";
 import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
 import {
   EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, createContextCompactionController,
   estimateActiveContextFromContextView, estimateContextFromWatchView,
 } from "../packages/hub/src/context-compaction.js";
+import { registerDataKey } from "../packages/hub/src/core/protected-sqlite.js";
 import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
 import {
   ORCHESTRATOR_TOOL_OVERFLOW_MAX_BYTES as OVERFLOW_MAX, TOOL_OVERFLOW_MARKER_RE,
-  containsToolOverflowMarker, createOrchestratorToolOverflowExtension, type OrchestratorToolOverflowEvent,
+  activeArchiveTurn, containsToolOverflowMarker, createOrchestratorToolOverflowExtension, type OrchestratorToolOverflowEvent,
 } from "../packages/hub/src/orchestrator-tool-overflow.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { toolOutputArchive } from "../packages/hub/src/tool-output-archive.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
+import { MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import {
   allToolResults, contentText, createHubFixture, createScriptedModels, textTurn, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";
@@ -30,7 +35,8 @@ const mo = (a: unknown, b: Record<string, unknown>) => expect(a).toMatchObject(b
 const clamp = (win: number, cfg = DEF) => clampCompactionConfigForWindow(cfg, win);
 const trig = (win: number, c = clamp(win)) => win - c.reserveTokens - c.backgroundTokens;
 const thresh = (win: number, cfg = DEF, soft?: number) => computeContextThresholds(cfg, win, soft);
-const getAfterTool = (ext: any) => ext.hooks.find((h: any) => h.task === "pi.tool").handlers.afterTool;
+const toolHooks = (ext: ReturnType<typeof createOrchestratorToolOverflowExtension>) =>
+  ext.hooks!.find(h => h.task === "pi.tool")!.handlers as ToolHooks;
 const sub = async (conv: { submit: any }, content: string) =>
   (await conv.submit({ type: "input", content }, ctx)).wait(ctx);
 const addUsers = (conv: { id: ConversationId; commit: any }, n: number, textAt: (i: number) => string, baseTs = 1) =>
@@ -50,15 +56,15 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     expect(trig(32_768, c32)).toBeGreaterThan(c32.keepRecentTokens);
     const c64 = clamp(65_536);
     expect(trig(65_536, c64)).toBeGreaterThan(30_000);
-    expect(trig(65_536, c64) - c64.keepRecentTokens).toBeGreaterThan(10_000);
-    eq(clamp(128_000), DEF);
+    expect(trig(65_536, c64) - c64.keepRecentTokens).toBe(8_192);
+    eq(clamp(128_000), { ...DEF, backgroundTokens: 44_647 });
 
     const [c200, c1m] = [clamp(200_000), clamp(1_048_576)];
     eq([
       trig(200_000, c200), c1m.keepRecentTokens, trig(1_048_576, c1m),
       clamp(1_048_576, { ...DEF, backgroundTokens: 0 }).backgroundTokens,
       clamp(200_000, { ...DEF, backgroundTokens: 70_000 }).backgroundTokens,
-    ], [128_000, 32_000, 160_000, 0, 70_000]);
+    ], [110_169, 32_000, 160_000, 0, 70_000]);
     expect(trig(1_048_576, clamp(1_048_576, { ...DEF, backgroundTokens: 400_000 }))).toBeGreaterThan(200_000);
 
     const mkM = (id: string, contextWindow: number, provider = "p") => ({ provider, id, contextWindow });
@@ -67,7 +73,7 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
       mkM("claude-200k", 200_000, "anthropic"), mkM("gemini-1m", 1_048_576, "google-vertex"),
     ]);
     mo(adapt.modelOverrides, { "local/qwen-32k": c32, "anthropic/claude-200k": c200, "google-vertex/gemini-1m": c1m });
-    is(adapt.modelOverrides?.["local/qwen-128k"], undefined);
+    eq(adapt.modelOverrides?.["local/qwen-128k"], clamp(128_000));
 
     const candCfg = { ...DEF, keepRecentTokens: CAND_KEEP };
     [32_768, 65_536, 128_000, 200_000, 1_000_000].forEach((win) => {
@@ -209,6 +215,7 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
 
   it("prunes deferred tools only once after compaction commits when idle (Varin #6)", async () => {
     let harness!: Harness;
+    let authorized = false;
     const pruned: Array<{ cid: number; eid: number }> = [];
     const sc = createScriptedModels({
       provider: "cmp-r", models: [{ id: "m1", contextWindow: 2048, maxTokens: 512 }],
@@ -216,7 +223,7 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     });
     const ctrl = createContextCompactionController({
       getHarness: () => harness,
-      getReserveTokens: () => 512,
+      authorizeBaseline: async (_cid, head) => authorized && head.kind === "pi.compaction",
       onCompactionBaseline: async (cid, eid) => void pruned.push({ cid: Number(cid), eid }),
     });
     const reg = createRegistry();
@@ -248,53 +255,65 @@ describe("Stage 1 & Varin #6: Adaptive Compaction, Estimation, Manual Compact & 
     await setRun({ id: "run-1" });
     eq([await prune(), pruned.length], [false, 0]);
     await setRun(undefined);
+    eq([await prune(), pruned.length], [false, 0]);
+    authorized = true;
     eq([await prune(), pruned.length], [true, 1]);
     eq([await prune(), pruned.length], [false, 1]);
   });
 });
 
 describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k Early Guard", () => {
-  it("keeps the referenced full tool output after restart and periodic maintenance unless explicitly expired", async () => {
+  const mockApi = (convId: number, isSet = false, isW = false, first = 1) => ({
+    conversationId: convId as ConversationId, taskId: 11,
+    entry: async () => ({ id: first, conversationId: convId, kind: UserEntry.kind }),
+    entries: async () => ({ items: [{ id: first, conversationId: convId, kind: UserEntry.kind }] }),
+    snapshot: async (doc: unknown) => {
+      if (doc === LiveDoc) return { run: { first, inputs: [first] } };
+      if (doc === KuloStateDoc) {
+        return isW
+          ? { conversationToTopic: {}, conversationToTicket: { [String(convId)]: "T-1" }, tickets: {}, topics: {} }
+          : { conversationToTopic: { [String(convId)]: convId === 1 ? "root" : `t_${convId}` }, conversationToTicket: {}, topics: { root: { id: "root", conversationId: 1 } } };
+      }
+      return doc === SettingsAssistantDoc ? (isSet ? { conversationId: convId, conversations: {} } : { conversations: {} }) : undefined;
+    },
+  }) as unknown as HookApi;
+  const outOf = (r?: ToolExecutionResult) => (r?.output?.[0]?.type === "text" ? r.output[0].text : "");
+
+  it("retires legacy plaintext spills during restart and periodic cleanup, preserving bound reports", async () => {
     const dir = path.join(useTempDir("kulo-overflow-retention-"), "uploads");
     const uploads = new KuloUploadStore(dir);
-    const data = Buffer.from("full evidence");
-    const saved = uploads.saveUpload({ name: "results.txt", mimeType: "text/plain", bytes: data,
-      ownerId: "agent:1", internalOnly: true, internalKind: "tool-overflow" });
-    uploads.bindAttachments([saved.id], "conversation:1", "agent:1");
-    const next = new KuloUploadStore(dir);
-    const now = Date.now() + 91 * 86_400_000;
-    expect(await next.cleanupAllAsync({ now })).toBe(0);
-    expect(next.cleanupAll({ now, overflowMaxAgeMs: 0 })).toBe(0);
-    expect(next.cleanupToolOverflows({ now })).toBe(0);
-    expect(next.readUploadBytes(next.getUpload(saved.id)!)).toEqual(data);
-    expect(next.cleanupToolOverflows({ now, maxAgeMs: 30 * 86_400_000 })).toBe(1);
-    expect(next.getUpload(saved.id)).toBeNull();
+    const save = (toolOutput: boolean) => {
+      const attachment = uploads.saveUpload({
+        name: "results.txt", mimeType: "text/plain", bytes: Buffer.from("full evidence"), ownerId: "agent:1",
+        internalOnly: true, internalKind: toolOutput ? "tool-overflow" : undefined,
+      });
+      uploads.bindAttachments([attachment.id], "conversation:1", "agent:1");
+      return attachment.id;
+    };
+    const old = save(true), report = save(false), next = new KuloUploadStore(dir);
+    expect(next.cleanupAll()).toBe(1);
+    expect(next.getUpload(old)).toBeNull();
+    const another = save(true);
+    expect(await next.cleanupAllAsync({ now: Date.now() + 91 * 86_400_000 })).toBe(1);
+    expect(next.getUpload(another)).toBeNull();
+    expect(fs.readdirSync(dir).every(name => name.startsWith(report))).toBe(true);
+    expect(next.readUploadBytes(next.getUpload(report)!).toString()).toBe("full evidence");
+    expect(next.cleanupAll()).toBe(0);
   });
 
-  it("spills allowlisted chat tools, redacts before write, replays idempotently, degrades safely", async () => {
-    const uploads = new KuloUploadStore(path.join(useTempDir("kulo-s2-"), "uploads"));
+  it("stages allowlisted chat tools, redacts before publication, replays idempotently, degrades safely", async () => {
+    const runtime = { stateDir: useTempDir("kulo-s2-"), mcpAuthority: () => "test" };
+    registerCleanup(registerDataKey(runtime.stateDir, randomBytes(32)));
+    const archive = toolOutputArchive(runtime.stateDir);
     const events: OrchestratorToolOverflowEvent[] = [];
     const secret = "kulo_raw_stage2_secret_99887766";
     let failKnown = false;
-    const afterTool = getAfterTool(createOrchestratorToolOverflowExtension({
-      uploads, redact: (t) => t.replaceAll(secret, "[已隐藏]"), isKnownSecret: (t) => failKnown || t.includes(secret),
+    const { afterTool } = toolHooks(createOrchestratorToolOverflowExtension({
+      ...runtime, redact: (t) => t.replaceAll(secret, "[已隐藏]"), isKnownSecret: (t) => failKnown || t.includes(secret),
       thresholdChars: 200, headChars: 60, tailChars: 40, onEvent: (e) => events.push(e),
     }));
-    const mockApi = (convId: number, isSet = false, isW = false) => ({
-      conversationId: convId as ConversationId,
-      snapshot: async (doc: unknown) => {
-        if (doc === KuloStateDoc) {
-          return isW
-            ? { conversationToTopic: {}, conversationToTicket: { [String(convId)]: "T-1" }, topics: {} }
-            : { conversationToTopic: { [String(convId)]: convId === 1 ? "root" : `t_${convId}` }, conversationToTicket: {}, topics: {} };
-        }
-        return doc === SettingsAssistantDoc ? (isSet ? { conversationId: convId, conversations: {} } : { conversations: {} }) : undefined;
-      },
-      agent: async () => ({ deferred: [{ name: "kulo_inspect_asset" }] }),
-    });
     const run = (call: Partial<ToolHookCall> & { id: string; name: string }, res: ToolExecutionResult, api = mockApi(1)) =>
-      afterTool({ arguments: {}, ...call }, res, api, ctx) as Promise<ToolExecutionResult | undefined>;
-    const outOf = (r?: ToolExecutionResult) => (r?.output?.[0]?.type === "text" ? r.output[0].text : "");
+      afterTool({ type: "toolCall", arguments: {}, ...call }, res, api, ctx);
     const body = `HEAD_LINE_001\n${"MIDDLE_CHUNK_DATA_".repeat(30)}\ncontains ${secret} here\n${"TRAILING_LINES_".repeat(15)}\nTAIL_END_999`;
     const bodyRes: ToolExecutionResult = { output: [{ type: "text", text: body }] };
 
@@ -304,8 +323,8 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
       { id: "c2", name: "bash" }, { id: "c3", name: "read" }, { id: "c4", name: "web_fetch" },
     ].map(async (call, i) => is(await run(
       call,
-      i === 2 ? { ...bodyRes, diagnostics: [{ level: "error" as const, code: "blocked", message: "blocked" }] } : bodyRes,
-      mockApi(i === 3 ? 99 : 1, i === 4, i === 3),
+      i === 2 ? { ...bodyRes, diagnostics: [{ severity: "error" as const, code: "blocked", message: "blocked" }] } : bodyRes,
+      mockApi(i === 3 ? 99 : 1, i === 4, i === 3, i + 2),
     ), undefined)));
 
     const orig: ToolExecutionResult = {
@@ -318,33 +337,33 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
       isError: true, details: orig.details, structuredOutput: orig.structuredOutput, control: { addTools: ["kulo_history_read"] },
     });
     const outTxt = outOf(spilled);
-    eq([spilled!.output.length, containsToolOverflowMarker(outTxt), outTxt.includes(secret)], [2, true, false]);
+    eq([spilled!.output!.length, containsToolOverflowMarker(outTxt), outTxt.includes(secret)], [2, true, false]);
     const aid = TOOL_OVERFLOW_MARKER_RE.exec(outTxt)?.[1]!;
 
-    const loaded = uploads.getUpload(aid);
-    mo(loaded?.record, { internalOnly: true, internalKind: "tool-overflow", ownerId: "agent:1" });
-    expect(loaded?.record.referenceScopes).toContain("conversation:1");
-    const disk = uploads.readUploadBytes(loaded!).toString("utf8");
-    eq([disk.includes(secret), disk.includes("[已隐藏]"), disk.includes("MIDDLE_CHUNK_DATA_")], [false, true, true]);
-
-    const repTxt = outOf(await run({ id: "spill_1", name: "web_fetch" }, { output: [{ type: "text", text: "RETRY_DIFF_".repeat(30) }] }));
-    eq([TOOL_OVERFLOW_MARKER_RE.exec(repTxt)?.[1], repTxt.includes("HEAD_LINE_001"), repTxt.includes("RETRY_DIFF_")], [aid, true, false]);
+    const turn = await activeArchiveTurn(runtime, mockApi(1), ctx);
+    const staged = archive.read(turn!.scope, { archive_id: aid }, turn!.turnKey);
+    expect(staged.status).toBe("ok");
+    expect(staged.text).not.toContain(secret);
+    expect(staged.text).toContain("[已隐藏]");
+    expect(staged.text).toContain("MIDDLE_CHUNK_DATA_");
+    const repTxt = outOf(await run({ id: "spill_1", name: "web_fetch", arguments: { url: "https://example.test" } }, orig));
+    eq(repTxt, outTxt);
 
     failKnown = true;
     const rfTxt = outOf(await run({ id: "c_rf", name: "bash" }, bodyRes));
     failKnown = false;
-    eq([rfTxt.includes("redaction_verification_failed"), rfTxt.includes("asset_id="),
+    eq([rfTxt.includes("redaction_verification_failed"), rfTxt.includes("archive_id="),
       events.some((e) => e.kind === "degraded_redaction" && e.callId === "c_rf")], [true, false, true]);
 
-    vi.spyOn(uploads, "saveUpload").mockImplementationOnce(() => {
+    vi.spyOn(archive, "stage").mockImplementationOnce(() => {
       throw new Error("ENOSPC");
     });
     const ioTxt = outOf(await run({ id: "c_io", name: "read" }, bodyRes));
-    eq([ioTxt.includes("KULO_TOOL_OVERFLOW_DEGRADED"), new RegExp(`asset_id=|${secret}`).test(ioTxt),
+    eq([ioTxt.includes("KULO_TOOL_OVERFLOW_DEGRADED"), new RegExp(`archive_id=|${secret}`).test(ioTxt),
       events.some((e) => e.kind === "degraded_io" && e.callId === "c_io")], [true, false, true]);
 
-    const defAfter = getAfterTool(createOrchestratorToolOverflowExtension({ uploads, redact: (t) => t }));
-    const runDef = (id: string, name: string, res: ToolExecutionResult) => defAfter({ id, name, arguments: {} }, res, mockApi(1), ctx);
+    const { afterTool: defAfter } = toolHooks(createOrchestratorToolOverflowExtension({ ...runtime, redact: (t) => t }));
+    const runDef = (id: string, name: string, res: ToolExecutionResult) => defAfter({ type: "toolCall", id, name, arguments: {} }, res, mockApi(1), ctx);
     const cjkOut = outOf(await runDef("c-cjk", "read", { output: [{ type: "text", text: "中文测试内容段落".repeat(2_250) }] }));
     is(TOOL_OVERFLOW_MARKER_RE.test(cjkOut), true);
     expect(Buffer.byteLength(cjkOut, "utf8")).toBeLessThan(OVERFLOW_MAX + 2_048);
@@ -352,23 +371,104 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
     const bashSpill = await runDef("c-b", "bash", {
       output: [{ type: "text", text: "log\n".repeat(2_500) }],
       diagnostics: [
-        { level: "info", code: "full_output", message: "/tmp/raw.log" },
-        { level: "error", code: "exit_code", message: "1" },
+        { severity: "info", code: "full_output", message: "/tmp/raw.log" },
+        { severity: "error", code: "exit_code", message: "1" },
       ],
     });
-    eq(bashSpill?.diagnostics?.map((d: any) => d.code), ["exit_code"]);
+    eq(bashSpill?.diagnostics?.map(d => d.code), ["exit_code"]);
 
-    is(uploads.cleanupToolOverflows({ maxAgeMs: 60_000, now: Date.now() }), 0);
-    expect(uploads.cleanupToolOverflows({ maxAgeMs: 14 * 86_400_000, expiredConversationIds: new Set([1]) })).toBeGreaterThanOrEqual(1);
-    is(uploads.getUpload(aid), null);
+    expect(fs.existsSync(path.join(runtime.stateDir, "uploads"))).toBe(false);
+    archive.discard(turn!.turnKey);
   });
 
-  it("blocks internalOnly overflow assets from dispatch, HTTP, and other topics", async () => {
+  it("applies the 32 KiB MCP and structured limit by UTF-8 bytes; a missing key returns a preview only", async () => {
+    const runtime = { stateDir: useTempDir("kulo-s2-mcp-"), mcpAuthority: () => "test", redact: (s: string) => s };
+    const invoke = (api: HookApi, id: string, text: string, structured = false) => {
+      const { afterTool } = toolHooks(createOrchestratorToolOverflowExtension(runtime));
+      return afterTool({ type: "toolCall", id, name: structured ? "query" : "kulo_connection_use", arguments: structured
+        ? {} : { operation: "mcp", params_json: JSON.stringify({ tool: "list_files" }) } }, {
+        output: [{ type: "text", text: structured ? "compact" : text }],
+        ...(structured ? { structuredOutput: { body: text } } : {}),
+      }, api, ctx);
+    };
+    const exactly32K = "文件 ".repeat(4_680) + "12345678", extra = exactly32K + "x";
+    expect(Buffer.byteLength(exactly32K)).toBe(32 * 1_024);
+    const api = mockApi(1);
+    const preview = outOf(await invoke(api, "no-key", extra));
+    expect(preview).toContain("KULO_TOOL_OVERFLOW_DEGRADED");
+    expect(preview).not.toMatch(/archive_id=|asset_id=/);
+    expect(fs.readdirSync(runtime.stateDir)).toEqual([]);
+    registerCleanup(registerDataKey(runtime.stateDir, randomBytes(32)));
+    expect(await invoke(api, "exact", exactly32K)).toBeUndefined();
+    const turn = await activeArchiveTurn(runtime, api, ctx);
+    const archive = toolOutputArchive(runtime.stateDir);
+    for (const structured of [false, true]) {
+      const text = outOf(await invoke(api, structured ? "json" : "mcp", extra, structured));
+      const archive_id = TOOL_OVERFLOW_MARKER_RE.exec(text)?.[1];
+      expect(archive_id).toBeTruthy();
+      const result = archive.read(turn!.scope, { archive_id, start_line: 1, end_line: 1 }, turn!.turnKey);
+      expect(result.status).toBe("ok");
+      expect(result.text).toContain("文件");
+    }
+    archive.discard(turn!.turnKey);
+  });
+
+  it("erases staged output on private calls and metadata, even before a health tool finishes", async () => {
+    const runtime = { stateDir: useTempDir("kulo-s2-private-"), mcpAuthority: () => "test", redact: (s: string) => s };
+    registerCleanup(registerDataKey(runtime.stateDir, randomBytes(32)));
+    const archive = toolOutputArchive(runtime.stateDir);
+    const ext = createOrchestratorToolOverflowExtension(runtime);
+    const { afterTool: after, beforeTool: before } = toolHooks(ext);
+    const raw: ToolExecutionResult = { output: [{ type: "text", text: "example\n".repeat(3_001) }] };
+    for (const [idx, name] of ["kulo_apple_health", "kulo_history_read", "kulo_memory_recall", "auth_login", "privateIds", "privateContext"].entries()) {
+      const api = mockApi(1, false, false, idx + 1);
+      const turn = await activeArchiveTurn(runtime, api, ctx);
+      const first: ToolHookCall = { type: "toolCall", id: "public", name: "read", arguments: {} };
+      const archive_id = TOOL_OVERFLOW_MARKER_RE.exec(outOf(await after(first, raw, api, ctx)))?.[1];
+      const read = () => archive.read(turn!.scope, { archive_id }, turn!.turnKey);
+      expect(read().status).toBe("ok");
+      if (name === "privateIds" || name === "privateContext") {
+        await after({ ...first, id: "private" }, { ...raw, details: { [name]: name === "privateIds" ? [1] : true } }, api, ctx);
+      } else {
+        await before({ type: "toolCall", id: "private", name, arguments: {} }, api, ctx);
+      }
+      expect(read().status).not.toBe("ok");
+      expect(outOf(await after({ ...first, id: "later" }, raw, api, ctx))).not.toContain("archive_id=");
+      expect(archive.finish(turn!.scope, turn!.turnKey)).toBe(0);
+    }
+  });
+
+  it("discards an unsealed buffer on cancellation or a changed grant without waiting for afterRun", async () => {
+    let grant = "initial";
+    const runtime = { stateDir: useTempDir("kulo-s2-cancel-"), mcpAuthority: () => grant, redact: (s: string) => s };
+    registerCleanup(registerDataKey(runtime.stateDir, randomBytes(32)));
+    const archive = toolOutputArchive(runtime.stateDir);
+    const ext = createOrchestratorToolOverflowExtension(runtime);
+    const { afterTool } = toolHooks(ext);
+    for (const first of [1, 2]) {
+      const api = mockApi(1, false, false, first);
+      const turn = await activeArchiveTurn(runtime, api, ctx);
+      const result = await afterTool({ type: "toolCall", id: "read-1", name: "read", arguments: {} }, {
+        output: [{ type: "text", text: "row\n".repeat(2_000) }],
+      }, api, ctx);
+      const archive_id = TOOL_OVERFLOW_MARKER_RE.exec(outOf(result))?.[1];
+      // Read with the original grant to distinguish an erased buffer from a denied lookup.
+      const read = () => archive.read(turn!.scope, { archive_id }, turn!.turnKey);
+      expect(read().status).toBe("ok");
+      if (first === 2) grant = "changed";
+      const snapshot = first === 1 ? mockApi(1, false, false, 0).snapshot : api.snapshot;
+      ext.revalidate({ snapshot } as Harness);
+      await waitFor(() => read().status !== "ok");
+      expect(archive.finish(turn!.scope, turn!.turnKey)).toBe(0);
+    }
+  });
+
+  it("allows same-turn reads, isolates archive and legacy internal assets from dispatch, HTTP, and other topics", async () => {
     const needle = "MIDDLE_NEEDLE_STAGE2_7741";
-    let aid = "";
+    let aid = "", legacyId = "";
     const lastRes = (req: TranscriptContext) => toolResultText(allToolResults(req).at(-1));
     const fx = await createHubFixture({
-      http: true, enableLocalEnv: true, authToken: "s2-tok",
+      http: true, enableLocalEnv: true, authToken: "s2-tok", hubInit: { dataProtection: { keyStore: new MemoryKeyStore() } },
       scripted: {
         provider: "s2-iso", models: [{ id: "m1", contextWindow: 128_000, maxTokens: 4_096 }],
         orchestrator: [
@@ -376,11 +476,12 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
           (req) => {
             const txt = lastRes(req);
             aid = TOOL_OVERFLOW_MARKER_RE.exec(txt)?.[1] ?? "";
-            return toolTurn("kulo_inspect_asset", { asset_id: aid, offset: Number(/preview_head=(\d+)/.exec(txt)?.[1] ?? 2400), limit: 8000 });
+            return toolTurn("kulo_tool_output_read", { archive_id: aid, start_line: 421, end_line: 421 });
           },
           (req) => (lastRes(req).includes(needle) ? `FOUND:${needle}` : "MISSING"),
+          () => toolTurn("kulo_tool_output_read", { archive_id: aid, start_line: 421, end_line: 421 }),
           () => toolTurn("tool_search", { query: "kulo_inspect_asset", limit: 3 }),
-          () => toolTurn("kulo_inspect_asset", { asset_id: aid, offset: 0, limit: 1000 }),
+          () => toolTurn("kulo_inspect_asset", { asset_id: legacyId, offset: 0, limit: 1000 }),
           () => "done",
         ],
       },
@@ -396,22 +497,34 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
       `${"HEADER_ROW_LONG_LINE_PAD\n".repeat(420)}${needle}\n${"FOOTER_ROW_LONG_LINE_PAD\n".repeat(700)}`,
     );
     is((await sub(fx.hub.rootConversation, "read large.txt")).status, "done");
-    expect(aid).toMatch(/^att_pub_/);
+    expect(aid).toBeTruthy();
+    expect(fx.hub.uploads.getUpload(aid)).toBeNull();
     const rootMsgs = (await fx.hub.getTopicView("root", ctx)).messages;
     is(rootMsgs.some((m) => m.role === "assistant" && m.text.includes(`FOUND:${needle}`)), true);
 
-    const enc = encodeURIComponent(aid);
+    const archivePath = `/api/uploads/${encodeURIComponent(aid)}`;
+    eq([(await fx.api!.get(archivePath)).status, (await fx.api!.get(archivePath + "/meta")).status], [404, 404]);
+    await expect(
+      fx.hub.dispatchTicket({ commandId: "s2-a", title: "t", goal: "g", scope: "s", memberId: "kulo", attachmentIds: [aid] }, ctx),
+    ).rejects.toMatchObject({ status: 400, code: "attachment_not_found" });
+
+    legacyId = fx.hub.uploads.saveUpload({ name: "old.txt", mimeType: "text/plain", ownerId: "agent:1",
+      internalOnly: true, internalKind: "tool-overflow", bytes: Buffer.from(needle) }).id;
+    fx.hub.uploads.bindAttachments([legacyId], "conversation:1", "agent:1");
+    const enc = encodeURIComponent(legacyId);
     eq([(await fx.api!.get(`/api/uploads/${enc}`)).status, (await fx.api!.get(`/api/uploads/${enc}/meta`)).status], [403, 403]);
     await expect(
-      fx.hub.dispatchTicket({ commandId: "s2-d", title: "t", goal: "g", scope: "s", memberId: "kulo", attachmentIds: [aid] }, ctx),
+      fx.hub.dispatchTicket({ commandId: "s2-d", title: "t", goal: "g", scope: "s", memberId: "kulo", attachmentIds: [legacyId] }, ctx),
     ).rejects.toMatchObject({ status: 403, code: "internal_overflow_asset_not_dispatchable" });
 
     const t2 = await fx.hub.createTopic("Iso", ctx);
     const c2 = (await fx.hub.harness.conversation(t2.conversationId as ConversationId, ctx))!;
     await sub(c2, "cross-read");
-    const res2 = (await c2.entries({}, 20, undefined, ctx)).items
-      .filter(ToolResultEntry.is).map((e) => e.model?.[0])
-      .find((m) => m?.role === "toolResult" && m.toolName === "kulo_inspect_asset");
+    const results = (await c2.entries({}, 20, undefined, ctx)).items.filter(ToolResultEntry.is).map((e) => e.model?.[0]);
+    const denied = results.find((m) => m?.role === "toolResult" && m.toolName === "kulo_tool_output_read");
+    expect(denied && contentText(denied.content)).toContain("revoked");
+    expect(JSON.stringify(results)).not.toContain(needle);
+    const res2 = results.find((m) => m?.role === "toolResult" && m.toolName === "kulo_inspect_asset");
     is(res2?.role === "toolResult" && res2.isError, true);
     expect(res2 && res2.role === "toolResult" ? contentText(res2.content) : "").toMatch(/asset_reference_denied|无权|尚未收到/);
     expect((await fx.hub.rootConversation.agent(ctx)).tools.map((t) => t.name)).toContain("kulo_inspect_asset");
@@ -475,5 +588,56 @@ describe("Stage 2: Top-Level Chat Tool Overflow, internalOnly Isolation & 200k E
 
     const cmpV = mkView([u50, { id: 51 as EntryId, kind: CompactionEntry.kind, head: 50 as EntryId, model: [] }]);
     eq([guard.projectLiveContext(cmpV, 1).compactionError, guard.isEarlyCompactionCircuitOpen(1, 51, nowMs)], [undefined, false]);
+  });
+
+  it("uses active UTF-8 bytes on idle, charges only the unmeasured suffix and suspends after ineffective installed heads", async () => {
+    const dir = useTempDir("kulo-guard-");
+    const cfg = resolveHubConfig({ stateDir: dir, model: { defaultProvider: "p", defaultModel: "m" } });
+    const user = (n: number) => ({ role: "user", content: "x".repeat(n), timestamp: 1 });
+    const tool = (n: number) => ({ role: "toolResult", content: [{ type: "text", text: "甲".repeat(n) }], timestamp: 2 });
+    const usage = { role: "assistant", provider: "p", model: "m", content: [], stopReason: "stop", timestamp: 3,
+      usage: { input: 10_000, cacheRead: 6_000, cacheWrite: 0, output: 100, totalTokens: 16_100 } };
+    const view = (entries: unknown[]) => ({ entries, docs: { "pi.live": {} } }) as unknown as ConversationView;
+    const tail = { id: 3, kind: UserEntry.kind, model: [user(100_000)] };
+    const watch = { ...view([tail]), before: 1 } as unknown as ConversationView;
+    const compact = vi.fn(async () => 10);
+    const active = [user(10), tool(87_381), tail.model[0]!];
+    const conversation = {
+      compact, agent: async () => ({}),
+      context: async () => ({ messages: active, entries: active.map((_, i) => ({ id: i + 1 })), contributions: active.map(m => [m]) }),
+    };
+    const guard = new HubContextGuard({
+      settingsStore: new LiveSettingsStore(cfg, path.join(dir, "identity")), runtimeGates: { isClosed: () => false, isHandoverBarrierActive: () => false },
+      models: { getModel: () => ({ contextWindow: 256_000 }) } as never,
+      harness: { conversation: async () => conversation, snapshot: async () => ({ topics: { root: { conversationId: 1 } } }) } as never,
+    });
+    const idle = () => guard.maybeTriggerEarlyCompaction("root", 1, undefined, watch, ctx);
+    await idle();
+    expect(compact).not.toHaveBeenCalled();
+    active[1] = tool(87_382);
+    expect((await idle())?.compacted).toBe(true);
+    const select = (taskId: number, firstKept: number, blocking = false) => guard.admitCompaction(
+      { reason: "threshold", entries: [{ id: 1 }], messages: [user(1000)], firstKept } as never,
+      { taskId, conversationId: 1, snapshot: async () => ({ compactions: [{ taskId, blocking }] }) } as never, ctx);
+    expect(await select(10, 3)).toBe(true);
+    await idle();
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await select(11, 3)).toBe(false);
+    // Selecting a different prefix and receiving a summary do not mark it installed.
+    expect(await select(12, 4)).toBe(true);
+    const install = (id: number, head: number) => guard.projectLiveContext(view([{ id, kind: CompactionEntry.kind, head, model: [user(1200)] }]), 1);
+    install(5, 4);
+    install(5, 4);
+    expect(await select(13, 6)).toBe(true);
+    install(7, 6);
+    expect(await select(14, 8)).toBe(false);
+    expect(await select(15, 8, true)).toBe(true);
+
+    guard.recordUsage(1, 8_000, usage as never);
+    const aggregate = { ...usage, kuloAggregatedUsage: true, usage: { ...usage.usage, input: 80_000, totalTokens: 86_100 } };
+    guard.recordUsage(1, 8_000, aggregate as never);
+    const measured = view([{ id: 8, kind: "pi.assistant", model: [usage] }, { id: 9, kind: "pi.assistant", model: [aggregate] },
+      { id: 10, kind: UserEntry.kind, model: [user(350)] }]);
+    mo(guard.projectLiveContext(measured, 1), { tokens: 16_300, source: "usage" });
   });
 });

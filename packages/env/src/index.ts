@@ -108,3 +108,6 @@ export {
   buildCoreStateProtectedPaths, buildSafeMcpDiscoveryEnv,
   KULO_CORE_STATE_SENSITIVE_NAMES,
 } from "./trusted-execution.js";
+export {
+  createKuloCodingTools, createKuloShellTool, normalizeShellOutput, takeShellCapture, type ShellCapture,
+} from "./shell-output.js";

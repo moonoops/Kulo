@@ -37,13 +37,17 @@ export function clampCompactionConfigForWindow(compaction: P.CompactionConfig, c
   const keepRecentTokens = Math.min(scaledKeep, Math.max(512, Math.floor(blocking * 0.45)));
   const baseBg = compaction.backgroundTokens <= 0 ? 0 : Math.min(compaction.backgroundTokens, Math.max(0, Math.floor((blocking - keepRecentTokens) * 0.5)));
   const softTrigger = Math.max(softCeiling, keepRecentTokens + 8_192);
-  const backgroundTokens = (hasExplicit || compaction.backgroundTokens === DEFAULT_COMPACTION_CONFIG.backgroundTokens) && baseBg > 0 && blocking > softTrigger
+  const adaptive = (hasExplicit || compaction.backgroundTokens === DEFAULT_COMPACTION_CONFIG.backgroundTokens) && baseBg > 0 && blocking > softTrigger
     ? Math.max(baseBg, blocking - softTrigger) : baseBg;
+  // Durable expects headroom below the blocking threshold, not the trigger itself.
+  const start = Math.max(keepRecentTokens + 8_192, Math.floor(0.60 * blocking));
+  const backgroundTokens = compaction.enabled && !hasExplicit && compaction.backgroundTokens === DEFAULT_COMPACTION_CONFIG.backgroundTokens && baseBg > 0
+    ? Math.max(adaptive, blocking - start) : adaptive;
   return { enabled: compaction.enabled, reserveTokens, keepRecentTokens, backgroundTokens };
 }
 
 export interface ComputedContextThresholds {
-  window: number; blocking: number; softLimit: number; warnLimit: number;
+  enabled: boolean; window: number; blocking: number; softLimit: number; warnLimit: number;
   reserveTokens: number; keepRecentTokens: number; backgroundTokens: number;
 }
 

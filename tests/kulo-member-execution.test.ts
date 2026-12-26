@@ -11,6 +11,7 @@ import {
   extractSystemText, reportTurn, textTurn, toolResultText, toolTurn, type HubFixture, type HubFixtureOptions,
 } from "./helpers/hub-harness.js";
 import { createGate, waitFor, writeTree } from "./helpers/temp-env.js";
+import { MemoryKeyStore } from "./helpers/domain-fixtures.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -19,10 +20,10 @@ const grant = { instructions: "会员报告和代码检查", name: "Coder", memo
 const hasSandbox = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
 const request = { commandId: "member-one", title: "对比", goal: "比较两版设置", scope: "给出检查结果" };
 
-async function setup(worker: HubFixtureOptions["worker"], orchestrator: HubFixtureOptions["orchestrator"] = "已收到") {
+async function setup(worker: HubFixtureOptions["worker"], orchestrator: HubFixtureOptions["orchestrator"] = "已收到", hubInit?: HubFixtureOptions["hubInit"]) {
   const models = [{ id: "test-model" }, { id: memberModel.defaultModel }];
   const fx = await createHubFixture({
-    enableLocalEnv: true, worker, orchestrator,
+    enableLocalEnv: true, worker, orchestrator, hubInit,
     config: { roles: {}, externalClients: {}, model: { subscriptionModels: { openai: models } } },
     scripted: { models },
   });
@@ -76,9 +77,30 @@ describe("independent API member execution", () => {
     expect(extractSystemText(ctx)).toContain(grant.instructions);
     expect(allUserText(ctx)).toContain(request.goal);
     expect(JSON.stringify(ctx)).not.toContain(grant.memory);
-    expect([...collectContextTools(ctx)].sort()).toEqual(["edit", "kulo_publish_asset", "kulo_report", "read", "write"]);
+    expect([...collectContextTools(ctx)].sort()).toEqual(["edit", "kulo_publish_asset", "kulo_report", "kulo_tool_output_read", "read", "write"]);
     expect((await hub.dispatchTicket(job)).id).toBe(card.id);
     expect(attempts(fx)).toHaveLength(1);
+  });
+
+  it("allows the active built-in member to page its own large result before the report closes the turn", async () => {
+    const body = "A".repeat(12000) + "MEMBER_MIDDLE" + "B".repeat(14000);
+    const fx = await setup([
+      toolTurn("write", { path: "evidence.txt", content: body }),
+      toolTurn("read", { path: "evidence.txt" }),
+      ctx => {
+        const archive_id = /archive_id="([^"]+)"/.exec(toolResultText(allToolResults(ctx, "read")[0]))?.[1] ?? "missing";
+        return toolTurn("kulo_tool_output_read", { archive_id, start_line: 51, end_line: 51 });
+      },
+      reportTurn("已核对原始资料"),
+    ], undefined, { dataProtection: { keyStore: new MemoryKeyStore() } });
+    const card = await fx.hub.dispatchTicket({ ...request, memberId: fx.memberId });
+    expect((await settled(fx.hub, card.id)).status).toBe("ready");
+    const ctx = attempts(fx).at(-1)!.ctx;
+    expect(allToolResultsText(ctx, "read")).toContain("archive_id=");
+    expect(allToolResultsText(ctx, "read")).not.toContain("MEMBER_MIDDLE");
+    expect(JSON.parse(toolResultText(allToolResults(ctx, "kulo_tool_output_read")[0]))).toMatchObject({
+      status: "ok", start_line: 51, end_line: 51, text: expect.stringContaining("MEMBER_MIDDLE"),
+    });
   });
 
   it("reads a new report by its task-relative path, cwd and macOS directory alias without rewriting", async () => {

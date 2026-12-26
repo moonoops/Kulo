@@ -80,6 +80,8 @@ export function arbitrateCapabilities(input: P.CapabilityArbitrationInput): Capa
     }
   }
 
+  enable("kulo_tool_output_read");
+
   // 2. Shared Capability Ports (Browser / Desktop / Android / Skill / Connections / Web / Present)
   if (!input.host.browserEnabled) {
     suppress("kulo_browser", "host_disabled");

@@ -64,6 +64,7 @@ const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "pr
 export { MainBrainStateDoc };
 type IdentityDocuments = Array<{ file: string; text: string }>;
 export interface MainBrainRunnerDeps extends Pick<MainBrainSettingsSlice, "getLivingSummary" | "getSkillBundlePaths" | "resolveEnabledMcpTools"> {
+  openOutputs?: (turn: ActiveTurn, clearEpoch: number, projectId?: string) => ActiveTurn["output"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
   harness: D.Harness;
   envManager: Pick<EnvManager, "requestExternalAgent" | "getEnvDescriptor" | "listEnvs" | "localEnvId">
@@ -99,6 +100,7 @@ export class MainBrainAcpRunner {
   constructor(deps: RunnerDeps) { this.#d = deps; this.#overlays = new MainBrainLiveUpdates(deps.onLiveChange); }
   static isActiveForSettings(s: { model?: Pick<P.ModelGatewayConfig, "mainBrain"> } | undefined) { return P.isMainBrainProviderId(s?.model?.mainBrain?.provider); }
   isActiveForSettings(s = this.#d.getSettings()) { return MainBrainAcpRunner.isActiveForSettings(s); }
+  revalidateOutputs() { for (const a of this.#active.values()) a.output?.revalidate(); }
   isBusy(cid: number) { return this.#active.has(cid) || this.#draining.has(cid) || Boolean(this.#queues.get(cid)?.length); }
   getProjectionRun(cid: number) { return { turnId: this.#overlays.get(cid)?.responseId, cancelled: this.#active.get(cid)?.cancelled }; }
   getLiveOverlay(cid: number): DS.MainBrainLiveOverlay | undefined {
@@ -116,7 +118,8 @@ export class MainBrainAcpRunner {
     return {
       markBackgroundDispatch: () => { if (!expired() && !a.isWake) a.dispatchedInput = inputId; },
       scopedTools: a.scopedTools, relayRequestId: a.relayRequestId, assistant: a.assistant, detached: a.detached, conversationId: a.conversationId, topicId: a.topicId, inputEntryIds: [...a.inputEntryIds],
-      envId: a.envId, sourceDeviceId: a.sourceDeviceId, markPrivateHealth: () => void (a.privateHealth = true),
+      output: a.output, envId: a.envId, sourceDeviceId: a.sourceDeviceId,
+      markPrivateHealth: () => { a.privateHealth = true; a.output?.discard(); },
       assertScope: async () => {
         await a.assertScope?.();
         if (expired()) throw new MainBrainScopeError("本轮对话已结束。");
@@ -169,6 +172,7 @@ export class MainBrainAcpRunner {
     }
     if (a) {
       a.cancelled = true;
+      a.output?.discard();
       if (onlyRelay) this.#queue(cid, [...a.preLaunchSteers.splice(0), ...a.deferredSteers.splice(0)], true);
       else drainSteers(a);
       if (a.runId && a.envId) {
@@ -657,6 +661,10 @@ export class MainBrainAcpRunner {
       });
       await a.assertScope();
       a.runEpoch = this.#nextEpoch(cid);
+      if (turnNatural && !a.privateHealth && !pendingAttach.block && !pendingMailbox.block && !turnContext && !carried
+        && enabledMcpTools.includes("kulo_tool_output_read")) {
+        a.output = this.#d.openOutputs?.(a, route.authority.clearTargetEpoch, topicMeta?.projectId);
+      }
       const startRes = await this.#req(client.envId, compact({
         operation: "run" as const, binding: DS.clientToExternalBinding(client), taskId: `main-brain-conv-${cid}`,
         runEpoch: a.runEpoch, requestId: a.runId, prompt: [convCtx.deltaPrefix, pendingAttach.block, pendingMailbox.block, turnContext, ...promptParts].filter(Boolean).join("\n\n"),
@@ -825,6 +833,7 @@ export class MainBrainAcpRunner {
       a.committing = true; unsubDelta?.(); unsubDelta = undefined;
       combined = await checkedNativeAnswer(this.#d, a, combined);
       await this.#commitAssistant(a, combined, item.turnId, usage, pendingAttach.tokens, pendingMailbox.tokens);
+      if (combined && !a.privateHealth && !stopped()) await a.output?.finish();
       await this.#persistBinding(cid, client, posture, sessionId, syncedId, prev, nextInstrState(), projectScope, a.memoryScope, pubWatermarks);
       await syncOutOfOrderInputs(sessionId);
       if (!profile.scoped && this.#d.updateLivingSummary && (turnNatural || (!hasAutoTurnMeta && !a.inputEntryIds.length)) && !a.relayIds.size && !items.some((s) => s.relayRequestId)) {
@@ -863,6 +872,7 @@ export class MainBrainAcpRunner {
         await this.#handleFailure(item, error, settings, selectedId, selectedKind);
       }
     } finally {
+      a.output?.discard();
       unsubDelta?.();
       a.wakePoll = undefined;
       if (this.#active.get(cid) === a) this.#active.delete(cid);

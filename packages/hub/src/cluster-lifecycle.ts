@@ -5,7 +5,7 @@ import * as E from "@kulo/env";
 import { LocalConnectionVault, createStandbyVaultNamespace, type ConnectionSecretFields, type ConnectionVaultKeyStore } from "./connection-vault.js";
 import { assertPrivateVaultDir, writePrivateVaultFile } from "./connection-vault-errors.js";
 import { compact } from "./core/validation.js";
-import { copyDataKey, isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
+import { clearEphemeralDatabases, copyDataKey, HUB_EPHEMERAL_FILES, isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
 import { discardKeys, installPromotedDataKey, KEY_RECORD, openDataKeys } from "./data-key.js";
 import { StandbyReplicator } from "./cluster-sync.js";
 import * as S from "./cluster-sync-extras.js";
@@ -234,6 +234,7 @@ async function promoteReplica(
   S.mkdir700(hubStateDir);
   let archivedStandalonePath: string | undefined;
   if (foreign) {
+    clearEphemeralDatabases(hubStateDir);
     const dir = join(standaloneBackupsDir, `hub-${stamp()}`);
     S.mkdir700(dir);
     preserveBinding(hubStateDir, dir);
@@ -262,7 +263,7 @@ async function promoteReplica(
   copyTree(repDir, hubStateDir, new Set([
     "replica-state.json", "connection-vault.json", "vault-envelope.enc", ".connection-vault.lock",
     "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE, S.BUILTIN_MEMORY_FAILOVER_PAUSE_FILE, DEVS_FILE, "uploads", "mobile-connect", "tls-identities",
-    ...S.CLUSTER_SYNC_SQLITE_WAL_SHM, ...(hp.pause ? ["health.sqlite"] : []),
+    ...HUB_EPHEMERAL_FILES, ...S.CLUSTER_SYNC_SQLITE_WAL_SHM, ...(hp.pause ? ["health.sqlite"] : []),
   ]));
   if (!hp.pause) S.rmf(hp.pauseFile);
   if (reason === "handover" && memCheck.ok) S.rmf(memPause);

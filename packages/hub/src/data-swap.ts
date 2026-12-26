@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DBS, TREES } from "./data-archive.js";
+import { clearEphemeralDatabases } from "./core/protected-sqlite.js";
 import { KEY_RECORD } from "./data-key.js";
 import { assertPrivateVaultDir, writePrivateVaultFile } from "./connection-vault-errors.js";
 
@@ -52,6 +53,7 @@ export class DataSwap {
     if (exists(this.journal)) {
       const had: unknown = JSON.parse(fs.readFileSync(this.journal, "utf8"));
       if (!Array.isArray(had) || !had.every(n => names.includes(n))) throw new Error("无法校验恢复日志，已保留原数据。");
+      clearEphemeralDatabases(this.dir);
       for (const name of names) {
         const original = path.join(this.root, "old", name), live = path.join(this.dir, name);
         if (exists(original)) {
@@ -65,6 +67,7 @@ export class DataSwap {
     this.finish();
   }
   install(stage?: string, ticket = randomUUID() as string) {
+    clearEphemeralDatabases(this.dir);
     fs.mkdirSync(this.root, { mode: 0o700 });
     const old = path.join(this.root, "old");
     assertPrivateVaultDir(path.join(old, ".secure"), true);

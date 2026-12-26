@@ -56,7 +56,7 @@ const HOME_SENSITIVE = [
 const REMOTE_CORE = [
   /(?:^|\/)(?:\.kulo-state|\.secure|\.kulo-env)(?:\/|$)/i,
   /(?:^|\/)\.kulo\/(?:connection|node-identity|cluster-membership|cluster-transition|peer)\.json$/i,
-  /(?:^|\/)(?:kulo-state|kulo|assistant|memory)\.sqlite(?:-wal|-shm|\.(?:failover-paused|redaction-pending))?$/i,
+  /(?:^|\/)(?:kulo-state|kulo|assistant|memory|tool-archive)\.sqlite(?:-wal|-shm|-journal|\.(?:failover-paused|redaction-pending))?$/i,
   /(?:^|\/)(?:connection-vault\.json|vault-envelope\.enc|sync-key\.enc|kulo-runtime-owner\.sqlite(?:-wal|-shm)?|hub-owner\.sqlite(?:-wal|-shm)?|runtime-token)$/i,
 ] as const;
 

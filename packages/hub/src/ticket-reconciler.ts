@@ -2,18 +2,20 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import * as P from "@kulo/protocol";
 import { assertExactWorkerAccess } from "./agent-routing.js";
 import { checkWorkerModelInTx, ensureConfirmedWorker } from "./worker-model-runtime.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
+import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
+import { privateMetadata } from "./orchestrator-tool-overflow.js";
 import type { AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { publishExecutionAsset } from "./content-assets.js";
 import { compact } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import {
-  assertExternalAgentScope, createExternalAgentToolHandler, ExternalAgentToolError,
+  assertExternalAgentScope, createExternalAgentToolHandler, ExternalAgentToolError, McpOutputTurn,
   type ExternalAgentReportFile, type ExternalAgentToolHost,
   type ExternalAgentToolScope,
 } from "./external-agent-tools.js";
@@ -22,7 +24,7 @@ import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
 import type { HubHostActions } from "./hub-host-actions.js";
 import type { HubWatchdog } from "./restart-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
-import { nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
+import { authorityEpoch, contextAuthorityStampInTx, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { isWorkerProjectGrantCurrent, matchesWorkerProjectGrant, workerSessionScope } from "./worker-project-scope.js";
 import { canAnswerWorkerPermission, isWorkerRelayOriginCurrent, matchesWorkerRelayRun } from "./scheduler-relay.js";
@@ -52,6 +54,7 @@ const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.Ticke
 
 type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "runtimeGates"> & {
   ports: {
+    discardOutput?: (runId: string) => void;
     watchdog: Pick<HubWatchdog, "untrack">;
     computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
     hostActions: Pick<HubHostActions, "relayRequest">;
@@ -218,6 +221,7 @@ export class TicketReconciler {
     try {
       let extPending = false;
       const ext = t.externalExecution, runId = ext?.runId, staged = stagedInfoOf(t);
+      if (runId) ports.discardOutput?.(runId);
       const isRemote = Boolean(ports.remoteAgents?.isRemoteTicket(t));
       if (runId && !(isRemote && opts.park)) {
         const reqExt = (r: P.ExternalAgentRequest) => isRemote ? ports.remoteAgents!.request(r) : envManager.requestExternalAgent(t.envId, r);
@@ -480,7 +484,44 @@ function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRec
 }
 
 export class TicketExternalRuntime {
+  readonly #outputs = new Map<string, McpOutputTurn>();
   constructor(private readonly d: ExternalRuntimeDeps) {}
+
+  revalidateOutputs() { for (const output of this.#outputs.values()) output.revalidate(); }
+
+  discardOutput(id: string) {
+    this.#outputs.get(id)?.discard();
+    this.#outputs.delete(id);
+  }
+
+  async outputBoundary(t: Readonly<P.TicketRecord>, phase: "begin" | "complete" | "discard") {
+    const id = t.externalExecution?.runId;
+    if (!id) return;
+    const prior = this.#outputs.get(id);
+    if (phase === "complete") await prior?.finish();
+    this.discardOutput(id);
+    if (phase !== "begin" || !t.workerConversationId || t.memberExecution?.previewOnly) return;
+    const { harness, connectionManager: cm, stateDir } = this.d;
+    const cid = t.workerConversationId, source = t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId;
+    const current = () => harness.commit(async tx => {
+      const live = (await tx.doc(S.KuloStateDoc)).tickets[t.id];
+      if (!live || live.status !== "running" || live.waiting || live.cleanupPending || live.externalExecution?.interruptPending
+          || !matchesWorkerRelayRun(live, t) || !await isWorkerRelayOriginCurrent(tx, live)) return;
+      if (source !== undefined) {
+        const entry = await tx.entry(source as EntryId);
+        if (!entry || entry.conversationId !== live.originConversationId || privateMetadata(entry.data) || marksPrivateHealthTurn(entry)) return;
+      }
+      const stamp = await contextAuthorityStampInTx(tx, cid);
+      return { clearEpoch: stamp.clearTargetEpoch, authorityStamp: authorityEpoch(stamp, cm.mcpAuthority()) };
+    }, BG);
+    const grant = await current();
+    if (!grant) return;
+    this.#outputs.set(id, new McpOutputTurn(stateDir, `worker:${id}`, {
+      ...grant, conversationId: cid, ticketId: t.id, projectId: t.projectId, runEpoch: t.runEpoch, nodeId: this.d.envManager.localEnvId,
+    }, async () => (await current())?.authorityStamp === grant.authorityStamp,
+    text => P.redactSensitiveText(P.redactDeviceInvitationText(text), cm.knownSecrets, { toolArchive: true }),
+    source));
+  }
 
   async #authorizedTicket(t: Readonly<P.TicketRecord>, ctx: Context) {
     const live = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[t.id];
@@ -534,7 +575,16 @@ export class TicketExternalRuntime {
         if (!fn) throw new ExternalAgentToolError("capability_unavailable", `能力内核尚未注入 ${toolName} 处理程序。`);
         return fn(scope, args);
       };
+    const output = (scope: ExternalAgentToolScope) => {
+      const turn = this.#outputs.get(scope.runId);
+      return turn?.ownsTicket(scope) ? turn : undefined;
+    };
     const host: ExternalAgentToolHost & ExternalCapabilityRuntime = {
+      output,
+      readOutput: async (scope, args) => {
+        await assertCapabilityAllowed(scope, "kulo_tool_output_read");
+        return output(scope)?.read(args) ?? { status: "unavailable" };
+      },
       service: async (scope, args) => {
         await assertCapabilityAllowed(scope, "kulo_service");
         if (!d.service) throw new ExternalAgentToolError("capability_disabled", "当前成员无法提交专业申请。");

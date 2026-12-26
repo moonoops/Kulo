@@ -7,6 +7,8 @@ import {
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
   type MainBrainPosture, type TicketCardView,
 } from "@kulo/protocol";
+import { McpOutputTurn } from "./external-agent-tools.js";
+import { privateMetadata, type ArchiveRuntime } from "./orchestrator-tool-overflow.js";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
 import { resolveScheduleCallerFromState, type WorkAuthorityGrant, type WorkTransferMode } from "./schedule-authority.js";
@@ -159,9 +161,6 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       fail("workspace_scope_denied", "当前会话未授权该工具。");
     }
     if (!ALLOWED_TOOLS.has(inv.name)) fail("main_brain_tool_unknown", "不支持此工具。");
-    const originTurn = { conversationId: turn.conversationId, inputEntryIds: [...turn.inputEntryIds] };
-
-    const callId = () => canonicalFingerprint([originTurn, inv.name, inv.callId ?? inv.args]);
     const review = /^kulo:relay:([^:]+):\d+$/.exec(turn.relayRequestId ?? "");
     if (turn.detached) {
       const args = isRecord(inv.args) ? inv.args : {};
@@ -173,9 +172,18 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           && turn.relayRequestId === `kulo:host-action-request:${args.request_id}`);
       if (inv.name !== "kulo_tasks" || !allowed) fail("review_scope_denied", "本次验收只能处理原委托。");
     }
+    if (inv.name === "kulo_tool_output_read") return turn.output?.read(inv.args) ?? { status: "unavailable" };
+    const { output, ...authorized } = turn;
+    const run = () => dispatch(inv, authorized, review);
+    return clean(await (output ? output.invoke(inv, run) : run()));
+  };
+
+  async function dispatch(inv: Parameters<MainBrainToolHandler>[0], turn: MainBrainAuthorizedTurn, review: RegExpExecArray | null) {
+    const originTurn = { conversationId: turn.conversationId, inputEntryIds: [...turn.inputEntryIds] };
+    const callId = () => canonicalFingerprint([originTurn, inv.name, inv.callId ?? inv.args]);
     switch (inv.name as MainBrainMcpToolName) {
       case "kulo_memory": {
-        return clean(await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。")));
+        return await dispatchMainBrainMemory(deps, inv.args, turn, ARG_HELPERS, () => fail("main_brain_memory_secret", "禁止写入凭据明文。"));
       }
       case "kulo_dispatch": {
         if (review || /^kulo:(?:external-permission|host-action-request|connection-request|wait-user|task-manual|watchdog):/.test(turn.relayRequestId ?? "")) {
@@ -235,14 +243,14 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         const backgroundRunning = !out.inlineDelivery && !out.blockedByPendingMerge
           && (out.ticket.status === "running" || out.ticket.status === "queued" || Boolean(out.ticket.schedule));
         if (backgroundRunning && !out.ticket.schedule) turn.markBackgroundDispatch?.();
-        return clean(compact({
+        return compact({
           task_id: out.ticket.id, ticket: out.ticket, inline_delivery: out.inlineDelivery,
           blocked_by_pending_merge: out.blockedByPendingMerge,
           ...(backgroundRunning ? {
             background_running: true,
             next_action: BACKGROUND_TASK_HINT,
           } : {}),
-        }));
+        });
       }
       case "kulo_tasks": {
         const a = argsObj(inv.args, [
@@ -257,19 +265,19 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           if (modeRaw !== "supervisor" && modeRaw !== "owner") badArg("mode 仅支持 supervisor 或 owner。");
           const targetAgentId = optText(a.member_id, "member_id", 120) ?? (turn.topicId === "root" ? "kulo" : "");
           if (!targetAgentId) badArg("请通过 member_id 指定移交目标成员。");
-          return clean({ grant: await deps.transferTaskAuthority(turn, { taskId, targetAgentId, mode: modeRaw }) });
+          return { grant: await deps.transferTaskAuthority(turn, { taskId, targetAgentId, mode: modeRaw }) };
         }
         if (a.action === "members") {
           if (!deps.getMembers) fail("main_brain_tool_unavailable", "本次无法查询候选成员。");
-          return clean(await deps.getMembers(turn.conversationId, BACKGROUND_CONTEXT));
+          return await deps.getMembers(turn.conversationId, BACKGROUND_CONTEXT);
         }
         if (a.action === "status") {
           const id = optText(a.task_id, "任务", 120);
           const list = await (turn.assistant ? deps.listTickets(turn.conversationId, id, turn.assistant) : deps.listTickets(turn.conversationId, id));
           const work = turn.topicId === "root" && !turn.detached && !turn.relayRequestId ? await deps.getMemberWork?.(turn, id) : undefined;
-          if (!work || !isRecord(list)) return clean(list);
+          if (!work || !isRecord(list)) return list;
           await turn.assertScope?.();
-          return clean(compact({ ...list, message: work.length ? undefined : list.message, member_work: work }));
+          return compact({ ...list, message: work.length ? undefined : list.message, member_work: work });
         }
         if (typeof a.action === "string" && ["inspect", "diff", "apply", "steer", "stop", "approve_permission"].includes(a.action)
           && (typeof a.task_id !== "string" || !a.task_id.trim())) {
@@ -278,20 +286,20 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         if (a.task_id !== undefined) await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
         if (a.action === "environment") {
           if (!deps.getEnvironment) fail("main_brain_tool_unavailable", "实时环境查询暂不可用。");
-          return clean(await deps.getEnvironment(turn.conversationId, turn.topicId, BACKGROUND_CONTEXT));
+          return await deps.getEnvironment(turn.conversationId, turn.topicId, BACKGROUND_CONTEXT);
         }
         if (a.action === "inspect") {
           if (!deps.inspectWorker) fail("main_brain_tool_unavailable", "任务详情查询暂不可用。");
           const inspected = await deps.inspectWorker(turn.conversationId, reqText(a.task_id, "任务", 120), BACKGROUND_CONTEXT);
           await deps.assertTaskAccess?.(turn, reqText(a.task_id, "任务", 120));
-          return clean(enrichInspectResult(inspected, reqText(a.task_id, "任务", 120)));
+          return enrichInspectResult(inspected, reqText(a.task_id, "任务", 120));
         }
         if (a.action === "diff") {
           if (!deps.inspectStagedDiff) fail("main_brain_tool_unavailable", "暂存差异查看暂不可用。");
           const id = reqText(a.task_id, "任务", 120);
           const diff = await deps.inspectStagedDiff(turn.conversationId, id, optText(a.file_path, "文件路径", 4096), BACKGROUND_CONTEXT);
           await deps.assertTaskAccess?.(turn, id);
-          return clean(diff);
+          return diff;
         }
         if (a.action === "apply") {
           if (!deps.applyStagedChanges) fail("main_brain_tool_unavailable", "暂存变更合并暂不可用。");
@@ -300,18 +308,18 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           const paths = optStrArr(a.paths, "路径", 256, 4096);
           const allowConflicts = optBool(a.allow_conflicts, "allow_conflicts");
           const askUser = optBool(a.ask_user, "ask_user");
-          return clean(await deps.applyStagedChanges(
+          return await deps.applyStagedChanges(
             compact({ commandId, ticketId, paths: paths?.length ? paths : undefined, allowConflicts, askUser, originConversationId: turn.conversationId, originTurn }),
             { conversationId: turn.conversationId, callId: `mb-apply:${turn.conversationId}:${ticketId}:${commandId}` },
             BACKGROUND_CONTEXT,
-          ));
+          );
         }
         if (a.action === "steer") {
           if (!deps.steerTicket) fail("main_brain_tool_unavailable", "任务推进能力暂不可用。");
           const ticketId = reqText(a.task_id, "任务", 120);
           const prep = await deps.prepareControlledTaskMutation?.(turn, ticketId, "steer");
           await turn.assertScope?.();
-          return clean({
+          return {
             ticket: await deps.steerTicket(compact({
               commandId: `main-brain-steer:${turn.conversationId}:${callId()}`,
               ticketId,
@@ -321,16 +329,16 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
               originTurn,
               expectedControl: prep?.expectedControl,
             }), BACKGROUND_CONTEXT),
-          });
+          };
         }
         if (a.action === "stop") {
           const id = reqText(a.task_id, "任务", 120), reason = optText(a.reason, "原因", 500) ?? "主脑请求停止任务";
           const prep = await deps.prepareControlledTaskMutation?.(turn, id, "stop");
-          return clean({
+          return {
             ticket: await deps.stopTicket(id, reason, BACKGROUND_CONTEXT, compact({
               conversationId: turn.conversationId, originTurn, expectedControl: prep?.expectedControl,
             })),
-          });
+          };
         }
         if (a.action === "approve_permission") {
           if (!deps.handleExternalAgentPermission) fail("main_brain_tool_unavailable", "外部客户端权限审批能力暂不可用。");
@@ -344,11 +352,11 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           const choiceId = optText(a.choice_id, "choice_id", 200);
           if (mode === "decide" && !choiceId) badArg("mode='decide' 时必须提供 choice_id。");
           const reason = optText(a.reason, "原因", 500);
-          return clean(await deps.handleExternalAgentPermission(
+          return await deps.handleExternalAgentPermission(
             compact({ ticketId, permissionId, runEpoch, mode, choiceId, reason }),
             { conversationId: turn.conversationId, callId: `mb-perm:${turn.conversationId}:${ticketId}:${runEpoch}:${permissionId}:${mode}` },
             BACKGROUND_CONTEXT,
-          ));
+          );
         }
         if (a.action === "decide_host_action") {
           if (!deps.decideHostAction) fail("main_brain_tool_unavailable", "本机操作审批能力暂不可用。");
@@ -357,24 +365,24 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
           if (decisionRaw !== "approve" && decisionRaw !== "deny" && decisionRaw !== "ask_user") badArg("decision 仅支持 approve/deny/ask_user。");
           const decision: "approve" | "deny" | "ask_user" = decisionRaw;
           const reason = optText(a.reason, "原因", 500);
-          return clean(await deps.decideHostAction(
+          return await deps.decideHostAction(
             compact({ requestId, decision, reason }),
             { conversationId: turn.conversationId, callId: `mb-host:${turn.conversationId}:${requestId}:${decision}` },
             BACKGROUND_CONTEXT,
-          ));
+          );
         }
         fail("main_brain_task_action_denied", "仅支持 status、members、environment、inspect、diff、apply、steer、stop、transfer、approve_permission 与 decide_host_action。");
       }
       case "kulo_messages": {
         if (!deps.messages) fail("main_brain_tool_unavailable", "消息与通知桥接暂不可用。");
-        return clean(await dispatchMainBrainMessages(deps.messages, inv.args, turn, ARG_HELPERS));
+        return await dispatchMainBrainMessages(deps.messages, inv.args, turn, ARG_HELPERS);
       }
       case "kulo_service": {
         const source = turn.inputEntryIds.at(-1);
         if (!source || turn.relayRequestId || !turn.scopedTools || turn.topicId === "root" || !deps.service) {
           fail("workspace_scope_denied", "请在当前用户对话中申请服务。");
         }
-        return clean(await deps.service(turn.conversationId, source, inv.args));
+        return await deps.service(turn.conversationId, source, inv.args);
       }
       case "kulo_evolve": {
         const source = turn.inputEntryIds.at(-1);
@@ -384,12 +392,12 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
         }
         const result = await deps.evolve(turn.conversationId, source, parseEvolverToolInput(inv.args));
         await turn.assertScope?.();
-        return clean(result);
+        return result;
       }
       case "kulo_schedule": {
         if (!deps.schedule) fail("main_brain_tool_unavailable", "周期定时与关注规则暂不可用。");
         const scheduleDeps = deps.schedule.service || !deps.service ? deps.schedule : { ...deps.schedule, service: deps.service };
-        return clean(await dispatchMainBrainSchedule(scheduleDeps, inv.args, { ...turn, turnToken: inv.turnToken }, ARG_HELPERS));
+        return await dispatchMainBrainSchedule(scheduleDeps, inv.args, { ...turn, turnToken: inv.turnToken }, ARG_HELPERS);
       }
       case "kulo_life":
       case "kulo_browser":
@@ -399,13 +407,13 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
       case "kulo_connections":
       case "kulo_web":
       case "kulo_present": {
-        return clean(await dispatchMainBrainCapability(
+        return await dispatchMainBrainCapability(
           deps.capabilities, inv.name as MainBrainCapabilityToolName, inv.args, turn, ARG_HELPERS,
           (name) => fail("main_brain_tool_unavailable", `能力工具 ${name} 暂不可用。`),
-        ));
+        );
       }
     }
-  };
+  }
 }
 
 // --- Hub Wiring ---
@@ -413,6 +421,7 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
 
 export function createMainBrainWiring(d: {
+  archive?: ArchiveRuntime & { redact(text: string): string };
   service?: MainBrainMcpDispatchDeps["service"];
   evolve?: MainBrainMcpDispatchDeps["evolve"];
   uiCards?: import("./ui-cards.js").KuloUiCards;
@@ -461,6 +470,34 @@ export function createMainBrainWiring(d: {
   };
   const runner = new MainBrainAcpRunner({
     ...d,
+    openOutputs(a, clearEpoch, projectId) {
+      const archive = d.archive;
+      if (!archive || !a.runEpoch || !a.authorityEpoch || !a.inputEntryIds.length) return;
+      const grant = archive.mcpAuthority(), cid = a.conversationId;
+      const authorityStamp = canonicalFingerprint([a.authorityEpoch, a.runId, grant]);
+      const ticketGrants = new Map<string, string>();
+      return new McpOutputTurn(archive.stateDir, `brain:${a.runId}`, {
+        conversationId: cid, runEpoch: a.runEpoch, projectId, clearEpoch, authorityStamp, nodeId: archive.nodeId,
+      }, async tasks => {
+        const inputs = [...a.inputEntryIds];
+        const eligible = await d.harness.commit(async tx => {
+          for (const id of inputs) {
+            const entry = await tx.entry(id as EntryId);
+            if (!entry || entry.conversationId !== cid || !isRealUserEntry(entry) || privateMetadata(entry.data)) return false;
+          }
+          for (const id of tasks) {
+            const [t] = await visibleAssistantTickets(tx, cid, id, a.assistant);
+            if (!t) return false;
+            const scope = canonicalFingerprint([t.runEpoch, t.projectId, t.grantRevision, t.delegation?.authorityEpoch]);
+            if (ticketGrants.has(id) && ticketGrants.get(id) !== scope) return false;
+            ticketGrants.set(id, scope);
+          }
+          return true;
+        }, BACKGROUND_CONTEXT);
+        await a.assertScope?.(a.committing);
+        return eligible && inputs.length === a.inputEntryIds.length && grant === archive.mcpAuthority() && !a.privateHealth && !a.cancelled;
+      }, archive.redact, a.inputEntryIds[0]);
+    },
     onConversationIdle: (tid, cid) => {
       void queuePostTurnSettle(cid).finally(() => d.onConversationIdle?.(tid, cid));
     },

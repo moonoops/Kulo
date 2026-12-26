@@ -1252,7 +1252,7 @@ describe("Model-native search tools & real Pi runtime", () => {
       messages: [{ role: "user" }, { role: "assistant", content: [{ type: "server_tool_use", input: { query: "ev" } }, txt("Look. ")] }],
       tools: [{ name: "kulo_dispatch" }, { type: "web_search_20250305" }],
     });
-    eq([pRes.content.length, pRes.usage.totalTokens], [2, 4]);
+    eq([pRes.content.length, pRes.usage.totalTokens, pRes.kuloAggregatedUsage], [2, 4, true]);
     mo(pRes.kuloSearchSources?.[0], { url: SRC, snippet: "Sup" });
   });
 

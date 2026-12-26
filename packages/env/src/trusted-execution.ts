@@ -14,7 +14,8 @@ export const KULO_INTERNAL_SECRET_ENV_RE =
   /^(?:KULO_APNS_PROXY_URL$|KULO_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG))/i;
 
 export const KULO_CORE_STATE_SENSITIVE_NAMES: readonly string[] = [
-  ...["kulo", "memory", "assistant", "health", "conversation-history", "authorized-history"].flatMap((n) => [`${n}.sqlite`, `${n}.sqlite-wal`, `${n}.sqlite-shm`]),
+  ...["kulo", "memory", "assistant", "health", "conversation-history", "authorized-history", "tool-archive"]
+    .flatMap((n) => [`${n}.sqlite`, `${n}.sqlite-wal`, `${n}.sqlite-shm`, `${n}.sqlite-journal`]),
   "memory.sqlite.failover-paused", "memory.sqlite.redaction-pending", "health.sqlite.failover-paused", "health.sqlite.redaction-pending", "apns-config.json", "apns-devices.json",
   "push-relay.json", "push-channels.json", "push-privacy-state.json", "apns-runtime-state.json",
   "cache/apns-runtime-state.json", "cache/push-runtime-state.json", "cache/health-import",

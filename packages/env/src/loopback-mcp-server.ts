@@ -271,6 +271,10 @@ function validBrowserStep(step: unknown): boolean {
 }
 
 function validateSharedToolSemantics(name: string, value: Record<string, unknown>): boolean {
+  if (name === "kulo_tool_output_read") {
+    return nonBlank(value.archive_id) !== nonBlank(value.tool_call_id)
+      && Number(value.end_line ?? Number.MAX_SAFE_INTEGER) >= Number(value.start_line ?? 1);
+  }
   if (name === "kulo_browser") {
     const act = value.action;
     if (act === "open") return isHttpUrl(value.url);
@@ -313,7 +317,7 @@ export interface ExternalAgentMcpScope {
   browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean;
   enabledTools?: readonly string[];
 }
-export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { name: string; args: Record<string, unknown> }
+export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { callId?: string; name: string; args: Record<string, unknown> }
 export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
   handler: (inv: ExternalAgentMcpInvocation) => Promise<unknown>; redact?: (t: string) => string;
 }
@@ -326,8 +330,12 @@ const serviceTool = T("kulo_service", "Request a scoped service in the original 
 // Keep wire names recognizable for older nodes, without offering a callable
 // schema even if a stale run still asks to enable these tools.
 const retired = <N extends ExternalAgentMcpToolName>(name: N) => ["retired", T(name, "Retired tool.", O({}), true)] as const;
+const outputReadTool = T("kulo_tool_output_read", "Read a cached tool result by archive_id or tool_call_id, 1-based inclusive lines. Never reruns a command.", O({
+  archive_id: S(512), tool_call_id: S(512), start_line: I(1, Number.MAX_SAFE_INTEGER), end_line: I(1, Number.MAX_SAFE_INTEGER), max_bytes: I(1, 65536),
+}), true);
 const EXT_SPEC_MAP: { [K in ExternalAgentMcpToolName]: readonly [ExtGroup, McpToolDef<K>] } = {
   kulo_service: ["service", serviceTool],
+  kulo_tool_output_read: ["core", outputReadTool],
   kulo_task_context: ["core", T("kulo_task_context", "Read task metadata and workspace paths.", O({}), true)],
   kulo_task_report: ["core", T("kulo_task_report", "Report progress, blocked question, or final results/files.", O({
     state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000), deliverable: S(60_000), question: S(2000),
@@ -395,8 +403,8 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
       if (name === "kulo_living_summary") return args.action === "read" || nonBlank(args.summary);
       return true;
     },
-    invoke: (name, args) => o.handler({
-      runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd, allowSubagents: o.allowSubagents, name, args,
+    invoke: (name, args, callId) => o.handler({
+      ...(callId && { callId }), runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd, allowSubagents: o.allowSubagents, name, args,
     }),
   });
 }
@@ -427,6 +435,7 @@ const LIFE_ACTIONS = [
 
 const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
   kulo_service: serviceTool,
+  kulo_tool_output_read: outputReadTool,
   kulo_evolve: T("kulo_evolve", "Diagnose triage; feedback(1 digest ID); propose app experiment/schedule. User approves/adopts/rolls back in original chat.", O({
     action: E(["diagnose", "feedback", "experiment", "schedule", "review", "rollback", "status"]),
     id: S(255), app_id: S(255), digest_ids: A(S(255)), days: I(1, 3650),
@@ -523,14 +532,15 @@ const MAIN_BRAIN_SPEC_MAP: { [K in MainBrainMcpToolName]: McpToolDef<K> } = {
     duration_seconds: I(1, 60), count: I(1, 10),
   }, ["action"]), false),
 };
-// Leave repetitive string length hints off the model-facing copy. The full schema remains
+// Leave repetitive length and JS safe-integer hints off the model-facing copy. The full schema remains
 // authoritative for every call. Keep text budgets, enums, required keys and nested shapes.
 function advertisedSchema(field: SchemaField, name?: string): SchemaField {
   const out = { ...field };
   if (out.type === "string") {
     delete out.minLength;
-    if (out.maxLength !== undefined && out.maxLength <= 256 && name !== "ref") delete out.maxLength;
+    if (out.maxLength !== undefined && (out.maxLength <= 256 || name?.endsWith("_id")) && name !== "ref") delete out.maxLength;
   }
+  if (out.maximum === Number.MAX_SAFE_INTEGER) delete out.maximum;
   if (out.items) out.items = advertisedSchema(out.items);
   if (out.properties) out.properties = Object.fromEntries(Object.entries(out.properties).map(([k, f]) => [k, advertisedSchema(f, k)]));
   return out;

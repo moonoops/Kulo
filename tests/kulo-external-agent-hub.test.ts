@@ -1028,7 +1028,7 @@ describe("Task-scoped external agent tools & loopback MCP transport", () => {
     const [m1, m2] = [mcpClient(one.server.url, a1), mcpClient(two.server.url, a2)];
     const instr = String((await m1.rpc("initialize", { protocolVersion: "2025-06-18" })).body.result?.instructions ?? "");
     noAll(instr, COL, "kulo_memory_", "kulo_connections");
-    eq(await m1.list(), [CTX_T, REP_T]);
+    eq(await m1.list(), [CTX_T, REP_T, "kulo_tool_output_read"]);
     is((await m2.call("kulo_task_exec", { command: "pwd" })).body.error.code, -32602);
     const bigCjk = "测试报告内容".repeat(4_500);
     eq([(await m1.call(REP_T, { state: "ready", summary: "完成", deliverable: bigCjk })).status, delivLen], [200, bigCjk.length]);

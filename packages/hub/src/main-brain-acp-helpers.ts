@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type * as D from "@earendil-works/pi-durable";
 import type { MainBrainEffectiveCapabilityHints, MainBrainToolHandler } from "@kulo/env";
 import type * as P from "@kulo/protocol";
+import type { McpOutputTurn } from "./external-agent-tools.js";
 import type { ChatMessageSource } from "./chat-submissions.js";
 import * as DS from "./main-brain-delta-sync.js";
 import { isSilentAckPrefix } from "./main-brain-live.js";
@@ -23,6 +24,7 @@ export type MainBrainToolScope = Pick<
 >;
 
 export interface MainBrainAuthorizedTurn {
+  output?: McpOutputTurn;
   scopedTools?: string[];
   markBackgroundDispatch?: () => void;
   relayRequestId?: string; assistant?: P.TopicAssistant; detached?: boolean;
@@ -50,6 +52,7 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
 }
 
 export interface ActiveTurn {
+  output?: McpOutputTurn;
   workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
   dispatchedInput?: number;
   turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;

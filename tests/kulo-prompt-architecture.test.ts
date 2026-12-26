@@ -147,10 +147,10 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     lacks(Object.values(sec).join("\n"), ["kulo_board", "kulo_wait"]);
 
     const tools = toolsOf(first);
-    eq(tools.length, 23);
+    eq(tools.length, 24);
     eq(tools, expect.arrayContaining([
       "kulo_dispatch", "kulo_steer", "kulo_stop", "kulo_status", "web_fetch", "web_search",
-      "read", "write", "edit", "bash", "tool_search", "kulo_ui_show", "kulo_skill_read",
+      "read", "write", "edit", "bash", "kulo_tool_output_read", "tool_search", "kulo_ui_show", "kulo_skill_read",
       "kulo_memory_recall", "kulo_memory_retain", "kulo_inspect_asset", "kulo_history_search",
       "kulo_history_read", "kulo_apple_health", "kulo_home_assistant", "kulo_lark_bridge", "kulo_service", "kulo_evolve",
     ]));
@@ -200,7 +200,7 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     await sendAndWait(f.hub, "关闭后再测");
     const off = f.reqs.at(-1)!;
     no(Boolean(secsOf(off).kulo_memory));
-    eq(toolsOf(off).length, 21);
+    eq(toolsOf(off).length, 22);
     noTools(toolsOf(off), ["kulo_memory_recall", "kulo_memory_retain"]);
 
     const vs = await f.hub.voice.snapshot();

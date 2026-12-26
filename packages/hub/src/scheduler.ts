@@ -76,6 +76,7 @@ export interface WorkerTicketTaskDependencies {
   resolveEnabledMcpTools?: (ticket: RO, context: Context) => Promise<string[]>;
   getCapabilityFlags?: (ticket: RO, context: Context) => Promise<{ browserPoolEnabled?: boolean; desktopEnabled?: boolean; androidAvailable?: boolean }>;
   commitProposedFacts?: (ticket: RO, facts: NonNullable<P.WorkerReportRecord["proposedFacts"]>, context: Context) => Promise<void>;
+  outputBoundary?: (t: RO, phase: "begin" | "complete" | "discard") => Promise<void>;
   onExternalStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
   remoteAgents?: {
     isRemoteTicket: (t: Readonly<P.TicketRecord>) => boolean;

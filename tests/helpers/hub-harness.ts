@@ -1,9 +1,12 @@
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { createOpenAIModelEntry } from "../../packages/hub/src/models.js";
+import type { CapturedRequest } from "./prefix-comparator.js";
 import fs from "node:fs";
 import path from "node:path";
 import { vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
-  createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
+  createModels, createProvider, type Provider, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
   type AssistantMessage, type FauxModelDefinition, type FauxProviderState,
   type Model, type Models, type SimpleStreamOptions, type ToolCall,
   type ToolResultMessage, type TranscriptContext,
@@ -463,3 +466,61 @@ export async function seedKuloTicket(
 export type ScriptedModelsHandle = ReturnType<typeof createScriptedModels>;
 export type HubApiClient = ReturnType<typeof createHubApiClient>;
 export type HubFixture = Awaited<ReturnType<typeof createHubFixture>>;
+
+export function respond(id: number, tool?: string, reasoning?: object) {
+  const text = "Done " + id;
+  const item = tool
+    ? { type: "function_call", id: "fc_" + id, call_id: "call_" + id, name: tool,
+        arguments: JSON.stringify(tool === "web_search" ? { query: "fixture" } : {}) }
+    : { type: "message", id: "msg_" + id, role: "assistant", content: [{ type: "output_text", text }] };
+  const response = { id: "resp_" + id, status: "completed", output: reasoning ? [reasoning, item] : [item],
+    usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } };
+  const events = [
+    { type: "response.created", response: { id: response.id } },
+    ...response.output.flatMap((part, output_index) => [
+      { type: "response.output_item.added", output_index, item: part },
+      ...(part === item && !tool ? [{ type: "response.output_text.delta", output_index, delta: text }] : []),
+      { type: "response.output_item.done", output_index, item: part },
+    ]),
+    { type: "response.completed", response },
+  ];
+  return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } });
+}
+
+export async function transportFixture(
+  reply: (index: number) => Response,
+  beforePayload?: (payload: unknown) => Promise<void>,
+) {
+  const model = createOpenAIModelEntry("fixture", "https://fixture.invalid/v1", "openai-responses", "api-fixture");
+  const models = createModels();
+  const provider: Provider = createProvider({
+    id: model.provider, models: [model], api: openAIResponsesApi(),
+    auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: { apiKey: "fixture" } }) } },
+  });
+  const captures: CapturedRequest[] = [];
+  const transport: typeof fetch = async (_url, init) => {
+    const requestJson = String(init?.body);
+    captures.push({ providerId: model.provider, apiId: model.api, requestJson });
+    return reply(captures.length);
+  };
+  models.setProvider({
+    ...provider,
+    streamSimple(m, c, opts) {
+      return provider.streamSimple(m, c, {
+        ...opts, fetch: transport,
+        onPayload: async (payload, selected) => {
+          await beforePayload?.(payload);
+          return opts?.onPayload?.(payload, selected);
+        },
+      });
+    },
+  });
+  const options = { models, modelId: model.id, provider: model.provider };
+  const { hub, close, stateDir, identityDir, localEnvRoot } = await createHubFixture(options);
+  const reopen = async () => {
+    await close();
+    return (await createHubFixture({ ...options, config: { stateDir, identityDir, localEnvRoot } })).hub;
+  };
+  return { hub, model, captures, reopen };
+}

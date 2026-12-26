@@ -7,7 +7,7 @@ import { getOrCreateClusterKek, runWithClusterKeyLock, type ConnectionSecretFiel
 import { KuloHttpError } from "./core/errors.js";
 import { readJsonFile, writeFileAtomic, writeJsonFileAtomic } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
-import { isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
+import { clearEphemeralDatabases, HUB_EPHEMERAL_FILES, isProtectedDatabase, registerDataKey } from "./core/protected-sqlite.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isAllowedLegacyHubUrl } from "./device-helpers.js";
 
@@ -22,11 +22,12 @@ export const CLUSTER_CLOUD_P2P_FILE = "kulo-cloud-p2p.json" as const;
 export const CLUSTER_PUSH_FILES = [...CLUSTER_APNS_FILES, ...CLUSTER_PUSH_V2_FILES] as const;
 export const CLUSTER_SYNC_SQLITE_SET: ReadonlySet<string> = new Set(CLUSTER_SYNC_SQLITE_DBS);
 export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = walShm(CLUSTER_SYNC_SQLITE_DBS);
-export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
+const replacedStateFiles = [
   ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE,
   "kulo.sqlite.redaction-pending", "memory.sqlite.redaction-pending",
   "conversation-history.sqlite", "authorized-history.sqlite", ...walShm(["conversation-history.sqlite", "authorized-history.sqlite"]), "backups",
 ];
+export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [...HUB_EPHEMERAL_FILES, ...replacedStateFiles];
 export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS, ...CLUSTER_SYNC_SQLITE_WAL_SHM, "devices.json", "connections.json", SYNC_META_FILE,
 ];
@@ -121,13 +122,14 @@ function withReadOnlySqlite<T>(filePath: string, fn: (db: SqliteDb) => T): T {
   finally { ignore(() => db.close()); }
 }
 export function clearStalePromotionFiles(stateDir: string) {
+  clearEphemeralDatabases(stateDir);
   const dir = join(stateDir, "cache");
   const st = lstat(dir);
   if (st) {
     if (!st.isDirectory()) fail("Unsafe Hub cache directory during promotion.");
     for (const f of ["apns-runtime-state.json", "push-runtime-state.json"]) rmf(join(dir, f));
   }
-  for (const s of CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS) rmrf(join(stateDir, s));
+  for (const s of replacedStateFiles) rmrf(join(stateDir, s));
 }
 export function readApnsDevicesVersion(file: string): number | undefined {
   try {
@@ -350,7 +352,7 @@ export function collectSnapshotIdentityFiles(identityDir: string, stateDir: stri
   const root = fs.realpathSync(stateDir);
   const excludedPaths = new Set([
     join(root, "cache"), join(root, ".secure"), join(root, "backups"), join(root, "connection-vault.json"), fs.realpathSync(snapshotsDir),
-    ...[HEALTH_DB, ...walShm([HEALTH_DB]), `${HEALTH_DB}-journal`, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE].map((n) => join(root, n)),
+    ...[HEALTH_DB, ...walShm([HEALTH_DB]), `${HEALTH_DB}-journal`, ...HUB_EPHEMERAL_FILES, ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE].map((n) => join(root, n)),
   ]);
   return walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile, excludedPaths });
 }
