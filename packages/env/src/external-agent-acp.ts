@@ -188,6 +188,53 @@ export const extractModelsFromAcpInitialize = (init: RpcValue) => {
   return Array.isArray(ms.availableModels) ? extractModelsFromAcpModelState(ms) : { models: [] };
 };
 
+export const isThoughtCfg = (r: RpcValue) => r.category === "thought_level" || r.category === "thinking" || /^(?:thought_level|thinking|thinking_level|reasoning_effort|effort|effortLevel)$/i.test(asStr(r.id));
+export function flattenOpts(items: unknown, out: RpcValue[] = []): RpcValue[] {
+  for (const i of Array.isArray(items) ? items : []) { const r = asObj(i); if (typeof r.value === "string") out.push(r); else flattenOpts(r.options, out); }
+  return out;
+}
+export const modeFromCfg = (opts: unknown) => {
+  for (const o of Array.isArray(opts) ? opts : []) { const r = asObj(o); if (r.category === "mode" || r.id === "mode") { const v = asStr(r.currentValue).trim(); if (v) return v; } }
+};
+export const modeFromSession = (s: RpcValue) => modeFromCfg(s.configOptions) || asStr(asObj(s.modes).currentModeId).trim() || undefined;
+
+export function modelsFromConfig(session: RpcValue, opts?: { hadThoughtConfig?: boolean }): {
+  models: ExternalAgentModelInfo[]; configId?: string; thoughtConfigId?: string; currentModelId?: string; currentModeId?: string;
+  effortModelIds?: Record<string, Record<string, string>>;
+} {
+  const rawModels: Array<{ id: string; name: string }> = [], efforts: string[] = [];
+  let configId: string | undefined, thoughtConfigId: string | undefined, currentModel: string | undefined;
+  for (const opt of Array.isArray(session.configOptions) ? session.configOptions : []) {
+    const r = asObj(opt);
+    if (!configId && (r.category === "model" || r.id === "model")) {
+      configId = asStr(r.id) || undefined; currentModel = asStr(r.currentValue) || undefined;
+      for (const m of flattenOpts(r.options)) rawModels.push({ id: asStr(m.value), name: asStr(m.name) || asStr(m.value) });
+    }
+    if (!thoughtConfigId && isThoughtCfg(r)) {
+      thoughtConfigId = asStr(r.id) || undefined;
+      for (const e of flattenOpts(r.options)) { const v = asStr(e.value); if (v && !efforts.includes(v)) efforts.push(v); }
+    }
+  }
+  const st = extractModelsFromAcpModelState(asObj(session.models), rawModels.length ? rawModels.map((m) => m.id) : undefined);
+  currentModel ||= st.currentModelId;
+  const byId = new Map(st.models.map((m) => [m.id, m])), src = rawModels.length ? rawModels : st.models.map(({ id, name }) => ({ id, name }));
+  const shared = efforts.length ? sortEffortTokens(efforts) : [], perModel = st.models.some((m) => m.effortCapability === "supported" || m.effortCapability === "unsupported");
+  const models: ExternalAgentModelInfo[] = src.map((item) => {
+    const fm = byId.get(item.id), def = currentModel === item.id ? { isDefault: true } : {};
+    if (perModel && fm) {
+      if (fm.effortCapability === "unsupported") return { ...item, effortCapability: "unsupported", ...def };
+      if (fm.efforts?.length) return { ...item, efforts: [...fm.efforts], effortCapability: "supported", ...def };
+    }
+    if (shared.length) return { ...item, efforts: [...shared], effortCapability: "supported", ...def };
+    const unsup = (thoughtConfigId !== undefined && !shared.length) || (opts?.hadThoughtConfig && currentModel === item.id);
+    return { ...item, effortCapability: unsup ? "unsupported" : "unknown", ...def };
+  });
+  return {
+    models, configId, thoughtConfigId, currentModelId: currentModel, currentModeId: modeFromSession(session),
+    ...(st.effortModelIds ? { effortModelIds: st.effortModelIds } : {}),
+  };
+}
+
 const SENSITIVE_FILES = new Set("config.toml hosts.yml hosts.yaml mcp.json settings.json credentials auth oauth token tokens secret secrets cookies binarycookies".split(" "));
 const SENSITIVE_RE = /^(?:\.env(?:\.[^/]+)?|\.[^/]*credentials[^/]*|(?:auth|credentials?|oauth|tokens?|secrets?)(?:[._-][a-z0-9_-]+)?\.(?:json|ya?ml|toml|txt|ini|conf|enc|dat|bin|key|pem)|.*\.(?:env|pem|key|p12|pfx|sqlite3?|db|cookies)(?:-(?:wal|shm))?)$/i;
 export function isSensitiveCredentialFilename(filePath: string): boolean {

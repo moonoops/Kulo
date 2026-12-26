@@ -1,42 +1,41 @@
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { cleanSupervisedExecution, processFingerprint, supervisedCommand } from "./worker-supervisor.js";
-import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath } from "./isolation.js";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { isWithinCanonicalDir as within } from "./platform-fs.js";
 import {
-  acpFileText, asObj, asStr, cleanupPipe, CTRL_RE, errCode, errMsg, ExternalAgentRpc, nativeAgentPipe, resolveCancelOutcome,
+  acpFileText, asObj, asStr, cleanupPipe, errCode, ExternalAgentRpc, resolveCancelOutcome,
   sha256, waitUntil, type ExternalAgentPipe, type ExternalAgentPipeFactory, type RpcValue,
 } from "./external-agent-rpc.js";
 import {
-  isBlockedCustomAcpExecutableName, isBundledClaudeSdkExecutable, isSupportedExternalAgentKind, KULO_VERSION,
+  isSupportedExternalAgentKind, KULO_VERSION,
   mainBrainPostureForKind, normalizeExternalContextUsage, resolveExternalModelEffortPolicy, validateCustomAcpArgs,
   type AgentCapabilityHints, type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentCapabilities,
   type ExternalAgentContextUsage, type ExternalAgentInputAttachment, type ExternalAgentKind, type ExternalAgentModelInfo,
   type ExternalAgentQuotaProbeResult, type ExternalModelRequirement, type ExternalWorkspaceMode, type MainBrainPosture,
-  type ExternalAgentAnswer, type ExternalAgentClarification, type ExternalAgentTokenUsage,
+  type ExternalAgentAnswer, type ExternalAgentClarification, type ExternalAgentRequest, type ExternalAgentTokenUsage,
 } from "@kulo/protocol";
 import {
-  ACP_ACTIVITY_KINDS, ACP_FLAVORS, acpClientCapabilities, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState,
-  getAcpFlavor, isSensitiveCredentialFilename, sortEffortTokens,
+  ACP_ACTIVITY_KINDS, acpClientCapabilities, extractModelsFromAcpInitialize, getAcpFlavor,
+  flattenOpts, isThoughtCfg, modeFromCfg, modeFromSession, modelsFromConfig,
 } from "./external-agent-acp.js";
 import { acpTokenUsage } from "./external-agent-usage.js";
-import { filterNativeAgentEnvironment, type NativeAgentEnvOptions } from "./external-agent-env.js";
-import { resolveCrossPlatformSpawn } from "./platform-process.js";
+import {
+  externalRuntimePaths, isProtectedAcpPath, managedNativeProcess, nativeAgentEnvironment, resolveAcpPath,
+} from "./external-agent-env.js";
 import { buildAcpCapabilityHints, type DriverEvidence } from "./external-agent-evidence.js";
-export { buildAcpCapabilityHints };
 import { buildAcpPromptBlocks, prependKuloInstructions } from "./external-agent-validation.js";
 import { buildThreePlaneTurnPrompt, isAcpCompactionNotification, type InstructionDeltaTracker, type ThreePlaneTurnPromptOptions } from "./main-brain-turn-context.js";
 import {
-  augmentedNativePath, isValidAbsolutePathSegment, KULO_CORE_STATE_SENSITIVE_NAMES,
-  parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath, stripBlockedEnv,
-} from "./trusted-execution.js";
-import {
   formatAcpTransportError, resolveWarmAcpArgs, type WarmPoolKey, type WarmSessionPool, type WarmTurnLease,
 } from "./warm-session-pool.js";
-export { augmentedNativePath, parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath };
+
+export { buildAcpCapabilityHints, modelsFromConfig };
+export {
+  approvedAgentEnv, createExternalPipeFactory, externalRuntimePaths, isProtectedAcpPath, kindBinary,
+  managedNativeProcess, nativeAgentEnvironment, resolveAcpPath, resolveExternalExecutable,
+} from "./external-agent-env.js";
+export { augmentedNativePath, parseLoginShellPathOutput, primeLoginShellPath, resolveLoginShellPath } from "./trusted-execution.js";
 export { connectCodex, probeCodexQuota } from "./external-agent-codex.js";
 export { connectPi, detectPiAuthenticated, PI_CAPABILITY_HINTS } from "./external-agent-pi.js";
 
@@ -89,24 +88,35 @@ export const externalCapabilities = (kind: Kind): ExternalAgentCapabilities => {
   const s = isSupportedExternalAgentKind(kind);
   return { resume: s, cancel: s, models: s, permissions: s, collaboration: s, terminalEvidence: kind === "grok-bot" ? "observed" : s ? "native" : "none" };
 };
-export const kindBinary: Partial<Record<Kind, string>> = {
-  codex: "codex", "claude-code": "claude", pi: "pi",
-  ...Object.fromEntries(Object.values(ACP_FLAVORS).filter((f): f is NonNullable<typeof f> => Boolean(f)).map((f) => [f.kind, f.binary])),
-};
 
-const SHIM_RELS = [".volta/bin", ".asdf/shims", ".local/share/mise/shims", ".nodenv/shims", ".pyenv/shims", ".proto/shims"];
-const CORE_DIR_RE = /(?:^|\/)(?:\.kulo-state|\.secure|cache\/health-import)(?:\/|$)/;
-const CORE_FILE_RE = /(?:^|\/)(?:connection\.json|node-identity\.json|cluster-(?:membership|transition|sync-meta)\.json|sync-key\.enc|(?:kulo|assistant|memory)\.sqlite\.(?:failover-paused|redaction-pending))$/;
-const USERNOTED_RE = /\/Library\/Group Containers\/group\.com\.apple\.usernoted(?:\/|$)/;
-const NOTIF_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/0\/com\.apple\.notificationcenter(?:\/|$)/;
-const GIT_CTL_RE = /(?:^|\/)\.git\/(?:hooks(?:\/|$)|config$)/;
-const CORE_SENSITIVE = new Set<string>(KULO_CORE_STATE_SENSITIVE_NAMES);
-const CODEX_APP_RELS = [
-  "ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-  "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-  "Codex.app/Contents/Resources/codex", "Codex.app/Contents/Resources/bin/codex",
-];
-const ACP_BLOCKED_MSG = "Custom ACP executable cannot be a generic shell, script runtime, or package runner";
+export function buildProbeRequest(
+  binding: ExternalAgentBinding, cwd: string, modelId: string | undefined, taskId: string, requestId: string,
+): Extract<ExternalAgentRequest, { operation: "run" }> {
+  return {
+    operation: "run", binding, taskId, runEpoch: 0, requestId,
+    prompt: "", cwd, readOnly: true, allowSubagents: false, timeoutMs: 30_000, modelId,
+  };
+}
+
+export function buildAcpPrewarmContext(
+  req: Extract<ExternalAgentRequest, { operation: "prewarm" }>,
+  runtime: Pick<ExternalDriverContext, "executable" | "cwd" | "warmPool" | "warmPipeFactory" | "pipe">,
+  prep?: Pick<ExternalDriverContext, "readOnly" | "noLocalClient" | "extraArgs" | "warmEnv" | "warmIsolationKey"> & { posture: MainBrainPosture },
+): ExternalDriverContext {
+  return {
+    binding: req.binding, ...runtime,
+    readOnly: prep ? prep.readOnly : true,
+    noLocalClient: prep ? prep.noLocalClient : false,
+    extraArgs: prep?.extraArgs,
+    warmEnv: prep?.warmEnv,
+    warmPosture: prep?.posture,
+    warmIsolationKey: prep?.warmIsolationKey,
+    prewarmOnly: true,
+    prompt: "", modelId: req.modelId, thinkingLevel: req.thinkingLevel, timeoutMs: 30_000, servers: [],
+    event: () => {}, session: () => {}, submitted: () => {}, complete: () => {},
+    permission: async () => "",
+  };
+}
 
 function extractAcpPermissionDetail(call: RpcValue): AcpPermissionDetail | undefined {
   const toolKind = asStr(call.kind).trim().slice(0, 64) || undefined;
@@ -126,149 +136,6 @@ function extractAcpPermissionDetail(call: RpcValue): AcpPermissionDetail | undef
     : undefined;
 }
 
-const isShimPath = (fp: string, home: string) => SHIM_RELS.some((rel) => {
-  const r = path.relative(path.join(home, ...rel.split("/")), path.resolve(fp));
-  return r !== "" && !r.startsWith("..") && !path.isAbsolute(r);
-});
-
-function mapExecErrno(err: unknown): Error {
-  const c = (err as NodeJS.ErrnoException).code;
-  if (c === "ENOENT" || c === "ENOTDIR") return new Error("Agent executable was not found on this device");
-  return new Error(c === "EACCES" || c === "EPERM" ? "Agent executable is not executable" : "Agent executable is unavailable");
-}
-
-function verifyCandidate(value: string, kind: Kind, explicit: boolean, home: string): string | undefined {
-  if (!path.isAbsolute(value) || CTRL_RE.test(value)) { if (explicit) throw new Error("Agent executable must be an absolute path"); return undefined; }
-  if (kind === "acp" && isBlockedCustomAcpExecutableName(value)) throw new Error(ACP_BLOCKED_MSG);
-  try {
-    const actual = fs.realpathSync(value);
-    if (!fs.statSync(actual).isFile()) { if (kind === "acp") throw new Error("Agent executable is unavailable"); return undefined; }
-    fs.accessSync(actual, kind === "acp" || process.platform !== "win32" ? fs.constants.X_OK : fs.constants.F_OK);
-    if (kind === "acp" && isBlockedCustomAcpExecutableName(actual)) throw new Error(ACP_BLOCKED_MSG);
-    if (kind === "claude-code" && (isBundledClaudeSdkExecutable(value) || isBundledClaudeSdkExecutable(actual))) {
-      if (explicit) throw new Error("Bundled Claude SDK executable cannot be configured as a native client");
-      return undefined;
-    }
-    return isShimPath(value, home) ? path.resolve(value) : actual;
-  } catch (err) {
-    if (!explicit) return undefined;
-    if (err instanceof Error && /Custom ACP executable|Agent executable|Bundled Claude SDK/.test(err.message)) throw err;
-    throw mapExecErrno(err);
-  }
-}
-
-export function resolveExternalExecutable(kind: Kind, requested?: string): string | undefined {
-  const home = os.homedir();
-  if (kind === "acp") return requested ? verifyCandidate(requested, "acp", true, home) : undefined;
-  const binary = kindBinary[kind];
-  if (!binary) return;
-  const req = kind === "claude-code" && isBundledClaudeSdkExecutable(requested) ? undefined : requested;
-  if (req) return verifyCandidate(req, kind, true, home);
-  const flavor = getAcpFlavor(kind);
-  const dirs = [...new Set([
-    ...augmentedNativePath().split(path.delimiter).filter(isValidAbsolutePathSegment),
-    ...(flavor?.extraToolDirs?.(home) ?? []).filter((d) => isValidAbsolutePathSegment(d) && fs.existsSync(d)),
-  ])];
-  const codexApps = CODEX_APP_RELS.flatMap((r) => [`/Applications/${r}`, path.join(home, "Applications", r)]);
-  const claudeLocal = [path.join(home, ".claude", "local", "claude")];
-  const extra = process.platform === "darwin"
-    ? [...(kind === "codex" ? codexApps : kind === "claude-code" ? claudeLocal : []), ...(flavor?.macAppPaths?.(home) ?? [])]
-    : (kind === "claude-code" ? claudeLocal : []);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
-  for (const cand of [...dirs.flatMap((d) => exts.map((e) => path.join(d, `${binary}${e}`))), ...extra]) {
-    const found = verifyCandidate(cand, kind, false, home);
-    if (found) return found;
-  }
-}
-
-export function externalRuntimePaths(executable: string): string[] {
-  let resolved = executable;
-  try { resolved = fs.realpathSync(executable); } catch { /* keep raw */ }
-  const home = (() => { try { return fs.realpathSync(os.homedir()); } catch { return path.resolve(os.homedir()); } })();
-  const roots = [executable, resolved];
-  for (let cur = path.dirname(resolved), d = 0; d < 5 && cur !== path.dirname(cur) && cur !== home; d++, cur = path.dirname(cur)) {
-    if (fs.existsSync(path.join(cur, "package.json"))) { roots.push(cur); break; }
-  }
-  if (fs.existsSync(process.execPath)) roots.push(fs.realpathSync(process.execPath));
-  return [...new Set(roots)];
-}
-
-export function approvedAgentEnv(kind: Kind): Record<string, string> {
-  const keys = kind === "codex" ? ["OPENAI_API_KEY"]
-    : kind === "claude-code" ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-      : (getAcpFlavor(kind)?.approvedEnvKeys ?? []);
-  return Object.fromEntries(keys.flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : [])));
-}
-export function nativeAgentEnvironment(kind?: Kind, options?: NativeAgentEnvOptions): NodeJS.ProcessEnv {
-  const filtered = filterNativeAgentEnvironment(process.env, kind, options);
-  filtered.PATH = augmentedNativePath(process.env.PATH ?? "");
-  return stripBlockedEnv(filtered);
-}
-
-export function managedNativeProcess(o: { executable: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; controlRoot: string; projectId?: string }) {
-  fs.mkdirSync(o.controlRoot, { recursive: true, mode: 0o700 });
-  const control = fs.mkdtempSync(path.join(o.controlRoot, "kulo-worker-control-"));
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-worker-native-"));
-  fs.writeFileSync(path.join(control, "owner.json"), JSON.stringify({
-    ownerPid: process.pid, ownerIdentity: processFingerprint(process.pid),
-    workspaceDir: o.cwd, projectId: o.projectId, temporaryDir: tmpDir, cleanupModel: "process-group",
-  }), { mode: 0o600 });
-  const env = stripBlockedEnv(o.env), spec = resolveCrossPlatformSpawn(o.executable, o.args, { env });
-  const cmd = supervisedCommand([spec.command, ...spec.args], control, undefined, { windowsVerbatimArguments: spec.windowsVerbatimArguments });
-  const child = spawn(cmd[0]!, cmd.slice(1), { cwd: o.cwd, env, stdio: "pipe", windowsHide: true });
-  let exitedDone = false, killTimer: NodeJS.Timeout | undefined;
-  const destroyIo = () => {
-    try { child.stdin.destroy(); } catch { /* ignore */ }
-    try { child.stdout.destroy(); } catch { /* ignore */ }
-    try { child.stderr.destroy(); } catch { /* ignore */ }
-  };
-  const exited = new Promise<void>((r) => {
-    const fin = () => { if (exitedDone) return; exitedDone = true; if (killTimer) { clearTimeout(killTimer); killTimer = undefined; } r(); };
-    child.once("exit", fin); child.once("error", fin);
-  });
-  const waitExit = (ms: number) => exitedDone ? Promise.resolve() : new Promise<void>((r) => {
-    const t = setTimeout(r, ms); t.unref();
-    void exited.then(() => { clearTimeout(t); r(); });
-  });
-  const close = () => {
-    try { child.stdin.end(); } catch { /* ignore */ }
-    if (exitedDone) return;
-    try { child.kill("SIGTERM"); } catch { /* ignore */ }
-    if (!killTimer) {
-      killTimer = setTimeout(() => {
-        killTimer = undefined;
-        if (!exitedDone) { destroyIo(); try { child.kill("SIGKILL"); } catch { /* ignore */ } child.unref(); }
-      }, 1_200);
-      killTimer.unref();
-    }
-  };
-  let cleaning: Promise<boolean> | undefined;
-  const cleanup = () => (cleaning ??= (async () => {
-    close();
-    await waitExit(1_200);
-    if (!exitedDone) { destroyIo(); try { child.kill("SIGKILL"); } catch { /* ignore */ } await waitExit(500); child.unref(); }
-    destroyIo();
-    const pending = await cleanSupervisedExecution(control);
-    if (!pending) { fs.rmSync(control, { recursive: true, force: true }); fs.rmSync(tmpDir, { recursive: true, force: true }); }
-    else cleaning = undefined;
-    return !pending;
-  })().catch(error => { cleaning = undefined; throw error; }));
-  return { child, close, cleanup };
-}
-
-export function createExternalPipeFactory(o: {
-  controlRoot: string; projectId?: string; kind?: Kind; trustMode?: ExecutionTrustMode; blockedEnvNames?: Iterable<string>;
-}): ExternalAgentPipeFactory {
-  return async (spec) => {
-    const m = managedNativeProcess({
-      executable: spec.executable, args: spec.args, cwd: spec.cwd, controlRoot: o.controlRoot, projectId: o.projectId,
-      env: { ...nativeAgentEnvironment(o.kind, { trustMode: o.trustMode, blockedEnvNames: o.blockedEnvNames }), ...spec.env },
-    });
-    m.child.stdout.on("data", spec.onStdout); m.child.stderr.on("data", spec.onStderr);
-    return nativeAgentPipe(m);
-  };
-}
-
 export async function attachDriverPipe(
   ctx: ExternalDriverContext, args: string[], readOnly: boolean, rpc: ExternalAgentRpc,
   onStderrText?: (text: string) => void,
@@ -286,48 +153,6 @@ export async function attachDriverPipe(
   });
   rpc.attach(pipe);
   return pipe;
-}
-
-export function resolveAcpPath(filePath: string, depth = 0): string {
-  if (depth > 40) throw new Error("Too many symbolic link levels");
-  const resolved = path.resolve(filePath), tail: string[] = [];
-  for (let cur = resolved; ;) {
-    try { const r = fs.realpathSync(cur); return tail.length ? path.join(r, ...tail.reverse()) : r; }
-    catch {
-      try {
-        if (fs.lstatSync(cur).isSymbolicLink()) {
-          const lk = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-          return resolveAcpPath(tail.length ? path.join(lk, ...tail.reverse()) : lk, depth + 1);
-        }
-      } catch { /* non-existent */ }
-      const parent = path.dirname(cur);
-      if (parent === cur) return resolved;
-      tail.push(path.basename(cur)); cur = parent;
-    }
-  }
-}
-
-export function isProtectedAcpPath(target: string, includeGit: boolean, currentKind?: Kind, trustMode?: ExecutionTrustMode): boolean {
-  const norm = target.replace(/\\/g, "/");
-  const core = process.platform === "darwin" || process.platform === "win32" ? norm.toLowerCase() : norm;
-  if (CORE_DIR_RE.test(core) || CORE_SENSITIVE.has(path.posix.basename(core)) || CORE_FILE_RE.test(core)) return true;
-  if (trustMode === "trusted") return false;
-  if (USERNOTED_RE.test(norm) || NOTIF_RE.test(norm) || (includeGit && GIT_CTL_RE.test(norm))) return true;
-  let c = target;
-  if (path.isAbsolute(target)) {
-    try { c = canon(target); } catch { /* keep raw */ }
-    if (process.platform === "darwin" && isApplicationPrivatePath(c)) return true;
-  }
-  for (const entry of canonicalDefaultProtectedPaths()) {
-    if (!within(c, entry)) continue;
-    if (!includeGit && currentKind) {
-      const home = os.homedir();
-      const inOwn = acpReadableSkillSubdirs(currentKind).some((rel) => { try { return within(c, canon(path.join(home, rel))); } catch { return false; } });
-      if (inOwn && !isSensitiveCredentialFilename(c)) return false;
-    }
-    return true;
-  }
-  return false;
 }
 
 function createAcpLocalClient(ctx: ExternalDriverContext) {
@@ -419,53 +244,7 @@ function createAcpLocalClient(ctx: ExternalDriverContext) {
   };
 }
 
-const isThoughtCfg = (r: RpcValue) => r.category === "thought_level" || r.category === "thinking" || /^(?:thought_level|thinking|thinking_level|reasoning_effort|effort|effortLevel)$/i.test(asStr(r.id));
-function flattenOpts(items: unknown, out: RpcValue[] = []): RpcValue[] {
-  for (const i of Array.isArray(items) ? items : []) { const r = asObj(i); if (typeof r.value === "string") out.push(r); else flattenOpts(r.options, out); }
-  return out;
-}
-const modeFromCfg = (opts: unknown) => {
-  for (const o of Array.isArray(opts) ? opts : []) { const r = asObj(o); if (r.category === "mode" || r.id === "mode") { const v = asStr(r.currentValue).trim(); if (v) return v; } }
-};
-const modeFromSession = (s: RpcValue) => modeFromCfg(s.configOptions) || asStr(asObj(s.modes).currentModeId).trim() || undefined;
 const firstNum = (...vals: unknown[]) => vals.find((v): v is number => typeof v === "number" && Number.isFinite(v));
-
-export function modelsFromConfig(session: RpcValue, opts?: { hadThoughtConfig?: boolean }): {
-  models: Model[]; configId?: string; thoughtConfigId?: string; currentModelId?: string; currentModeId?: string;
-  effortModelIds?: Record<string, Record<string, string>>;
-} {
-  const rawModels: Array<{ id: string; name: string }> = [], efforts: string[] = [];
-  let configId: string | undefined, thoughtConfigId: string | undefined, currentModel: string | undefined;
-  for (const opt of Array.isArray(session.configOptions) ? session.configOptions : []) {
-    const r = asObj(opt);
-    if (!configId && (r.category === "model" || r.id === "model")) {
-      configId = asStr(r.id) || undefined; currentModel = asStr(r.currentValue) || undefined;
-      for (const m of flattenOpts(r.options)) rawModels.push({ id: asStr(m.value), name: asStr(m.name) || asStr(m.value) });
-    }
-    if (!thoughtConfigId && isThoughtCfg(r)) {
-      thoughtConfigId = asStr(r.id) || undefined;
-      for (const e of flattenOpts(r.options)) { const v = asStr(e.value); if (v && !efforts.includes(v)) efforts.push(v); }
-    }
-  }
-  const st = extractModelsFromAcpModelState(asObj(session.models), rawModels.length ? rawModels.map((m) => m.id) : undefined);
-  currentModel ||= st.currentModelId;
-  const byId = new Map(st.models.map((m) => [m.id, m])), src = rawModels.length ? rawModels : st.models.map(({ id, name }) => ({ id, name }));
-  const shared = efforts.length ? sortEffortTokens(efforts) : [], perModel = st.models.some((m) => m.effortCapability === "supported" || m.effortCapability === "unsupported");
-  const models: Model[] = src.map((item) => {
-    const fm = byId.get(item.id), def = currentModel === item.id ? { isDefault: true } : {};
-    if (perModel && fm) {
-      if (fm.effortCapability === "unsupported") return { ...item, effortCapability: "unsupported", ...def };
-      if (fm.efforts?.length) return { ...item, efforts: [...fm.efforts], effortCapability: "supported", ...def };
-    }
-    if (shared.length) return { ...item, efforts: [...shared], effortCapability: "supported", ...def };
-    const unsup = (thoughtConfigId !== undefined && !shared.length) || (opts?.hadThoughtConfig && currentModel === item.id);
-    return { ...item, effortCapability: unsup ? "unsupported" : "unknown", ...def };
-  });
-  return {
-    models, configId, thoughtConfigId, currentModelId: currentModel, currentModeId: modeFromSession(session),
-    ...(st.effortModelIds ? { effortModelIds: st.effortModelIds } : {}),
-  };
-}
 
 function extractXaiComplete(method: string, params: RpcValue) {
   let src: RpcValue | undefined, sid = asStr(params.sessionId) || undefined;

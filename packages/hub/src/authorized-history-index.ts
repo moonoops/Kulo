@@ -4,12 +4,13 @@ import { SqliteDb } from "./core/sqlite-db.js";
 import { denied, signature, type AuthorizedText, type HistorySourceAccess } from "./authorized-history-access.js";
 import { blobToFloat32, dotProduct, float32ToBlob, l2Normalize, tokenizeForMemoryFts } from "./memory-text-tokens.js";
 import type { HistoryQuery } from "./history-relevance.js";
-import { rankHistory, type HistoryFragment } from "./history-ranking.js";
+import { normalizeHistory, rankHistory, type HistoryFragment } from "./history-ranking.js";
 import {
   RAWRAG_WINDOW_MAX_CHARS, chunkDialogueTurnsForRawRag, withinRawRagWindowGap,
   type RawRagDialogueTurn,
 } from "./rawrag-chunker.js";
 import { diversifyByGroup, filterAdaptiveVectorHits } from "./rawrag-ranking.js";
+export { normalizeHistory };
 export { chunkDialogueTurnsForRawRag, chunkForRawRag } from "./rawrag-chunker.js";
 
 const schema = `
@@ -72,7 +73,6 @@ export type HistoryPosition = { cid: number; version: string; last: number };
 export type HistoryCandidate = { cid: number; eid: number; first_id: number; last_id: number; digest: string; version: string };
 export type PendingHistoryChunk = { id: number; cid: number; version: string; text: string; windowEids: number[] };
 export type HistoryLink = HistoryCandidate & { caller: number; scope: P.MemoryHistoryScope; offset: number; policy: string };
-export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
 // Skip other projects' posting lists early. This hint is never an access grant.
 const partition = (project?: string | null) => "scope" + signature(project ?? null).slice(0, 16);
 const lexemes = (normalized: string, bucket: string) => bucket + " " + tokenizeForMemoryFts(normalized, 1024).join(" ");

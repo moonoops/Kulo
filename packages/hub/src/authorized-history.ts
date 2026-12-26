@@ -8,7 +8,7 @@ import {
   authorizedTurn, choices, conflict, denied, historyAccess, historyView, invalid, signature, sourceBinding, updateHistoryBoundary,
   type AuthorizedText, type HistoryAccess, type HistoryAccessDeps, type HistorySourceAccess,
 } from "./authorized-history-access.js";
-import { AuthorizedHistoryIndex, normalizeHistory, type HistoryCandidate, type PendingHistoryChunk } from "./authorized-history-index.js";
+import { AuthorizedHistoryIndex, type HistoryCandidate, type PendingHistoryChunk } from "./authorized-history-index.js";
 import { extractRawUserQuery, MemoryContextEntry, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
 import { noRequestedQuote, quoteContext, requestedQuoteNote, requestedQuoteSources, requestedQuoteSubject } from "./authorized-history-request.js";
 import { SerialQueue } from "./core/json-store.js";
@@ -17,11 +17,11 @@ import { KuloUserEntry } from "./chat-submissions.js";
 import { readWorkspaceAuthor, WORKSPACE_REPLY } from "./workspace-context.js";
 import { asksAboutHistory, historyQuery, isOnlyQuestion, naturalHistorySearch } from "./history-relevance.js";
 import { HistorySearchCoverage, promoteUnseen, restoreSearchOrder } from "./history-search-coverage.js";
-import { MEMORY_FTS_STOPWORDS, stripStructuredQueryPrefixes, tokenizeForMemoryFts } from "./memory-text-tokens.js";
+import { firstMatchOffset, normalizeHistory, pickBestWindowTurn, queryTokensForWindow, sliceSpeakerSafeExcerpt } from "./history-ranking.js";
 import type { RawRagHistoryCandidateInput } from "./rawrag-service.js";
 import {
   LEADING_SPEAKER_PREFIX_RE, RAWRAG_NEIGHBOR_SNIPPET_MAX_CHARS, RAWRAG_SEARCH_NEIGHBOR_MAX_CHARS, RAWRAG_WINDOW_MAX_GAP_MS,
-  isTrivialAck, safeSliceEnd, safeSliceStart, truncateNeighborSnippet,
+  isTrivialAck, truncateNeighborSnippet,
 } from "./rawrag-chunker.js";
 
 interface HistoryDeps extends HistoryAccessDeps {
@@ -55,110 +55,6 @@ const quoteOnlyPolicy = (base: string) => signature([base, "quote-only"]);
 const citation = (ref: string) => "[查看原话](#kulo-source-" + ref + ")";
 const date = (at: number) => at > 0 && at < 8.64e15 ? new Date(at).toISOString().slice(0, 10) : "";
 const changed = () => { throw new Error("History changed during indexing"); };
-
-function queryTokensForWindow(rawQuery: string, extraTerms: readonly string[] = []): string[] {
-  const norm = normalizeHistory(stripStructuredQueryPrefixes(rawQuery));
-  const rawToks = tokenizeForMemoryFts(norm, 64);
-  const meaningful = rawToks.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
-  const base = meaningful.length ? meaningful : rawToks;
-  const extras = extraTerms.filter((t) => t.length >= 2 && !MEMORY_FTS_STOPWORDS.has(t));
-  return [...new Set([...base, ...extras])];
-}
-
-function scoreTurnForQuery(text: string, queryTokens: readonly string[]): number {
-  if (!queryTokens.length) return 0;
-  const norm = normalizeHistory(text);
-  const turnToks = new Set(tokenizeForMemoryFts(norm, 512));
-  let score = 0;
-  for (const tok of queryTokens) {
-    if (turnToks.has(tok) || (tok.length >= 2 && norm.includes(tok))) {
-      score += tok.length >= 4 ? 1.5 : 1;
-    }
-  }
-  return score;
-}
-
-function firstMatchOffset(text: string, queryTokens: readonly string[]): number {
-  if (!queryTokens.length) return 0;
-  const norm = normalizeHistory(text);
-  let best = Infinity;
-  for (const tok of queryTokens) {
-    if (tok.length < 2) continue;
-    const idx = norm.indexOf(tok);
-    if (idx >= 0 && idx < best) best = idx;
-  }
-  return Number.isFinite(best) ? best : 0;
-}
-
-function pickBestWindowTurn(
-  candidates: ReadonlyArray<{ cand: HistoryCandidate; item: AuthorizedText }>,
-  hit: HistoryCandidate & { semantic?: boolean },
-  queryTokens: readonly string[],
-  preferAssistant = false,
-): { cand: HistoryCandidate; item: AuthorizedText } | undefined {
-  if (!candidates.length) return undefined;
-  if (candidates.length === 1 || !hit.semantic) {
-    return candidates.find((v) => v.cand.eid === hit.eid) ?? candidates[0];
-  }
-  const scored = candidates.map((v) => ({
-    v,
-    score: scoreTurnForQuery(v.item.text, queryTokens),
-    nonQuestion: !isOnlyQuestion(v.item.text),
-    isAnchor: v.cand.eid === hit.eid,
-  }));
-  scored.sort((a, b) =>
-    (Math.abs(b.score - a.score) > 1e-6 ? b.score - a.score : 0)
-    || (preferAssistant ? Number(b.v.item.role === "assistant") - Number(a.v.item.role === "assistant") : 0)
-    || Number(b.nonQuestion) - Number(a.nonQuestion)
-    || Number(b.isAnchor) - Number(a.isAnchor)
-    || Number(b.v.item.role === "user") - Number(a.v.item.role === "user")
-    || b.v.cand.eid - a.v.cand.eid,
-  );
-  return scored[0]!.v;
-}
-
-function sliceSpeakerSafeExcerpt(
-  fullText: string,
-  rawOffset: number,
-  maxChars: number,
-  collapseWhitespace: boolean,
-  snapBoundary = false,
-  minMatchEnd = 0,
-): { offset: number; excerpt: string; truncatedEnd: boolean } {
-  let offset = safeSliceStart(fullText, Math.max(0, rawOffset));
-  let prefix = "";
-  if (offset > 0) {
-    const m = fullText.match(LEADING_SPEAKER_PREFIX_RE);
-    if (m && m[0].length <= 36) {
-      if (offset <= m[0].length) offset = 0;
-      else prefix = `${m[0].trimEnd()} …`;
-    }
-  }
-  const bodyBudget = Math.max(16, maxChars - prefix.length);
-  if (prefix && offset + maxChars >= fullText.length && fullText.length > bodyBudget) {
-    offset = safeSliceStart(fullText, Math.max(offset, fullText.length - bodyBudget));
-  }
-  let end = safeSliceEnd(fullText, offset + bodyBudget);
-  if (snapBoundary && end < fullText.length && bodyBudget >= 120) {
-    const floor = safeSliceStart(fullText, Math.max(offset + Math.floor(bodyBudget * 0.8), minMatchEnd));
-    if (floor < end) {
-      const tail = fullText.slice(floor, end);
-      const hit = Math.max(
-        tail.lastIndexOf("\n"),
-        tail.lastIndexOf("。"),
-        tail.lastIndexOf("！"),
-        tail.lastIndexOf("？"),
-        tail.lastIndexOf(". "),
-        tail.lastIndexOf("! "),
-        tail.lastIndexOf("? "),
-      );
-      if (hit >= 0) end = safeSliceEnd(fullText, floor + hit + 1);
-    }
-  }
-  const rawBody = fullText.slice(offset, end);
-  const body = collapseWhitespace ? rawBody.replace(/\s+/g, " ").trim() : rawBody;
-  return { offset, excerpt: body ? (prefix ? `${prefix}${body}` : body) : "", truncatedEnd: end < fullText.length };
-}
 
 // A group follow-up is a signed reply marker, never a second user message.
 // Recheck the original request and intervening privacy flags on every read.

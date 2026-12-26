@@ -1,5 +1,10 @@
+import type { AuthorizedText } from "./authorized-history-access.js";
 import type { HistoryCandidate } from "./authorized-history-index.js";
 import { chineseRecallQuestion, isOnlyQuestion, type HistoryQuery } from "./history-relevance.js";
+import { MEMORY_FTS_STOPWORDS, stripStructuredQueryPrefixes, tokenizeForMemoryFts } from "./memory-text-tokens.js";
+import { LEADING_SPEAKER_PREFIX_RE, safeSliceEnd, safeSliceStart } from "./rawrag-chunker.js";
+
+export const normalizeHistory = (t: string) => t.normalize("NFKC").toLowerCase();
 
 export type HistoryFragment = HistoryCandidate & {
   role: "user" | "assistant";
@@ -151,4 +156,108 @@ export function rankHistory(rows: HistoryFragment[], q: HistoryQuery, limit: num
   }
   if (deep && !roleFiltered) preferSpeakerReports(hits, q);
   return hits.slice(0, limit);
+}
+
+export function queryTokensForWindow(rawQuery: string, extraTerms: readonly string[] = []): string[] {
+  const norm = normalizeHistory(stripStructuredQueryPrefixes(rawQuery));
+  const rawToks = tokenizeForMemoryFts(norm, 64);
+  const meaningful = rawToks.filter((t) => !MEMORY_FTS_STOPWORDS.has(t));
+  const base = meaningful.length ? meaningful : rawToks;
+  const extras = extraTerms.filter((t) => t.length >= 2 && !MEMORY_FTS_STOPWORDS.has(t));
+  return [...new Set([...base, ...extras])];
+}
+
+function scoreTurnForQuery(text: string, queryTokens: readonly string[]): number {
+  if (!queryTokens.length) return 0;
+  const norm = normalizeHistory(text);
+  const turnToks = new Set(tokenizeForMemoryFts(norm, 512));
+  let score = 0;
+  for (const tok of queryTokens) {
+    if (turnToks.has(tok) || (tok.length >= 2 && norm.includes(tok))) {
+      score += tok.length >= 4 ? 1.5 : 1;
+    }
+  }
+  return score;
+}
+
+export function firstMatchOffset(text: string, queryTokens: readonly string[]): number {
+  if (!queryTokens.length) return 0;
+  const norm = normalizeHistory(text);
+  let best = Infinity;
+  for (const tok of queryTokens) {
+    if (tok.length < 2) continue;
+    const idx = norm.indexOf(tok);
+    if (idx >= 0 && idx < best) best = idx;
+  }
+  return Number.isFinite(best) ? best : 0;
+}
+
+export function pickBestWindowTurn(
+  candidates: ReadonlyArray<{ cand: HistoryCandidate; item: AuthorizedText }>,
+  hit: HistoryCandidate & { semantic?: boolean },
+  queryTokens: readonly string[],
+  preferAssistant = false,
+): { cand: HistoryCandidate; item: AuthorizedText } | undefined {
+  if (!candidates.length) return undefined;
+  if (candidates.length === 1 || !hit.semantic) {
+    return candidates.find((v) => v.cand.eid === hit.eid) ?? candidates[0];
+  }
+  const scored = candidates.map((v) => ({
+    v,
+    score: scoreTurnForQuery(v.item.text, queryTokens),
+    nonQuestion: !isOnlyQuestion(v.item.text),
+    isAnchor: v.cand.eid === hit.eid,
+  }));
+  scored.sort((a, b) =>
+    (Math.abs(b.score - a.score) > 1e-6 ? b.score - a.score : 0)
+    || (preferAssistant ? Number(b.v.item.role === "assistant") - Number(a.v.item.role === "assistant") : 0)
+    || Number(b.nonQuestion) - Number(a.nonQuestion)
+    || Number(b.isAnchor) - Number(a.isAnchor)
+    || Number(b.v.item.role === "user") - Number(a.v.item.role === "user")
+    || b.v.cand.eid - a.v.cand.eid,
+  );
+  return scored[0]!.v;
+}
+
+export function sliceSpeakerSafeExcerpt(
+  fullText: string,
+  rawOffset: number,
+  maxChars: number,
+  collapseWhitespace: boolean,
+  snapBoundary = false,
+  minMatchEnd = 0,
+): { offset: number; excerpt: string; truncatedEnd: boolean } {
+  let offset = safeSliceStart(fullText, Math.max(0, rawOffset));
+  let prefix = "";
+  if (offset > 0) {
+    const m = fullText.match(LEADING_SPEAKER_PREFIX_RE);
+    if (m && m[0].length <= 36) {
+      if (offset <= m[0].length) offset = 0;
+      else prefix = `${m[0].trimEnd()} …`;
+    }
+  }
+  const bodyBudget = Math.max(16, maxChars - prefix.length);
+  if (prefix && offset + maxChars >= fullText.length && fullText.length > bodyBudget) {
+    offset = safeSliceStart(fullText, Math.max(offset, fullText.length - bodyBudget));
+  }
+  let end = safeSliceEnd(fullText, offset + bodyBudget);
+  if (snapBoundary && end < fullText.length && bodyBudget >= 120) {
+    const floor = safeSliceStart(fullText, Math.max(offset + Math.floor(bodyBudget * 0.8), minMatchEnd));
+    if (floor < end) {
+      const tail = fullText.slice(floor, end);
+      const hit = Math.max(
+        tail.lastIndexOf("\n"),
+        tail.lastIndexOf("。"),
+        tail.lastIndexOf("！"),
+        tail.lastIndexOf("？"),
+        tail.lastIndexOf(". "),
+        tail.lastIndexOf("! "),
+        tail.lastIndexOf("? "),
+      );
+      if (hit >= 0) end = safeSliceEnd(fullText, floor + hit + 1);
+    }
+  }
+  const rawBody = fullText.slice(offset, end);
+  const body = collapseWhitespace ? rawBody.replace(/\s+/g, " ").trim() : rawBody;
+  return { offset, excerpt: body ? (prefix ? `${prefix}${body}` : body) : "", truncatedEnd: end < fullText.length };
 }

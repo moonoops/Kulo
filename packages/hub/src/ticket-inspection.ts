@@ -318,6 +318,71 @@ export class TicketBoardProjection {
   }
 }
 
+const TERMINAL_TICKET_STATUSES = new Set(["ready", "closed", "failed", "stopped"]);
+export const BACKGROUND_TASK_HINT = "Task accepted. Do NOT poll kulo_tasks in a loop. Briefly acknowledge it and end your turn. Await [KULO_WORKER_RELAY].";
+
+function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean, id: string): {
+  completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string;
+} {
+  if (!TERMINAL_TICKET_STATUSES.has(status)) {
+    return {
+      next_action: status === "waiting" || status === "blocked"
+        ? "Explain the blocker and any decision needed. Continue the same task_id only when authorized." : BACKGROUND_TASK_HINT,
+    };
+  }
+  const state_label = status === "ready"
+    ? "completed (ready for delivery)"
+    : status === "closed" ? "completed (closed)" : status === "failed" ? "failed (terminal)" : "stopped (terminal)";
+  const next_action = status === "ready"
+    ? (hasPendingStagedDiff
+      ? `Changes are staged. Review via kulo_tasks(action='diff', task_id=${JSON.stringify(id)}). Only after authorization use kulo_tasks(action='apply', task_id=${JSON.stringify(id)}). A failed lookup is no reason to repeat a write.`
+      : "Execution completed. Check the result against the request. Report supported facts and gaps. Do NOT wait or poll further.")
+    : status === "closed"
+      ? "Task closed. Report only verified outcomes when asked."
+      : "Task ended in a terminal non-success state. Report the error or blocker plainly to the user.";
+  return compact({
+    completed: true as const,
+    state_label,
+    ...(status === "ready" ? { has_pending_staged_diff: hasPendingStagedDiff } : {}),
+    next_action,
+  }) as { completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string };
+}
+
+function hasPendingStagedDiffRecord(t: P.TicketRecord): boolean {
+  if (t.status !== "ready" || isStagedDraft(t)) return false;
+  if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt && Boolean(t.workspaceStaging.stagedCwd)) return true;
+  return Boolean(t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt && t.externalExecution.stagedCwd);
+}
+
+export function enrichInspectResult(inspected: unknown, taskId: string): unknown {
+  if (!inspected || typeof inspected !== "object" || Array.isArray(inspected)) return inspected;
+  const rec = inspected as Record<string, unknown>;
+  const status = typeof rec.status === "string" ? rec.status : undefined;
+  if (!status) return inspected;
+  const ext = rec.external && typeof rec.external === "object" ? rec.external as Record<string, unknown> : undefined;
+  const hasPendingStagedDiff = status === "ready" && !rec.stagedDraft && (rec.pendingWorkspaceApply === true
+    || (ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd) && !ext?.stagedAppliedAt));
+  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff, taskId);
+  const terminalPhase = TERMINAL_TICKET_STATUSES.has(status)
+    ? (status === "ready" || status === "closed" ? "completed" : status)
+    : rec.phase;
+  return compact({ ...rec, task_id: taskId, phase: terminalPhase, ...hints });
+}
+
+export const sumTicket = (t: P.TicketRecord, redact: (s: string) => string) => compact({
+  id: t.id, task_id: t.id, title: redact(t.title), status: t.status, executor: t.memberExecution?.name, envId: t.envId, projectId: t.projectId,
+  runEpoch: t.runEpoch, waiting: Boolean(t.waiting), updatedAt: t.updatedAt, schedule: t.schedule,
+  stagedDraft: isStagedDraft(t) || undefined,
+  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t), t.id),
+  pendingPermissions: t.status === "running" && t.externalExecution?.pendingPermissions?.length
+    ? t.externalExecution.pendingPermissions.map((p) => ({
+        id: p.id, title: redact(p.title).slice(0, 200),
+        choices: p.choices.map((c) => ({ id: c.id, label: redact(c.label) })),
+      }))
+    : undefined,
+  summary: t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 2000) : undefined,
+});
+
 type InspectionDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "uploads" | "connectionManager" | "liveSettings"> & {
   watchdog: Pick<HubWatchdog, "getLastActivityAt">; stateDir: string; defaultIdentityDir: string;
   hydrateMessages: (entries: readonly EntryRecord[], conversationId: number, options?: DisplayMessageOptions) => Promise<P.ChatDisplayItem[]>;

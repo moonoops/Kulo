@@ -1,7 +1,13 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ExternalAgentRequest } from "@kulo/protocol";
 import { initialEvidence, matchesChatThread } from "./external-agent-evidence.js";
-import type { StoredRun } from "./external-agent-persist.js";
+import { isTermState, type StoredRun } from "./external-agent-persist.js";
 import { sha256 } from "./external-agent-rpc.js";
+import { canonicalExecutionPath as canon } from "./isolation.js";
+import { isWithinCanonicalDir as within } from "./platform-fs.js";
+import type { ProjectDirectoryRegistry } from "./project-directories.js";
 
 type Request = Extract<ExternalAgentRequest, { operation: "run" }>;
 
@@ -63,4 +69,54 @@ export function checkRunAdmission(req: Request, runs: ReadonlyMap<string, Stored
     }
   }
   return fingerprint;
+}
+
+export function overlapsProtectedWorkspace(reg: ProjectDirectoryRegistry, rootDir: string, cand: string): boolean {
+  const root = canon(rootDir);
+  return reg.protectedPaths().map(canon).some((p) => within(cand, p) && !(p !== root && within(root, p) && within(cand, root)));
+}
+
+export function resolveRunWorkspace(
+  req: Request, reg: ProjectDirectoryRegistry, rootDir: string, expected?: string,
+): string {
+  const actual = canon(req.cwd);
+  if (expected && (expected !== actual || !fs.existsSync(actual))) throw new Error("Workspace changed");
+  if (req.projectId) {
+    const g = reg.validate(req.projectId, actual, req.grantRevision);
+    if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Directory grant changed");
+  } else {
+    if (!within(actual, canon(rootDir))) throw new Error("Workspace requires a current project directory grant");
+    reg.assertUnregistered(actual);
+  }
+  if (actual === path.parse(actual).root || actual === canon(os.homedir()) || overlapsProtectedWorkspace(reg, rootDir, actual)) throw new Error("Workspace overlaps protected data");
+  if (!fs.existsSync(actual)) fs.mkdirSync(actual, { recursive: true, mode: 0o700 });
+  if (canon(req.cwd) !== actual || !fs.statSync(actual).isDirectory()) throw new Error("Workspace changed");
+  if (req.projectId) reg.validate(req.projectId, actual, req.grantRevision);
+  return actual;
+}
+
+function conflicts(entry: StoredRun, cwd: string, req: Request, mbRuns: ReadonlySet<string>): boolean {
+  if (mbRuns.has(entry.run.id) || entry.run.taskId.startsWith("main-brain-conv-")) return false;
+  if (!within(cwd, entry.cwd) && !within(entry.cwd, cwd)) return false;
+  const reqIso = Boolean(req.projectId) && req.workspaceMode === "read_only" && req.runEpoch > 0;
+  const entIso = entry.workspaceMode === "read_only" && Boolean(entry.executionCwd) && entry.executionCwd !== entry.cwd;
+  return !(reqIso && entIso && entry.run.taskId !== req.taskId);
+}
+
+export function checkWorkspaceAdmission(
+  req: Request, cwd: string, executable: string, startupErr: Error | undefined,
+  runs: readonly StoredRun[], live: Iterable<{ stored: StoredRun }>, mbRuns: ReadonlySet<string>,
+): void {
+  const { binding, taskId, projectId, directoryId, grantRevision, sessionId } = req;
+  const isMb = req.mainBrain?.mode === "main_brain";
+  if (!isMb && runs.some((s) => s.run.quiescent !== true && conflicts(s, cwd, req, mbRuns))) throw new Error("Previous execution cleanup is pending for this workspace");
+  if (!isMb && [...live].some((l) => !isTermState(l.stored.run.state) && conflicts(l.stored, cwd, req, mbRuns))) throw new Error("Another task owns write access");
+  if (sessionId && !startupErr) {
+    const previous = runs.filter((i) => i.run.sessionId === sessionId && i.run.kind === binding.kind);
+    if ((!isMb || binding.kind === "codex" || projectId || previous.some((i) => i.projectId)) && !previous.some((i) =>
+      matchesChatThread(i, req, executable) && i.run.taskId === taskId && i.run.quiescent === true && isTermState(i.run.state) && i.cwd === cwd && i.executable === executable &&
+      i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision)) {
+      throw new Error("Native session does not belong to this task and workspace");
+    }
+  }
 }

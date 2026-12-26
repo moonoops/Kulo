@@ -1,18 +1,11 @@
-import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { EntryId, Harness } from "@earendil-works/pi-durable";
-import { getOrThrow } from "@earendil-works/pi-durable/env";
+import type { EnvManager, MainBrainToolHandler } from "@kulo/env";
 import {
-  normalizePiVideoMimeType, PI_NATIVE_MEDIA_MAX_FILE_BYTES, PI_NATIVE_MEDIA_MAX_TOTAL_BYTES,
-  type EnvManager, type MainBrainEffectiveCapabilityHints, type MainBrainToolHandler,
-} from "@kulo/env";
-import {
-  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, normalizeExternalAudioMimeType, redactSensitiveText,
-  type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope, type ExternalAgentInputAttachment,
+  AGENT_TASK_KINDS, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
+  type AgentCapabilityHints, type AgentTaskKind, type DispatchTargetScope,
   type ExternalAgentKind, type ExternalWorkspaceMode, type MainBrainMcpToolName,
-  type MainBrainPosture, type TicketCardView, type TicketRecord,
+  type MainBrainPosture, type TicketCardView,
 } from "@kulo/protocol";
 import { canonicalFingerprint } from "./capability-helpers.js";
 import { visibleAssistantTickets } from "./assistant-ticket-access.js";
@@ -23,7 +16,7 @@ import {
 } from "./ticket-review.js";
 import { resolveGoalInContinuityDoc, WorkContinuityDoc } from "./work-continuity-doc.js";
 import { transferWorkAuthorityInTx } from "./work-handoff.js";
-import { isStagedDraft } from "./ticket-handoff.js";
+import { BACKGROUND_TASK_HINT, enrichInspectResult, sumTicket } from "./ticket-inspection.js";
 import { memberWorkStatus } from "./workspace-work-status.js";
 import { inferAgentTaskKind } from "./agent-routing.js";
 import type { LivingSummaryTurnInput } from "./living-summary.js";
@@ -31,15 +24,13 @@ import type { AmbientModelService } from "./ambient-model-service.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConversationHistory } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
-import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import { isUneditedIdentityPlaceholder, readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice, type MainBrainToolScope } from "./main-brain-acp-runner.js";
 import { createMainBrainAutoRecall } from "./main-brain-auto-recall.js";
 import { voiceFactContext } from "./voice-facts.js";
-import { selectMainBrainInlineAudioIds, selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
-import { extractVideoAudioTrack, extractVideoFallbackFrames } from "./media-transcode.js";
+import { materializeImages, type MainBrainUploadReader } from "./main-brain-attachments.js";
 import { createMainBrainMemoryBridge, dispatchMainBrainMemory, type MainBrainMemoryDeps } from "./main-brain-memory-bridge.js";
-import { MainBrainScopeError, resolveMainBrainScope } from "./main-brain-scope.js";
+import { resolveMainBrainScope } from "./main-brain-scope.js";
 import { buildMainBrainEnvironmentView } from "./prompts/main-brain-acp.js";
 import {
   createGuardedMainBrainScheduleDeps, dispatchMainBrainCapability, dispatchMainBrainMessages, dispatchMainBrainSchedule,
@@ -56,9 +47,9 @@ import { parseEvolverToolInput } from "./tools-evolver.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";
 import type { DispatchTicketInput, ModelOriginTurn, TicketDispatchService } from "./ticket-dispatch-service.js";
 import { workspaceDispatchOptions, type DispatchTicketModelOutcome, type SteerTicketParams } from "./tools-router.js";
-import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 
+export { sumTicket as sumMainBrainTicketForTest };
 export type {
   MainBrainAuthorizedTurn, MainBrainCapabilitiesDeps, MainBrainCapabilityHandler,
   MainBrainCapabilitySource, MainBrainMessagesDeps, MainBrainScheduleDeps, MainBrainScheduleTurn,
@@ -417,212 +408,9 @@ export function createMainBrainMcpDispatcher(deps: MainBrainMcpDispatchDeps): Ma
   };
 }
 
-// --- Hub Wiring & Image Materialization ---
+// --- Hub Wiring ---
 
 export interface MainBrainWiring { runner: MainBrainAcpRunner; close(): Promise<void>; }
-
-const TERMINAL_TICKET_STATUSES = new Set(["ready", "closed", "failed", "stopped"]);
-const BACKGROUND_TASK_HINT = "Task accepted. Do NOT poll kulo_tasks in a loop. Briefly acknowledge it and end your turn. Await [KULO_WORKER_RELAY].";
-
-function buildTicketLifecycleHints(status: string, hasPendingStagedDiff: boolean, id: string): {
-  completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string;
-} {
-  if (!TERMINAL_TICKET_STATUSES.has(status)) {
-    return {
-      next_action: status === "waiting" || status === "blocked"
-        ? "Explain the blocker and any decision needed. Continue the same task_id only when authorized." : BACKGROUND_TASK_HINT,
-    };
-  }
-  const state_label = status === "ready"
-    ? "completed (ready for delivery)"
-    : status === "closed" ? "completed (closed)" : status === "failed" ? "failed (terminal)" : "stopped (terminal)";
-  const next_action = status === "ready"
-    ? (hasPendingStagedDiff
-      ? `Changes are staged. Review via kulo_tasks(action='diff', task_id=${JSON.stringify(id)}). Only after authorization use kulo_tasks(action='apply', task_id=${JSON.stringify(id)}). A failed lookup is no reason to repeat a write.`
-      : "Execution completed. Check the result against the request. Report supported facts and gaps. Do NOT wait or poll further.")
-    : status === "closed"
-      ? "Task closed. Report only verified outcomes when asked."
-      : "Task ended in a terminal non-success state. Report the error or blocker plainly to the user.";
-  return compact({
-    completed: true as const,
-    state_label,
-    ...(status === "ready" ? { has_pending_staged_diff: hasPendingStagedDiff } : {}),
-    next_action,
-  }) as { completed?: true; state_label?: string; has_pending_staged_diff?: boolean; next_action: string };
-}
-
-function hasPendingStagedDiffRecord(t: TicketRecord): boolean {
-  if (t.status !== "ready" || isStagedDraft(t)) return false;
-  if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt && Boolean(t.workspaceStaging.stagedCwd)) return true;
-  return Boolean(t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt && t.externalExecution.stagedCwd);
-}
-
-function enrichInspectResult(inspected: unknown, taskId: string): unknown {
-  if (!inspected || typeof inspected !== "object" || Array.isArray(inspected)) return inspected;
-  const rec = inspected as Record<string, unknown>;
-  const status = typeof rec.status === "string" ? rec.status : undefined;
-  if (!status) return inspected;
-  const ext = rec.external && typeof rec.external === "object" ? rec.external as Record<string, unknown> : undefined;
-  const hasPendingStagedDiff = status === "ready" && !rec.stagedDraft && (rec.pendingWorkspaceApply === true
-    || (ext?.workspaceMode === "staged" && Boolean(ext?.stagedCwd) && !ext?.stagedAppliedAt));
-  const hints = buildTicketLifecycleHints(status, hasPendingStagedDiff, taskId);
-  const terminalPhase = TERMINAL_TICKET_STATUSES.has(status)
-    ? (status === "ready" || status === "closed" ? "completed" : status)
-    : rec.phase;
-  return compact({ ...rec, task_id: taskId, phase: terminalPhase, ...hints });
-}
-
-const sumTicket = (t: TicketRecord, redact: (s: string) => string) => compact({
-  id: t.id, task_id: t.id, title: redact(t.title), status: t.status, executor: t.memberExecution?.name, envId: t.envId, projectId: t.projectId,
-  runEpoch: t.runEpoch, waiting: Boolean(t.waiting), updatedAt: t.updatedAt, schedule: t.schedule,
-  stagedDraft: isStagedDraft(t) || undefined,
-  ...buildTicketLifecycleHints(t.status, hasPendingStagedDiffRecord(t), t.id),
-  pendingPermissions: t.status === "running" && t.externalExecution?.pendingPermissions?.length
-    ? t.externalExecution.pendingPermissions.map((p) => ({
-        id: p.id, title: redact(p.title).slice(0, 200),
-        choices: p.choices.map((c) => ({ id: c.id, label: redact(c.label) })),
-      }))
-    : undefined,
-  summary: t.latestReport?.summary ? redact(t.latestReport.summary).slice(0, 2000) : undefined,
-});
-export { sumTicket as sumMainBrainTicketForTest };
-
-async function* readChunks(h: fs.promises.FileHandle, size: number): AsyncGenerator<Uint8Array> {
-  for (let off = 0; off < size; ) {
-    const buf = Buffer.alloc(Math.min(EXECUTION_FILE_CHUNK_BYTES, size - off));
-    const { bytesRead } = await h.read(buf, 0, buf.length, off);
-    if (bytesRead <= 0) break;
-    off += bytesRead;
-    yield bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
-  }
-}
-
-async function* singleChunk(buf: Buffer) {
-  for (let off = 0; off < buf.byteLength; off += EXECUTION_FILE_CHUNK_BYTES) {
-    yield buf.subarray(off, Math.min(buf.byteLength, off + EXECUTION_FILE_CHUNK_BYTES));
-  }
-}
-
-async function materializeImages(
-  envMgr: EnvManager, uploads: Pick<KuloUploadStore, "getUpload">,
-  envId: string, convId: number, attIds: readonly string[], epoch: number,
-  assertActive: () => Promise<void> = async () => {}, caps?: MainBrainEffectiveCapabilityHints,
-): Promise<ExternalAgentInputAttachment[]> {
-  const allowImg = caps?.imageInput !== false;
-  const allowAud = caps?.audioInput === true;
-  const allowVid = caps?.videoInput === true;
-  const { eligibleIds: imgIds } = allowImg && attIds.length ? selectMainBrainInlineImageIds(uploads, attIds) : { eligibleIds: [] };
-  const { eligibleIds: audIds } = allowAud && attIds.length ? selectMainBrainInlineAudioIds(uploads, attIds) : { eligibleIds: [] };
-  const videoIds: string[] = [];
-  if ((allowImg || allowAud || allowVid) && attIds.length) {
-    const seenV = new Set<string>();
-    for (const id of attIds) {
-      if (!id || seenV.has(id) || videoIds.length >= 2) continue;
-      seenV.add(id);
-      const l = uploads.getUpload(id);
-      if (l && !l.record.internalOnly && l.record.kind === "video") videoIds.push(id);
-    }
-  }
-  const hasAny = imgIds.length > 0 || audIds.length > 0 || videoIds.length > 0;
-  const desc = hasAny ? envMgr.getEnvDescriptor(envId) : undefined;
-  if (!hasAny || !desc?.online || !desc.rootDir) return [];
-  const pApi = desc.platform === "win32" ? path.win32 : path.posix;
-  const scratch = pApi.join(desc.rootDir.replace(/[\\/]+$/, "") || desc.rootDir, "scratch", `main-brain-conv-${convId}`);
-  const inputsDir = pApi.join(scratch, "inputs"), env = envMgr.createExecutionEnv(envId, scratch);
-  try { getOrThrow(await env.createDir(inputsDir, { recursive: true }, BACKGROUND_CONTEXT)); } catch { return []; }
-
-  const out: ExternalAgentInputAttachment[] = [];
-  const writeStreamed = async (id: string, targetName: string, kind: "image" | "audio" | "video", mimeOverride?: string): Promise<number> => {
-    await assertActive();
-    const loaded = uploads.getUpload(id);
-    if (!loaded || loaded.record.kind !== kind || loaded.record.internalOnly) return 0;
-    let h: fs.promises.FileHandle | undefined;
-    try {
-      h = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      const { size } = await h.stat();
-      let sha = loaded.record.sha256;
-      if (!sha) {
-        const hasher = createHash("sha256");
-        for await (const c of readChunks(h, size)) hasher.update(c);
-        sha = hasher.digest("hex");
-      }
-      const written = await writeExecutionFile({
-        env, root: scratch, target: pApi.join(inputsDir, targetName), size, hash: sha,
-        chunks: readChunks(h, size), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
-      });
-      out.push({ id: loaded.record.id, name: loaded.record.name, mimeType: mimeOverride ?? loaded.record.mimeType, path: written.path, size, sha256: sha });
-      return size;
-    } catch (err) { if (err instanceof MainBrainScopeError) throw err; return 0; }
-    finally { await h?.close().catch(() => {}); }
-  };
-  const writeBuf = async (id: string, name: string, targetName: string, mimeType: string, bytes: Buffer) => {
-    await assertActive();
-    const sha = createHash("sha256").update(bytes).digest("hex");
-    try {
-      const written = await writeExecutionFile({
-        env, root: scratch, target: pApi.join(inputsDir, targetName), size: bytes.byteLength, hash: sha,
-        chunks: singleChunk(bytes), overwrite: true, assertActive, context: BACKGROUND_CONTEXT,
-      });
-      out.push({ id, name, mimeType, path: written.path, size: bytes.byteLength, sha256: sha });
-    } catch (err) { if (err instanceof MainBrainScopeError) throw err; }
-  };
-
-  const ep = Math.max(1, epoch);
-  for (const [idx, id] of imgIds.entries()) {
-    const loaded = uploads.getUpload(id);
-    if (loaded) await writeStreamed(id, `e${ep}-${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "image");
-  }
-  let mediaBytesUsed = 0;
-  for (const [idx, id] of audIds.entries()) {
-    const loaded = uploads.getUpload(id);
-    const mime = loaded ? normalizeExternalAudioMimeType(loaded.record.mimeType) : undefined;
-    if (loaded && mime && (!caps?.audioMimeTypes || caps.audioMimeTypes.has(mime))) {
-      if (allowVid && mediaBytesUsed + loaded.record.size > PI_NATIVE_MEDIA_MAX_TOTAL_BYTES) continue;
-      mediaBytesUsed += await writeStreamed(id, `e${ep}-a${String(idx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "audio", mime);
-    }
-  }
-  let remImgSlots = Math.max(0, 4 - imgIds.length);
-  for (const [vIdx, vid] of videoIds.entries()) {
-    await assertActive();
-    const loaded = uploads.getUpload(vid);
-    if (!loaded || loaded.record.internalOnly || loaded.record.kind !== "video") continue;
-    const rawVideoMime = allowVid ? normalizePiVideoMimeType(loaded.record.mimeType) : undefined;
-    if (rawVideoMime && (!caps?.videoMimeTypes || caps.videoMimeTypes.has(rawVideoMime))
-      && loaded.record.size <= PI_NATIVE_MEDIA_MAX_FILE_BYTES
-      && mediaBytesUsed + loaded.record.size <= PI_NATIVE_MEDIA_MAX_TOTAL_BYTES) {
-      const writtenSize = await writeStreamed(vid, `e${ep}-v${String(vIdx + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`, "video", rawVideoMime);
-      if (writtenSize > 0) {
-        mediaBytesUsed += writtenSize;
-        continue;
-      }
-    }
-    const cacheKey = loaded.record.sha256 || `${loaded.record.id}:${loaded.record.size}`;
-    if (allowImg && remImgSlots > 0) {
-      const extracted = await extractVideoFallbackFrames(loaded.filePath, {
-        cacheKey, durationSec: loaded.record.duration, maxFrames: remImgSlots,
-      }).catch(() => undefined);
-      for (const [fIdx, frame] of (extracted?.frames ?? []).entries()) {
-        await writeBuf(
-          `${vid}:frame:${frame.label}`, `${loaded.record.name}#${frame.label}.jpg`,
-          `e${ep}-v${vIdx + 1}-f${fIdx + 1}.jpg`, frame.mimeType, frame.bytes,
-        );
-        remImgSlots--;
-      }
-    }
-    if (allowAud) {
-      const track = await extractVideoAudioTrack(loaded.filePath, { cacheKey }).catch(() => undefined);
-      if (track && (!caps?.audioMimeTypes || caps.audioMimeTypes.has(track.mimeType))
-        && (!allowVid || mediaBytesUsed + track.bytes.byteLength <= PI_NATIVE_MEDIA_MAX_TOTAL_BYTES)) {
-        await writeBuf(
-          `${vid}:audio`, `${loaded.record.name}.mp3`,
-          `e${ep}-v${vIdx + 1}-audio.mp3`, track.mimeType, track.bytes,
-        );
-        mediaBytesUsed += track.bytes.byteLength;
-      }
-    }
-  }
-  return out;
-}
 
 export function createMainBrainWiring(d: {
   service?: MainBrainMcpDispatchDeps["service"];

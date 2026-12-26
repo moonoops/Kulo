@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import {
-  redactSensitiveText, type StagedWorkspaceApplyResult, type StagedWorkspaceDiffDetail, type StagedWorkspacePrepareResult,
+  redactSensitiveText, type ExternalAgentRequest, type ExternalWorkspaceMode, type StagedWorkspaceApplyResult, type StagedWorkspaceDiffDetail, type StagedWorkspacePrepareResult,
 } from "@kulo/protocol";
+import { safeSeg, type StoredRun, type StoredStagedTask } from "./external-agent-persist.js";
+import { sha256 } from "./external-agent-rpc.js";
 import { canonicalExecutionPath } from "./isolation.js";
 import { isWithinCanonicalDir, tryJson, trySync, writePrivateJsonAtomic } from "./platform-fs.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
@@ -150,4 +152,67 @@ export class StagedWorkspaceService {
     this.#ensureLoaded();
     for (const r of this.#records.values()) if (r.projectId === projectId && !r.appliedAt && !r.discardedAt) trySync(() => this.#markDiscarded(r));
   }
+}
+
+// External runs use their own v1 receipts and full task hashes. The caller owns
+// the recovered records and run lifecycle, separate from built-in workspaces.
+function persistStaged(rootDir: string, s: StoredStagedTask): void {
+  writePrivateJsonAtomic(path.join(rootDir, `staged-${sha256(s.taskId)}.json`), s, { pretty: false, fsync: false });
+}
+
+function stagedEntry(staged: ReadonlyMap<string, StoredStagedTask>, taskId: string): StoredStagedTask {
+  const s = staged.get(taskId);
+  if (!s || s.workspaceMode !== "staged") throw new Error("No staged workspace");
+  return s;
+}
+
+export function diffExternalWorkspace(
+  staged: ReadonlyMap<string, StoredStagedTask>, redact: (v: string) => string, taskId: string, filePath?: string,
+) {
+  const s = stagedEntry(staged, taskId);
+  if (s.appliedAt) throw new Error("Staged changes already merged");
+  if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
+  const d = computeStagedDiff({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, maxPreviewBytes: 128 * 1024, filePath });
+  return { ...d, unifiedPreview: redact(d.unifiedPreview).slice(0, 24 * 1024), diff: redact(d.diff).slice(0, 128 * 1024) };
+}
+
+export function applyExternalWorkspace(
+  req: Extract<ExternalAgentRequest, { operation: "apply" }>, reg: ProjectDirectoryRegistry,
+  rootDir: string, staged: ReadonlyMap<string, StoredStagedTask>, runs: Iterable<StoredRun>,
+) {
+  const s = stagedEntry(staged, req.taskId);
+  if (s.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+  if ([...runs].some((i) => i.run.taskId === req.taskId && i.run.quiescent !== true)) throw new Error("Wait for run to finish");
+  const g = reg.validate(req.projectId, s.sourceDir, req.grantRevision);
+  if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Project directory changed");
+  if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
+  const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts, expectedDigest: req.expectedDigest });
+  if (res.cleanedUp) s.appliedAt = Date.now();
+  persistStaged(rootDir, s);
+  return res;
+}
+
+export function prepareExternalWorkspace(
+  req: Extract<ExternalAgentRequest, { operation: "run" }>, src: string, reg: ProjectDirectoryRegistry,
+  rootDir: string, staged: Map<string, StoredStagedTask>,
+): { executionCwd: string; scratchNotesDir?: string; workspaceMode?: ExternalWorkspaceMode } {
+  const mode = req.workspaceMode;
+  if (req.runEpoch <= 0) return { executionCwd: src };
+  const scratch = path.join(reg.scratchRoot, safeSeg(req.taskId));
+  const notes = path.join(scratch, "notes");
+  fs.mkdirSync(notes, { recursive: true, mode: 0o700 });
+  reg.validateScratch(notes);
+  if (!req.projectId || !mode || mode === "direct" || req.binding.kind === "grok-bot") return { executionCwd: src, scratchNotesDir: notes, workspaceMode: mode };
+  const stagedDir = path.join(scratch, "staged");
+  const prior = staged.get(req.taskId);
+  if (prior && !prior.appliedAt && prior.sourceDir === src && prior.workspaceMode === mode && fs.existsSync(stagedDir)) {
+    reg.validateScratch(stagedDir);
+    return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
+  }
+  const baseline = cloneStagedWorkspace(src, stagedDir);
+  reg.validateScratch(stagedDir);
+  const rec: StoredStagedTask = { version: 1, taskId: req.taskId, projectId: req.projectId, sourceDir: src, stagedDir, scratchNotesDir: notes, workspaceMode: mode, baseline };
+  staged.set(req.taskId, rec);
+  persistStaged(rootDir, rec);
+  return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
 }

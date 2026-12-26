@@ -1,15 +1,16 @@
-import { checkRunAdmission, waitForMainBrainSession } from "./external-agent-admission.js";
+import {
+  checkRunAdmission, checkWorkspaceAdmission, overlapsProtectedWorkspace, resolveRunWorkspace, waitForMainBrainSession,
+} from "./external-agent-admission.js";
 import { ExternalModelCompletions } from "./external-model-completion.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import * as P from "@kulo/protocol";
 import { canonicalExecutionPath as canon } from "./isolation.js";
-import { ensurePrivateDir as privDir, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
+import { ensurePrivateDir as privDir, isWithinCanonicalDir as within } from "./platform-fs.js";
 import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
-import { acpCapabilityHints, getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota, type GrokQuotaCliRunner } from "./external-agent-acp.js";
+import { acpCapabilityHints, getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota } from "./external-agent-acp.js";
 import * as D from "./external-agent-drivers.js";
 import { connectGrok, detectGrok } from "./external-agent-grok.js";
 import * as C from "./external-agent-claude.js";
@@ -24,7 +25,7 @@ import {
 import * as Q from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
 import { isExternalAgentRequest, isExternalAgentResponse } from "./external-agent-validation.js";
-import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff } from "./staged-workspace.js";
+import { applyExternalWorkspace, diffExternalWorkspace, prepareExternalWorkspace } from "./staged-workspace-service.js";
 import * as S from "./external-agent-persist.js";
 import * as Evidence from "./external-agent-evidence.js";
 import { answerInput, inputHandlers, type LiveInputs } from "./external-agent-input.js";
@@ -58,14 +59,11 @@ const runCleanups = (cs?: Array<() => Promise<boolean>>) =>
 const emptyDet = (kind: P.ExternalAgentKind, error?: string): P.ExternalAgentDetection =>
   R.defined({ kind, installed: false, authenticated: null, models: [], capabilities: D.externalCapabilities(kind), error });
 
-export interface ExternalAgentServiceOptions {
+export interface ExternalAgentServiceOptions extends Q.QuotaProbeOptions {
   envId: string; rootDir: string; projectRegistry: ProjectDirectoryRegistry;
-  getExecutionTrustMode?: () => P.ExecutionTrustMode; getBlockedEnvNames?: () => Iterable<string>;
+  getExecutionTrustMode?: () => P.ExecutionTrustMode;
   toolHandler?: ExternalAgentToolHandler; mainBrainToolHandler?: MainBrainToolHandler;
   onStreamDelta?: (delta: P.ExternalAgentStreamDelta) => void;
-  pipeFactory?: R.ExternalAgentPipeFactory;
-  claudeAuthStatus?: (executable: string, signal?: AbortSignal) => Promise<C.ClaudeAuthStatusProbe>;
-  claudeQuotaProbe?: typeof C.probeClaudeQuota; grokQuotaRunner?: GrokQuotaCliRunner;
 }
 
 export class ExternalAgentService {
@@ -91,10 +89,7 @@ export class ExternalAgentService {
     deltaHandler: undefined as ((delta: P.ExternalAgentStreamDelta) => void) | undefined,
   };
   readonly #redact = (v: string): string => S.redactWithKnownSecrets(v, this.#eph, this.#sec.get());
-  readonly #overlaps = (cand: string): boolean => {
-    const root = canon(this.#o.rootDir);
-    return this.#reg.protectedPaths().map(canon).some((p) => within(cand, p) && !(p !== root && within(root, p) && within(cand, root)));
-  };
+  readonly #overlaps = (cand: string) => overlapsProtectedWorkspace(this.#reg, this.#o.rootDir, cand);
   get hasActiveRuns(): boolean { return this.#inference.active || [...this.#live.values()].some(({ stored }) => !isTerm(stored.run.state)); }
   setToolHandler(h: ExternalAgentToolHandler | undefined): void { this.#s.handler = h; }
   setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void { this.#s.mbHandler = h; }
@@ -160,8 +155,8 @@ export class ExternalAgentService {
       if (sig?.aborted) throw new Error("Request aborted");
       return { type: "run", run: this.#start(req) };
     }
-    if (req.operation === "diff") return { type: "diff", diff: this.#diff(req.taskId, req.filePath) };
-    if (req.operation === "apply") return { type: "apply", applied: this.#apply(req) };
+    if (req.operation === "diff") return { type: "diff", diff: diffExternalWorkspace(this.#staged, this.#redact, req.taskId, req.filePath) };
+    if (req.operation === "apply") return { type: "apply", applied: applyExternalWorkspace(req, this.#reg, this.rootDir, this.#staged, this.#runs.values()) };
     const st = this.#runs.get(req.runId);
     if (!st) throw new Error("Run not found");
     const live = this.#live.get(req.runId);
@@ -239,73 +234,7 @@ export class ExternalAgentService {
     });
   }
   #workspace(req: RunReq, expected?: string): string {
-    const actual = canon(req.cwd);
-    if (expected && (expected !== actual || !fs.existsSync(actual))) throw new Error("Workspace changed");
-    if (req.projectId) {
-      const g = this.#reg.validate(req.projectId, actual, req.grantRevision);
-      if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Directory grant changed");
-    } else {
-      if (!within(actual, canon(this.#o.rootDir))) throw new Error("Workspace requires a current project directory grant");
-      this.#reg.assertUnregistered(actual);
-    }
-    if (actual === path.parse(actual).root || actual === canon(os.homedir()) || this.#overlaps(actual)) throw new Error("Workspace overlaps protected data");
-    if (!fs.existsSync(actual)) fs.mkdirSync(actual, { recursive: true, mode: 0o700 });
-    if (canon(req.cwd) !== actual || !fs.statSync(actual).isDirectory()) throw new Error("Workspace changed");
-    if (req.projectId) this.#reg.validate(req.projectId, actual, req.grantRevision);
-    return actual;
-  }
-  #persistStaged(s: S.StoredStagedTask): void { writePrivateJsonAtomic(path.join(this.rootDir, `staged-${R.sha256(s.taskId)}.json`), s, { pretty: false, fsync: false }); }
-  #stagedEntry(taskId: string): S.StoredStagedTask {
-    const s = this.#staged.get(taskId);
-    if (!s || s.workspaceMode !== "staged") throw new Error("No staged workspace");
-    return s;
-  }
-  #diff(taskId: string, filePath?: string) {
-    const s = this.#stagedEntry(taskId);
-    if (s.appliedAt) throw new Error("Staged changes already merged");
-    if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
-    const d = computeStagedDiff({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, maxPreviewBytes: 128 * 1024, filePath });
-    return { ...d, unifiedPreview: this.#redact(d.unifiedPreview).slice(0, 24 * 1024), diff: this.#redact(d.diff).slice(0, 128 * 1024) };
-  }
-  #apply(req: Extract<P.ExternalAgentRequest, { operation: "apply" }>) {
-    const s = this.#stagedEntry(req.taskId);
-    if (s.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
-    if ([...this.#runs.values()].some((i) => i.run.taskId === req.taskId && i.run.quiescent !== true)) throw new Error("Wait for run to finish");
-    const g = this.#reg.validate(req.projectId, s.sourceDir, req.grantRevision);
-    if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Project directory changed");
-    if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
-    const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts, expectedDigest: req.expectedDigest });
-    if (res.cleanedUp) s.appliedAt = Date.now();
-    this.#persistStaged(s);
-    return res;
-  }
-  #prepareWs(req: RunReq, src: string): { executionCwd: string; scratchNotesDir?: string; workspaceMode?: P.ExternalWorkspaceMode } {
-    const mode = req.workspaceMode;
-    if (req.runEpoch <= 0) return { executionCwd: src };
-    const scratch = path.join(this.#reg.scratchRoot, S.safeSeg(req.taskId));
-    const notes = path.join(scratch, "notes");
-    fs.mkdirSync(notes, { recursive: true, mode: 0o700 });
-    this.#reg.validateScratch(notes);
-    if (!req.projectId || !mode || mode === "direct" || req.binding.kind === "grok-bot") return { executionCwd: src, scratchNotesDir: notes, workspaceMode: mode };
-    const stagedDir = path.join(scratch, "staged");
-    const prior = this.#staged.get(req.taskId);
-    if (prior && !prior.appliedAt && prior.sourceDir === src && prior.workspaceMode === mode && fs.existsSync(stagedDir)) {
-      this.#reg.validateScratch(stagedDir);
-      return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
-    }
-    const baseline = cloneStagedWorkspace(src, stagedDir);
-    this.#reg.validateScratch(stagedDir);
-    const rec: S.StoredStagedTask = { version: 1, taskId: req.taskId, projectId: req.projectId, sourceDir: src, stagedDir, scratchNotesDir: notes, workspaceMode: mode, baseline };
-    this.#staged.set(req.taskId, rec);
-    this.#persistStaged(rec);
-    return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
-  }
-  #conflicts(entry: S.StoredRun, cwd: string, req: RunReq): boolean {
-    if (this.#mbRuns.has(entry.run.id) || entry.run.taskId.startsWith("main-brain-conv-")) return false;
-    if (!within(cwd, entry.cwd) && !within(entry.cwd, cwd)) return false;
-    const reqIso = Boolean(req.projectId) && req.workspaceMode === "read_only" && req.runEpoch > 0;
-    const entIso = entry.workspaceMode === "read_only" && Boolean(entry.executionCwd) && entry.executionCwd !== entry.cwd;
-    return !(reqIso && entIso && entry.run.taskId !== req.taskId);
+    return resolveRunWorkspace(req, this.#reg, this.#o.rootDir, expected);
   }
   #mkLive(stored: S.StoredRun, ms?: number, roBefore?: S.RoSnap): LiveRun {
     return R.defined({ stored, deadline: ms ? Date.now() + ms : undefined, submitted: false, pendingPipes: 0, launchCtl: new AbortController(), roBefore, perms: new Map(), questions: new Map(), evBytes: [], evBytesTotal: 0, deltaSeq: 0 });
@@ -348,18 +277,8 @@ export class ExternalAgentService {
     }
     const fp = checkRunAdmission(req, this.#runs, cwd, executable);
     if (existing) return S.snapshotRun(existing);
-    const runs = [...this.#runs.values()];
-    if (!isMb && runs.some((s) => s.run.quiescent !== true && this.#conflicts(s, cwd, req))) throw new Error("Previous execution cleanup is pending for this workspace");
-    if (!isMb && [...this.#live.values()].some((l) => !isTerm(l.stored.run.state) && this.#conflicts(l.stored, cwd, req))) throw new Error("Another task owns write access");
-    if (sessionId && !startupErr) {
-      const previous = runs.filter((i) => i.run.sessionId === sessionId && i.run.kind === binding.kind);
-      if ((!isMb || binding.kind === "codex" || projectId || previous.some((i) => i.projectId)) && !previous.some((i) =>
-        Evidence.matchesChatThread(i, req, executable) && i.run.taskId === taskId && i.run.quiescent === true && isTerm(i.run.state) && i.cwd === cwd && i.executable === executable &&
-        i.projectId === projectId && i.directoryId === directoryId && i.grantRevision === grantRevision)) {
-        throw new Error("Native session does not belong to this task and workspace");
-      }
-    }
-    const prep = startupErr || isMb ? { executionCwd: cwd } : this.#prepareWs(req, cwd);
+    checkWorkspaceAdmission(req, cwd, executable, startupErr, [...this.#runs.values()], this.#live.values(), this.#mbRuns);
+    const prep = startupErr || isMb ? { executionCwd: cwd } : prepareExternalWorkspace(req, cwd, this.#reg, this.rootDir, this.#staged);
     const roSnap = !startupErr && !isMb && readOnly && prep.executionCwd === cwd ? S.captureRoSnapshot(cwd, prep.scratchNotesDir) : undefined;
     const stored: S.StoredRun = {
       version: 1, managedProcesses: binding.kind !== "grok-bot", fingerprint: fp, cwd, executionCwd: prep.executionCwd,
@@ -592,17 +511,10 @@ export class ExternalAgentService {
     };
   }
 
-  #emitDelta(
-    live: LiveRun,
-    patch: Omit<P.ExternalAgentStreamDelta, "envId" | "runId" | "taskId" | "runEpoch" | "sequence">,
-  ): void {
+  #emitDelta(live: LiveRun, patch: S.StreamDeltaPatch): void {
     const { stored } = live;
     if (stored.fingerprint === "probe" || (!this.#o.onStreamDelta && !this.#s.deltaHandler)) return;
-    const { run } = stored;
-    const delta: P.ExternalAgentStreamDelta = {
-      envId: this.#o.envId, runId: run.id, taskId: run.taskId, runEpoch: run.runEpoch,
-      sequence: ++live.deltaSeq, ...patch,
-    };
+    const delta = S.buildStreamDelta(this.#o.envId, stored.run, ++live.deltaSeq, patch);
     if (this.#o.onStreamDelta) R.ignore(() => this.#o.onStreamDelta!(delta));
     if (this.#s.deltaHandler) R.ignore(() => this.#s.deltaHandler!(delta));
   }
@@ -616,29 +528,9 @@ export class ExternalAgentService {
   }
   #event(live: LiveRun, type: P.ExternalAgentRun["events"][number]["type"], val: string): void {
     const { stored } = live;
-    const { run } = stored;
-    if (isTerm(run.state)) return;
-    const text = this.#redact(val).slice(0, 16_000);
-    if (!text) return;
-    const ev = { sequence: run.nextSequence++, at: Date.now(), type, text };
-    const bytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
-    run.events.push(ev);
-    live.evBytes.push(bytes);
-    live.evBytesTotal += bytes;
-    while (run.events.length > 400 || (run.events.length > 0 && 2 + live.evBytesTotal + (run.events.length - 1) > 512_000)) {
-      run.events.shift();
-      live.evBytesTotal -= live.evBytes.shift() ?? 0;
-    }
-    if (type === "message") run.text = (run.text + text).slice(-256_000);
-    if (type === "thought") run.streamingThinking = ((run.streamingThinking ?? "") + text).slice(-128_000);
-    run.phase = S.inferPhase(type, text, run.permissions.length > 0, run.phase);
-    if (type === "tool") S.recordTouchedFiles(run, text, stored.executionCwd ?? stored.cwd);
-    this.#emitDelta(live, {
-      event: ev, state: run.state,
-      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
-      ...(type === "message" ? { textDelta: text } : {}),
-      ...(type === "thought" ? { thinkingDelta: text } : {}),
-    });
+    const event = S.appendRunEvent(live, type, val, this.#redact);
+    if (!event) return;
+    this.#emitDelta(live, S.buildEventDelta(stored.run, event));
     if (type === "message" || type === "thought") this.#p.schedule(stored);
     else void this.#p.flush(stored);
   }
@@ -664,13 +556,7 @@ export class ExternalAgentService {
     S.recordFinishWorkspaceDiff(stored, this.#staged.get(run.taskId), live.roBefore, this.#redact);
     const finEv = { sequence: run.nextSequence++, at: Date.now(), type: state === "failed" || state === "uncertain" ? "error" : "state", text: run.error ?? state } as const;
     run.events.push(finEv);
-    this.#emitDelta(live, {
-      event: finEv, state: run.state,
-      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
-      ...(run.contextUsage ? { contextUsage: run.contextUsage } : {}), ...(run.compacted ? { compacted: true } : {}),
-      ...(run.tokenUsage ? { tokenUsage: run.tokenUsage } : {}),
-      ...(run.error ? { error: run.error } : {}),
-    });
+    this.#emitDelta(live, S.buildFinishDelta(run, finEv));
     if (!live.launched) this.#p.writeSyncIfIdle(stored);
     else void this.#p.flush(stored);
     if (run.quiescent) this.#live.delete(run.id);
@@ -748,10 +634,7 @@ export class ExternalAgentService {
     const det = await this.#detect(val.kind, val.executable);
     if (!det.installed || det.authenticated === false) return det;
     const cwd = privDir(path.join(this.#o.rootDir, "external-agent-check"));
-    const req: RunReq = {
-      operation: "run", binding: val, taskId: `probe:${randomUUID()}`, runEpoch: 0,
-      requestId: `probe:${randomUUID()}`, prompt: "", cwd, readOnly: true, allowSubagents: false, timeoutMs: 30_000, modelId,
-    };
+    const req = D.buildProbeRequest(val, cwd, modelId, `probe:${randomUUID()}`, `probe:${randomUUID()}`);
     this.#workspace(req);
     const live = this.#mkLive({
       version: 1, fingerprint: "probe", cwd, executable: det.executable!, readOnly: true,
@@ -809,22 +692,12 @@ export class ExternalAgentService {
       ...base, installed: true, executable: exe, capabilityHints: acpCapabilityHints(kind),
     });
     try {
-      const res = await D.connectAcp({
-        binding: req.binding, executable: exe, cwd,
-        readOnly: prep ? prep.readOnly : true,
-        noLocalClient: prep ? prep.noLocalClient : false,
-        extraArgs: prep?.extraArgs,
-        warmEnv: prep?.warmEnv,
-        warmPosture: prep?.posture,
-        warmIsolationKey: prep?.warmIsolationKey,
-        warmPool: this.#warmPool,
+      const ctx = D.buildAcpPrewarmContext(req, {
+        executable: exe, cwd, warmPool: this.#warmPool,
         warmPipeFactory: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
-        prewarmOnly: true,
-        prompt: "", modelId: req.modelId, thinkingLevel: req.thinkingLevel, timeoutMs: 30_000, servers: [],
         pipe: this.#pipeFactory(kind, undefined, trustMode, blockedEnvNames),
-        event: () => {}, session: () => {}, submitted: () => {}, complete: () => {},
-        permission: async () => "",
-      }, false);
+      }, prep);
+      const res = await D.connectAcp(ctx, false);
       det.models = res.models;
       if (res.capabilityHints) Evidence.setWireHints(det, res.capabilityHints);
     } catch (e) {
@@ -846,19 +719,12 @@ export class ExternalAgentService {
     else extSig?.addEventListener("abort", onAbort, { once: true });
     this.#quotas.add(ctl);
     const cwd = privDir(path.join(this.#o.rootDir, "external-agent-quota"));
-    const runProbe = (async () =>
-      val.kind === "codex"
-        ? D.probeCodexQuota({ executable: exe, cwd, controlRoot: this.#ctl, pipeFactory: this.#o.pipeFactory, signal: ctl.signal, redact: this.#redact })
-        : val.kind === "claude-code"
-          ? C.probeClaudeQuotaWithAuth({
-            executable: exe, cwd, controlRoot: this.#ctl, signal: ctl.signal, redact: this.#redact,
-            blockedEnvNames: this.#o.getBlockedEnvNames?.(), authStatus: this.#o.claudeAuthStatus, quotaProbe: this.#o.claudeQuotaProbe,
-          })
-          : probeGrokQuota({
-            executable: exe, cwd, pathEnv: D.augmentedNativePath(process.env.PATH ?? ""), pipeFactory: this.#pipeFactory("grok"),
-            runtimePaths: D.externalRuntimePaths(exe), runner: this.#o.grokQuotaRunner, signal: ctl.signal, redact: this.#redact,
-          })
-    )().finally(() => {
+    const runProbe = Q.executeQuotaProbe(val.kind, {
+      executable: exe, cwd, controlRoot: this.#ctl, signal: ctl.signal, redact: this.#redact,
+    }, this.#o, {
+      codex: D.probeCodexQuota, claude: C.probeClaudeQuotaWithAuth, grok: probeGrokQuota,
+      grokPipe: () => this.#pipeFactory("grok"), pathEnv: D.augmentedNativePath, runtimePaths: D.externalRuntimePaths,
+    }).finally(() => {
       extSig?.removeEventListener("abort", onAbort);
       this.#quotas.delete(ctl);
     });

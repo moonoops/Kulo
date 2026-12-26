@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 1,
+  "scopes": {
+    "primary": {
+      "hubId": "hub-a", "principalId": "user-a", "generation": "gen-a",
+      "topicId": "root", "conversationId": 1, "streamEpoch": "stream-a", "nodeId": "node-a"
+    },
+    "restarted": {
+      "hubId": "hub-a", "principalId": "user-a", "generation": "gen-a",
+      "topicId": "root", "conversationId": 1, "streamEpoch": "stream-b", "nodeId": "node-a"
+    },
+    "promoted": {
+      "hubId": "hub-a", "principalId": "user-a", "generation": "gen-a",
+      "topicId": "root", "conversationId": 1, "streamEpoch": "stream-c", "nodeId": "node-b"
+    }
+  },
+  "vectors": [
+    {
+      "name": "live_then_stale_snapshot",
+      "events": [
+        {
+          "kind": "snapshot", "scope": "primary",
+          "version": { "messagesRevision": 2, "liveRevision": 1, "privacyRevision": 0, "maxCommittedEntryId": 11 },
+          "messages": [{ "entryId": 11, "role": "user", "text": "sample-11" }], "run": null
+        },
+        {
+          "kind": "live", "scope": "primary", "liveRevision": 5,
+          "run": { "runId": "r1", "runSeq": 4, "phase": "running", "text": "part-4" }
+        },
+        {
+          "kind": "snapshot", "scope": "primary",
+          "version": { "messagesRevision": 3, "liveRevision": 2, "privacyRevision": 0, "maxCommittedEntryId": 12 },
+          "messages": [
+            { "entryId": 11, "role": "user", "text": "sample-11" },
+            { "entryId": 12, "role": "user", "text": "sample-12" }
+          ],
+          "run": { "runId": "r1", "runSeq": 1, "phase": "running", "text": "part-1" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 3, "liveRevision": 5, "privacyRevision": 0, "maxCommittedEntryId": 12 },
+        "messages": [
+          { "sendKey": "entry:11", "entryId": 11, "role": "user", "text": "sample-11", "status": "committed" },
+          { "sendKey": "entry:12", "entryId": 12, "role": "user", "text": "sample-12", "status": "committed" }
+        ],
+        "run": { "runId": "r1", "runSeq": 4, "phase": "running", "text": "part-4" },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "terminal_then_late_live",
+      "events": [
+        {
+          "kind": "live", "scope": "primary", "liveRevision": 8,
+          "run": { "runId": "r2", "runSeq": 3, "phase": "completed", "text": "done" }
+        },
+        {
+          "kind": "live", "scope": "primary", "liveRevision": 7,
+          "run": { "runId": "r2", "runSeq": 2, "phase": "running", "text": "part-2" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 0, "liveRevision": 8, "privacyRevision": 0, "maxCommittedEntryId": 0 },
+        "messages": [],
+        "run": { "runId": "r2", "runSeq": 3, "phase": "completed", "text": "done" },
+        "tombstones": []
+      }
+    },
+    {
+      "name": "queued_to_committed",
+      "events": [
+        { "kind": "optimistic", "scope": "primary", "requestId": "q1", "text": "sample-q" },
+        { "kind": "queued", "scope": "primary", "requestId": "q1", "submissionId": "s1", "entryId": -1 },
+        {
+          "kind": "committed", "scope": "primary", "messagesRevision": 1,
+          "message": { "entryId": 21, "submissionId": "s1", "role": "user", "text": "sample-q" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 1, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 21 },
+        "messages": [
+          { "sendKey": "req:q1", "requestId": "q1", "submissionId": "s1", "entryId": 21, "role": "user", "text": "sample-q", "status": "committed" }
+        ],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "failed_then_late_success",
+      "events": [
+        { "kind": "optimistic", "scope": "primary", "requestId": "f1", "text": "sample-f" },
+        { "kind": "failed", "scope": "primary", "requestId": "f1", "reason": "timeout" },
+        {
+          "kind": "committed", "scope": "primary", "messagesRevision": 2,
+          "message": { "entryId": 23, "requestId": "f1", "role": "user", "text": "sample-f" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 2, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 23 },
+        "messages": [
+          { "sendKey": "req:f1", "requestId": "f1", "entryId": 23, "role": "user", "text": "sample-f", "status": "committed" }
+        ],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "same_text_cross_device",
+      "events": [
+        { "kind": "optimistic", "scope": "primary", "requestId": "local", "deviceId": "device-a", "text": "repeat" },
+        {
+          "kind": "committed", "scope": "primary", "messagesRevision": 4,
+          "message": { "entryId": 31, "requestId": "remote", "deviceId": "device-b", "role": "user", "text": "repeat" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 4, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 31 },
+        "messages": [
+          { "sendKey": "req:remote", "requestId": "remote", "entryId": 31, "role": "user", "text": "repeat", "status": "committed" },
+          { "sendKey": "req:local", "requestId": "local", "role": "user", "text": "repeat", "status": "pending" }
+        ],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "same_text_different_attachments",
+      "events": [
+        { "kind": "optimistic", "scope": "primary", "requestId": "a1", "text": "file", "attachmentIds": ["upload-a"] },
+        { "kind": "optimistic", "scope": "primary", "requestId": "a2", "text": "file", "attachmentIds": ["upload-b"] },
+        {
+          "kind": "committed", "scope": "primary", "messagesRevision": 5,
+          "message": { "entryId": 32, "requestId": "a2", "role": "user", "text": "file", "attachmentIds": ["upload-b"] }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 5, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 32 },
+        "messages": [
+          { "sendKey": "req:a2", "requestId": "a2", "entryId": 32, "role": "user", "text": "file", "attachmentIds": ["upload-b"], "status": "committed" },
+          { "sendKey": "req:a1", "requestId": "a1", "role": "user", "text": "file", "attachmentIds": ["upload-a"], "status": "pending" }
+        ],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "old_page_vs_newer_privacy_revocation",
+      "events": [
+        {
+          "kind": "snapshot", "scope": "primary",
+          "version": { "messagesRevision": 6, "liveRevision": 0, "privacyRevision": 2, "maxCommittedEntryId": 42 },
+          "messages": [
+            { "entryId": 41, "role": "user", "text": "revoked-sample", "attachmentIds": ["revoked-upload"] },
+            { "entryId": 42, "role": "user", "text": "retained-sample" }
+          ], "run": null
+        },
+        {
+          "kind": "privacy", "scope": "primary", "privacyRevision": 3,
+          "tombstones": [{ "entryId": 41, "revision": 3, "reason": "revoked" }]
+        },
+        {
+          "kind": "page", "scope": "primary", "messagesRevision": 5, "privacyRevision": 2, "beforeEntryId": 42,
+          "messages": [{ "entryId": 41, "role": "user", "text": "revoked-sample", "attachmentIds": ["revoked-upload"] }]
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 6, "liveRevision": 0, "privacyRevision": 3, "maxCommittedEntryId": 42 },
+        "messages": [{ "sendKey": "entry:42", "entryId": 42, "role": "user", "text": "retained-sample", "status": "committed" }],
+        "run": null, "tombstones": [{ "entryId": 41, "revision": 3, "reason": "revoked" }]
+      }
+    },
+    {
+      "name": "hub_restart_stream_epoch",
+      "events": [
+        {
+          "kind": "snapshot", "scope": "primary",
+          "version": { "messagesRevision": 11, "liveRevision": 9, "privacyRevision": 0, "maxCommittedEntryId": 50 },
+          "messages": [{ "entryId": 50, "role": "user", "text": "sample-50" }],
+          "run": { "runId": "r3", "runSeq": 4, "phase": "running", "text": "part-4" }
+        },
+        {
+          "kind": "snapshot", "scope": "restarted",
+          "version": { "messagesRevision": 1, "liveRevision": 1, "privacyRevision": 0, "maxCommittedEntryId": 50 },
+          "messages": [{ "entryId": 50, "role": "user", "text": "sample-50" }], "run": null
+        },
+        {
+          "kind": "live", "scope": "primary", "liveRevision": 10,
+          "run": { "runId": "r3", "runSeq": 5, "phase": "running", "text": "part-5" }
+        }
+      ],
+      "expected": {
+        "scope": "restarted",
+        "version": { "messagesRevision": 1, "liveRevision": 1, "privacyRevision": 0, "maxCommittedEntryId": 50 },
+        "messages": [{ "sendKey": "entry:50", "entryId": 50, "role": "user", "text": "sample-50", "status": "committed" }],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "cluster_failover",
+      "events": [
+        {
+          "kind": "snapshot", "scope": "primary",
+          "version": { "messagesRevision": 15, "liveRevision": 7, "privacyRevision": 0, "maxCommittedEntryId": 61 },
+          "messages": [{ "entryId": 61, "role": "user", "text": "sample-61" }], "run": null
+        },
+        {
+          "kind": "snapshot", "scope": "promoted",
+          "version": { "messagesRevision": 1, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 61 },
+          "messages": [{ "entryId": 61, "role": "user", "text": "sample-61" }], "run": null
+        },
+        {
+          "kind": "committed", "scope": "promoted", "messagesRevision": 2,
+          "message": { "entryId": 62, "role": "user", "text": "new-primary" }
+        },
+        {
+          "kind": "committed", "scope": "primary", "messagesRevision": 16,
+          "message": { "entryId": 63, "role": "user", "text": "old-primary" }
+        }
+      ],
+      "expected": {
+        "scope": "promoted",
+        "version": { "messagesRevision": 2, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 62 },
+        "messages": [
+          { "sendKey": "entry:61", "entryId": 61, "role": "user", "text": "sample-61", "status": "committed" },
+          { "sendKey": "entry:62", "entryId": 62, "role": "user", "text": "new-primary", "status": "committed" }
+        ],
+        "run": null, "tombstones": []
+      }
+    },
+    {
+      "name": "watch_direct_and_relay_duplicate",
+      "events": [
+        {
+          "kind": "committed", "scope": "primary", "transport": "direct", "messagesRevision": 8,
+          "message": { "entryId": 71, "submissionId": "w1", "role": "user", "text": "watch-sample" }
+        },
+        {
+          "kind": "committed", "scope": "primary", "transport": "relay", "messagesRevision": 8,
+          "message": { "entryId": 71, "submissionId": "w1", "role": "user", "text": "watch-sample" }
+        }
+      ],
+      "expected": {
+        "scope": "primary",
+        "version": { "messagesRevision": 8, "liveRevision": 0, "privacyRevision": 0, "maxCommittedEntryId": 71 },
+        "messages": [
+          { "sendKey": "sub:w1", "submissionId": "w1", "entryId": 71, "role": "user", "text": "watch-sample", "status": "committed" }
+        ],
+        "run": null, "tombstones": []
+      }
+    }
+  ]
+}

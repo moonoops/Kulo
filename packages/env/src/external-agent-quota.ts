@@ -1,5 +1,8 @@
 import * as P from "@kulo/protocol";
-import { arr, defined, errMsg, isObj, trim, tryOr, V } from "./external-agent-rpc.js";
+import type { GrokQuotaCliRunner, probeGrokQuota } from "./external-agent-acp.js";
+import type { ClaudeAuthStatusProbe, probeClaudeQuota, probeClaudeQuotaWithAuth } from "./external-agent-claude.js";
+import type { probeCodexQuota } from "./external-agent-codex.js";
+import { arr, defined, errMsg, isObj, trim, tryOr, V, type ExternalAgentPipeFactory } from "./external-agent-rpc.js";
 
 type Kind = P.ExternalAgentKind;
 type Res = P.ExternalAgentQuotaProbeResult;
@@ -38,6 +41,38 @@ const pick = (a: Record<string, unknown>, b: Record<string, unknown>, keys: read
 };
 export const quotaStatus = (kind: Kind, status: Res["status"], error?: string, fetchedAt = Date.now()): Res =>
   defined({ kind, status, source: "live" as const, fetchedAt, windows: [], error: error || undefined });
+
+export interface QuotaProbeOptions {
+  getBlockedEnvNames?: () => Iterable<string>;
+  pipeFactory?: ExternalAgentPipeFactory;
+  claudeAuthStatus?: (executable: string, signal?: AbortSignal) => Promise<ClaudeAuthStatusProbe>;
+  claudeQuotaProbe?: typeof probeClaudeQuota;
+  grokQuotaRunner?: GrokQuotaCliRunner;
+}
+
+// The adapters use the parsers below. Inject their entry points to keep the
+// dependency one-way and avoid constructing a Grok pipe for other clients.
+export async function executeQuotaProbe(
+  kind: P.QuotaSupportedExternalAgentKind,
+  input: { executable: string; cwd: string; controlRoot: string; signal: AbortSignal; redact: (v: string) => string },
+  options: QuotaProbeOptions,
+  adapters: {
+    codex: typeof probeCodexQuota; claude: typeof probeClaudeQuotaWithAuth; grok: typeof probeGrokQuota;
+    grokPipe: () => ExternalAgentPipeFactory; pathEnv: (path: string) => string; runtimePaths: (exe: string) => string[];
+  },
+): Promise<Res> {
+  if (kind === "codex") return adapters.codex({ ...input, pipeFactory: options.pipeFactory });
+  if (kind === "claude-code") return adapters.claude({
+    ...input, blockedEnvNames: options.getBlockedEnvNames?.(),
+    authStatus: options.claudeAuthStatus, quotaProbe: options.claudeQuotaProbe,
+  });
+  const { executable, cwd, signal, redact } = input;
+  return adapters.grok({
+    executable, cwd, pathEnv: adapters.pathEnv(process.env.PATH ?? ""), pipeFactory: adapters.grokPipe(),
+    runtimePaths: adapters.runtimePaths(executable), runner: options.grokQuotaRunner, signal, redact,
+  });
+}
+
 export async function runQuotaProbe(
   kind: Kind, signal: AbortSignal | undefined, redact: ((v: string) => string) | undefined, fallbackMsg: string, fn: () => Promise<Res>,
 ): Promise<Res> {

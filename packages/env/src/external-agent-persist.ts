@@ -32,6 +32,58 @@ export interface StoredRun {
   directoryId?: string; grantRevision?: number; readOnly: boolean; pendingReports?: Report[]; run: Run;
 }
 
+type RunEvent = Run["events"][number];
+export type StreamDeltaPatch = Omit<P.ExternalAgentStreamDelta, "envId" | "runId" | "taskId" | "runEpoch" | "sequence">;
+
+export function buildStreamDelta(envId: string, run: Run, sequence: number, patch: StreamDeltaPatch): P.ExternalAgentStreamDelta {
+  return { envId, runId: run.id, taskId: run.taskId, runEpoch: run.runEpoch, sequence, ...patch };
+}
+
+export function appendRunEvent(
+  live: { stored: StoredRun; evBytes: number[]; evBytesTotal: number },
+  type: RunEvent["type"], val: string, redact: (v: string) => string,
+): RunEvent | undefined {
+  const { stored } = live;
+  const { run } = stored;
+  if (isTermState(run.state)) return;
+  const text = redact(val).slice(0, 16_000);
+  if (!text) return;
+  const ev = { sequence: run.nextSequence++, at: Date.now(), type, text };
+  const bytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+  run.events.push(ev);
+  live.evBytes.push(bytes);
+  live.evBytesTotal += bytes;
+  while (run.events.length > 400 || (run.events.length > 0 && 2 + live.evBytesTotal + (run.events.length - 1) > 512_000)) {
+    run.events.shift();
+    live.evBytesTotal -= live.evBytes.shift() ?? 0;
+  }
+  if (type === "message") run.text = (run.text + text).slice(-256_000);
+  if (type === "thought") run.streamingThinking = ((run.streamingThinking ?? "") + text).slice(-128_000);
+  run.phase = inferPhase(type, text, run.permissions.length > 0, run.phase);
+  if (type === "tool") recordTouchedFiles(run, text, stored.executionCwd ?? stored.cwd);
+  return ev;
+}
+
+export function buildEventDelta(run: Run, event: RunEvent): StreamDeltaPatch {
+  return {
+    event, state: run.state,
+    ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+    ...(event.type === "message" ? { textDelta: event.text } : {}),
+    ...(event.type === "thought" ? { thinkingDelta: event.text } : {}),
+  };
+}
+
+export function buildFinishDelta(run: Run, event: RunEvent): StreamDeltaPatch {
+  return {
+    event, state: run.state,
+    ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+    ...(run.contextUsage ? { contextUsage: run.contextUsage } : {}),
+    ...(run.compacted ? { compacted: true } : {}),
+    ...(run.tokenUsage ? { tokenUsage: run.tokenUsage } : {}),
+    ...(run.error ? { error: run.error } : {}),
+  };
+}
+
 export function snapshotRun(st: StoredRun, after?: number, compact?: boolean): P.ExternalAgentRun {
   const events = st.run.events.filter((e) => after === undefined || e.sequence > after);
   if (compact) {
