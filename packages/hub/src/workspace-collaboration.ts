@@ -13,7 +13,7 @@ import { bindPresentationAvatarUploads } from "./presentation-avatar.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
 import { ensureDefaultRootTopic, findBlockingTopicTickets, KuloStateDoc, type KuloDurableState as State } from "./state.js";
-import { invalidateMovedSummary } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, invalidateMovedSummary, markSourceRevoked } from "./summary-source-doc.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { startApiContext } from "./topic-api-handover.js";
 import {
@@ -308,7 +308,9 @@ export class WorkspaceCollaboration {
       const st = await tx.doc(KuloStateDoc);
       const revision = st.workspacePreferences?.revision ?? 0;
       checkRevision(input.revision, revision);
-      const manual = reconcileWorkspaceEditor(st, EVERY_MEMBER, text, st.workspacePreferences?.text ?? "");
+      const previous = st.workspacePreferences?.text ?? "", count = st.workspaceMemory?.entries.length;
+      const manual = reconcileWorkspaceEditor(st, EVERY_MEMBER, text, previous);
+      if ((previous && !manual) || count !== st.workspaceMemory?.entries.length) markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
       st.workspacePreferences = { revision: revision + 1, text: manual };
       if (st.workspaceMemory) delete st.workspaceMemory.sharedNeedsReview;
       return workspacePreferencesView(st);
@@ -511,7 +513,9 @@ export class WorkspaceCollaboration {
       }
       if (avatar && old?.avatar !== avatar) bindPresentationAvatarUploads(this.#d.uploads, { avatar }, ownerId);
       st.workspaceAgents ??= {};
+      const count = st.workspaceMemory?.entries.length;
       const manual = reconcileWorkspaceEditor(st, id, memory, old?.memory ?? "");
+      if ((old?.memory && !manual) || count !== st.workspaceMemory?.entries.length) markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
       st.workspaceAgents[id] = compact({
         id, name, avatar, topicId: topic.id, revision, assistant, instructions, memory: manual,
         ...(id === "kulo" ? {
@@ -682,6 +686,10 @@ export class WorkspaceCollaboration {
           // A classic conversation keeps its explicit AI until the owner changes
           // the participants. Merely editing a title or TOPIC.md cannot replace it.
           invalidateReplies(st, t, selectionChanged ? undefined : t.assistant);
+        }
+        if (previous?.members.some(id => !members.includes(id)) || previous?.directories?.some(ref =>
+          !directories.some(next => next.projectId === ref.projectId && next.grantRevision === ref.grantRevision))) {
+          markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
         }
         if (!parent) await this.#updateItems(tx, st, t.id, collab);
         t.title = title;

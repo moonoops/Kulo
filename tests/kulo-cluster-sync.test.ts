@@ -337,6 +337,35 @@ const waitSynced = (c: HubApiClient, id: string, extra?: () => boolean) => poll(
 });
 
 describe("warm-standby tiered sync engine and crash-idempotent promotion", () => {
+  it("replicates an encrypted rolling summary with its grant and no plaintext sidecar", async () => {
+    const c = await setupPair();
+    const open = async (node: SyncNode) => {
+      const hub = await openTestHub({
+        models, providerId: "openai", dataProtection: { keyStore: node.keyStore },
+        config: { stateDir: node.dir, identityDir: j(node.dir, "identity"), authToken: ADMIN, enableLocalEnv: false },
+      });
+      registerCleanup(() => hub.close());
+      return hub;
+    };
+    const primary = await open(c.p);
+    const text = "RollingSummaryHandover";
+    await primary._rt.capAssembly!.livingSummary.updateFromTurn({ userText: text, assistantText: "OK" });
+    expect(await primary._rt.capAssembly!.livingSummary.readGlobal()).toContain(text);
+    const { peer, svc } = await c.startMock({
+      skipManifest: true, backupDb: (db, dest) => primary.backupSyncSqlite(db, dest),
+      getBuiltinMemoryMeta: () => primary.memoryRuntime.builtinMemory.getClusterMeta(),
+      getHealthMeta: () => primary.appleHealth.getClusterMeta(),
+    });
+    const manifest = await svc.flushNow();
+    await peer.syncForHandover(manifest.generation);
+    await peer.stop();
+    expect(fs.readFileSync(j(peer.replicaDir, KDB)).includes(text)).toBe(false);
+    await c.promote("handover");
+    const promoted = await open(c.s);
+    expect(await promoted._rt.capAssembly!.livingSummary.readGlobal()).toContain(text);
+    for (const dir of [c.p.dir, c.s.dir]) expect(ex(j(dir, "living-summary-v2"))).toBe(false);
+  });
+
   it("binds an encrypted replica to its approved standby, rejects envelope swaps and rewraps on promotion", async () => {
     const c = await setupPair();
     const initial = await openDataKeys(c.p.dir, c.p.keyStore);

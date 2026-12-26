@@ -472,7 +472,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       superagent.noteForegroundActivity();
       superagent.maybeScheduleQuietTending(tid);
       bm.history.schedule(Number(cid));
-      if (lv.author && !lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
+      if (lv.author || lv.runFailure) void chat.resumeWorkspaceReplies(tid, cid);
       void contextGuard.maybeTriggerEarlyCompaction(tid, cid, lv.context, val, BG).catch(() => {});
       mediaDelivery?.onConversationIdle(cid);
     },

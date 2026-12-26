@@ -6,7 +6,7 @@ import { safePreference, sensitivePreference } from "./memory-preferences-safety
 import { findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope, PersonalityDoc } from "./personality-doc.js";
 import type { KuloDurableState as State } from "./state.js";
-import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, markSourceRevoked } from "./summary-source-doc.js";
 import { forgetNeedle, memberMemoryItems, memberMemoryTarget, workArea, workSubject } from "./workspace-memory-language.js";
 import { EVERY_MEMBER, touchWorkspaceOwner, workspaceEditorText, type WorkspaceMemoryEntry, type WorkspaceMemoryState } from "./workspace-memory-state.js";
 import { assertWorkspaceAgentEnabled } from "./workspace-system-agents.js";
@@ -142,6 +142,8 @@ function recordWorkspaceChange(st: State, cid: number, submissionId: number,
     if (workspaceEditorText(entries, owner, manual).length > (shared ? 16000 : 32000)) return;
     st.workspaceMemory ??= { entries: [], receipts: {} };
     st.workspaceMemory.entries = entries;
+    // Recipients may have seen this even if the original submission never completed.
+    if (removed) markSourceRevoked(memory);
     touchWorkspaceOwner(st, owner);
   }
   if (revoked.length) {

@@ -485,7 +485,8 @@ describe("workspace participant dispatch", () => {
     await waitFor(async () => (await hub.getTopicView(topic.id, BG)).messages.some(m => m.role === "system_note" && m.text?.includes("Designer")), 5000);
     const state = await hub.harness.snapshot(KuloStateDoc, BG);
     expect(state?.workspaceReplies?.[topic.conversationId]?.remaining).toEqual([]);
-    expect((await hub.getTopicView(topic.id, BG)).messages.filter(m => m.role === "assistant")).toHaveLength(1);
+    // The reply arrived after the grant was revoked, so even the first member's answer is discarded.
+    expect((await hub.getTopicView(topic.id, BG)).messages.filter(m => m.role === "assistant")).toHaveLength(0);
     await hub.collaboration.saveAgent({ ...designer, name: "UI" });
   });
 
@@ -558,7 +559,7 @@ describe("workspace participant dispatch", () => {
       expect(run.mainBrain?.staticPrompt).toContain("scope=conversation");
       expect(run.mainBrain?.staticPrompt).not.toContain('kulo_tasks(action="members")');
       expect(run.mainBrain?.staticPrompt).toContain("notes-for-the-team");
-      expect(run.mainBrain?.staticPrompt).toContain("user-shared-default");
+      expect(run.mainBrain?.sessionSeed).toContain("user-shared-default");
       expect(JSON.stringify(run)).not.toContain("-private");
     }
   });

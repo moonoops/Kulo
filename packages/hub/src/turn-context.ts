@@ -1,0 +1,474 @@
+import { createHash, randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
+import type { Api, AssistantMessage, Message, Model, Models, ModelsSimpleStreamOptions, SystemMessage } from "@earendil-works/pi-ai";
+import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
+import {
+  AssistantEntry, CompactionEntry, GenerationTask, InboxDoc, LiveDoc, ProviderDoc, ToolTask, defineDoc, hook, section,
+  type ContextView, type ConversationId, type Harness, type HookApi, type JsonObject, type PromptSection, type Tx,
+} from "@earendil-works/pi-durable";
+import { extractRawUserQuery, isRealUserEntry } from "./builtin-memory-entries.js";
+import { projectScope } from "./chat-project-scope.js";
+import { asRecord } from "./core/validation.js";
+import { CONTEXT_AUTHORITY_CHANGED as changed, authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, type ContextAuthorityStamp } from "./native-memory-scope.js";
+import { consumePrivateAttachNextInTx, publicationContext, type PrivateAttachConsumeToken } from "./proactive-delivery.js";
+import { KuloProjectsDoc } from "./projects.js";
+import { Handover } from "./topic-api-handover.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { consumeDeferredMailboxInTx, prepareMainBrainNaturalTurnInTx, type DeferredMailboxConsumeToken } from "./work-handoff.js";
+import { isNaturalForegroundUserTurnEntries } from "./work-handoff-parse.js";
+import { isScopedWorkspace, workspaceTopic } from "./workspace-context.js";
+
+const digest = (x: unknown) => createHash("sha256").update(JSON.stringify(x ?? null)).digest("hex");
+const stampKey = "kulo_context_stamp";
+const rotating = new Set(["kulo_relationship", "kulo_workspace", "kulo_envs", "kulo_projects", "kulo_voice_facts", "kulo_media"]);
+
+export type PrefixLease = {
+  headEntryId: number;
+  routeFingerprint: string;
+  authorityEpoch: string;
+  clearEpoch: number;
+  systemHash: string;
+  toolsHash: string;
+  projectionVersion: number;
+  messageDigests: string[];
+  lastSuccessfulAt: number;
+};
+
+type Block = { key: string; digest: string; text: string };
+type FrozenTurn = { inputEntryId: number; blocks: Block[] };
+type Receipt = { answered?: boolean; task: number; input: number; attach: PrivateAttachConsumeToken[]; mailbox: DeferredMailboxConsumeToken[] };
+type State = {
+  epoch?: string; route?: string; baseline?: string; head?: number; ttl?: number;
+  signed?: { count: number; digest: string };
+  turns: Record<string, FrozenTurn>; lease?: PrefixLease; receipt?: Receipt;
+};
+export const TurnContextDoc = defineDoc<State & JsonObject>({
+  kind: "kulo.turn-context", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  initial: () => ({ turns: {} }), checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 16,
+});
+
+export function prefixTtlMs(model: Pick<Model<Api>, "provider" | "api">, retention?: ModelsSimpleStreamOptions["cacheRetention"]) {
+  if (retention === "none") return 0;
+  if (model.api === "anthropic-messages" || model.provider === "anthropic") return (retention === "long" ? 60 : 5) * 60_000;
+  return 30 * 60_000;
+}
+
+export function signedEnd(messages: readonly Message[]) {
+  return messages.findLastIndex(m => m.role === "assistant" && m.content.some(c =>
+    (c.type === "thinking" && !!c.thinkingSignature) || (c.type === "toolCall" && !!c.thoughtSignature)));
+}
+
+// A privacy transform can invalidate a whole signed chain. Never retain the
+// signature while changing its earlier images, reasoning or tool ordering.
+export function signedPrefixChanged(before: readonly Message[], after: readonly Message[]) {
+  const end = signedEnd(before);
+  if (end < 0) return false;
+  const through = (m: readonly Message[], i: number) => m.slice(0, i + 1).filter(v => v.role !== "system");
+  return digest(through(before, end)) !== digest(through(after, signedEnd(after)));
+}
+
+function skills(catalog?: string | null) {
+  const rows = new Map<string, string>();
+  for (const line of catalog?.split("\n") ?? []) {
+    if (!line.startsWith('{"id":')) continue;
+    const skill = asRecord(JSON.parse(line));
+    if (typeof skill?.id === "string") rows.set(skill.id, String(skill.version));
+  }
+  return rows;
+}
+
+function changes(base: SystemMessage, current: SystemMessage) {
+  const updates: [string, string][] = [];
+  const prev = base.sections ?? {}, next = current.sections ?? {};
+  for (const key of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+    if (key === "kulo_skills") {
+      const known = skills(prev[key]);
+      for (const [id, version] of skills(next[key])) {
+        if (known.get(id) !== version) updates.push(["skill:" + id, "Available via kulo_skill_read: " + JSON.stringify({ id, version })]);
+      }
+    } else if (prev[key] !== next[key]) {
+      updates.push([key, `Updated ${key} (supersedes previous):\n${next[key] ?? "(removed)"}`]);
+    }
+  }
+  return updates;
+}
+
+function freezeSystem(state: State, current: SystemMessage, refresh: boolean, registered: Set<string>) {
+  const base: SystemMessage = !refresh && state.baseline ? JSON.parse(state.baseline) : current;
+  const tools = new Map(current.toolsAdded?.map(t => [t.name, t]));
+  const names = new Set(base.toolsAdded?.map(t => t.name));
+  // Only a transport outage retains a declaration. Never bring back a
+  // filtered tool in a private note, a preview, or a restricted workspace.
+  const restricted = current.sections?.kulo_private_note || current.sections?.kulo_staged_decision;
+  // A registered tool missing only from the projected request was deliberately
+  // filtered by a policy hook. Missing registrations with the same authority
+  // keep their original slot until the catalog can be rebuilt.
+  const offered = (base.toolsAdded ?? []).filter(t => tools.has(t.name) || (!restricted && !registered.has(t.name)));
+  // Explicit tool_search activations must remain executable in this round.
+  for (const tool of tools.values()) if (!names.has(tool.name)) offered.push(tool);
+  const result = { ...base, toolsAdded: offered };
+  state.baseline = JSON.stringify(result);
+  return result;
+}
+
+function freeze(state: State, id: number, pairs: [string, string][]) {
+  if (state.turns[id]) return;
+  const active = new Set(Object.values(state.turns).flatMap(turn => turn.blocks.map(b => b.key + ":" + b.digest)));
+  const blocks: Block[] = [];
+  for (const [key, text] of pairs) {
+    const hash = digest(text);
+    if (!text || active.has(key + ":" + hash)) continue;
+    blocks.push({ key, digest: hash, text });
+    active.add(key + ":" + hash);
+  }
+  state.turns[id] = { inputEntryId: id, blocks };
+}
+
+// Edits, compaction and privacy masks can remove contributions. Match the
+// actual remaining user messages in reverse order, never by turn number.
+function locate(view: ContextView, messages: readonly Message[]) {
+  const positions = new Map<number, number>();
+  let cursor = messages.length;
+  for (let i = view.entries.length - 1; i >= 0; --i) {
+    const user = view.contributions[i]?.findLast(m => m.role === "user");
+    if (!user) continue;
+    for (let j = cursor - 1; j >= 0; --j) {
+      const m = messages[j]!;
+      if (m.role !== "user" || user.timestamp !== m.timestamp) continue;
+      positions.set(j, +view.entries[i]!.id);
+      cursor = j;
+      break;
+    }
+  }
+  return positions;
+}
+
+function project(messages: readonly Message[], positions: Map<number, number>, system: SystemMessage,
+  state: State, input: number, transient: string[], reset: boolean) {
+  const output: Message[] = [system];
+  let visible = !reset;
+  for (const [index, message] of messages.entries()) {
+    if (message.role === "system") continue;
+    const id = positions.get(index);
+    if (id === input) visible = true;
+    if (!visible) continue;
+    if (id !== undefined) {
+      const blocks = state.turns[id]?.blocks.map(b => b.text) ?? [];
+      if (id === input) blocks.push(...transient);
+      if (blocks.length) output.push({ role: "user", content: blocks.join("\n\n"), timestamp: message.timestamp });
+    }
+    output.push(message);
+  }
+  return output;
+}
+
+type Permit = {
+  cid: ConversationId; epoch: string; stamp: ContextAuthorityStamp; head: number; route: string;
+  prefix?: State["signed"];
+  validate?: (tx: Tx) => Promise<boolean>;
+};
+type Attempt = { original: readonly Message[]; permit?: Permit };
+type Source = { harness: () => Harness; redact: (s: string) => string; mcpAuthority: () => string; receipt: (cid: number, st?: Readonly<KuloDurableState>) => string | undefined };
+
+function retire(doc: State) {
+  doc.turns = {};
+  delete doc.signed;
+  delete doc.baseline;
+  delete doc.lease;
+  delete doc.receipt;
+}
+
+function fingerprint(request: Parameters<Models["streamSimple"]>[1], payload?: unknown) {
+  const body = asRecord(payload), head = getCurrentSystemMessage(request.messages);
+  const messages = body?.input ?? body?.messages ?? body?.contents;
+  const history = Array.isArray(messages) ? messages : request.messages.filter(m => m.role !== "system");
+  return {
+    systemHash: digest(body?.instructions ?? body?.system ?? body?.systemInstruction ?? [head?.content, head?.sections]),
+    toolsHash: digest(body?.tools ?? head?.toolsAdded), messageDigests: history.map(digest),
+  };
+}
+
+export function createTurnContext(source: Source) {
+  const preparing = new WeakSet<object>();
+  const queries = new WeakMap<object, string>();
+  const attempts = new WeakMap<AbortSignal, Attempt>();
+  const dynamic: PromptSection[] = [];
+  const epoch = (stamp: ContextAuthorityStamp) => authorityEpoch(stamp, source.mcpAuthority());
+  const readStamp = (api: HookApi, ctx: Context) => contextAuthorityStamp(api, ctx, +api.conversationId);
+  const marker = section(stampKey, async (input, ctx) => {
+    preparing.add(input);
+    // renderSections otherwise retains yesterday's value after a thrown error.
+    try { return epoch(await contextAuthorityStamp(input.read, ctx, +input.conversationId)); }
+    catch { return "unavailable"; }
+  }, { tag: false });
+
+  function partition(s: PromptSection): PromptSection {
+    if (!rotating.has(s.key)) return s;
+    dynamic.push(s);
+    // Voice and settings still render their own independent prompts.
+    return { ...s, render: (input, ctx) => preparing.has(input) ? undefined : s.render(input, ctx) };
+  }
+
+  async function invalidate(cid: ConversationId, ctx: Context): Promise<never> {
+    await source.harness().commit(async tx => {
+      const doc = await tx.doc(TurnContextDoc, cid);
+      retire(doc);
+      doc.epoch = "revoked";
+    }, ctx);
+    throw new Error(changed);
+  }
+
+  const begin = hook(GenerationTask, {
+    beforeRequest: ({ messages }, _api, ctx) => {
+      if (ctx.abortSignal) attempts.set(ctx.abortSignal, { original: messages });
+      return undefined;
+    },
+  });
+
+  async function compose(messages: readonly Message[], api: HookApi, ctx: Context, attempt: Attempt) {
+    const harness = source.harness(), cid = api.conversationId;
+    const conversation = await harness.conversation(cid, ctx);
+    if (!conversation) throw new Error(changed);
+    const [view, agent, live, inbox, stamp, snapshot, st] = await Promise.all([
+      conversation.context(ctx), conversation.agent(ctx), api.snapshot(LiveDoc, cid, ctx), api.snapshot(InboxDoc, cid, ctx),
+      readStamp(api, ctx), api.snapshot(TurnContextDoc, cid, ctx), api.snapshot(KuloStateDoc, ctx),
+    ]);
+    const current = getCurrentSystemMessage(messages), auth = epoch(stamp);
+    if (!current?.sections || current.sections[stampKey] !== auth || !agent.model) return invalidate(cid, ctx);
+    delete current.sections[stampKey];
+    for (const key of rotating) delete current.sections[key];
+    const positions = locate(view, messages);
+    const input = positions.values().next().value;
+    if (input === undefined) throw new Error(changed);
+    const index = view.entries.findIndex(e => +e.id === input);
+    const runEntries = view.entries.filter(e => e.id >= (live?.run?.first ?? input));
+    const natural = isRealUserEntry(view.entries[index]!) && isNaturalForegroundUserTurnEntries(runEntries);
+    const topic = workspaceTopic(st, +cid);
+    const authorId = topic?.collaboration?.kind === "direct" ? topic.collaboration.members[0]
+      : topic?.collaboration ? st?.workspaceReplies?.[String(cid)]?.author.id : "kulo";
+    const model = api.models.getModel(agent.model.provider, agent.model.modelId);
+    const route = digest([agent.model, model?.api, model?.baseUrl, agent.thinkingLevel, authorId,
+      current.sections.kulo_private_note, current.sections.kulo_staged_decision]);
+    const state: State = snapshot ? JSON.parse(JSON.stringify(snapshot)) : { turns: {} };
+    const head = Number(view.head?.id ?? 0);
+    const activeIds = new Set(positions.values());
+    for (const id of Object.keys(state.turns)) if (!activeIds.has(+id)) delete state.turns[id];
+    // A transient quote or an earlier attachment may have disappeared even
+    // when the current hooks made no edits. Compare the exact projected prefix.
+    const signed = signedEnd(messages);
+    let broken = signedPrefixChanged(attempt.original, messages);
+    if (signed < 0) delete state.signed;
+    if (state.signed && !live?.run?.turns) {
+      const projected = project(messages, positions, current, state, input, [], false).slice(1);
+      broken ||= signedEnd(projected) < state.signed.count || digest(projected.slice(0, state.signed.count)) !== state.signed.digest;
+    }
+    const reset = (state.epoch !== undefined && state.epoch !== auth) || broken || (signed >= 0 && state.route !== route);
+    // A retry or tool continuation cannot re-authorize the previous input.
+    if (reset && (!live?.run?.first || live.run.turns || messages.findLast(m => m.role !== "system")?.role === "toolResult")) {
+      return invalidate(cid, ctx);
+    }
+    const fresh = !state.turns[input];
+    const idle = natural && fresh && live?.run?.first === input && !live.run.turns && live.generation?.attempt === 1
+      && !live.tools?.length && !live.compactions?.length && !inbox?.items.length;
+    const expired = state.lease && api.now() - state.lease.lastSuccessfulAt >= (state.ttl ?? 30 * 60_000);
+    const refresh = reset || route !== state.route || (state.head !== head && view.head && CompactionEntry.is(view.head))
+      || (idle && expired && signed < 0);
+    if (reset || state.route !== route) retire(state);
+    if (refresh) delete state.lease;
+    const system = freezeSystem(state, current, !!refresh, new Set(agent.tools.map(t => t.name)));
+    state.route = route;
+    state.head = head;
+    state.epoch = auth;
+    if (!state.turns[input]) {
+      const pairs = changes(system, current);
+      const renderInput = { conversationId: cid, read: api, agent, shown: {}, env: undefined };
+      const data = asRecord(view.entries[index]!.data);
+      if (natural && !data?.privateContext && !data?.privateHealth && !data?.excludeFromMemory && !data?.relayRequestIds) {
+        queries.set(renderInput, extractRawUserQuery(view.entries[index]!));
+      }
+      const raw = await Promise.all(dynamic.map(s => s.render(renderInput, ctx)));
+      for (const [i, s] of dynamic.entries()) {
+        if (raw[i]) pairs.push([s.key, `<${s.key}>\n${source.redact(raw[i]!)}\n</${s.key}>`]);
+      }
+      const pubs = await publicationContext(api, ctx, source.redact);
+      if (pubs) pairs.push(["publications", pubs]);
+      freeze(state, input, pairs);
+    }
+    const permit: Permit = { cid, epoch: auth, stamp, head, route };
+    const transient: string[] = [];
+    const receipt = source.receipt(+cid, st);
+    if (natural && receipt) transient.push(source.redact(receipt));
+    const claim = state.receipt?.input === input ? state.receipt : undefined;
+    delete state.receipt;
+    const valid = await harness.commit(async tx => {
+      const doc = await tx.doc(TurnContextDoc, cid);
+      if (epoch(await contextAuthorityStampInTx(tx, +cid)) !== auth) return false;
+      if (natural && topic && !topic.deletedAt && !topic.archived && !topic.assistant?.mainBrain) {
+        const args = {
+          cid: +cid, inputEntryIds: runEntries.filter(isRealUserEntry).map(e => +e.id),
+          projectScope: topic.projectId ? projectScope(topic, await tx.doc(KuloProjectsDoc)) : null,
+          scoped: isScopedWorkspace(st, +cid), authorId: authorId || "kulo", redact: source.redact, harness,
+        };
+        const picked = await prepareMainBrainNaturalTurnInTx(tx, { ...args, claim, revalidate: !fresh });
+        if (claim && (!picked || digest([claim.attach, claim.mailbox]) !== digest([picked.pendingAttach.tokens, picked.pendingMailbox.tokens]))) return false;
+        if (picked && (picked.pendingAttach.block || picked.pendingMailbox.block)) {
+          transient.push(...[picked.pendingAttach.block, picked.pendingMailbox.block].filter(Boolean));
+          state.receipt = { task: +api.taskId, input, attach: picked.pendingAttach.tokens, mailbox: picked.pendingMailbox.tokens };
+          const proof = digest(picked), selected = state.receipt;
+          permit.validate = async t => digest(await prepareMainBrainNaturalTurnInTx(t, { ...args, claim: selected, revalidate: true })) === proof;
+        }
+      }
+      if (reset) {
+        (await tx.doc(ProviderDoc, cid)).sessionId = randomUUID();
+        // Cut the durable context too: the next turn and compaction must never
+        // resurrect an old answer or a signed prefix removed by this request.
+        const marker = await tx.appendEntry(Handover, cid, { head: view.entries[index]!.id, data: { revoked: true } });
+        state.head = permit.head = +marker.id;
+      }
+      for (const id of Object.keys(doc.turns)) if (!state.turns[id]) delete doc.turns[id];
+      if (state.turns[input]) doc.turns[input] = state.turns[input];
+      if (!state.signed) delete doc.signed;
+      if (!state.lease) delete doc.lease;
+      if (!state.receipt) delete doc.receipt;
+      const { turns: _turns, ...fields } = state;
+      Object.assign(doc, fields);
+      return true;
+    }, ctx);
+    if (!valid) return invalidate(cid, ctx);
+    const output = project(messages, positions, system, state, input, transient, reset);
+    const history = output.slice(1);
+    if (state.signed && digest(history.slice(0, state.signed.count)) !== state.signed.digest) return invalidate(cid, ctx);
+    permit.prefix = { count: history.length, digest: digest(history) };
+    attempt.permit = permit;
+    return { messages: output };
+  }
+
+  const finish = hook(GenerationTask, {
+    beforeRequest: async ({ messages }, api, ctx) => {
+      const request = ctx.abortSignal && attempts.get(ctx.abortSignal);
+      if (request) return compose(messages, api, ctx, request);
+      return undefined;
+    },
+    afterRun: async (run, api, ctx) => {
+      if (ctx.abortSignal?.aborted || run.reason !== "answer") return;
+      const answer = await api.entry(AssistantEntry, run.answer, ctx);
+      if (!answer?.model?.some(m => m.role === "assistant" && m.stopReason === "stop"
+        && m.content.some(b => b.type === "text" && b.text.trim()))) return;
+      const cid = api.conversationId;
+      const pending = (await api.snapshot(TurnContextDoc, cid, ctx))?.receipt;
+      if (!pending?.answered || pending.task !== +api.taskId) return;
+      const harness = source.harness();
+      await harness.commit(async tx => {
+        const doc = await tx.doc(TurnContextDoc, cid);
+        if (doc.epoch !== epoch(await contextAuthorityStampInTx(tx, +cid)) || doc.receipt?.task !== pending.task) return;
+        await consumePrivateAttachNextInTx(tx, +cid, pending.attach, harness);
+        await consumeDeferredMailboxInTx(tx, +cid, pending.mailbox);
+        delete doc.receipt;
+      }, ctx);
+      return undefined;
+    },
+  });
+  const dispatch = hook(ToolTask, {
+    beforeTool: async (_call, api, ctx) => {
+      const doc = await api.snapshot(TurnContextDoc, api.conversationId, ctx);
+      if (doc?.epoch && doc.epoch !== epoch(await readStamp(api, ctx))) return { block: changed };
+      return undefined;
+    },
+    afterTool: async (call, result, api, ctx) => {
+      if (!result.diagnostics?.some(d => d.code === "tool_unavailable")) return;
+      const snapshot = await api.snapshot(TurnContextDoc, api.conversationId, ctx);
+      const base: SystemMessage | undefined = snapshot?.baseline && JSON.parse(snapshot.baseline);
+      if (base?.toolsAdded?.some(t => t.name === call.name)) {
+        const output = { ok: false, code: "tool_temporarily_unavailable" };
+        return { ...result, diagnostics: [], isError: true, output: [{ type: "text", text: JSON.stringify(output) }] };
+      }
+      return undefined;
+    },
+  });
+
+  async function validate(p: Permit, update?: (doc: State) => void) {
+    const ok = await source.harness().commit(async tx => {
+      const doc = await tx.doc(TurnContextDoc, p.cid);
+      if (doc.epoch !== p.epoch || doc.route !== p.route || doc.head !== p.head) return false;
+      if (epoch(await contextAuthorityStampInTx(tx, +p.cid)) !== p.epoch || (p.validate && !await p.validate(tx))) {
+        retire(doc);
+        doc.epoch = "revoked";
+        return false;
+      }
+      update?.(doc);
+      return true;
+    }, BG);
+    if (!ok) throw new Error(changed);
+  }
+
+  // This is inside the native media/tool transforms. A hook exception is
+  // recoverable in Durable, but the transport cannot bypass this permit.
+  function models(target: Models): Models {
+    const streamSimple: Models["streamSimple"] = (model, request, options) => {
+      const attempt = options?.signal && attempts.get(options.signal);
+      if (!attempt && !getCurrentSystemMessage(request.messages)?.sections?.[stampKey]) {
+        return target.streamSimple(model, request, options);
+      }
+      const out = new AssistantMessageEventStream();
+      void (async () => {
+        const p = attempt?.permit;
+        if (!p) throw new Error(changed);
+        await validate(p);
+        options?.signal?.throwIfAborted();
+        let hashes: ReturnType<typeof fingerprint> | undefined;
+        const incoming = target.streamSimple(model, request, {
+          ...options,
+          onPayload: async (body, chosen) => {
+            const payload = (await options?.onPayload?.(body, chosen)) ?? body;
+            hashes = fingerprint(request, payload);
+            await validate(p);
+            options?.signal?.throwIfAborted();
+            return payload;
+          },
+        });
+        for await (const event of incoming) {
+          if (event.type === "done" && event.reason !== "deferred") {
+            options?.signal?.throwIfAborted();
+            await validate(p, doc => {
+              if (event.reason === "stop" && doc.receipt) doc.receipt.answered = true;
+              if (p.prefix && signedEnd([event.message]) >= 0) doc.signed = p.prefix;
+              const retention = options?.cacheRetention
+                ?? ((options?.env?.PI_CACHE_RETENTION || process.env.PI_CACHE_RETENTION) === "long" ? "long" : "short");
+              doc.ttl = prefixTtlMs(model, retention);
+              doc.lease = {
+                headEntryId: p.head, authorityEpoch: p.epoch, clearEpoch: p.stamp.clearTargetEpoch,
+                routeFingerprint: digest([p.route, options?.sessionId, retention, model.api, model.provider, model.id]),
+                ...(hashes ?? fingerprint(request)), projectionVersion: 1, lastSuccessfulAt: Date.now(),
+              };
+            });
+          }
+          out.push(event);
+        }
+        out.end(await incoming.result());
+      })().catch((error: unknown) => {
+        const failure: AssistantMessage = {
+          role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+          stopReason: options?.signal?.aborted ? "aborted" : "error", timestamp: Date.now(),
+          errorMessage: source.redact(error instanceof Error ? error.message : changed),
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        };
+        out.push({ type: "error", reason: failure.stopReason as "aborted" | "error", error: failure });
+        out.end(failure);
+      });
+      return out;
+    };
+    return new Proxy(target, {
+      get(object, prop) {
+        if (prop === "streamSimple") return streamSimple;
+        const value = Reflect.get(object, prop, object);
+        return typeof value === "function" ? value.bind(object) : value;
+      },
+    });
+  }
+  return {
+    preparingTurn: (input: object) => preparing.has(input), query: (input: object) => queries.get(input),
+    partition, marker, begin, finish, dispatch, models,
+  };
+}

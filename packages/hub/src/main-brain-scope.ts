@@ -88,9 +88,13 @@ export function resolveMainBrainScope(meta: MainBrainTopicMeta | undefined, cid:
       return p;
     });
     if (project && !linked.includes(project)) linked.unshift(project);
-    return { topicMeta, project, projectScope, projects: linked };
+    const grant = createHash("sha256").update(JSON.stringify([
+      meta.collaboration.kind, meta.collaboration.members, meta.collaboration.enabled !== false,
+      linked.map(projectScopeKey).sort(),
+    ])).digest("hex");
+    return { topicMeta, project, projectScope, projects: linked, grant };
   }
-  return { topicMeta, project, projectScope, projects: project ? [project] : projects.filter((p) => p.dataPolicy === undefined) };
+  return { topicMeta, project, projectScope, grant: projectScope, projects: project ? [project] : projects.filter((p) => p.dataPolicy === undefined) };
 }
 
 export async function readMainBrainScope(d: ScopeReader, tid: string, cid: number) {
@@ -128,7 +132,7 @@ export async function assertMainBrainScopeCurrent(
 ) {
   if (!d.getTopicMeta) return;
   const current = await readMainBrainScope(d, tid, cid);
-  if (current.projectScope !== expected.projectScope || current.topicMeta.targetDeviceId !== expected.topicMeta.targetDeviceId) {
+  if (current.grant !== expected.grant || current.projectScope !== expected.projectScope || current.topicMeta.targetDeviceId !== expected.topicMeta.targetDeviceId) {
     throw new MainBrainScopeError(changed);
   }
   mainBrainWorkspace(current, federated, env(), localId);

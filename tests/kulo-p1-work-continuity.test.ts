@@ -1158,7 +1158,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
   });
 
   it("Gate 2 MF-2: filters forgottenTerms tombstones from proactive-preferences.md across built-in pi-durable, external ACP identity delta, and kulo_identity_read", async () => {
-    const seenSystems: string[] = [];
+    const seenPrompts: string[] = [];
     let toolReadOutput = "";
     let step = 0;
     const fx = await createHubFixture({
@@ -1166,7 +1166,8 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       respond: (req) => {
         const sysText = req.messages.filter((m) => m.role === "system")
           .map((m) => [m.instructions ?? "", ...Object.values(m.sections ?? {})].join("\n")).join("\n");
-        seenSystems.push(sysText);
+        expect(sysText).not.toContain("proactive-preferences.md");
+        seenPrompts.push(JSON.stringify(req.messages));
         if (step === 1) {
           const hit = allToolResults(req, "kulo_identity_read").at(-1);
           if (hit) {
@@ -1184,7 +1185,7 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
 
     // 1. Default unedited `proactive-preferences.md` injects strictly 0 chars into built-in `pi-durable`!
     await sendAndWait(fx.hub, "你好");
-    expect(seenSystems.at(-1)).not.toContain("proactive-preferences.md");
+    expect(seenPrompts.at(-1)).not.toContain("proactive-preferences.md");
 
     // 2. Edit `proactive-preferences.md` with both an active rule and a topic that will later be forgotten.
     const current = await fx.hub.identityFiles.read("proactive-preferences.md");
@@ -1194,21 +1195,21 @@ describe("P1-A Work Continuity, Finite Watch Quiet Hours, Check-Back CAS & Proac
       summary: "写入主动提醒偏好",
     });
 
-    seenSystems.length = 0;
+    seenPrompts.length = 0;
     await sendAndWait(fx.hub, "查看当前设置");
-    expect(seenSystems.at(-1)).toContain("## proactive-preferences.md");
-    expect(seenSystems.at(-1)).toContain("22:30 到 08:00");
-    expect(seenSystems.at(-1)).toContain("秘密代号朱雀");
+    expect(seenPrompts.at(-1)).toContain("## proactive-preferences.md");
+    expect(seenPrompts.at(-1)).toContain("22:30 到 08:00");
+    expect(seenPrompts.at(-1)).toContain("秘密代号朱雀");
 
     // 3. Forget `"秘密代号朱雀"` -> tombstone MUST scrub it from built-in `pi-durable`, `kulo_identity_read`, AND `personality.context`!
     const forgetRes = await fx.hub.personality.forgetFromRelationship("秘密代号朱雀", "用户要求彻底遗忘");
     expect(forgetRes.removedLines).toBeGreaterThanOrEqual(1);
 
-    seenSystems.length = 0;
+    seenPrompts.length = 0;
     step = 1;
     await sendAndWait(fx.hub, "读取身份文档");
-    expect(seenSystems.at(-1)).toContain("22:30 到 08:00");
-    expect(seenSystems.at(-1)).not.toContain("秘密代号朱雀");
+    expect(seenPrompts.at(-1)).toContain("22:30 到 08:00");
+    expect(seenPrompts.at(-1)).not.toContain("秘密代号朱雀");
     expect(toolReadOutput).toContain("22:30 到 08:00");
     expect(toolReadOutput).not.toContain("秘密代号朱雀");
 

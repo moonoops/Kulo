@@ -1557,7 +1557,7 @@ describe("Custom thinking strength levels & response format policy", () => {
       await sendAndWait(fx.hub, "q", { topicId: t.id });
       const re = reqs.filter((r) => sec(r).kulo_orchestrator).at(-1)!;
       check(re);
-      has(sec(re).kulo_orchestrator ?? "", "You are 小墨");
+      has(js(re.messages), "You are 小墨");
       eq([await fx.hub.uiCards.snapshot(t.conversationId), await fx.hub.mediaJobs.list()], [[], []]);
     }
 

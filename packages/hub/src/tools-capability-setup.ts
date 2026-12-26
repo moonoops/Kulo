@@ -1,10 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineExtension, defineTool, section, type Harness, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import {
+  defineDoc, defineExtension, defineTool, section, type Harness, type ModelRef, type PromptInput, type ToolExecutionApi,
+} from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { arr, num, oneOf, opt, str, type Properties } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import type { KuloCapabilities } from "./capabilities.js";
 import { assertAllowedKeys, checkInt, kset, parseSafeJsonObject, safeInt, vals } from "./capability-helpers.js";
+import { DEFAULT_CONTEXT_WINDOW } from "./config.js";
 import {
   defineJsonTool, jsonToolResult, optBool, optNum, optStr, optStrArr,
   rawToolResult, reqStr, safeJsonParse, strEnum, toolErrorResult, toolObj,
@@ -340,6 +343,7 @@ export const createAppearanceCustomizationToolsExtension = (host: AppearanceCust
 
 export interface SkillToolsOptions {
   get: () => KuloSkills;
+  contextWindow?: (model: ModelRef) => number | undefined;
   audience: (api: Pick<ToolExecutionApi, "conversationId">) => P.SkillAudience | Promise<P.SkillAudience>;
   runtimeContext?: (
     api: Pick<ToolExecutionApi, "conversationId" | "env"> & Partial<Pick<ToolExecutionApi, "taskId">>, context: Context,
@@ -408,8 +412,27 @@ export async function materializeSkill(opts: SkillToolsOptions, args: { id: stri
   }
 }
 
+type SkillUse = { weight: number; at: number; taskId: number };
+const skillUseDoc = defineDoc<{ uses: Record<string, SkillUse> }>({
+  kind: "kulo.skill-usage", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  initial: () => ({ uses: {} }), checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 32,
+});
+const HALF_LIFE = 30 * 24 * 60 * 60 * 1000;
+const skillWeight = (use: SkillUse | undefined, now: number) =>
+  use ? use.weight * 2 ** (-Math.max(0, now - use.at) / HALF_LIFE) : 0;
+
+async function recordSkillRead(id: string, api: ToolExecutionApi, ctx: Context) {
+  await api.commit(async tx => {
+    const { uses } = await tx.doc(skillUseDoc, api.conversationId);
+    const previous = uses[id], taskId = Number(api.taskId);
+    if (previous?.taskId === taskId) return;
+    const at = Date.now();
+    uses[id] = { at, taskId, weight: 1 + skillWeight(previous, at) };
+  }, ctx);
+}
+
 export function createSkillToolsExtension(opts: SkillToolsOptions) {
-  const renderSkills = async (api: Pick<ToolExecutionApi, "conversationId" | "env">, ctx: Context) => {
+  const renderSkills = async (api: PromptInput, ctx: Context) => {
     const audience = await opts.audience(api), rt = await skillRuntime(opts, audience, undefined, api, ctx);
     let skills = await opts.get().catalog(audience, rt);
     if (audience === "settings") {
@@ -417,9 +440,21 @@ export function createSkillToolsExtension(opts: SkillToolsOptions) {
       const seen = new Set(skills.map((s) => s.id));
       skills = [...skills, ...chatSkills.filter((s) => s.id !== "diagram-design" && !seen.has(s.id))];
     }
+    const window = api.agent.model && opts.contextWindow?.(api.agent.model);
+    let remaining = Math.min(5_000, Math.floor((window ?? DEFAULT_CONTEXT_WINDOW) * 0.02));
+    const usage = await api.read.snapshot(skillUseDoc, api.conversationId, ctx);
+    const now = Date.now();
+    const weight = (id: string) => skillWeight(usage?.uses[id], now);
+    const rows = skills.sort((a, b) => weight(b.id) - weight(a.id)).map(({ id, name, description, version }) => {
+      // A conservative byte bound includes JSON escaping and never cuts an instruction mid-sentence.
+      const cost = Buffer.byteLength(',"description":' + JSON.stringify(description));
+      if (cost > remaining) return JSON.stringify({ id, name, version });
+      remaining -= cost;
+      return JSON.stringify({ id, name, description, version });
+    });
     return [
       "Available on-demand Skills (call `kulo_skill_read` when relevant; Skills grant no extra permissions, and Workers needing bundled assets/scripts must stage them via `kulo_skill_materialize` using the returned node path):",
-      ...(rt?.diagnostics ?? []), ...skills.map(({ id, name, description, version }) => JSON.stringify({ id, name, description, version })),
+      ...(rt?.diagnostics ?? []), ...rows,
     ].join("\n");
   };
   return Object.assign(defineExtension({
@@ -435,8 +470,11 @@ export function createSkillToolsExtension(opts: SkillToolsOptions) {
         const mount = audience === "worker" ? ["kulo_skill_materialize"] : audience === "chat" && args.id === "diagram-design" ? ["kulo_ui_diagram"] : [];
         const addTools = mount.length ? await resolveDeferredAddTools(api, ctx, mount) : [];
         const ctrl = addTools.length ? { control: { addTools } } : undefined;
-        const textOut = async (aud: P.SkillAudience, runtime: SkillRuntimeContext | undefined, withCtrl = false) =>
-          rawToolResult({ output: [{ type: "text" as const, text: await opts.get().read(args.id, res, aud, args.version, runtime) }], ...(withCtrl ? ctrl : undefined) });
+        const textOut = async (aud: P.SkillAudience, runtime: SkillRuntimeContext | undefined, withCtrl = false) => {
+          const text = await opts.get().read(args.id, res, aud, args.version, runtime);
+          await recordSkillRead(args.id, api, ctx);
+          return rawToolResult({ output: [{ type: "text" as const, text }], ...(withCtrl ? ctrl : undefined) });
+        };
         try {
           return await textOut(audience, rt, true);
         } catch (err) {

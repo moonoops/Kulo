@@ -1,16 +1,101 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { LivingSummaryService } from "@kulo/hub";
 import { EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY } from "@kulo/protocol";
+import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
+import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
-import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { registerDataKey } from "../packages/hub/src/core/protected-sqlite.js";
+import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
+import { MemoryKeyStore, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
-import { useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
+import { registerCleanup, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
 describe("LivingSummary isolation", () => {
+  it("migrates authorized v2 files at startup, cleans stale files after commit and never reimports on retry", async () => {
+    const stateDir = useTempDir(), keyStore = new MemoryKeyStore();
+    const open = () => createHubFixture({ config: { stateDir }, hubInit: { dataProtection: { keyStore } } });
+    const old = path.join(stateDir, "living-summary-v2");
+    const source = await open();
+    const memory = source.hub.memoryRuntime.builtinMemory;
+    await memory.clearAll({ confirm: true, expectedEpoch: 0, operationId: "before-migration" });
+    await source.hub.personality.addForgottenTerm("RemovedLine");
+    const privateTopic = await source.hub.createTopic("Private");
+    const root = Number(source.hub.rootConversation.id);
+    const privateCid = privateTopic.conversationId;
+    const project = {
+      id: "alpha", name: "Alpha", deviceId: "local", directoryId: "d", workspaceDir: useTempDir(),
+      revision: 1, grantRevision: 1, createdAt: 1, updatedAt: 1, notes: "",
+    };
+    await source.hub.harness.commit(async tx => {
+      const doc = await tx.doc(BuiltinMemoryDoc);
+      (await tx.doc(KuloProjectsDoc)).projects[project.id] = project;
+      const live = (conversationId: number, fileId: string) => ({
+        projectId: null, projectScope: null, originScope: null, conversationId, fileId, updatedAt: 1,
+      });
+      doc.summaryFiles = {
+        [JSON.stringify([null, root])]: live(root, ""),
+        [JSON.stringify([null, privateCid])]: live(privateCid, "private"),
+        [JSON.stringify([project.id, null])]: {
+          ...live(root, "project"), conversationId: null, projectId: project.id, projectScope: projectScopeKey(project),
+        },
+      };
+    }, BG);
+    await source.close();
+    const current = path.join(old, "global.1.md");
+    writeFile(current, "# Living Summary (Global)\n- UpgradeSentinel\n- RemovedLine");
+    writeFile(path.join(old, "global.md"), "- BeforeClear");
+    const hash = (id: string) => createHash("sha256").update(id).digest("hex");
+    writeFile(path.join(old, "global.1." + hash("private") + ".md"), "- Heart rate 67 bpm");
+    writeFile(path.join(old, "projects", `${hash(project.id)}.1.${hash("project")}.md`), "- AlphaOnly");
+    writeFile(path.join(old, "projects", "a".repeat(64) + ".1.md"), "- UnboundProject");
+    writeFile(path.join(old, "unrelated.md"), "- Unowned");
+    const upgraded = await open();
+    const summary = upgraded.hub._rt.capAssembly!.livingSummary;
+    expect(await summary.readGlobal()).toBe("# Living Summary (Global)\n- UpgradeSentinel");
+    expect(await summary.readProject(project.id)).toBe("- AlphaOnly");
+    const stored = JSON.stringify((await upgraded.hub.harness.snapshot(BuiltinMemoryDoc, BG))!.summaryFiles);
+    expect(stored).toContain("UpgradeSentinel");
+    expect(stored).not.toMatch(/RemovedLine|BeforeClear|67 bpm|UnboundProject/);
+    expect(fs.readdirSync(old, { recursive: true }).filter(p => String(p).endsWith(".md"))).toEqual(["unrelated.md"]);
+    await summary.writeForScope({ scope: "main", conversationId: root, action: "append", summary: "UpdatedSentinel" });
+    for (const name of ["kulo.sqlite", "kulo.sqlite-wal"]) {
+      const raw = fs.readFileSync(path.join(stateDir, name));
+      expect(raw.includes("UpgradeSentinel") || raw.includes("UpdatedSentinel") || raw.includes("SQLite format 3")).toBe(false);
+    }
+    // A failed transaction must preserve the source. Once committed, cleanup may safely retry.
+    writeFile(current, "- NeverRollBack");
+    const failure = vi.spyOn(upgraded.hub.harness, "commit").mockRejectedValueOnce(new Error("commit unavailable"));
+    try { await expect(summary.migrateLegacy()).rejects.toThrow("commit unavailable"); }
+    finally { failure.mockRestore(); }
+    expect(fs.existsSync(current)).toBe(true);
+    await upgraded.close();
+    const again = await open();
+    const text = await again.hub._rt.capAssembly!.livingSummary.readGlobal();
+    expect(text).toContain("UpgradeSentinel");
+    expect(text).toContain("UpdatedSentinel");
+    expect(text).not.toContain("NeverRollBack");
+    expect(fs.existsSync(current)).toBe(false);
+    await again.hub.memoryRuntime.builtinMemory.clearAll({ confirm: true, expectedEpoch: 1, operationId: "after-migration" });
+    expect(await again.hub._rt.capAssembly!.livingSummary.readGlobal()).toBe("");
+    expect((await again.hub.harness.snapshot(BuiltinMemoryDoc, BG))!.summaryFiles).toEqual({});
+  });
+
+  it("keeps unprotected embedded hosts volatile and refuses to destroy an unimported legacy file", async () => {
+    const { hub, stateDir } = await createHubFixture();
+    const summary = hub._rt.capAssembly!.livingSummary;
+    await summary.writeForScope({ scope: "main", action: "update", summary: "NoPlaintextSentinel" });
+    expect(await summary.readGlobal()).toContain("NoPlaintextSentinel");
+    expect(JSON.stringify((await hub.harness.snapshot(BuiltinMemoryDoc, BG))?.summaryFiles)).not.toContain("NoPlaintextSentinel");
+    const current = path.join(stateDir, "living-summary-v2", "global.md");
+    writeFile(current, "- KeepUntilProtected");
+    await expect(summary.migrateLegacy()).rejects.toThrow("requires encrypted storage");
+    expect(fs.readFileSync(current, "utf8")).toBe("- KeepUntilProtected");
+  });
+
   it("keeps actual Hub chat turns and fresh ACP session seeds in their personal or project scope", async () => {
     const { hub, localEnvRoot } = await createHubFixture({ enableLocalEnv: true, respond: () => textTurn("unused") });
     const env = makeEnvDescriptor({
@@ -72,6 +157,7 @@ describe("LivingSummary isolation", () => {
 
   it("keeps unverified legacy files intact and rebuilds only the current scope, including after restart", async () => {
     const stateDir = useTempDir();
+    registerCleanup(registerDataKey(stateDir, randomBytes(32)));
     const oldGlobal = path.join(stateDir, "living-summary", "global.md");
     const oldProject = path.join(stateDir, "living-summary", "projects", "alpha.md");
     writeFile(oldGlobal, "- Legacy mixed Alpha and personal data");
@@ -124,6 +210,7 @@ describe("LivingSummary isolation", () => {
 
   it("applies forget requests before summarization and rechecks them when the result arrives", async () => {
     const stateDir = useTempDir();
+    registerCleanup(registerDataKey(stateDir, randomBytes(32)));
     const terms = [{ term: "AlreadyForgotten", normalized: "alreadyforgotten", addedAt: 1 }];
     const getForgottenTerms = async () => [...terms];
     const ambientSummarize = vi.fn(async () => {

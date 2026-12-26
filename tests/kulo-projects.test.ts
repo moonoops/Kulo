@@ -16,6 +16,7 @@ import type {
 } from "@kulo/protocol";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { KuloProjects, KuloProjectsDoc, type KuloProjectsState, type ProjectEnvManager } from "../packages/hub/src/projects.js";
+import { memoryScopedHistory, nativeMemoryScope } from "../packages/hub/src/native-memory-scope.js";
 import { buildRecentWorkSnapshot, RECENT_WORK_LIMIT, RECENT_WORK_TICKET_LIMIT } from "../packages/hub/src/task-boards.js";
 import { ensureDefaultRootTopic, type KuloDurableState } from "../packages/hub/src/state.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
@@ -156,6 +157,26 @@ async function projFx(opts: { dir?: string; env?: MockProjectEnv; stopTicket?: (
 }
 
 describe("durable project registry & tool guards", () => {
+  it("retires unbound API answers before handing a rebound directory to a native client", async () => {
+    const { h, p, project, topic, writeMsg, dir, env } = await projFx();
+    const prior = await nativeMemoryScope(h, BG);
+    const a = await project("first");
+    const { conv } = await topic("unbound");
+    await writeMsg(conv, "pi.assistant", "private-old-directory");
+    const transcript = (await conv.entries({ order: "ascending" }, 16, undefined, BG)).items;
+    const replay = async () => JSON.stringify(memoryScopedHistory(transcript, [], await nativeMemoryScope(h, BG), null));
+    expect(await replay()).toContain("private-old-directory");
+    await project("second");
+    await p.patch(a.id, { name: "renamed" });
+    env.online = false;
+    await failCode(p.ensureAuthorized(a.id), "project_device_offline");
+    expect(await nativeMemoryScope(h, BG)).toBe(prior);
+    env.online = true;
+    fs.mkdirSync(j(dir, "replacement"));
+    await p.patch(a.id, { workspaceDir: j(dir, "replacement") });
+    expect(await replay()).not.toContain("private-old-directory");
+  });
+
   it("deduplicates creation, recovers lost replies, blocks aliases & enforces guards", async () => {
     const f = await projFx();
     const inp = { commandId: "c1", name: "项目", deviceId: "local", workspaceDir: j(f.dir, "ex") };

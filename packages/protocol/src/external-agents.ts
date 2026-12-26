@@ -156,6 +156,11 @@ export const isMainBrainProviderId = (value: unknown): value is MainBrainProvide
   parseMainBrainProviderId(value) !== undefined;
 
 export interface MainBrainInstructionDeliveryState {
+  /** Only opaque digests are durable. A content delta never changes the client binding. */
+  authorityEpoch?: string;
+  runtimeBinding?: string;
+  contentRevision?: string;
+  livingSummaryHash?: string;
   staticHash: string;
   bindingHash?: string;
   identityHash?: string;

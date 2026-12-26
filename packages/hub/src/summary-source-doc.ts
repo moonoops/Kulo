@@ -38,10 +38,10 @@ export interface HistoryConsent {
 export interface SummarySource {
   projectId: string | null; projectScope: string | null; clearEpoch: number; entryIds: number[];
 }
-/** Each rolling file has exactly one source conversation and one current grant. */
+/** Content and its revocable grant live in the same encrypted document. Pre-migration rows lack text. */
 export interface LiveSummarySource {
   conversationId: number | null; projectId: string | null; projectScope: string | null;
-  originScope: string | null; fileId: string; updatedAt: number;
+  originScope: string | null; fileId: string; updatedAt: number; text?: string;
 }
 export interface BuiltinMemoryDocState {
   enabled: boolean; userExplicitlyDisabled?: boolean; initializedWatermarks?: boolean;
@@ -57,19 +57,32 @@ export interface BuiltinMemoryDocState {
   summarySources?: Record<string, SummarySource>;
   summaryFiles?: Record<string, LiveSummarySource>;
   summaryRevision?: number;
+  /** Removals only. Additive summary and preference updates are content, not revocations. */
+  sourceRevocationRevision?: number;
   preferences?: PreferenceState;
   rawRag?: RawRagConfig;
   pendingDeliveries: Record<string, BuiltinMemoryDeliveryItem>;
   pendingPurges: BuiltinMemoryPendingPurge[];
 }
 export const BuiltinMemoryDoc = defineDoc<BuiltinMemoryDocState & JsonObject>({
-  kind: "kulo.builtin-memory", version: 1, scope: "session",
+  kind: "kulo.builtin-memory", version: 2, scope: "session",
+  migrate: (value, version) => {
+    if (version !== 1) throw new Error(`Unsupported memory state version ${version}`);
+    // A legacy revision may include deletion. Preserve its floor once at upgrade.
+    const doc = value as BuiltinMemoryDocState & JsonObject;
+    return { ...doc, sourceRevocationRevision: doc.summaryRevision ?? 0 } as BuiltinMemoryDocState & JsonObject;
+  },
   initial: () => ({
     enabled: true, revision: 1, clearTargetEpoch: 0, engineEpoch: 1, clearedAt: null,
     floorCursors: {}, pendingDeliveries: {}, pendingPurges: [],
   }) as unknown as BuiltinMemoryDocState & JsonObject,
   checkpointWhen: (_v, _ops, i) => i.deltasSinceBase >= 16,
 });
+
+/** A removed source may already have been delivered across conversations. */
+export function markSourceRevoked(doc: BuiltinMemoryDocState) {
+  doc.sourceRevocationRevision = (doc.sourceRevocationRevision ?? 0) + 1;
+}
 
 export function invalidateHistoryConsent(doc: BuiltinMemoryDocState, conversationId: number, head: number) {
   const consent = doc.historyConsent;
@@ -100,6 +113,7 @@ export async function markMemoryDeletion(tx: Tx, purge: BuiltinMemoryPendingPurg
   for (const [id, f] of Object.entries(doc.summaryFiles ?? {})) {
     if ((f.conversationId != null && ids.has(f.conversationId)) || (purge.kind === "project" && f.projectId === purge.targetId)) delete doc.summaryFiles![id];
   }
+  markSourceRevoked(doc);
   doc.summaryRevision = (doc.summaryRevision ?? 0) + 1;
   for (const [key, item] of Object.entries(doc.pendingDeliveries)) {
     if ((purge.kind === "topic" ? item.topicId : item.projectId) === purge.targetId
@@ -123,5 +137,6 @@ export async function invalidateMovedSummary(tx: Tx, conversationId: number): Pr
   for (const [id, file] of Object.entries(doc.summaryFiles ?? {})) {
     if (file.conversationId === conversationId) delete doc.summaryFiles![id];
   }
+  markSourceRevoked(doc);
   doc.summaryRevision = (doc.summaryRevision ?? 0) + 1;
 }

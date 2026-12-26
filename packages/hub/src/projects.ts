@@ -8,7 +8,7 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { PROTO_KEYS, cloneDoc as clone, kset, own, readSafeText, vals } from "./capability-helpers.js";
 import { KuloStateDoc, hasPendingWorkspaceApply, isLegacyInternalUserEntry, transitionTicketStatus } from "./state.js";
-import { invalidateMovedSummary, markMemoryDeletion } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, invalidateMovedSummary, markMemoryDeletion, markSourceRevoked } from "./summary-source-doc.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 
 export function lazyProjectEnvironment(id: string, cwd: string, resolve: () => Promise<ExecutionEnv>): ExecutionEnv {
@@ -251,6 +251,9 @@ export class KuloProjects {
         await this.#commit(ctx, async (s, tx) => {
           reqPatchable(s, id, expected);
           await checkTickets(tx);
+          // Unbound chats can quote the old directory without a project scope.
+          // Retire their handover history as soon as the old grant is suspended.
+          markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
           s.bindings[id] = { operationId: opId, deviceId, workspaceDir, revision: expected + 1, grantRevision: grantRev };
         });
         await this.#changed();
@@ -419,7 +422,8 @@ export class KuloProjects {
       }
       if (!this.#online(project.deviceId)) err(409, "project_device_offline", "项目设备离线。");
       if ((await this.#snap(ctx))?.cleanup[ckey(project.deviceId, id)]) err(409, "project_cleanup_pending", "项目旧执行仍待清理，请等待设备确认后重试。");
-      const markError = (msg: string) => this.#commit(ctx, (s) => {
+      const markError = (msg: string, lostAccess: boolean) => this.#commit(ctx, async (s, tx) => {
+        if (lostAccess) markSourceRevoked(await tx.doc(BuiltinMemoryDoc));
         s.needsAuthorization[id] = true;
         s.errors[id] = msg;
       });
@@ -430,9 +434,9 @@ export class KuloProjects {
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        await markError(`项目目录不可用，请检查路径、权限或重新关联。${msg}`);
-        await this.#changed();
         const code = isRecord(e) && typeof e.code === "string" ? e.code : undefined;
+        await markError(`项目目录不可用，请检查路径、权限或重新关联。${msg}`, !!code && UNAVAIL.has(code));
+        await this.#changed();
         if (code && UNAVAIL.has(code)) {
           const w = new ProjectError(409, "project_directory_unavailable", `项目目录不可用，请检查路径、权限或通过 Kulo 重新关联。${msg}`);
           w.cause = e;
@@ -441,8 +445,8 @@ export class KuloProjects {
         throw e;
       }
       if (grant.directoryId !== project.directoryId) {
+        await markError("项目目录身份已变化，请通过 Kulo 重新关联。", true);
         await this.#revoke(project.deviceId, id, ctx);
-        await markError("项目目录身份已变化，请通过 Kulo 重新关联。");
         err(409, "project_directory_changed", "项目目录身份已变化，请通过 Kulo 重新关联。");
       }
       await this.#commit(ctx, (s) => {

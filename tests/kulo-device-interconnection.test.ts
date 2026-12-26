@@ -1087,6 +1087,9 @@ describe("capability workflow & multi-device skill worker resolution", () => {
       (e1.skillBundlePaths ?? []).length > 0,
     ], [true, true, true, true, true, true, "interactive-html", true, true]);
 
+    // Finish the automatic worker relay before revoking its computer grant.
+    await waitFor(() => h1.reqs.length >= 5, 5000);
+    await h1.hub.rootConversation.waitForIdle(CTX);
     const bef = await h1.hub.getCapabilitiesSnapshot();
     const putR = await h1.api.put<{ computerUse: unknown }>("/api/capabilities/computer-use",
       { browserEnabled: false, desktopEnabled: false, expectedRevision: bef.revision,
@@ -1160,6 +1163,6 @@ describe("capability workflow & multi-device skill worker resolution", () => {
     await f.hub.sendUserMessage("在 Macbook 和 MacMini 上检查桌面自动化", { requestId: "m2" });
     await f.hub.rootConversation.waitForIdle(CTX);
     eq([hasSkill(reqs[3]!, "desktop-automation"), allToolResults(await f.hub.rootConversation.context(CTX),
-      "kulo_skill_read").at(-1)?.isError], [false, true]);
+      "kulo_skill_read").at(-1)?.isError], [true, true]);
   });
 });

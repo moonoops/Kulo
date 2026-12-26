@@ -1426,6 +1426,10 @@ async function enableMb(hub: KuloHub) {
     ctx);}
 
 const ORIG_SET_MB_HANDLER = EnvManager.prototype.setMainBrainToolHandler;
+// A resumed client receives prior user snippets in the living-summary delta.
+// Route the fake's commands by the actual turn, not by quoted instructions.
+const currentPrompt = (text: string) => text.replace(/^<kulo_context_delta>\n[\s\S]*?\n<\/kulo_context_delta>\n\n/, "");
+
 async function createMbFx(opts: {
   enableMainBrain?: boolean; antigravityOnline?: boolean; enableLocalEnv?: boolean;
   rejectSteer?: boolean;
@@ -1886,7 +1890,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     let steerBody: Record<string, unknown> | undefined;
 
     const f = await createMbFx({onAcpTurn: async (turn) => {
-        if (!turn.isSteer && turn.promptText.includes("q-color")) {
+        if (!turn.isSteer && currentPrompt(turn.promptText).includes("q-color")) {
           turn.emitText("indigo.");
           turn1Started.resolve();
           return;}
@@ -2197,7 +2201,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
           turn.finish("end_turn");
           return;
         }
-        if (turn.promptText.includes("配置巡检和查消息")) {
+        if (currentPrompt(turn.promptText).includes("配置巡检和查消息")) {
           messagesRes = JSON.parse(mcpTxt((await turnMcp(turn, 201, "kulo_messages", { action: "digests", hours: 12 })).body));
           scheduleRes = JSON.parse(mcpTxt((await turnMcp(turn, 202, "kulo_schedule", {
             action: "checkin_create", title: "工作日巡检", instruction: "检查飞书和邮件摘要",

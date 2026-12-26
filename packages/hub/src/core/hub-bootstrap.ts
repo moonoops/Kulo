@@ -372,6 +372,7 @@ async function completeStartup(hub: HubRuntime, ctx: Context, o: StartupOpts): P
     reconcileDispatchedConfirmations(hub, ctx), rt.failureRecovery.startLegacyRecovery(ctx),
     hub.mediaJobs.start(), hub.personality.start(),
   ]);
+  await rt.capAssembly?.livingSummary.migrateLegacy();
   rt.watchdog.start();
   hub.harness.resume();
   const memDigest = await o.computeMemScrubDigest();
@@ -531,9 +532,20 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
         return null;
       }
     };
+    const images = await createNodePiImages();
+    const identityFiles = new KuloIdentityFiles(
+      () => ({ directory: ss.getIdentityDir(), directoryRevision: ss.getIdentityDirectoryRevision() }),
+      { getLanguage: () => ss.getLanguage(), managedDirectory: defaultIdentityDir },
+    );
+
+    const ext = buildHubExtensions({
+      config, mainWorkspaceDir, envManager: em, uploads, connectionManager: cm, settingsStore: ss, images,
+      orchestratorBrowserIdleMs: init.orchestratorBrowserIdleMs ?? 60_000, getHost: () => hostRef,
+    });
+    const turns = ext.turns;
     const models: Models = withNativeMediaModels(
       withNativeToolsModels(
-        withThinkingLevelModels(init.models ?? pm!.models),
+        withThinkingLevelModels(turns.models(init.models ?? pm!.models)),
         {
           fetch: modelFetch,
           getNativeTools: (prov, id) => {
@@ -592,16 +604,6 @@ export async function openHubRuntime<T extends HubRuntime>(init: KuloHubInitOpti
       dataProtection?.invalidateLatestScope();
       hostRef?._notifyClusterDirty("sqlite");
     } });
-    const images = await createNodePiImages();
-    const identityFiles = new KuloIdentityFiles(
-      () => ({ directory: ss.getIdentityDir(), directoryRevision: ss.getIdentityDirectoryRevision() }),
-      { getLanguage: () => ss.getLanguage(), managedDirectory: defaultIdentityDir },
-    );
-
-    const ext = buildHubExtensions({
-      config, mainWorkspaceDir, envManager: em, uploads, connectionManager: cm, settingsStore: ss, images,
-      orchestratorBrowserIdleMs: init.orchestratorBrowserIdleMs ?? 60_000, getHost: () => hostRef,
-    });
     const registry = createRegistry();
     ext.allExtensions.forEach((e) => registry.install(e));
 

@@ -232,6 +232,89 @@ afterEach(() => {
 });
 
 describe("managed skills, presets & direct HTTP", () => {
+  it("bounds skill descriptions by the selected model's window and the 5k cap without hiding names", async () => {
+    const f = await skFx();
+    const seed = (await f.skills.catalog("chat"))[0]!;
+    const catalog = Array.from({ length: 40 }, (_, index) => ({
+      ...seed, id: `id-${index}`, name: `Skill ${index}`, description: '测"\n'.repeat(20),
+    }));
+    vi.spyOn(f.skills, "catalog").mockResolvedValue(catalog);
+    const windows = new Map([["small", 8_000], ["large", 500_000]]);
+    const ext = createSkillToolsExtension({
+      get: () => f.skills, audience: () => "chat", contextWindow: ({ modelId }) => windows.get(modelId),
+    });
+    const root = await f.harness.root(BG);
+    for (const [modelId, cap] of [["small", 160], ["large", 5_000]] as const) {
+      const rendered = await ext.renderSkills({
+        conversationId: root.id, agent: { ...await root.agent(BG), model: { provider: "openai", modelId } },
+        shown: {}, env: undefined, read: f.harness,
+      }, BG);
+      const rows = rendered.split("\n").slice(1).map(line => JSON.parse(line));
+      expect(rows.map(({ id, name, version }) => [id, name, version]))
+        .toEqual(catalog.map(({ id, name, version }) => [id, name, version]));
+      const cost = Buffer.byteLength(',"description":' + str(catalog[0]!.description));
+      const described = rows.filter(row => row.description !== undefined);
+      expect(described).toHaveLength(Math.floor(cap / cost));
+      expect(described.every(row => row.description === catalog[0]!.description)).toBe(true);
+    }
+  });
+
+  it("ranks successful reads with a 30-day half-life using the conversation's own history", async () => {
+    const day = 86_400_000, start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const read = (id: string) => toolTurn("kulo_skill_read", { id });
+    const script = createScriptedModels({ modelId: "rank", fallback: [
+      read(IH), read(IH), textTurn("first"), read(BA), textTurn("second"), read(DA),
+      toolTurn("kulo_skill_read", { id: BA, resource: "missing.md" }), textTurn("third"),
+    ] });
+    let skills!: KuloSkills;
+    const ext = createSkillToolsExtension({
+      get: () => skills, audience: () => "worker", runtimeContext: async () => COMP_ALL,
+      contextWindow: ({ modelId }) => script.models.getModel("openai", modelId)?.contextWindow,
+    });
+    const f = await skFx({ ext, models: script.models });
+    skills = f.skills;
+    const agent = { model: { provider: "openai", modelId: "rank" }, extensions: [ext] };
+    const root = await f.harness.root(BG, { agent });
+    const rank = async (elapsed: number) => {
+      clock.mockReturnValue(start + elapsed * day);
+      await root.submit({ type: "input", content: "Read." }, BG);
+      await root.waitForIdle(BG);
+      return extractSkillCatalog(script.calls.at(-1)!.ctx).split("\n")
+        .filter(line => line.startsWith("{")).map(line => JSON.parse(line).id);
+    };
+    expect((await rank(0))[0]).toBe(IH);
+    expect((await rank(29)).slice(0, 2)).toEqual([IH, BA]);
+    expect((await rank(31)).slice(0, 3)).toEqual([DA, IH, BA]);
+    const other = await f.harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BG);
+    await other.submit({ type: "input", content: "Another context." }, BG);
+    await other.waitForIdle(BG);
+    const first = extractSkillCatalog(script.calls.at(-1)!.ctx).split("\n").find(line => line.startsWith("{"));
+    expect(JSON.parse(first!).id).toBe((await f.cat("worker", COMP_ALL))[0]);
+  });
+
+  it("advances the skill revocation watermark only when a grant or catalog entry is withdrawn", async () => {
+    const f = await skFx();
+    const rev = async () => (await f.harness.snapshot(KuloSkillsDoc, BG))?.revocationRevision ?? 0;
+    const start = await rev();
+    const added = await f.mg("import", { source: writeSkill(f.dir) });
+    const id = added.skills.find(item => item.source === "local")!.id;
+    await f.mg("enable", { id, audiences: ["chat", "worker"] });
+    expect(await rev()).toBe(start);
+    const narrowed = await f.mg("enable", { id, audiences: ["chat"] });
+    expect(await rev()).toBe(narrowed.revision);
+    const disabled = await f.mg("disable", { id });
+    await f.mg("enable", { id });
+    expect(await rev()).toBe(disabled.revision);
+    writeSkill(f.dir, "sample", "Manual only.", "disable-model-invocation: true\n");
+    const manual = await f.mg("update", { id });
+    expect(await rev()).toBe(manual.revision);
+    await f.mg("rollback", { id });
+    expect(await rev()).toBe(manual.revision);
+    const removed = await f.mg("remove", { id });
+    expect(await rev()).toBe(removed.revision);
+  });
+
   it("enforces offline init, presets, runtime gates, snapshot integrity & legacy repair", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
     const f = await skFx();

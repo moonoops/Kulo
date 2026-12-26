@@ -11,6 +11,7 @@ import { relayAssistantForRequest } from "./scheduler-relay.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspacePrompt } from "./workspace-context.js";
 import { workspaceSpeakerEnabled } from "./workspace-system-agents.js";
+import { contextAuthorityStampInTx, nativeMemoryScopeInTx } from "./native-memory-scope.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 
@@ -35,7 +36,9 @@ export async function routeMainTurn(d: MainBrainRunnerDeps, cid: number, request
     if (workspace.author && st.workspaceReplies?.[String(cid)]?.author.id === workspace.author.id) {
       workspace.author = st.workspaceReplies[String(cid)]!.author;
     }
-    return cloneDurable({ mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
+    // Stamp the exact transaction that produced the workspace projection.
+    const authority = await contextAuthorityStampInTx(tx, cid), memoryScope = await nativeMemoryScopeInTx(tx);
+    return cloneDurable({ authority, memoryScope, mb: route?.mainBrain, workspace, prev, watermarks, detached, pinned: !!assigned || !!owner, revision: topic?.assistantRevision ?? 0, pending });
   }, BG);
 }
 

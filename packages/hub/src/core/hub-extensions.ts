@@ -34,8 +34,8 @@ import { createNativeMediaScopeExtension } from "../model-native-media.js";
 import { resolveModelThinkingSelection } from "../models.js";
 import { createOrchestratorCodingGuardExtension } from "../orchestrator-coding-guard.js";
 import { createOrchestratorToolOverflowExtension } from "../orchestrator-tool-overflow.js";
-import { createProactiveDeliveryExtension } from "../proactive-delivery.js";
-import { createWorkHandoffExtension } from "../work-handoff.js";
+import { workspacePrompt } from "../workspace-context.js";
+import { createTurnContext } from "../turn-context.js";
 import { ProjectError } from "../projects.js";
 import { findProviderConnection } from "../provider-connections.js";
 import { createOrchestratorSections } from "../prompts/orchestrator.js";
@@ -478,23 +478,30 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     onCheckBackScheduleChanged: (ctx) => hr().checkBackRuntime.onScheduleChanged(ctx),
   }, orchMethods);
 
+  const turns = createTurnContext({
+    harness: () => h().harness, redact, mcpAuthority: () => cm.mcpAuthority(),
+    receipt: (cid, state) => workspacePrompt(state, cid, ss.getAgentName(), "chat", bm().isEffectiveActive())
+      .docs.find(doc => doc.file === "Member memory receipt")?.text,
+  });
   const allSections = createOrchestratorSections({
+    preparingTurn: turns.preparingTurn, turnQuery: turns.query,
     getAgentName: () => ss.getAgentName(), getUserName: () => ss.getUserName(), getLanguage: () => ss.getLanguage(),
     getEnvs: () => em.listEnvs(),
     getExecutionTrustMode: () => ss.getExecutionTrustMode(), getIdentityDir: liveIdDir,
     getBuiltinMemoryState: () => ({ active: bm().isEffectiveActive(), sharedActive: bm().isSharedEffectiveActive() }),
     getMediaCapabilities: () => gh()?.capabilities.snapshot() ?? Promise.resolve(EMPTY_MEDIA),
     getPersonalityContext: pid => h().personality.context(pid),
-    getPreferences: conversationId => preferenceMarkdown({ harness: h().harness, memory: bm(), redact }, { conversationId }),
+    getPreferences: (conversationId, query) => preferenceMarkdown({ harness: h().harness, memory: bm(), redact }, { conversationId }, query),
   });
   allSections.push(section("kulo_voice_facts", ({ conversationId }, ctx) =>
     voiceFactContext({ harness: h().harness, conversationId: +conversationId, redact }, ctx)));
+  const sections = allSections.map(turns.partition);
   const tailKeys = new Set(["kulo_envs", "kulo_projects", "kulo_voice_facts"]);
   const orchestratorExt = createOrchestratorToolsExtension(
-    controllerProxy, allSections.filter((s) => !tailKeys.has(s.key)),
+    controllerProxy, sections.filter((s) => !tailKeys.has(s.key)),
     () => h().search, memoryRuntime.createBuiltinMemoryTools("private"),
   );
-  const orchestratorTailExt = defineExtension({ name: "kulo-orchestrator-tail", sections: allSections.filter((s) => tailKeys.has(s.key)) });
+  const orchestratorTailExt = defineExtension({ name: "kulo-orchestrator-tail", sections: sections.filter((s) => tailKeys.has(s.key)) });
 
   const projectExt = createProjectToolsExtension({
     listProjects: (ctx, inc) => pr().list(ctx, inc), listProjectTopics: (pid, ctx, inc) => pr().listTopics(pid, ctx, inc),
@@ -525,6 +532,7 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   const filterCaps = (caps: readonly string[]) => caps.filter((c) =>
     (c !== "agent-browser" || computerController.settings.browserEnabled) && (c !== "agent-desktop" || computerController.settings.desktopEnabled));
   const skillExt = createSkillToolsExtension({
+    contextWindow: ({ provider, modelId }) => hr().models.getModel(provider, modelId)?.contextWindow ?? ss.getModel().contextWindow,
     get: () => h().skills, audience: (api) => h().skillAudience(cidOf(api)),
     runtimeContext: async (api, ctx, req) => {
       const host = h(), st = await host.harness.snapshot(KuloStateDoc, ctx);
@@ -663,13 +671,16 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
     redactedCompactionTask: redactedCompaction.task, summarizeRedacted: redactedCompaction.summarize,
     onCompactionDeclined: (cid, reason) => gh()?._rt.contextGuard.recordCompactionDeclined(cid, reason),
   });
-  const nativeMediaScopeExt = createNativeMediaScopeExtension();
-  const proactiveDeliveryExt = createProactiveDeliveryExtension({ getHarness: () => gh()?.harness, redact });
-  const workHandoffExt = createWorkHandoffExtension({ getHarness: () => gh()?.harness, redact });
+  const mediaScope = createNativeMediaScopeExtension(), handover = createTopicHandoverExtension(redact);
+  const nativeMediaScopeExt = defineExtension({ ...mediaScope, hooks: [turns.finish, ...mediaScope.hooks ?? []] });
+  const handoverExt = defineExtension({ ...handover, sections: [turns.marker], hooks: [turns.begin, turns.dispatch, ...handover.hooks ?? []] });
+  // Retain the persisted extension names for conversations created before the unified projection.
+  const proactiveDeliveryExt = defineExtension({ name: "kulo-proactive-delivery-continuity" });
+  const workHandoffExt = defineExtension({ name: "kulo-work-handoff-mailbox" });
 
   const customizationExtensions = customizationExt ? [customizationExt] : [];
   const orchestratorParts: OrchestratorExtensionParts = {
-    handoverExt: createTopicHandoverExtension(redact), nativeMediaScopeExt,
+    handoverExt, nativeMediaScopeExt,
     redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt,
     toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
     builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
@@ -700,6 +711,6 @@ export function buildHubExtensions(params: BuildHubExtensionsParams) {
   return {
     deviceJoinStaging, connections, hostActions, computerController, memoryRuntime, runHealth, healthWiring,
     contextCompaction, workerTicketTask, failureRecoveryTask, redactionExt,
-    orchestratorParts, settingsParts, allExtensions,
+    orchestratorParts, settingsParts, allExtensions, turns,
   };
 }

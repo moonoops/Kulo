@@ -51,9 +51,11 @@ export async function assertRelayAccess(tx: Pick<Tx, "doc">, cid: number, reques
 
 // Never replay the unmarked replies from a previous project alongside a new, authorized user message.
 export async function visibleTurnEntries(
-  harness: Harness, cid: number, entries: readonly EntryRecord[], projectScope: string | undefined,
+  harness: Harness, cid: number, entries: readonly EntryRecord[], projectScope: string | undefined, authorityEpoch?: string,
 ) {
   const boundary = entries.findLastIndex((e) => {
+    const epoch = AssistantEntry.is(e) ? asRecord(e.data)?.authorityEpoch : undefined;
+    if (authorityEpoch && epoch !== undefined && epoch !== authorityEpoch) return true;
     const key = entryProjectScope(e);
     return key !== undefined && key !== (projectScope ?? null);
   });

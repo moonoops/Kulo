@@ -604,7 +604,7 @@ export function planMainBrainTurnInstructions(opts: {
   preferences?: string; preferencesHash?: string; livingSummary?: string; separateStaticChannel?: boolean; extraInlineChars?: number;
 }): {
   staticPrompt: string; staticHash: string; bindingHash: string; identityHash: string;
-  targetIdentityHash: string; identityDelivered: boolean; sessionSeed?: string; contextDelta?: string;
+  targetIdentityHash: string; identityDelivered: boolean; sessionSeed?: string; contextDelta?: string; livingSummaryHash?: string;
 } {
   const { promptCtx, reanchor, prev, preferences, preferencesHash, livingSummary } = opts;
   const combinedCap = isEnLang(promptCtx.language) ? 3_800 : 2_200;
@@ -636,8 +636,9 @@ export function planMainBrainTurnInstructions(opts: {
   }
   const bindingHash = shortPromptHash(JSON.stringify({ p: promptCtx.topicProjectId ?? "", d: promptCtx.topicTargetDeviceId ?? "" }));
   const effectiveSeparateStatic = Boolean(opts.separateStaticChannel) && usesOutOfBandStaticSoulChannel(promptCtx.kind, promptCtx.posture);
+  const seedMemory = [preferences, livingSummary].filter(Boolean).join("\n");
   const sessionSeed = reanchor
-    ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary }, {
+    ? (buildMainBrainSessionSeed({ ...promptCtx, livingSummary: seedMemory }, {
         staticPromptLength: effectiveSeparateStatic ? 0 : staticPrompt.length,
         extraInlineChars: opts.extraInlineChars, includeWrapperOverhead: true,
         ...(identityChanged && priorSnap ? { priorIdentitySnapshot: priorSnap } : {}),
@@ -647,7 +648,10 @@ export function planMainBrainTurnInstructions(opts: {
   const skillCost = (opts.extraInlineChars ?? 0) > 0 ? 2 + opts.extraInlineChars! : 0;
   const maxDeltaChars = Math.max(0, combinedCap - (effectiveSeparateStatic ? 0 : staticPrompt.length + 2) - skillCost - INLINE_CONTEXT_DELTA_WRAPPER_CHARS);
   const deltaParts: string[] = [];
-  if (!reanchor && preferences && prev?.preferencesHash !== preferencesHash) deltaParts.push(preferences);
+  const en = isEnLang(promptCtx.language);
+  if (!reanchor && prev?.preferencesHash !== preferencesHash) {
+    deltaParts.push(preferences ?? (en ? "Previous preferences cleared." : "此前偏好已清空。"));
+  }
   if (!reanchor && prev?.bindingHash !== undefined && prev.bindingHash !== bindingHash) deltaParts.push(buildMainBrainBindingDelta(promptCtx));
   let surgicalComplete = true;
   if (!reanchor && identityChanged) {
@@ -658,6 +662,21 @@ export function planMainBrainTurnInstructions(opts: {
     );
     surgicalComplete = surgical.complete && Boolean(surgical.text);
     if (surgical.text) deltaParts.push(surgical.text);
+  }
+  // Keep the newest part of a growing summary. Never advance its digest if
+  // higher-priority instructions consumed the entire inline allowance.
+  const live = promptCtx.kind === "antigravity" || promptCtx.kind === "pi";
+  const summaryHash = livingSummary ? shortPromptHash(livingSummary) : undefined;
+  let livingSummaryHash = reanchor ? summaryHash : prev?.livingSummaryHash;
+  if (!reanchor && live && summaryHash !== livingSummaryHash) {
+    const remaining = maxDeltaChars - (deltaParts.length ? deltaParts.join("\n\n").length + 2 : 0);
+    const title = en ? "# Living Summary\n" : "# 近期摘要\n";
+    const body = livingSummary || (en ? "(cleared)" : "（已清空）");
+    const room = remaining - title.length;
+    if (room >= Math.min(body.length, 16)) {
+      deltaParts.push(title + (body.length <= room ? body : "…" + body.slice(1 - room)));
+      livingSummaryHash = summaryHash;
+    }
   }
   let rawDelta = deltaParts.filter(Boolean).join("\n\n");
   if (rawDelta && rawDelta.length > maxDeltaChars) {
@@ -673,7 +692,7 @@ export function planMainBrainTurnInstructions(opts: {
     ? { baseHash: prev!.identityHash!, targetHash: targetIdentityHash, ranges: nextCursorRanges } : undefined;
   recordPendingProgressiveSyncCursor(prev, nextCur);
   const identityHash = identityChanged && !identityDelivered ? prev!.identityHash! : targetIdentityHash;
-  return { staticPrompt, staticHash, bindingHash, identityHash, targetIdentityHash, identityDelivered, sessionSeed, contextDelta: rawDelta || undefined };
+  return { staticPrompt, staticHash, bindingHash, identityHash, targetIdentityHash, identityDelivered, sessionSeed, livingSummaryHash, contextDelta: rawDelta || undefined };
 }
 
 export function shouldReanchorMainBrainInstructions(prev: MainBrainInstructionDeliveryState | undefined, sameClient: boolean, hasSession: boolean): boolean {
@@ -684,6 +703,7 @@ export function shouldReanchorMainBrainInstructions(prev: MainBrainInstructionDe
 export function advanceMainBrainInstructionState(opts: {
   prev?: MainBrainInstructionDeliveryState; sameClient: boolean; reanchored: boolean; conversationId?: number | string;
   staticHash: string; bindingHash: string; identityHash: string; preferencesHash?: string; compacted?: boolean; usedTokens?: number;
+  livingSummaryHash?: string; runtimeBinding?: string; authorityEpoch?: string;
 }): MainBrainInstructionDeliveryState {
   const prev = opts.sameClient ? opts.prev : undefined, used = opts.usedTokens, prevPeak = prev?.peakUsedTokens ?? 0;
   const tokenDropped = !opts.reanchored && used !== undefined && prevPeak >= 24_000 && used <= prevPeak * 0.65 && (prevPeak - used) >= 12_000;
@@ -693,6 +713,10 @@ export function advanceMainBrainInstructionState(opts: {
   const needsCompactionReanchor = compactedNow ? true : opts.reanchored ? false : Boolean(prev?.needsCompactionReanchor);
   return attachCommittedIdentityStateMeta({
     staticHash: opts.staticHash, bindingHash: opts.bindingHash, identityHash: opts.identityHash, turnsSinceBootstrap, needsCompactionReanchor,
+    contentRevision: shortPromptHash(JSON.stringify([opts.identityHash, opts.preferencesHash, opts.livingSummaryHash])),
+    ...(opts.authorityEpoch ? { authorityEpoch: opts.authorityEpoch } : {}),
+    ...(opts.runtimeBinding ? { runtimeBinding: opts.runtimeBinding } : {}),
+    ...(opts.livingSummaryHash ? { livingSummaryHash: opts.livingSummaryHash } : {}),
     ...(opts.preferencesHash ? { preferencesHash: opts.preferencesHash } : {}),
     ...(peakUsedTokens !== undefined ? { peakUsedTokens } : {}), ...(lastUsedTokens !== undefined ? { lastUsedTokens } : {}),
   }, { prev: opts.prev, sameClient: opts.sameClient, identityHash: opts.identityHash, conversationKey: opts.conversationId !== undefined ? String(opts.conversationId) : undefined });

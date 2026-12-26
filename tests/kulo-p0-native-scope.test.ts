@@ -5,9 +5,12 @@ import * as P from "@kulo/protocol";
 import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { MainBrainLiveUpdates } from "../packages/hub/src/main-brain-live.js";
 import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
+import { authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx } from "../packages/hub/src/native-memory-scope.js";
+import { KuloCapabilitiesDoc } from "../packages/hub/src/capabilities.js";
 import { PersonalityDoc } from "../packages/hub/src/personality.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
+import { prepareWorkspaceMemoryInTx } from "../packages/hub/src/workspace-memory.js";
 import { workerRelayKey, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { canAnnounceTicketUpdate } from "../packages/hub/src/voice-call-summary.js";
@@ -19,7 +22,7 @@ const project = (): P.ProjectView => ({
   directoryId: "dir-a", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
 });
 
-async function fixture(cleanup: (fn: () => Promise<void>) => void) {
+async function fixture(cleanup: (fn: () => Promise<void>) => void, kind: "pi" | "antigravity" | "hermes" = "hermes") {
   const scripted = createScriptedModels({ provider: "test-api", modelId: "test-model" });
   const harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry: createRegistry() }, BG);
   const conv = await harness.root(BG, { agent: { model: { provider: "test-api", modelId: "test-model" } } });
@@ -28,11 +31,11 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void) {
   const mac = makeEnvDescriptor({ id: "project-mac", rootDir: "/home/user", capabilities: [P.EXTERNAL_AGENT_PROJECT_BRAIN_CAPABILITY] });
   const envs = [local, mac];
   const clients = envs.map((e): P.ExternalClientConnection => ({
-    id: "hermes:" + e.id, envId: e.id, kind: "hermes", models: [{ id: "test", name: "Test" }], updatedAt: 1,
+    id: kind + ":" + e.id, envId: e.id, kind, models: [{ id: "test/model", name: "Test" }], updatedAt: 1,
   }));
   const config = {
     project: project(), topic: { projectId: "a", conversationId: cid } as Partial<P.TopicSummary> | undefined,
-    reply: "done", onRun: undefined as (() => Promise<void>) | undefined,
+    reply: "done", preferences: "", modelId: "test/model", onRun: undefined as (() => Promise<void>) | undefined,
   };
   const runs: Extract<P.ExternalAgentRequest, { operation: "run" }>[] = [];
   const read = vi.fn(async (id?: string) => id ? "summary-" + id : "personal-summary");
@@ -42,7 +45,7 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void) {
   const runner = new MainBrainAcpRunner({
     harness, onLiveChange: () => {}, getTopicMeta: async () => config.topic,
     listProjects: async () => [config.project],
-    getLivingSummary: read, updateLivingSummary: write, materializeImageAttachments: prep, getTurnContext: recall,
+    getLivingSummary: read, getPreferences: async () => config.preferences || undefined, updateLivingSummary: write, materializeImageAttachments: prep, getTurnContext: recall,
     envManager: {
       localEnvId: "local", getEnvDescriptor: (id) => envs.find((e) => e.id === id), listEnvs: () => envs,
       requestExternalAgent: async (_id, req) => {
@@ -50,7 +53,7 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void) {
         runs.push(req);
         await config.onRun?.();
         return { type: "run", run: {
-          id: req.requestId, kind: "hermes", taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
+          id: req.requestId, kind, taskId: req.taskId, runEpoch: req.runEpoch, state: "completed",
           sessionId: req.sessionId ?? "new-" + runs.length, text: config.reply, permissions: [], events: [], nextSequence: 1,
         } };
       },
@@ -58,7 +61,7 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void) {
     getSettings: () => ({
       model: {
         defaultProvider: "test-api", defaultModel: "test-model",
-        mainBrain: { provider: "acp:hermes", modelId: "test", thinkingLevel: "medium", posture: "federated_os", postureExplicit: true },
+        mainBrain: { provider: P.mainBrainProviderId(kind), modelId: config.modelId, thinkingLevel: "medium", posture: "federated_os", postureExplicit: true },
       },
       externalClients: Object.fromEntries(clients.map((c) => [c.id, c])),
     }),
@@ -71,6 +74,144 @@ async function fixture(cleanup: (fn: () => Promise<void>) => void) {
 }
 
 describe("P0 native conversation scope", () => {
+  it.for(["antigravity", "pi"] as const)("sends ordinary changes as deltas and rotates on revocation (%s)", async (kind, { onTestFinished }) => {
+    const { config, harness, cid, runs, send, read } = await fixture(onTestFinished, kind);
+    const current = async () => (await harness.snapshot(MainBrainStateDoc, BG))!.sessions[cid]!.instructionState!;
+    await send();
+    const first = await current();
+    expect(runs[0]?.mainBrain?.sessionSeed).toContain("summary-a");
+    read.mockResolvedValue("summary-a + progress");
+    await send();
+    const second = await current();
+    expect(runs[1]).toMatchObject({ sessionId: "new-1", mainBrain: { reanchorInstructions: false } });
+    expect(runs[1]?.mainBrain?.sessionSeed).toBeUndefined();
+    expect(runs[1]?.mainBrain?.contextDelta).toContain("progress");
+    expect(first.contentRevision).toBeTruthy();
+    expect(first.authorityEpoch).toBeTruthy();
+    expect(first.runtimeBinding).toBeTruthy();
+    expect(second.contentRevision).not.toBe(first.contentRevision);
+    expect(second.authorityEpoch).toBe(first.authorityEpoch);
+    expect(second.runtimeBinding).toBe(first.runtimeBinding);
+
+    config.preferences = "以后简报用英文";
+    await harness.commit(async tx => { (await tx.doc(BuiltinMemoryDoc)).summaryRevision = 1; }, BG);
+    await send();
+    expect(runs[2]?.mainBrain?.contextDelta).toContain(config.preferences);
+    expect(runs[2]?.mainBrain?.contextDelta).not.toContain("progress");
+    expect((await current()).contentRevision).not.toBe(second.contentRevision);
+    expect(JSON.stringify(await current())).not.toMatch(/简报|progress/);
+    await send();
+    expect(runs[3]?.mainBrain?.contextDelta).toBeUndefined();
+    config.preferences = "";
+    await send();
+    expect(runs[4]?.mainBrain?.contextDelta).toMatch(/偏好.*清空/);
+    for (const r of runs.slice(1)) {
+      expect(r.sessionId).toBe("new-1");
+      expect(r.mainBrain?.reanchorInstructions).toBe(false);
+      expect(r.mainBrain?.sessionSeed).toBeUndefined();
+      expect(r.mainBrain?.staticPrompt).toBe(runs[0]?.mainBrain?.staticPrompt);
+    }
+
+    let baseline = await current();
+    for (const revoke of ["forgottenTerms", "clearTargetEpoch", "directory"]) {
+      if (revoke === "directory") config.project.grantRevision++;
+      else await harness.commit(async tx => {
+        if (revoke === "clearTargetEpoch") (await tx.doc(BuiltinMemoryDoc)).clearTargetEpoch++;
+        else (await tx.doc(PersonalityDoc)).forgottenTerms = [{ term: "secret", normalized: "secret", addedAt: 1 }];
+      }, BG);
+      await send();
+      const next = await current();
+      expect(runs.at(-1)?.sessionId).toBeUndefined();
+      expect(runs.at(-1)?.mainBrain?.reanchorInstructions).toBe(true);
+      expect(next.authorityEpoch).not.toBe(baseline.authorityEpoch);
+      expect(next.runtimeBinding).toBe(baseline.runtimeBinding);
+      baseline = next;
+    }
+    config.modelId = "test/new";
+    await send();
+    expect(runs.at(-1)?.sessionId).toBeUndefined();
+    expect((await current()).runtimeBinding).not.toBe(baseline.runtimeBinding);
+    expect((await current()).authorityEpoch).toBe(baseline.authorityEpoch);
+  });
+
+  it.for(["antigravity", "pi"] as const)("keeps changing habits out of the runtime binding (%s)", async (kind, { onTestFinished }) => {
+    const { config, harness, cid, send, runs } = await fixture(onTestFinished, kind);
+    const topic: P.TopicSummary = {
+      id: "topic", conversationId: cid, title: "Team", createdAt: 1, updatedAt: 1, lastMessagePreview: "写报告",
+      collaboration: { kind: "direct", members: ["writer"], revision: 1 },
+    };
+    config.topic = topic;
+    await harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      st.topics = { topic };
+      st.conversationToTopic = { [cid]: "topic" };
+      st.workspaceAgents = { writer: { id: "writer", name: "Writer", topicId: "topic", revision: 1, instructions: "Write", memory: "" } };
+    }, BG);
+    await send("写报告");
+    await harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      st.workspaceAgents!.writer!.revision++;
+      st.workspaceMemory = { receipts: {}, entries: [{
+        id: "habit", owner: "writer", kind: "work", text: "写报告时先列结论", subject: "report", previous: [],
+        source: { cid, submissionId: 22, at: 1, authorId: "writer", speaker: "user", version: 1 },
+      }] };
+    }, BG);
+    await send("写报告");
+    expect(runs[1]?.mainBrain?.contextDelta).toContain("写报告时先列结论");
+    expect(runs[1]?.mainBrain?.staticPrompt).toEqual(runs[0]?.mainBrain?.staticPrompt);
+    expect(runs[1]?.sessionId).toBe("new-1");
+    await harness.commit(async tx => { (await tx.doc(KuloStateDoc)).topics!.topic!.lastMessagePreview = "讲个故事"; }, BG);
+    await send("讲个故事");
+    expect(runs[2]?.sessionId).toBe("new-1");
+    expect(runs[2]?.mainBrain?.contextDelta).toContain("清空");
+    await harness.commit(async tx => { (await tx.doc(KuloStateDoc)).workspaceAgents!.writer!.instructions = "Review"; }, BG);
+    await send();
+    expect(runs[3]?.sessionId).toBeUndefined();
+    expect(runs[3]?.mainBrain?.staticPrompt).toContain("Review");
+    // A deleted or unfinished original submission cannot produce a replay
+    // mask. Removing its habit must still invalidate every recipient.
+    await harness.commit(async tx => {
+      const st = await tx.doc(KuloStateDoc);
+      const admit = await prepareWorkspaceMemoryInTx(tx, st, {
+        cid, authorId: "writer", text: "忘掉写报告时先列结论。", excluded: false, redact: text => text,
+      });
+      admit(23);
+      expect(st.workspaceMemory?.entries).toHaveLength(0);
+    }, BG);
+    await send();
+    expect(runs[4]?.sessionId).toBeUndefined();
+    expect(JSON.stringify(runs[4])).not.toContain("先列结论");
+  });
+
+  it("tracks grants and revocation receipts independently of ordinary content revisions", async ({ onTestFinished }) => {
+    const { harness, cid } = await fixture(onTestFinished);
+    const current = async () => authorityEpoch(await contextAuthorityStamp(harness, BG, cid));
+    const before = await current();
+    await harness.commit(async tx => {
+      (await tx.doc(KuloProjectsDoc)).projects.a = project();
+      (await tx.doc(BuiltinMemoryDoc)).summaryRevision = 2;
+      (await tx.doc(KuloStateDoc)).workspacePreferences = { text: "写报告用英文", revision: 4 };
+    }, BG);
+    expect(await current()).toBe(before);
+    let prior = before;
+    for (const revoke of ["directory", "history", "preference", "computer", "replica"]) {
+      const inTx = await harness.commit(async tx => {
+        const memory = await tx.doc(BuiltinMemoryDoc);
+        if (revoke === "directory") (await tx.doc(KuloProjectsDoc)).projects.a!.grantRevision++;
+        if (revoke === "history") memory.historyConsent = { revision: 0, grants: {}, generation: 1 };
+        if (revoke === "preference") (await tx.doc(PersonalityDoc)).forgottenPreferences = [
+          { projectId: "a", term: "sentinel", normalized: "sentinel", addedAt: 1 },
+        ];
+        if (revoke === "computer") (await tx.doc(KuloCapabilitiesDoc)).computerUse = { browserEnabled: false, desktopEnabled: true };
+        if (revoke === "replica") memory.unverifiedReplica = "unverified";
+        return authorityEpoch(await contextAuthorityStampInTx(tx, cid));
+      }, BG);
+      expect(inTx).not.toEqual(prior);
+      expect(await current()).toEqual(inTx);
+      prior = inTx;
+    }
+  });
+
   it("validates streamed content before it is visible and ignores checks completed after a stop", async () => {
     const notify = vi.fn();
     const live = new MainBrainLiveUpdates(notify);
@@ -104,7 +245,7 @@ describe("P0 native conversation scope", () => {
     await harness.commit(async (tx) => {
       const doc = await tx.doc(BuiltinMemoryDoc);
       if (op === "clear") doc.clearTargetEpoch++;
-      if (op === "source") doc.summaryRevision = 1;
+      if (op === "source") doc.sourceRevocationRevision = 1;
       if (op === "disable") { doc.enabled = false; doc.engineEpoch++; }
       if (op === "forget") (await tx.doc(PersonalityDoc)).forgottenTerms = [
         { term: "SENTINEL", normalized: "sentinel", addedAt: 1 },

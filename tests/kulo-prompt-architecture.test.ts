@@ -131,9 +131,10 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
     const first = f.reqs.find((r) => Boolean(secsOf(r).kulo_orchestrator))!;
     eq(secOrder(first), [
       "kulo_identity", "kulo_orchestrator", "kulo_memory",
-      "kulo_skills", "kulo_envs", "kulo_projects",
+      "kulo_skills",
     ]);
-    const uTxt = contentText(first.messages.find((m) => m.role === "user")?.content);
+    const uTxt = contentText(first.messages.findLast((m) => m.role === "user")?.content);
+    has(contentText(first.messages.find(m => m.role === "user")?.content), ["<kulo_envs>", "<kulo_projects>"]);
     expect(uTxt).toMatch(
       /\[KULO_MESSAGE_SOURCE\]\n\{.*"sentAt":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}","weekday":"(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)"/,
     );
@@ -179,7 +180,8 @@ describe("Prompt architecture, budgets, bilingual Hub & pruning", () => {
       await sendAndWait(f.hub, msg);
       const s = secsOf(f.reqs.at(-1)!);
       has(s.kulo_identity, [idHdr]);
-      has(s.kulo_orchestrator, ["internal thinking/reasoning", langHint]);
+      has(s.kulo_orchestrator, [langHint]);
+      has(s.kulo_orchestrator, ["internal thinking/reasoning"]);
       eq(s.kulo_roles, undefined);
       lacks(s.kulo_orchestrator, [roleTxt, "Worker Roles"]);
       has(s.kulo_orchestrator, ['kulo_status(action="members")', "member_id"]);

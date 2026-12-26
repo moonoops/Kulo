@@ -3728,7 +3728,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
       },
       onAcpTurn: (turn, idx) => { turn.emitText(`r5-acp-${idx}`); turn.finish("end_turn"); },
     });
-    // Use built-in `pi-durable` engine (`provider = undefined`) to exercise `createWorkHandoffExtension` `beforeRequest` (`work-handoff.ts:734-736`)!
+    // Use built-in `pi-durable` engine (`provider = undefined`) to exercise the built-in turn composer.
     await setBrainProvider(undefined);
     const hubRootCid = Number(hub.rootConversation.id);
     const hubCoder = await hub.collaboration.saveAgent({
@@ -4248,7 +4248,7 @@ describe("P1-B Work Handoff, Cross-Agent Five-Power Authority & Tri-Engine Mailb
     const origCommit = hub.harness.commit.bind(hub.harness);
     let injectedPlainCommitErr = false;
     const commitSpy = vi.spyOn(hub.harness, "commit").mockImplementation((async (fn: Parameters<typeof origCommit>[0], ctxArg?: Parameters<typeof origCommit>[1]) => {
-      if (!injectedPlainCommitErr && String(fn).includes("tryApplyExplicitWorkTransferFromTurnInTx")) {
+      if (!injectedPlainCommitErr && String(fn).includes("prepareMainBrainNaturalTurnInTx")) {
         injectedPlainCommitErr = true;
         return origCommit(async (tx) => {
           await fn(tx);

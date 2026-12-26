@@ -9,6 +9,7 @@ import { AuthorizedHistoryIndex } from "../packages/hub/src/authorized-history-i
 import type { HistorySourceAccess } from "../packages/hub/src/authorized-history-access.js";
 import { historyQuery } from "../packages/hub/src/history-relevance.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
+import { TurnContextDoc } from "../packages/hub/src/turn-context.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { createHubFixture, contentText, sendAndWait, textTurn } from "./helpers/hub-harness.js";
 import { useTempDir } from "./helpers/temp-env.js";
@@ -108,6 +109,10 @@ describe("built-in original evidence", () => {
     expect(next).toContain(fact);
     const context = await (await f.hub.harness.conversation(t.conversationId as ConversationId, BG))!.context(BG);
     expect(JSON.stringify(context.entries)).not.toContain(fact);
+    const replay = await f.hub.harness.snapshot(TurnContextDoc, t.conversationId as ConversationId, BG);
+    expect(replay?.lease).toBeDefined();
+    expect(JSON.stringify(replay)).not.toContain(fact);
+    expect(JSON.stringify(replay)).not.toContain("user_history");
     await f.history.drain();
     await f.hub.deleteTopic(src.id);
     await f.history.drain();

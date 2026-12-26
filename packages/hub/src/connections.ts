@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { McpTransport } from "@earendil-works/pi-mcp";
 import {
   redactDeviceInvitationText, redactSensitiveText,
@@ -157,6 +157,13 @@ export class KuloConnections {
   }
   get mcpBaseFetch(): typeof fetch | undefined {
     return this.#mcpBaseFetch;
+  }
+  // Connectivity is transient. A saved binding or credential change retires cached MCP metadata.
+  mcpAuthority() {
+    const grants = vals(this.#doc.connections).filter(r => r.kind === "mcp")
+      .map(r => [r.id, r.revision, binding(r), !isMcpHttpOAuth(r) || this.#mcpOAuthAuthorized.has(r.id)] as const)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return createHash("sha256").update(JSON.stringify(grants)).digest("hex");
   }
   get redactionRevision(): number {
     return this.#redactionRev;

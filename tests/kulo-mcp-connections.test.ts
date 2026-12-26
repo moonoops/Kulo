@@ -307,7 +307,9 @@ describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
     registerCleanup(() => mgr.closeAsync());
     await mgr.initialize();
     const saved = await mgr.save(mcpReq("Docs", EXA));
+    const beforeDiscovery = mgr.mcpAuthority();
     const tested = await mgr.test(saved.id);
+    eq(mgr.mcpAuthority(), beforeDiscovery);
     mo(tested.connection, { status: "verified", mcpServerName: "Docs", revision: saved.revision });
     eq(tested.connection.mcpTools?.length, 4);
     const call = (t: string, tool: string, ro: boolean, args?: Rec) => mgr.use(t, 1, saved.id, mCall(tool,
@@ -344,6 +346,7 @@ describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
       url, { mcpAuthMode: "oauth", ...x }));
     const saved = await saveOA(mgr, "Linear");
     eq(saved.mcpOAuthAuthorized, false);
+    const unauthorized = mgr.mcpAuthority();
     const owner = { clientId: "t1", principalId: "local" };
     const sess = await mgr.mcpOAuth.start({ connectionId: saved.id, owner });
     has(sess.authorizationUrl, `${mock.base}/authorize`);
@@ -354,6 +357,8 @@ describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
       return s.status === "completed" ? s : (false as unknown as McpOAuthSessionView);
     }, 3_000);
     mo(cur.connection, { status: "verified", mcpOAuthAuthorized: true });
+    expect(mgr.mcpAuthority()).not.toBe(unauthorized);
+    const authorized = mgr.mcpAuthority();
     has(cur.connection?.mcpTools?.map((t) => t.name), "list_issues");
     const refKey = mcpOAuthVaultRef(saved.id);
     const raw = await vault.get(refKey);
@@ -365,6 +370,7 @@ describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
     for (const s of Object.values(mock.secrets())) expect(m2.redact(`x=${s}`)).not.toContain(s);
     const rec = (await m2.snapshot()).connections.find((c) => c.id === saved.id)!;
     eq(rec.mcpOAuthAuthorized, true);
+    eq(m2.mcpAuthority(), authorized);
     const reauth = await m2.mcpOAuth.start({ connectionId: saved.id, owner, forceReauth: true });
     await m2.mcpOAuth.cancel(reauth.sessionId, owner);
     const afterC = parseMcpOAuthVaultEntry(await vault.get(refKey));

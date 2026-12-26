@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, EntryRecord, Harness, Tx } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { marksPrivateHealthTurn, transcriptPrivacyTurns } from "./builtin-memory-entries.js";
@@ -14,7 +14,7 @@ import { PersonalityDoc, findMatchingForgottenTerm } from "./personality.js";
 import { forgottenForScope } from "./personality-doc.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "./state.js";
-import { BuiltinMemoryDoc } from "./summary-source-doc.js";
+import { BuiltinMemoryDoc, markSourceRevoked } from "./summary-source-doc.js";
 import { matchesWorkerProjectGrant } from "./worker-project-scope.js";
 import { isSuspiciousMemoryInstruction } from "./working-memory.js";
 
@@ -151,6 +151,7 @@ export function updateSummarySource(d: HistoryDeps, input: P.SummaryRebuildReque
     if (input.action === "remove") {
       if (!s.selected) unavailable();
       delete doc.summarySources![s.key];
+      markSourceRevoked(doc);
       doc.summaryRevision = (doc.summaryRevision ?? 0) + 1;
       return { included: false, count: 0 };
     }
@@ -211,6 +212,16 @@ async function selectedText(tx: Tx, d: HistoryDeps, ctx: HistoryState, projectId
 
 export function summaryAccess(d: HistoryDeps): SummaryAccess {
   return {
+    migrate: load => d.harness.commit(async tx => {
+      const doc = await tx.doc(BuiltinMemoryDoc);
+      const personality = await tx.doc(PersonalityDoc);
+      // Never infer a grant from a filename. Clear, move and deletion already remove
+      // the authoritative row. A retry after commit must not overwrite newer text.
+      for (const file of Object.values(doc.summaryFiles ?? {})) {
+        if (file.text !== undefined || doc.unverifiedReplica) continue;
+        file.text = load(file.projectId, file.fileId, doc.clearTargetEpoch, forgottenForScope(personality, file.projectId));
+      }
+    }, BG),
     read: (input, epoch) => d.harness.commit(async tx => {
       const ctx = await scopeState(tx, d, true);
       if (!ctx || ctx.doc.clearTargetEpoch !== epoch) return;
@@ -219,10 +230,11 @@ export function summaryAccess(d: HistoryDeps): SummaryAccess {
       const files = Object.values(ctx.doc.summaryFiles ?? {}).filter(file =>
         file.projectId === scope.projectId && file.projectScope === scope.grant
         && (file.conversationId === null || byConversation(ctx, file.conversationId)?.scope === file.originScope),
-      ).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_EXCERPTS).map(file => file.fileId);
-      return { files, selected: await selectedText(tx, d, ctx, scope.projectId) };
+      ).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_EXCERPTS).map(({ fileId, text }) => ({ file: fileId, text }));
+      const forgotten = forgottenForScope(ctx.personality, scope.projectId).map(term => ({ ...term }));
+      return { files, forgotten, selected: await selectedText(tx, d, ctx, scope.projectId) };
     }, BG),
-    target: (input, epoch, expectedFile) => d.harness.commit(async tx => {
+    target: (input, epoch, commit) => d.harness.commit(async tx => {
       const ctx = await scopeState(tx, d, true);
       if (!ctx || ctx.doc.clearTargetEpoch !== epoch) return;
       const scope = resolveScope(ctx, input);
@@ -248,11 +260,16 @@ export function summaryAccess(d: HistoryDeps): SummaryAccess {
       const prior = doc.summaryFiles?.[key];
       const originScope = origin?.scope ?? null;
       const current = prior?.projectScope === grant && prior.originScope === originScope ? prior.fileId : undefined;
-      if (expectedFile !== undefined) return current === expectedFile ? { file: expectedFile, userText } : undefined;
-      // Preserve the existing first-root path. A moved or rebound source gets a
-      // fresh file identity, so no stale text can reappear after a round trip.
-      const firstRoot = origin?.cid === ROOT_CONVERSATION_ID && origin.topic.master && !projectId && input.unusedRootFile;
-      const file = current ?? (firstRoot ? "" : randomUUID());
+      if (commit) {
+        if (current !== commit.file || !prior || userText !== commit.userText) return;
+        if (commit.text && findMatchingForgottenTerm(commit.text, forgottenForScope(ctx.personality, projectId))) return;
+        if (commit.text !== undefined) prior.text = commit.text;
+        prior.updatedAt = Date.now();
+        return { file: current, userText };
+      }
+      if (current !== undefined) return { file: current, text: prior?.text, userText };
+      // Even a root topic gets a unique identity after a move or grant change.
+      const file = randomUUID();
       doc.summaryFiles ??= {};
       doc.summaryFiles[key] = {
         conversationId: origin?.cid ?? null, projectId, projectScope: grant, originScope, fileId: file, updatedAt: Date.now(),

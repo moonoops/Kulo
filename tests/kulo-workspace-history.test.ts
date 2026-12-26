@@ -76,7 +76,7 @@ describe("Workspace verbatim history", () => {
     }
     await sendAndWait(hub, "还记得内部代号吗？");
     const view = await waitForTopicSettled(hub, "root", v => v.messages.some(m => m.role === "assistant"));
-    expect(round).toBe(2);
+    expect(round).toBe(when === "before request" ? 1 : 2);
     expect(prompt.includes("青岚")).toBe(when === "during answer");
     expect(view.messages.filter(m => m.role === "assistant").at(-1)?.text).toContain("历史权限已变更");
   });

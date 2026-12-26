@@ -46,7 +46,24 @@ interface StoredSkill {
   record: SkillRecord; versions: Record<string, SkillVersion>; order: string[];
   retired?: Record<string, SkillVersion>; removed?: boolean;
 }
-export interface KuloSkillsState { revision: number; skills: Record<string, StoredSkill>; commands: Record<string, { fingerprint: string }> }
+export interface KuloSkillsState {
+  revision: number; revocationRevision?: number;
+  skills: Record<string, StoredSkill>; commands: Record<string, { fingerprint: string }>;
+}
+
+// Only a loss of access invalidates a hot catalog. Additions can travel with the next input.
+function skillAccess(skill?: StoredSkill): string[] {
+  if (!skill || skill.removed || !skill.record.enabled) return [];
+  const rights: string[] = [...skill.record.audiences];
+  if (!skill.versions[skill.record.version]?.manualOnly) rights.push("catalog");
+  return rights;
+}
+
+function recordAccessLoss(state: KuloSkillsState, prior: string[], current?: StoredSkill) {
+  const rights = skillAccess(current);
+  if (prior.some(right => !rights.includes(right))) state.revocationRevision = state.revision + 1;
+}
+
 export const KuloSkillsDoc = defineDoc<KuloSkillsState & JsonObject>({
   kind: "kulo.skills", version: 1, scope: "session",
   initial: () => ({ revision: 0, skills: {}, commands: {} }) as KuloSkillsState & JsonObject,
@@ -354,11 +371,13 @@ export class KuloSkills {
           const prev = own(s.skills, entry.id), fixed = entry.hidden ? [...entry.audiences].sort() : undefined;
           if (prev?.record.version === prepared.record.version && !prev.removed
             && (!fixed || (prev.record.enabled === entry.enabled && JSON.stringify(prev.record.audiences) === JSON.stringify(fixed)))) return;
+          const prior = skillAccess(prev);
           this.#put(s, prepared, prev);
           if (entry.hidden) {
             s.skills[entry.id]!.record.enabled = entry.enabled;
             s.skills[entry.id]!.record.audiences = fixed!;
           }
+          recordAccessLoss(s, prior, s.skills[entry.id]);
           changed = true;
           s.revision++;
         });
@@ -367,6 +386,7 @@ export class KuloSkills {
         let retired = false;
         for (const [id, e] of Object.entries(s.skills)) {
           if (e.record.source !== "builtin" || e.removed || active.has(id)) continue;
+          recordAccessLoss(s, skillAccess(e));
           e.removed = true;
           e.record.enabled = false;
           e.record.updatedAt = Date.now();
@@ -544,6 +564,8 @@ export class KuloSkills {
       await this.#commitPrepared(before, prepared, (s) => {
         if (this.#checkCmd(s, cmd, fp)) return;
         if (s.revision !== (before?.revision ?? 0)) revConflict();
+        const id = prepared?.record.id ?? input.id!;
+        const prior = skillAccess(own(s.skills, id));
         if (prepared) {
           this.#put(s, prepared, own(s.skills, prepared.record.id));
           if (scope) s.skills[prepared.record.id]!.record.audiences = scope;
@@ -561,6 +583,7 @@ export class KuloSkills {
           }
           st.record.updatedAt = Date.now();
         }
+        recordAccessLoss(s, prior, s.skills[id]);
         s.commands[cmd] = { fingerprint: fp };
         s.revision++;
       });

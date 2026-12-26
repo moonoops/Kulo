@@ -46,11 +46,11 @@ export interface QueuedTurn extends MainBrainEnqueueInput {
   turnId: string; resolveDone: () => void; carriedText?: string; carriedInputEntryIds?: number[];
   carriedPrivateHealth?: boolean; carriedDoneResolvers?: Array<() => void>; coalescedItems?: QueuedTurn[];
   carriedUsage?: DS.MainBrainReplyUsage;
-  carriedScope?: { memory?: string; project?: string; relayIds: string[] }; forceNewSession?: boolean;
+  carriedScope?: { authorityEpoch?: string; memory?: string; project?: string; relayIds: string[] }; forceNewSession?: boolean;
 }
 
 export interface ActiveTurn {
-  workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[];
+  workspaceAuthor?: P.WorkspaceAuthor; scopedTools?: string[]; authorityEpoch?: string; nativeGrant?: string;
   dispatchedInput?: number;
   turnId: string; turnToken: string; topicId: string; conversationId: number; envId: string; runId: string; runEpoch?: number;
   inputEntryIds: number[]; sourceDeviceId?: string; privateHealth: boolean; cancelled: boolean; dispatched: boolean; committing: boolean;

@@ -8,6 +8,7 @@ import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { KuloUserEntry } from "../packages/hub/src/chat-submissions.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { nativeMemoryScope } from "../packages/hub/src/native-memory-scope.js";
 import { projectScopeKey } from "../packages/hub/src/main-brain-scope.js";
 import { createHubFixture, textTurn } from "./helpers/hub-harness.js";
 import { writeFile } from "./helpers/temp-env.js";
@@ -85,7 +86,9 @@ describe("P0.2 explicit historical summary sources", () => {
     expect((await api.post(rebuild, { ...request(t), projectId: "A" }, auth)).status).toBe(400);
     expect((await api.post(rebuild, request(prior), auth)).status).toBe(409);
     expect(await summary.readGlobal()).toBe("");
+    const scope = await nativeMemoryScope(hub.harness, BG);
     expect(await update(topic.id)).toEqual({ included: true, count: 1 });
+    expect(await nativeMemoryScope(hub.harness, BG)).toBe(scope);
     expect((await doc()).summarySources?.[String(cid)]?.entryIds).toEqual([id]);
     expect(JSON.stringify((await doc()).summarySources)).not.toContain("Choose window seats");
     expect(await summary.readGlobal()).toBe("# Living Summary (Global)\n- Choose window seats");
@@ -94,6 +97,7 @@ describe("P0.2 explicit historical summary sources", () => {
     await summary.updateFromTurn({ userText: "Fresh preference", assistantText: "OK" });
     expect(await summary.readGlobal()).toContain("Choose window seats");
     expect(await update(topic.id, "remove")).toEqual({ included: false, count: 0 });
+    expect(await nativeMemoryScope(hub.harness, BG)).not.toBe(scope);
     expect(await summary.readGlobal()).not.toContain("Choose window seats");
     expect(await summary.readGlobal()).toContain("Fresh preference");
     expect(fs.readFileSync(old, "utf8")).toBe("Legacy-Mixed");

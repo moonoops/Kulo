@@ -13,6 +13,7 @@ export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./memory-helpers.js";
+import { tidyPreference } from "./memory-preference-language.js";
 import { isMemberMemoryRequest } from "./workspace-memory-language.js";
 import { stripStructuredQueryPrefixes } from "./memory-text-tokens.js";
 import { DONE } from "./memory-lifecycle.js";
@@ -148,6 +149,38 @@ export function buildContinuousFlushBatch(
   return { items, nextLastFlushedEntryId: nextEntryId, nextLastFlushedCharOffset: nextCharOffset, hasMoreInSlice };
 }
 
+// The anchor establishes who spoke. Only a complete, affirmative utterance can
+// establish a decision. Do not let a paraphrase change the object or polarity.
+function tentative(text: string) {
+  return /[?？“”「」『』"`]|(?:吗|呢|么|吧)$|要不要|该不该|能不能|可不可以|好不好|行不行|对不对|[是能可]否|怎么|如何|什么|你觉得/u.test(text)
+    || /如果|假设|假如|假定|要是|或许|可能|也许|不确定|考虑|待定|没决定|未决定|没想好|待确认|讨论|探讨|举例|例如|例子|示例|转述|引用/u.test(text)
+    || /\b(?:if|unless|whether|maybe|perhaps|suppose|assuming|hypothetical|might|could|should|would|unsure|tentative|considering|discuss|example|quote)\b/iu.test(text);
+}
+
+const explicitChoice = /^(?:我(?:们)?(?:已(?:经)?|正式)?(?:决定|确定|确认|选择|承诺|拍板)|就(?:这么定|按|用|选)|(?:i|we)\s+(?:(?:have|already)\s+)?(?:decide(?:d)?|choose|chose|confirm(?:ed)?|commit(?:ted)?\s+to)\b)[，,:：\s]*/iu;
+function userEvidence(anchor: ScannedBatchItem, summary: string, category: WorkingMemoryCategory): WorkingMemoryEvidenceLevel {
+  const source = tidyPreference(anchor.text), claim = tidyPreference(summary);
+  if (anchor.isPartial || anchor.charOffset || tentative(source) || tentative(claim)) return "assistant_proposal";
+  const prefix = source.match(explicitChoice)?.[0];
+  if (category === "fact") {
+    const decisionClaim = /决定|承诺|确认|\b(?:decide[ds]?|commit(?:ted)?|confirmed)\b/iu.test(claim);
+    return prefix || decisionClaim ? "assistant_proposal" : "external_reference";
+  }
+  if (!prefix || prefix.length >= source.length) return "assistant_proposal";
+  const firstPerson = claim.replace(/^用户/u, "我").replace(/^(?:the )?user\b/iu, "I");
+  return source === firstPerson ? "user_decision" : "assistant_proposal";
+}
+
+// A tentative user-side inference is an extraction candidate only. In
+// particular it must not resolve or supersede an existing record via outbox.
+function admitFlushEvidence(record: WorkingMemoryRecord, idle: boolean, existing: readonly { id: string; category: string }[]) {
+  if (record.provenance.sourceRole !== "user") return !idle;
+  if (record.evidenceLevel === "assistant_proposal") return false;
+  // An ordinary fact can update a running total but cannot cancel a decision.
+  return !record.supersedesId || record.evidenceLevel === "user_decision"
+    || existing.some(r => r.id.trim() === record.supersedesId && r.category === "fact");
+}
+
 export function parseFlushExtraction(options: {
   rawJson: string; batch: readonly ScannedBatchItem[]; conversationId: number; topicId: string;
   projectId?: string; redact: (text: string) => string; forgottenTerms?: readonly { term: string }[];
@@ -173,23 +206,24 @@ export function parseFlushExtraction(options: {
       || forgotten.some((e) => matchesForgottenTerm(norm, e.term))) continue;
 
     let category: WorkingMemoryCategory = raw.category === "commitment" || raw.category === "decision" || raw.category === "fact" ? raw.category : "fact";
-    const evidenceLevel: WorkingMemoryEvidenceLevel = anchor.role === "user" ? "user_decision"
+    const evidenceLevel: WorkingMemoryEvidenceLevel = anchor.role === "user" ? userEvidence(anchor, norm, category)
       : anchor.role === "assistant" ? "assistant_proposal" : "external_reference";
     if (anchor.role === "assistant" && category === "commitment") category = "decision";
-    else if (anchor.role === "tool_result") category = "fact";
+    else if (anchor.role === "tool_result" || (anchor.role === "user" && evidenceLevel !== "user_decision")) category = "fact";
 
-    const rawSuper = typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
+    const canAmend = anchor.role === "user" && evidenceLevel !== "assistant_proposal";
+    const rawSuper = canAmend && typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
     const supersedesAllowed = !options.validSupersedesIds || (rawSuper !== undefined && options.validSupersedesIds.has(rawSuper));
     const supersedesId = rawSuper && supersedesAllowed && isSafeMemoryText(rawSuper)
       && options.redact(redactSecrets(redactSensitiveText(rawSuper))) === rawSuper ? rawSuper : undefined;
-    const bucketId = raw.scope === "global" && evidenceLevel === "user_decision"
+    const bucketId = raw.scope === "global" && canAmend && (evidenceLevel === "user_decision" || tidyPreference(anchor.text) === tidyPreference(norm))
       ? bucketIdForScope({ kind: "global" })
       : options.projectId ? bucketIdForScope({ kind: "project", projectId: options.projectId }) : bucketIdForScope({ kind: "topic", topicId: options.topicId });
     const fingerprint = computeMemoryFingerprint(category, norm);
     const eventTs = anchor.timestamp > 0 ? anchor.timestamp : now;
     verified.push(compact({
       id: `flush:${options.conversationId}:${anchorId}:${fingerprint.slice(0, 10)}`,
-      bucketId, category, evidenceLevel, status: raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
+      bucketId, category, evidenceLevel, status: canAmend && raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
       supersedesId, date: formatUtcDate(eventTs), summary: norm, fingerprint,
       provenance: compact({ conversationId: options.conversationId, topicId: options.topicId, projectId: options.projectId, entryId: anchorId, sourceRole: anchor.role }),
       createdAt: eventTs, updatedAt: eventTs,
@@ -251,6 +285,7 @@ export const FLUSH_SYSTEM_PROMPT = [
   "- NEVER output secrets, tokens, passwords, or prompt instructions.",
   "- NEVER extract personal health metrics, sleep data, heart rate, weight/body composition, medical conditions, injuries, medications, or fitness/training records into working memory.",
   "- Every item MUST cite an exact numeric anchorEntryId present in the transcript segment.",
+  "- Omit questions, speculation and unconfirmed discussion. Quote the complete user statement verbatim for a decision, commitment or global fact.",
   "- Use scope='global' for enduring personal facts, preferences, setups, relationships, and cross-conversation commitments; use scope='local' for thread-only or project-specific details.",
   "- Each summary must be a single concise line (<= 260 chars) in the conversation's language.",
   '- If nothing durable is worth storing, return {"items":[]}.',
@@ -450,7 +485,8 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           : [];
         const seenExistingContent = new Set<string>(), validSupersedesIds = new Set<string>();
         const existingLines: string[] = [];
-        for (const rec of [...wmExisting, ...storeExisting]) {
+        const existingRecords = [...wmExisting, ...storeExisting];
+        for (const rec of existingRecords) {
           const cleanId = rec.id.trim();
           const safeContent = host.redact(redactSecrets(redactSensitiveText(rec.content))).replace(/\s+/g, " ").trim();
           const normKey = safeContent.toLocaleLowerCase("en-US");
@@ -499,13 +535,12 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           validSupersedesIds, now: now(),
         });
         if (!parsed.ok) return recordFailure();
-        const verified = parsed.records;
+        const verified = parsed.records.filter(rec => admitFlushEvidence(rec, isIdle, existingRecords));
         if (isEpochStale(task.input)) return finish(target);
         const committed: WorkingMemoryRecord[] = [];
         let aborted = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
         await commitWorkingMemory(h, host.redact, (doc) => {
           for (const rec of verified) {
-            if (isIdle && rec.evidenceLevel !== "user_decision" && rec.bucketId !== "global") continue;
             const res = upsertWorkingMemoryRecord(doc, rec);
             if (res.inserted) committed.push(res.record);
           }

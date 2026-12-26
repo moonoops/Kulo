@@ -1,8 +1,8 @@
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, CompactionEntry, defineDoc, defineExtension, GenerationTask, hook,
+  AssistantEntry, CompactionEntry, defineDoc, type HookApi,
   type ConversationId, type EntryId, type EntryRecord, type Harness,
-  type JsonObject, type TaskId, type Tx,
+  type JsonObject, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { computeWatchRuleVersion, isHealthAppId } from "./assistant-matter.js";
@@ -29,7 +29,6 @@ import {
   type PriorDeliveryLineageRecord, type WakeTurnInspectableRecord, type WakeTurnInspection,
 } from "./proactive-delivery-verify.js";
 import { KuloProjectsDoc } from "./projects.js";
-import { isNaturalForegroundUserTurnEntries } from "./schedule-authority.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type KuloDurableState } from "./state.js";
@@ -743,6 +742,7 @@ export const enqueuePrivateAttachNext = (harness: Harness, input: EnqueuePrivate
 export function selectPendingAttachNext(
   doc: Readonly<ProactiveDeliveryDurableState> | undefined, conversationId: number, currentProjectScope: string | null | undefined,
   redact: (t: string) => string, state?: Readonly<KuloDurableState>, fallbackModel?: P.TopicAssistant, liveAuth?: PrivateAttachLiveAuthContext,
+  claim?: readonly PrivateAttachConsumeToken[],
 ): { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string } {
   const list = doc?.attachNext?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], block: "" };
@@ -751,6 +751,7 @@ export function selectPendingAttachNext(
   const targetScope = currentProjectScope ?? null;
   const liveReceiverEpoch = liveTp.hasTopics && liveTp.expectedTid ? computeAttachNextReceiverAuthEpoch(state, liveTp.expectedTid, conversationId, fallbackModel) : undefined;
   const matching = list.filter((item) => {
+    if (claim && !claim.some(t => t.id === item.id && t.revision === (item.revision ?? 1))) return false;
     if (Number(item.conversationId) !== Number(conversationId) || (item.projectScope ?? null) !== targetScope) return false;
     if (isAttachNextItemRevokedInDocs(item, doc, state, liveAuth)) return false;
     if (liveTp.hasTopics) {
@@ -808,72 +809,38 @@ export const consumePrivateAttachNext = (
   harness: Harness, conversationId: number, targets: readonly (string | PrivateAttachConsumeToken)[], ctx: Context = BG,
 ): Promise<number> => (targets.length ? harness.commit((tx) => consumePrivateAttachNextInTx(tx, conversationId, targets, harness), ctx) : Promise.resolve(0));
 
-// --- Built-in `pi-durable` Request Context Extension (`core/hub-extensions.ts`) ---
-
-export function createProactiveDeliveryExtension(deps: { getHarness: () => Harness | undefined; redact: (t: string) => string }) {
-  const pendingAttachByTask = new Map<TaskId, { cid: number; tokens: PrivateAttachConsumeToken[] }>();
-  return defineExtension({
-    name: "kulo-proactive-delivery-continuity",
-    hooks: [hook(GenerationTask, {
-      beforeRequest: async ({ messages }, api, ctx) => {
-        const harness = messages.length ? deps.getHarness() : undefined;
-        if (!harness) return undefined;
-        const cid = Number(api.conversationId);
-        const [state, settingsDoc, kuloSettings, deliveryDoc, asstDoc, personalDoc] = await Promise.all([
-          api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx), api.snapshot(KuloSettingsDoc, ctx),
-          api.snapshot(ProactiveDeliveryDoc, ctx), api.snapshot(AssistantDoc, ctx), api.snapshot(PersonalityDoc, ctx),
-        ]);
-        if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
-        const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
-        if (!topic || topic.deletedAt || topic.archived || topic.assistant?.mainBrain) return undefined;
-        const currentScope = topic.projectId ? projectScope(topic, await api.snapshot(KuloProjectsDoc, ctx)) : null;
-        const extForgotten = [...forgottenForScope(personalDoc, topic.projectId ?? null, "relationship"), ...forgottenForScope(personalDoc, null, "relationship")];
-        const memScope = await nativeMemoryScope(api, ctx), page = await api.entries({ order: "descending" }, 48, undefined, ctx);
-        const windowDesc: EntryRecord[] = [];
-        for (const e of page.items) { if (e.kind === "kulo.topic.handover" || CompactionEntry.is(e)) break; windowDesc.push(e); }
-        const windowAsc = windowDesc.reverse();
-        const projBoundary = windowAsc.findLastIndex((e) => { const p = entryProjectScope(e); return p !== undefined && p !== currentScope; });
-        const scopedSlice = windowAsc.slice(projBoundary + 1), priv = privateEntryIds(scopedSlice);
-        const prefs = (await api.snapshot(BuiltinMemoryDoc, ctx))?.preferences;
-        const eligible = withoutRevokedEntries(memoryScopedHistory(scopedSlice, [], memScope, currentScope), prefs)
-          .filter((e) => !priv.has(Number(e.id)) && !marksPrivateHealthTurn(e));
-        const pubSummariesRev: string[] = [];
-        let assistantTurnsAfter = 0, usedChars = 0;
-        for (let i = eligible.length - 1; i >= 0; i--) {
-          const e = eligible[i]!;
-          if (AssistantEntry.is(e) && isNonToolCallAssistantEntry(e)) { if (++assistantTurnsAfter > 12) break; continue; }
-          if (!ContentPublicationEntry.is(e) || (e.data.source?.conversationId === cid && e.data.source.callId)) continue;
-          const pubProj = asRecord(e.data)?.projectScope;
-          if (pubProj !== undefined && pubProj !== currentScope) continue;
-          const summary = summarizeContentPublicationData(e.data, { conversationId: cid, entryId: Number(e.id), redact: deps.redact });
-          if (!summary || (extForgotten.length > 0 && findMatchingForgottenTerm(summary, extForgotten))) continue;
-          if (pubSummariesRev.length >= MAX_INJECTED_PUBS || usedChars + summary.length > MAX_TOTAL_PUB_CHARS) break;
-          pubSummariesRev.push(summary); usedChars += summary.length;
-        }
-        const lastFinalAsstIdx = windowAsc.findLastIndex((e) => AssistantEntry.is(e) && isNonToolCallAssistantEntry(e));
-        const attach = isNaturalForegroundUserTurnEntries(windowAsc.slice(lastFinalAsstIdx + 1))
-          ? selectPendingAttachNext(deliveryDoc, cid, currentScope, deps.redact, state, kuloSettings?.model, { assistantDoc: asstDoc, personalityDoc: personalDoc, projectId: topic.projectId ?? null, observedConnectorEpoch: (src) => getObservedConnectorEpoch(harness, asstDoc, src) })
-          : { ids: [], tokens: [], block: "" };
-        const sections: string[] = [];
-        if (pubSummariesRev.length) sections.push(`<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`);
-        if (attach.block) sections.push(attach.block);
-        if (!sections.length) return undefined;
-        const insertAt = findSafeTurnUserInsertionIndex(messages);
-        if (insertAt === null) return undefined;
-        if (attach.tokens.length) {
-          pendingAttachByTask.set(api.taskId, { cid, tokens: attach.tokens });
-          if (pendingAttachByTask.size > 128) { const oldest = pendingAttachByTask.keys().next().value; if (oldest !== undefined) pendingAttachByTask.delete(oldest); }
-        }
-        return { messages: [...messages.slice(0, insertAt), { role: "user" as const, content: sections.join("\n\n"), timestamp: api.now() }, ...messages.slice(insertAt)] };
-      },
-      afterRun: async (run, api, ctx) => {
-        const pending = pendingAttachByTask.get(api.taskId);
-        pendingAttachByTask.delete(api.taskId);
-        if (!pending || ctx.abortSignal?.aborted) return undefined;
-        const harness = deps.getHarness(), committed = harness ? await api.entry(run.answer, ctx).catch(() => undefined) : undefined;
-        if (harness && committed) await consumePrivateAttachNext(harness, pending.cid, pending.tokens, ctx).catch(() => {});
-        return undefined;
-      },
-    })],
-  });
+/** Current, authorized publication excerpts. The turn composer owns placement. */
+export async function publicationContext(api: HookApi, ctx: Context, redact: (t: string) => string) {
+  const cid = Number(api.conversationId);
+  const [state, settingsDoc, personalDoc] = await Promise.all([
+    api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx), api.snapshot(PersonalityDoc, ctx),
+  ]);
+  if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
+  const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
+  if (!topic || topic.deletedAt || topic.archived || topic.assistant?.mainBrain) return undefined;
+  const currentScope = topic.projectId ? projectScope(topic, await api.snapshot(KuloProjectsDoc, ctx)) : null;
+  const extForgotten = [...forgottenForScope(personalDoc, topic.projectId ?? null, "relationship"), ...forgottenForScope(personalDoc, null, "relationship")];
+  const memScope = await nativeMemoryScope(api, ctx), page = await api.entries({ order: "descending" }, 48, undefined, ctx);
+  const windowDesc: EntryRecord[] = [];
+  for (const e of page.items) { if (e.kind === "kulo.topic.handover" || CompactionEntry.is(e)) break; windowDesc.push(e); }
+  const windowAsc = windowDesc.reverse();
+  const projBoundary = windowAsc.findLastIndex((e) => { const p = entryProjectScope(e); return p !== undefined && p !== currentScope; });
+  const scopedSlice = windowAsc.slice(projBoundary + 1), priv = privateEntryIds(scopedSlice);
+  const prefs = (await api.snapshot(BuiltinMemoryDoc, ctx))?.preferences;
+  const eligible = withoutRevokedEntries(memoryScopedHistory(scopedSlice, [], memScope, currentScope), prefs)
+    .filter((e) => !priv.has(Number(e.id)) && !marksPrivateHealthTurn(e));
+  const pubSummariesRev: string[] = [];
+  let assistantTurnsAfter = 0, usedChars = 0;
+  for (let i = eligible.length - 1; i >= 0; i--) {
+    const e = eligible[i]!;
+    if (AssistantEntry.is(e) && isNonToolCallAssistantEntry(e)) { if (++assistantTurnsAfter > 12) break; continue; }
+    if (!ContentPublicationEntry.is(e) || (e.data.source?.conversationId === cid && e.data.source.callId)) continue;
+    const pubProj = asRecord(e.data)?.projectScope;
+    if (pubProj !== undefined && pubProj !== currentScope) continue;
+    const summary = summarizeContentPublicationData(e.data, { conversationId: cid, entryId: Number(e.id), redact });
+    if (!summary || (extForgotten.length > 0 && findMatchingForgottenTerm(summary, extForgotten))) continue;
+    if (pubSummariesRev.length >= MAX_INJECTED_PUBS || usedChars + summary.length > MAX_TOTAL_PUB_CHARS) break;
+    pubSummariesRev.push(summary); usedChars += summary.length;
+  }
+  if (pubSummariesRev.length) return `<kulo_delivered_publications>\n以下为本会话近期正式交付给用户的内容摘要（请自然衔接，用户追问其中条目时直接据此作答，勿复述内部标记）：\n${pubSummariesRev.reverse().join("\n")}\n</kulo_delivered_publications>`;
 }

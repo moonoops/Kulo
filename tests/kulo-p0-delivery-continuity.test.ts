@@ -34,13 +34,14 @@ import {
   proactiveDeliveryKey, publicationRef, selectPendingAttachNext, settleProactiveDeliveryInTx,
   wakeConsumptionRef,
 } from "../packages/hub/src/proactive-delivery.js";
+import { TurnContextDoc } from "../packages/hub/src/turn-context.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, ensureDefaultRootTopic, KuloStateDoc } from "../packages/hub/src/state.js";
 import { BuiltinMemoryDoc } from "../packages/hub/src/summary-source-doc.js";
 import { ContentPublicationEntry, KuloUserEntry, type ContentPublicationData } from "../packages/hub/src/ui-cards.js";
 import { createFakeAcpPipe, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeAssistantEvent, makeConnectorBatch, makeConnectorEvent, makeEnvDescriptor } from "./helpers/domain-fixtures.js";
-import { configureFauxBackground, createHubFixture, textTurn as txt } from "./helpers/hub-harness.js";
+import { configureFauxBackground, createHubFixture, sendAndWait, textTurn as txt, toolTurn } from "./helpers/hub-harness.js";
 import { createDeferred, registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const idFn = (t: string) => t;
@@ -691,7 +692,7 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
       onAcpTurn: (turn) => {
         if (turn.promptText.includes("[KULO_ASSISTANT_WAKE]")) {
           turn.emitText("[COORDINATOR_OK]");
-        } else if (turn.promptText.includes("刚才你说的第二条")) {
+        } else if (turn.promptText.trimEnd().split("\n").at(-1)?.includes("刚才你说的第二条")) {
           turn.emitText(
             turn.promptText.includes("晨报第二条：服务器证书将在3天后到期")
               ? "acp-recalled-item2: 服务器证书将在3天后到期"
@@ -730,6 +731,8 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     expect(apiReq1).toContain("2. 法务合同第7条违约金上限需改回5%");
     expect(apiReq1).toContain("<kulo_attached_notes>");
     expect(apiReq1).toContain("昨天张总提到的发票抬头已核对无误");
+    const projection = await hub.harness.snapshot(TurnContextDoc, rootConv.id, BG);
+    expect(JSON.stringify(projection)).not.toContain("昨天张总提到的发票抬头已核对无误");
 
     await hub.sendUserMessage("好的收到", { requestId: "req-api-next" }, BG);
     await waitReply("api-recalled-item2-2");
@@ -2019,4 +2022,45 @@ describe("P0-C Delivery Continuity, Precise Matter Resolution, Anti-Replay & Tri
     const cursorAfter1025 = (await dual.hub.harness.snapshot(MainBrainStateDoc, BG))!.sessions[String(dCid)]!.syncedThroughEntryId!;
     expect(cursorAfter1025).toBeGreaterThanOrEqual(last1025PubId);
   }, 45_000);
+});
+
+it("keeps attach_next private across cancellation, tool rounds and concurrent arrivals, then settles the exact delivered note", async () => {
+  const requests: string[] = [];
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const { hub } = await createHubFixture({ orchestrator: async (req, call) => {
+    requests.push(JSON.stringify(req.messages));
+    if (requests.length === 1) {
+      call.options?.signal?.addEventListener("abort", () => release.resolve(), { once: true });
+      entered.resolve();
+      await release.promise;
+    }
+    if (requests.length === 2) { await enqueue("NextSentinel"); return toolTurn("kulo_status"); }
+    return txt("Done");
+  } });
+  const root = hub.rootConversation;
+  const enqueue = (id: string) => enqueuePrivateAttachNext(hub.harness, {
+    id, summary: "note-" + id, conversationId: Number(root.id), topicId: "root", projectScope: null, createdAt: Date.now(),
+  }, BG);
+  const pending = async () => (await hub.harness.snapshot(ProactiveDeliveryDoc, BG))?.attachNext[root.id]?.map(x => x.id) ?? [];
+  await enqueue("FirstSentinel");
+  await hub.sendUserMessage("暂时取消");
+  await entered.promise;
+  try { await hub.abortForegroundTurn(); } finally { release.resolve(); }
+  await root.waitForIdle(BG);
+  expect(await pending()).toEqual(["FirstSentinel"]);
+  expect((await sendAndWait(hub, "继续检查")).status).toBe("done");
+  await root.waitForIdle(BG);
+  expect(requests).toHaveLength(3);
+  for (const request of requests) {
+    expect(request).toContain("note-FirstSentinel");
+    expect(request).not.toContain("note-NextSentinel");
+  }
+  expect(await pending()).toEqual(["NextSentinel"]);
+  await sendAndWait(hub, "还有什么");
+  await root.waitForIdle(BG);
+  expect(requests.at(-1)).not.toContain("note-FirstSentinel");
+  expect(requests.at(-1)).toContain("note-NextSentinel");
+  expect(await pending()).toEqual([]);
+  const projection = await hub.harness.snapshot(TurnContextDoc, root.id, BG);
+  expect(JSON.stringify([projection, (await root.context(BG)).messages])).not.toMatch(/note-(First|Next)Sentinel/);
 });

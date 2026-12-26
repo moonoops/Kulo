@@ -98,7 +98,8 @@ it.each(["clear", "disable"])("removes earlier relationship sections on %s even 
   else await memory.setEnabled(false, revision);
   await ask();
   expect(sent).not.toContain("青藤雨");
-  expect(sent).toContain("早上好");
+  expect(sent).not.toContain("早上好");
+  expect((await hub.getTopicView(b.id)).messages.some(m => m.text === "早上好")).toBe(true);
   if (action === "disable") {
     await memory.setEnabled(true, memory.buildStateView().revision);
     await ask();
@@ -127,7 +128,8 @@ it.each(["clear", "disable"])("does not replay old memory tool results after %s"
   else await memory.setEnabled(false, revision);
   await sendAndWait(hub, "你好", { topicId: b.id });
   expect(sent).not.toContain("青藤雨");
-  expect(sent).toContain("收到");
+  expect(sent).not.toContain("收到");
+  expect((await hub.getTopicView(b.id)).messages.some(m => m.text === "收到")).toBe(true);
 });
 
 it.each(["disable", "forget", "clear"])("blocks the reply and calls based on a revoked lookup after %s, then permits a fresh status check", async action => {
@@ -363,7 +365,9 @@ it("excludes an old default and its short answer from neighbors and model replay
   expect(await voice()).toContain("银杏");
   await sendAndWait(hub, "上个问题的答案是什么？", { topicId: other.id });
   expect(sent).not.toContain("远山青");
-  expect(sent).toContain("银杏");
+  // A new provider session starts at the new input. Authorized history remains searchable.
+  expect(sent).not.toContain("银杏");
+  expect(sent).toContain("上个问题的答案是什么");
   expect((await hub.getTopicView(other.id)).messages.some(m => m.text === "远山青。")).toBe(true);
   await sendAndWait(hub, "只在这次画架上用远山青。", { topicId: origin.id });
   expect(sent).toContain("只在这次画架上用远山青");

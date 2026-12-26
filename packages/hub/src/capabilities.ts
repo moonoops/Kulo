@@ -28,6 +28,7 @@ interface StoredConnection extends Omit<P.MediaConnectionView, "hasCredential"> 
 interface StoredInput extends P.SetupInputRequest { connectionId: string; connectionRevision: number; origin?: string }
 interface CommandReceipt { fingerprint: string; capability?: P.CapabilityRecord; routing?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings }
 export interface KuloCapabilitiesState {
+  computerRevocationRevision?: number;
   revision: number; capabilities: Record<string, P.CapabilityRecord>; connections: Record<string, StoredConnection>;
   commands: Record<string, CommandReceipt>; inputs: Record<string, StoredInput>; cleanup: Record<string, boolean>;
   imageRouting?: P.ImageRoutingSettings; computerUse?: P.ComputerUseSettings; dismissedModelCapabilities?: Record<string, string>;
@@ -493,6 +494,10 @@ export class KuloCapabilities {
     const next: P.ComputerUseSettings = { browserEnabled: input.browserEnabled, desktopEnabled: input.desktopEnabled };
     const { value: computerUse, revision } = await this.#commitCmd(cmd, fp({ action: "computer-use", ...next, expectedRevision: input.expectedRevision }), "computerUse", (s) => {
       cfl(s.revision === input.expectedRevision, RC, "电脑操控配置已更新。");
+      const old = s.computerUse ?? defComputer();
+      if ((old.browserEnabled && !next.browserEnabled) || (old.desktopEnabled && !next.desktopEnabled)) {
+        s.computerRevocationRevision = (s.computerRevocationRevision ?? 0) + 1;
+      }
       return (s.computerUse = clone(next));
     }, true);
     return { computerUse, revision };

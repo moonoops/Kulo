@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import { json as readStreamJson } from "node:stream/consumers";
 import { inspect } from "node:util";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { TurnContextDoc } from "../packages/hub/src/turn-context.js";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
   createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
@@ -679,6 +680,9 @@ describe("Apple Health HTTP authorities, v2 consent, profiles, check-ins, and AI
     const rcpts = hist.entries.filter((e) => e.model?.some((m) => m.role === "toolResult" && m.toolName === RD));
     expect(rcpts).toHaveLength(1);
     no(rcpts, "9145723");
+    const replay = await f.hub.harness.snapshot(TurnContextDoc, f.hub.rootConversation.id, BG);
+    expect(replay?.lease).toBeDefined();
+    expect(S(replay)).not.toContain("9145723");
     is(extractEntryTextAndRole(rcpts[0]!, (t) => t), undefined);
     await f.owner.put("/config", { aiAccessEnabled: false });
     await (await f.hub.sendUserMessage("结束")).wait(BG);

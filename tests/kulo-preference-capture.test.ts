@@ -12,7 +12,9 @@ import { createHubFixture, sendAndWait, toolResults, toolTurn } from "./helpers/
 async function setup(suggestion?: string) {
   let prompt = "";
   const f = await createHubFixture({ http: true, orchestrator: ctx => {
-    prompt = getCurrentSystemPrompt(ctx.messages);
+    expect(getCurrentSystemPrompt(ctx.messages)).not.toContain("<kulo_relationship>");
+    prompt = ctx.messages.flatMap(m => m.role === "user" && typeof m.content === "string"
+      && m.content.includes("<kulo_relationship>") ? [m.content] : []).join("\n");
     if (suggestion && !toolResults(ctx).length) return toolTurn("kulo_memory_retain", { content: suggestion, scope: "global" });
     return "收到";
   } });

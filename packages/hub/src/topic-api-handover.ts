@@ -11,7 +11,7 @@ import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { withoutRevokedEntries } from "./workspace-memory-replay.js";
 import { KuloStateDoc } from "./state.js";
 
-const Handover = defineEntry<JsonObject>("kulo.topic.handover");
+export const Handover = defineEntry<JsonObject>("kulo.topic.handover");
 
 /** A pre-restore authorization cannot vouch for the existing short context.
  * Keep the transcript available for review while retiring every model head. */

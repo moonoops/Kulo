@@ -6,7 +6,7 @@ import type { MemoryPreferencesView, ProjectRecord, SummaryTopicOption } from "@
 import { MemoryContextEntry } from "../packages/hub/src/builtin-memory-entries.js";
 import { preferenceMarkdown, updatePreferences, validPreferenceIds } from "../packages/hub/src/memory-preferences.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
-import { createHubFixture, sendAndWait } from "./helpers/hub-harness.js";
+import { allUserText, createHubFixture, sendAndWait } from "./helpers/hub-harness.js";
 
 const path = "/api/builtin-memory/preferences";
 const value = "导出格式用白纸版";
@@ -19,7 +19,10 @@ const project = (id: string): ProjectRecord => ({
 async function fixture() {
   let prompt = "";
   const open = (config = {}) => createHubFixture({ http: true, config, orchestrator: ctx => {
-    prompt = getCurrentSystemPrompt(ctx.messages);
+    // Include every replayed preference block so a stale snapshot cannot hide
+    // behind a fresh one. User-authored questions are outside this assertion.
+    const relationships = allUserText(ctx).match(/<kulo_relationship>[\s\S]*?<\/kulo_relationship>/g) ?? [];
+    prompt = [getCurrentSystemPrompt(ctx.messages), ...relationships].join("\n");
     return "收到。";
   } });
   let f = await open();

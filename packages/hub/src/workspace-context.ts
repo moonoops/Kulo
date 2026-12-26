@@ -95,11 +95,6 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
     add("Work habits", workspaceWorkingMemory(st, reader, request, true));
     if (surface === "chat") add("Member memory receipt", workspaceReceiptText(st, cid, reader));
   }
-  // A native session may have retained its previous private projection.
-  const projection = docs.filter(d => d.file !== "AGENT.md" && d.file !== "MEMORY.md");
-  const revocation = st?.workspaceMemory?.replayRevision?.[String(cid)];
-  const fingerprint = projection.length || revocation
-    ? createHash("sha256").update(JSON.stringify([projection, revocation])).digest("hex") : undefined;
   if (scope && scope.kind !== "direct") {
     const names = scope.members.map(i => workspaceMember(st, i, kuloName)?.name).filter(Boolean);
     add("Topic", [
@@ -120,7 +115,9 @@ export function workspacePrompt(st: State, cid: number, kuloName = "Kulo", surfa
       id: t?.id, collaboration: { kind: scope.kind, members: scope.members, enabled: scope.enabled },
     } : undefined,
     // Identity changes must start a fresh native session even if both Agents chose the same model.
-    binding: scope || fingerprint ? JSON.stringify([member?.id, isSystemSpecialist(member?.id) ? member?.bindingRevision : member?.revision, scope?.revision, group?.revision, st?.workspacePreferences?.revision, fingerprint]) : undefined,
+    binding: member ? createHash("sha256").update(JSON.stringify([
+      member.id, member.name, member.instructions, member.bindingRevision,
+    ])).digest("hex") : undefined,
   };
 }
 

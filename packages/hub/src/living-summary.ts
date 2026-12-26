@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2, APPLE_HEALTH_SLEEP_STAGES,
   isAutonomousCoordinatorPromptText, isSilentCoordinatorReplyText, redactSecrets, redactSensitiveText,
 } from "@kulo/protocol";
+import { isProtectedDatabase, openDatabase } from "./core/protected-sqlite.js";
 import { SerialQueue } from "./core/json-store.js";
 import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 
@@ -22,10 +23,12 @@ export interface LivingSummaryTurnInput {
 export interface SummaryScope {
   scope: LivingSummaryScope; projectId?: string; conversationId?: number; ticketId?: string;
 }
+interface SummaryRecord { file: string; text?: string; userText?: string }
 export interface SummaryAccess {
-  read(scope: SummaryScope, epoch: number): Promise<{ files: string[]; selected: string[] } | undefined>;
-  target(scope: SummaryScope & { inputEntryIds?: readonly number[]; unusedRootFile?: boolean }, epoch: number, expectedFile?: string):
-    Promise<{ file: string; userText?: string } | undefined>;
+  migrate(load: (projectId: string | null, file: string, epoch: number, forgotten: ForgottenTermEntry[]) => string): Promise<void>;
+  read(scope: SummaryScope, epoch: number): Promise<{ files: SummaryRecord[]; selected: string[]; forgotten: ForgottenTermEntry[] } | undefined>;
+  target(scope: SummaryScope & { inputEntryIds?: readonly number[] }, epoch: number, commit?: SummaryRecord):
+    Promise<SummaryRecord | undefined>;
 }
 export interface LivingSummaryServiceOptions {
   stateDir: string;
@@ -106,48 +109,49 @@ export function truncateUtf8Markdown(text: string, maxBytes = MAX_LIVING_SUMMARY
   return kept.join("\n").trimEnd();
 }
 
-function assertSafeDir(dirPath: string, create: boolean): boolean {
-  const st = fs.lstatSync(dirPath, { throwIfNoEntry: false });
-  if (st) {
-    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`Unsafe living summary directory: ${dirPath}`);
-    return true;
-  }
-  if (!create) return false;
-  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  const created = fs.lstatSync(dirPath);
-  if (created.isSymbolicLink() || !created.isDirectory()) throw new Error(`Unsafe living summary directory: ${dirPath}`);
-  return true;
+function legacyName(projectId: string | null, file: string, epoch: number) {
+  const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  const name = projectId ? path.join("projects", hash(projectId)) : "global";
+  return `${name}${epoch ? "." + epoch : ""}${file ? "." + hash(file) : ""}.md`;
 }
 
-function assertRegularOrMissing(filePath: string): fs.Stats | undefined {
-  const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) throw new Error(`Unsafe living summary file: ${filePath}`);
-  return st;
+function safeDirectory(dir: string) {
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) throw new Error("Unsafe living summary directory");
+  return !!st;
 }
 
-function readSafeMarkdownFile(filePath: string, parentDir: string, rootDir: string): string {
-  if (!assertSafeDir(rootDir, false) || (parentDir !== rootDir && !assertSafeDir(parentDir, false))) return "";
-  if (!assertRegularOrMissing(filePath)) return "";
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const opened = fs.fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1) throw new Error(`Unsafe living summary file: ${filePath}`);
-    return fs.readFileSync(fd, "utf8");
-  } finally { fs.closeSync(fd); }
-}
-
-function writeSafeMarkdownAtomic(filePath: string, parentDir: string, rootDir: string, content: string): void {
-  assertSafeDir(rootDir, true);
-  if (parentDir !== rootDir) assertSafeDir(parentDir, true);
-  assertRegularOrMissing(filePath);
-  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
-  try {
-    const fd = fs.openSync(tmpPath, flags, 0o600);
-    try { fs.writeFileSync(fd, content, "utf8"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    assertRegularOrMissing(filePath);
-    fs.renameSync(tmpPath, filePath);
-  } finally { fs.rmSync(tmpPath, { force: true }); }
+function legacyFile(root: string, name: string) {
+  const file = path.join(root, name);
+  if (!safeDirectory(root) || !safeDirectory(path.dirname(file))) return;
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && (!st.isFile() || st.nlink !== 1)) throw new Error("Unsafe living summary file");
+  if (!st) return;
+  const check = (now: fs.Stats) => {
+    if (now.dev !== st.dev || now.ino !== st.ino || now.ctimeMs !== st.ctimeMs || now.nlink !== 1 || !now.isFile()) {
+      throw new Error("Unsafe living summary file replacement");
+    }
+  };
+  return {
+    load() {
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        const opened = fs.fstatSync(fd);
+        check(opened);
+        // Inspect the whole legacy body before truncating, including late privacy markers.
+        // A v2 writer never produced oversized snapshots.
+        if (opened.size > MAX_LIVING_SUMMARY_BYTES * 2) return "";
+        return fs.readFileSync(fd, "utf8");
+      } finally { fs.closeSync(fd); }
+    },
+    remove() {
+      if (!safeDirectory(root) || !safeDirectory(path.dirname(file))) return;
+      const now = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!now) return;
+      check(now);
+      fs.unlinkSync(file);
+    },
+  };
 }
 
 function cleanTurnSnippet(text: string, maxChars: number): string {
@@ -185,7 +189,7 @@ function appendSummary(header: string, existing: string, text: string, now: numb
 }
 
 interface SummaryTarget extends SummaryScope {
-  filePath: string; parentDir: string; header: string; epoch: number;
+  header: string; epoch: number;
 }
 interface SummaryWrite extends SummaryScope {
   action: "update" | "append"; summary: string; section?: string;
@@ -195,6 +199,8 @@ interface SummaryWrite extends SummaryScope {
 export class LivingSummaryService {
   readonly #rootDir: string;
   readonly #queue = new SerialQueue();
+  // Embedded hosts without a registered data key must never fall back to plaintext SQLite.
+  readonly #volatile = new Map<string, string>();
   readonly #o: LivingSummaryServiceOptions;
 
   constructor(options: LivingSummaryServiceOptions) {
@@ -208,26 +214,43 @@ export class LivingSummaryService {
   #epoch = (scope: LivingSummaryScope) => this.#o.getClearEpoch ? this.#o.getClearEpoch(scope) : 0;
   #forgotten = async (projectId?: string) => (await this.#o.getForgottenTerms?.(projectId)) ?? [];
 
-  #target({ scope, projectId }: SummaryScope): SummaryTarget | undefined {
+  #target(input: SummaryScope): SummaryTarget | undefined {
+    const { scope, projectId } = input;
     if (scope !== "main" && scope !== "worker_project") return;
     if (projectId === undefined) {
       if (scope !== "main") return;
     } else if (typeof projectId !== "string" || !projectId.trim() || stripLoneSurrogates(projectId) !== projectId) return;
     const epoch = this.#epoch(scope);
     if (epoch === undefined || !Number.isSafeInteger(epoch) || epoch < 0) return;
-    // Hash every ID, including already-safe ones, to avoid slug aliases and case-insensitive collisions.
-    const name = projectId ? createHash("sha256").update(projectId).digest("hex") : "global";
-    const parentDir = projectId ? path.join(this.#rootDir, "projects") : this.#rootDir;
-    const filePath = path.join(parentDir, `${name}${epoch ? `.${epoch}` : ""}.md`);
     const header = projectId ? "# Living Summary (Project)" : "# Living Summary (Global)";
-    return { scope, projectId, filePath, parentDir, header, epoch };
+    return { ...input, header, epoch };
   }
 
-  #sourceFile(target: SummaryTarget, file: string): SummaryTarget {
-    if (!file) return target;
-    const tag = createHash("sha256").update(file).digest("hex");
-    return { ...target, filePath: target.filePath.replace(/\.md$/, `.${tag}.md`) };
+  /** Called under the state owner lock, before resuming work. Only remove Kulo-owned
+   * v2 files after the encrypted transaction has committed, including orphaned
+   * snapshots from cleared epochs and incomplete writes from the old atomic writer. */
+  async migrateLegacy(): Promise<void> {
+    const access = this.#o.access;
+    if (!access || !safeDirectory(this.#rootDir)) return;
+    const entries = new Map<string, NonNullable<ReturnType<typeof legacyFile>>>();
+    for (const sub of ["", "projects"]) {
+      const dir = path.join(this.#rootDir, sub);
+      if (!safeDirectory(dir)) continue;
+      for (const base of fs.readdirSync(dir)) {
+        if (!(sub ? /^[0-9a-f]{64}\./ : /^global\./).test(base)
+          || !/^(?:global|[a-f0-9]{64})(?:\.[1-9]\d{0,15})?(?:\.[a-f0-9]{64})?\.md(?:\.\d+\.[a-f0-9-]{36}\.tmp)?$/.test(base)) continue;
+        const name = path.join(sub, base), entry = legacyFile(this.#rootDir, name);
+        if (entry) entries.set(name, entry);
+      }
+    }
+    if (!entries.size) return;
+    if (!this.#protected()) throw new Error("Living summary migration requires encrypted storage");
+    await access.migrate((id, file, epoch, terms) =>
+      this.#sanitizeStored(entries.get(legacyName(id, file, epoch))?.load() ?? "", terms));
+    for (const entry of entries.values()) entry.remove();
   }
+
+  #protected = () => isProtectedDatabase(path.join(this.#o.stateDir, "kulo.sqlite"));
 
   #sanitizeStored(raw: string, forgotten: readonly ForgottenTermEntry[]): string {
     let clean = stripPromptBreakoutTags(stripLoneSurrogates(raw));
@@ -239,17 +262,44 @@ export class LivingSummaryService {
     return hasSummaryBodyLines(clean) && !hasAppleHealthPrivateMarkers(clean) ? clean : "";
   }
 
-  #read(target: SummaryTarget, forgotten: readonly ForgottenTermEntry[]): string {
+  // Standalone callers have no Hub document or grant resolver. Use the same
+  // protected database registry and import only their explicitly requested scope.
+  #standalone(name: string, terms: readonly ForgottenTermEntry[], next?: string) {
+    const old = legacyFile(this.#rootDir, name);
+    if (!this.#protected()) {
+      if (old) throw new Error("Living summary migration requires encrypted storage");
+      if (next !== undefined) this.#volatile.set(name, next);
+      return this.#volatile.get(name) ?? "";
+    }
+    const db = openDatabase(path.join(this.#o.stateDir, "memory.sqlite"));
+    try {
+      db.exec("CREATE TABLE IF NOT EXISTS standalone_summaries (id TEXT PRIMARY KEY, body TEXT NOT NULL)");
+      if (old) {
+        db.prepare("INSERT OR IGNORE INTO standalone_summaries VALUES (?, ?)").run(name, this.#sanitizeStored(old.load(), terms));
+        old.remove();
+      }
+      if (next !== undefined) db.prepare("INSERT OR REPLACE INTO standalone_summaries VALUES (?, ?)").run(name, next);
+      return String(db.prepare("SELECT body FROM standalone_summaries WHERE id = ?").get(name)?.body ?? "");
+    } finally { db.close(); }
+  }
+
+  #read(target: SummaryTarget, forgotten: readonly ForgottenTermEntry[], record?: SummaryRecord): string {
     if (target.epoch !== this.#epoch(target.scope)) return "";
-    const raw = readSafeMarkdownFile(target.filePath, target.parentDir, this.#rootDir);
+    const raw = record
+      ? record.text ?? this.#volatile.get(legacyName(target.projectId ?? null, record.file, target.epoch))
+      : this.#standalone(legacyName(target.projectId ?? null, "", target.epoch), forgotten);
     return raw ? this.#sanitizeStored(raw, forgotten) : "";
   }
 
-  #write(target: SummaryTarget, next: string, forgotten: readonly ForgottenTermEntry[]): string | undefined {
+  async #write(target: SummaryTarget, next: string, forgotten: readonly ForgottenTermEntry[], record?: SummaryRecord) {
     if (target.epoch !== this.#epoch(target.scope)) return;
     const clean = this.#sanitizeStored(next, forgotten);
     if (!clean) return;
-    writeSafeMarkdownAtomic(target.filePath, target.parentDir, this.#rootDir, clean);
+    if (!record) return this.#standalone(legacyName(target.projectId ?? null, "", target.epoch), forgotten, clean);
+    const protectedStore = this.#protected();
+    const commit = { file: record.file, userText: record.userText, text: protectedStore ? clean : undefined };
+    if (!await this.#o.access!.target(target, target.epoch, commit)) return;
+    if (!protectedStore) this.#volatile.set(legacyName(target.projectId ?? null, record.file, target.epoch), clean);
     return clean;
   }
 
@@ -265,20 +315,19 @@ export class LivingSummaryService {
   async readForScope(opts: SummaryScope, assertAccess?: () => Promise<void>): Promise<string | undefined> {
     const target = this.#target(opts);
     if (!target) return;
-    const forgotten = await this.#forgotten(target.projectId);
     if (assertAccess) await assertAccess();
-    if (!this.#o.access) return this.#read(target, forgotten) || undefined;
+    if (!this.#o.access) return this.#read(target, await this.#forgotten(target.projectId)) || undefined;
     const access = await this.#o.access.read(opts, target.epoch);
-    if (!access) return;
-    if (target.epoch !== this.#epoch(target.scope)) return;
+    if (!access || target.epoch !== this.#epoch(target.scope)) return;
+    const { forgotten } = access;
     let live = "";
     for (const file of access.files) {
-      const text = this.#read(this.#sourceFile(target, file), forgotten);
+      const text = this.#read(target, forgotten, file);
       if (!text) continue;
       live = live ? truncateUtf8Markdown(`${live}\n${text.replace(target.header, "").trim()}`) : text;
       if (Buffer.byteLength(live) >= MAX_LIVING_SUMMARY_BYTES) break;
     }
-    // Keep revocable excerpts out of the file and out of automatic summarization.
+    // Keep revocable excerpts out of rolling storage and out of automatic summarization.
     const excerpts = access.selected.filter(text => !findMatchingForgottenTerm(text, forgotten))
       .map(text => cleanTurnSnippet(text, 120)).filter(text => text && !live.includes(text));
     if (!excerpts.length) return live || undefined;
@@ -289,21 +338,20 @@ export class LivingSummaryService {
 
   /** MCP writes and automatic updates share one queue and one resolver. */
   async writeForScope(input: SummaryWrite, assertAccess?: () => Promise<void>): Promise<string | undefined> {
-    const base = this.#target(input);
-    if (!base || hasAppleHealthPrivateMarkers(input.summary)) return;
+    const target = this.#target(input);
+    if (!target || hasAppleHealthPrivateMarkers(input.summary)) return;
     return this.#queue.run(async () => {
-      const forgotten = await this.#forgotten(base.projectId);
+      const forgotten = await this.#forgotten(target.projectId);
       if (assertAccess) await assertAccess();
       const entry = this.#sanitizeStored(input.summary, forgotten);
       if (!entry) return;
-      const access = await this.#o.access?.target({ ...input, unusedRootFile: !base.projectId && !fs.existsSync(base.filePath) }, base.epoch);
+      const access = await this.#o.access?.target(input, target.epoch);
       if (this.#o.access && !access) return;
-      const target = access ? this.#sourceFile(base, access.file) : base;
       const body = input.section ? `## ${input.section}\n${entry}` : entry;
       const next = input.action === "append"
-        ? appendSummary(target.header, this.#read(target, forgotten), `${input.section ? `[${input.section}] ` : ""}${entry}`, this.#now())
+        ? appendSummary(target.header, this.#read(target, forgotten, access), `${input.section ? `[${input.section}] ` : ""}${entry}`, this.#now())
         : body.startsWith("#") ? body : `${target.header}\n${body}`;
-      return this.#write(target, next, forgotten);
+      return this.#write(target, next, forgotten, access);
     });
   }
 
@@ -319,18 +367,17 @@ export class LivingSummaryService {
     if (this.#o.access && input.conversationId !== undefined && !input.inputEntryIds?.length) return;
     if (hasAppleHealthPrivateMarkers(userText) || hasAppleHealthPrivateMarkers(assistantText)) return;
     const scope = { scope: "main" as const, projectId: input.projectId, conversationId: input.conversationId, inputEntryIds: input.inputEntryIds };
-    const base = this.#target(scope);
-    if (!base) return;
+    const target = this.#target(scope);
+    if (!target) return;
     await this.#queue.run(async () => {
-      let forgotten = await this.#forgotten(base.projectId);
+      let forgotten = await this.#forgotten(target.projectId);
       if (input.assertAccess) await input.assertAccess();
-      const access = await this.#o.access?.target({ ...scope, unusedRootFile: !base.projectId && !fs.existsSync(base.filePath) }, base.epoch);
+      const access = await this.#o.access?.target(scope, target.epoch);
       if (this.#o.access && !access) return;
       if (access?.userText !== undefined) userText = access.userText;
-      const target = access ? this.#sourceFile(base, access.file) : base;
       if (target.epoch !== this.#epoch(target.scope)) return;
       if (findMatchingForgottenTerm(userText, forgotten) || findMatchingForgottenTerm(assistantText, forgotten)) return;
-      const existing = this.#read(target, forgotten);
+      const existing = this.#read(target, forgotten, access);
       let candidate: string | undefined;
       if (this.#o.ambientSummarize) {
         const { projectId } = target;
@@ -340,9 +387,8 @@ export class LivingSummaryService {
           });
         } catch { candidate = undefined; }
         // The user may have cleared memory or forgotten a source while the local model was running.
-        forgotten = await this.#forgotten(base.projectId);
+        forgotten = await this.#forgotten(target.projectId);
         if (input.assertAccess) await input.assertAccess();
-        if (access && !await this.#o.access?.target(scope, base.epoch, access.file)) return;
         if (findMatchingForgottenTerm(userText, forgotten) || findMatchingForgottenTerm(assistantText, forgotten)
           || findMatchingForgottenTerm(existing, forgotten)) return;
       }
@@ -351,7 +397,7 @@ export class LivingSummaryService {
         if (!u && !a) return;
         candidate = appendSummary(target.header, existing, u && a ? `${u} → ${a}` : a || u, this.#now());
       }
-      this.#write(target, candidate, forgotten);
+      await this.#write(target, candidate, forgotten, access);
     });
   }
 }

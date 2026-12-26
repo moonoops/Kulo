@@ -484,6 +484,7 @@ export interface DeferredMailboxLiveContext {
 export function selectPendingDeferredMailbox(
   doc: Readonly<WorkHandoffDurableState> | undefined, conversationId: number, currentProjectScope: string | null | undefined,
   redact: (t: string) => string, targetAgentId?: string, live?: DeferredMailboxLiveContext,
+  claim?: readonly DeferredMailboxConsumeToken[],
 ): { ids: string[]; tokens: DeferredMailboxConsumeToken[]; items: DeferredMailboxItem[]; block: string } {
   const list = doc?.deferredMailbox?.[String(conversationId)];
   if (!Array.isArray(list) || !list.length) return { ids: [], tokens: [], items: [], block: "" };
@@ -503,6 +504,7 @@ export function selectPendingDeferredMailbox(
     }
   }
   const matching = list.filter((item) => {
+    if (claim && !claim.some(t => t.id === item.id && t.revision === (item.revision ?? 1))) return false;
     if (Number(item.conversationId) !== Number(conversationId) || (expectedMappedTid !== undefined && item.topicId !== expectedMappedTid)) return false;
     if ((item.projectScope ?? null) !== expectedScope || item.targetAgentId !== effectiveTarget) return false;
     if (live?.continuityDoc && isOwnerWakeBackupFrozenInDocs(live.continuityDoc, live.state, doc, {

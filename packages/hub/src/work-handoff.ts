@@ -1,11 +1,9 @@
 import path from "node:path";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, defineExtension, GenerationTask, hook,
-  type ConversationId, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
+  type ConversationId, type EntryId, type EntryRecord, type Harness, type Tx,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { AssistantDoc } from "./assistant-state.js";
 import { projectScope } from "./chat-project-scope.js";
 import { getObservedConnectorEpoch } from "./connector-epochs.js";
@@ -20,7 +18,7 @@ import { relationshipForModel } from "./personality.js";
 import {
   admitProactiveDeliveryInTx, allocateProactiveGenerationInTx, bindProactiveRequestIdToGeneration,
   classifyProactiveTrack, enqueuePrivateAttachNextInTx, ensureProactiveDeliveryState,
-  findSafeTurnUserInsertionIndex, ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId,
+  ProactiveDeliveryDoc, proactiveDeliveryKey, resolveDeliveryObligationId,
   selectPendingAttachNext, settleProactiveDeliveryInTx, verifyRealPublicationOrReceiptInTx,
   type BackstageReviewOutcome, type HandoffDisposition, type PrivateAttachConsumeToken, type PrivateAttachNextItem,
   type ProactiveDeliveryRecord, type ProactiveDeliveryStatus, type ProactiveDeliveryTrack,
@@ -34,14 +32,13 @@ import {
 } from "./schedule-authority.js";
 import { resolveNaturalTurnWorkTransferPlan } from "./work-handoff-parse.js";
 import { KuloSettingsDoc, resolveEffectiveIdentityDir } from "./settings.js";
-import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
-import { isOrchestratorConversation, KuloStateDoc } from "./state.js";
+import { KuloStateDoc } from "./state.js";
 import {
   assertNotBackupRestoreFrozen, ensureWorkContinuityState, findLinkedCommitmentsInDoc, isCommitmentOwed,
   preserveCommitmentsOwedInDoc, resolveGoalInContinuityDoc, WorkContinuityDoc,
 } from "./work-continuity-doc.js";
 import {
-  confirmOwnerWakeDispatchedInTx, consumeDeferredMailbox, directMemberOfTopic, dispatchPendingOwnerWakeWithLease,
+  confirmOwnerWakeDispatchedInTx, directMemberOfTopic, dispatchPendingOwnerWakeWithLease,
   ensureWorkHandoffState, findTicketWorkGrant, isGoalWorkAuthorityLiveInDocs, isMaintenanceRecordDigested,
   isOwnerWakeBackupFrozenInDocs, isWorkGrantLiveInDocs, lookupGrantAlias,
   MAX_DEFERRED_MAILBOX_PER_CONV, MAX_MAINTENANCE_LOG, MAX_WAKE_RECEIPTS,
@@ -67,7 +64,8 @@ export async function tryApplyExplicitWorkTransferFromTurnInTx(
 
 export async function prepareMainBrainNaturalTurnInTx(
   tx: Tx,
-  opts: { cid: number; inputEntryIds: readonly number[]; projectScope: string | null; scoped: boolean; authorId: string; redact: (t: string) => string; harness?: Harness },
+  opts: { cid: number; inputEntryIds: readonly number[]; projectScope: string | null; scoped: boolean; authorId: string; redact: (t: string) => string; harness?: Harness;
+    revalidate?: boolean; claim?: { attach: PrivateAttachConsumeToken[]; mailbox: DeferredMailboxConsumeToken[] } },
 ): Promise<{ pendingAttach: { ids: string[]; tokens: PrivateAttachConsumeToken[]; block: string }; pendingMailbox: { tokens: DeferredMailboxConsumeToken[]; block: string } } | undefined> {
   if (!opts.inputEntryIds.length) return undefined;
   const entries: EntryRecord[] = [];
@@ -77,7 +75,7 @@ export async function prepareMainBrainNaturalTurnInTx(
     entries.push(e);
   }
   if (!isNaturalForegroundUserTurnEntries(entries)) return undefined;
-  if (entries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
+  if (!opts.revalidate && entries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
     await tryApplyExplicitWorkTransferFromTurnInTx(tx, opts.cid, entries);
   }
   const [state, assistantDoc, continuityDoc, handoffDoc, freshDelivery, settingsDoc, personalDoc] = await Promise.all([
@@ -89,9 +87,9 @@ export async function prepareMainBrainNaturalTurnInTx(
     ? selectPendingAttachNext(freshDelivery, opts.cid, opts.projectScope, opts.redact, state, settingsDoc?.model, {
         assistantDoc, personalityDoc: personalDoc, projectId: state.topics?.[mappedTid]?.projectId ?? null,
         ...(opts.harness ? { observedConnectorEpoch: (src) => getObservedConnectorEpoch(opts.harness, assistantDoc, src) } : {}),
-      })
+      }, opts.claim?.attach)
     : { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
-  const mbx = selectPendingDeferredMailbox(handoffDoc, opts.cid, opts.projectScope, opts.redact, opts.authorId, { state, assistantDoc, continuityDoc });
+  const mbx = selectPendingDeferredMailbox(handoffDoc, opts.cid, opts.projectScope, opts.redact, opts.authorId, { state, assistantDoc, continuityDoc }, opts.claim?.mailbox);
   return { pendingAttach, pendingMailbox: { tokens: mbx.tokens, block: mbx.block } };
 }
 
@@ -735,77 +733,4 @@ export async function executeWorkHandoff(harness: Harness, input: ExecuteWorkHan
     });
   }
   return res;
-}
-
-export function createWorkHandoffExtension(deps: { getHarness: () => Harness | undefined; redact: (t: string) => string }) {
-  const pendingByTask = new Map<TaskId, { cid: number; tokens: DeferredMailboxConsumeToken[] }>();
-  return defineExtension({
-    name: "kulo-work-handoff-mailbox",
-    hooks: [hook(GenerationTask, {
-      beforeRequest: async ({ messages }, api, ctx) => {
-        const harness = messages.length ? deps.getHarness() : undefined;
-        if (!harness) return undefined;
-        const cid = Number(api.conversationId);
-        const [state, settingsDoc] = await Promise.all([api.snapshot(KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx)]);
-        if (!isOrchestratorConversation(api.conversationId, state) || isActiveSettingsConversation(api.conversationId, settingsDoc)) return undefined;
-        const tid = state?.conversationToTopic?.[String(cid)] ?? "root", topic = state?.topics?.[tid];
-        if (topic && (topic.deletedAt || topic.archived || topic.assistant?.mainBrain)) return undefined;
-
-        const page = await api.entries({ order: "descending" }, 32, undefined, ctx);
-        const windowAsc = [...page.items].reverse();
-        const lastFinalAsstIdx = windowAsc.findLastIndex((e) => AssistantEntry.is(e) && isNonToolCallAssistantEntry(e));
-        const currentTurnEntries = windowAsc.slice(lastFinalAsstIdx + 1);
-        if (!isNaturalForegroundUserTurnEntries(currentTurnEntries)) return undefined;
-
-        if (currentTurnEntries.some((e) => Boolean(classifyExplicitWorkTransferText(extractUserEntryPlainText(e))))) {
-          try {
-            await harness.commit((tx) => tryApplyExplicitWorkTransferFromTurnInTx(tx, cid, currentTurnEntries, api.now()), ctx);
-          } catch (err) {
-            void harness.abortTask(api.taskId, BG).catch(() => {});
-            if (ctx.abortSignal && !ctx.abortSignal.aborted) {
-              await new Promise<void>((res) => {
-                const t = setTimeout(res, 250);
-                t.unref?.();
-                ctx.abortSignal!.addEventListener("abort", () => { clearTimeout(t); res(); }, { once: true });
-              });
-            }
-            throw err;
-          }
-        }
-        const [liveState, handoffDoc, asstDoc, continuityDoc, projDoc] = await Promise.all([
-          api.snapshot(KuloStateDoc, ctx), api.snapshot(WorkHandoffDoc, ctx),
-          api.snapshot(AssistantDoc, ctx), api.snapshot(WorkContinuityDoc, ctx), api.snapshot(KuloProjectsDoc, ctx),
-        ]);
-        const currentScope = topic?.projectId ? projectScope(topic, projDoc) : null;
-        const speakerId = (topic?.collaboration?.kind === "direct"
-          ? topic.collaboration.members[0]
-          : topic?.collaboration ? liveState?.workspaceReplies?.[String(cid)]?.author.id : "kulo") || "kulo";
-        const pending = selectPendingDeferredMailbox(handoffDoc, cid, currentScope, deps.redact, speakerId, {
-          state: liveState, assistantDoc: asstDoc, continuityDoc,
-        });
-        if (!pending.block) return undefined;
-
-        const insertAt = findSafeTurnUserInsertionIndex(messages);
-        if (insertAt === null) return undefined;
-        pendingByTask.set(api.taskId, { cid, tokens: pending.tokens });
-        if (pendingByTask.size > 128) {
-          const oldest = pendingByTask.keys().next().value;
-          if (oldest !== undefined) pendingByTask.delete(oldest);
-        }
-        const injected = { role: "user" as const, content: pending.block, timestamp: api.now() };
-        return { messages: [...messages.slice(0, insertAt), injected, ...messages.slice(insertAt)] };
-      },
-      afterRun: async (run, api, ctx) => {
-        const pending = pendingByTask.get(api.taskId);
-        pendingByTask.delete(api.taskId);
-        if (!pending || ctx.abortSignal?.aborted) return undefined;
-        const harness = deps.getHarness();
-        const committedAnswer = harness ? await api.entry(run.answer, ctx).catch(() => undefined) : undefined;
-        if (harness && committedAnswer) {
-          await consumeDeferredMailbox(harness, pending.cid, pending.tokens, ctx).catch(() => {});
-        }
-        return undefined;
-      },
-    })],
-  });
 }

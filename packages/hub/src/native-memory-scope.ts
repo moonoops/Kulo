@@ -3,21 +3,118 @@ import type { Context } from "@earendil-works/chord/context";
 import { AssistantEntry, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { transcriptPrivacyTurns } from "./builtin-memory-entries.js";
+import { KuloCapabilitiesDoc, type KuloCapabilitiesState } from "./capabilities.js";
 import { KuloUserEntry } from "./chat-submissions.js";
 import { asRecord } from "./core/validation.js";
 import { MainBrainStateDoc } from "./main-brain-state.js";
-import { PersonalityDoc } from "./personality-doc.js";
+import { AssistantDoc, type AssistantDurableState } from "./assistant-state.js";
+import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
+import { KuloSettingsDoc } from "./settings.js";
+import { KuloSkillsDoc } from "./skills.js";
+import { KuloStateDoc, type KuloDurableState } from "./state.js";
+import { PersonalityDoc, type PersonalityState } from "./personality-doc.js";
 import { BuiltinMemoryDoc, type BuiltinMemoryDocState } from "./summary-source-doc.js";
 
-// Scope only, never the actual terms. An idle flush or ordinary recall must not restart a session.
-function version(memory: Readonly<BuiltinMemoryDocState> | undefined, terms: readonly { normalized: string; addedAt: number }[] = []) {
-  const clear = memory?.clearTargetEpoch ?? 0, engine = memory?.engineEpoch ?? 1, summary = memory?.summaryRevision ?? 0;
-  const history = memory?.historyConsent?.revision ?? 0;
-  if (!memory?.unverifiedReplica && !clear && engine === 1 && !summary && !history && !terms.length && memory?.enabled !== false) return undefined;
-  return createHash("sha256").update(JSON.stringify([
-    clear, engine, summary, memory?.enabled !== false, terms.map(({ normalized, addedAt }) => [normalized, addedAt]),
-    ...(history ? [history] : []), ...(memory?.unverifiedReplica ? [memory.unverifiedReplica] : []),
-  ])).digest("hex");
+export const CONTEXT_AUTHORITY_CHANGED = "本轮上下文授权已变更，已停止请求。请重新发送。";
+const digest = (input: unknown) => createHash("sha256").update(JSON.stringify(input)).digest("hex");
+
+function memoryAuthority(memory?: Readonly<BuiltinMemoryDocState>, personality?: Readonly<PersonalityState>) {
+  const terms = personality?.forgottenTerms, scoped = personality?.forgottenPreferences;
+  const revoked = memory?.preferences?.revokedSources;
+  return {
+    clearTargetEpoch: memory?.clearTargetEpoch ?? 0, engineEpoch: memory?.engineEpoch ?? 1,
+    memoryEnabled: memory?.enabled !== false, unverifiedReplica: memory?.unverifiedReplica ?? "",
+    forgottenTermsRevision: terms?.length ? digest(terms.map(t => [t.normalized, t.addedAt])) : "",
+    scopedForgottenPreferencesRevision: scoped?.length || (revoked && Object.keys(revoked).length)
+      ? digest([scoped?.map(t => [t.projectId, t.normalized, t.addedAt]), revoked]) : "",
+    historyConsentGeneration: memory?.historyConsent?.generation ?? 0,
+    historyConsentRevision: memory?.historyConsent?.revision ?? 0,
+    historyDisabled: !!memory?.historyConsent?.disabled,
+    sourceRevocationRevision: memory?.sourceRevocationRevision ?? 0,
+  };
+}
+
+export interface ContextAuthorityStamp extends ReturnType<typeof memoryAuthority> {
+  projectGrantRevision: string;
+  membershipRevision: string;
+  workspaceReplayRevision: number;
+  connectorRevision: string;
+  computerGrantRevision: string;
+  skillRevocationRevision: number;
+  executionTrustModeRevision: number;
+}
+
+export const authorityEpoch = (stamp: ContextAuthorityStamp, nativeGrant?: string) => digest([stamp, nativeGrant]);
+
+function stamp(
+  cid: number, memory: Readonly<BuiltinMemoryDocState> | undefined, personality: Readonly<PersonalityState> | undefined,
+  state: Readonly<KuloDurableState> | undefined, projects: Readonly<KuloProjectsState> | undefined,
+  assistant: Readonly<AssistantDurableState> | undefined, capabilities: Readonly<KuloCapabilitiesState> | undefined,
+  skillRevocationRevision = 0, executionTrustModeRevision = 1,
+): ContextAuthorityStamp {
+  const topic = state?.topics?.[state.conversationToTopic?.[cid] ?? ""];
+  const ticket = state?.tickets?.[state.conversationToTicket?.[cid] ?? ""];
+  const scope = topic?.collaboration, parent = scope?.parentId ? state?.topics?.[scope.parentId]?.collaboration : undefined;
+  // A personal chat may have seen any project. A new directory starts at grant 1
+  // and can be appended. Rebind, withdrawal and restored grants invalidate it.
+  const changed = !ticket && (!scope || topic?.id === "root")
+    ? Object.values(projects?.projects ?? {}).filter(p => p.grantRevision !== 1 || p.deletedAt != null || p.requiresAuthorization
+      || p.dataPolicy || projects?.needsAuthorization[p.id] || projects?.bindings[p.id] || projects?.cleanup[p.deviceId + ":" + p.id])
+      .map(p => p.id).sort() : [];
+  const grants = [topic?.projectId ?? ticket?.projectId, ...(scope?.directories ?? []).map(g => g.projectId), ...changed].map(id => {
+    const project = id && projects?.projects[id];
+    return project ? [project.id, project.deviceId, project.directoryId, project.workspaceDir, project.grantRevision,
+      project.deletedAt, project.dataPolicy, !!project.requiresAuthorization, !!projects?.needsAuthorization[project.id],
+      !!projects?.bindings[project.id], !!projects?.cleanup[project.deviceId + ":" + project.id]] : id;
+  });
+  // Disabling a queued peer cancels its own turn, not the active speaker's grant.
+  const speaker = scope?.kind === "direct" ? scope.members[0] : state?.workspaceReplies?.[cid]?.author.id;
+  // The first effort edit upgrades a legacy private root to direct Kulo.
+  const members = topic?.id === "root" && (!scope || (scope.kind === "direct" && scope.members.length === 1
+    && speaker === "kulo")) ? ["kulo"] : [scope, parent].map(c => c && [
+    c.kind, c.parentId, c.enabled !== false, c.adminId,
+    c.members, speaker && state?.workspaceAgents?.[speaker]?.enabled === false,
+  ]);
+  const health = assistant?.appleHealth;
+  return {
+    ...memoryAuthority(memory, personality),
+    projectGrantRevision: digest([grants, scope?.directories, ticket?.grantRevision]),
+    membershipRevision: digest([topic?.id, topic?.deletedAt, members]),
+    workspaceReplayRevision: state?.workspaceMemory?.replayRevision?.[cid] ?? 0,
+    connectorRevision: digest([
+      assistant?.providerEpochs ?? {}, !!assistant?.enabled, assistant?.mutedApps ?? [], assistant?.lark,
+      !!assistant?.homeAssistant?.enabled, !!assistant?.spark?.enabled, !!health?.enabled, !!health?.aiAccessEnabled,
+      health?.aiAccessEnabled ? health.allowedCategories : null, assistant?.appleHealthExt?.sourceState === "owner_paused",
+    ]),
+    computerGrantRevision: digest([capabilities?.computerRevocationRevision ?? 0,
+      capabilities?.computerUse?.browserEnabled !== false, capabilities?.computerUse?.desktopEnabled !== false]),
+    skillRevocationRevision, executionTrustModeRevision,
+  };
+}
+
+export async function contextAuthorityStamp(source: Pick<Harness, "snapshot">, ctx: Context, conversationId: number) {
+  const [memory, personality, state, projects, assistant, capabilities, skills, settings] = await Promise.all([
+    source.snapshot(BuiltinMemoryDoc, ctx), source.snapshot(PersonalityDoc, ctx), source.snapshot(KuloStateDoc, ctx),
+    source.snapshot(KuloProjectsDoc, ctx), source.snapshot(AssistantDoc, ctx), source.snapshot(KuloCapabilitiesDoc, ctx),
+    source.snapshot(KuloSkillsDoc, ctx), source.snapshot(KuloSettingsDoc, ctx),
+  ]);
+  return stamp(conversationId, memory, personality, state, projects, assistant, capabilities, skills?.revocationRevision, settings?.executionTrustModeRevision);
+}
+
+export async function contextAuthorityStampInTx(tx: Pick<Tx, "doc">, conversationId: number) {
+  const [memory, personality, state, projects, assistant, capabilities, skills, settings] = await Promise.all([
+    tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc), tx.doc(KuloStateDoc), tx.doc(KuloProjectsDoc),
+    tx.doc(AssistantDoc), tx.doc(KuloCapabilitiesDoc), tx.doc(KuloSkillsDoc), tx.doc(KuloSettingsDoc),
+  ]);
+  return stamp(conversationId, memory, personality, state, projects, assistant, capabilities, skills.revocationRevision, settings.executionTrustModeRevision);
+}
+
+// Unstamped history is valid only before any revocation. Keep this global scope
+// separate from the per-recipient grant and the query's selected content.
+const initialScope = digest(memoryAuthority());
+function version(memory?: Readonly<BuiltinMemoryDocState>, personality?: Readonly<PersonalityState>) {
+  const value = digest(memoryAuthority(memory, personality));
+  return value === initialScope ? undefined : value;
 }
 
 /** Drop every resumable recipient. A reference from a different topic may
@@ -39,25 +136,25 @@ export async function quarantineReplicaMemory(tx: Pick<Tx, "doc">, marker: boole
 
 export async function nativeMemoryScope(source: Pick<Harness, "snapshot">, ctx: Context) {
   const [mem, personality] = await Promise.all([source.snapshot(BuiltinMemoryDoc, ctx), source.snapshot(PersonalityDoc, ctx)]);
-  return version(mem, personality?.forgottenTerms);
+  return version(mem, personality);
 }
 
 export async function nativeMemoryScopeInTx(tx: Pick<Tx, "doc">) {
   const [mem, personality] = await Promise.all([tx.doc(BuiltinMemoryDoc), tx.doc(PersonalityDoc)]);
-  return version(mem, personality.forgottenTerms);
+  return version(mem, personality);
 }
 
 export async function apiAdmissionScope(tx: Pick<Tx, "doc">) {
   const memory = await tx.doc(BuiltinMemoryDoc);
   if (!memory.enabled || memory.unverifiedReplica) return;
-  return version(memory, (await tx.doc(PersonalityDoc)).forgottenTerms);
+  return version(memory, await tx.doc(PersonalityDoc));
 }
 
 /** Stamps formal publications with the current memory scope epoch unless replica quarantine is active. */
 export async function publicationMemoryScopeInTx(tx: Pick<Tx, "doc">) {
   const memory = await tx.doc(BuiltinMemoryDoc);
   if (memory.unverifiedReplica) return undefined;
-  return version(memory, (await tx.doc(PersonalityDoc)).forgottenTerms);
+  return version(memory, await tx.doc(PersonalityDoc));
 }
 
 function isVerifiedScopedPublication(entry: EntryRecord, key: string, project: string | null): boolean {

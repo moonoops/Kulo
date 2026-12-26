@@ -82,7 +82,7 @@ const BINDING_KEYS = [
 ] as const;
 export async function saveMainBrainBinding(
   harness: D.Harness, cid: number, prev: P.MainBrainSessionBinding | undefined, next: P.MainBrainSessionBinding, detached = false,
-  turn?: SpecialistTurnScope,
+  turn?: SpecialistTurnScope, assertAuthority?: (tx: D.Tx) => Promise<void>,
 ) {
   if (prev && prev.sessionId && BINDING_KEYS.every((k) => prev[k] === next[k])
     && JSON.stringify(prev.consumedPublicationRefs ?? null) === JSON.stringify(next.consumedPublicationRefs ?? null)
@@ -90,6 +90,7 @@ export async function saveMainBrainBinding(
     && JSON.stringify(prev.instructionState ?? null) === JSON.stringify(next.instructionState ?? null)) return;
   await harness.commit(async (tx) => {
     if (turn) await assertSpecialistTurn(tx, turn);
+    await assertAuthority?.(tx);
     const doc = await tx.doc(MainBrainStateDoc);
     doc.sessions ??= {};
     if (next.assistant) (doc.byAssistant ??= {})[bindingKey(cid, next.assistant)] = next;

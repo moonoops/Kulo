@@ -221,10 +221,10 @@ describe("workspace memory", () => {
       }, 6500);
       return runs[index]!;
     };
-    expect((await native(coder.topicId, rule)).mainBrain?.staticPrompt).toContain("Committed for this user message");
+    expect((await native(coder.topicId, rule)).mainBrain?.sessionSeed).toContain("Committed for this user message");
     await native(coder.topicId, "请记住，我的画室代号是木星灯塔。");
     const shared = await native(group.id, "@Coder " + question);
-    expect(shared.mainBrain?.staticPrompt).toContain("进首页那一下不算");
+    expect(shared.mainBrain?.sessionSeed).toContain("进首页那一下不算");
     expect(JSON.stringify(shared)).not.toMatch(/私聊手填|木星灯塔/);
     await hub.collaboration.saveAgent({ ...await current(), assistant: api });
     expect(await say(group.id, "@Coder " + question)).toContain("进首页那一下不算");

@@ -166,7 +166,9 @@ export function estimateMainBrainSkillIndexChars(
 }
 const MAX_SEED_DEVICES = 8;
 const MAX_SEED_PROJECTS = 8;
-const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set(["relationship.md", "proactive-preferences.md"]);
+const DYNAMIC_PERSONAL_IDENTITY_FILES = new Set([
+  "relationship.md", "proactive-preferences.md", "USER.md", "Work habits", "Private notes", "Member memory receipt",
+]);
 
 function formatSeedLivingSummarySection(
   rawSummary: string | undefined,

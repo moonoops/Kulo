@@ -635,19 +635,8 @@ describe("0.2.0 Upgrade Migration, Real Loopback Multi-Agent E2E & Built CLI / L
       timeoutMs: 12_000,
       diagnose: async () => ({ topic: await hub.getTopicView("root"), wsMessages: wsClient.messages.slice(-4), envLogs: envLogs.slice(-15) }),
     });
-    await waitFor(
-      () => fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8").includes("AlphaMilestoneWAL"),
-      10_000,
-    ).catch(() => {});
-    const summaryDisk = await waitFor(async () => {
-      try {
-        const txt = fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8");
-        return txt.includes("AlphaMilestoneWAL") ? txt : false;
-      } catch {
-        return false;
-      }
-    }, 10_000);
-    expect(summaryDisk).toContain("AlphaMilestoneWAL");
+    await waitFor(async () => (await hub._rt.capAssembly!.livingSummary.readGlobal()).includes("AlphaMilestoneWAL"), 10_000);
+    expect(fs.existsSync(j(stateDir, "living-summary-v2"))).toBe(false);
 
     wsClient.send({
       type: "chat.send",

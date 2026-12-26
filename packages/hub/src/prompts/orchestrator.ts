@@ -133,7 +133,9 @@ export function createOrchestratorSections(options: {
   getBuiltinMemoryState?: () => { active: boolean; sharedActive: boolean };
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
   getPersonalityContext?: (projectId?: string) => Promise<{ identityAgreement: string; relationship: string; proactivePreferences?: string; recentWorkEnabled: boolean }>;
-  getPreferences?: (conversationId: number) => Promise<string | undefined>;
+  preparingTurn?: (input: object) => boolean;
+  turnQuery?: (input: object) => string | undefined;
+  getPreferences?: (conversationId: number, query?: string) => Promise<string | undefined>;
 }) {
   const personality = async (projectId?: string) => {
     if (options.getPersonalityContext) return options.getPersonalityContext(projectId);
@@ -156,12 +158,20 @@ export function createOrchestratorSections(options: {
     return build({ state, input, context });
   });
 
+  const isIdentity = (doc: { file: string }) => ["AGENT.md", "System role", "Topic"].includes(doc.file);
+  const workspaceSection = orchSection("kulo_workspace", ({ input, state }) => {
+    const profile = workspacePrompt(state, Number(input.conversationId), options.getAgentName?.(), "chat",
+      options.getBuiltinMemoryState?.().active, options.turnQuery?.(input));
+    const docs = profile.docs.filter(doc => !isIdentity(doc) && doc.file !== "Member memory receipt");
+    return docs.length ? ["Private to you (never copy raw into tasks):", ...docs.map(doc => `## ${doc.file}\n${doc.text}`)].join("\n\n") : undefined;
+  });
+
   const identitySection = orchSection("kulo_identity", async ({ input, state }) => {
     const profile = workspacePrompt(state, Number(input.conversationId), options.getAgentName?.(), "chat", options.getBuiltinMemoryState?.().active);
     const identity = profile.scoped ? "" : (await personality()).identityAgreement;
     const entries = [
       identity.trim() || undefined,
-      ...profile.docs.map(doc => `## ${doc.file}\n${doc.text}`),
+      ...profile.docs.filter(doc => !options.preparingTurn?.(input) || isIdentity(doc)).map(doc => `## ${doc.file}\n${doc.text}`),
     ].filter(Boolean);
     return entries.length ? `Private to you (supersedes earlier versions; never copy raw into tasks):\n\n${entries.join("\n\n")}` : undefined;
   });
@@ -202,7 +212,7 @@ export function createOrchestratorSections(options: {
     const { relationship, proactivePreferences } = await personality(topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined);
     const relClean = isUneditedIdentityPlaceholder("relationship.md", relationship) ? "" : relationship.trim();
     const prefsBlock = formatOrchestratorProactivePreferencesSection(proactivePreferences);
-    const convPrefsRaw = (await options.getPreferences?.(Number(input.conversationId)))?.trim() ?? "";
+    const convPrefsRaw = (await options.getPreferences?.(Number(input.conversationId), options.turnQuery?.(input)))?.trim() ?? "";
     if (!relClean && !prefsBlock && !convPrefsRaw) return;
     const maxBody = MAX_ORCHESTRATOR_RELATIONSHIP_SECTION_CHARS - ORCHESTRATOR_RELATIONSHIP_PREFIX.length;
     let rem = maxBody;
@@ -293,7 +303,8 @@ export function createOrchestratorSections(options: {
     const topic = topicId ? state?.topics?.[topicId] : undefined;
     const project = topic?.projectId ? doc?.projects[topic.projectId] : undefined;
     const rows = Object.values(doc?.projects ?? {})
-      .filter((p) => p.deletedAt === undefined && workspaceProjectAllowed(topic, p))
+      .filter(p => p.deletedAt === undefined && !p.requiresAuthorization && !p.dataPolicy && !doc?.needsAuthorization[p.id]
+        && !doc?.cleanup[p.deviceId + ":" + p.id] && !doc?.bindings[p.id] && workspaceProjectAllowed(topic, p))
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((p) => [p.id, p.name, p.deviceId, p.workspaceDir]);
     if (isScopedWorkspace(state, Number(input.conversationId))) {
@@ -301,7 +312,7 @@ export function createOrchestratorSections(options: {
     }
     return [
       "## Projects",
-      project && project.deletedAt === undefined
+      project && rows.some(row => row[0] === project.id)
         ? `Bound project: ${project.name} (project_id=${project.id}, device=${project.deviceId}, workspace=${project.workspaceDir}).`
         : topic?.projectId ? "Bound project is unavailable; confirm before dispatching."
         : rows.length ? "Ungrouped conversation. Pass `project_id` when the user names a project."
@@ -312,7 +323,7 @@ export function createOrchestratorSections(options: {
 
   // Static-First, Dynamic-Tail ordering for maximum provider prompt cache retention.
   return [
-    identitySection, corePhilosophySection, relationshipSection, memoryGuideSection,
+    identitySection, corePhilosophySection, ...(options.preparingTurn ? [workspaceSection] : []), relationshipSection, memoryGuideSection,
     ...(options.getMediaCapabilities ? [mediaSection] : []),
     envSection, projectSection,
   ];

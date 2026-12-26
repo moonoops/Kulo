@@ -87,7 +87,11 @@ describe("Local voice briefs and consent", () => {
     const prompt: string[] = [];
     await f.close();
     const reopened = await createHubFixture({ config: { stateDir: f.stateDir, identityDir: f.identityDir },
-      orchestrator: ctx => { prompt.push(extractSystemText(ctx)); return "ok"; } });
+      orchestrator: ctx => {
+        expect(extractSystemText(ctx)).not.toContain(note);
+        prompt.push(JSON.stringify(ctx.messages.filter(m => m.role === "user")));
+        return "ok";
+      } });
     const r = await access(reopened);
     expect((await r.context()).instructions).toContain(note);
     await sendAndWait(reopened.hub, "钥匙在哪里？");

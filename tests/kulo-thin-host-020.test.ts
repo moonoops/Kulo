@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,6 +39,7 @@ import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { callMcpJsonRpc, createFakeAcpPipe } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createEnvWsHost } from "./helpers/net-ws-harness.js";
+import { registerDataKey } from "../packages/hub/src/core/protected-sqlite.js";
 import { makeExecutable, registerCleanup, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
 const j = path.join;
@@ -289,6 +290,7 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
 
   it("5. LivingSummaryService: enforces <=2KB UTF-8 cap, redacts/excludes health markers across global & project, compacts deterministically", async () => {
     const stateDir = useTempDir("kulo-lsum-");
+    registerCleanup(registerDataKey(stateDir, randomBytes(32)));
     let nowMs = Date.UTC(2026, 11, 1, 10, 0, 0);
     const svc = new LivingSummaryService({ stateDir, now: () => (nowMs += 1000), getForgottenTerms: async () => [{ term: "ProjectApollo" } as never] });
 
@@ -309,11 +311,10 @@ describe("Kulo 0.2.0 Thin Host invariants", () => {
     }
     const globalText = await svc.readGlobal();
     const projectText = await svc.readProject("alpha");
-    const globalDisk = fs.readFileSync(j(stateDir, "living-summary-v2", "global.md"), "utf8");
-    const projectFile = `${createHash("sha256").update("alpha").digest("hex")}.md`;
-    const projectDisk = fs.readFileSync(j(stateDir, "living-summary-v2", "projects", projectFile), "utf8");
-
-    for (const txt of [globalDisk, projectDisk, globalText, projectText]) {
+    expect(fs.existsSync(j(stateDir, "living-summary-v2"))).toBe(false);
+    const disk = fs.readFileSync(j(stateDir, "memory.sqlite"));
+    for (const marker of ["SQLite format 3", "Personal preference", "第24轮"]) expect(disk.includes(marker)).toBe(false);
+    for (const txt of [globalText, projectText]) {
       expect(Buffer.byteLength(txt, "utf8")).toBeLessThanOrEqual(2048);
       expect(txt).not.toContain("ProjectApollo");
       expect(txt).not.toContain("sk-ant-api03");

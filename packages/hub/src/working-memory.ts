@@ -304,7 +304,8 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
   ].join("\n");
   let count = 0;
   for (const { r, direct, hint } of cands) {
-    const tag = r.evidenceLevel === "assistant_proposal" ? "[提议/待确认] " : r.evidenceLevel === "external_reference" ? "[外部资料] " : "";
+    const tag = r.evidenceLevel === "assistant_proposal" ? "[提议/待确认] "
+      : r.evidenceLevel !== "external_reference" ? "" : r.provenance.sourceRole === "user" ? "[用户陈述] " : "[外部资料] ";
     const ptr = direct && r.provenance.entryId ? `${r.date} · conv#${r.provenance.conversationId}/entry#${r.provenance.entryId}`
       : r.provenance.ticketId ? `${r.date} · ${r.provenance.ticketId}` : hint ? `${r.date} · ${hint}` : r.date;
     const g = r.category === "commitment" ? "commitments" : r.category === "event" ? "events" : "decisions";

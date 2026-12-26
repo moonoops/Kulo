@@ -155,6 +155,7 @@ describe("CoordinatorEventEntry isolation", () => {
     const sub = await hub.harness.commit((tx) => submitAuto(tx, root, draft), ctx);
     expect(sub).toBeDefined();
     await (await hub.harness.submission(sub!, ctx))!.wait(ctx);
+    await root.waitForIdle(ctx);
 
     await hub.harness.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);

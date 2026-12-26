@@ -29,12 +29,13 @@ async function fixture() {
   });
   const memory = hub.memoryRuntime.builtinMemory;
   const topic = await hub.createTopic("演出");
-  const send = async (text: string, reply: string) => {
+  const send = async (text: string, reply: string, revoked = false) => {
     answer = reply;
     sent = "";
-    await sendAndWait(hub, text, { topicId: topic.id });
+    const result = await sendAndWait(hub, text, { topicId: topic.id });
     await waitFor(async () => !(await hub.getTopicView(topic.id)).live.busy);
-    expect((await hub.getTopicView(topic.id)).messages.at(-1)?.text).toBe(reply);
+    expect(result.status).toBe(revoked ? "unanswered" : "done");
+    expect((await hub.getTopicView(topic.id)).messages.at(-1)?.text).toBe(revoked ? text : reply);
     expect(sent.length).toBeGreaterThan(0);
     return sent;
   };
@@ -74,7 +75,7 @@ it("does not stamp a late API tool round or its final answer with a newer scope"
   const ready = new Promise<void>(resolve => { started = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
   f.pauseNext(async () => { started(); await gate; });
-  const pending = f.send("请查白河传的状态", "帷幕降下");
+  const pending = f.send("请查白河传的状态", "帷幕降下", true);
   await ready;
   try { await f.clear(); } finally { release(); }
   await pending;

@@ -45,7 +45,7 @@ import { assistantFingerprint } from "./topic-assistant.js";
 import { recordAssistantReview } from "./scheduler-relay.js";
 import { settleConversationTicketDeliveries } from "./workspace-workflow.js";
 import { MainBrainStateDoc, saveMainBrainBinding, forgetMainBrainSession, writeDetachedAnswer } from "./main-brain-state.js";
-import { memoryScopedHistory, nativeMemoryScope, nativeMemoryScopeInTx } from "./native-memory-scope.js";
+import { authorityEpoch, contextAuthorityStamp, contextAuthorityStampInTx, memoryScopedHistory } from "./native-memory-scope.js";
 import { assertQueuedProject, assertRelayAccess, entryProjectScope, ExpiredRelayError, isTicketWake, relayIsCurrent, ticketDependencies, unverifiedLegacyRelay, visibleTurnEntries } from "./main-brain-relay.js";
 import { formatMainBrainUserPrompt, usesOutOfBandStaticSoulChannel } from "./prompts/main-brain-acp.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "./state.js";
@@ -56,6 +56,9 @@ export { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-bra
 const assertOngoing = (tx: D.Tx, cid: number, requestId?: string) =>
   assertOngoingWakeCurrent(tx, cid, requestId).catch(() => { throw new ExpiredRelayError(); });
 const memoryChanged = () => new MainBrainScopeError("记忆权限已变更，请重新发送。");
+async function assertTurnAuthority(tx: D.Tx, turn: ActiveTurn) {
+  if (authorityEpoch(await contextAuthorityStampInTx(tx, turn.conversationId), turn.nativeGrant) !== turn.authorityEpoch) throw memoryChanged();
+}
 const isAutoTurnItem = (q: Pick<QueuedTurn, "relayRequestId" | "requestId" | "promptText">): boolean =>
   Boolean(q.relayRequestId || q.requestId?.startsWith("kulo:") || q.promptText.trimStart().startsWith('{"type":"kulo.ui.action"'));
 export { MainBrainStateDoc };
@@ -318,7 +321,8 @@ export class MainBrainAcpRunner {
       consumedPublicationThroughEntryId: active?.detached ? prev?.consumedPublicationThroughEntryId : pubWatermarks?.consumedPublicationThroughEntryId,
       toolSurfaceVersion: P.MAIN_BRAIN_TOOL_SURFACE_VERSION, posture, instructionState, projectScope, memoryScope,
     });
-    await saveMainBrainBinding(this.#d.harness, cid, prev, next, active?.detached, active);
+    if (!active) throw memoryChanged();
+    await saveMainBrainBinding(this.#d.harness, cid, prev, next, active.detached, active, tx => assertTurnAuthority(tx, active));
   }
   async #handleFailure(item: QueuedTurn, error: unknown, settings: MainBrainSettingsSlice, failedClientId?: string, clientKind?: P.ExternalAgentKind) {
     const fb = await DS.generateMainBrainFallback({
@@ -345,13 +349,13 @@ export class MainBrainAcpRunner {
     const conv = trimmed ? await this.#conv(cid) : undefined;
     if (!conv) return;
     const data = compact({
-      projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, privateHealth: a.privateHealth || undefined,
+      projectScope: a.projectScope ?? null, memoryScope: a.memoryScope, authorityEpoch: a.authorityEpoch, privateHealth: a.privateHealth || undefined,
       detachedReview: a.detached || undefined, relayRequestIds: a.relayIds.size ? [...a.relayIds] : undefined,
       wakeRequestId: a.relayRequestId,
     });
     const admittedSubId = await this.#d.harness.commit(async (tx) => {
       await assertSpecialistTurn(tx, a);
-      if (await nativeMemoryScopeInTx(tx) !== a.memoryScope) throw memoryChanged();
+      await assertTurnAuthority(tx, a);
       await assertRelayAccess(tx, cid, a.relayIds, true);
       await assertOngoing(tx, cid, a.relayRequestId);
       if (a.relayRequestId && suffix === a.turnId && isTicketWake(a.relayRequestId)) {
@@ -417,10 +421,12 @@ export class MainBrainAcpRunner {
       const scope = await readMainBrainScope(this.#d, tid, cid);
       const { topicMeta, projects, project, projectScope } = scope;
       a.projectScope = projectScope;
-      a.memoryScope = await nativeMemoryScope(harness, BG);
+      a.memoryScope = route.memoryScope;
+      a.nativeGrant = scope.grant;
+      a.authorityEpoch = authorityEpoch(route.authority, scope.grant);
       const carried = item.carriedScope;
       if (carried) {
-        if (carried.memory !== a.memoryScope || carried.project !== projectScope) throw memoryChanged();
+        if (carried.authorityEpoch !== a.authorityEpoch || carried.memory !== a.memoryScope || carried.project !== projectScope) throw memoryChanged();
         for (const id of carried.relayIds) a.relayIds.add(id);
         if (a.relayIds.size) await harness.commit((tx) => assertRelayAccess(tx, cid, a.relayIds), BG);
       }
@@ -453,7 +459,7 @@ export class MainBrainAcpRunner {
         assertPinnedChatClient(route.pinned ? { model: { mainBrain: chosen }, externalClients: cfg.externalClients } : cfg, chosen, client);
         await assertMainBrainScopeCurrent(this.#d, tid, cid, scope, isFederated, () => envMgr.getEnvDescriptor(client.envId), envMgr.localEnvId);
         await assertSpecialistTurn(harness, a);
-        if (await nativeMemoryScope(harness, BG) !== a.memoryScope) throw memoryChanged();
+        if (authorityEpoch(await contextAuthorityStamp(harness, BG, cid), scope.grant) !== a.authorityEpoch) throw memoryChanged();
         if (a.relayIds.size || wakeId?.startsWith("kulo:main-checkin:")) await harness.commit(async tx => {
           await assertRelayAccess(tx, cid, a.relayIds, finishing);
           await assertOngoing(tx, cid, wakeId);
@@ -470,13 +476,14 @@ export class MainBrainAcpRunner {
       const safeSkillBundles = profile.scoped ? [] : await mainSkillBundles(this.#d, settings, client.kind);
       const trust = `${settings.executor?.executionTrustMode ?? ""}:${settings.executionTrustModeRevision ?? 0}`;
       a.fingerprint = assistantFingerprint(client, mb, enabledMcpTools, safeSkillBundles, profile.binding ? trust + profile.binding : trust);
-      const samePosture = (prev?.posture ?? P.mainBrainPostureForKind(client.kind)) === posture;
+      const runtimeBinding = DS.shortPromptHash(JSON.stringify([a.fingerprint, posture, P.MAIN_BRAIN_TOOL_SURFACE_VERSION]));
       const convWatermarkMatches = !route.watermarks
         || (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope);
       const sameClient = !item.forceNewSession && convWatermarkMatches && Boolean(
         prev && prev.sessionId && prev.clientId === client.id && prev.envId === client.envId
         && prev.fingerprint === a.fingerprint && (prev.toolSurfaceVersion ?? 1) === P.MAIN_BRAIN_TOOL_SURFACE_VERSION
-        && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && samePosture,
+        && prev.projectScope === projectScope && prev.memoryScope === a.memoryScope && prev.posture === posture
+        && prev.instructionState?.authorityEpoch === a.authorityEpoch && prev.instructionState?.runtimeBinding === runtimeBinding,
       );
       const wmSource = !a.detached && route.watermarks
         ? (route.watermarks.projectScope === projectScope && route.watermarks.memoryScope === a.memoryScope ? route.watermarks : undefined)
@@ -543,7 +550,7 @@ export class MainBrainAcpRunner {
           unscannedForegroundMinId,
           unscannedPublicationMinId,
           handover: profile.scoped || route.revision !== (prev?.assistantRevision ?? 0) || (!sameClient && !!prev?.assistant),
-          orderedEntries: await visibleTurnEntries(harness, cid, pageEntries, projectScope), excludeEntryIds: new Set(a.inputEntryIds),
+          orderedEntries: await visibleTurnEntries(harness, cid, pageEntries, projectScope, a.authorityEpoch), excludeEntryIds: new Set(a.inputEntryIds),
           onReplay: (e) => { for (const id of ticketDependencies(e)) a.relayIds.add(id); },
           queuedInputEntryIds: queuedIds, resetSession: !sameClient, envs, uploads: this.#d.uploads, redact: this.#redact, projectScope: projectScope ?? null,
         });
@@ -622,13 +629,14 @@ export class MainBrainAcpRunner {
       const pendingAttach = turnNatural?.pendingAttach ?? { ids: [] as string[], tokens: [] as PrivateAttachConsumeToken[], block: "" };
       const pendingMailbox = turnNatural?.pendingMailbox ?? { tokens: [] as DeferredMailboxConsumeToken[], block: "" };
       const reanchor = DS.shouldReanchorMainBrainInstructions(prev?.instructionState, sameClient, Boolean(prevSessionId));
-      const livingSummary = !profile.scoped && !a.detached && reanchor && getLivingSummaryFn
-        ? await getLivingSummaryFn(topicMeta?.projectId, query).catch(() => undefined)
+      const readSummary = reanchor || client.kind === "antigravity" || client.kind === "pi";
+      const livingSummary = !profile.scoped && !a.detached && readSummary && getLivingSummaryFn
+        ? await getLivingSummaryFn(topicMeta?.projectId, query)
         : undefined;
       if (stopped()) return;
       const preferences = prefs?.trim() ? this.#redact(prefs.trim()) : undefined;
       const preferencesHash = preferences ? DS.shortPromptHash(preferences) : undefined;
-      const cleanLivingSummary = [preferences, livingSummary?.trim() && this.#redact(livingSummary.trim())].filter(Boolean).join("\n") || undefined;
+      const cleanLivingSummary = livingSummary?.trim() ? this.#redact(livingSummary.trim()) : undefined;
       const globalDocs = profile.scoped ? [] : await this.#d.getIdentityDocuments?.(topicMeta?.projectId);
       const identityDocuments = [...(globalDocs ?? []), ...profile.docs];
       if (stopped()) return;
@@ -641,8 +649,8 @@ export class MainBrainAcpRunner {
         projects, workspaceMemberId: profile.author?.id, scoped: profile.scoped,
         topicProjectId: topicMeta?.projectId, topicTargetDeviceId: topicMeta?.targetDeviceId, redact: this.#redact,
       };
-      const { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta } = DS.planMainBrainTurnInstructions({
-        promptCtx, reanchor, prev: prev?.instructionState, preferences, preferencesHash, livingSummary: cleanLivingSummary,
+      const { staticPrompt, staticHash, bindingHash, identityHash, sessionSeed, contextDelta, livingSummaryHash } = DS.planMainBrainTurnInstructions({
+        promptCtx, reanchor, prev: sameClient ? prev?.instructionState : undefined, preferences, preferencesHash, livingSummary: cleanLivingSummary,
         separateStaticChannel: usesOutOfBandStaticSoulChannel(client.kind, posture),
         extraInlineChars: DS.estimateMainBrainSkillIndexChars(safeSkillBundles, enabledMcpTools),
       });
@@ -772,6 +780,7 @@ export class MainBrainAcpRunner {
       };
       const nextInstrState = (crSnap?: P.ExternalAgentRun) => DS.advanceMainBrainInstructionState({
         prev: prev?.instructionState, sameClient, reanchored: reanchor, staticHash, bindingHash, identityHash, preferencesHash,
+        livingSummaryHash, runtimeBinding, authorityEpoch: a.authorityEpoch,
         compacted: Boolean(crSnap?.compacted || run.compacted),
         usedTokens: (crSnap?.contextUsage ?? run.contextUsage)?.usedTokens,
         conversationId: cid,
@@ -806,7 +815,7 @@ export class MainBrainAcpRunner {
         const [first, ...rest] = a.deferredSteers.splice(0);
         const q = this.#queue(cid, [compact({
           ...first!, carriedText: combined, carriedUsage: usage, carriedInputEntryIds: [...a.inputEntryIds],
-          carriedScope: { memory: a.memoryScope, project: a.projectScope, relayIds: [...a.relayIds] },
+          carriedScope: { authorityEpoch: a.authorityEpoch, memory: a.memoryScope, project: a.projectScope, relayIds: [...a.relayIds] },
           carriedPrivateHealth: a.privateHealth, carriedDoneResolvers: [...a.doneResolvers], coalescedItems: rest.length ? rest : undefined,
         })], true);
         handedOff = true;

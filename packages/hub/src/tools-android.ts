@@ -1,3 +1,4 @@
+import { signedEnd } from "./turn-context.js";
 import { createHash } from "node:crypto";
 import { defineExtension, defineTool, GenerationTask, hook, type JsonObject, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
@@ -82,7 +83,8 @@ function foldScreen(t: Record<string, unknown>) {
 export function foldAndroidScreenMessages(msgs: readonly Message[]): readonly Message[] | undefined {
   const idxs = msgs.flatMap((m, i) => ((m as { role?: string; toolName?: string }).role === "toolResult" && SCREEN_TOOLS.has((m as { toolName?: string }).toolName ?? "") ? [i] : []));
   if (idxs.length <= 2) return undefined;
-  const foldSet = new Set(idxs.slice(0, -2));
+  const protectedThrough = signedEnd(msgs);
+  const foldSet = new Set(idxs.slice(0, -2).filter(i => i > protectedThrough));
   let any = false;
   const next = msgs.map((msg, i) => {
     const raw = msg as unknown as Record<string, unknown>;
