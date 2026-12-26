@@ -1,10 +1,11 @@
 /** Typed REST + Multi-Topic WebSocket client for KuloHub. */
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type * as P from "@kulo/protocol";
+import { advanceThreadProjection, emptyThreadProjection, threadPageItems } from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { checkQueuedProjectBinding, queuedProjectBinding, type ChatRoutes } from "./features/chat/project-delivery";
 import {
-  createIndexedDbOutboxStorage, deliveryIntentKey, isReliableEnvelope, mergeChatHistory,
+  bindSendAliases, outboxSubmissions, createIndexedDbOutboxStorage, deliveryIntentKey, isReliableEnvelope, mergeChatHistory,
   ReliableOutbox, sendWithAcknowledgement, withReliableId,
   type PendingWsAcknowledgement, type ReliableOutboxMetadata, type ReliableOutboxRecord,
 } from "./features/chat/reliable-outbox";
@@ -15,7 +16,7 @@ import {
   ensureMediaSession, getAuthTokenFromUrl, KuloApiError, kuloRest,
   providerCatalog, type ChatHistoryPage,
 } from "./kulo-api-rest";
-import { dispatchHubWsMessage, type IncomingHubMsg, type SockState } from "./kulo-api-ws";
+import { dispatchHubWsMessage, installThreadDecision, type IncomingHubMsg, type SockState } from "./kulo-api-ws";
 
 export {
   apiRequest, ensureMediaSession, getAuthTokenFromUrl, KuloApiError, kuloRest, providerCatalog,
@@ -90,6 +91,7 @@ export type PatchHubState = (u: Partial<HubState> | ((prev: HubState) => HubStat
 
 const createRuntime = (topic: string) => ({
   ws: null as WebSocket | null, ready: null as WebSocket | null, topic,
+  thread: undefined as P.ThreadProjection | undefined,
   conv: undefined as number | undefined, rootConv: undefined as number | undefined,
   selVer: 0, changing: false, seenIds: new Set<number>(),
   pendingLive: null as { frameId: number; topicId: string; live: P.LiveStreamState } | null,
@@ -182,7 +184,13 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
       if (r.outbox !== next) return;
       const recs = next.getSnapshot();
       const failed = recs.find((x) => x.state === "failed" && x.errorCode !== "root_conversation_rotated" && x.envelope.type !== "chat.send" && (x.envelope.type !== "ticket.steer" || x.metadata?.draftKey?.startsWith("answer:")));
-      patch({ outboxRecords: recs, outboxReady: next.getError() === undefined, ...(failed?.error ? { globalError: failed.error } : {}) });
+      const aliases = outboxSubmissions(recs).filter(p => p.topicId === r.topic &&
+        (p.conversationId === undefined || p.conversationId === r.conv));
+      patch(s => ({
+        ...s, outboxRecords: recs, outboxReady: next.getError() === undefined,
+        recentMessages: aliases.length ? bindSendAliases(s.recentMessages, [], aliases) : s.recentMessages,
+        ...(failed?.error ? { globalError: failed.error } : {}),
+      }));
     };
     r.outboxUnsub = next.subscribe(publish);
     void next.ready.then(() => void (r.outbox === next && publish()))
@@ -283,6 +291,9 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
     if (topicId === r.topic && !r.changing) return;
     cancelLive();
     Object.assign(r, { topic: topicId, conv: undefined, selVer: r.selVer + 1, changing: true, seenIds: new Set<number>() });
+    if (r.thread) r.thread = {
+      ...emptyThreadProjection({ ...r.thread.scope, topicId, conversationId: 0 }), retiredEpochs: r.thread.retiredEpochs,
+    };
     patch(emptyTopicChat(topicId, false));
     writeStored("kulo:active-topic", topicId);
     sendTopicSelection();
@@ -313,7 +324,7 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
         if (!ob) throw new Error(t("待发队列尚未就绪", "The pending queue is not ready"));
         return ob.retry(id);
       },
-      removeAcceptedWs: async (ids: string[], scope: string) => void (scope === r.outboxScope && await r.outbox?.removeAccepted(ids)),
+      removeAcceptedWs: async (records: ReliableOutboxRecord[], scope: string) => void (scope === r.outboxScope && await r.outbox?.consumeEchoes(records)),
       discardFailedWs: async (id: string, scope?: string) => void (await outboxFor(scope)?.remove(id)),
       setTopics: field("topics"), setProjects: field("projects"), setSettings: field("settings"),
       setSettingsAssistantError: field("settingsAssistantError"), setInspectedTicket: field("inspectedTicket"),
@@ -334,6 +345,11 @@ function createStableActions(r: HubRuntime, patch: PatchHubState, readChatRoutes
       },
     },
   };
+}
+
+export function currentThreadPage(page: P.ThreadProjectionFields, thread?: P.ThreadProjection): boolean {
+  return (page.streamEpoch ?? "") === (thread?.scope.streamEpoch ?? "") &&
+    (page.privacyRevision ?? 0) === (thread?.version.privacyRevision ?? 0);
 }
 
 export function useKuloHubConnection() {
@@ -411,6 +427,9 @@ export function useKuloHubConnection() {
       ops.patch((s) => ({ ...s, ...emptyTopicChat("root", true), agentTerminal: s.agentTerminal?.topicId === "root" ? null : s.agentTerminal }));
     };
     const disconnect = (reason: string) => {
+      // Keep the rendered value in sync with the watermark if reconnecting
+      // before the scheduled animation frame has painted.
+      if (r.pendingLive) ops.patch({ live: r.pendingLive.live });
       ops.cancelLive();
       const ws = r.ws;
       Object.assign(r, { ws: null, ready: null });
@@ -522,7 +541,25 @@ export function useKuloHubConnection() {
     return () => offAll.forEach((fn) => fn());
   }, [actions, r]);
 
-  const hasHist = state.historyPage.topicId === state.activeTopicId && state.historyPage.messages.length > 0;
+  const acceptPage = (page: ChatHistoryPage, topicId: string) => {
+    const current = r.thread;
+    if (r.topic !== topicId || (page.conversationId !== undefined && r.conv !== undefined && page.conversationId !== r.conv)) return false;
+    if (!current) return !page.streamEpoch;
+    if ((page.streamEpoch ?? "") !== current.scope.streamEpoch) {
+      if (page.streamEpoch && !current.retiredEpochs.includes(page.streamEpoch)) void actions.public.refreshSnapshot();
+      return false;
+    }
+    const step = advanceThreadProjection(current, current.scope, "page", page);
+    if (!step) return false;
+    if (step.privacyChanged) {
+      installThreadDecision(r, actions.ops, step);
+      void actions.public.refreshSnapshot();
+      return false;
+    }
+    return true;
+  };
+  const hasHist = state.historyPage.topicId === state.activeTopicId &&
+    (state.historyPage.beforeEntryId !== undefined || !state.historyPage.hasMore || state.historyPage.messages.length > 0);
   const hMsgs = state.historyPage.messages;
   let messages = state.recentMessages;
   if (hasHist) {
@@ -537,23 +574,26 @@ export function useKuloHubConnection() {
   const loadEarlierMessages = async () => {
     const before = hasHist ? state.historyPage.beforeEntryId : state.historyBefore;
     if (state.historyLoading || before === undefined) return;
+    const requested = r.thread;
     const [topicId, convId, sel, sock] = [state.activeTopicId, r.conv, r.selVer, r.ws];
     patch({ historyLoading: true });
     try {
       const page = await kuloRest.getTopicHistory(topicId, before);
       if (r.topic !== topicId || r.conv !== convId || r.selVer !== sel || r.ws !== sock) return;
-      if (page.conversationId !== undefined && convId !== undefined && page.conversationId !== convId) return;
-      patch((s) => ({
-        ...s,
-        historyPage: { ...page, topicId, messages: mergeChatHistory(page.messages, s.historyPage.topicId === topicId ? s.historyPage.messages : []) },
-      }));
+      if (r.thread?.scope !== requested?.scope || !acceptPage(page, topicId)) return;
+      const current = r.thread;
+      patch(s => {
+        const history = s.historyPage.topicId === topicId ? s.historyPage.messages : [];
+        const older = threadPageItems(page.messages, before, [...history, ...s.recentMessages], current?.tombstones ?? [], x => x.id);
+        return { ...s, historyPage: { ...page, topicId, messages: [...older, ...history] } };
+      });
     } finally {
       if (r.selVer === sel && r.conv === convId) patch({ historyLoading: false });
     }
   };
   const { topicErrors, globalError, recentMessages: _rm, historyBefore: _hb, historyPage: _hp, agentTerminal, ...pub } = state;
   return {
-    ...pub, ...actions.public, messages, canLoadHistory, loadEarlierMessages,
+    ...pub, ...actions.public, messages, canLoadHistory, loadEarlierMessages, acceptPage, threadProjection: r.thread,
     settingsLoadFailed: !state.settings && state.settingsLoadFailed,
     terminalEntries: agentTerminal?.topicId === state.activeTopicId ? agentTerminal.entries : EMPTY_TERMINAL,
     lastError: topicErrors[state.activeTopicId] ?? globalError,

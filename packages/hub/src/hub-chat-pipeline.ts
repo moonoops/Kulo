@@ -18,7 +18,7 @@ import { assertTargetDeviceOnline, validateTargetDeviceInput, type HubTopicManag
 import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
 import { apiAdmissionScope, CONTEXT_AUTHORITY_CHANGED } from "./native-memory-scope.js";
 import { assistantConflict, checkAssistantModel, isAssistantAvailable, resolveConversationAssistant, withEffort, type CheckAssistantModel } from "./topic-assistant.js";
-import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, relayAssistantForRequest } from "./scheduler-relay.js";
+import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, recordOrdinaryRelay, relayAssistantForRequest } from "./scheduler-relay.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
@@ -889,6 +889,9 @@ export class HubChatPipeline {
           }));
         }
       } else await conv.admit(tx, n);
+      if (n.entry?.kind === S.WorkerRelayEntry.kind && asRecord(n.entry.data)?.ordinaryRelay) {
+        recordOrdinaryRelay(st, Number(conv.id), Date.now());
+      }
       def.shift();
       return true;
     }, ctx)) { /* drain */ }

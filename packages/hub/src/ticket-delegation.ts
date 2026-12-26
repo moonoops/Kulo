@@ -4,6 +4,7 @@ import { canonicalFingerprint as digest } from "./capability-helpers.js";
 import { KuloHttpError } from "./core/errors.js";
 import { compact } from "./core/validation.js";
 import { getMainBrainBinding } from "./main-brain-state.js";
+import { authorityEpoch, contextAuthorityStampInTx } from "./native-memory-scope.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
@@ -61,6 +62,7 @@ export async function captureDelegation(tx: ReadTx, t: P.TicketRecord, fingerpri
   if (ext) ext.allowSubagents = advanced;
   t.relayAssistant = cloneDurable(a);
   t.delegation = {
+    authorityEpoch: authorityEpoch(await contextAuthorityStampInTx(tx, cid)),
     id: prior[0]?.id ?? digest([cid, t.commandId]), rootTicketId, fingerprint, reworkCount, mode: advanced ? "advanced" : "standard",
     owner: compact({
       provider: mb?.provider ?? a.defaultProvider ?? "", modelId: mb?.modelId ?? a.defaultModel,

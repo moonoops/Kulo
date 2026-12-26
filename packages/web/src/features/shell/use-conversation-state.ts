@@ -4,11 +4,11 @@ import {
 } from "react";
 import { toast } from "@heroui/react";
 import {
-  parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
+  threadPageItems, parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
   type KuloLanguage, type LiveStreamState, type SideQuestionView, type TopicAssistantChange, type TopicSummary,
   type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
-import { errMsg, KuloApiError, kuloRest, readStored, writeStored } from "../../kulo-api";
+import { currentThreadPage, errMsg, KuloApiError, kuloRest, readStored, writeStored } from "../../kulo-api";
 import { useTopicAttachments } from "../../kulo-composer";
 import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
@@ -230,9 +230,15 @@ export function useConversationState(
   const convId = topics.find((i) => i.id === activeId)?.conversationId, rootConvId = topics.find((i) => i.id === "root")?.conversationId;
   const mainTitle = t(`${sh.agentName} · 主会话`, `${sh.agentName} · Main chat`);
   const activeTitle = activeTopic?.master ? mainTitle : activeTopic?.title || t(`与 ${sh.agentName} 对话`, `Chat with ${sh.agentName}`);
-  const historyWin = !localTopics.selected && nav.win?.topicId === activeId && (nav.win.conversationId === undefined || convId === undefined || nav.win.conversationId === convId) ? nav.win : undefined;
+  const historyWin = !localTopics.selected && nav.win?.topicId === activeId && currentThreadPage(nav.win, hub.threadProjection) && (nav.win.conversationId === undefined || convId === undefined || nav.win.conversationId === convId) ? nav.win : undefined;
   const viewingHistory = Boolean(historyWin);
-  const serverMsgs = localTopics.selected ? [] : historyWin ? historyWin.messages : hub.messages;
+  const serverMsgs = useMemo(() => {
+    if (localTopics.selected) return [];
+    if (!historyWin) return hub.messages;
+    const blocked = new Set(hub.threadProjection?.tombstones.map(t => t.entryId));
+    const recent = new Map(hub.messages.map(m => [m.id, m]));
+    return historyWin.messages.filter(m => !blocked.has(m.id)).map(m => recent.get(m.id) ?? m);
+  }, [localTopics.selected, historyWin, hub.messages, hub.threadProjection?.tombstones]);
   const live: LiveStreamState = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : hub.live;
   const canLoadHistory = !localTopics.selected && (historyWin ? historyWin.hasMore : hub.canLoadHistory);
   const selectTopic = useCallback((id: string) => {
@@ -256,7 +262,7 @@ export function useConversationState(
   const statusNow = useDeliveryStatusClock(pendingSubs, connected);
   useEffect(() => {
     const ids = consumedOutboxReceipts(outbox, serverMsgs, activeId, convId);
-    if (ids.length) void hub.removeAcceptedWs(ids, outbox[0]!.scope).catch(toastErr("无法保存消息确认", "Could not save the message receipt"));
+    if (ids.length) void hub.removeAcceptedWs(outbox.filter(r => ids.includes(r.id)), outbox[0]!.scope).catch(toastErr("无法保存消息确认", "Could not save the message receipt"));
   }, [outbox, serverMsgs, activeId, convId, hub.removeAcceptedWs]);
   useEffect(() => void ((mode || pid) && topicDrafts.leave()), [mode, pid, topicDrafts]);
   useEffect(() => {
@@ -493,7 +499,9 @@ export function useConversationState(
       try {
         const page = await kuloRest.getTopicHistory(cur.topicId, cur.beforeEntryId);
         if (page.conversationId !== undefined && cur.conversationId !== undefined && page.conversationId !== cur.conversationId) return;
-        setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, messages: mergeLocatedMessages(page.messages, cur.messages) } } : c));
+        if (!hub.acceptPage(page, cur.topicId)) return;
+        const older = threadPageItems(page.messages, cur.beforeEntryId, cur.messages, hub.threadProjection?.tombstones ?? [], m => m.id);
+        setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, messages: mergeLocatedMessages(older, cur.messages) } } : c));
       } finally {
         setNav((c) => ({ ...c, loading: false }));
       }
@@ -534,6 +542,7 @@ export function useConversationState(
         if (ctrl.signal.aborted || rt.current.view !== srcView) return;
         const latestConv = rt.current.topics.find((i) => i.id === dest.topicId)?.conversationId;
         if (res?.conversationId !== undefined && latestConv !== undefined && res.conversationId !== latestConv) return;
+        if (res && dest.topicId === activeId && !hub.acceptPage(res, activeId)) return;
         leaveToChat();
         nearBottomRef.current = false;
         skipAnchorRef.current = true;

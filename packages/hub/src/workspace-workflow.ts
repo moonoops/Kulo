@@ -121,24 +121,6 @@ export function assignmentInputs(st: State, cid: number, m: Member, intent?: P.A
   };
 }
 
-export async function collectAssignmentResults(tx: Tx, st: State, current: Ticket) {
-  const m = current.memberExecution;
-  if (!m || m.mode !== "delegated" || current.schedule || !current.originConversationId ||
-      !["ready", "failed"].includes(current.status)) return { others: [] };
-  const peers = sameRequest(st, current.originConversationId, m).filter(t => t.id !== current.id);
-  const others: P.TicketRecord[] = [];
-  for (const t of peers) {
-    if (["closed", "stopped"].includes(t.status) || t.finalRelay?.state === "withheld") continue;
-    if (["queued", "running", "pausing"].includes(t.status) && !t.waiting) return { busy: true, others: [] };
-    if (t.finalRelay?.state !== "pending" || !t.finalRelayPending || t.finalRelay.runEpoch !== t.runEpoch ||
-        !["ready", "failed"].includes(t.status) || !t.latestReport || t.activeTaskId !== undefined ||
-        t.finalRelay.key !== workerRelayKey(t) || !await isWorkerRelayOriginCurrent(tx, t)) continue;
-    others.push(t);
-  }
-  const outstanding = m.steps?.filter(id => id !== m.memberId && !peers.some(t => t.memberExecution!.memberId === id));
-  return { others, outstanding };
-}
-
 export interface SequentialAdvanceHost {
   envManager: Partial<Pick<EnvManager, "getEnvDescriptor" | "isLocalEnv" | "localEnvId" | "getExecutionTrustMode" | "pickDefaultWorkerEnvId">>;
   uploads?: Partial<Pick<KuloUploadStore, "getUpload" | "canReadUpload" | "bindAttachments">>;

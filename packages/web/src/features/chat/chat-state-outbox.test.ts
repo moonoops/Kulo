@@ -98,7 +98,7 @@ describe("chat submissions, delivery status & WS acknowledgements", () => {
     is(ro.chatDeliveryLabel(items[0]!), undefined);
 
     const echo = uMsg(99, "补", { submissionId: 42 });
-    eq(ro.mergeChatSubmissions([echo], [p1], "t1"), [echo]);
+    eq(ro.mergeChatSubmissions([echo], [p1], "t1"), [{ ...echo, requestId: "one" }]);
     eq(ro.reconcileSubmissions([p1], [echo], "t1"), []);
     len(ro.mergeChatSubmissions([echo], [bak("new")], "t1"), 2);
     for (const badId of [0, -1, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
@@ -106,11 +106,14 @@ describe("chat submissions, delivery status & WS acknowledgements", () => {
     }
 
     const failed = bak("f1", { state: "failed", error: "断", createdAt: 100 });
+    const late = uMsg(81, "回显", { requestId: "f1" });
+    eq(ro.mergeChatSubmissions([late], [failed], "t1"), [late]);
+    eq(ro.reconcileSubmissions([failed], [late], "t1"), []);
     const srv: P.ChatDisplayItem[] = [{ id: 20, role: "assistant", text: "答", createdAt: 300 }, uMsg(21, "后", { createdAt: 200 })];
     const merged = ro.mergeChatSubmissions(srv, [failed], "t1");
     eq(merged.map((i) => i.id), [failed.localMessageId, 20, 21]);
     is(ro.chatDeliveryLabel(merged[0]!), "发送失败：断");
-    eq(ro.reconcileSubmissions([p1, p2], [], "t2"), [p2]);
+    eq(ro.reconcileSubmissions([p1, p2], [], "t2"), [p1, p2]);
 
     const tail = ro.splitChatTimeline(ro.mergeChatSubmissions(
       [{ id: 4, role: "assistant", text: "中" }, uMsg(-8, "一", { delivery: "queued" }), uMsg(-9, "二", { delivery: "paused" })],
@@ -136,8 +139,8 @@ describe("chat submissions, delivery status & WS acknowledgements", () => {
       rec({ id: "off", state: "accepted", envelope: send("off", "他", "other") }),
       rec({ id: "cmd", state: "accepted", envelope: { type: "ticket.stop", ticketId: "T1", commandId: "cmd" } }),
     ];
-    eq(ro.consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "diff" })], "root"), ["off", "cmd"]);
-    eq(ro.consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "acc" })], "root"), ["acc", "off", "cmd"]);
+    eq(ro.consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "diff" })], "root"), ["cmd"]);
+    eq(ro.consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "acc" })], "root"), ["acc", "cmd"]);
     const steer = ro.outboxSubmissions([rec({
       id: "s1", envelope: { type: "ticket.steer", ticketId: "T1", text: "补", commandId: "s1" },
       metadata: { topicId: "root", draftKey: "ticket:T1", rawUserText: "补" },
@@ -233,6 +236,23 @@ describe("reliable outbox", () => {
     await s.release(scope, "f");
     return (await s.get(scope, id))!;
   };
+  it("persists late success for the exact failed send, never a different request or a queued-only echo", async () => {
+    const storage = ro.createMemoryOutboxStorage();
+    const failed = await failedRow(storage);
+    const { outbox } = await ready(storage);
+    const echo = { role: "user" as const, text: "draft", requestId: failed.id, id: 91 };
+    const receipts = (m: P.ChatDisplayItem) => ro.consumedOutboxReceipts(outbox.getSnapshot(), [m], "t1");
+    eq(receipts({ ...echo, id: -3, delivery: "queued" }), []);
+    eq(receipts({ ...echo, requestId: "other" }), []);
+    eq(receipts(echo), [failed.id]);
+    await outbox.consumeEchoes([failed]);
+    eq(outbox.getSnapshot(), []);
+    eq(await outbox.waitForAck(failed.id), { topicId: "t1" });
+    const replacement = await failedRow(storage);
+    await outbox.consumeEchoes([failed]);
+    eq(await storage.get(scope, failed.id), replacement);
+  });
+
   const wrap = <K extends keyof ro.ReliableOutboxStorage>(s: ro.ReliableOutboxStorage, k: K,
     fn: (base: (...a: unknown[]) => Promise<unknown>, ...a: unknown[]) => unknown) => {
     const base = s[k] as (...a: unknown[]) => Promise<unknown>;

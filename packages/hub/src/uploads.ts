@@ -268,15 +268,24 @@ export class KuloUploadStore {
   #scopes: Readonly<Record<string, readonly string[]>> = {};
   #legacy?: string;
   #onWrite?: () => void;
+  #onScopeRevoked?: () => void;
+  #revocations = 0;
   #rev = 0;
 
   constructor(uploadsDir: string) { this.dir = path.resolve(uploadsDir); }
   get revision(): number { return this.#rev; }
+  get chatRevocations(): number { return this.#revocations; }
+  setOnChatScopeRevoked(hook: () => void): void { this.#onScopeRevoked = hook; }
   setLegacyLocalPrincipal(nodeId: string | undefined): void { this.#legacy = nodeId?.trim() || undefined; }
   setOnWrite(hook: (() => void) | undefined): void { this.#onWrite = hook; }
   setCommittedChatScopes(scopes: Readonly<Record<string, readonly string[]>>): void {
+    const revoked = Object.keys(this.#scopes).some(id => this.#scopes[id]!.some(scope => !scopes[id]?.includes(scope)));
     this.#scopes = scopes;
     this.#rev++;
+    if (revoked) {
+      this.#revocations++;
+      this.#onScopeRevoked?.();
+    }
   }
 
   #ensureDir() {

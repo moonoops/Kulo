@@ -32,6 +32,7 @@ export type KuloDurableState = {
   }>;
   nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
   chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
+  workerRelayAdmissions?: Rec<number[]>;
   subagents?: Rec<P.SubagentRecord>; conversationToSubagent?: Rec; nextBoardNumber?: number; boards?: Rec<P.TaskBoardRecord>;
   topics?: Rec<P.TopicSummary>; conversationToTopic?: Rec; topicTitles?: Rec<TopicTitleJob>;
   voiceFactEntryIds?: Rec<number[]>;

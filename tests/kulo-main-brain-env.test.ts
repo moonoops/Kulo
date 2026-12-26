@@ -1656,10 +1656,12 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     const voice = f.asset("abort-voice.wav", "audio/wav", WAV_0, "aborted-voice-retry-text");
     await f.send("", { attachments: [voice], source: IPH });
     await firstStr.promise;
+    const activeCursor = (await f.hub.getTopicView()).runCursor!;
     await f.hub.abortForegroundTurn("root", ctx, undefined, undefined, IPH);
 
     const afterAb = await f.waitV((cur) => !cur.live.busy &&
       cur.messages.some((m) => m.role === "system_note" && m.text.includes("已停止回复")));
+    expect(afterAb.runCursor).toMatchObject({ runId: activeCursor.runId, phase: "aborted" });
     eq([cancelHit || f.acp.cancelCount > 0,
       afterAb.messages.filter((m) => m.role === "assistant").length], [true, 0]);
     const bind = await f.mbSession(afterAb.conversationId);
@@ -1706,6 +1708,7 @@ describe("ACP Main Brain Hub end-to-end integration", () => {
     convSpy.mockRestore();
     eq([commitRejects, f.api()], [1, 0]);
     mo(commitFail.live, { busy: false, runFailure: { reason: "main_brain" } });
+    expect(commitFail.runCursor?.phase).toBe("failed");
 
     const t2 = await f.hub.createTopic("t2", ctx);
     const pBase = f.acp.seenPrompts.length;

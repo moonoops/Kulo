@@ -1,5 +1,5 @@
 import { createElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
-import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
+import { threadSendKey, type ChatDisplayItem, type LiveStreamState } from "@kulo/protocol";
 import { translate as tr } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "./asset-preview";
@@ -137,8 +137,8 @@ export function useContentResize(ref: RefObject<HTMLElement | null>, changeKey: 
   return () => void (prevRef.current = ref.current?.getBoundingClientRect().height);
 }
 
-export const messageMotionKey = (item: Pick<ChatDisplayItem, "id" | "requestId" | "role" | "responseId">): string =>
-  item.role === "user" && item.requestId ? `request:${item.requestId}` : `message:${item.id}`;
+export const messageMotionKey = (item: Pick<ChatDisplayItem, "id" | "requestId" | "submissionId" | "role" | "responseId">): string =>
+  item.role === "user" ? threadSendKey({ ...item, entryId: item.id }) ?? `entry:${item.id}` : `message:${item.id}`;
 
 export function responseMotionScopes(items: readonly ChatDisplayItem[], pending: readonly ChatDisplayItem[], live: Pick<LiveStreamState, "responseId" | "author">) {
   const messages = new Map<number, string>();

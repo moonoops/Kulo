@@ -1,5 +1,5 @@
 /** Pure WebSocket incoming message reducer & message identity helpers for KuloHub. */
-import { applyTicketBoardDelta } from "@kulo/protocol";
+import { advanceThreadProjection, applyTicketBoardDelta, emptyThreadProjection } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { translate as t } from "./kulo-i18n";
 import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
@@ -7,10 +7,10 @@ import { mergeReadCursors } from "./features/topics/topic-read-cursors";
 import { findRootConversationId } from "./features/shell/root-rotation";
 import { ensureMediaSession, KuloApiError, resetMediaSession } from "./kulo-api-rest";
 import { writeStored, type HubOps, type HubRuntime, type HubState, type KuloWsAckResult, type PatchHubState } from "./kulo-api";
-import type { PendingWsAcknowledgement } from "./features/chat/reliable-outbox";
+import { bindSendAliases, outboxSubmissions, type PendingWsAcknowledgement } from "./features/chat/reliable-outbox";
 
 export type IncomingHubMsg = P.HubToClientMessage | { type: "hub.push_config_updated"; updatedAt?: number };
-export type SockState = { versioned: boolean; ping: boolean; rev?: number; tickets: P.TicketCardView[]; resyncing: boolean };
+export type SockState = { versioned: boolean; ping: boolean; rev?: number; tickets: P.TicketCardView[]; resyncing: boolean; syncingThread?: boolean };
 export interface WsCtx {
   ws: WebSocket; r: HubRuntime; ops: HubOps; isClosed: () => boolean; initVer: number; sock: SockState;
   resetRoot: (convId: number) => void; acceptsFrame: (t?: string, v?: number, c?: number) => boolean;
@@ -43,6 +43,85 @@ function reuseUnchangedMessages(prev: P.ChatDisplayItem[], next: P.ChatDisplayIt
   });
   return same ? prev : reused ? merged : next;
 }
+type ThreadFrame = Extract<P.HubToClientMessage, { type: "hub.snapshot" | "hub.messages" | "hub.live" }>;
+
+function requestThreadSnapshot(ctx: WsCtx) {
+  if (ctx.sock.syncingThread) return;
+  ctx.sock.syncingThread = true;
+  void ctx.ops.transmitAck({ type: "state.sync" }, 10_000).catch(() => {
+    if (ctx.sock.syncingThread && ctx.r.ws === ctx.ws) ctx.disconnect(t("正在重新同步会话", "Reconnecting to sync chat"));
+  });
+}
+
+// The socket guards the principal. Never let a stale incremental frame cause
+// acceptsFrame to rotate the root or cancel pending animation work.
+function acceptThread(ctx: WsCtx, m: ThreadFrame, topicId: string, conv?: number) {
+  const { r, ws } = ctx;
+  const prev = r.thread, old = prev?.scope;
+  const snapshot = m.type === "hub.snapshot";
+  const identity = snapshot ? m.deliveryIdentity : old;
+  const epoch = m.streamEpoch ?? "";
+  if (prev?.retiredEpochs.includes(epoch)) return;
+  const first = r.ready !== ws;
+  const changed = old && (old.hubId !== identity?.hubId || old.principalId !== identity?.principalId || old.generation !== identity?.generation);
+  if (old && !first && old.streamEpoch && (changed || !epoch)) return;
+  if (snapshot && epoch && (!identity?.hubId || !identity.principalId || conv === undefined)) return;
+  if (!snapshot && (first || epoch !== old?.streamEpoch)) {
+    requestThreadSnapshot(ctx);
+    return;
+  }
+  const scope: P.ThreadScope = {
+    hubId: identity?.hubId ?? "", principalId: identity?.principalId ?? "", generation: identity?.generation,
+    streamEpoch: epoch, topicId, conversationId: conv ?? r.conv ?? 0,
+  };
+  const sameThread = old && !changed && old.topicId === topicId && old.conversationId === scope.conversationId;
+  if (old && old.streamEpoch === epoch && !changed && old.topicId === topicId &&
+    scope.conversationId < Math.max(old.conversationId, r.conv ?? 0)) return;
+  const start = sameThread ? prev : {
+    ...emptyThreadProjection(scope), retiredEpochs: prev?.retiredEpochs ?? [],
+  };
+  const lane = snapshot ? "snapshot" : m.type === "hub.live" ? "live" : "messages";
+  const result = advanceThreadProjection(start, scope, lane, m);
+  if (!result) return;
+  if (!snapshot && !ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
+  if (start !== prev && old && old.streamEpoch && old.streamEpoch !== epoch) {
+    result.projection = { ...result.projection, retiredEpochs: [...result.projection.retiredEpochs, old.streamEpoch] };
+  }
+  if (snapshot) ctx.sock.syncingThread = false;
+  if (start !== prev) result.reset = true;
+  installThreadDecision(r, ctx.ops, result);
+  if (result.invalidate && !result.messages && !snapshot) requestThreadSnapshot(ctx);
+  return result;
+}
+
+// A page can be the first response to report a revocation. Invalidate
+// immediately, before waiting for state.sync, without installing its content.
+export function installThreadDecision(r: HubRuntime, ops: HubOps, result: P.ThreadDecision) {
+  const { topicId } = result.projection.scope;
+  r.thread = result.projection;
+  if (result.privacyChanged || result.reset) {
+    r.mergedHistory = null;
+    const explicit = !result.invalidate && !result.reset;
+    const hidden = new Set(result.projection.tombstones.map(t => t.entryId));
+    if (!explicit) ops.cancelLive();
+    ops.patch(s => ({
+      ...s, agentTerminal: null, historyPage: { topicId, messages: [], hasMore: true }, historyLoading: false,
+      recentMessages: explicit ? s.recentMessages.filter(row => !hidden.has(row.id)) : [],
+      historyBefore: explicit ? s.historyBefore : undefined,
+      live: explicit ? s.live : { busy: false, queuedCount: 0, activeTools: [] },
+      conversationLoaded: explicit ? s.conversationLoaded : false,
+    }));
+  }
+}
+
+function windowRows(d: P.ThreadDecision, s: HubState, messages: P.ChatDisplayItem[]) {
+  const { scope, tombstones } = d.projection;
+  const visible = tombstones.length ? messages.filter(row => !tombstones.some(t => t.entryId === row.id)) : messages;
+  const pending = outboxSubmissions(s.outboxRecords).filter(p => p.topicId === scope.topicId &&
+    (p.conversationId === undefined || p.conversationId === scope.conversationId));
+  return reuseUnchangedMessages(s.recentMessages, bindSendAliases(visible, s.recentMessages, pending));
+}
+
 const patchUiCard = (items: P.ChatDisplayItem[], card: P.UiCardSnapshot) =>
   items.map((x) => (x.parts?.some((p) => p.type === "ui" && p.cardId === card.cardId)
     ? { ...x, parts: x.parts.map((p) => (p.type === "ui" && p.cardId === card.cardId ? { ...p, card } : p)) } : x));
@@ -91,11 +170,23 @@ const WS_HANDLERS: WsHandlers = {
   },
   "hub.snapshot": (m, ctx) => {
     const { ws, r, ops, sock } = ctx;
-    ops.cancelLive();
     const first = r.ready !== ws, selVer = r.selVer, selTopic = r.topic;
     const useTopic = m.selectionVersion !== undefined
       ? m.selectionVersion === selVer
       : m.activeTopicId === selTopic || (first ? ctx.initVer === selVer : !m.topics.some((x) => x.id === selTopic && !x.deletedAt));
+    if (!useTopic && !first && m.selectionVersion !== undefined) return;
+    if (useTopic && !first && m.activeTopicId !== selTopic && m.topics.some(t => t.id === selTopic && !t.deletedAt)) return;
+    const nextConv = m.activeConversationId ?? m.topics.find((x) => x.id === m.activeTopicId)?.conversationId;
+    const decision = useTopic ? acceptThread(ctx, m, m.activeTopicId, nextConv) : undefined;
+    if (useTopic && !decision) return;
+    if (!useTopic && first) {
+      // Selection changed during the handshake. Keep only the socket identity.
+      r.thread = emptyThreadProjection({
+        hubId: m.deliveryIdentity?.hubId ?? "", principalId: m.deliveryIdentity?.principalId ?? "",
+        generation: m.deliveryIdentity?.generation, streamEpoch: m.streamEpoch ?? "", topicId: selTopic, conversationId: 0,
+      });
+    }
+    if (decision?.live) ops.cancelLive();
     sock.ping = m.supportsPing === true;
     sock.versioned = m.selectionVersion !== undefined;
     r.ready = ws;
@@ -110,12 +201,11 @@ const WS_HANDLERS: WsHandlers = {
     if (nextRoot !== undefined) r.rootConv = nextRoot;
     let convChanged = false;
     if (useTopic) {
-      const nextConv = m.activeConversationId ?? m.topics.find((x) => x.id === m.activeTopicId)?.conversationId;
       convChanged = nextConv !== undefined && r.conv !== undefined && nextConv !== r.conv;
       r.topic = m.activeTopicId;
       r.conv = nextConv;
       writeStored("kulo:active-topic", m.activeTopicId);
-      r.seenIds = new Set(m.messages.map((x) => x.id));
+      if (decision?.messages) r.seenIds = new Set(m.messages.map((x) => x.id));
       r.changing = false;
     } else if (first || m.selectionVersion === undefined) ops.sendTopicSelection();
     sock.rev = m.ticketRevision;
@@ -138,20 +228,26 @@ const WS_HANDLERS: WsHandlers = {
         ...(m.expression !== undefined ? { expression: m.expression } : {}),
         ...(m.settings ? { settings: m.settings } : {}),
       };
-      if (!useTopic) return base;
+      if (!decision) return base;
+      const recentMessages = decision.messages ? windowRows(decision, s, m.messages) : s.recentMessages;
+      const live = decision.live ? m.live : s.live;
+      if (!decision.live && s.topicActivities[m.activeTopicId]) {
+        base.topicActivities = { ...base.topicActivities, [m.activeTopicId]: s.topicActivities[m.activeTopicId] };
+      }
       const resetHist = convChanged || (rootRotated && m.activeTopicId === "root");
       return {
         ...base, activeTopicId: m.activeTopicId, conversationLoaded: true, newMessageIds: new Set(),
-        historyBefore: m.historyBefore, live: m.live,
+        historyBefore: decision.messages ? m.historyBefore : s.historyBefore, live,
         ...(resetHist ? { historyPage: { topicId: m.activeTopicId, messages: [], hasMore: true }, historyLoading: false } : {}),
-        agentTerminal: updateAgentTerminal(convChanged ? null : s.agentTerminal, { topicId: m.activeTopicId, messages: m.messages, live: m.live, tickets: m.tickets }),
-        recentMessages: convChanged ? m.messages : reuseUnchangedMessages(s.recentMessages, m.messages),
+        agentTerminal: updateAgentTerminal(convChanged ? null : s.agentTerminal, { topicId: m.activeTopicId, messages: recentMessages, live, tickets: m.tickets }),
+        recentMessages,
       };
     });
   },
   "hub.topics": (m, ctx) => {
     const { r, ops } = ctx;
     const nextRoot = findRootConversationId(m.topics);
+    if (nextRoot !== undefined && r.rootConv !== undefined && nextRoot < r.rootConv) return;
     if (nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv) {
       r.rootConv = nextRoot;
       if (r.topic === "root") ctx.resetRoot(nextRoot);
@@ -164,21 +260,24 @@ const WS_HANDLERS: WsHandlers = {
     if (!active.has(r.topic)) ops.selectTopic("root");
   },
   "hub.messages": (m, ctx) => {
-    if (!ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
     const { r, ops } = ctx;
+    const decision = acceptThread(ctx, m, m.topicId ?? r.topic, m.conversationId);
+    if (!decision?.messages) return;
     const fresh = new Set(r.changing ? [] : m.messages.filter((x) => !r.seenIds.has(x.id)).map((x) => x.id));
     for (const x of m.messages) r.seenIds.add(x.id);
     r.changing = false;
     const topicId = m.topicId ?? r.topic;
-    ops.patch((s) => ({
-      ...s, conversationLoaded: true, historyBefore: m.historyBefore,
-      agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, messages: m.messages }),
-      newMessageIds: new Set(m.messages.filter((x) => s.newMessageIds.has(x.id) || fresh.has(x.id)).map((x) => x.id)),
-      recentMessages: reuseUnchangedMessages(s.recentMessages, m.messages),
-    }));
+    ops.patch(s => {
+      const recentMessages = windowRows(decision, s, m.messages);
+      return {
+        ...s, conversationLoaded: true, historyBefore: m.historyBefore, recentMessages,
+        agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, messages: recentMessages }),
+        newMessageIds: new Set(recentMessages.filter(x => s.newMessageIds.has(x.id) || fresh.has(x.id)).map(x => x.id)),
+      };
+    });
   },
   "hub.live": (m, ctx) => {
-    if (!ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
+    if (!acceptThread(ctx, m, m.topicId ?? ctx.r.topic, m.conversationId)?.live) return;
     const { r, ops } = ctx;
     const topicId = m.topicId ?? r.topic;
     const apply = (tid: string, live: P.LiveStreamState) => ops.patch((s) => ({ ...s, live, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId: tid, live }) }));
@@ -245,7 +344,14 @@ const WS_HANDLERS: WsHandlers = {
   }),
   "hub.ack": (m, { r, ops, sock }) => {
     if (!sock.versioned && m.action === "topic.select" && m.topicId && m.topicId !== r.topic) ops.sendTopicSelection();
-    takeAck(r, m.requestId || m.commandId, (p) => p.action !== "settings.assistant.subscribe")?.resolve({
+    const pending = takeAck(r, m.requestId || m.commandId, (p) => p.action !== "settings.assistant.subscribe");
+    if (!pending && m.action === "chat.send" && m.requestId && m.topicId && m.conversationId !== undefined) {
+      const outbox = r.outbox;
+      void outbox?.acceptLateChatAck(m.requestId, m).catch(e => {
+        if (r.outbox === outbox) ops.patch({ globalError: e.message });
+      });
+    }
+    pending?.resolve({
       deduplicated: m.deduplicated, topicId: m.topicId, conversationId: m.conversationId,
       ticketId: m.ticketId, itemId: m.itemId, submissionId: m.submissionId, delivery: m.delivery,
     });

@@ -491,6 +491,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     completeBackgroundTitle: (input) => ambientModel.completeZeroToolJson(input),
     projection: {
       hydrateMessages: (es, cid, ctx) => projection.hydrateMessages(es, cid, undefined, ctx),
+      externalRun: cid => mainBrain?.runner.getProjectionRun(cid),
       projectTopicMessages: (val, cid) => projection.projectTopicMessages(val, cid),
       projectTopicLiveState: (val, cid, conv) => projection.projectTopicLiveState(val, cid, conv),
     },
@@ -503,6 +504,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       },
     },
   });
+  uploads.setOnChatScopeRevoked(() => topics.refreshAll());
   const chat: HubChatPipeline = new HubChatPipeline({
     steerWorkspaceReply: (p, ctx) => ticketControl.steerTicket(p, ctx),
     resolveWorkspaceAgent: assistant => rt._resolveOrchestratorAgent(assistant),

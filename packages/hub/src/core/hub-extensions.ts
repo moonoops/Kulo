@@ -97,7 +97,7 @@ export interface HubEventListener {
   onVoice?: (s: P.VoiceSnapshot) => void;
   onCapabilities?: (s: P.CapabilitiesWorkspaceSnapshot) => void;
   onBuiltinMemory?: (s: P.BuiltinMemoryStateView) => void;
-  onTopicView?: (id: string, msgs: P.ChatDisplayItem[], live: P.LiveStreamState, cid?: number, o?: { messagesChanged?: boolean }) => void;
+  onTopicView?: import("../hub-topic-manager.js").TopicEventListener["onTopicView"];
   onRootView?: (msgs: P.ChatDisplayItem[], live: P.LiveStreamState) => void;
   onTopics?: (topics: P.TopicSummary[]) => void;
   onProjects?: (projects: P.ProjectView[]) => void;

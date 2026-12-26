@@ -1,3 +1,4 @@
+import type { ThreadProjectionFields } from "./thread-ledger.js";
 import type {
   AgentExpressionState, ChatAttachment, ChatDisplayItem, ChatReplyReference, EnvNodeDescriptor,
   KuloSettingsView, LiveStreamState, MainSessionNotificationEvent, SlotSummary, TicketCardView,
@@ -159,7 +160,7 @@ export type HubToClientMessage =
   | { type: "hub.device_ssh_job"; job: import("./devices.js").DeviceSshOnboardingJob }
   | { type: "hub.ui_card"; card: UiCardSnapshot }
   | { type: "hub.settings_assistant"; snapshot: SettingsAssistantSnapshot; requestId?: string }
-  | {
+  | (ThreadProjectionFields & {
       type: "hub.snapshot"; deliveryIdentity?: { hubId: string; principalId: string; generation?: string };
       supportsPing?: boolean; supportsPresence?: boolean; capabilities?: string[]; selectionVersion?: number;
       activeTopicId: string; activeConversationId?: number; topics: TopicSummary[]; messages: ChatDisplayItem[];
@@ -168,7 +169,7 @@ export type HubToClientMessage =
       assistantItems?: AssistantItemView[]; assistantRevision?: number; slots: SlotSummary;
       envs: EnvNodeDescriptor[]; projects?: ProjectView[]; expression?: AgentExpressionState | null;
       settings?: KuloSettingsView; cluster?: import("./cluster.js").ClusterClientSummary;
-    }
+    })
   | { type: "hub.topics"; topics: TopicSummary[] }
   | { type: "hub.projects"; projects: ProjectView[] }
   | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
@@ -177,8 +178,8 @@ export type HubToClientMessage =
   | { type: "hub.cloud_p2p_updated"; enabled: boolean; signalOrigin?: string; hubGrantReady: boolean; roomId?: string; roomEpoch?: number; updatedAt?: number }
   | { type: "hub.personal_bots_updated"; accountId?: string; updatedAt: number }
   | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
-  | { type: "hub.live"; topicId?: string; conversationId?: number; selectionVersion?: number; live: LiveStreamState }
-  | { type: "hub.messages"; topicId?: string; conversationId?: number; selectionVersion?: number; messages: ChatDisplayItem[]; historyBefore?: number }
+  | (ThreadProjectionFields & { type: "hub.live"; topicId?: string; conversationId?: number; selectionVersion?: number; live: LiveStreamState })
+  | (ThreadProjectionFields & { type: "hub.messages"; topicId?: string; conversationId?: number; selectionVersion?: number; messages: ChatDisplayItem[]; historyBefore?: number })
   | { type: "hub.tickets"; tickets: TicketCardView[]; slots: SlotSummary }
   | ({ type: "hub.ticket_delta" } & TicketBoardDelta)
   | { type: "hub.assistant_items"; assistantRevision: number; items: AssistantItemView[] }

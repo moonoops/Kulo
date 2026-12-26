@@ -508,6 +508,7 @@ export class TicketControlService {
         return noop();
       }
       if (alreadyActive) return noop();
+      if (freeText && !reviewRequestId && live.status === "ready") live.requestedReplyEpoch = live.runEpoch + 1;
       if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
       live.resumePrompt = [live.resumePrompt, `[Follow-Up / Resume Instructions]\n${modelPrompt}`].filter(Boolean).join("\n\n");
       live.resumeAttachmentIds = [...new Set([...(live.resumeAttachmentIds ?? []), ...attIds])];

@@ -19,6 +19,7 @@ type EventName =
 interface Payload { name: EventName; data: string; bytes: number }
 interface Channel {
   principalId: string; topicId: string; deltas: boolean; conversationId?: number;
+  streamEpoch?: string; privacyRevision?: number;
   ready: boolean; clients: Set<Client>; entries: { id: number; payload?: Payload }[]; bytes: number;
 }
 interface Client { res: ServerResponse; principalId: string; dispose(): void; channel?: Channel; heartbeat?: NodeJS.Timeout }
@@ -45,10 +46,10 @@ export function createClientSnapshotPublisher(
       if (!isCurrent()) return;
       await hub.publishCurrentTopicView(snapshot.activeTopicId, (view) => {
         if (!isCurrent()) return;
+        const { topicId, conversationId, ...projection } = view;
         emit(compact({
           ...snapshot, ...hub.getCurrentTicketBoard(), type: "hub.snapshot" as const,
-          activeTopicId: view.topicId, activeConversationId: view.conversationId,
-          messages: view.messages, live: view.live, historyBefore: view.historyBefore,
+          activeTopicId: topicId, activeConversationId: conversationId, ...projection,
           topicActivities: { ...snapshot.topicActivities, [view.topicId]: topicActivity(view.messages, view.live) },
           selectionVersion, supportsPing: true, supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES],
           deliveryIdentity: compact({ hubId: getHubId(), principalId, generation: hub.dataProtection?.generation }), cluster: getCluster(), topicReadAt: getReadCursors(principalId),
@@ -135,7 +136,15 @@ export class ClientEventStream {
   broadcast(message: HubToClientMessage, data: string): void {
     const { type } = message;
     if (type !== "hub.messages" && type !== "hub.live" && !GLOBAL.has(type)) return;
-    this.#publishMatching(type as EventName, () => data, (c) => (type !== "hub.messages" && type !== "hub.live") || message.topicId === c.topicId);
+    this.#publishMatching(type as EventName, () => data, (c) => {
+      if (type !== "hub.messages" && type !== "hub.live") return true;
+      if (message.topicId !== c.topicId) return false;
+      if (message.privacyRevision !== undefined && message.privacyRevision !== c.privacyRevision) {
+        clearEntries(c);
+        c.privacyRevision = message.privacyRevision;
+      }
+      return true;
+    });
   }
   broadcastTickets(encode: (deltas: boolean) => string): void {
     this.#publishMatching("hub.ticket_delta", () => encode(true), (c) => c.ready && c.deltas);
@@ -182,7 +191,8 @@ export class ClientEventStream {
           await this.hub.publishCurrentTopicView(topicId, (view) => {
             this.#checkPrivacy();
             const idx = prev.entries.findIndex((e) => e.id === id);
-            if (!isCurrent() || !this.#channels.has(prev) || idx < 0 || prev.conversationId !== view.conversationId) return;
+            if (!isCurrent() || !this.#channels.has(prev) || idx < 0 || prev.conversationId !== view.conversationId ||
+              prev.streamEpoch !== view.streamEpoch || prev.privacyRevision !== view.privacyRevision) return;
             client.channel = prev;
             prev.clients.add(client);
             this.#start(client);
@@ -200,7 +210,8 @@ export class ClientEventStream {
         this.#checkPrivacy();
         const pending = ch.entries;
         clearEntries(ch);
-        Object.assign(ch, { topicId: snapshot.activeTopicId, conversationId: snapshot.activeConversationId, ready: true });
+        Object.assign(ch, { topicId: snapshot.activeTopicId, conversationId: snapshot.activeConversationId, ready: true,
+          streamEpoch: snapshot.streamEpoch, privacyRevision: snapshot.privacyRevision });
         this.#start(client);
         this.#write(client, sseEventFrame("hub.snapshot", JSON.stringify(snapshot), this.#append(ch)));
         for (const e of pending) if (e.payload) this.#publish(ch, e.payload);

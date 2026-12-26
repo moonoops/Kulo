@@ -52,8 +52,13 @@ describe("turn abort visibility & boundary", () => {
     const { hub, ctxs, entered, waitText, notes } = await openAbort("saw Apple Watch abort");
     await hub.sendUserMessage("weather?", { requestId: "w-1", source: WATCH });
     await entered.promise;
+    const running = (await hub.getTopicView()).runCursor;
+    expect(running).toMatchObject({ runId: expect.any(String), runSeq: expect.any(Number), phase: "running" });
     await hub.abortForegroundTurn("root", ctx, undefined, undefined, WATCH);
     await hub.abortForegroundTurn("root", ctx, undefined, undefined, WATCH);
+    const aborted = (await hub.getTopicView()).runCursor;
+    expect(aborted).toMatchObject({ runId: running!.runId, phase: "aborted" });
+    expect(aborted!.runSeq).toBeGreaterThan(running!.runSeq);
     eq((await hub.getTopicView("root", ctx)).live.busy, false);
     eq((await notes()).map((n) => n.text), ["已停止回复 · Apple Watch"]);
 
@@ -64,6 +69,9 @@ describe("turn abort visibility & boundary", () => {
     const mac = { deviceId: "dev-m1", name: "Macbook", kind: "computer" as const };
     await hub.sendUserMessage("why?", { requestId: "mac-1", source: mac });
     await waitText("Apple Watch abort");
+    const completed = (await hub.getTopicView()).runCursor;
+    expect(completed?.phase).toBe("completed");
+    expect(completed?.runId).not.toBe(running?.runId);
     const mTxt = JSON.stringify(ctxs[1]?.messages ?? []);
     ok(mTxt.includes("[KULO_TURN_ABORTED]"), mTxt.includes("Apple Watch"));
 

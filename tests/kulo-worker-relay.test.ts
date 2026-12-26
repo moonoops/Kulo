@@ -1,21 +1,23 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { Harness, MemoryStorage, createRegistry, type Tx } from "@earendil-works/pi-durable";
-import type { TicketRecord } from "@kulo/protocol";
+import { Harness, InboxDoc, LiveDoc, MemoryStorage, createRegistry, type Tx } from "@earendil-works/pi-durable";
+import type { EnvNodeDescriptor, ExternalAgentRequest, TicketRecord } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BuiltinMemoryDoc, BuiltinMemoryService } from "../packages/hub/src/builtin-memory-service.js";
 import { HubMemoryRuntime, type HubMemoryRuntimeDeps } from "../packages/hub/src/hub-memory-runtime.js";
+import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
+import type { AcpMainBrainRelayDispatch } from "../packages/hub/src/chat-control.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-state.js";
 import { createMemoryLifecycleExtension } from "../packages/hub/src/memory-lifecycle.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
-import { isWorkerRelayCommitted, isWorkerRelayWakeCurrent, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
+import { claimAutomaticRework, isWorkerRelayCommitted, isWorkerRelayWakeCurrent, workerRelayOwnerKey } from "../packages/hub/src/scheduler-relay.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { captureDelegation } from "../packages/hub/src/ticket-delegation.js";
 import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
 import { createScriptedModels } from "./helpers/hub-harness.js";
-import { useTempDir } from "./helpers/temp-env.js";
+import { createGate, useTempDir, waitFor } from "./helpers/temp-env.js";
 
 const open: Harness[] = [];
 afterEach(async () => { for (const h of open.splice(0)) await h.close(ctx); });
@@ -67,7 +69,7 @@ async function fixture(queueMemory = false) {
     retainExternalMemory: vi.fn(async () => {}),
     commitProposedFacts: vi.fn(async () => {}),
     onTicketRelayCommitted: vi.fn(async () => {}),
-    onAcpMainBrainRelay: vi.fn(async (_relay: { promptText: string }) => {}),
+    onAcpMainBrainRelay: vi.fn(async (_relay: AcpMainBrainRelayDispatch) => {}),
     onOriginConversationRelayed: vi.fn(async () => {}),
     onInlineCandidateSettled: vi.fn(), onTicketSettled: vi.fn(),
   };
@@ -78,17 +80,31 @@ async function fixture(queueMemory = false) {
   const mutate = (fn: (ticket: TicketRecord, tx: Tx) => void | Promise<void>) => h.commit(async (tx) => {
     await fn((await tx.doc(KuloStateDoc)).tickets.T1!, tx);
   }, ctx);
-  const run = async (between?: Parameters<typeof mutate>[0], missing = false) => {
+  const add = async (id: string, index: number, changes: Partial<TicketRecord> = {}) => {
+    const worker = await h.createConversation({ ownership: { kind: "ownerless" }, agent }, ctx);
+    await mutate(async (_, tx) => {
+      const st = await tx.doc(KuloStateDoc);
+      st.tickets[id] = { ...structuredClone(seed), id, commandId: id, activeTaskId: 17 + index,
+        relayOwnerKey: await workerRelayOwnerKey(tx, cid), workerConversationId: Number(worker.id),
+        latestReport: { state: "ready", summary: "result-" + id, at: 1 }, ...changes };
+      st.conversationToTicket[String(worker.id)] = id;
+    });
+  };
+  const workerEntries: Record<string, unknown[]> = {};
+  const run = async (between?: Parameters<typeof mutate>[0], missing = false, id = "T1", index = 0, now = Date.now()) => {
     let first = true;
+    let sleepUntil: number | undefined;
     const runtime = {
-      snapshot: h.snapshot.bind(h), context: async () => ({ entries: [] }), now: Date.now,
+      snapshot: h.snapshot.bind(h), context: async () => ({ entries: workerEntries[id] ?? [] }), now: () => now,
       conversation: (id: typeof origin.id) => missing && id === origin.id ? undefined : h.conversation(id, ctx),
       commit: async (fn: (tx: Tx) => Promise<unknown>) => {
-        await h.commit(fn, ctx);
+        const result = await h.commit(fn, ctx) as { status?: string; until?: number } | undefined;
+        if (result?.status === "sleeping") sleepUntil = result.until;
         if (first && between) { first = false; await mutate(between); }
       },
     };
-    await phases.deliver_report(task as never, runtime as never, ctx);
+    await phases.deliver_report({ ...task, id: 17 + index, input: { ...task.input, ticketId: id } } as never, runtime as never, ctx);
+    return sleepUntil;
   };
   const abortTask = () => abort(task as never, { commit: h.commit.bind(h) } as never, ctx);
   const delivered = (id = origin.id) => h.commit((tx) => tx.submissionByRequest(id, "kulo:relay:T1:3"), ctx);
@@ -103,8 +119,181 @@ async function fixture(queueMemory = false) {
     expect(callbacks.retainExternalMemory).not.toHaveBeenCalled();
     expect(callbacks.commitProposedFacts).not.toHaveBeenCalled();
   };
-  return { h, memory, cid, callbacks, mutate, run, delivered, ticket, expectWithheld, wake, abortTask };
+  const at = (index: number, now: number) => run(undefined, false, "T" + (index + 1), index, now);
+  return { h, memory, cid, callbacks, mutate, run, delivered, ticket, expectWithheld, wake, abortTask, add, at, origin, workerEntries };
 }
+
+describe("worker relay arrival boundaries", () => {
+  it("admits built-in reports only as follow-ups without disturbing the active API generation", async () => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      delete (await tx.doc(KuloSettingsDoc)).model.mainBrain;
+      ticket.relayOwnerKey = await workerRelayOwnerKey(tx, f.cid);
+      await f.origin.admit(tx, { type: "input", requestId: "foreground", content: "foreground" });
+    });
+    const run = (await f.h.snapshot(LiveDoc, f.origin.id, ctx))?.run;
+    expect(run).toBeDefined();
+    await f.at(0, 100);
+    expect((await f.h.snapshot(LiveDoc, f.origin.id, ctx))?.run).toEqual(run);
+    expect((await f.h.snapshot(InboxDoc, f.origin.id, ctx))?.items).toMatchObject([
+      { mode: "followUp", entry: { kind: "kulo.worker_relay" } },
+    ]);
+    expect(f.callbacks.onAcpMainBrainRelay).not.toHaveBeenCalled();
+  });
+
+  it.each(["antigravity", "pi"] as const)("queues a real %s runner relay behind a streaming turn without steering it", async kind => {
+    const f = await fixture();
+    const provider = `acp:${kind}` as const, modelId = kind === "pi" ? "test/model" : "model";
+    const mainBrain = { provider, modelId, thinkingLevel: "medium" as const };
+    await f.mutate(async (ticket, tx) => {
+      (await tx.doc(KuloSettingsDoc)).model.mainBrain = mainBrain;
+      delete (await tx.doc(MainBrainStateDoc)).sessions[String(f.cid)];
+      ticket.relayOwnerKey = await workerRelayOwnerKey(tx, f.cid);
+    });
+    const env: EnvNodeDescriptor = { id: "local", name: "test", executionKind: "computer", online: true,
+      platform: process.platform, arch: process.arch, rootDir: "/tmp", capabilities: ["external-agents"] };
+    const gate = createGate(), prompts: string[] = [], interruptions: string[] = [];
+    let active: Extract<ExternalAgentRequest, { operation: "run" }> | undefined;
+    const runner = new MainBrainAcpRunner({
+      harness: f.h, pollIntervalMs: 5, onLiveChange: () => {},
+      envManager: {
+        localEnvId: env.id, getEnvDescriptor: () => env, listEnvs: () => [env],
+        requestExternalAgent: async (_, r) => {
+          if (r.operation === "run") { active = r; prompts.push(r.prompt); }
+          else if (r.operation === "inspect") await gate.promise;
+          else interruptions.push(r.operation);
+          const running = r.operation === "run" && prompts.length === 1;
+          return { type: "run", run: { kind, taskId: active!.taskId, runEpoch: active!.runEpoch,
+            id: active!.requestId, state: running ? "running" : "completed", text: running ? "partial" : "done",
+            events: [], permissions: [], nextSequence: running ? 1 : 2 } };
+        },
+      },
+      getSettings: () => ({
+        model: { mainBrain, defaultModel: "" },
+        externalClients: { test: { id: "test", kind, envId: env.id, executable: process.execPath,
+          verifiedAt: 1, updatedAt: 1, models: [{ id: modelId, name: modelId, isDefault: true }] } },
+      }),
+    });
+    let followUp: Promise<void> | undefined;
+    f.callbacks.onAcpMainBrainRelay.mockImplementation(async relay => { followUp = (await runner.enqueueRelay(relay))?.done; });
+    try {
+      const turn = runner.enqueueTurn({ topicId: "topic", conversationId: f.cid, promptText: "foreground" });
+      await waitFor(() => runner.getLiveOverlay(f.cid)?.streamingText === "partial", 2000);
+      await f.at(0, 100);
+      expect(runner.isRelayPending(f.cid, "kulo:relay:T1:3")).toBe(true);
+      expect(runner.getLiveOverlay(f.cid)).toMatchObject({ streamingText: "partial", queuedCount: 1, responseId: turn.turnId });
+      expect(prompts).toHaveLength(1);
+      gate.resolve();
+      await turn.done;
+      await followUp;
+      expect(interruptions).toEqual([]);
+      expect(prompts).toEqual([expect.stringContaining("foreground"), expect.stringContaining("private result")]);
+    } finally { gate.resolve(); await runner.close(); }
+  });
+
+  it("holds one fixed window across re-entry and leaves a running sibling for a later delivery", async () => {
+    const f = await fixture();
+    await f.add("T2", 1);
+    await f.add("T3", 2);
+    expect(await f.at(0, 100)).toBe(2100);
+    expect(await f.at(1, 2099)).toBe(2100);
+    expect(await f.at(0, 2099)).toBe(2100);
+    expect(await f.delivered()).toBeUndefined();
+    expect(await f.at(0, 2100)).toBeUndefined();
+    await f.at(1, 2100);
+    const { tickets } = (await f.h.snapshot(KuloStateDoc, ctx))!;
+    expect(tickets.T1?.finalRelay).toMatchObject({ state: "submitted", combined: [
+      { ticketId: "T2", runEpoch: 3, key: tickets.T2?.finalRelay?.key, deliverableRevision: expect.any(String) },
+    ] });
+    expect(tickets.T2?.finalRelay).toMatchObject({ state: "submitted", combinedPrimary: { ticketId: "T1", requestId: "kulo:relay:T1:3" } });
+    expect(tickets.T2?.verification?.ticketId).toBe("T2");
+    expect(tickets.T2?.finalRelayPending).toBeFalsy();
+    expect(f.callbacks.onTicketRelayCommitted).toHaveBeenCalledTimes(2);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledOnce();
+    expect(f.callbacks.onAcpMainBrainRelay.mock.calls[0]![0].promptText).toContain("result-T2");
+    expect(await f.wake()).toBe(true);
+    await f.at(2, 2101);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledTimes(2);
+  });
+
+  it("persists overflow until exactly 60 s after admission, while failure and blocked messages bypass both gates", async () => {
+    const f = await fixture();
+    await f.at(0, 100);
+    expect((await f.h.snapshot(KuloStateDoc, ctx))!.workerRelayAdmissions?.[f.cid]).toEqual([100]);
+    for (let i = 1; i < 4; i++) {
+      await f.add("T" + (i + 1), i);
+      expect(await f.at(i, 100 + i)).toBe(i === 3 ? 60_100 : undefined);
+    }
+    const before = (await f.h.snapshot(KuloStateDoc, ctx))!.tickets.T4!;
+    expect(before).toMatchObject({ status: "ready", finalRelayPending: true, finalRelay: { state: "pending" } });
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledTimes(3);
+    await f.add("T5", 4, { latestReport: { state: "failed", summary: "failure", at: 1 } });
+    await f.add("T6", 5, { latestReport: { state: "blocked", summary: "blocked", question: "help", at: 1 } });
+    await f.at(4, 105);
+    await f.at(5, 106);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledTimes(5);
+    expect(await f.at(3, 60_099)).toBe(60_100);
+    await f.at(3, 60_100);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledTimes(6);
+    const after = (await f.h.snapshot(KuloStateDoc, ctx))!.tickets.T4!;
+    expect(after.finalRelay).toMatchObject({ state: "submitted", key: before.finalRelay!.key });
+    expect(after.verification).toEqual(before.verification);
+    expect(f.callbacks.prepareTicketRelease).toHaveBeenCalledTimes(6);
+  });
+
+  it("does not delay or combine another sender's or agent's result", async () => {
+    const f = await fixture();
+    await f.add("T2", 1, { senderSource: { deviceId: "other", name: "other" } });
+    await f.add("T3", 2, { agentAssignment: { agentId: "other", source: "manual" } });
+    for (let i = 0; i < 3; i++) expect(await f.at(i, 100 + i)).toBeUndefined();
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledTimes(3);
+  });
+
+  it("admits immediately when a sibling is only queued behind the active worker", async () => {
+    const f = await fixture();
+    await f.add("T2", 1, { status: "queued" });
+    expect(await f.at(0, 100)).toBeUndefined();
+    expect((await f.ticket())?.finalRelay).toMatchObject({ state: "submitted" });
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledOnce();
+  });
+
+  it("uses the owner when no explicit agent is assigned, even for workers with different roles", async () => {
+    const f = await fixture();
+    await f.add("T2", 1, { role: "reviewer" });
+    await f.mutate(async (ticket, tx) => {
+      delete ticket.agentAssignment;
+      delete (await tx.doc(KuloStateDoc)).tickets.T2!.agentAssignment;
+    });
+    expect(await f.at(0, 100)).toBe(2100);
+    expect(await f.at(1, 1100)).toBe(2100);
+    await f.at(0, 2100);
+    expect(f.callbacks.onAcpMainBrainRelay).toHaveBeenCalledOnce();
+    expect((await f.ticket())?.finalRelay?.combined).toMatchObject([{ ticketId: "T2" }]);
+  });
+
+  it("keeps both paused receipts through task re-entry and invalidates the draft if a member changes", async () => {
+    const f = await fixture();
+    await f.mutate(async (ticket, tx) => {
+      delete (await tx.doc(KuloSettingsDoc)).model.mainBrain;
+      ticket.relayOwnerKey = await workerRelayOwnerKey(tx, f.cid);
+      (await tx.doc(KuloStateDoc)).pausedChats = { [f.cid]: [] };
+    });
+    await f.add("T2", 1);
+    expect(await f.at(0, 100)).toBe(2100);
+    expect(await f.at(1, 200)).toBe(2100);
+    await f.at(0, 2100);
+    await f.at(1, 2100);
+    await f.at(0, 2101);
+    const st = (await f.h.snapshot(KuloStateDoc, ctx))!;
+    expect(st.pausedChats?.[f.cid]).toHaveLength(1);
+    expect(st.workerRelayAdmissions?.[f.cid]).toBeUndefined();
+    expect(Object.values(st.tickets).map(t => t.finalRelay?.state)).toEqual(["pending", "pending"]);
+    expect(await f.wake()).toBe(true);
+    await f.mutate(async (_, tx) => { (await tx.doc(KuloStateDoc)).tickets.T2!.runEpoch++; });
+    expect(await f.wake()).toBe(false);
+    expect(await f.delivered()).toBeUndefined();
+  });
+});
 
 describe("worker report settlement and relay", () => {
   const delegate = async (ticket: TicketRecord, tx: Tx) => {
@@ -114,6 +303,38 @@ describe("worker report settlement and relay", () => {
     ticket.externalExecution!.clientId = "codex:local";
     await captureDelegation(tx, ticket, "fp");
   };
+
+  it("binds peer evidence and rework to the exact shared prompt without coupling submitted receipts", async () => {
+    const f = await fixture();
+    const source = { id: "source", url: "https://example.org/data", title: "Peer data" };
+    f.workerEntries.T2 = [{ model: [{ role: "assistant", kuloSearchSources: [source], kuloSearchSuggestions: ["follow"] }] }];
+    await f.add("T2", 1, { readOnly: true, acceptance: "check data",
+      latestReport: { state: "ready", at: 1, summary: `[link](${source.url})` } });
+    await f.mutate(async (ticket, tx) => {
+      await delegate(ticket, tx);
+      await delegate((await tx.doc(KuloStateDoc)).tickets.T2!, tx);
+    });
+    expect(await f.at(0, 100)).toBe(2100);
+    expect(await f.at(1, 200)).toBe(2100);
+    await f.at(0, 2100);
+    const text = f.callbacks.onAcpMainBrainRelay.mock.calls[0]?.[0].promptText;
+    expect(text).toContain("check data");
+    expect(text).toContain("No staged files to review");
+    expect(text).toContain("[Peer data](https://example.org/data)");
+    const submitted = await f.delivered();
+    await f.mutate(async (ticket, tx) => {
+      const entry = await tx.entry(submitted!.entry!);
+      expect(entry?.data).toMatchObject({ sources: [source], searchSuggestions: ["follow"] });
+      const peer = (await tx.doc(KuloStateDoc)).tickets.T2!;
+      await expect(claimAutomaticRework(tx, peer, "kulo:relay:T2:3", f.cid)).rejects.toMatchObject({ code: "review_expired" });
+      await claimAutomaticRework(tx, peer, "kulo:relay:T1:3", f.cid);
+      expect(peer.delegation!.reworkCount).toBe(1);
+      expect(ticket.delegation!.reworkCount).toBe(0);
+      peer.runEpoch++;
+      expect(await isWorkerRelayCommitted(tx, ticket.id, ticket.finalRelay!.key)).toBe(true);
+      expect(await isWorkerRelayWakeCurrent(tx, "kulo:relay:T1:3", f.cid)).toBe(false);
+    });
+  });
 
   it("delivers the authorized acceptance criteria as data without echoing unrelated task context", async () => {
     const f = await fixture();

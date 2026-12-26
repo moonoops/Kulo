@@ -438,5 +438,7 @@ export function ConversationMessageList(p: ConversationMessageListProps) {
       </Fragment>
     );
   };
-  return <>{responseMessages.map(renderRow("r"))}{standaloneLiveNode}{pendingMessages.map(renderRow("p"))}</>;
+  // React scopes keys to a sibling list. Keep queued and committed user
+  // rows in one list so promotion preserves the DOM node and keyboard focus.
+  return <>{[...responseMessages.map(renderRow("r")), standaloneLiveNode, ...pendingMessages.map(renderRow("p"))]}</>;
 }

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
@@ -37,6 +39,128 @@ type Entry = D.EntryRecord;
 type View = D.ConversationView;
 type Msg = P.ChatDisplayItem;
 type Live = P.LiveStreamState;
+
+export interface ProjectedThread {
+  projection: P.ThreadProjectionVersion & {
+    streamEpoch: string; runCursor: P.LiveRunCursor | null; tombstones?: P.ThreadTombstone[];
+  };
+  messages: Msg[]; live: Live; historyBefore?: number; runFirst?: D.EntryId | string;
+  lastEntriesRef: readonly Entry[]; lastInboxRef?: unknown;
+  lastPrivacyRevision: number; lastUploadRevision: number;
+}
+
+interface ThreadPrivacySource {
+  connectionManager: Pick<KuloConnections, "redactionRevision">;
+  uploads: Pick<KuloUploadStore, "revision" | "chatRevocations">;
+}
+export const threadPrivacyRevision = (source: ThreadPrivacySource) =>
+  source.connectionManager.redactionRevision + (source.uploads.chatRevocations ?? 0);
+
+// A queued entry has a negative display id. Durable placement preserves its request id
+// but stores the submission separately. Retain that exact alias for subsequent views.
+function carrySubmissions(messages: Msg[], previous?: Msg[]) {
+  if (!previous?.some(m => m.submissionId && m.requestId)) return messages;
+  const sent = new Map<string, number>();
+  for (const m of previous) if (m.role === "user" && m.requestId && m.submissionId) sent.set(m.requestId, m.submissionId);
+  return messages.map(m => {
+    const submissionId = m.role === "user" && m.requestId && !m.submissionId && sent.get(m.requestId);
+    return submissionId ? { ...m, submissionId } : m;
+  });
+}
+
+/** One per active Hub. Only projection creation advances either lane, never a read or a transport. */
+export class ThreadProjectionClock {
+  readonly streamEpoch = randomUUID();
+  #messages = 0;
+  #live = 0;
+  // A dropped watch can be opened again in this incarnation. Keep only removed ids, never their content.
+  readonly #removed = new Map<number, P.ThreadTombstone[]>();
+
+  page<T extends { conversationId?: number; messages: Msg[] }>(page: T, redaction: number, stamp?: ProjectedThread["projection"]) {
+    // Search can open a cold topic. It has no current-window watermark until watched.
+    const tombstones = page.conversationId === undefined ? undefined : this.#removed.get(page.conversationId);
+    const projection = stamp ?? {
+      streamEpoch: this.streamEpoch, privacyRevision: redaction + (tombstones?.length ?? 0), tombstones,
+      messagesRevision: 0, liveRevision: 0, runCursor: null, maxCommittedEntryId: page.messages.reduce((max, m) => Math.max(max, m.id), 0),
+    };
+    const hidden = new Set(tombstones?.map(t => t.entryId));
+    return { ...page, ...projection, messages: hidden.size ? page.messages.filter(m => !hidden.has(m.id)) : page.messages };
+  }
+
+  project(v: View, source: ThreadPrivacySource & {
+    messages: () => Msg[]; live: () => Live; external?: { turnId?: string; cancelled?: boolean };
+  }, prev?: ProjectedThread, memoize = false): ProjectedThread {
+    const { uploads, external } = source;
+    const cid = Number(v.conversation.id);
+    const inbox = v.docs["pi.inbox"];
+    const runFirst = external?.turnId ?? (v.docs["pi.live"] as D.LiveState | undefined)?.run?.first;
+    const historyBefore = v.before != null && v.entries[0] ? Number(v.entries[0].id) : undefined;
+    // Redacting a newly discovered invitation can itself extend the redaction set.
+    let redaction: number, messages: Msg[], live: Live;
+    do {
+      redaction = threadPrivacyRevision(source);
+      live = source.live();
+      const reuse = memoize && prev && prev.lastEntriesRef === v.entries && prev.lastInboxRef === inbox
+        && prev.lastPrivacyRevision === redaction && prev.lastUploadRevision === uploads.revision
+        && (live.busy === prev.live.busy || !live.queuedCount);
+      messages = reuse ? prev.messages : source.messages();
+    } while (redaction !== threadPrivacyRevision(source));
+
+    const prior = prev?.projection;
+    let tombstones = this.#removed.get(cid);
+    if (messages !== prev?.messages) {
+      if (tombstones) {
+        const hidden = new Set(tombstones.map(t => t.entryId));
+        messages = messages.filter(m => !hidden.has(m.id));
+      }
+      messages = carrySubmissions(messages, prev?.messages);
+    }
+    const changed = !prev || prev.historyBefore !== historyBefore || !isDeepStrictEqual(prev.messages, messages);
+    if (prev && changed) {
+      const visible = new Set(messages.map(m => m.id));
+      // Losing the head of a bounded watch is paging, not deletion. Queued ids are aliases.
+      const removed = prev.messages.filter(m => m.id > 0 && m.id >= (historyBefore ?? 1) && !visible.has(m.id));
+      if (removed.length) {
+        const present = new Set(v.entries.map(e => Number(e.id)));
+        const revision = redaction + (tombstones?.length ?? 0) + removed.length;
+        tombstones = [...(tombstones ?? []), ...removed.map(({ id }): P.ThreadTombstone => ({
+          entryId: id, revision, reason: prev.lastPrivacyRevision !== redaction ? "revoked" : present.has(id) ? "replaced" : "deleted",
+        }))];
+        this.#removed.set(cid, tombstones);
+      }
+    }
+    const privacyRevision = redaction + (tombstones?.length ?? 0);
+    const privacyChanged = prior?.privacyRevision !== privacyRevision;
+    const messagesRevision = !prior || changed || privacyChanged ? ++this.#messages : prior.messagesRevision;
+    const maxCommittedEntryId = prior && !changed ? prior.maxCommittedEntryId
+      : messages.reduce((max, m) => Math.max(max, m.id), prior?.maxCommittedEntryId ?? 0);
+
+    // A follow-up can start in the same durable commit as the preceding answer.
+    // Its first entry is stable across tool rounds, unlike the generation task id.
+    let runCursor = prior?.runCursor ?? null;
+    const starting = live.busy && (runCursor?.phase !== "running" ||
+      (prev?.runFirst != null && runFirst != null && prev.runFirst !== runFirst));
+    const liveChanged = !prev || starting || privacyChanged || !isDeepStrictEqual(prev.live, live);
+    if (liveChanged) {
+      if (starting) runCursor = { runId: randomUUID(), runSeq: 1, phase: "running" };
+      else if (runCursor) {
+        let phase = runCursor.phase;
+        if (!live.busy && phase === "running") {
+          const aborted = external?.cancelled || live.runFailure?.reason === "aborted";
+          phase = aborted ? "aborted" : live.runFailure ? "failed" : "completed";
+        }
+        runCursor = { ...runCursor, runSeq: runCursor.runSeq + 1, phase };
+      }
+    }
+    const liveRevision = !prior || liveChanged ? ++this.#live : prior.liveRevision;
+    return {
+      live, messages, historyBefore, runFirst, lastEntriesRef: v.entries, lastInboxRef: inbox,
+      lastUploadRevision: uploads.revision, lastPrivacyRevision: redaction,
+      projection: { streamEpoch: this.streamEpoch, messagesRevision, liveRevision, privacyRevision, maxCommittedEntryId, runCursor, tombstones },
+    };
+  }
+}
+
 type ToolMsg = {
   role?: string; toolCallId?: string; toolName?: string; isError?: boolean;
   details?: { sources?: unknown; searchSuggestions?: unknown; mcpApp?: unknown }; content?: Array<{ type?: string; text?: string }>;
@@ -411,12 +535,12 @@ export class HubMessageProjection {
     const scope = `conversation:${cid}`;
     const up = this.#d.uploads;
     return redactData(msgs.map((it) => {
-      const parts = P.getMessageParts(it).map((p) => {
+      const parts = P.getMessageParts(it).map((p, index) => {
         if (p.type === "ui") return { ...p, card: this.#cards.get(p.cardId) };
         if (!("assetId" in p)) return p;
         const r = up.getUpload(p.assetId)?.record;
         if (!r) return p;
-        if (r.ownerId != null && !r.referenceScopes?.includes(scope)) return { partId: p.partId, type: "markdown" as const, text: "附件不可用" };
+        if (r.ownerId != null && !r.referenceScopes?.includes(scope)) return { partId: `${it.id}:unavailable:${index}`, type: "markdown" as const, text: "附件不可用" };
         return { ...p, asset: compact({ ...up.toChatAttachment(r), transcript: p.asset?.transcript, captions: p.asset?.captions }) };
       });
       return compact({ ...it, parts, attachments: it.attachments ? parts.flatMap((p) => ("asset" in p && p.asset ? [p.asset] : [])) : undefined });

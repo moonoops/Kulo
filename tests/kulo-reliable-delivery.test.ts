@@ -24,6 +24,7 @@ import {
 } from "../packages/hub/src/chat-attachment-deliveries.js";
 import { submitAutomaticChatInput as subAuto } from "../packages/hub/src/chat-control.js";
 import { queuedChatEntries as qEntries } from "../packages/hub/src/chat-submissions.js";
+import { ThreadProjectionClock, type ProjectedThread } from "../packages/hub/src/hub-display-projection.js";
 import * as receipts from "../packages/hub/src/delivery-receipts.js";
 import {
   DeliveryReceiptDoc, assertValidReplyReference as validRef,
@@ -599,6 +600,105 @@ describe("Delivery Receipts, Attachment Grants & Recovery", () => {
 });
 
 describe("WebSocket Subscriptions, Ticket Deltas, ACK Attribution & HTTP/WS Security", () => {
+  it("invalidates old attachment projections only on withdrawal of a committed scope", async () => {
+    const fx = await openHub({ enableLocalEnv: false });
+    const { hub } = fx;
+    const initial = await rootV(hub);
+    const attachment = saveUp(hub, "scope.txt");
+    await deliv(hub, { ...chat("sent-grant"), attachments: [attachment] }, "sender");
+    await hub.rootConversation.waitForIdle(ctx);
+    const granted = await rootV(hub);
+    const visible = granted.messages.find(m => m.requestId === "sent-grant")!;
+    eq(visible.attachments?.map(a => a.id), [attachment.id]);
+    eq(granted.privacyRevision, initial.privacyRevision);
+    const old = await hub.getTopicHistory("root", visible.id + 1);
+    has(JSON.stringify(old), attachment.id);
+    const ws = await openCli(fx);
+    await commit(hub, async tx => { delete (await tx.doc(ChatAttachmentGrantsDoc)).byAsset[attachment.id]; });
+    const revoked = await rootV(hub);
+    no(JSON.stringify(revoked.messages), attachment.id);
+    expect(revoked.privacyRevision).toBeGreaterThan(old.privacyRevision);
+    const frame = await ws.wait("hub.messages", m => m.privacyRevision === revoked.privacyRevision);
+    no(JSON.stringify(frame), attachment.id);
+    no(JSON.stringify(await hub.getTopicHistory("root", visible.id + 1)), attachment.id);
+  });
+
+  it("keeps live deltas independent, updates edited rows without new ids and distinguishes evictions from revocations", () => {
+    const clock = new ThreadProjectionClock();
+    const cm = { redactionRevision: 0 };
+    const uploads = { revision: 0, chatRevocations: 0 };
+    const row = (id: number, text = "visible") => ({ id, role: "user" as const, text });
+    const view = { conversation: { id: 9 }, docs: {}, entries: [{ id: 1 }, { id: 3 }], before: "cursor" };
+    const project = (messages: ProjectedThread["messages"], streamingText: string, previous?: ProjectedThread) =>
+      clock.project(view as never, { connectionManager: cm, uploads, messages: () => messages,
+        live: () => ({ busy: true, streamingText, queuedCount: 0, activeTools: [] }) }, previous);
+    const initial = project([row(1), row(3), row(-42)], "a");
+    const live = project(initial.messages, "ab", initial);
+    eq(initial.projection.maxCommittedEntryId, 3);
+    eq(live.projection.messagesRevision, initial.projection.messagesRevision);
+    expect(live.projection.liveRevision).toBeGreaterThan(initial.projection.liveRevision);
+    expect(live.projection.runCursor!.runSeq).toBeGreaterThan(initial.projection.runCursor!.runSeq);
+    eq(live.projection.runCursor!.runId, initial.projection.runCursor!.runId);
+    const edited = project([row(1), row(3, "edited")], "ab", live);
+    expect(edited.projection.messagesRevision).toBeGreaterThan(live.projection.messagesRevision);
+    eq(edited.projection.liveRevision, live.projection.liveRevision);
+    view.entries = [{ id: 3 }, { id: 4 }];
+    const moved = project([row(3, "edited"), row(4)], "ab", edited);
+    expect(moved.projection.tombstones).toBeUndefined();
+    cm.redactionRevision++;
+    const masked = project([row(4)], "ab", moved);
+    expect(masked.projection.privacyRevision).toBeGreaterThan(moved.projection.privacyRevision);
+    eq(masked.projection.tombstones, [{ entryId: 3, revision: masked.projection.privacyRevision, reason: "revoked" }]);
+    eq(project([row(3), row(4)], "abc", masked).messages.map(m => m.id), [4]);
+  });
+
+  it("signs a projection once across WS, REST history and selection, invalidating old privacy and restart epochs", async () => {
+    const f = await openHub({ enableLocalEnv: false });
+    const { hub } = f;
+    const ws = await openCli(f);
+    const initial = await ws.wait("hub.snapshot");
+    mo(initial, { streamEpoch: expect.any(String), messagesRevision: expect.any(Number), liveRevision: expect.any(Number),
+      privacyRevision: expect.any(Number), maxCommittedEntryId: 0, runCursor: null });
+    const sample = "synthetic redactable part";
+    await appendUser(hub, initial.activeConversationId!, sample);
+    const update = await ws.wait("hub.messages", f => f.messages.some(m => m.text === sample));
+    const id = update.messages.at(-1)!.id;
+    const stamp = {
+      streamEpoch: initial.streamEpoch, privacyRevision: initial.privacyRevision, maxCommittedEntryId: id,
+      messagesRevision: update.messagesRevision, liveRevision: update.liveRevision, runCursor: null,
+    };
+    expect(update.messagesRevision).toBeGreaterThan(initial.messagesRevision!);
+    mo(await ws.wait("hub.live", f => f.messagesRevision === update.messagesRevision), stamp);
+    ws.send({ type: "topic.select", topicId: "root", selectionVersion: 1, requestId: "reselect" });
+    mo(await ws.wait("hub.messages", f => f.selectionVersion === 1), stamp);
+    mo(await ws.wait("hub.live", f => f.selectionVersion === 1), stamp);
+    for (const suffix of [`?before=${id + 1}`, `/${id}`]) {
+      mo((await f.api!.get("/api/topics/root/messages" + suffix)).data, stamp);
+    }
+    const entered = createGate(), release = createGate();
+    const cards = hub.uiCards.snapshot.bind(hub.uiCards);
+    const spy = vi.spyOn(hub.uiCards, "snapshot").mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return cards(...args);
+    });
+    const oldPage = hub.getTopicHistory("root", id + 1);
+    await entered.promise;
+    hub.connectionManager.rememberSecrets([sample]);
+    release.resolve();
+    await expect(oldPage).rejects.toMatchObject({ code: "conversation_query_changed" });
+    spy.mockRestore();
+    const masked = await rootV(hub);
+    expect(masked.privacyRevision).toBeGreaterThan(initial.privacyRevision!);
+    expect(masked.messagesRevision).toBeGreaterThan(update.messagesRevision!);
+    no(JSON.stringify(masked), sample);
+    no(JSON.stringify(await hub.getTopicHistory("root", id + 1)), sample);
+    await ws.close();
+    await f.close();
+    const restarted = await openHub({ stateDir: f.stateDir, enableLocalEnv: false });
+    expect((await rootV(restarted.hub)).streamEpoch).not.toBe(initial.streamEpoch);
+  });
+
   it("handles early subscriptions, select/sync races, shared watches & redacted deltas", async () => {
     const fx = await openHub({ enableLocalEnv: false });
     const { hub } = fx;
@@ -918,6 +1018,7 @@ describe("Durable Chat Interjections & Response Ownership", () => {
     await waitFor(async () => !(await rootV(fx.hub)).live.busy, 7_000);
     has(JSON.stringify(seen[1]?.messages), "second");
     const finalU = (await rootV(fx.hub)).messages.filter((m) => m.role === "user");
+    expect(finalU.find(m => m.requestId === "second")?.submissionId).toBe(ack2.submissionId);
     eq([finalU.every((m) => m.id > 0 && m.delivery === undefined), finalU.find((m) => m.requestId === "second")?.createdAt],
       [true, rec2.createdAt]);
     await fx.close();

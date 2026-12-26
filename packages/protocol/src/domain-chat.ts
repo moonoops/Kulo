@@ -1,3 +1,4 @@
+import type { ThreadProjectionFields } from "./thread-ledger.js";
 import { z } from "zod";
 import { CheckinSourcesSchema, PlanPreferenceIdsSchema } from "./ongoing-tasks.js";
 import type { ChatAttachment, ChatDisplayItem, LiveStreamState, TopicSummary } from "./domain.js";
@@ -213,7 +214,7 @@ export interface ConversationSearchPage {
   senders?: Pick<NonNullable<ChatDisplayItem["author"]>, "id" | "name">[];
   partialFileText?: boolean;
 }
-export interface ConversationMessageWindow { topicId: string; conversationId?: number; messageId: number; messages: ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
+export interface ConversationMessageWindow extends ThreadProjectionFields { topicId: string; conversationId?: number; messageId: number; messages: ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
 export interface ConversationFile { asset: ChatAttachment; messageId: number; role: "user" | "assistant" | "dispatch"; createdAt?: number }
 export interface ConversationFilesPage { items: ConversationFile[]; total: number; nextCursor?: string }
 

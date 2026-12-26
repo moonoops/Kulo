@@ -1,21 +1,24 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { ConversationId, TaskRuntime } from "@earendil-works/pi-durable";
+import type { ConversationId, TaskRuntime, Tx } from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import { isEffectiveExternalReadOnly } from "@kulo/protocol";
 import { evaluateInlineClaim } from "./android-delivery.js";
 import { isAcpMainBrainConversationInTx, submitAutomaticChatInputWithMeta, type AcpMainBrainRelayDispatch } from "./chat-control.js";
 import { compact } from "./core/validation.js";
+import { isDetachedOwner } from "./main-brain-state.js";
 import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import * as ES from "./scheduler-external-settle.js";
-import { isWorkerRelayCommitted, isWorkerRelayOriginCurrent, workerRelayKey } from "./scheduler-relay.js";
+import {
+  isWorkerRelayCommitted, isWorkerRelayOriginCurrent, isWorkerRelayWakeCurrent, ordinaryRelayRetryAt, recordOrdinaryRelay,
+  workerRelayGroup, workerRelayKey,
+} from "./scheduler-relay.js";
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
 import { workspaceAuthor, workspaceMember } from "./workspace-context.js";
 import { KuloSettingsDoc } from "./settings.js";
 import {
-  collectAssignmentResults,
   prepareSequentialAssignmentAdvanceInTx,
   type PreparedSequentialAdvanceOutcome,
   type SequentialAdvanceHost,
@@ -24,6 +27,72 @@ import { publishMemberUpdate } from "./workspace-delivery.js";
 import { workerFollowUpBlock } from "./ticket-handoff.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import { computeDeliverableRevision, isVerificationAcceptedForCurrentTicket } from "./work-verification.js";
+
+function ordinaryReport(t: P.TicketRecord) {
+  return t.status === "ready" && t.latestReport?.state === "ready" && !t.latestReport.question
+    && !t.latestReport.readOnlyViolation && !t.externalExecution?.pendingPermissions?.length
+    && t.requestedReplyEpoch !== t.runEpoch && !S.hasPendingWorkspaceApply(t) && !t.waiting;
+}
+
+type Evidence = ReturnType<typeof ES.collectSearchEvidence>;
+function citedEvidence(report: P.WorkerReportRecord, { evidence, availableSources }: Evidence) {
+  const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
+  const searchSuggestions = sources.length
+    ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
+  return { sources, searchSuggestions };
+}
+
+/** Set the cut-off in the settlement transaction, before another worker can
+ * finish. Re-entering deliver_report must never move an existing cut-off. */
+export function openWorkerRelayWindow(st: S.KuloDurableState, t: P.TicketRecord, now: number, evidence: Evidence) {
+  if (!ordinaryReport(t) || !t.finalRelay) return;
+  const group = workerRelayGroup(t);
+  let parallel = false;
+  for (const peer of Object.values(st.tickets)) {
+    if (peer.id === t.id || peer.originConversationId !== t.originConversationId || peer.waiting) continue;
+    const running = peer.status === "running" && peer.requestedReplyEpoch !== peer.runEpoch;
+    const until = peer.finalRelayPending && peer.finalRelay?.state === "pending"
+      && peer.finalRelay.runEpoch === peer.runEpoch && peer.finalRelay.batchUntil;
+    if ((!running && !until) || workerRelayGroup(peer) !== group) continue;
+    if (until && until > now) {
+      t.finalRelay.batchUntil = until;
+      break;
+    }
+    parallel ||= running;
+  }
+  if (parallel) t.finalRelay.batchUntil ??= now + 2_000;
+  if (t.finalRelay.batchUntil && evidence.availableSources.length) {
+    const cited = citedEvidence(t.latestReport!, evidence);
+    if (cited.sources.length) t.finalRelay.pendingCitations = cited;
+  }
+}
+
+async function collectReadyPeers(tx: Tx, st: S.KuloDurableState, cur: P.TicketRecord) {
+  const others: P.TicketRecord[] = [];
+  const until = cur.finalRelay?.batchUntil;
+  if (until === undefined || !ordinaryReport(cur) || cur.latestReport?.overflowAsset) return others;
+  const cid = cur.originConversationId!;
+  const ordered = st.workspaceReplies?.[cid]?.remaining.length;
+  if (cur.relayAssistant?.mainBrain) {
+    const current = st.topics?.[st.conversationToTopic?.[cid] ?? ""]?.assistant ?? (await tx.doc(KuloSettingsDoc)).model;
+    if (isDetachedOwner(cid, current, cur.relayAssistant)) return others;
+  }
+  const group = workerRelayGroup(cur);
+  const source = (t: P.TicketRecord) => t.memberExecution?.sourceEntryId ?? t.agentAssignment?.sourceEntryId;
+  for (const t of Object.values(st.tickets)) {
+    const receipt = t.finalRelay;
+    if (t.id === cur.id || !t.finalRelayPending || receipt?.state !== "pending" || receipt.batchUntil !== until
+      || t.activeTaskId !== undefined || receipt.runEpoch !== t.runEpoch || !ordinaryReport(t)
+      || t.deliveryClaim === "inline_waiting" || t.deliveryClaim === "claimed_inline"
+      || workerRelayGroup(t) !== group || receipt.key !== workerRelayKey(t) || !await isWorkerRelayOriginCurrent(tx, t)) continue;
+    // Detached reviews and private report pages authorize one specific
+    // ticket. File publication and ordered replies bind to the user's request.
+    if (t.latestReport?.overflowAsset || ((ordered || cur.latestReport?.attachments?.length || t.latestReport?.attachments?.length)
+      && source(cur) !== source(t))) continue;
+    others.push(t);
+  }
+  return others;
+}
 
 export interface WorkerReportDelivery {
   key: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId: number;
@@ -34,26 +103,26 @@ export interface WorkerReportDelivery {
 export async function deliverWorkerRelay(
   rt: TaskRuntime<WorkerTicketTaskInput, WorkerTicketTaskState, null, object>, ctx: Context, deps: WorkerTicketTaskDependencies,
   taskId: number, pending: Readonly<P.TicketRecord>, relay: WorkerReportDelivery,
-  { evidence, availableSources }: ReturnType<typeof ES.collectSearchEvidence>, waitingReason?: P.TicketWait["reason"],
+  evidence: Evidence, waitingReason?: P.TicketWait["reason"],
   spawnNextWorkerTaskInTx?: SequentialAdvanceHost["spawnNextWorkerTaskInTx"],
 ) {
   const { id: ticketId, runEpoch } = pending;
   const { key, title, role, boardId, reviewTicketId, originConvId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
   const targetConv = await rt.conversation(originConvId as ConversationId, ctx);
-  const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
-  const searchSuggestions = sources.length
-    ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
+  const cached = pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay.pendingCitations : undefined;
+  const { sources, searchSuggestions } = cached ?? citedEvidence(report, evidence);
   const requestId = `kulo:relay:${ticketId}:${runEpoch}`;
-  let busy = false;
+  let retryAt: number | undefined;
   let notifyInline = false, submittedToChat = false;
   let committed: P.TicketRecord | undefined;
+  let committedPeers: P.TicketRecord[] = [];
   let acpRelay: AcpMainBrainRelayDispatch | undefined;
   await rt.commit(async (tx) => {
     const st = await tx.doc(S.KuloStateDoc), cur = st.tickets[ticketId];
     const receipt = cur?.finalRelay;
-    if (!cur || !receipt || receipt.taskId !== taskId || receipt.runEpoch !== runEpoch || receipt.state !== "pending" || receipt.key !== key) return undefined;
+    if (!cur?.finalRelayPending || !receipt || receipt.taskId !== taskId || receipt.runEpoch !== runEpoch || receipt.state !== "pending" || receipt.key !== key) return undefined;
     const sameRun = cur.runEpoch === runEpoch && cur.activeTaskId === undefined;
-    const eligible = sameRun && cur.finalRelayPending && cur.deliveryClaim !== "claimed_inline"
+    const eligible = sameRun && cur.deliveryClaim !== "claimed_inline"
       && cur.status === (report.state === "blocked" ? "waiting" : report.state === "failed" ? "failed" : "ready")
       && workerRelayKey(cur) === key && await isWorkerRelayOriginCurrent(tx, cur);
     if (!eligible || !targetConv || Number(targetConv.id) !== originConvId) {
@@ -90,11 +159,18 @@ export async function deliverWorkerRelay(
       }
       cur.deliveryClaim = "escalated";
     }
-    const batch = await collectAssignmentResults(tx, st, cur);
-    if (batch.busy) { busy = true; return; }
+    const ordinary = ordinaryReport(cur);
+    if (ordinary) {
+      const now = rt.now();
+      // Apply backpressure before admitting the batch. Once admitted, the
+      // built-in inbox and native enqueueRelay both use a follow-up boundary.
+      const until = Math.max(receipt.batchUntil ?? 0, ordinaryRelayRetryAt(st, originConvId, now) ?? 0);
+      if (until > now) { retryAt = until; return; }
+    }
     const handover = cur.memberExecution ? await deps.prepareMemberRelay?.(tx, cur) : undefined;
-    if (handover === "busy") { busy = true; return; }
+    if (handover === "busy") { retryAt = rt.now() + 500; return; }
     if (handover === "withheld") { receipt.state = "withheld"; delete cur.finalRelayPending; return; }
+    const others = await collectReadyPeers(tx, st, cur);
     let preparedAdvance: PreparedSequentialAdvanceOutcome = { kind: "none" };
     if (!paused && report.state === "ready" && spawnNextWorkerTaskInTx) {
       // Preflight only (never commit T2 before main-brain review completes without rework/steer).
@@ -105,7 +181,7 @@ export async function deliverWorkerRelay(
     }
     const eventTools = [...new Set([
       ...ES.resolveRelayEventTools(stagedDiff, boardId, report),
-      ...batch.others.flatMap(t => ES.resolveRelayEventTools(t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff, t.boardId, t.latestReport!)),
+      ...others.flatMap(t => ES.resolveRelayEventTools(t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff, t.boardId, t.latestReport!)),
     ])];
     if (!isAcpOrigin && eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
     const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff, { acpMainBrain: isAcpOrigin, ticketId }) : [];
@@ -128,22 +204,28 @@ export async function deliverWorkerRelay(
       ticketId, title, role: cur.memberExecution?.name ?? role, previewOnly: cur.memberExecution?.previewOnly, boardId, reviewTicketId, report, stagedLines, sources, uncertainReason, hasNativeSession,
       acpMainBrain: isAcpOrigin, cannotResume, acceptance, noStagedFiles,
     }));
-    const peers = batch.others.map(t => {
+    const peers = others.map(t => {
       const diff = S.hasPendingWorkspaceApply(t) && (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff);
       return formatWorkerRelayMessage(compact({
-        ticketId: t.id, title: t.title, role: t.memberExecution!.name, previewOnly: t.memberExecution?.previewOnly, report: t.latestReport!,
-        boardId: t.boardId, reviewTicketId: t.reviewTicketId, acceptance: t.acceptance,
+        ticketId: t.id, title: t.title, role: t.memberExecution?.name ?? t.role, previewOnly: t.memberExecution?.previewOnly, report: t.latestReport!,
+        sources: t.finalRelay?.pendingCitations?.sources,
+        noStagedFiles: !diff && (isEffectiveExternalReadOnly(t)
+          || (t.externalExecution?.workspaceMode === "staged" && t.externalExecution.stagedDiff?.hasChanges === false)),
+        boardId: t.boardId, reviewTicketId: t.reviewTicketId,
+        acceptance: t.delegation && t.acceptance ? deps.redact?.(t.acceptance) ?? t.acceptance : undefined,
         stagedLines: diff ? formatStagedDiffRelayLines(diff, { acpMainBrain: isAcpOrigin, ticketId: t.id }) : [],
         acpMainBrain: isAcpOrigin, hasNativeSession: !!t.externalExecution?.sessionId,
         cannotResume: workerFollowUpBlock(t) === "settled", uncertainReason: t.externalExecution?.uncertainReason,
       }));
     });
-    const pendingAssets = [...new Set([cur, ...batch.others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
+    const batchSources = [...sources, ...others.flatMap(t => t.finalRelay?.pendingCitations?.sources ?? [])];
+    const suggestions = [...new Set([...searchSuggestions, ...others.flatMap(t => t.finalRelay?.pendingCitations?.searchSuggestions ?? [])])];
+    const pendingAssets = [...new Set([cur, ...others].flatMap(t => t.latestReport?.attachments?.map(a => a.id) ?? []))];
     const primaryDelivRev = computeDeliverableRevision(cur, report);
-    const combinedMembers = batch.others.length
+    const combinedMembers = others.length
       ? [
           { ticketId: cur.id, runEpoch: cur.runEpoch, deliverableRevision: primaryDelivRev, relayKey: key },
-          ...batch.others.map((t) => ({
+          ...others.map((t) => ({
             ticketId: t.id,
             runEpoch: t.runEpoch,
             deliverableRevision: computeDeliverableRevision(t, t.latestReport),
@@ -164,11 +246,11 @@ export async function deliverWorkerRelay(
         data: compact({
           ...(reporter && { workspaceAuthor: { ...workspaceAuthor(reporter, cur.memberExecution?.authorThinkingLevelOverride, cur.memberExecution?.authorThinkingLevelLabel) } }),
           requestId, ticketId, runEpoch: cur.runEpoch, relayKey: key, deliverableRevision: primaryDelivRev,
-          combinedMembers,
+          combinedMembers, ordinaryRelay: ordinary || undefined,
           title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
           pendingAssets: pendingAssets.length ? pendingAssets : undefined,
-          question: report.question ?? null, sources: sources.length ? sources : undefined,
-          searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
+          question: report.question ?? null, sources: batchSources.length ? batchSources : undefined,
+          searchSuggestions: suggestions.length ? suggestions : undefined,
         }),
       },
     }, rt.now());
@@ -178,25 +260,33 @@ export async function deliverWorkerRelay(
     const queuedInPaused = !submittedToChat && Boolean(st.pausedChats?.[String(originConvId)]?.some((draft) => draft.requestId === requestId));
     receipt.state = submittedToChat ? "submitted" : queuedInPaused ? "pending" : "withheld";
     delete cur.finalRelayPending;
+    delete receipt.pendingCitations;
     if (submittedToChat || queuedInPaused) {
-      if (batch.others.length) {
-        receipt.combined = batch.others.map((t) => ({
+      if (ordinary && submittedToChat) recordOrdinaryRelay(st, originConvId, rt.now());
+      if (others.length) {
+        receipt.combined = others.map((t) => ({
           ticketId: t.id,
           runEpoch: t.runEpoch,
           deliverableRevision: computeDeliverableRevision(t, t.latestReport),
           key: t.finalRelay!.key,
         }));
-        for (const t of batch.others) {
+        for (const t of others) {
           t.finalRelay!.state = submittedToChat ? "submitted" : "pending";
           t.finalRelay!.combinedPrimary = { ticketId: cur.id, runEpoch: cur.runEpoch, requestId };
           delete t.finalRelayPending;
+          delete t.finalRelay!.pendingCitations;
         }
+        if (submittedToChat) committedPeers = cloneDurable(others);
       }
       if (submittedToChat) committed = cloneDurable(cur);
     }
     return undefined;
   }, ctx);
-  if (busy) return "busy" as const;
+  if (retryAt !== undefined) {
+    if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
+    if (pending.finalRelay?.runEpoch !== runEpoch || notifyInline) deps.onTicketsChanged?.();
+    return retryAt;
+  }
   // Publish the claim and its receipt together. The push consumer must never see an unclaimed result.
   deps.onTicketsChanged?.();
   if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
@@ -204,9 +294,13 @@ export async function deliverWorkerRelay(
     const warn = (operation: string) => (err: unknown) => {
       console.warn("[KuloWorkerRelay]", ticketId, operation, deps.redact?.(String(err)) ?? "failed");
     };
-    const current = async () => {
+    const current = async (id?: string, relayKey?: string) => {
       let valid = false;
-      await rt.commit(async (tx) => { valid = await isWorkerRelayCommitted(tx, ticketId, key); return undefined; }, ctx);
+      await rt.commit(async (tx) => {
+        valid = id && relayKey ? await isWorkerRelayCommitted(tx, id, relayKey)
+          : await isWorkerRelayWakeCurrent(tx, requestId, originConvId);
+        return undefined;
+      }, ctx);
       return valid;
     };
     if (waitingReason && await current()) deps.onTicketWaiting?.(ticketId, waitingReason);
@@ -216,14 +310,15 @@ export async function deliverWorkerRelay(
     if (acpRelay && deps.onAcpMainBrainRelay && await current()) {
       await Promise.resolve(deps.onAcpMainBrainRelay(acpRelay, ctx)).catch(warn("wake"));
     }
-    if (deps.onTicketRelayCommitted && await current()) await deps.onTicketRelayCommitted(ticketId, key, ctx);
-    if (committed.externalExecution && !committed.memberExecution && isVerificationAcceptedForCurrentTicket(committed)) {
-      if (report.state === "ready" && report.proposedFacts?.length && deps.commitProposedFacts && await current()) {
-        await deps.commitProposedFacts(committed, report.proposedFacts, ctx).catch(warn("facts"));
+    for (const member of [committed, ...committedPeers]) {
+      const result = member.latestReport!, memberKey = member.finalRelay!.key;
+      const valid = () => current(member.id, memberKey);
+      if (deps.onTicketRelayCommitted && await valid()) await deps.onTicketRelayCommitted(member.id, memberKey, ctx);
+      if (!member.externalExecution || member.memberExecution || !isVerificationAcceptedForCurrentTicket(member)) continue;
+      if (result.state === "ready" && result.proposedFacts?.length && deps.commitProposedFacts && await valid()) {
+        await deps.commitProposedFacts(member, result.proposedFacts, ctx).catch(warn("facts"));
       }
-      if (deps.retainExternalMemory && await current()) {
-        await deps.retainExternalMemory(committed, report, ctx).catch(warn("report"));
-      }
+      if (deps.retainExternalMemory && await valid()) await deps.retainExternalMemory(member, result, ctx).catch(warn("report"));
     }
   }
 }

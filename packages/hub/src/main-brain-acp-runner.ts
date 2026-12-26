@@ -100,6 +100,7 @@ export class MainBrainAcpRunner {
   static isActiveForSettings(s: { model?: Pick<P.ModelGatewayConfig, "mainBrain"> } | undefined) { return P.isMainBrainProviderId(s?.model?.mainBrain?.provider); }
   isActiveForSettings(s = this.#d.getSettings()) { return MainBrainAcpRunner.isActiveForSettings(s); }
   isBusy(cid: number) { return this.#active.has(cid) || this.#draining.has(cid) || Boolean(this.#queues.get(cid)?.length); }
+  getProjectionRun(cid: number) { return { turnId: this.#overlays.get(cid)?.responseId, cancelled: this.#active.get(cid)?.cancelled }; }
   getLiveOverlay(cid: number): DS.MainBrainLiveOverlay | undefined {
     const o = this.#overlays.get(cid);
     return o ? { ...o, activeTools: o.activeTools.map((t) => ({ ...t })) } : undefined;

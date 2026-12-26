@@ -393,3 +393,94 @@ it("blocks changed topic locations and stale ticket steering while allowing stop
   next.rx(ak("ticket.stop", "stop"));
   await adv(0);
 });
+
+const clock = (messagesRevision: number, liveRevision: number, streamEpoch = "alpha", privacyRevision = 0) =>
+  ({ messagesRevision, liveRevision, streamEpoch, privacyRevision, maxCommittedEntryId: messagesRevision });
+const runCursor = (runSeq: number, phase = "running") => ({ runId: "run", runSeq, phase });
+
+it("keeps queued animation frames across stale selections and independently stale snapshot lanes", async () => {
+  const ws = await mount();
+  vi.stubGlobal("requestAnimationFrame", (fn: () => void) => setTimeout(fn, 16));
+  vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+  ws.rx(vs(0, "root", { ...clock(2, 1), messages: [msg(2)] }),
+    F("messages", { ...clock(3, 5), messages: [msg(3)] }),
+    F("live", { ...clock(3, 5), runCursor: runCursor(4), live: live(true, 4) }),
+    vs(2, "A", { ...clock(100, 100) }),
+    vs(0, "root", { ...clock(4, 2), messages: [msg(4)], runCursor: runCursor(1), live: live(true, 1) }));
+  await adv(17);
+  at("root", { messages: [msg(4)], live: live(true, 4) });
+  ws.rx(vs(0, "root", { ...clock(1, 6), messages: [msg(1)], runCursor: runCursor(5, "completed") }),
+    F("live", { ...clock(4, 7), runCursor: runCursor(6), live: live(true) }));
+  await adv(17);
+  has({ messages: [msg(4)], live: live() });
+});
+
+it("rejects retired epochs and scopes pages to the requested range and privacy generation", async () => {
+  const ws = await mount();
+  const snapAt = (n: number, epoch: string) => vs(0, "root", { ...clock(n, n, epoch), messages: [msg(8)], historyBefore: 8 });
+  ws.rx(snapAt(20, "old"), snapAt(1, "new"), snapAt(31, "old"),
+    F("messages", { ...clock(30, 30, "old"), messages: [msg(30)] }));
+  const get = vi.spyOn(kuloRest, "getTopicHistory").mockResolvedValue({
+    ...clock(1, 1, "new"), messages: [msg(2), msg(8), msg(9)], hasMore: true, beforeEntryId: 2,
+  });
+  try {
+    await ren().loadEarlierMessages();
+    eq(ren().messages, [msg(2), msg(8)]);
+    get.mockResolvedValue({ ...clock(1, 1, "new"), messages: [msg(1)], hasMore: false });
+    const inflight = ren().loadEarlierMessages();
+    ws.rx(F("messages", { ...clock(2, 2, "new", 1), messages: [msg(10)] }));
+    await inflight;
+    eq(ren().messages, [msg(10)]);
+    ws.rx(F("messages", { ...clock(1, 1, "new", 2), messages: [msg(9)], tombstones: [{ entryId: 10, revision: 2, reason: "revoked" }] }));
+    eq(ren().messages, []);
+  } finally { get.mockRestore(); }
+});
+
+it("binds an ACK arriving after a failure and a submission-only echo without consuming the wrong conversation", async () => {
+  const ws = await mount();
+  ws.rx(vs(0, "root", { ...clock(1, 1), activeConversationId: 9 }));
+  await adv(0);
+  await ren().enqueueWs({ type: "chat.send", requestId: "late", topicId: "root", expectedConversationId: 9, content: "hello" });
+  await adv(0);
+  ws.rx(F("error", { action: "chat.send", requestId: "late", message: "failed" }));
+  await adv(0);
+  expect(ren().outboxRecords[0]?.state).toBe("failed");
+  const ack = (conversationId: number) => F("ack", { action: "chat.send", requestId: "late", topicId: "root", conversationId, submissionId: 12 });
+  ws.rx(ack(8), F("messages", { ...clock(2, 1), conversationId: 9, messages: [{ ...msg(12), submissionId: 12 }] }));
+  await adv(0);
+  expect(ren().outboxRecords[0]?.state).toBe("failed");
+  expect(ren().messages[0]?.requestId).toBeUndefined();
+  ws.rx(ack(9));
+  await adv(0);
+  expect(ren().outboxRecords[0]?.state).toBe("accepted");
+  expect(ren().messages[0]?.requestId).toBe("late");
+});
+
+it("fences incomplete privacy updates and accepts only an authoritative restart", async () => {
+  const ws = await mount();
+  const tombstones = [{ entryId: 1, revision: 1, reason: "deleted" }];
+  ws.rx(vs(0, "root", { ...clock(5, 1, "one", 1), messages: [msg(2)], tombstones }),
+    F("messages", { ...clock(4, 1, "one", 2), messages: [msg(2)], tombstones }));
+  eq(ren().messages, []);
+  expect(ofT(ws, SS)).toHaveLength(1);
+  ws.rx(vs(0, "root", { ...clock(6, 2, "one", 2), messages: [msg(3)] }),
+    F("live", { ...clock(7, 7, "two"), live: live(true), conversationId: 200 }));
+  has({ messages: [msg(3)], live: live() });
+  ws.rx(vs(0, "root", { ...clock(1, 1, "two"), messages: [msg(4)] }));
+  eq(ren().messages, [msg(4)]);
+});
+
+it("discards cached bodies immediately if a REST page discovers bulk redaction first", async () => {
+  const ws = await mount();
+  ws.rx(vs(0, "root", { ...clock(1, 1), messages: [msg(3)], historyBefore: 3 }));
+  const get = vi.spyOn(kuloRest, "getTopicHistory").mockResolvedValue({
+    ...clock(2, 2, "alpha", 1), messages: [msg(1)], hasMore: false,
+  });
+  try {
+    await ren().loadEarlierMessages();
+    eq(ren().messages, []);
+    expect(ofT(ws, SS)).toHaveLength(1);
+    ws.rx(vs(0, "root", { ...clock(2, 2, "alpha", 1), messages: [msg(4)] }));
+    eq(ren().messages, [msg(4)]);
+  } finally { get.mockRestore(); }
+});

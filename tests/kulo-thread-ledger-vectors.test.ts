@@ -1,161 +1,160 @@
 import { describe, expect, it } from "vitest";
-import ledger from "./fixtures/thread-ledger-vectors.json" with { type: "json" };
+import {
+  reduceThreadLedger, threadPageItems, threadSendKey, type ChatDisplayItem, type ThreadEvent, type ThreadLedger,
+} from "@kulo/protocol";
+import { currentThreadPage, type HubState, type PatchHubState } from "../packages/web/src/kulo-api";
+import { dispatchHubWsMessage, type IncomingHubMsg, type WsCtx } from "../packages/web/src/kulo-api-ws";
+import { bindSendAliases, mergeChatSubmissions, outboxSubmissions, type ReliableOutboxRecord } from "../packages/web/src/features/chat/reliable-outbox";
+import fixture from "./fixtures/thread-ledger-vectors.json" with { type: "json" };
 
-// Validate the shared data contract here. The clients will replay the JSON independently.
-const sequences = {
-  live_then_stale_snapshot: ["snapshot", "live", "snapshot"],
-  terminal_then_late_live: ["live", "live"],
-  queued_to_committed: ["optimistic", "queued", "committed"],
-  failed_then_late_success: ["optimistic", "failed", "committed"],
-  same_text_cross_device: ["optimistic", "committed"],
-  same_text_different_attachments: ["optimistic", "optimistic", "committed"],
-  old_page_vs_newer_privacy_revocation: ["snapshot", "privacy", "page"],
-  hub_restart_stream_epoch: ["snapshot", "snapshot", "live"],
-  cluster_failover: ["snapshot", "snapshot", "committed", "committed"],
-  watch_direct_and_relay_duplicate: ["committed", "committed"],
-};
+const { scopes, vectors } = fixture;
+const scopeOf = (name: string) => scopes[name as keyof typeof scopes];
+type Event = typeof vectors[number]["events"][number];
+type Row = typeof vectors[number]["expected"]["messages"][number];
 
-type Name = keyof typeof sequences;
-type Version = { messagesRevision: number; liveRevision: number; privacyRevision: number; maxCommittedEntryId: number };
-type Run = { runId: string; runSeq: number; phase: string; text: string } | null;
-type Tombstone = { entryId: number; revision: number; reason: string };
-interface Message {
-  entryId?: number;
-  requestId?: string;
-  submissionId?: string;
-  deviceId?: string;
-  attachmentIds?: string[];
-  text: string;
-  role: string;
-}
-type Row = Message & { sendKey: string; status: string };
-interface Event extends Partial<Message>, Partial<Version> {
-  kind: string;
-  scope: string;
-  version?: Version;
-  transport?: string;
-  message?: Message;
-  messages?: Message[];
-  run?: Run;
-  tombstones?: Tombstone[];
-}
-interface Vector {
-  name: string;
-  events: Event[];
-  expected: { scope: string; version: Version; messages: Row[]; run: Run; tombstones: Tombstone[] };
-}
-const vectors: Vector[] = ledger.vectors;
-
-function checkProjection({ events, expected }: Vector) {
-  expect(Object.hasOwn(ledger.scopes, expected.scope)).toBe(true);
-  for (const event of events) expect(Object.hasOwn(ledger.scopes, event.scope)).toBe(true);
-  const current = events.filter(event => event.scope === expected.scope);
-  const versions = current.map(event => event.version ?? event);
-  for (const key of ["messagesRevision", "liveRevision", "privacyRevision"] as const) {
-    const values = versions.map(version => version[key] ?? 0);
-    expect(values.every(n => Number.isSafeInteger(n) && n >= 0)).toBe(true);
-    expect(expected.version[key]).toBe(Math.max(...values));
+function replayLedger(events: Event[]) {
+  let ledger: ThreadLedger | undefined;
+  for (const e of events) {
+    ledger = reduceThreadLedger(ledger, { ...e, scope: scopeOf(e.scope) } as ThreadEvent);
   }
-  const ids = expected.messages.flatMap(row => row.entryId === undefined ? [] : [row.entryId]);
-  expect(expected.version.maxCommittedEntryId).toBe(Math.max(0, ...ids));
-  expect(new Set(ids).size).toBe(ids.length);
-  expect(new Set(expected.messages.map(row => row.sendKey)).size).toBe(expected.messages.length);
-  const sources = current.flatMap(e => e.messages ?? (e.message ? [e.message] : []));
-  for (const row of expected.messages) {
-    const key = row.requestId ? "req:" + row.requestId : row.submissionId ? "sub:" + row.submissionId : "entry:" + row.entryId;
-    expect(row.sendKey).toBe(key);
-    expect(row.status).toBe(row.entryId === undefined ? "pending" : "committed");
-    const source = row.entryId === undefined
-      ? current.find(e => e.kind === "optimistic" && e.requestId === row.requestId)
-      : sources.find(m => m.entryId === row.entryId);
-    expect(source?.text).toBe(row.text);
-    expect(source?.attachmentIds).toEqual(row.attachmentIds);
-    expect(expected.tombstones.some(t => t.entryId === row.entryId)).toBe(false);
-  }
-  expect(expected.tombstones).toEqual(current.flatMap(e => e.tombstones ?? []));
-  expect(expected.run).toEqual(current.find(e =>
-    (e.liveRevision ?? e.version?.liveRevision) === expected.version.liveRevision)?.run ?? null);
+  const { scope, version, run, messages, tombstones } = ledger!;
+  return { scope, version, run, messages, tombstones };
 }
 
-function checkSameText(events: Event[], rows: Row[]) {
-  expect(events[0]!.text).toBe(events.at(-1)!.message!.text);
-  expect(rows.map(row => [row.status, row.requestId])).toEqual([
-    ["committed", events.at(-1)!.message!.requestId], ["pending", events[0]!.requestId],
-  ]);
-  expect(rows[0]!.requestId).not.toBe(rows[1]!.requestId);
+// Exercise the same incoming frame dispatcher and outbox projection as the browser.
+// The fixture has opaque submission ids. The Hub wire encodes them as positive integers.
+function replayWeb(events: Event[]) {
+  const subs = [...new Set(events.map(e => e.submissionId ?? e.message?.submissionId).filter(Boolean))];
+  const sub = (id?: string) => id ? subs.indexOf(id) + 1 : undefined;
+  const item = (m: Omit<Row, "status" | "sendKey">): ChatDisplayItem => ({
+    id: m.entryId!, role: m.role as ChatDisplayItem["role"], text: m.text,
+    requestId: m.requestId, submissionId: sub(m.submissionId),
+    attachments: m.attachmentIds?.map(id => ({ id, name: id, size: 1, mimeType: "text/plain", kind: "file", url: id })),
+  });
+  const records: ReliableOutboxRecord[] = [];
+  let state = { recentMessages: [], outboxRecords: records, ticketSnapshotVersion: 0, topicActivities: {}, agentTerminal: null } as unknown as HubState;
+  const patch: PatchHubState = update => { state = typeof update === "function" ? update(state) : { ...state, ...update }; };
+  const ctx = {
+    ws: {}, sock: {}, r: { topic: "root", selVer: 0, seenIds: new Set() },
+    ops: { patch, applyDeliveryIdentity() {}, cancelLive() {} }, acceptsFrame: () => true,
+  } as unknown as WsCtx;
+  const dispatch = (frame: object) => dispatchHubWsMessage(frame as IncomingHubMsg, ctx);
+  const snapshot = (scope: typeof scopes.primary, e?: Event) => dispatch({
+    type: "hub.snapshot", selectionVersion: 0, activeTopicId: scope.topicId, activeConversationId: scope.conversationId,
+    deliveryIdentity: scope, streamEpoch: scope.streamEpoch, ...e?.version,
+    messages: e?.messages?.map(item) ?? [], topics: [], tickets: [],
+    runCursor: e?.run, live: { busy: e?.run?.phase === "running", activeTools: [], queuedCount: 0, streamingText: e?.run?.text },
+  });
+  const windows = new Map<string, Map<number, ChatDisplayItem>>();
+  if (events[0]!.kind !== "snapshot") snapshot(scopeOf(events[0]!.scope));
+  for (const e of events) {
+    const scope = scopeOf(e.scope);
+    const { streamEpoch, topicId, conversationId } = scope;
+    const fields = { streamEpoch, topicId, conversationId };
+    const window = windows.get(streamEpoch) ?? new Map<number, ChatDisplayItem>();
+    windows.set(streamEpoch, window);
+    switch (e.kind) {
+      case "snapshot":
+        for (const row of e.messages!) window.set(row.entryId, item(row));
+        snapshot(scope, e);
+        break;
+      case "live":
+        dispatch({ type: "hub.live", ...fields, liveRevision: e.liveRevision, runCursor: e.run,
+          live: { busy: e.run!.phase === "running", streamingText: e.run!.text, activeTools: [], queuedCount: 0 } });
+        break;
+      case "optimistic":
+        records.push({
+          scope: "test", id: e.requestId!, sequence: records.length + 1, createdAt: 0, state: "sending", attempt: 1, nextAttemptAt: 0,
+          envelope: { type: "chat.send", topicId, content: e.text!, requestId: e.requestId!, expectedConversationId: conversationId,
+            attachments: item({ ...e, text: e.text!, role: "user" }).attachments },
+        });
+        break;
+      case "queued": {
+        const r = records.find(r => r.id === e.requestId)!;
+        Object.assign(r, { state: "accepted", ack: { submissionId: sub(e.submissionId), conversationId } });
+        const queued = item({ ...e, text: r.envelope.type === "chat.send" ? r.envelope.content : "", role: "user" });
+        dispatch({ type: "hub.messages", ...fields, messages: [queued] });
+        expect(mergeChatSubmissions(state.recentMessages, outboxSubmissions(records), topicId, conversationId)).toEqual([queued]);
+        break;
+      }
+      case "failed":
+        records.find(r => r.id === e.requestId)!.state = "failed";
+        break;
+      case "committed":
+        window.set(e.message!.entryId, item(e.message!));
+        dispatch({ type: "hub.messages", ...fields, messagesRevision: e.messagesRevision,
+          maxCommittedEntryId: Math.max(...window.keys()), messages: [...window.values()] });
+        break;
+      case "privacy":
+        dispatch({ type: "hub.messages", ...fields, messagesRevision: 0, privacyRevision: e.privacyRevision, tombstones: e.tombstones, messages: [] });
+        break;
+      case "page":
+        if (currentThreadPage({ ...fields, privacyRevision: e.privacyRevision }, ctx.r.thread)) {
+          const rows = threadPageItems(e.messages!.map(item), e.beforeEntryId!, state.recentMessages, ctx.r.thread!.tombstones, x => x.id);
+          patch({ recentMessages: [...rows, ...state.recentMessages] });
+        }
+        break;
+      default: throw new Error(e.kind);
+    }
+  }
+  const { scope, version, run, tombstones } = ctx.r.thread!;
+  const messages = mergeChatSubmissions(state.recentMessages, outboxSubmissions(records), scope.topicId, scope.conversationId).map(m => {
+    const submissionId = m.submissionId ? subs[m.submissionId - 1] : undefined;
+    return {
+      sendKey: threadSendKey({ requestId: m.requestId, submissionId, entryId: m.id }),
+      requestId: m.requestId, submissionId, entryId: m.clientSubmission ? undefined : m.id, role: m.role, text: m.text,
+      attachmentIds: m.attachments?.map(a => a.id), status: m.clientSubmission ? "pending" : "committed",
+    };
+  });
+  expect(state.live.busy).toBe(run?.phase === "running");
+  return { scope, version, run: run && { ...run, text: state.live.streamingText }, messages, tombstones };
 }
 
 describe("four-client thread ledger vectors", () => {
-  it("defines exactly the shared scenarios and separates restart from primary promotion", () => {
-    expect(ledger.schemaVersion).toBe(1);
-    expect(vectors.map(v => v.name).sort()).toEqual(Object.keys(sequences).sort());
-    const { primary, restarted, promoted } = ledger.scopes;
-    expect(new Set([primary.streamEpoch, restarted.streamEpoch, promoted.streamEpoch]).size).toBe(3);
-    expect(restarted).toEqual({ ...primary, streamEpoch: restarted.streamEpoch });
-    expect(promoted.nodeId).not.toBe(primary.nodeId);
-    expect(promoted).toEqual({ ...primary, nodeId: promoted.nodeId, streamEpoch: promoted.streamEpoch });
+  it("keeps ten distinct scenarios including restart and primary promotion", () => {
+    expect(fixture.schemaVersion).toBe(1);
+    expect(new Set(vectors.map(v => v.name)).size).toBe(10);
+    expect(scopes.restarted.nodeId).toBe(scopes.primary.nodeId);
+    expect(scopes.promoted.nodeId).not.toBe(scopes.primary.nodeId);
+  });
+  it.each(vectors)("$name", ({ events, expected }) => {
+    const scope = scopeOf(expected.scope);
+    expect(replayLedger(events)).toEqual({ ...expected, scope });
+    const { nodeId: _, ...wire } = scope;
+    expect(replayWeb(events)).toEqual({ ...expected, scope: wire });
   });
 
-  it.each(vectors)("$name", vector => {
-    const { events, expected, name } = vector;
-    expect(events.map(e => e.kind)).toEqual(sequences[name as Name]);
-    checkProjection(vector);
-    const first = events[0]!, second = events[1]!, last = events.at(-1)!;
-    const rows = expected.messages;
-    switch (name) {
-      case "live_then_stale_snapshot":
-        expect(last.version!.liveRevision).toBeLessThan(second.liveRevision!);
-        expect(last.version!.messagesRevision).toBeGreaterThan(first.version!.messagesRevision);
-        expect(expected.run).toEqual(second.run);
-        expect(rows.map(m => m.entryId)).toEqual(last.messages!.map(m => m.entryId));
-        break;
-      case "terminal_then_late_live":
-        expect([expected.run!.phase, last.run!.phase]).toEqual(["completed", "running"]);
-        expect(first.run!.runId).toBe(last.run!.runId);
-        expect(first.run!.runSeq).toBeGreaterThan(last.run!.runSeq);
-        break;
-      case "queued_to_committed":
-        expect(second.entryId).toBeLessThan(0);
-        expect(second.requestId).toBe(first.requestId);
-        expect(last.message!.requestId).toBeUndefined();
-        expect(last.message!.submissionId).toBe(second.submissionId);
-        expect(rows).toMatchObject([{ requestId: first.requestId, submissionId: second.submissionId, status: "committed" }]);
-        break;
-      case "failed_then_late_success":
-        expect(second.requestId).toBe(first.requestId);
-        expect(last.message!.requestId).toBe(first.requestId);
-        expect(rows).toMatchObject([{ requestId: first.requestId, status: "committed" }]);
-        break;
-      case "same_text_cross_device":
-        checkSameText(events, rows);
-        expect(first.deviceId).not.toBe(last.message!.deviceId);
-        break;
-      case "same_text_different_attachments":
-        checkSameText(events, rows);
-        expect(first.attachmentIds).not.toEqual(second.attachmentIds);
-        expect(last.message!.attachmentIds).toEqual(second.attachmentIds);
-        break;
-      case "old_page_vs_newer_privacy_revocation":
-        expect(last.privacyRevision).toBeLessThan(second.privacyRevision!);
-        expect(last.messages![0]).toEqual(first.messages![0]);
-        expect(expected.tombstones).toEqual([{ entryId: last.messages![0]!.entryId, revision: second.privacyRevision, reason: "revoked" }]);
-        expect(rows.map(m => m.entryId)).toEqual([first.messages![1]!.entryId]);
-        break;
-      case "hub_restart_stream_epoch":
-      case "cluster_failover":
-        expect(second.scope).toBe(name === "cluster_failover" ? "promoted" : "restarted");
-        expect(second.version!.messagesRevision).toBeLessThan(first.version!.messagesRevision);
-        expect(last.scope).toBe(first.scope);
-        expect(expected.scope).toBe(second.scope);
-        expect(expected.run).toBeNull();
-        expect(rows.map(m => m.entryId)).toEqual(name === "cluster_failover"
-          ? [second.messages![0]!.entryId, events[2]!.message!.entryId] : [second.messages![0]!.entryId]);
-        break;
-      case "watch_direct_and_relay_duplicate":
-        expect([first.transport, last.transport]).toEqual(["direct", "relay"]);
-        expect(last).toEqual({ ...first, transport: "relay" });
-        expect(rows).toMatchObject([{ entryId: first.message!.entryId, submissionId: first.message!.submissionId }]);
-        break;
-    }
+  it("fences the current run even after a newer run starts, including a higher late revision", () => {
+    const scope = scopes.primary;
+    const live = (runId: string, runSeq: number, phase: "running" | "aborted"): ThreadEvent =>
+      ({ scope, kind: "live", liveRevision: runSeq, run: { runId, runSeq, phase } });
+    const one = reduceThreadLedger(undefined, live("one", 1, "aborted"));
+    const two = reduceThreadLedger(one, live("two", 2, "running"));
+    expect(reduceThreadLedger(two, live("one", 3, "running"))).toEqual(two);
+    expect(reduceThreadLedger(two, { ...live("two", 4, "running"), scope: { ...scope, generation: "other" } })).toEqual(two);
+  });
+
+  it("adds missing page entries only below the requested bound and keeps the live watermark", () => {
+    const scope = scopes.primary;
+    const message = (entryId: number, text: string) => ({ entryId, text, role: "user" });
+    const start = reduceThreadLedger(undefined, { kind: "committed", scope, messagesRevision: 5, message: message(5, "new") });
+    const paged = reduceThreadLedger(start, { kind: "page", scope, messagesRevision: 4, beforeEntryId: 8,
+      messages: [message(-1, "queued"), message(2, "old"), message(5, "stale"), message(8, "outside")] });
+    expect(paged.messages.map(m => m.text)).toEqual(["old", "new"]);
+    expect(paged.version).toEqual(start.version);
+  });
+
+  it("never downgrades a committed send on a legacy queued replay, even in an overlapping window", () => {
+    const scope = scopes.primary;
+    const row = { role: "user" as const, text: "echo", requestId: "a", submissionId: 7 };
+    const sent = { ...row, id: 10 }, queued = { ...row, id: -7 };
+    const committed = reduceThreadLedger(undefined, { scope, kind: "messages", messages: [{ ...row, entryId: sent.id }] });
+    const next = reduceThreadLedger(committed, { scope, kind: "messages", messages: [{ ...row, entryId: queued.id }] });
+    expect(next.messages).toEqual(committed.messages);
+    expect(bindSendAliases([queued], [sent], [])).toEqual([sent]);
+    expect(bindSendAliases([queued, sent], [], [])).toEqual([sent]);
+    expect(bindSendAliases([sent, { ...queued, requestId: undefined }], [], [])).toEqual([sent]);
+    const other = { ...queued, requestId: "other" };
+    expect(bindSendAliases([other], [sent], [])).toEqual([other]);
   });
 });

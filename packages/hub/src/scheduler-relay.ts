@@ -11,7 +11,7 @@ import { isActiveSettingsConversation, parseSettingsTopicConversationId, Setting
 import { workspaceMemoryGrantCurrent } from "./workspace-memory-grant.js";
 import { BuiltinMemoryDoc } from "./summary-source-doc.js";
 import { KuloSettingsDoc } from "./settings.js";
-import { CoordinatorEventEntry, isActiveRootConversation, KuloStateDoc, WorkerRelayEntry } from "./state.js";
+import { CoordinatorEventEntry, isActiveRootConversation, type KuloDurableState, KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { currentDelegationOwner } from "./ticket-delegation.js";
 import { isTicketClosed } from "./ticket-card-view.js";
 import { isWorkerProjectGrantCurrent } from "./worker-project-scope.js";
@@ -46,12 +46,42 @@ export async function workerRelayOwnerKey(tx: ReadTx, conversationId: number): P
 function runIdentity(t: Ticket) {
   const e = t.externalExecution;
   return {
+    authorityEpoch: t.delegation?.authorityEpoch,
     delegation: t.delegation?.id, grant: t.delegation?.executor.bindingKey, id: t.id, createdAt: t.createdAt, commandId: t.commandId, runEpoch: t.runEpoch, worker: t.workerConversationId,
     role: t.role, assignment: t.agentAssignment, parentTicketId: t.parentTicketId, envId: t.envId, workspaceDir: t.workspaceDir,
     originTopicId: t.originTopicId, originConversationId: t.originConversationId,
     runId: e?.runId, binding: e?.binding, model: e?.modelId, projectId: t.projectId, projectRevision: t.projectRevision,
     grantRevision: t.grantRevision, directoryId: t.directoryId, connections: t.connectionIds, revisions: t.connectionRevisions,
   };
+}
+
+// The agent is the speaker reviewing the results. Different delegated workers
+// can report to the same speaker, never to another group member.
+export function workerRelayGroup(t: Ticket) {
+  const m = t.memberExecution;
+  return canonicalFingerprint({
+    conversation: t.originConversationId, owner: t.relayOwnerKey, principal: t.senderSource?.deviceId,
+    agent: m?.authorId ?? t.agentAssignment?.agentId ?? t.relayOwnerKey, project: t.projectId, grant: t.grantRevision,
+    authorityEpoch: t.delegation?.authorityEpoch, memory: t.externalExecution?.memoryScope,
+    privacyClass: m?.scope, previewOnly: m?.previewOnly,
+  });
+}
+
+const recentAdmissions = (st: KuloDurableState, cid: number, now: number) =>
+  (st.workerRelayAdmissions?.[cid] ?? []).filter(at => at > now - 60_000);
+
+export function ordinaryRelayRetryAt(st: KuloDurableState, cid: number, now: number) {
+  const recent = recentAdmissions(st, cid, now);
+  // Paused drafts reserve capacity until actual admission. A long pause must
+  // neither consume the next minute nor allow an unbounded burst on resume.
+  const reserved = st.pausedChats?.[cid]?.filter(d => d.entry?.kind === WorkerRelayEntry.kind
+    && asRecord(d.entry.data)?.ordinaryRelay).length ?? 0;
+  if (recent.length + reserved >= 3) return recent.length ? Math.min(...recent) + 60_000 : now + 1000;
+}
+
+export function recordOrdinaryRelay(st: KuloDurableState, cid: number, now: number) {
+  st.workerRelayAdmissions ??= {};
+  st.workerRelayAdmissions[cid] = [...recentAdmissions(st, cid, now), now].slice(-3);
 }
 
 export function matchesWorkerRelayRun(live: Ticket, expected: Ticket) {
@@ -156,25 +186,35 @@ export function workerRelayKey(t: Ticket): string {
 }
 
 export async function isWorkerRelayCommitted(tx: ReadTx, ticketId: string, key: string): Promise<boolean> {
+  return validateWorkerRelay(tx, ticketId, key, false);
+}
+
+async function validateWorkerRelay(tx: ReadTx, ticketId: string, key: string, resuming: boolean): Promise<boolean> {
   const st = await tx.doc(KuloStateDoc);
   const t = st.tickets[ticketId];
   const receipt = t?.finalRelay;
   if (!t || !receipt || receipt.runEpoch !== t.runEpoch || t.deliveryClaim === "inline_waiting"
     || receipt.key !== key || (t.activeTaskId !== undefined && t.activeTaskId !== receipt.taskId)
     || (workerRelayKey(t) !== key && receipt.viewKey !== workerRelayKey(t))) return false;
-  const requestId = `kulo:relay:${t.id}:${t.runEpoch}`;
+  const requestId = receipt.combinedPrimary?.requestId ?? `kulo:relay:${t.id}:${t.runEpoch}`;
   const inPaused = Boolean(t.originConversationId && st.pausedChats?.[String(t.originConversationId)]?.some((d) => d.requestId === requestId));
-  const drainedFromPaused = receipt.state === "pending" && !t.finalRelayPending && !inPaused
-    && Boolean(t.originConversationId && await tx.submissionByRequest?.(t.originConversationId as ConversationId, requestId));
-  if (receipt.state !== "inline" && receipt.state !== "submitted" && !drainedFromPaused) return false;
+  const validDraft = receipt.state === "pending" && !t.finalRelayPending
+    && (inPaused ? resuming : Boolean(t.originConversationId && await tx.submissionByRequest?.(t.originConversationId as ConversationId, requestId)));
+  if (receipt.state !== "inline" && receipt.state !== "submitted" && !validDraft) return false;
   if ((receipt.state === "inline") !== (t.deliveryClaim === "claimed_inline")) return false;
+  // Only the shared prompt depends on every peer. A later revision of T2
+  // cannot undo a previously verified T1 submission.
+  if (!resuming) return isWorkerRelayOriginCurrent(tx, t);
   for (const ref of receipt.combined ?? []) {
     const peer = st.tickets[ref.ticketId];
     const peerLiveOk = peer?.finalRelay?.key === ref.key
       && (workerRelayKey(peer) === ref.key || peer.finalRelay?.viewKey === workerRelayKey(peer));
     if (!peer || peer.originConversationId !== t.originConversationId ||
-        peer.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId ||
-        (peer.finalRelay?.state !== "submitted" && !(drainedFromPaused && peer.finalRelay?.state === "pending" && !peer.finalRelayPending)) ||
+        (ref.runEpoch !== undefined && (peer.runEpoch !== ref.runEpoch || peer.finalRelay?.runEpoch !== ref.runEpoch)) ||
+        (receipt.batchUntil !== undefined && peer.finalRelay?.combinedPrimary?.requestId !== requestId) ||
+        (receipt.batchUntil !== undefined ? workerRelayGroup(peer) !== workerRelayGroup(t)
+          : peer.memberExecution?.sourceEntryId !== t.memberExecution?.sourceEntryId) ||
+        (peer.finalRelay?.state !== "submitted" && !(validDraft && peer.finalRelay?.state === "pending" && !peer.finalRelayPending)) ||
         !peerLiveOk || !await isWorkerRelayOriginCurrent(tx, peer)) return false;
   }
   return isWorkerRelayOriginCurrent(tx, t);
@@ -215,15 +255,9 @@ export async function isWorkerRelayWakeCurrent(
   }
   if (match[4]) return false;
   if (t.finalRelay?.runEpoch === t.runEpoch) {
-    const st = await tx.doc(KuloStateDoc);
-    const inPaused = Boolean(st.pausedChats?.[String(conversationId)]?.some((d) => d.requestId === requestId));
-    if (t.finalRelay.state === "pending" && !t.finalRelayPending && t.finalRelay.key === workerRelayKey(t)) {
-      if (inPaused || Boolean(await tx.submissionByRequest?.(conversationId as ConversationId, requestId))) {
-        return isWorkerRelayOriginCurrent(tx, t);
-      }
-      return false;
-    }
-    return t.finalRelay.state === "submitted" && isWorkerRelayCommitted(tx, t.id, t.finalRelay.key);
+    if (t.finalRelay.combinedPrimary || t.finalRelay.state === "inline") return false;
+    if (t.finalRelay.state === "pending" && t.finalRelay.key !== workerRelayKey(t)) return false;
+    return validateWorkerRelay(tx, t.id, t.finalRelay.key, true);
   }
   // Recovery can still deliver a blocked coordinator question without a final report.
   return t.status === "waiting" && t.waiting?.reason === "coordinator" && isWorkerRelayOriginCurrent(tx, t);
@@ -601,7 +635,12 @@ export async function recordTicketDeliveryInTx(
  * keeps the original lineage and never grants another automatic repair. */
 export async function claimAutomaticRework(tx: ReadTx, t: TicketRecord, requestId: string, cid: number | undefined) {
   const d = t.delegation;
-  if (!cid || !d || requestId !== `kulo:relay:${t.id}:${t.runEpoch}` || !await isWorkerRelayWakeCurrent(tx, requestId, cid)) {
+  const st = await tx.doc(KuloStateDoc), owner = t.finalRelay?.combinedPrimary;
+  const primary = owner && st.tickets[owner.ticketId];
+  const bound = owner ? primary?.runEpoch === owner.runEpoch && requestId === `kulo:relay:${owner.ticketId}:${owner.runEpoch}`
+    && primary.finalRelay?.combined?.some(ref => ref.ticketId === t.id && ref.runEpoch === t.runEpoch && ref.key === t.finalRelay?.key)
+    : requestId === `kulo:relay:${t.id}:${t.runEpoch}`;
+  if (!cid || !d || !bound || !await isWorkerRelayWakeCurrent(tx, requestId, cid)) {
     throw new KuloHttpError(409, "review_expired", "原任务或验收权限已改变，请用户核对。");
   }
   // An in-scope clarification from a blocked worker is not a revision of a
@@ -612,7 +651,6 @@ export async function claimAutomaticRework(tx: ReadTx, t: TicketRecord, requestI
   if (t.status !== "ready" || t.latestReport?.state !== "ready") {
     throw new KuloHttpError(409, "review_expired", "原任务或验收权限已改变，请用户核对。");
   }
-  const st = await tx.doc(KuloStateDoc);
   const lineage = Object.values(st.tickets).filter(other => other.delegation?.rootTicketId === d.rootTicketId);
   if (d.reworkCount >= 1 || lineage.some(other => other.delegation!.reworkCount >= 1)) {
     throw new KuloHttpError(409, "rework_limit", "这项委托已自动返工一次，请说明剩余问题并交由用户决定。");

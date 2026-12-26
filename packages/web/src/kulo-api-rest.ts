@@ -5,7 +5,7 @@ import { getLanguage, translate as t, type KuloLanguage } from "./kulo-i18n";
 import { ProviderCatalogCache } from "./features/settings/provider-catalog";
 
 export type AssistantWorkspaceView = P.AssistantWorkspaceSnapshot;
-export interface ChatHistoryPage { conversationId?: number; messages: P.ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
+export interface ChatHistoryPage extends P.ThreadProjectionFields { conversationId?: number; messages: P.ChatDisplayItem[]; beforeEntryId?: number; hasMore: boolean }
 export interface MediaSession {
   expiresAt: number;
   limits: {

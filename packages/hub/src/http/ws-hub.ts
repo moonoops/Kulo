@@ -6,6 +6,7 @@ import type * as P from "@kulo/protocol";
 import type { ApnsPushRuntime } from "../apns-runtime.js";
 import { attachComputerPreviewSocket } from "../computer-preview-socket.js";
 import { compact } from "../core/validation.js";
+import { threadPrivacyRevision } from "../hub-display-projection.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
 import { topicActivity } from "../topic-activity.js";
@@ -58,7 +59,7 @@ export async function createHubWsHub(
     hub, () => devices.hubId, cluster.buildClusterClientSummary,
     (id) => (devices.isPersonalClient(id) ? devices.mobilePresence.readCursors(id) : undefined),
   );
-  const clientEvents = new ClientEventStream(publishClientSnapshot, hub, () => hub.connectionManager.redactionRevision);
+  const clientEvents = new ClientEventStream(publishClientSnapshot, hub, () => threadPrivacyRevision(hub));
 
   const sendMatching = (encoded: string, pred: (m: ClientMeta) => boolean) => {
     for (const [ws, m] of clients) if (ws.readyState === ws.OPEN && pred(m)) ws.send(encoded);
@@ -122,10 +123,10 @@ export async function createHubWsHub(
         lastActivities.set(topicId, sig);
         bc({ type: "hub.topic_activity", topicId, activity });
       }
-      const conv = conversationId === undefined ? {} : { conversationId };
+      const projection = { topicId, conversationId, ...viewOpts?.projection };
       const list: Array<MsgOf<"hub.messages"> | MsgOf<"hub.live">> = [
-        ...(viewOpts?.messagesChanged === false ? [] : [{ type: "hub.messages" as const, topicId, ...conv, messages, historyBefore: hub.getTopicHistoryBefore(topicId) }]),
-        { type: "hub.live" as const, topicId, ...conv, live },
+        ...(viewOpts?.messagesChanged === false ? [] : [{ type: "hub.messages" as const, ...projection, messages, historyBefore: viewOpts?.historyBefore }]),
+        { type: "hub.live" as const, ...projection, live },
       ];
       const hasSse = clientEvents.hasTopicChannel(topicId);
       for (const frame of list) {
@@ -224,8 +225,9 @@ export async function createHubWsHub(
           if (!isCurrent(reqSel)) return;
           meta.topic = v.topicId;
           send({ type: "hub.topic_activity", topicId: v.topicId, activity: topicActivity(v.messages, v.live) });
-          send({ type: "hub.messages", topicId: v.topicId, conversationId: v.conversationId, messages: v.messages, historyBefore: v.historyBefore, selectionVersion: reqSel.version });
-          send({ type: "hub.live", topicId: v.topicId, conversationId: v.conversationId, live: v.live, selectionVersion: reqSel.version });
+          const { messages, historyBefore, live, ...projection } = v;
+          send({ type: "hub.messages", ...projection, messages, historyBefore, selectionVersion: reqSel.version });
+          send({ type: "hub.live", ...projection, live, selectionVersion: reqSel.version });
         });
       } catch (error) {
         if (!isCurrent(reqSel)) return;

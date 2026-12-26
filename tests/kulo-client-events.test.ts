@@ -359,11 +359,18 @@ describe.skipIf(!hasWatchTestConnector)("Watch TLS SSE & HTTPS commands", () => 
     const [modern, legacy] = [await openSse(true), await openSse(false)];
     const snap = (await modern.until(SNAP)).message;
     match(snap, { activeTopicId: T, activeConversationId: topic.conversationId, deliveryIdentity: DI, topicReadAt: {} });
-    await legacy.until(SNAP);
+    const projection = { streamEpoch: snap.streamEpoch, messagesRevision: snap.messagesRevision,
+      liveRevision: snap.liveRevision, privacyRevision: snap.privacyRevision, maxCommittedEntryId: snap.maxCommittedEntryId };
+    match((await legacy.until(SNAP)).message, projection);
+    match((await f.sub({ type: "topic.select", topicId: T, selectionVersion: 1 })).snapshot, projection);
     await f.hub.harness.commit((tx) => tx.appendEntry(UserEntry, topic.conversationId as ConversationId, {
       model: [{ role: "user", content: "selected SSE message", timestamp: Date.now() }],
     }), BACKGROUND_CONTEXT);
-    await modern.until("hub.messages", (m) => m.topicId === T && m.messages.some((i) => i.text === "selected SSE message"));
+    const update = (await modern.until("hub.messages", (m) => m.topicId === T && m.messages.some((i) => i.text === "selected SSE message"))).message;
+    expect(update.messagesRevision).toBeGreaterThan(snap.messagesRevision!);
+    match((await modern.until("hub.live", m => m.messagesRevision === update.messagesRevision)).message, {
+      streamEpoch: snap.streamEpoch, messagesRevision: update.messagesRevision, liveRevision: update.liveRevision,
+    });
     await seedTicket(f.hub, "local", "sse-ticket", {
       title: "SSE ticket", commandId: "sse-test", goal: "test", status: "closed",
       workspaceDir: "", workerConversationId: 5, createdAt: 1, updatedAt: 1,

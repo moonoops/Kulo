@@ -23,7 +23,7 @@ import { abortConversationSafely } from "./conversation-abort.js";
 import { ConversationQueries } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
-import { entryTimestamp } from "./hub-display-projection.js";
+import { entryTimestamp, threadPrivacyRevision, ThreadProjectionClock, type ProjectedThread } from "./hub-display-projection.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding, assertProjectDataPolicy } from "./projects.js";
 import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
@@ -75,12 +75,11 @@ export function assertTargetDeviceOnline(env: Pick<EnvManager, "getEnvDescriptor
   if (!d?.online) fail(409, "target_device_unavailable", "目标设备尚未连接。");
   if (!P.canTargetEnvForExecution(d)) fail(409, "target_device_unsupported", "该移动设备不支持远程执行任务，无法设为目标执行设备。");
 }
-export interface WatchedTopicCache {
-  topicId: string; conversation: D.Conversation; watch: D.ConversationWatch; messages: Msg[]; live: Live;
-  notificationBaseline: TopicNotificationBaseline; lastEntriesRef?: readonly D.EntryRecord[]; lastInboxRef?: unknown;
-  lastRedactionRevision?: number; lastUploadRevision?: number; lastPreview?: Preview;
+export interface WatchedTopicCache extends ProjectedThread {
+  topicId: string; conversation: D.Conversation; watch: D.ConversationWatch;
+  notificationBaseline: TopicNotificationBaseline; lastPreview?: Preview;
 }
-export type TopicView = Pick<WatchedTopicCache, "topicId" | "messages" | "live"> & { conversationId: number; historyBefore?: number };
+export type TopicView = Pick<WatchedTopicCache, "topicId" | "messages" | "live" | "historyBefore"> & { conversationId: number } & P.ThreadProjectionFields;
 export function requireTopic(st: Readonly<State> | undefined, id: string) {
   const t = own(st?.topics, id);
   if (t?.deletedAt) fail(404, "topic_deleted", "会话已删除。");
@@ -93,7 +92,7 @@ function liveTopic(st: Readonly<State> | undefined, id: string) {
   return t;
 }
 export interface TopicEventListener {
-  onTopicView?: (id: string, m: Msg[], l: Live, cid?: number, o?: { messagesChanged?: boolean }) => void;
+  onTopicView?: (id: string, m: Msg[], l: Live, cid?: number, o?: { messagesChanged?: boolean; projection?: P.ThreadProjectionFields; historyBefore?: number }) => void;
   onRootView?: (m: Msg[], l: Live) => void; onTopics?: (t: Topic[]) => void; onNotification?: (e: P.MainSessionNotificationEvent) => void;
 }
 export interface HubTopicManagerDeps {
@@ -112,6 +111,7 @@ export interface HubTopicManagerDeps {
   };
   completeBackgroundTitle: CompleteBackgroundTitle;
   projection: {
+    externalRun?: (cid: number) => { turnId?: string; cancelled?: boolean } | undefined;
     hydrateMessages: (es: readonly D.EntryRecord[], cid: number, c?: Ctx) => Promise<Msg[]>;
     projectTopicMessages: (v: D.ConversationView, cid: number) => Msg[]; projectTopicLiveState: (v: D.ConversationView, cid: number, c?: D.Conversation) => Live;
   };
@@ -130,6 +130,7 @@ export class HubTopicManager {
   readonly collaboration: WorkspaceCollaboration;
   readonly #d: HubTopicManagerDeps;
   readonly #c = new Map<string, WatchedTopicCache>();
+  readonly #clock = new ThreadProjectionClock();
   readonly #tc = new Map<string, string>();
   readonly #pc = new Map<string, Preview>();
   readonly #act = new Map<string, Promise<void>>();
@@ -168,6 +169,13 @@ export class HubTopicManager {
   #live(v: D.ConversationView, cid: number, c: D.Conversation) {
     const l = this.#d.projection.projectTopicLiveState(v, cid, c);
     return redactCredentialData({ ...l, activeTools: l.activeTools.map((t) => HEALTH_TOOLS.has(t.name) ? { callId: t.callId, name: t.name, actionMeta: t.actionMeta } : t) }, this.#red);
+  }
+  #project(v: D.ConversationView, c: D.Conversation, prev?: WatchedTopicCache, memoize?: boolean) {
+    const cid = Number(c.id);
+    return this.#clock.project(v, {
+      connectionManager: this.#d.connectionManager, uploads: this.#d.uploads, external: this.#d.projection.externalRun?.(cid),
+      messages: () => this.#pMsg(v, cid), live: () => this.#live(v, cid, c),
+    }, prev, memoize);
   }
   #offSq = (tx: D.Tx, id: string, cid: number, r: string, now = Date.now()) => offlineSideQuestionsInTx(tx, { topicId: id, conversationId: cid, reason: r, now, redact: this.#red });
   #abortSq = (ids: number[], ctx: Ctx) => (ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve());
@@ -533,24 +541,35 @@ export class HubTopicManager {
     if (!c || Number(c.conversation.id) !== t.conversationId) fail(404, "topic_not_found", "会话不存在。");
     publish(this.#view(c));
   }
-  #view = (c: WatchedTopicCache): TopicView => ({
-    topicId: c.topicId, conversationId: Number(c.conversation.id), messages: c.messages, historyBefore: this.getTopicHistoryBefore(c.topicId), live: c.live,
-  });
-  getTopicHistoryBefore(id: string) {
-    const v = this.#c.get(id)?.watch.value;
-    return v?.before != null && v.entries[0] ? Number(v.entries[0].id) : undefined;
+  #view(c: WatchedTopicCache): TopicView {
+    if (c.lastPrivacyRevision !== threadPrivacyRevision(this.#d) || c.lastUploadRevision !== this.#d.uploads.revision) this.refreshContent(c);
+    return { ...c.projection, topicId: c.topicId, conversationId: Number(c.conversation.id), messages: c.messages, historyBefore: c.historyBefore, live: c.live };
+  }
+  getTopicHistoryBefore(id: string) { return this.#c.get(id)?.historyBefore; }
+  async #page<T extends { conversationId?: number; messages: Msg[] }>(id: string, read: () => Promise<T>) {
+    const c = this.#c.get(id);
+    if (c) this.#view(c);
+    const projection = c?.projection;
+    const redaction = threadPrivacyRevision(this.#d);
+    const page = await read();
+    if (redaction !== threadPrivacyRevision(this.#d) || (c && (this.#c.get(id) !== c ||
+      c.projection.privacyRevision !== projection?.privacyRevision || page.conversationId !== Number(c.conversation.id)))) {
+      fail(409, "conversation_query_changed", "会话已更新，请重新获取。");
+    }
+    return this.#clock.page(page, redaction, projection);
   }
   async getTopicHistory(id: string, before: number, ctx: Ctx = BG) {
     if (!safeInt(before, 1)) throw Object.assign(new Error("历史位置无效。"), { status: 400 });
     const c = await this.resolveWatchedTopic(id, ctx);
-    const page = await c.conversation.entries({ maxEntryId: (before - 1) as D.EntryId }, 120, undefined, ctx);
-    const es = [...page.items].reverse();
-    const cid = Number(c.conversation.id);
-    return compact({ conversationId: cid, messages: await this.#hyd(es, cid), beforeEntryId: page.next && es[0] ? Number(es[0].id) : undefined, hasMore: Boolean(page.next) });
+    return this.#page(id, async () => {
+      const page = await c.conversation.entries({ maxEntryId: (before - 1) as D.EntryId }, 120, undefined, ctx);
+      const es = [...page.items].reverse(), cid = Number(c.conversation.id);
+      return compact({ conversationId: cid, messages: await this.#hyd(es, cid), beforeEntryId: page.next && es[0] ? Number(es[0].id) : undefined, hasMore: Boolean(page.next) });
+    });
   }
   #qsvc() {
     return (this.#qs ??= new ConversationQueries({
-      redactionRevision: () => this.#d.connectionManager.redactionRevision,
+      redactionRevision: () => threadPrivacyRevision(this.#d),
       topics: async (ctx) => {
         const [st, pr] = await Promise.all([this.#snap(ctx), this.#d.harness.snapshot(KuloProjectsDoc, ctx)]);
         if (!st) return [];
@@ -583,7 +602,7 @@ export class HubTopicManager {
     }));
   }
   searchConversations(i: P.ConversationSearchInput, ctx: Ctx = BG) { return this.#qsvc().search(i, ctx); }
-  getTopicMessageWindow(id: string, msgId: number, ctx: Ctx = BG) { return this.#qsvc().messageWindow(id, msgId, ctx); }
+  getTopicMessageWindow(id: string, msgId: number, ctx: Ctx = BG) { return this.#page(id, () => this.#qsvc().messageWindow(id, msgId, ctx)); }
   listTopicFiles(id: string, i: { cursor?: string; limit?: number } = {}, ctx: Ctx = BG) { return this.#qsvc().files(id, i, ctx); }
   async resolveWatchedTopic(id: string, ctx: Ctx): Promise<WatchedTopicCache> {
     const t = requireTopic(await this.#snap(ctx), id);
@@ -614,12 +633,9 @@ export class HubTopicManager {
       await watch.stop();
       return att;
     }
-    const messages = this.#pMsg(watch.value, cid);
-    const live = this.#live(watch.value, cid, conv);
+    const initial = this.#project(watch.value, conv);
     const cache: WatchedTopicCache = {
-      topicId: id, conversation: conv, watch, messages, live, notificationBaseline: createTopicNotificationBaseline(messages, live),
-      lastEntriesRef: watch.value.entries, lastInboxRef: watch.value.docs["pi.inbox"],
-      lastRedactionRevision: this.#d.connectionManager.redactionRevision, lastUploadRevision: this.#d.uploads.revision,
+      topicId: id, conversation: conv, watch, ...initial, notificationBaseline: createTopicNotificationBaseline(initial.messages, initial.live),
     };
     this.#c.set(id, cache);
     watch.start(async (call) => void (call.kind === "value" && this.refreshContent(cache, call.value, { allowMemoize: true })));
@@ -638,17 +654,13 @@ export class HubTopicManager {
   }
   refreshContent(c: WatchedTopicCache, v = c.watch.value, opts?: { allowMemoize?: boolean }) {
     if (this.#closed() || this.#c.get(c.topicId) !== c) return;
-    const { connectionManager: cm, uploads: up, runtimeGates: g } = this.#d;
+    const { runtimeGates: g } = this.#d;
     const cid = Number(c.conversation.id);
-    const preRev = cm.redactionRevision;
-    const inbox = v.docs["pi.inbox"];
     const wasBusy = c.live.busy;
-    c.live = this.#live(v, cid, c.conversation);
-    const reuse = Boolean(opts?.allowMemoize) && c.lastEntriesRef === v.entries && c.lastInboxRef === inbox
-      && c.lastRedactionRevision === preRev && cm.redactionRevision === preRev && c.lastUploadRevision === up.revision;
-    const messagesChanged = !reuse;
-    const messages = reuse ? c.messages : this.#pMsg(v, cid);
-    if (messagesChanged) Object.assign(c, { messages, lastEntriesRef: v.entries, lastInboxRef: inbox, lastRedactionRevision: cm.redactionRevision, lastUploadRevision: up.revision });
+    const next = this.#project(v, c.conversation, c, opts?.allowMemoize);
+    const messagesChanged = c.messages !== next.messages || c.projection.messagesRevision !== next.projection.messagesRevision;
+    const { messages, live, projection, historyBefore } = next;
+    Object.assign(c, next);
     if ((messagesChanged || wasBusy) && !c.live.busy && v.entries.some(D.CompactionEntry.is)) {
       void this.#d.contextCompaction.pruneCommittedBaseline(c.conversation.id, BG, false).catch(() => {});
     }
@@ -675,8 +687,8 @@ export class HubTopicManager {
     this.#d.voiceCalls.topicUpdated(c.topicId, messages, c.live, cid);
     if (needsMeta || Boolean(c.live.runFailure)) this.#tt.observe(c.topicId, messages, c.live.busy || Boolean(c.live.runFailure));
     for (const l of this.#d.listeners) {
-      l.onTopicView?.(c.topicId, messages, c.live, cid, { messagesChanged });
-      if (c.topicId === "root") l.onRootView?.(messages, c.live);
+      l.onTopicView?.(c.topicId, messages, live, cid, { messagesChanged, projection, historyBefore });
+      if (c.topicId === "root") l.onRootView?.(messages, live);
     }
     if (!dec) return;
     const targetId = notif.event?.kind === "reply_completed" ? c.notificationBaseline.lastVisibleAssistantId : Number(v.entries.at(-1)?.id ?? 0);

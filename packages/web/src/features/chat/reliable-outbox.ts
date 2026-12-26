@@ -1,5 +1,5 @@
 import {
-  parseStandaloneDeviceInvitation, redactDeviceInvitationText, SENSITIVE_TEXT_REDACTION,
+  threadSendKey, sameThreadSend, parseStandaloneDeviceInvitation, redactDeviceInvitationText, SENSITIVE_TEXT_REDACTION,
   type ChatAttachment, type ChatDisplayItem, type ChatReplyReference, type ClientToHubMessage, type TicketRecord,
 } from "@kulo/protocol";
 import { translate as tr } from "../../kulo-i18n";
@@ -229,8 +229,8 @@ function buildStorage(runTx: RunTx, ls: Set<(e: ReliableOutboxStorageEvent) => v
     }),
     release: (s: string, owner: string) => rw<void>(["leases"], s, (tx) =>
       then(tx.lease(s), (l) => (l?.owner === owner ? then(tx.lease(s, null), () => ({ out: undefined, ev: {} })) : { out: undefined }))),
-    removeAccepted: (s: string, ids: readonly string[]) => rw<void>(["messages"], s, (tx) =>
-      then(ids.reduce<Maybe<unknown>>((ch, id) => then(ch, () => then(tx.get(s, id), (r) => (r?.state === "accepted" ? tx.del(r.sequence) : undefined))), undefined), () => ({ out: undefined, ev: {} }))),
+    removeAccepted: (s: string, ids: readonly string[], sequence?: number) => rw<void>(["messages"], s, (tx) =>
+      then(ids.reduce<Maybe<unknown>>((ch, id) => then(ch, () => then(tx.get(s, id), (r) => (r?.state === "accepted" && (sequence === undefined || sequence === r.sequence) ? tx.del(r.sequence) : undefined))), undefined), () => ({ out: undefined, ev: {} }))),
     remove: (s: string, id: string) => onRec<void>(["messages"], s, id, (tx, rec) => {
       if (!rec) return { out: undefined };
       if (rec.state !== "failed") throw coded("只能移除发送失败的请求", "outbox_remove_conflict");
@@ -478,6 +478,28 @@ export class ReliableOutbox {
     }
   }
   retry = (id: string) => this.commit(() => this.o.storage.retry(this.o.scope, id, this.cfg.now()), { sem: true, kick: true, after: () => this.clearErr() });
+  async acceptLateChatAck(requestId: string, ack: ReliableOutboxAck) {
+    await this.ready;
+    const rec = this.st.snap.find(r => r.id === requestId);
+    if (!rec || rec.envelope.type !== "chat.send" || rec.envelope.topicId !== ack.topicId ||
+        !sameConv(rec.envelope.expectedConversationId, ack.conversationId) || rec.state === "accepted" || !rec.attempt) return;
+    const { topicId, conversationId, submissionId, delivery, deduplicated } = ack;
+    await this.commit(() => this.o.storage.accept(this.o.scope, requestId, {
+      topicId, conversationId, submissionId, delivery, deduplicated,
+    }, rec.sequence));
+  }
+  // A persisted failure may race a successful echo. Pin the sequence so an
+  // in-flight cleanup never acknowledges a replacement with a recycled id.
+  consumeEchoes = (records: readonly ReliableOutboxRecord[]) => this.commit(async () => {
+    const { scope, storage } = this.o;
+    for (const rec of records) {
+      if (scope !== rec.scope) continue;
+      if (rec.state !== "accepted" && rec.envelope.type === "chat.send") {
+        await storage.accept(scope, rec.id, { topicId: rec.envelope.topicId, ...rec.ack }, rec.sequence);
+      }
+      await storage.removeAccepted(scope, [rec.id], rec.sequence);
+    }
+  });
   removeAccepted = (ids: readonly string[]) => this.commit(() => this.o.storage.removeAccepted(this.o.scope, ids));
   remove = (id: string) => this.commit(() => this.o.storage.remove(this.o.scope, id), { sem: true });
   dispose(): void {
@@ -589,27 +611,65 @@ const sameConv = (a?: number, b?: number) => a === undefined || b === undefined 
 const inScope = (i: PendingSubmissionBackup, topicId: string, convId?: number) => i.topicId === topicId && sameConv(convId, convIdOf(i));
 
 function userMessageSets(messages: ChatDisplayItem[]) {
-  const reqIds = new Set<string>();
-  const subIds = new Set<number>();
+  const byKey = new Map<string, ChatDisplayItem>();
   for (const m of messages) {
     if (m.role !== "user") continue;
-    if (m.requestId) reqIds.add(m.requestId);
-    if (validSubId(m.submissionId)) subIds.add(m.submissionId);
+    const key = threadSendKey(m);
+    if (key) byKey.set(key, m);
+    if (validSubId(m.submissionId)) byKey.set(`sub:${m.submissionId}`, m);
   }
-  return { reqIds, isReceived: (i: PendingSubmissionBackup) => i.state !== "failed" && (reqIds.has(submissionKey(i)) || (validSubId(i.submissionId) && subIds.has(i.submissionId))) };
+  const echo = (requestId: string, submissionId?: number) => {
+    const row = byKey.get(`req:${requestId}`) ?? (validSubId(submissionId) && byKey.get(`sub:${submissionId}`));
+    return row && sameThreadSend({ requestId, submissionId }, row) ? row : undefined;
+  };
+  return { echo, isReceived: (i: PendingSubmissionBackup) => !!echo(submissionKey(i), i.submissionId) };
+}
+
+/** Carry the request alias from a queued row (or ACK) into a submission-only echo. */
+export function bindSendAliases(messages: ChatDisplayItem[], previous: ChatDisplayItem[], pending: PendingSubmissionBackup[]) {
+  const queued = messages.some(m => m.role === "user" && m.id < 0);
+  if (!queued && !messages.some(m => m.role === "user" && !m.requestId && (validSubId(m.submissionId) || m.id > 0))) return messages;
+  const ids = new Map<number, string>(), entries = new Map<number, ChatDisplayItem>();
+  for (const m of previous) {
+    if (m.role !== "user" || !m.requestId) continue;
+    if (validSubId(m.submissionId)) ids.set(m.submissionId, m.requestId);
+    if (m.id > 0) entries.set(m.id, m);
+  }
+  for (const p of pending) if (p.envelope.type === "chat.send" && validSubId(p.submissionId)) ids.set(p.submissionId, p.envelope.requestId);
+  if (queued) for (const m of messages) {
+    if (m.role === "user" && m.requestId && validSubId(m.submissionId)) ids.set(m.submissionId, m.requestId);
+  }
+  const bound = !ids.size && !entries.size ? messages : messages.map(m => {
+    if (m.role !== "user" || m.requestId) return m;
+    const prior = entries.get(m.id);
+    const requestId = validSubId(m.submissionId) ? ids.get(m.submissionId) : prior?.requestId;
+    return requestId ? { ...m, requestId } : m;
+  });
+  if (!queued) return bound;
+  // Legacy queue windows can overlap or trail a commit. Keep the positive
+  // entry at its authoritative position and never match by body or timestamp.
+  const committed = (m: ChatDisplayItem) => m.role === "user" && m.id > 0;
+  const current = userMessageSets(bound.filter(committed)), prior = userMessageSets(previous.filter(committed));
+  return bound.flatMap(m => {
+    if (m.role !== "user" || m.id >= 0) return [m];
+    if (current.echo(m.requestId ?? "", m.submissionId)) return [];
+    return [prior.echo(m.requestId ?? "", m.submissionId) ?? m];
+  });
 }
 
 export function reconcileSubmissions(current: PendingSubmissionBackup[], messages: ChatDisplayItem[], topicId: string, activeConvId?: number): PendingSubmissionBackup[] {
   const { isReceived } = userMessageSets(messages);
-  const next = current.filter((i) => i.envelope.type !== "chat.send" || (inScope(i, topicId, activeConvId) ? !isReceived(i) : i.state !== "accepted"));
+  const next = current.filter((i) => i.envelope.type !== "chat.send" || i.topicId !== topicId ||
+    (inScope(i, topicId, activeConvId) ? !isReceived(i) : i.state !== "accepted"));
   return next.length === current.length ? current : next;
 }
 export function mergeChatSubmissions(messages: ChatDisplayItem[], submissions: PendingSubmissionBackup[], topicId: string, activeConvId?: number): ChatViewItem[] {
-  const { isReceived } = userMessageSets(messages);
+  const bound = bindSendAliases(messages, [], submissions.filter(i => inScope(i, topicId, activeConvId)));
+  const { isReceived } = userMessageSets(bound);
   const pending = submissions
     .filter((i) => i.envelope.type === "chat.send" && inScope(i, topicId, activeConvId) && !isReceived(i))
     .sort((a, b) => (a.localSequence !== undefined && b.localSequence !== undefined ? a.localSequence - b.localSequence : a.createdAt - b.createdAt));
-  const merged: ChatViewItem[] = [...messages];
+  const merged: ChatViewItem[] = [...bound];
   let prevIdx = -1;
   for (const item of pending) {
     const key = submissionKey(item);
@@ -660,10 +720,14 @@ export function outboxSubmissions(records: readonly ReliableOutboxRecord[]): Pen
   });
 }
 export const consumedOutboxReceipts = (records: readonly ReliableOutboxRecord[], messages: ChatDisplayItem[], topicId: string, activeConvId?: number) => {
-  const { reqIds } = userMessageSets(messages);
-  return records
-    .filter((r) => r.state === "accepted" && (r.envelope.type !== "chat.send" || r.envelope.topicId !== topicId || !sameConv(activeConvId, r.ack?.conversationId ?? r.envelope.expectedConversationId) || reqIds.has(r.id)))
-    .map((r) => r.id);
+  const { echo } = userMessageSets(messages);
+  return records.filter(r => {
+    if (r.envelope.type !== "chat.send") return r.state === "accepted";
+    if (r.envelope.topicId !== topicId) return false;
+    if (!sameConv(activeConvId, r.ack?.conversationId ?? r.envelope.expectedConversationId)) return r.state === "accepted";
+    const match = echo(r.id, r.ack?.submissionId);
+    return !!match && match.id > 0;
+  }).map(r => r.id);
 };
 export function consumePersistedDraft(drafts: Record<string, string>, key: string, original: string): Record<string, string> {
   const cur = drafts[key] ?? "";

@@ -11,7 +11,7 @@ import * as ES from "./scheduler-external-settle.js";
 import {
   isWorkerRelayCommitted, matchesWorkerRelayRun, resolveWorkerRelayOrigin, workerRelayKey,
 } from "./scheduler-relay.js";
-import { deliverWorkerRelay, type WorkerReportDelivery } from "./scheduler-report.js";
+import { deliverWorkerRelay, openWorkerRelayWindow, type WorkerReportDelivery } from "./scheduler-report.js";
 import * as S from "./state.js";
 import { settlePendingSubagentsInTx } from "./ticket-subagent-compat.js";
 import {
@@ -305,7 +305,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           return;
         }
         const prior = pending.finalRelay?.runEpoch === runEpoch ? pending.finalRelay : undefined;
-        if (prior && (prior.taskId !== taskId || (prior.state !== "pending" && !pending.finalRelayPending))) {
+        const deliveredByPeer = prior?.state === "submitted" && !!prior.combinedPrimary;
+        if (prior && (prior.taskId !== taskId || (!pending.finalRelayPending && !deliveredByPeer))) {
           await commitVal(rt, ctx, COMPLETED);
           return;
         }
@@ -334,7 +335,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const willReady = !pending.waiting && !cp.unansweredReason && pending.latestReport?.state === "ready";
         const stg = stagedInfoOf(pending);
         if (
-          stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
+          !prior && stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
           && !(pending.waiting && pending.waiting.reason !== "quota" && !isBlockedWait(pending.waiting, pending.latestReport))
         ) {
           try {
@@ -354,18 +355,19 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             }
           }
         }
-        if (stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending) && !deps.remoteAgents?.isRemoteTicket(pending)) {
+        if (!prior && stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending) && !deps.remoteAgents?.isRemoteTicket(pending)) {
           await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: pending.externalExecution.runId, discardStaged: true }).catch(() => {});
           extZeroDiscarded = true;
         }
         const searchEvidence = ES.collectSearchEvidence(
-          pending.workerConversationId ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
+          pending.workerConversationId && !prior?.batchUntil ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
         );
 
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
           if (!t || !matchesWorkerRelayRun(t, pending) || (t.activeTaskId !== undefined && t.activeTaskId !== taskId)) return COMPLETED;
+          if (t.finalRelay?.runEpoch === runEpoch && !t.finalRelayPending && t.finalRelay.state === "pending") return COMPLETED;
           if (t.finalRelay?.runEpoch === runEpoch && (t.finalRelay.taskId !== taskId || t.finalRelay.state !== "pending")) {
-            finishingRelay = t.finalRelay.taskId === taskId && Boolean(t.finalRelayPending);
+            finishingRelay = t.finalRelay.taskId === taskId && Boolean(t.finalRelayPending || t.finalRelay.combinedPrimary);
             return finishingRelay ? undefined : COMPLETED;
           }
           if (t.finalRelay?.runEpoch === runEpoch && t.finalRelay.state === "pending" && t.latestReport && t.originConversationId) {
@@ -548,6 +550,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           }
           t.finalRelayPending = true;
           t.finalRelay = { runEpoch, taskId, key, state: "pending" };
+          openWorkerRelayWindow(st, t, now, searchEvidence);
           const activeDiff = S.hasPendingWorkspaceApply(t) ? (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined;
           relay = compact({
             key, title: String(t.title), role: String(t.role), boardId: t.boardId, reviewTicketId: t.reviewTicketId,
@@ -577,8 +580,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           tx, workerTask, { id: next.ticketId, originConversationId: next.originConversationId },
           { runEpoch: next.runEpoch, promptOverride: null, attachmentIds: next.attachmentIds },
         );
-        if (relay && await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason, spawnNextInTx) === "busy") {
-          await commitVal(rt, ctx, sleepPhase(rt.now() + 500, cp));
+        const retryAt = relay && await deliverWorkerRelay(rt, ctx, deps, taskId, pending, relay, searchEvidence, waitingReason, spawnNextInTx);
+        if (retryAt !== undefined) {
+          await commitVal(rt, ctx, sleepPhase(retryAt, cp));
           return;
         }
 

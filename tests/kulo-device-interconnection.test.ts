@@ -610,9 +610,12 @@ describe("rich chat through real Hub and HTTP/WS", () => {
       async (q) => is(await st("GET", `${MSG}${q}`), 400));
     await each([null, NODE_TOK], async (tok) => is(await st("GET", `${MSG}?before=${snap.historyBefore}`,
       undefined, { token: tok }), 401));
-    const beg = await api.get(`${MSG}?before=1`);
-    eq([beg.status, beg.data], [200, { conversationId: Number(rootId),
-      messages: [], hasMore: false }]);
+    const beg = await api.get<Page & import("@kulo/protocol").ThreadProjectionFields>(`${MSG}?before=1`);
+    is(beg.status, 200);
+    mo(beg.data, { conversationId: Number(rootId), messages: [], hasMore: false, streamEpoch: snap.streamEpoch,
+      messagesRevision: expect.any(Number), liveRevision: expect.any(Number), privacyRevision: expect.any(Number) });
+    expect(beg.data.messagesRevision).toBeGreaterThanOrEqual(snap.messagesRevision!);
+    expect(beg.data.maxCommittedEntryId).toBeGreaterThanOrEqual(snap.maxCommittedEntryId!);
   });
 
   it.each(["root", "topic"] as const)("handles device-invite card, UI card CAS & grouped attachments in %s across reload",

@@ -190,6 +190,8 @@ export interface TicketHandoffView {
 
 /** Private delegation snapshot. Never send the owner identity or account evidence to clients. */
 export interface TicketDelegation {
+  /** Opaque context grant at dispatch. Legacy tickets have no epoch. */
+  authorityEpoch?: string;
   id: string; fingerprint: string; rootTicketId: string; mode: "standard" | "advanced"; reworkCount: number;
   owner: {
     provider: string; modelId?: string; clientId?: string; envId?: string; version?: string;
@@ -236,8 +238,13 @@ export interface TicketRecord {
   latestReport?: WorkerReportRecord; stoppedReason?: string; closure?: TicketClosureRecord;
   recovery?: TicketRecoveryRecord; autoRecoverySuppressed?: boolean; outwardActions?: TicketOutwardAction[];
   supersedes?: string[]; originTopicId?: string; originConversationId?: number; finalRelayPending?: boolean;
+  /** Explicit user follow-up, not a proactive worker notification. */
+  requestedReplyEpoch?: number;
   finalRelay?: {
     runEpoch: number; taskId: number; key: string; state: "pending" | "inline" | "submitted" | "withheld";
+    /** Fixed arrival cut-off, retained across task sleeps and Hub restarts. */
+    batchUntil?: number;
+    pendingCitations?: { sources: import("./search.js").WebSource[]; searchSuggestions: string[] };
     combined?: { ticketId: string; runEpoch?: number; deliverableRevision?: string; key: string }[];
     combinedPrimary?: { ticketId: string; runEpoch: number; requestId: string };
     readKey?: string; viewKey?: string;
